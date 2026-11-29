@@ -36,7 +36,7 @@ const INFRASTRUCTURE: &str = "infrastructure";
 pub const IDLE_TTL: Duration = Duration::from_secs(10 * 60);
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// Newer tables fetched by one read after every candidate failed, before it gives up.
-const REFRESHES: usize = 2;
+pub(crate) const REFRESHES: usize = 2;
 /// Keys per range and page when a list sets no limit.
 pub const LIST_LIMIT: u32 = 1000;
 /// Encoded bytes of one range's list reply: tonic's default decode limit.

@@ -521,11 +521,29 @@ pub async fn get_path(
 }
 
 /// The verified artifact by SHA-256 (#83 / B-35), or `None` when S3 has none by that hash. Asks the CDN nodes of the
-/// caller's cell, the artifact's L2 holders first; each serves from its cache, the holders, peers or S3.
+/// caller's cell, the artifact's L2 holders first; each serves from its cache, the holders, peers or S3. When every node
+/// in the table failed, a newer table is fetched, a bounded number of times, as [`Client::get`] does.
 pub async fn get_artifact(client: &Client, sha256: &Hash) -> Result<Option<Bytes>, Status> {
-    let table = client.routes(CDN, None).await?;
+    let mut stale = None;
     let mut last = Status::unavailable("no cdn node in this cell");
-    for member in client.holders_first(&table, CDN, crate::placement::content(&sha256.0)) {
+    for _ in 0..=crate::client::REFRESHES {
+        let table = client.routes(CDN, stale).await?;
+        stale = Some(table.revision);
+        if let Some(found) = retrieve(client, &table, sha256, &mut last).await {
+            return found;
+        }
+    }
+    Err(last)
+}
+
+/// The first answer from `table`'s CDN nodes, or `None` after every one failed, the last failure kept in `last`.
+async fn retrieve(
+    client: &Client,
+    table: &crate::client::Table,
+    sha256: &Hash,
+    last: &mut Status,
+) -> Option<Result<Option<Bytes>, Status>> {
+    for member in client.holders_first(table, CDN, crate::placement::content(&sha256.0)) {
         let request = pb::RetrieveRequest {
             hash: Bytes::copy_from_slice(&sha256.0),
         };
@@ -549,21 +567,21 @@ pub async fn get_artifact(client: &Client, sha256: &Hash) -> Result<Option<Bytes
             .await
             .unwrap_or_else(|_| Err(Status::deadline_exceeded("artifact retrieval timed out")));
         match got {
-            Ok(body) if Hash::of(&body) == *sha256 => return Ok(Some(body)),
+            Ok(body) if Hash::of(&body) == *sha256 => return Some(Ok(Some(body))),
             Ok(body) => {
-                last = Status::data_loss(format!(
+                *last = Status::data_loss(format!(
                     "{} bytes from {} do not match the artifact's SHA-256",
                     body.len(),
                     member.node_id
                 ))
             }
             // The node's chain reached S3, which proved the artifact absent.
-            Err(status) if status.code() == Code::NotFound => return Ok(None),
-            Err(status) => last = status,
+            Err(status) if status.code() == Code::NotFound => return Some(Ok(None)),
+            Err(status) => *last = status,
         }
         tracing::warn!(node = %member.node_id, %sha256, status = %last, "artifact retrieval failed");
     }
-    Err(last)
+    None
 }
 
 #[cfg(test)]

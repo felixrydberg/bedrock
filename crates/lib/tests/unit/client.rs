@@ -668,3 +668,22 @@ async fn get_artifact_falls_through_holders_to_any_cdn_node_and_verifies() {
     let client = self::client(&relay).await;
     assert_eq!(get_artifact(&client, &sha256).await.unwrap(), None);
 }
+
+/// When every CDN node in the cached table fails, `get_artifact` fetches a newer table, a bounded number of times.
+#[tokio::test]
+async fn get_artifact_refetches_a_stale_table_a_bounded_number_of_times() {
+    use crate::cdn::{Hash, get_artifact};
+    let artifact = b"artifact bytes".as_slice();
+    let sha256 = Hash::of(artifact);
+    let relay = Relay::default();
+    *relay.table.lock().unwrap() = table_of("cdn", "c1", 1, &[(0, &[("gone", "127.0.0.1:1")])]);
+    let client = client(&relay).await;
+    assert!(get_artifact(&client, &sha256).await.is_err());
+    assert_eq!(relay.fetches.load(Ordering::Relaxed), 1 + REFRESHES);
+
+    let good = retriever(Some(artifact)).await;
+    *relay.table.lock().unwrap() = table_of("cdn", "c1", 2, &[(0, &[("new", &good)])]);
+    let got = get_artifact(&client, &sha256).await.unwrap();
+    assert_eq!(got.as_deref(), Some(artifact));
+    assert_eq!(relay.fetches.load(Ordering::Relaxed), 2 + REFRESHES);
+}
