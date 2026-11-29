@@ -189,6 +189,12 @@ cells unchecked ListedLive
 cells sticky ListedLive
 cells unscoped ServedInTarget
 cells unattributed TablesOfTarget
+freshness own-head FailClosed
+freshness no-age FailClosed
+freshness no-rtt FailClosed
+freshness no-id FailClosed
+freshness head-only FailClosed
+freshness reach NeverFreshAfterWrite
 volume_dc no-import NoLostAck
 volume_dc early-import NoLostAck
 volume_dc any-move NoLostAck
@@ -244,7 +250,7 @@ bug() {
     fi
 }
 
-models="alarms relays cells follows merge materialized kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty cell volume-base volume-handoff volume-wipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small"
+models="alarms relays cells freshness follows merge materialized kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty cell volume-base volume-handoff volume-wipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small"
 case "${1:-}" in
     bugs) ;;
     "") for model in $models; do pass "$model"; done ;;

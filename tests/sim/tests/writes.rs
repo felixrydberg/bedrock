@@ -413,6 +413,7 @@ async fn http_writes_commit_once_and_reach_subscribers_in_order() {
         )
         .unwrap(),
         None,
+        None,
     ));
     let grpc = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let replication = grpc.local_addr().unwrap().to_string();
@@ -478,6 +479,7 @@ async fn simulated() {
                     bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
                 )
                 .unwrap(),
+                None,
                 None,
             ));
             tonic::transport::Server::builder()

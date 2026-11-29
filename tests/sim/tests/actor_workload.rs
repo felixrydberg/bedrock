@@ -917,6 +917,8 @@ async fn scenario(bug: Option<Bug>, faulted: bool) -> Result<Vec<String>, Violat
             node: node("gw", GATEWAY, "/data/gw"),
             relays: addresses(&RELAYS),
             internal_limit: bedrock_gateway::INTERNAL_LIMIT,
+            public_listen: format!("{GATEWAY}:7080").parse().unwrap(),
+            public_limit: bedrock_gateway::PUBLIC_LIMIT,
             actor_cache: bedrock_gateway::actors::CACHE,
         })
     });
