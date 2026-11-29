@@ -16,10 +16,11 @@
 // outside on purpose, and never runs under madsim.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+pub mod operations;
 mod proxy;
 pub mod volume;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -854,11 +855,25 @@ struct Run {
     faults: AtomicBool,
     /// Nodes a fault is working on, which the supervisor leaves alone.
     busy: Mutex<Vec<String>>,
+    /// Nodes outside the cluster: not started yet, or drained and removed (#104 / B-63). Convergence and the disk checks
+    /// leave them out.
+    out: Mutex<BTreeSet<String>>,
     subscribed: Arc<MemoryEngine>,
     views: Views,
 }
 
 impl Run {
+    /// The nodes in the cluster now.
+    fn active(&self) -> Vec<Arc<Node>> {
+        let out = self.out.lock().unwrap();
+        self.cluster
+            .nodes
+            .iter()
+            .filter(|node| !out.contains(&node.name))
+            .cloned()
+            .collect()
+    }
+
     fn record(&self, event: String) {
         let line = format!("{:>8.3}s {event}", self.started.elapsed().as_secs_f64());
         self.log.lock().unwrap().push(line);
@@ -1192,11 +1207,34 @@ async fn unconverged(run: &Run) -> Option<Violation> {
     if run.writers.load(Ordering::SeqCst) > 0 {
         return waiting("Converged", "writes are still outstanding".into());
     }
-    for node in &run.cluster.nodes {
-        if !ready(node).await {
+    for node in run.active() {
+        if !ready(&node).await {
             return waiting("RedundancyRestored", format!("{} is not ready", node.name));
         }
     }
+    if let Some(why) = unplaced(run) {
+        return Some(why);
+    }
+    let history = run.history.lock().unwrap();
+    let copies = run.subscriber_copies();
+    for (dataset, namespace) in FOLLOWED {
+        let stream = (dataset.to_owned(), namespace.to_owned());
+        let head = history.head(&stream);
+        if head > 0
+            && !copies
+                .iter()
+                .any(|c| c.stream == stream && c.revision == head)
+        {
+            let detail = format!("the subscriber has not reached {head} of {stream:?}");
+            return waiting("Converged", detail);
+        }
+    }
+    None
+}
+
+/// Why placement has not settled: each dataset's members healthy and every range `ready` on `min(3, hosts)` owners.
+fn unplaced(run: &Run) -> Option<Violation> {
+    let waiting = |invariant, detail: String| Some(Violation { invariant, detail });
     for dataset in ["quicksilver", "cdn"] {
         let observed = run.views.read(dataset, |view| {
             Ok::<_, String>((
@@ -1218,8 +1256,7 @@ async fn unconverged(run: &Run) -> Option<Violation> {
             return waiting("RedundancyRestored", detail);
         }
         let hosts = run
-            .cluster
-            .nodes
+            .active()
             .iter()
             .filter(|node| node.kind.datasets().contains(&dataset))
             .count();
@@ -1233,20 +1270,6 @@ async fn unconverged(run: &Run) -> Option<Violation> {
                 let detail = format!("{dataset} range {range:x?} has owners {owners:?}");
                 return waiting("RedundancyRestored", detail);
             }
-        }
-    }
-    let history = run.history.lock().unwrap();
-    let copies = run.subscriber_copies();
-    for (dataset, namespace) in FOLLOWED {
-        let stream = (dataset.to_owned(), namespace.to_owned());
-        let head = history.head(&stream);
-        if head > 0
-            && !copies
-                .iter()
-                .any(|c| c.stream == stream && c.revision == head)
-        {
-            let detail = format!("the subscriber has not reached {head} of {stream:?}");
-            return waiting("Converged", detail);
         }
     }
     None
@@ -1287,11 +1310,9 @@ async fn verify(run: &Run) -> Result<(), Violation> {
     }
     placements(run)?;
     let storage: Vec<_> = run
-        .cluster
-        .nodes
-        .iter()
+        .active()
+        .into_iter()
         .filter(|node| !node.kind.datasets().is_empty())
-        .cloned()
         .collect();
     // Readiness does not wait for the last writes, so a node may still be applying them: inspect it again until it has
     // caught up or the bound passes. Every inspection is checked for safety.
@@ -1382,10 +1403,20 @@ pub struct Outcome {
 
 /// One run: start the cluster, write and kill through the safety phase, converge, then check every node's disk.
 pub async fn run(options: Options) -> Result<Outcome, Violation> {
-    let cluster = Cluster::new(options.clone()).await;
+    run_with(Cluster::new(options).await, &[], drive).await
+}
+
+/// [`run`] of `cluster` with `drive`, leaving the nodes named in `out` unstarted.
+async fn run_with(
+    cluster: Cluster,
+    out: &[&str],
+    drive: impl AsyncFnOnce(&Arc<Run>) -> Result<Outcome, Violation>,
+) -> Result<Outcome, Violation> {
     cluster.create_bucket().await;
     for node in &cluster.nodes {
-        cluster.start(node);
+        if !out.contains(&node.name.as_str()) {
+            cluster.start(node);
+        }
     }
     let peers = Arc::new(Peers::new(&Admin::new()).with_tls(Some(cluster.tls.clone())));
     let subscribed = Arc::new(MemoryEngine::new("subscribed"));
@@ -1419,6 +1450,7 @@ pub async fn run(options: Options) -> Result<Outcome, Violation> {
         writers: AtomicUsize::new(WRITERS),
         faults: AtomicBool::new(true),
         busy: Mutex::default(),
+        out: Mutex::new(out.iter().map(|name| (*name).to_owned()).collect()),
         subscribed,
         views: Views {
             quicksilver,

@@ -342,6 +342,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "madsim-tokio",
+ "madsim-tonic",
  "prost",
  "rand 0.8.8",
  "rcgen",
