@@ -470,6 +470,7 @@ impl pb::volume_server::Volume for Service {
         check(&request, COMPUTE, Some(&host))?;
         self.metrics.heartbeats.inc();
         let now = bedrock_lib::monotonic_now();
+        eprintln!("TRACE {:?} slot {} heartbeat arrived", now, self.node);
         {
             let mut leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
             // Hosts seen long ago no longer hold a lease here.

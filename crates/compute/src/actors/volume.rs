@@ -367,7 +367,9 @@ impl Host {
         let beat = call(&self.peers, &slot, |mut c| async move {
             c.heartbeat(request).await
         });
-        if let Ok(reply) = beat.await {
+        let r = beat.await;
+        if true { eprintln!("TRACE {:?} beat {} rtt_ms={} ok={:?}", bedrock_lib::monotonic_now(), slot.address, sent.elapsed().as_millis(), r.as_ref().err().map(|e| e.code())); }
+        if let Ok(reply) = r {
             let mut nodes = self.lock();
             if let Some(node) = nodes.get_mut(&slot.address) {
                 node.acked = node.acked.max(Some(sent));
@@ -715,6 +717,7 @@ async fn replicate(shared: Arc<Shared>, i: usize) {
         let from = request.entries[0].seq;
         let last = request.entries.last().expect("an append carries entries");
         let (through, release) = (last.seq, last.kind == Kind::Release as i32);
+        let t0 = bedrock_lib::monotonic_now();
         let answer = call_moving(
             &shared.joined.host.peers,
             &shared.joined.slots[i],
@@ -728,6 +731,7 @@ async fn replicate(shared: Arc<Shared>, i: usize) {
             },
         )
         .await;
+        if true { eprintln!("TRACE {:?} append slot {i} from {from} through {through} ms={} ok={}", t0, t0.elapsed().as_millis(), answer.is_ok()); }
         let answer = match answer {
             Ok(answer) => answer,
             // The slot refuses this request itself, so a retry cannot help: stop rather than hold every commit.
@@ -824,6 +828,7 @@ async fn lease(shared: Arc<Shared>) {
                 sleep_until(deadline).await
             }
             _ => {
+                if true { eprintln!("TRACE {:?} FENCED by lease", bedrock_lib::monotonic_now()); }
                 shared.fence(&mut shared.lock(), late_heartbeats());
                 return;
             }

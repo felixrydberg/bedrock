@@ -170,6 +170,7 @@ async fn a_full_kv_bulk_and_its_retained_event_fit_one_quorum_entry() {
             break;
         }
     }
+    eprintln!("TRACE {:?} test: log pages start", bedrock_lib::monotonic_now());
     let mut volume = caught_up.expect("an acknowledged quorum holds the entire second entry");
     let page = volume
         .log(pb::LogRequest {
@@ -214,6 +215,7 @@ async fn a_full_kv_bulk_and_its_retained_event_fit_one_quorum_entry() {
     drop(final_page);
     let keys: Vec<_> = (0..4u8).map(|n| vec![b'd', b'/', b'a' + n]).collect();
     let read_started = bedrock_lib::monotonic_now();
+    eprintln!("TRACE {:?} test: read start", read_started);
     let read = writer.read(keys.clone()).await.unwrap();
     let read_duration = read_started.elapsed();
     assert_eq!(read.len(), 4);

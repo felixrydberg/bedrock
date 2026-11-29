@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, s18-trace]
   pull_request:
 
 env:
@@ -47,8 +47,11 @@ jobs:
           done
       # Restore compiled native artifacts after SeaweedFS is in place so its image has room on the runner disk.
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # Throwaway (S-18 trace): run the volume_client_limits binary 10 times with traces, then the full suite.
+      - name: S-18 trace loop
+        run: |
+          cargo test -p bedrock-sim --test volume_client_limits --no-run
+          for n in $(seq 1 10); do echo "=== S18 RUN $n"; cargo test -p bedrock-sim --test volume_client_limits -- --nocapture || true; done
       - run: cargo test --workspace
         env:
           BEDROCK_TEST_S3_ENDPOINT: http://127.0.0.1:8333
