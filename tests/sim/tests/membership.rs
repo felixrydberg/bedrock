@@ -27,6 +27,7 @@ use bedrock_lib::storage::namespace::NamespaceFactory;
 use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
 use bedrock_lib::storage::{KeyRange, StorageEngine, l2_parts};
 use bedrock_lib::transport::Peers;
+use bedrock_sim::history::{OwnerState, Placement, check_coverage, check_handoff};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
@@ -81,6 +82,59 @@ async fn control_write(ip: &str, request: pb::ControlWrite) -> Result<u64, tonic
         .await
         .map_err(|_| tonic::Status::deadline_exceeded("operator write timeout"))?
         .map(|response| response.into_inner().revision)
+}
+
+/// The operator writes drain record `id` into `namespace` through any cell relay, retried; `None` cancels it. Returns
+/// the revision it committed at. Runs on a simulated node with an address.
+async fn order_drain(namespace: &'static str, id: &'static str, record: Option<Drain>) -> u64 {
+    let value = record.as_ref().map(Drain::encode);
+    let request = pb::ControlWrite {
+        namespace: namespace.into(),
+        key: Drain::key(id).into_bytes(),
+        expected: None,
+        expected_term: 0,
+        idempotency_key: format!("{}:drain-{id}-{}", now(), value.is_some()),
+        value,
+    };
+    for attempt in 1..=15 {
+        match control_write(CELL_RELAYS[(attempt - 1) % 3], request.clone()).await {
+            Ok(revision) => return revision,
+            Err(error) => {
+                assert!(
+                    attempt < 15,
+                    "drain write failed after {attempt} attempts: {error}"
+                );
+                sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// The state of drain record `id` in `service`'s namespace, as a cell relay's `Relay.Routes` returns it; `None` while
+/// absent or unreachable.
+async fn drain_state(service: &str, id: &str) -> Option<drain::State> {
+    let peers = Peers::new(&Admin::new());
+    let channel = peers
+        .channel(
+            &format!("{}:7000", CELL_RELAYS[0]),
+            bedrock_lib::transport::Class::Control,
+        )
+        .ok()?;
+    let request = pb::RoutesRequest {
+        service: service.into(),
+    };
+    let reply = tokio::time::timeout(
+        Duration::from_secs(5),
+        pb::relay_client::RelayClient::new(channel).routes(request),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .into_inner();
+    let key = Drain::key(id).into_bytes();
+    let entry = reply.entries.into_iter().find(|entry| entry.key == key)?;
+    Some(Drain::decode(&entry.value).unwrap().state)
 }
 
 fn node(name: &str, ip: &str, cell: &str) -> NodeConfig {
@@ -1061,32 +1115,8 @@ async fn replication() -> Vec<String> {
     // A drain record (#68 / B-21b) hands a member's ranges off while it stays connected, within the drain's rate, and
     // cancelling it makes the member eligible again. The record sits beside the members in the cell's namespace.
     // The main test node has no IP; operator calls run on the writer's simulated network node.
-    let order = |record: Option<Drain>| {
-        writer_node.spawn(async move {
-            let key = Drain::key("holder-1").into_bytes();
-            let value = record.as_ref().map(Drain::encode);
-            let request = pb::ControlWrite {
-                namespace: "cdn.eu-1a".into(),
-                key,
-                expected: None,
-                expected_term: 0,
-                idempotency_key: format!("{}:drain-{}", now(), value.is_some()),
-                value,
-            };
-            for attempt in 1..=15 {
-                match control_write(CELL_RELAYS[(attempt - 1) % 3], request.clone()).await {
-                    Ok(_) => return,
-                    Err(error) => {
-                        assert!(
-                            attempt < 15,
-                            "drain write failed after {attempt} attempts: {error}"
-                        );
-                        sleep(Duration::from_millis(200)).await;
-                    }
-                }
-            }
-        })
-    };
+    let order =
+        |record: Option<Drain>| writer_node.spawn(order_drain("cdn.eu-1a", "holder-1", record));
     let record = Drain {
         scope: Scope::Node("holder-1".into()),
         datasets: Vec::new(),
@@ -1095,11 +1125,6 @@ async fn replication() -> Vec<String> {
         rate: 1,
     };
     order(Some(record)).await.unwrap();
-    let holds = |leaf: &Leaf, node: &str| {
-        entries(&leaf.directory_of("cdn"))
-            .iter()
-            .any(|(_, owners)| owners.iter().any(|o| o.node == node))
-    };
     let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(180);
     while holds(&q1, "holder-1") {
         let moving = entries(&q1.directory_of("cdn"))
@@ -1393,6 +1418,353 @@ async fn autonomous_cell() -> Vec<String> {
     ]
 }
 
+/// `cdn`'s directory as the history checker's placement.
+fn placed_now(leaf: &Leaf) -> Placement {
+    entries(&leaf.directory_of("cdn"))
+        .into_iter()
+        .map(|(range, owners)| {
+            let owners = owners
+                .into_iter()
+                .map(|owner| {
+                    let state = match owner.state {
+                        State::Populating => OwnerState::Populating,
+                        State::Ready => OwnerState::Ready,
+                        State::Leaving => OwnerState::Leaving,
+                    };
+                    (owner.node, state)
+                })
+                .collect();
+            (range, owners)
+        })
+        .collect()
+}
+
+/// Runs throughout the operations scenario: the directory tiles the hash space, every range keeps three owners holding
+/// its data (`ready` or `leaving`), and no change leaves a range without a serving owner. No member stays down past
+/// the grace period there, so every member counts as healthy. A restarted reference bootstraps its view again, so a
+/// handoff is checked only between views whose revision did not go back.
+async fn redundancy(reference: Arc<Leaf>, members: BTreeSet<String>) {
+    let mut before: Option<(u64, Placement)> = None;
+    loop {
+        sleep(Duration::from_millis(100)).await;
+        let revision = reference.revision.load(Ordering::Relaxed);
+        let placed = placed_now(&reference);
+        if placed.is_empty() {
+            before = None;
+            continue;
+        }
+        check_coverage(&placed).unwrap();
+        for (range, owners) in &placed {
+            let holding = owners
+                .iter()
+                .filter(|(_, state)| *state != OwnerState::Populating)
+                .count();
+            assert!(holding >= 3, "range {range:x?} fell to {owners:?}");
+        }
+        match &before {
+            Some((seen, earlier)) if *seen <= revision => {
+                check_handoff(earlier, &placed, &members).unwrap();
+            }
+            _ => {}
+        }
+        before = Some((revision, placed));
+    }
+}
+
+fn holds(leaf: &Leaf, node: &str) -> bool {
+    entries(&leaf.directory_of("cdn"))
+        .iter()
+        .any(|(_, owners)| owners.iter().any(|o| o.node == node))
+}
+
+/// #104 / B-63: operating a live cell while writes run. It scales out, cancels a drain mid-handoff, scales in, drains
+/// below the replica count, drains the whole cell and restarts every holder and relay in turn. Throughout, every range
+/// keeps three owners holding its data ([`redundancy`]); after each step, data follows ownership ([`check_data`]), which
+/// also proves that nobody keeps a partial copy outside its ranges.
+async fn operations() -> Vec<String> {
+    let handle = Handle::current();
+    let mut trace = Vec::new();
+    let started = bedrock_lib::monotonic_now();
+    let mark = |trace: &mut Vec<String>, event: &str, leaf: &Leaf| {
+        trace.push(format!(
+            "{} {event} at revision {} with {} ranges",
+            started.elapsed().as_millis(),
+            leaf.revision.load(Ordering::Relaxed),
+            leaf.directory_of("cdn").len()
+        ));
+    };
+    install_disks();
+    spawn("api", API, || bedrock_api::run(api()));
+    let relays: Vec<NodeHandle> = CELL_RELAYS
+        .iter()
+        .enumerate()
+        .map(|(i, ip)| {
+            let name = format!("relay-{}", i + 1);
+            let config = relay(&name, ip, "eu-1a", &CELL_RELAYS);
+            spawn(&name, ip, move || bedrock_relay::run(config.clone()))
+        })
+        .collect();
+    for (i, ip) in OTHER_RELAYS.iter().enumerate() {
+        let name = format!("relay-b-{i}");
+        let config = relay(&name, ip, "eu-1b", &OTHER_RELAYS);
+        spawn(&name, ip, move || bedrock_relay::run(config.clone()));
+    }
+    let ordered = |first: usize| -> Vec<String> {
+        (0..3)
+            .map(|i| format!("{}:7000", CELL_RELAYS[(first + i) % 3]))
+            .collect()
+    };
+    let holder = |name: &'static str, ip: &str, cell: &'static str, relays: Vec<String>| {
+        let leaf = Leaf {
+            data: Some(Arc::new(MemoryEngine::new("cdn"))),
+            ..Leaf::default()
+        };
+        spawn_member(name, ip, "cdn", cell, relays, leaf)
+    };
+    let model = Arc::new(Model::default());
+    let writing = model.clone();
+    handle
+        .create_node()
+        .name("writer")
+        .ip(WRITER.parse().unwrap())
+        .init(move || writer(writing.clone()))
+        .build();
+    // Operator writes and route reads need an address; the main test node has none.
+    let operator = handle
+        .create_node()
+        .name("operator")
+        .ip("10.0.4.90".parse().unwrap())
+        .build();
+    let order = |id: &'static str, record: Option<Drain>| {
+        operator.spawn(order_drain("cdn.eu-1a", id, record))
+    };
+    let state_of = |id: &'static str| operator.spawn(drain_state("cdn", id));
+    let draining = |scope: Scope, rate: u32| Drain {
+        scope,
+        datasets: Vec::new(),
+        namespace: None,
+        state: drain::State::Draining,
+        rate,
+    };
+    let (n1, q1) = holder("holder-1", "10.0.4.21", "eu-1a", ordered(0));
+    let (n2, q2) = holder("holder-2", "10.0.4.22", "eu-1a", ordered(1));
+    let (n3, q3) = holder("holder-3", "10.0.4.23", "eu-1a", ordered(2));
+    let (_, qb) = holder(
+        "holder-b",
+        "10.0.4.31",
+        "eu-1b",
+        vec![format!("{OTHER_RELAY}:7000")],
+    );
+    let three = ["holder-1", "holder-2", "holder-3"];
+    settled("initial placement", &q1, &three).await;
+    settled("other cell", &qb, &["holder-b"]).await;
+    check_data(
+        "initial placement",
+        &model,
+        &q1,
+        &[("holder-1", &q1), ("holder-2", &q2), ("holder-3", &q3)],
+    )
+    .await;
+    mark(&mut trace, "placed", &q1);
+    let members = [
+        "holder-1", "holder-2", "holder-3", "holder-4", "holder-5", "holder-6",
+    ];
+    tokio::spawn(redundancy(
+        q1.clone(),
+        members.iter().map(|n| n.to_string()).collect(),
+    ));
+
+    // Scale out: two members join and take ranges.
+    let (n4, q4) = holder("holder-4", "10.0.4.24", "eu-1a", ordered(0));
+    let (n5, q5) = holder("holder-5", "10.0.4.25", "eu-1a", ordered(1));
+    let five = ["holder-1", "holder-2", "holder-3", "holder-4", "holder-5"];
+    let all = [
+        ("holder-1", &q1),
+        ("holder-2", &q2),
+        ("holder-3", &q3),
+        ("holder-4", &q4),
+        ("holder-5", &q5),
+    ];
+    settled("scale out", &q1, &five).await;
+    assert!(holds(&q1, "holder-4") && holds(&q1, "holder-5"));
+    check_data("scale out", &model, &q1, &all).await;
+    mark(&mut trace, "scaled out", &q1);
+
+    // A drain cancelled while one of its handoffs is in flight: the target is eligible again and no copy is left behind.
+    order(
+        "holder-1",
+        Some(draining(Scope::Node("holder-1".into()), 1)),
+    )
+    .await
+    .unwrap();
+    // The ranges holder-1 is leaving. A leaving owner never turns `ready` again: it goes once the others are ready.
+    let leaving = |leaf: &Leaf| -> Vec<(u64, u64)> {
+        entries(&leaf.directory_of("cdn"))
+            .into_iter()
+            .filter(|(_, owners)| {
+                owners
+                    .iter()
+                    .any(|o| o.node == "holder-1" && o.state == State::Leaving)
+            })
+            .map(|(range, _)| range)
+            .collect()
+    };
+    until("a drain handoff in flight", Duration::from_secs(60), || {
+        !leaving(&q1).is_empty()
+    })
+    .await;
+    let moving = leaving(&q1);
+    let cancelled = order("holder-1", None).await.unwrap();
+    // The cancel must land while that handoff is still in flight: at its revision holder-1 is still leaving there.
+    until("the cancel applied", Duration::from_secs(30), || {
+        q1.revision.load(Ordering::Relaxed) >= cancelled
+    })
+    .await;
+    assert!(
+        leaving(&q1)
+            .iter()
+            .any(|(start, _)| moving.iter().any(|range| within(*range, *start))),
+        "the drain's handoff of {moving:x?} finished before the cancel"
+    );
+    settled("drain cancelled mid-handoff", &q1, &five).await;
+    assert!(
+        holds(&q1, "holder-1"),
+        "the cancelled drain's target holds nothing"
+    );
+    check_data("drain cancelled mid-handoff", &model, &q1, &all).await;
+    mark(&mut trace, "drain cancelled mid-handoff", &q1);
+
+    // Scale in: two members drain completely and stay members holding nothing, then are removed.
+    for id in ["holder-4", "holder-5"] {
+        order(id, Some(draining(Scope::Node(id.into()), 2)))
+            .await
+            .unwrap();
+    }
+    settled("scale in", &q1, &three).await;
+    check_data("scale in", &model, &q1, &all).await;
+    for id in ["holder-4", "holder-5"] {
+        assert!(
+            q1.members().contains(&id.to_string()),
+            "{id} left on a drain"
+        );
+        let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(30);
+        while state_of(id).await.unwrap() != Some(drain::State::Drained) {
+            assert!(
+                bedrock_lib::monotonic_now() < deadline,
+                "{id}'s drain completed"
+            );
+            sleep(Duration::from_millis(200)).await;
+        }
+    }
+    handle.kill(n4.id());
+    handle.kill(n5.id());
+    until("drained members removed", IDLE + GRACE * 2, || {
+        q1.members() == three
+    })
+    .await;
+    mark(&mut trace, "scaled in", &q1);
+
+    // Draining below the replica count moves nothing: no member is left to take the ranges, so the target keeps them.
+    order(
+        "holder-3",
+        Some(draining(Scope::Node("holder-3".into()), 1)),
+    )
+    .await
+    .unwrap();
+    let deadline = bedrock_lib::monotonic_now() + GRACE + IDLE;
+    while bedrock_lib::monotonic_now() < deadline {
+        assert!(
+            placed(&q1.directory_of("cdn"), &three),
+            "a drain below the replica count moved a range"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        state_of("holder-3").await.unwrap(),
+        Some(drain::State::Draining)
+    );
+    order("holder-3", None).await.unwrap();
+    check_data(
+        "drain below replicas",
+        &model,
+        &q1,
+        &[("holder-1", &q1), ("holder-2", &q2), ("holder-3", &q3)],
+    )
+    .await;
+    mark(&mut trace, "drain below replicas held", &q1);
+
+    // A cell drain moves nothing (every cell keeps its own copy) and gives the cell no new assignments: a member joining
+    // the drained cell gets nothing, and the other cell is untouched.
+    let other = qb.revision.load(Ordering::Relaxed);
+    let before = qb.directory_of("cdn");
+    order("eu-1a", Some(draining(Scope::Cell("eu-1a".into()), 1)))
+        .await
+        .unwrap();
+    let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(30);
+    while state_of("eu-1a").await.unwrap() != Some(drain::State::Drained) {
+        assert!(
+            bedrock_lib::monotonic_now() < deadline,
+            "the cell drain completed"
+        );
+        sleep(Duration::from_millis(200)).await;
+    }
+    let (n6, q6) = holder("holder-6", "10.0.4.26", "eu-1a", ordered(2));
+    until("holder-6 joined", Duration::from_secs(60), || {
+        q1.members().contains(&"holder-6".to_string())
+    })
+    .await;
+    let deadline = bedrock_lib::monotonic_now() + GRACE + IDLE;
+    while bedrock_lib::monotonic_now() < deadline {
+        assert!(
+            placed(&q1.directory_of("cdn"), &three),
+            "a cell drain moved a range"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        qb.revision.load(Ordering::Relaxed),
+        other,
+        "the other cell changed"
+    );
+    assert_eq!(qb.directory_of("cdn"), before);
+    order("eu-1a", None).await.unwrap();
+    let four = ["holder-1", "holder-2", "holder-3", "holder-6"];
+    let held = [
+        ("holder-1", &q1),
+        ("holder-2", &q2),
+        ("holder-3", &q3),
+        ("holder-6", &q6),
+    ];
+    settled("cell drain cancelled", &q1, &four).await;
+    assert!(
+        holds(&q1, "holder-6"),
+        "the cancelled cell drain still excludes a joiner"
+    );
+    check_data("cell drain cancelled", &model, &q1, &held).await;
+    mark(&mut trace, "cell drain", &q1);
+
+    // Rolling restart: each holder, then each relay, restarted within the grace period while writes run.
+    for (node, leaf) in [(&n1, &q2), (&n2, &q1), (&n3, &q1), (&n6, &q1)] {
+        handle.kill(node.id());
+        sleep(Duration::from_secs(3)).await;
+        handle.restart(node.id());
+        sleep(Duration::from_secs(5)).await;
+        settled("holder restart", leaf, &four).await;
+        check_data("holder restart", &model, leaf, &held).await;
+    }
+    for relay in &relays {
+        handle.kill(relay.id());
+        sleep(Duration::from_secs(3)).await;
+        handle.restart(relay.id());
+        sleep(Duration::from_secs(5)).await;
+        settled("relay restart", &q1, &four).await;
+        check_data("relay restart", &model, &q1, &held).await;
+    }
+    mark(&mut trace, "rolling restart", &q1);
+    trace.push(format!("{} writes", model.writes.load(Ordering::SeqCst)));
+    trace
+}
+
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run<F: Future<Output = Vec<String>> + 'static>(seed: u64, scenario: fn() -> F) -> Vec<String> {
     std::thread::spawn(move || {
@@ -1454,5 +1826,18 @@ fn cell_authority_survives_upstream_loss_restart_and_minority_and_replays_per_se
             "seed {seed} changed its trace"
         );
         println!("autonomous cell seed {seed}: {first:?}");
+    }
+}
+
+#[test]
+fn operations_keep_redundancy_and_data_and_replay_per_seed() {
+    for seed in seeds() {
+        let first = run(seed, operations);
+        assert_eq!(
+            first,
+            run(seed, operations),
+            "seed {seed} changed its trace"
+        );
+        println!("operations seed {seed}: {first:?}");
     }
 }
