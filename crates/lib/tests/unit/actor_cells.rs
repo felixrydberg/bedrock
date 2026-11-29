@@ -371,4 +371,16 @@ mod lookup {
             Code::FailedPrecondition
         );
     }
+
+    #[tokio::test]
+    async fn a_malformed_actor_id_is_refused_while_the_topology_is_unavailable() {
+        let (relay, client) = Relay::start().await;
+        relay.state.lock().unwrap().topology = Err(Status::unavailable("no topology"));
+        let actor = crate::volume::Actor {
+            id: "eu_not-an-id".into(),
+            ..Default::default()
+        };
+        let error = cells(client).placed(&actor, 0).await.unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument, "{error}");
+    }
 }

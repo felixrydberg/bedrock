@@ -86,6 +86,8 @@ impl Cells {
             .rsplit_once('_')
             .map(|(region, _)| region)
             .ok_or_else(|| Status::invalid_argument("an actor ID names its region"))?;
+        // Checked before the topology read, so a malformed ID is refused even while the topology is unavailable.
+        ActorId::hash_of(&actor.id).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let topology = self.topology(region, version).await?;
         let regions = BTreeMap::from([(region.to_owned(), (*topology).clone())]);
         let id = ActorId::parse(&regions, &actor.id)

@@ -601,7 +601,10 @@ async fn scenario(multicell: bool) -> Vec<String> {
                 for node in &cell_nodes[lost_index] {
                     Handle::current().kill(node.id());
                 }
+                let lost_at = bedrock_lib::monotonic_now();
                 let fifth = until("served without the lost cell", AVAILABLE, call).await;
+                // `until` checks its deadline only between attempts; a slow attempt that succeeds must still be in time.
+                assert!(bedrock_lib::monotonic_now() - lost_at <= AVAILABLE);
                 assert_eq!(fifth, format!("{wake}#2 5"), "no lost or repeated commit");
                 trace.push(format!("lost {lost}, {fifth}"));
 
@@ -610,6 +613,7 @@ async fn scenario(multicell: bool) -> Vec<String> {
                 Handle::current().kill(hosts[&wake].id());
                 let killed = bedrock_lib::monotonic_now();
                 let taken = until("the other host takes over", AVAILABLE, call).await;
+                assert!(bedrock_lib::monotonic_now() - killed <= AVAILABLE);
                 assert_eq!(
                     taken,
                     format!("{other}#1 6"),

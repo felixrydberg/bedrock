@@ -579,7 +579,8 @@ struct Joined {
 impl Drop for Joined {
     fn drop(&mut self) {
         let mut nodes = self.host.lock();
-        for slot in &self.slots {
+        // An unreachable slot's placeholder (no address) can never record an ending; queued, it would never leave.
+        for slot in self.slots.iter().filter(|s| !s.address.is_empty()) {
             let node = Host::node(&mut nodes, slot);
             for &epoch in &self.claimed {
                 node.ended.push(pb::Ended {

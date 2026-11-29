@@ -264,6 +264,15 @@ fn a_join_guard_leaves_the_heartbeat_set_when_dropped() {
             let epochs: Vec<u64> = node.ended.iter().map(|e| e.epoch).collect();
             assert_eq!(epochs, [4, 7]);
         }
+        drop(nodes);
+
+        // An unreachable slot's placeholder can never record an ending, so none is queued for it.
+        let mut lost = slots.clone();
+        lost[2].address = String::new();
+        let mut fourth = host.join(&lost, &pb::Actor::default());
+        fourth.claimed.push(9);
+        drop(fourth);
+        assert!(!host.lock().contains_key(""));
     });
 }
 
