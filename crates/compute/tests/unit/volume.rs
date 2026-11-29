@@ -89,6 +89,32 @@ fn slots_map_to_the_owner_at_their_occurrence_in_the_cell() {
     assert!(matches!(missing, Err(Error::Unavailable(_))));
 }
 
+#[test]
+fn an_unreachable_cell_with_one_slot_is_placed_as_a_slot_that_fails() {
+    let (regions, three) = topology(&["a", "b", "c"]);
+    let id = ActorId::from_name(&regions, "eu", "ns", "x").unwrap();
+    let cells = bedrock_lib::actors::slots(&id, &three).unwrap();
+    let lost = cells[1];
+    let tables: BTreeMap<String, Arc<Table>> = cells
+        .iter()
+        .filter(|c| **c != lost)
+        .map(|c| ((*c).to_string(), table(c, &[&format!("{c}1")])))
+        .collect();
+    let slots = slot_nodes_without(&id, &three, &tables, Some(lost)).unwrap();
+    assert_eq!(slots[1].cell, lost);
+    assert!(slots[1].address.is_empty(), "nothing to dial");
+    assert_eq!(slots[0].address, format!("{0}1.{0}:7000", cells[0]));
+
+    // A cell holding two slots of a two-cell DC is never left out: the remaining slot is no quorum.
+    let (regions, two) = topology(&["a", "b"]);
+    let id = ActorId::from_name(&regions, "eu", "ns", "x").unwrap();
+    let cells = bedrock_lib::actors::slots(&id, &two).unwrap();
+    let other = cells[1];
+    let tables = BTreeMap::from([(other.to_string(), table(other, &[&format!("{other}1")]))]);
+    let missing = slot_nodes_without(&id, &two, &tables, Some(cells[0]));
+    assert!(matches!(missing, Err(Error::Unavailable(_))));
+}
+
 /// A state whose log holds entries 1 ..= `n` of `bytes` each at epoch 1, the first being the claim's no-op.
 fn state(n: u64, bytes: usize) -> State {
     let mut state = State {

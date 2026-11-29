@@ -1,8 +1,8 @@
 //! Actor IDs and placement (#109 / S-01, `docs/implementation-prototype/statefull/v2.md` §4).
 //!
 //! Gateway routing, Compute's actor host and the volume nodes must agree on where an actor lives without a directory
-//! lookup, so everything here is a pure function of the ID and Quicksilver's topology record, and every node computes the
-//! same answer from the same inputs.
+//! lookup. The placement functions compute the same answer from the same ID and Quicksilver topology record.
+//! [`cells`] shares the cached topology and sibling-volume route reads used by Compute and Volume.
 //! - [`ActorId`] is `{region}_{base32(128 bits)}`. A region the topology does not list is rejected.
 //! - [`Topology`] (`topology/region/{code}`) and [`ActorNamespace`] (`actor_ns/{id}`) are records in Quicksilver's
 //!   `infrastructure` namespace.
@@ -17,6 +17,8 @@ use tonic::Status;
 
 use crate::client::Client;
 use crate::replication::pb;
+
+pub mod cells;
 
 /// Where the records live.
 pub const SERVICE: &str = crate::datasets::capabilities::QUICKSILVER;

@@ -312,6 +312,42 @@ async fn servers_admit_only_authorized_callers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn sibling_volume_routes_admit_only_volume_and_compute_certificates() {
+    let ca = Ca::new();
+    let relay = tls(&ca, "relay", "c9", "r9").await;
+    let addr = serve(relay.clone(), hub("c9", Arc::new(peers(Some(relay))))).await;
+
+    for service in ["compute", "volume", "kv"] {
+        let caller = peers(Some(tls(&ca, service, "c1", "node").await));
+        let mut client =
+            pb::relay_client::RelayClient::new(caller.channel(&addr, Class::Control).unwrap());
+        for wanted in ["volume", "quicksilver"] {
+            let status = client
+                .routes(pb::RoutesRequest {
+                    service: wanted.into(),
+                })
+                .await
+                .unwrap_err();
+            // This relay has no control group: Unavailable proves the authenticated request passed the Routes
+            // authorization guard. The handler-level matrix checks the published target-cell table itself.
+            let expected = if wanted == "volume" && matches!(service, "compute" | "volume") {
+                Code::Unavailable
+            } else {
+                Code::PermissionDenied
+            };
+            assert_eq!(
+                status.code(),
+                expected,
+                "{service} requesting {wanted}: {status}"
+            );
+            if expected == Code::Unavailable {
+                assert_eq!(status.message(), "only a cell relay serves routes");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn upper_tier_siblings_may_sit_in_different_cells() {
     let ca = Ca::new();
     let relay = tls(&ca, "relay", "c1", "r1").await;

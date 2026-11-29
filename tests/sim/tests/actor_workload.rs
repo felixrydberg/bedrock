@@ -14,8 +14,8 @@
 //!   actors stay deleted, acknowledged alarms fire. Each has a deliberate bug that breaks it, and a seed replays its
 //!   trace. Heartbeats the volume nodes took are reported (`statefull/v2.md` §12 question 7).
 //!
-//! Losing a cell of a three-cell DC waits for sibling-cell placement in the binary (#148 / S-20b; user decision
-//! 2026-11-25). Run seeds with `BEDROCK_ACTOR_WORKLOAD_SEED=42` (or `=1,2,3`) and the documented simulation flags; each
+//! Losing a sibling slot cell of a three-cell DC is checked in `compute_binary.rs` (#148 / S-20b). Losing an actor's
+//! first cell needs the Gateway to skip an unreachable cell, which is a follow-up (user decision 2026-11-29). Run seeds with `BEDROCK_ACTOR_WORKLOAD_SEED=42` (or `=1,2,3`) and the documented simulation flags; each
 //! runs twice, each time in a fresh process.
 #![cfg(madsim)]
 
@@ -412,6 +412,7 @@ fn compute(ip: &'static str, shared: Arc<Shared>, bug: Option<Bug>) -> NodeHandl
                     &format!("/data/{}", compute_name(ip)),
                 ),
                 relays: addresses(&RELAYS),
+                sibling_relays: BTreeMap::new(),
             },
             Arc::new(RustExecutor::new([(Kind::D1, counter)])),
         )
