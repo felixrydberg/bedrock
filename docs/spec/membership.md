@@ -477,8 +477,9 @@ scales out, cancels a drain mid-handoff, scales in, drains below the replica cou
 keeps three owners holding its data and every handoff keeps a serving owner. After each step, data follows ownership.
 `tests/sim/tests/operations.rs` runs real Quicksilver owners with a reader using the shared client through a scale-out,
 three node drains, a cancel, a cell drain and a rolling restart. Each answer is checked against the writer's history,
-at no lower revision than the last one the reader saw. The drains leave the reader's table naming owners that reject the
-read, so it has to refresh. Replay with `BEDROCK_OPERATIONS_SEED`.
+at no lower revision than the last one the reader saw. A separate probe client fetches its routing table before the
+scale-out and reads again only once the three original owners have drained, so every owner its table names rejects the
+read and it has to fetch a newer table. Replay with `BEDROCK_OPERATIONS_SEED`.
 
 On 2026-10-31 in WSL Ubuntu, every check listed in [relays.md](relays.md#checks-and-load-measurement) passed:
 format, native and simulation clippy, native tests (176 shared-core unit tests) and simulation tests (129

@@ -308,8 +308,18 @@ fn placed(directory: &Directory, owners: &[String]) -> bool {
         })
 }
 
-/// Placement over `owners` that has not changed for 5 s.
-async fn settled(what: &str, owners: &[String]) -> Directory {
+/// Whether every node of `nodes` is a `ready` owner of some range.
+fn hold(directory: &Directory, nodes: &[String]) -> bool {
+    nodes.iter().all(|node| {
+        directory
+            .values()
+            .flatten()
+            .any(|o| o.node == *node && o.state == State::Ready)
+    })
+}
+
+/// Placement over `owners` that has not changed for 5 s, with every node of `holding` a `ready` owner somewhere.
+async fn settled(what: &str, owners: &[String], holding: &[String]) -> Directory {
     let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(180);
     let mut seen: Option<(Directory, tokio::time::Instant)> = None;
     loop {
@@ -317,11 +327,11 @@ async fn settled(what: &str, owners: &[String]) -> Directory {
         let current = directory().await.unwrap_or_default();
         assert!(
             now < deadline,
-            "{what}: placement over {owners:?} settled within 180 s; last {current:?}"
+            "{what}: placement over {owners:?} holding {holding:?} settled within 180 s; last {current:?}"
         );
         match &seen {
             Some((before, since)) if *before == current => {
-                if placed(&current, owners) && now >= *since {
+                if placed(&current, owners) && hold(&current, holding) && now >= *since {
                     return current;
                 }
             }
@@ -369,9 +379,10 @@ async fn drain_state(id: &str) -> Option<drain::State> {
     let request = pb::RoutesRequest {
         service: "quicksilver".into(),
     };
-    let reply = pb::relay_client::RelayClient::new(channel)
-        .routes(request)
+    let mut relay = pb::relay_client::RelayClient::new(channel);
+    let reply = tokio::time::timeout(Duration::from_secs(5), relay.routes(request))
         .await
+        .ok()?
         .ok()?
         .into_inner();
     let key = Drain::key(id).into_bytes();
@@ -447,12 +458,12 @@ async fn scenario() -> Vec<String> {
         .init(move || writer(writing.clone()))
         .build();
     let reading = (shared.clone(), Arc::new(client(&Admin::new())));
-    handle
+    let reader_node = handle
         .create_node()
         .name("reader")
         .ip("10.0.6.51".parse().unwrap())
-        .build()
-        .spawn(reader(reading.0, reading.1));
+        .build();
+    reader_node.spawn(reader(reading.0, reading.1));
     let operator = handle
         .create_node()
         .name("operator")
@@ -470,7 +481,7 @@ async fn scenario() -> Vec<String> {
         trace.push(format!("{} {event}", started.elapsed().as_millis()));
     };
     operator
-        .spawn(async move { settled("initial placement", &names(0..3)).await })
+        .spawn(async move { settled("initial placement", &names(0..3), &[]).await })
         .await
         .unwrap();
     step(&mut trace, "placed");
@@ -484,10 +495,11 @@ async fn scenario() -> Vec<String> {
         .unwrap();
     assert_eq!(stale_refreshes(&probe_admin), 0);
 
-    // Scale out to six owners. The reader keeps its table, which still names only the first three.
+    // Scale out to six owners, each new one ready on some range. The probe keeps its table, which still names only the
+    // first three.
     owners.extend((3..6).map(spawn_owner));
     operator
-        .spawn(async move { settled("scale out", &names(0..6)).await })
+        .spawn(async move { settled("scale out", &names(0..6), &names(3..6)).await })
         .await
         .unwrap();
     step(&mut trace, "scaled out");
@@ -499,7 +511,7 @@ async fn scenario() -> Vec<String> {
                 let id = name(i);
                 order(&id, Some(draining(Scope::Node(id.clone()), 2))).await;
             }
-            settled("node drains", &names(3..6)).await;
+            settled("node drains", &names(3..6), &[]).await;
             for i in 0..3 {
                 until_drain(&name(i), drain::State::Drained).await;
             }
@@ -531,13 +543,13 @@ async fn scenario() -> Vec<String> {
         "a read through a stale table did not refresh it"
     );
 
-    // Cancelling makes them eligible again.
+    // Cancelling makes them eligible again: each takes a range back.
     operator
         .spawn(async move {
             for i in 0..3 {
                 order(&name(i), None).await;
             }
-            settled("drains cancelled", &names(0..6)).await;
+            settled("drains cancelled", &names(0..6), &names(0..3)).await;
         })
         .await
         .unwrap();
@@ -546,7 +558,7 @@ async fn scenario() -> Vec<String> {
     // A cell drain moves nothing within the cell.
     operator
         .spawn(async move {
-            let before = settled("before the cell drain", &names(0..6)).await;
+            let before = settled("before the cell drain", &names(0..6), &[]).await;
             order(CELL, Some(draining(Scope::Cell(CELL.into()), 1))).await;
             until_drain(CELL, drain::State::Drained).await;
             sleep(GRACE).await;
@@ -562,16 +574,11 @@ async fn scenario() -> Vec<String> {
     step(&mut trace, "cell drain");
 
     // Rolling restart: each owner, each relay and the API, restarted within the grace period. The reader must get
-    // through after each restart.
+    // through within 30 s of each restart, before placement is waited for.
     for node in owners.iter().chain(&relays).chain([&api_node]) {
         handle.kill(node.id());
         sleep(Duration::from_secs(3)).await;
         handle.restart(node.id());
-        sleep(Duration::from_secs(5)).await;
-        operator
-            .spawn(async move { settled("rolling restart", &names(0..6)).await })
-            .await
-            .unwrap();
         let (before, deadline) = (
             shared.reads.load(Ordering::SeqCst),
             bedrock_lib::monotonic_now() + Duration::from_secs(30),
@@ -583,14 +590,26 @@ async fn scenario() -> Vec<String> {
             );
             sleep(Duration::from_millis(100)).await;
         }
+        operator
+            .spawn(async move { settled("rolling restart", &names(0..6), &[]).await })
+            .await
+            .unwrap();
     }
     step(&mut trace, "rolling restart");
 
     // Every acknowledged write is read back at the writer's head.
     shared.pause.store(true, Ordering::SeqCst);
+    let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(60);
     while !shared.paused.load(Ordering::SeqCst) {
+        assert!(
+            bedrock_lib::monotonic_now() < deadline,
+            "write {} not acknowledged within 60 s",
+            shared.writes.load(Ordering::SeqCst)
+        );
         sleep(Duration::from_millis(50)).await;
     }
+    // The reader stops too, so every answer it got is checked below.
+    handle.kill(reader_node.id());
     let head = shared.history.lock().unwrap().head(&stream());
     let checked = shared.clone();
     operator
@@ -619,6 +638,8 @@ async fn scenario() -> Vec<String> {
         .await
         .unwrap();
     shared.check();
+    let unexplained = shared.pending.lock().unwrap().len();
+    assert_eq!(unexplained, 0, "answers past the writer's head {head}");
     trace.push(format!(
         "{} writes, head {head}",
         shared.writes.load(Ordering::SeqCst)

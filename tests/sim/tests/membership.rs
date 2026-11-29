@@ -1565,6 +1565,13 @@ async fn operations() -> Vec<String> {
     )
     .await;
     mark(&mut trace, "placed", &q1);
+    let members = [
+        "holder-1", "holder-2", "holder-3", "holder-4", "holder-5", "holder-6",
+    ];
+    tokio::spawn(redundancy(
+        q1.clone(),
+        members.iter().map(|n| n.to_string()).collect(),
+    ));
 
     // Scale out: two members join and take ranges.
     let (n4, q4) = holder("holder-4", "10.0.4.24", "eu-1a", ordered(0));
@@ -1581,8 +1588,6 @@ async fn operations() -> Vec<String> {
     assert!(holds(&q1, "holder-4") && holds(&q1, "holder-5"));
     check_data("scale out", &model, &q1, &all).await;
     mark(&mut trace, "scaled out", &q1);
-    let members = five.iter().chain(&["holder-6"]).map(|n| n.to_string());
-    tokio::spawn(redundancy(q1.clone(), members.collect()));
 
     // A drain cancelled while one of its handoffs is in flight: the target is eligible again and no copy is left behind.
     order(
@@ -1591,25 +1596,34 @@ async fn operations() -> Vec<String> {
     )
     .await
     .unwrap();
+    // The ranges holder-1 is leaving. A leaving owner never turns `ready` again: it goes once the others are ready.
+    let leaving = |leaf: &Leaf| -> Vec<(u64, u64)> {
+        entries(&leaf.directory_of("cdn"))
+            .into_iter()
+            .filter(|(_, owners)| {
+                owners
+                    .iter()
+                    .any(|o| o.node == "holder-1" && o.state == State::Leaving)
+            })
+            .map(|(range, _)| range)
+            .collect()
+    };
     until("a drain handoff in flight", Duration::from_secs(60), || {
-        entries(&q1.directory_of("cdn")).iter().any(|(_, owners)| {
-            owners
-                .iter()
-                .any(|o| o.node == "holder-1" && o.state == State::Leaving)
-        })
+        !leaving(&q1).is_empty()
     })
     .await;
+    let moving = leaving(&q1);
     let cancelled = order("holder-1", None).await.unwrap();
-    // The cancel must land while the handoff is still in flight: the view at its revision still has an owner moving.
+    // The cancel must land while that handoff is still in flight: at its revision holder-1 is still leaving there.
     until("the cancel applied", Duration::from_secs(30), || {
         q1.revision.load(Ordering::Relaxed) >= cancelled
     })
     .await;
     assert!(
-        entries(&q1.directory_of("cdn"))
+        leaving(&q1)
             .iter()
-            .any(|(_, owners)| owners.iter().any(|o| o.state != State::Ready)),
-        "the drain's handoff finished before the cancel"
+            .any(|(start, _)| moving.iter().any(|range| within(*range, *start))),
+        "the drain's handoff of {moving:x?} finished before the cancel"
     );
     settled("drain cancelled mid-handoff", &q1, &five).await;
     assert!(

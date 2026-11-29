@@ -1001,9 +1001,16 @@ async fn supervisor(run: Arc<Run>) {
                 }));
                 return;
             }
-            run.record(format!("{} exited ({status}); restarting", node.name));
             sleep(Duration::from_secs(1)).await;
+            // A drain may have claimed or removed the node meanwhile. Holding `busy` while starting keeps it from doing
+            // so in between: it claims a node in `busy` before killing it and leaves `busy` only once it is `out`.
+            let busy = run.busy.lock().unwrap();
+            if busy.contains(&node.name) || run.out.lock().unwrap().contains(&node.name) {
+                continue;
+            }
+            run.record(format!("{} exited ({status}); restarting", node.name));
             run.cluster.start(node);
+            drop(busy);
         }
     }
 }
