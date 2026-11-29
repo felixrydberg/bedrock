@@ -268,6 +268,13 @@ algorithm. Actual leadership belongs to Raft. Relay partitions in this model are
 one per relay and node (`gone`), plus the node's real absence (`gap`). Nodes connect, disconnect, drain, leave
 gracefully and restart; relays crash, recover and change sides.
 
+`Write` lets the assigner write any owner set within the directory rules, so how many owners a range gets and how many
+ranges move at once are plans the model already admits. The per-service `replicas` and `max_moving` settings (#82 /
+B-34) therefore need no model change. Artifact availability is not part of this protocol either: a held-only
+`FetchRequest` reads only the asked holder's verified local copy, and `Sources::missing` only makes a reader skip
+that holder for that artifact for a second. Neither writes committed state, and a holder without the bytes answers
+`NOT_FOUND`, so the reader tries the next holder or S3.
+
 Invariants and properties:
 
 - `OnePublisher`: two relays never publish at once.
@@ -467,7 +474,7 @@ relay and checks a fresh subscriber, rejects minority writes and wrong peer loca
 scenario runs
 for seeds 1, 2 and 42, twice each, comparing traces. It also covers join, relay failover, restart within grace,
 drain, a cut-off node, a killed node, all relays down, and service and cell isolation. Its placement scenario
-starts four CDN members in one cell and one in another. Every node sees three ready owners per range in its own
+starts four CDN members in one cell and one in another. Every node sees two ready owners per range in its own
 cell, and a killed member's ranges move to the others only after the grace period. Unit tests cover
 `membership::place`, directory decoding, `placement::handoff` and the stale-view owner check. Replay one seed with
 `BEDROCK_MEMBERSHIP_SEED=42` and the simulation flags in [relays.md](relays.md#checks-and-load-measurement).
