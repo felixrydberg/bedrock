@@ -331,6 +331,11 @@ pub fn place(
             // A cell's first owners of a dataset no relay streams (`volume`) have nothing anywhere to copy, so they start
             // `ready` (#114 / S-06). Every later owner copies and reports.
             if directory.is_empty() && !pushed(dataset) {
+                // An ownerless initial write would consume this bootstrap before any node joins (#148 / S-20b).
+                // Like handoff.tla's Write guard, keep the initial empty view until the plan has an owner.
+                if entries.values().all(Vec::is_empty) {
+                    continue;
+                }
                 for owner in entries.values_mut().flatten() {
                     owner.state = State::Ready;
                 }

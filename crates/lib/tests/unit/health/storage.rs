@@ -373,3 +373,95 @@ fn merged_ranges_join_overlaps_and_the_end() {
     );
     assert_eq!(merged(vec![(5, 0), (7, 9), (1, 2)]), vec![(1, 2), (5, 0)]);
 }
+
+/// A memory engine whose quarantine listing reads as corrupt, as a damaged revision does.
+struct DamagedListing(MemoryEngine);
+
+struct DamagedListingSnapshot<'a>(Box<dyn Snapshot + 'a>);
+
+impl Snapshot for DamagedListingSnapshot<'_> {
+    fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+        self.0.get(key)
+    }
+    fn scan(&self, range: &KeyRange) -> StorageResult<Scan<'_>> {
+        self.0.scan(range)
+    }
+    fn revision(&self, name: &str) -> StorageResult<Option<u64>> {
+        self.0.revision(name)
+    }
+    fn revisions(&self) -> StorageResult<BTreeMap<String, u64>> {
+        self.0.revisions()
+    }
+    fn revisions_in(&self, _: &[crate::storage::Names]) -> StorageResult<BTreeMap<String, u64>> {
+        Err(StorageError::Corruption(ErrorContext {
+            engine: "test",
+            instance: "a".into(),
+            file: None,
+            partition: Some(format!("{LISTED}0000000000000000-0000000000000001")),
+            detail: "damaged revision".into(),
+        }))
+    }
+}
+
+impl StorageEngine for DamagedListing {
+    fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+        self.0.get(key)
+    }
+    fn scan(&self, range: &KeyRange) -> StorageResult<Scan<'_>> {
+        self.0.scan(range)
+    }
+    fn write(&self, batch: WriteBatch) -> StorageResult<()> {
+        self.0.write(batch)
+    }
+    fn revision(&self, name: &str) -> StorageResult<Option<u64>> {
+        self.0.revision(name)
+    }
+    fn snapshot(&self) -> StorageResult<Box<dyn Snapshot + '_>> {
+        Ok(Box::new(DamagedListingSnapshot(self.0.snapshot()?)))
+    }
+    fn restore(&self, from: &dyn Snapshot) -> StorageResult<()> {
+        self.0.restore(from)
+    }
+    fn stats(&self) -> StorageResult<StorageStats> {
+        self.0.stats()
+    }
+    fn disk_usage(&self) -> StorageResult<u64> {
+        self.0.disk_usage()
+    }
+    fn health(&self) -> StorageResult<()> {
+        self.0.health()
+    }
+    fn compact(&self, _range: &KeyRange) -> StorageResult<()> {
+        Ok(())
+    }
+}
+
+/// VOPR seed 163: a rebuild reading a damaged quarantine listing takes it for the whole instance. Reporting that read
+/// quarantined the rebuilding source again, so the restore that replaces the listing was refused on every attempt.
+#[test]
+fn a_damaged_quarantine_listing_does_not_stop_its_rebuild() {
+    let health = StorageHealth::new(&Admin::new());
+    let engine = health.wrap_replication(
+        "a",
+        ENGINE,
+        Arc::new(DamagedListing(MemoryEngine::new("a"))),
+    );
+    health.report(
+        "a",
+        ENGINE,
+        &StorageError::Corruption(ErrorContext {
+            engine: "test",
+            instance: "a".into(),
+            file: None,
+            partition: None,
+            detail: "damaged record".into(),
+        }),
+    );
+    assert!(health.rebuilding("a", ENGINE));
+
+    assert!(listed(engine.snapshot().unwrap().as_ref()).is_err());
+    assert_eq!(health.get("a", ENGINE).unwrap().state, State::Rebuilding);
+    let empty = MemoryEngine::new("empty");
+    engine.restore(&*empty.snapshot().unwrap()).unwrap();
+    assert!(health.recovered("a", ENGINE));
+}

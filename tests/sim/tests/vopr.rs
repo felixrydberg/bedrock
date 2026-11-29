@@ -163,6 +163,10 @@ const REGRESSIONS: &[(u64, &str)] = &[
     // health/scrub.rs (#103 / B-62): a damaged revision nothing read again stayed hidden after faults stopped. Traced.
     // `the_walk_reads_revisions_so_hidden_damage_there_quarantines`.
     (481, ALL),
+    // health/storage.rs (#148 / S-20b sweep): a rebuild's read of a damaged quarantine listing was reported, quarantining the
+    // rebuilding source again before the restore that replaces the listing, on every attempt. Traced.
+    // `a_damaged_quarantine_listing_does_not_stop_its_rebuild`.
+    (163, ALL),
 ];
 
 /// Seeds that never failed: a quick sample of every fault class.

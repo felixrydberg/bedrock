@@ -745,6 +745,21 @@ fn a_cells_first_volume_owners_start_ready_and_later_ones_populate() {
             .map(|owner| owner.state)
             .collect()
     };
+    // Reconciliation before any node joins must not publish an ownerless range and consume fresh bootstrap.
+    assert!(
+        place(
+            VOLUME,
+            &Members::new(),
+            &Directories::new(),
+            &Generations::new(),
+            0,
+            &siblings::Ready::new(),
+            &[],
+            1,
+            MAX_MOVING,
+        )
+        .is_empty()
+    );
     let actual = members(&[node("v1")]);
     let first = place(
         VOLUME,

@@ -7,6 +7,10 @@
 //! - The killed host leaves the cell's `compute` members, and once restarted rejoins them. While the actor is awake on
 //!   the other host, the rejoined host redirects to it and the Gateway reaches that one instance; after the actor
 //!   sleeps, the restarted host wakes it again from where it stopped.
+//! - #148 / S-20b: in a three-cell DC, every cell stores the committed counter, and after sleeping the actor wakes
+//!   from its persisted value through the Gateway. Then a sibling slot cell is lost whole: the holder keeps
+//!   committing, and when it dies too the other host, which never read the lost cell's table, takes over within a
+//!   lease plus a wake (#124 / S-16's cell-loss check).
 //!
 //! Replay one seed with `BEDROCK_COMPUTE_BINARY_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
@@ -26,7 +30,7 @@ use bedrock_gateway::GatewayConfig;
 use bedrock_lib::actors::{self, ActorId, Dc, Kind, Regions, Topology, topology_key};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::Client;
-use bedrock_lib::datasets::capabilities::COMPUTE;
+use bedrock_lib::datasets::capabilities::{COMPUTE, GATEWAY as GATEWAY_SERVICE, VOLUME};
 use bedrock_lib::node::{
     ApiConfig, Budget, Location, MembershipSettings, NodeConfig, RelayConfig, Role, ServiceConfig,
     Tier,
@@ -50,11 +54,19 @@ const API: &str = "10.0.9.1";
 const TOKEN: &str = "simulation-writer-token";
 const CELL: &str = "eu-1a";
 const DC: &str = "arn1";
+const CELLS: [&str; 3] = [CELL, "eu-1b", "eu-1c"];
+const CELL_RELAYS: [[&str; 3]; 3] = [
+    RELAYS,
+    ["10.0.10.11", "10.0.10.12", "10.0.10.13"],
+    ["10.0.11.11", "10.0.11.12", "10.0.11.13"],
+];
 const RELAYS: [&str; 3] = ["10.0.9.11", "10.0.9.12", "10.0.9.13"];
 const QUICKSILVERS: [&str; 2] = ["10.0.9.21", "10.0.9.22"];
 const VOLUMES: [&str; 3] = ["10.0.9.31", "10.0.9.32", "10.0.9.33"];
 const GATEWAY: &str = "10.0.9.41";
 const COMPUTES: [&str; 2] = ["10.0.9.51", "10.0.9.52"];
+/// After a cell loss an actor serves again within a slot lease (5 s) plus a wake (v2 §11, S-16).
+const AVAILABLE: Duration = Duration::from_secs(15);
 
 fn node(name: &str, ip: &str) -> NodeConfig {
     NodeConfig {
@@ -180,7 +192,7 @@ fn compute_name(ip: &str) -> String {
 }
 
 /// A `bedrock-compute` process running [`Counter`]; a restart starts its instance count again.
-fn compute(ip: &'static str) -> NodeHandle {
+fn compute(ip: &'static str, multicell: bool) -> NodeHandle {
     let name = compute_name(ip);
     spawn(&name.clone(), ip, move || {
         let (name, instances) = (name.clone(), Arc::new(AtomicU64::new(0)));
@@ -196,6 +208,7 @@ fn compute(ip: &'static str) -> NodeHandle {
             ComputeConfig {
                 node: node(&compute_name(ip), ip),
                 relays: addresses(&RELAYS),
+                sibling_relays: siblings(0, multicell),
             },
             Arc::new(RustExecutor::new([(Kind::D1, counter)])),
         )
@@ -228,11 +241,15 @@ async fn put(key: &[u8], value: Vec<u8>) -> Option<u64> {
 
 /// A client with no cached tables: one caches a table until it is told the table is stale.
 fn client() -> Client {
+    client_at(&RELAYS)
+}
+
+fn client_at(relays: &[&str]) -> Client {
     let admin = Admin::new();
     Client::new(
         &admin,
         Arc::new(Peers::new(&admin)),
-        addresses(&RELAYS),
+        addresses(relays),
         String::new(),
     )
 }
@@ -297,7 +314,40 @@ fn topology() -> Topology {
     }
 }
 
-async fn scenario() -> Vec<String> {
+fn siblings(local: usize, multicell: bool) -> BTreeMap<String, Vec<String>> {
+    if !multicell {
+        return BTreeMap::new();
+    }
+    CELLS
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != local)
+        .map(|(i, cell)| ((*cell).into(), addresses(&CELL_RELAYS[i])))
+        .collect()
+}
+
+/// The volume nodes, one per cell when `multicell`.
+fn volumes(multicell: bool) -> Vec<NodeHandle> {
+    let mut nodes = Vec::new();
+    for (i, ip) in VOLUMES.into_iter().enumerate() {
+        let name = format!("volume-{i}");
+        nodes.push(spawn(&name.clone(), ip, move || {
+            let cell = if multicell { i } else { 0 };
+            let mut config = service(&name, ip, &[]);
+            config.node.location.cell = CELLS[cell].into();
+            config.relays = addresses(&CELL_RELAYS[cell]);
+            bedrock_volume::run(VolumeConfig {
+                service: config,
+                s3: None,
+                sibling_relays: siblings(cell, multicell),
+                cache_mb: 64,
+            })
+        }));
+    }
+    nodes
+}
+
+async fn scenario(multicell: bool) -> Vec<String> {
     let handle = Handle::current();
     let disks = Arc::new(Disks::new(
         Arc::new(|_| None),
@@ -312,27 +362,53 @@ async fn scenario() -> Vec<String> {
         rpc: Box::new(|_| Box::pin(async { Ok(None) })),
     });
     spawn("api", API, || bedrock_api::run(api()));
-    for ip in RELAYS {
-        spawn(&format!("relay-{ip}"), ip, move || {
-            bedrock_relay::run(relay(ip))
-        });
+    // Each cell's relays and Quicksilver nodes, so a lost cell can be killed whole.
+    let mut cell_nodes: Vec<Vec<NodeHandle>> = (0..CELLS.len()).map(|_| Vec::new()).collect();
+    for (cell, relays) in CELL_RELAYS
+        .into_iter()
+        .enumerate()
+        .take(if multicell { 3 } else { 1 })
+    {
+        for ip in relays {
+            let node = spawn(&format!("relay-{ip}"), ip, move || {
+                let mut config = relay(ip);
+                config.node.location.cell = CELLS[cell].into();
+                config.replay_peers = addresses(
+                    &CELL_RELAYS[cell]
+                        .into_iter()
+                        .filter(|p| *p != ip)
+                        .collect::<Vec<_>>(),
+                );
+                let membership = config.membership.as_mut().unwrap();
+                membership.voter_ids = CELL_RELAYS[cell]
+                    .iter()
+                    .map(|peer| (format!("{peer}:7000"), (*peer).into()))
+                    .collect();
+                membership
+                    .replicas
+                    .insert(VOLUME.into(), if multicell { 1 } else { 3 });
+                bedrock_relay::run(config)
+            });
+            cell_nodes[cell].push(node);
+        }
+        let quicksilvers = match cell {
+            0 => QUICKSILVERS,
+            1 => ["10.0.10.21", "10.0.10.22"],
+            _ => ["10.0.11.21", "10.0.11.22"],
+        };
+        for ip in quicksilvers {
+            let name = format!("qs-{ip}");
+            let node = spawn(&name.clone(), ip, move || {
+                let mut config = service(&name, ip, &["quicksilver"]);
+                config.node.location.cell = CELLS[cell].into();
+                config.relays = addresses(&CELL_RELAYS[cell]);
+                bedrock_quicksilver::run(config)
+            });
+            cell_nodes[cell].push(node);
+        }
     }
-    for (i, ip) in QUICKSILVERS.into_iter().enumerate() {
-        let name = format!("qs-{i}");
-        spawn(&name.clone(), ip, move || {
-            bedrock_quicksilver::run(service(&name, ip, &["quicksilver"]))
-        });
-    }
-    for (i, ip) in VOLUMES.into_iter().enumerate() {
-        let name = format!("volume-{i}");
-        spawn(&name.clone(), ip, move || {
-            bedrock_volume::run(VolumeConfig {
-                service: service(&name, ip, &[]),
-                s3: None,
-                sibling_relays: BTreeMap::new(),
-                cache_mb: 64,
-            })
-        });
+    if !multicell {
+        volumes(false);
     }
     spawn("gw", GATEWAY, || {
         bedrock_gateway::run(GatewayConfig {
@@ -344,12 +420,23 @@ async fn scenario() -> Vec<String> {
     });
     let hosts: BTreeMap<String, NodeHandle> = COMPUTES
         .into_iter()
-        .map(|ip| (compute_name(ip), compute(ip)))
+        .map(|ip| (compute_name(ip), compute(ip, multicell)))
         .collect();
 
-    let topology = topology();
+    let mut topology = topology();
+    if multicell {
+        topology.dcs[0].cells = CELLS.into_iter().map(str::to_owned).collect();
+    }
     let regions: Regions = BTreeMap::from([("eu".to_owned(), topology.clone())]);
-    let id = ActorId::from_name(&regions, "eu", "ns", "counter").unwrap();
+    // Only cell A hosts Compute and a Gateway in this focused fixture; keep the actor's first slot there.
+    let id = if multicell {
+        (0..)
+            .map(|n| ActorId::from_name(&regions, "eu", "ns", &format!("counter-{n}")).unwrap())
+            .find(|id| actors::cells_of(id, &topology).unwrap()[0] == CELL)
+            .unwrap()
+    } else {
+        ActorId::from_name(&regions, "eu", "ns", "counter").unwrap()
+    };
     let members: Vec<rpb::Member> = COMPUTES
         .iter()
         .map(|ip| rpb::Member {
@@ -397,6 +484,48 @@ async fn scenario() -> Vec<String> {
             trace.push(format!("members {joined:?}"));
 
             let client = client();
+            if multicell {
+                // Start the first event only after routing and topology are usable, but before any
+                // volume has joined. Its failure must come from Compute's empty placement view.
+                until("Gateway joins", Duration::from_secs(120), || async {
+                    client_at(&RELAYS)
+                        .routes(GATEWAY_SERVICE, None)
+                        .await
+                        .ok()
+                        .filter(|table| !table.members.is_empty())
+                })
+                .await;
+                until("readable topology", Duration::from_secs(120), || async {
+                    Topology::read(&client_at(&RELAYS), "eu", revision)
+                        .await
+                        .ok()
+                })
+                .await;
+                let failed =
+                    bedrock_compute::bindings::call(&client, actor.clone(), b"incr".to_vec())
+                        .await
+                        .expect_err("no event can run without volume owners");
+                assert_eq!(failed.code(), tonic::Code::Unavailable);
+                assert!(failed.message().contains("range owner"), "{failed}");
+                trace.push("empty placement refused before handler execution".into());
+                for (cell, node) in volumes(true).into_iter().enumerate() {
+                    cell_nodes[cell].push(node);
+                }
+                let hash = ActorId::hash_of(&actor.id).unwrap();
+                for relays in CELL_RELAYS {
+                    until("volume owner ready", Duration::from_secs(240), || async {
+                        let table = client_at(&relays).routes(VOLUME, None).await.ok()?;
+                        let owners =
+                            bedrock_lib::placement::owners(table.directories.get(VOLUME)?, hash);
+                        (!owners.is_empty()
+                            && owners
+                                .iter()
+                                .all(|owner| owner.state == bedrock_lib::placement::State::Ready))
+                        .then_some(())
+                    })
+                    .await;
+                }
+            }
             let call = || async {
                 let reply =
                     bedrock_compute::bindings::call(&client, actor.clone(), b"incr".to_vec())
@@ -406,11 +535,99 @@ async fn scenario() -> Vec<String> {
             };
 
             // A request wakes the actor on the wake host; the next reaches the same instance.
-            let first = until("first call", Duration::from_secs(240), call).await;
+            let first = if multicell {
+                call()
+                    .await
+                    .expect("the next caller refreshes the empty placement")
+            } else {
+                until("first call", Duration::from_secs(240), call).await
+            };
             assert_eq!(first, format!("{wake}#1 1"));
             let second = call().await.expect("the awake actor serves");
             assert_eq!(second, format!("{wake}#1 2"), "the same instance");
             trace.extend([first, second]);
+
+            if multicell {
+                // Each cell has exactly one volume owner: checking its stored value rules out a local-only quorum.
+                let slots = actors::slots(&id, &topology).unwrap();
+                assert_eq!(
+                    slots
+                        .into_iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len(),
+                    3
+                );
+                for (cell, ip) in CELLS.into_iter().zip(VOLUMES) {
+                    until(
+                        "every cell stores the committed counter",
+                        Duration::from_secs(30),
+                        || {
+                            let actor = actor.clone();
+                            async move {
+                                let mut volume = pb::volume_client::VolumeClient::connect(format!(
+                                    "http://{ip}:7000"
+                                ))
+                                .await
+                                .ok()?;
+                                let read = volume
+                                    .read(pb::ReadRequest {
+                                        actor: Some(actor),
+                                        keys: vec![b"n".to_vec()],
+                                        min_seq: 0,
+                                    })
+                                    .await
+                                    .ok()?
+                                    .into_inner();
+                                (read.answer?.refused == pb::Refusal::None as i32
+                                    && read.values.first()?.value.as_deref()
+                                        == Some(2u64.to_be_bytes().as_slice()))
+                                .then_some(())
+                            }
+                        },
+                    )
+                    .await;
+                    trace.push(format!("{cell} committed 2"));
+                }
+                // Sleep discards the handler's counter; recover it without replaying either earlier event.
+                sleep(IDLE + Duration::from_secs(3)).await;
+                let third = call().await.expect("wake from sibling-cell slots");
+                assert_eq!(third, format!("{wake}#2 3"));
+                let fourth = call().await.expect("the same recovered instance serves");
+                assert_eq!(fourth, format!("{wake}#2 4"));
+                trace.extend([third, fourth]);
+
+                // #124 / S-16, deferred here: a sibling slot cell is lost whole (relays, Quicksilver, volume). The
+                // holder keeps committing on the two other slots.
+                let lost = slots[2];
+                assert_ne!(lost, CELL);
+                let lost_index = CELLS.iter().position(|c| *c == lost).unwrap();
+                for node in &cell_nodes[lost_index] {
+                    Handle::current().kill(node.id());
+                }
+                let lost_at = bedrock_lib::monotonic_now();
+                let fifth = until("served without the lost cell", AVAILABLE, call).await;
+                // `until` checks its deadline only between attempts; a slow attempt that succeeds must still be in time.
+                assert!(bedrock_lib::monotonic_now() - lost_at <= AVAILABLE);
+                assert_eq!(fifth, format!("{wake}#2 5"), "no lost or repeated commit");
+                trace.push(format!("lost {lost}, {fifth}"));
+
+                // The holder dies too. The other host has never read the lost cell's table, yet claims the actor
+                // from the two live slots within the lease plus a wake.
+                Handle::current().kill(hosts[&wake].id());
+                let killed = bedrock_lib::monotonic_now();
+                let taken = until("the other host takes over", AVAILABLE, call).await;
+                assert!(bedrock_lib::monotonic_now() - killed <= AVAILABLE);
+                assert_eq!(
+                    taken,
+                    format!("{other}#1 6"),
+                    "one writer: no gap, no repeat"
+                );
+                trace.push(format!(
+                    "{taken} after {:?}",
+                    bedrock_lib::monotonic_now() - killed
+                ));
+                return trace;
+            }
 
             // The holder dies: once its lease lapses the other host serves the next value.
             Handle::current().kill(hosts[&wake].id());
@@ -513,12 +730,12 @@ async fn scenario() -> Vec<String> {
 }
 
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
-fn run(seed: u64) -> Vec<String> {
+fn run(seed: u64, multicell: bool) -> Vec<String> {
     std::thread::spawn(move || {
         let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
         // A stalled scenario fails with its seed instead of hanging.
         runtime.set_time_limit(Duration::from_secs(900));
-        runtime.block_on(Box::pin(scenario()))
+        runtime.block_on(Box::pin(scenario(multicell)))
     })
     .join()
     .unwrap_or_else(|failure| {
@@ -538,8 +755,17 @@ fn seeds() -> Vec<u64> {
 #[test]
 fn the_compute_binary_serves_one_instance_across_a_kill_and_a_rejoin_and_seeds_replay() {
     for seed in seeds() {
-        let first = run(seed);
-        assert_eq!(first, run(seed), "seed {seed} changed its trace");
+        let first = run(seed, false);
+        assert_eq!(first, run(seed, false), "seed {seed} changed its trace");
         println!("compute binary seed {seed}: {first:?}");
+    }
+}
+
+#[test]
+fn the_compute_binary_commits_in_three_cells_and_recovers_after_sleep_and_seeds_replay() {
+    for seed in seeds() {
+        let first = run(seed, true);
+        assert_eq!(first, run(seed, true), "seed {seed} changed its trace");
+        println!("three-cell compute binary seed {seed}: {first:?}");
     }
 }

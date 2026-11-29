@@ -4,7 +4,7 @@
 //!
 //! [`run`] is the `bedrock-compute` binary (#147 / S-20): it joins its cell relay as a `compute` member with no datasets,
 //! so the cell's Gateways route actor events to it, and serves `Actors` on the internal mTLS listener. It places an
-//! actor's slots from its own cell's `volume` table only; sibling cells' tables come with #148 / S-20b. The sandbox is
+//! actor's slots through the shared lookup of its DC's `volume` tables (#148 / S-20b). The sandbox is
 //! S-10.
 
 pub mod actors;
@@ -13,13 +13,13 @@ pub mod builtin;
 pub mod runtime;
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bedrock_lib::actors::{ActorId, SLOTS, Topology};
+use bedrock_lib::actors::{SLOTS, cells::Cells};
 use bedrock_lib::client::Client;
-use bedrock_lib::datasets::capabilities::{COMPUTE, VOLUME};
+use bedrock_lib::datasets::capabilities::COMPUTE;
 use bedrock_lib::membership;
 use bedrock_lib::node::{self, ConfigError, NodeConfig};
 use bedrock_lib::replication::pb as rpb;
@@ -37,6 +37,9 @@ pub struct ComputeConfig {
     pub node: NodeConfig,
     /// This cell's relays, tried in order.
     pub relays: Vec<String>,
+    /// Relays of the other cells in this DC, as on Volume hosts.
+    #[serde(default)]
+    pub sibling_relays: BTreeMap<String, Vec<String>>,
 }
 
 impl AsRef<NodeConfig> for ComputeConfig {
@@ -45,45 +48,76 @@ impl AsRef<NodeConfig> for ComputeConfig {
     }
 }
 
-/// Places an actor's slots through the region's topology record and this cell's `volume` routes. A slot in a sibling
-/// cell fails closed in [`volume::slot_nodes`] until #148 / S-20b.
-// ponytail: every wake reads the topology from Quicksilver and asks for a newer `volume` table, which in steady state asks
-// each cell relay in turn (and counts a "stale" refresh); cache both with S-20b's shared lookup if wake latency matters.
-struct OwnCell {
-    client: Arc<Client>,
-    cell: String,
-    /// The last `volume` table revision placed from: each wake asks for a newer one, so a handoff or a directory that
-    /// was empty at boot is never placed from twice.
-    seen: Mutex<Option<u64>>,
+#[async_trait]
+impl Placement for Cells {
+    async fn slots(&self, actor: &pb::Actor) -> Result<([Slot; SLOTS], u64), Error> {
+        let (id, topology) = self.placed(actor, 0).await.map_err(placement_error)?;
+        let cells = bedrock_lib::actors::slots(&id, &topology).map_err(volume::Error::Placement)?;
+        let (mut tables, mut lost) = (BTreeMap::new(), None);
+        for cell in cells {
+            if tables.contains_key(cell) || lost == Some(cell) {
+                continue;
+            }
+            match self.routes(cell).await {
+                Ok(table) => {
+                    tables.insert(cell.to_owned(), table);
+                }
+                // One unreachable cell costs its slot, not the actor (`statefull/v2.md` §7).
+                Err(status) if lost.is_none() && unreachable(&status) => {
+                    tracing::debug!(%status, %cell, "placing without an unreachable slot cell");
+                    lost = Some(cell);
+                }
+                Err(status) => return Err(placement_error(status)),
+            }
+        }
+        let slots = match volume::slot_nodes_without(&id, &topology, &tables, lost) {
+            Ok(slots) => slots,
+            Err(error) => {
+                self.refresh_routes();
+                return Err(error.into());
+            }
+        };
+        Ok((slots, topology.version))
+    }
+
+    fn failed(&self, actor: &pb::Actor, version: u64, error: &volume::Error) {
+        match error {
+            volume::Error::StaleVersion => {
+                if let Some((region, _)) = actor.id.rsplit_once('_') {
+                    self.stale_topology(region, version);
+                }
+                self.refresh_routes();
+            }
+            volume::Error::Unavailable(_) | volume::Error::Fenced(..) => self.refresh_routes(),
+            volume::Error::Rpc(status)
+                if matches!(
+                    status.code(),
+                    tonic::Code::Unavailable
+                        | tonic::Code::DeadlineExceeded
+                        | tonic::Code::FailedPrecondition
+                ) =>
+            {
+                self.refresh_routes()
+            }
+            _ => {}
+        }
+    }
 }
 
-#[async_trait]
-impl Placement for OwnCell {
-    async fn slots(&self, actor: &pb::Actor) -> Result<([Slot; SLOTS], u64), Error> {
-        let unavailable = |e: String| Error::Volume(volume::Error::Unavailable(e));
-        let region = actor
-            .id
-            .rsplit_once('_')
-            .map(|(region, _)| region)
-            .ok_or_else(|| Error::Unsupported("an actor ID names its region".into()))?;
-        let (topology, _) = Topology::read(&self.client, region, 0)
-            .await
-            .map_err(|e| unavailable(format!("topology of {region}: {e}")))?;
-        let regions = BTreeMap::from([(region.to_owned(), topology.clone())]);
-        let id = ActorId::parse(&regions, &actor.id)
-            .map_err(|e| Error::Unsupported(format!("actor ID: {e}")))?;
-        let seen = *self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        let table = self
-            .client
-            .routes(VOLUME, seen)
-            .await
-            .map_err(|e| unavailable(format!("volume routes: {}", e.message())))?;
-        *self.seen.lock().unwrap_or_else(PoisonError::into_inner) = Some(table.revision);
-        let tables = BTreeMap::from([(self.cell.clone(), table)]);
-        Ok((
-            volume::slot_nodes(&id, &topology, &tables)?,
-            topology.version,
-        ))
+fn unreachable(status: &tonic::Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
+    )
+}
+
+fn placement_error(status: tonic::Status) -> Error {
+    if status.code() == tonic::Code::InvalidArgument {
+        Error::Unsupported(status.message().to_owned())
+    } else if unreachable(&status) {
+        volume::Error::Unavailable(format!("placement: {}", status.message())).into()
+    } else {
+        volume::Error::Rpc(status).into()
     }
 }
 
@@ -120,23 +154,23 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
     let admin = node::start_admin(node).await?;
     let tls = bedrock_lib::transport::tls::start(node, COMPUTE, &admin).await?;
     let peers = Arc::new(bedrock_lib::transport::Peers::new(&admin).with_tls(tls.clone()));
-    let client = Arc::new(Client::new(
-        &admin,
-        peers.clone(),
-        config.relays.clone(),
-        node.location.failure_domain.clone(),
-    ));
+    let siblings = config.sibling_relays.keys().cloned().collect();
+    let client = Arc::new(
+        Client::new(
+            &admin,
+            peers.clone(),
+            config.relays.clone(),
+            node.location.failure_domain.clone(),
+        )
+        .with_siblings(config.sibling_relays),
+    );
     let directory = Arc::new(bedrock_lib::kv::DirectoryView::new(client.clone()));
     // Volume slots accept a holder only as the node its certificate names.
     let holder = pb::Holder {
         cell: cell.clone(),
         host: node.node_id.clone(),
     };
-    let placement = OwnCell {
-        client: client.clone(),
-        cell: cell.clone(),
-        seen: Mutex::default(),
-    };
+    let placement = Cells::new(client.clone(), &node.location, siblings);
     let host = ActorHost::new(
         &admin,
         cell,

@@ -2457,16 +2457,20 @@ impl pb::relay_server::Relay for Hub {
         request: Request<pb::RoutesRequest>,
     ) -> Result<Response<pb::RoutesReply>, Status> {
         if let Some(caller) = Caller::of(&request) {
-            // Volume routes also serve sibling cells' volume nodes, which reach an actor's slots directly (§10
-            // decision 15). The certificate names no DC; sibling relay addresses are configured per DC.
+            // Volume routes also serve sibling cells' volume and compute nodes, which reach an actor's slots
+            // directly (§10 decision 15, #148 / S-20b). The certificate names no DC; sibling relay addresses are
+            // configured per DC.
             // Upper-tier Gateways resolve any cell's Gateways the same way (#89 / B-57).
             let wanted = request.get_ref().service.as_str();
-            let across = [
-                crate::datasets::capabilities::VOLUME,
-                crate::datasets::capabilities::GATEWAY,
-            ]
-            .contains(&wanted)
-                && caller.service == wanted;
+            let across = match wanted {
+                crate::datasets::capabilities::VOLUME => [
+                    crate::datasets::capabilities::VOLUME,
+                    crate::datasets::capabilities::COMPUTE,
+                ]
+                .contains(&caller.service.as_str()),
+                crate::datasets::capabilities::GATEWAY => caller.service == wanted,
+                _ => false,
+            };
             let cell = (!across).then(|| self.cell());
             caller.require(&crate::membership::SERVICES, cell)?;
         }

@@ -21,8 +21,7 @@
 //!   storage call before its commit, and drops an instance whose commit failed (`super::storage`, #115 / S-07), so a
 //!   pending write that is later lost never leaves the host (user decision 2026-11-15).
 //! - **Placement.** [`slot_nodes`] maps an actor to its slots' nodes through each slot cell's `volume` routing table.
-//!   The `bedrock-compute` binary passes its own cell's table (#147 / S-20); sibling cells' tables through
-//!   `Relay.Routes` are #148 / S-20b.
+//!   The `bedrock-compute` binary uses the shared topology and sibling-cell route lookup (#148 / S-20b).
 //!
 //! Topology transitions (joint majorities of two slot sets) are not here yet: a writer uses one slot set and carries its
 //! topology version (user decision 2026-11-15).
@@ -131,6 +130,19 @@ pub fn slot_nodes(
     topology: &Topology,
     tables: &BTreeMap<String, Arc<Table>>,
 ) -> Result<[Slot; SLOTS], Error> {
+    slot_nodes_without(id, topology, tables, None)
+}
+
+/// [`slot_nodes`], with the slot of `lost`, a cell whose table could not be fetched, left unreachable: every call to it
+/// fails, so a claim and its commits need the other two slots (`statefull/v2.md` §7, #148 / S-20b). A cell holding two
+/// slots (a DC of fewer than three cells) is never left out: without it no quorum remains.
+// ponytail: the writer keeps this slot unreachable until the actor sleeps, even after the cell returns.
+pub fn slot_nodes_without(
+    id: &ActorId,
+    topology: &Topology,
+    tables: &BTreeMap<String, Arc<Table>>,
+    lost: Option<&str>,
+) -> Result<[Slot; SLOTS], Error> {
     let cells = actors::slots(id, topology).map_err(Error::Placement)?;
     let hash = ActorId::hash_of(&id.to_string()).map_err(Error::Placement)?;
     let mut nodes = Vec::with_capacity(SLOTS);
@@ -138,6 +150,19 @@ pub fn slot_nodes(
         let n = cells[..k].iter().filter(|c| *c == cell).count();
         let missing =
             |what: &str| Error::Unavailable(format!("cell {cell} has no {what} for slot {k}"));
+        if lost == Some(*cell) && cells.iter().filter(|c| *c == cell).count() == 1 {
+            nodes.push(Slot {
+                cell: (*cell).to_owned(),
+                address: String::new(),
+                identity: tls::Identity {
+                    service: VOLUME.into(),
+                    cell: (*cell).to_owned(),
+                    node_id: String::new(),
+                    host: String::new(),
+                },
+            });
+            continue;
+        }
         let table = tables.get(*cell).ok_or_else(|| missing("volume table"))?;
         let owner = table
             .directories
@@ -554,7 +579,8 @@ struct Joined {
 impl Drop for Joined {
     fn drop(&mut self) {
         let mut nodes = self.host.lock();
-        for slot in &self.slots {
+        // An unreachable slot's placeholder (no address) can never record an ending; queued, it would never leave.
+        for slot in self.slots.iter().filter(|s| !s.address.is_empty()) {
             let node = Host::node(&mut nodes, slot);
             for &epoch in &self.claimed {
                 node.ended.push(pb::Ended {
