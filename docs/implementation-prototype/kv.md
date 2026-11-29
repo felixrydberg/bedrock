@@ -448,7 +448,8 @@ cell-a relays  cell-b relays   L1/L2
 
 ## 10. Regional Relays
 
-Regional relays serve both Quicksilver and KV.
+Regional relays replicate the pushed datasets, Quicksilver and CDN. Customer KV uses them only for membership:
+`bedrock-kv` subscribes to no dataset, so none of the replication, subscription or cache-miss duties below apply to it.
 
 Responsibilities:
 
