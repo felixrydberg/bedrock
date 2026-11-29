@@ -304,15 +304,11 @@ dependencies = [
  "foyer",
  "madsim-tokio",
  "madsim-tonic",
- "madsim-tonic-build",
  "object_store",
- "prost",
- "protoc-bin-vendored",
  "serde",
  "sha2",
  "tempfile",
  "tokio-stream",
- "tonic-prost",
  "tracing",
 ]
 

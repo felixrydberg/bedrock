@@ -1,19 +1,19 @@
-//! Reads served by L2 range owners (#56 / B-25): the `Reads` service the shared client calls
-//! ([`bedrock_lib::client`]). A node answers only for ranges it serves in its own placement view, and only when its
-//! applied revision of the range reaches the caller's minimum, so a stale caller is turned away instead of served old
-//! data. The value and the revision come from one engine snapshot.
+//! Reads served by L2 range owners (#56 / B-25) of Quicksilver and of the CDN's path rows (#83 / B-35): the `Reads`
+//! service the shared client calls ([`crate::client`]). A node answers only for ranges it serves in its own placement
+//! view, and only when its applied revision of the range reaches the caller's minimum, so a stale caller is turned away
+//! instead of served old data. The value and the revision come from one engine snapshot.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use bedrock_lib::client::{LIST_BYTES, LIST_LIMIT};
-use bedrock_lib::membership;
-use bedrock_lib::placement::{self, Directory};
-use bedrock_lib::relays::client::applied_ranges;
-use bedrock_lib::relays::ranges::Range;
-use bedrock_lib::replication::pb;
-use bedrock_lib::storage::{Snapshot, StorageEngine, l2_key, l2_span};
-use bedrock_lib::transport::Caller;
+use crate::client::{LIST_BYTES, LIST_LIMIT};
+use crate::membership;
+use crate::placement::{self, Directory};
+use crate::relays::client::applied_ranges;
+use crate::relays::ranges::Range;
+use crate::replication::pb;
+use crate::storage::{Snapshot, StorageEngine, l2_key, l2_span};
+use crate::transport::Caller;
 use prost::Message;
 use tonic::{Request, Response, Status};
 
@@ -201,10 +201,10 @@ impl View<'_> {
     }
 }
 
-fn unavailable(error: bedrock_lib::storage::StorageError) -> Status {
+fn unavailable(error: crate::storage::StorageError) -> Status {
     Status::unavailable(error.to_string())
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/operations.rs"]
+#[path = "../tests/unit/reads.rs"]
 mod tests;
