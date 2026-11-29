@@ -27,22 +27,26 @@ Losing an actor's first cell is not covered: the Gateway does not yet skip an un
 | --- | --- |
 | `cargo fmt --all -- --check` | Passed. |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Passed. |
-| `cargo test --workspace` | Passed: 789 tests, 7 ignored. |
+| `cargo test --workspace` | Passed: 790 tests, 7 ignored. |
 | madsim `compute_binary` | Both tests passed: one-cell kill/rejoin and three-cell commit, sleep and cell loss, seeds 1 and 2, each replayed. |
 | madsim `actor_workload` | Passed, including every check under its deliberate bug. |
 | madsim `volume_cell`, `volume_cold`, `volume_client`, `volume_repair`, `actor_host` | Passed. |
-| Whole `bedrock-sim` suite (madsim) | Passed: 149 tests, `actor_routing` included. |
+| Whole `bedrock-sim` suite (madsim) | Passed: 150 tests, `actor_routing` included. |
 | `compute_binary` seeds 3–30, each replayed | Passed. Takeover after the cell loss took 5.36–5.48 s on every seed. |
 | `scripts/vopr.sh quick` | Passed: 6 tests. |
-| `scripts/vopr.sh sweep 500 1` | 499 passed. Seed 163 failed `RedundancyRestored`: `cdn-2` is still unhealthy for `cdn`, see below. |
-| `scripts/vopr.sh replay 1 42` | Passed: identical results in two processes. |
+| `scripts/vopr.sh sweep 500 1` | Passed: 500 seeds, 40,962 simulated seconds. Before the seed-163 fix, seed 163 failed `RedundancyRestored`, see below. |
+| `scripts/vopr.sh replay 1 42 163` | Passed: identical results in two processes. |
 
 Seed 163 (60 s, all faults) fails on this branch and passes on a clean copy of `efe3592`, with a different trace. Its
 last fault, at 54.1 s, corrupts `cdn-2`'s own quarantine record (`health:quarantined:…`), and `cdn-2` is still
 unhealthy at the end of the 60 s run. This change touches no CDN or health code. Its relays now skip the ownerless
 initial `volume` directory write, which the VOPR cluster (no volume members) made before. With only that skip reverted,
 seed 163 passes with main's exact trace (`6668670985da2255`), so the skip is what shifts the schedule. The failure
-itself is in the CDN quarantine path (B-62), which this change does not touch. It is fixed in the next commit.
+itself was in the CDN quarantine path (B-62). A rebuild read the damaged listing, took it for the whole instance, and
+reported the read as a new failure, which quarantined the rebuilding source again before the whole restore that replaces
+the listing, on every attempt. Reads of the quarantine record are now gated but not reported
+(`a_damaged_quarantine_listing_does_not_stop_its_rebuild`, which fails without the fix), and seed 163 is in
+`REGRESSIONS`. With the fix it takes another path, so the test is the lasting proof.
 
 No TLA+ model changed. `cells.tla` does not model which service may read another cell's table, and the ownerless-write
 skip only narrows the writes `handoff.tla`'s `Write` allows. No model, config, invariant or deliberate bug was touched.
