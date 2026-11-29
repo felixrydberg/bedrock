@@ -16,6 +16,7 @@ use tokio::sync::Notify;
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 #[path = "support/websockets.rs"]
+#[allow(dead_code)] // Shared fixture controls are exercised by sibling contract tests.
 mod support;
 use support::{Fixture, actor};
 
@@ -275,37 +276,24 @@ async fn scenario() -> Vec<String> {
     };
     let fixture = Fixture::new(Arc::new(ExecutorAdapter(backend.clone())), limits).await;
     let first_address = fixture.gateways[0].address.clone();
-    let opening = tokio::spawn(async move { connect(&first_address).await });
-    backend.entered.notified().await;
-    assert!(
-        !opening.is_finished(),
-        "HTTP 101 preceded the Open handler/output gate"
-    );
+    let mut opening = tokio::spawn(async move { connect(&first_address).await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::select! {
+            biased;
+            _ = &mut opening => panic!("upgrade completed before the blocked Open handler entered"),
+            () = backend.entered.notified() => {},
+        }
+    })
+    .await
+    .expect("neither Open handler entry nor upgrade completion occurred");
     backend.resume.notify_one();
-    let mut a = opening.await.unwrap();
+    let mut a = tokio::time::timeout(Duration::from_secs(3), opening)
+        .await
+        .expect("upgrade did not finish after the Open gate was released")
+        .unwrap();
     let first_id = backend.opened.lock().unwrap()[0].clone();
-    // An independent volume-log oracle: at least two fsynced slots hold the roster value at acceptance.
-    let target = bedrock_volume::store::Actor::new(&actor()).unwrap();
-    let copies = fixture
-        .stores
-        .iter()
-        .filter(|store| {
-            let (answer, _, _) = store.read(&target, &[], 0).unwrap();
-            let slot = answer.slot.unwrap();
-            let Some(holder) = slot.holder.as_ref() else {
-                return false;
-            };
-            let (_, entries, _) = store.log(&target, holder, slot.epoch, 1, 128).unwrap();
-            entries
-                .iter()
-                .flat_map(|entry| &entry.changes)
-                .filter_map(|change| change.value.as_deref())
-                .filter_map(|bytes| pb::SocketConnection::decode(bytes).ok())
-                .any(|reference| reference.id == first_id)
-        })
-        .count();
     assert!(
-        copies >= 2,
+        fixture.durability.copies_before_first_upgrade(&first_id) >= 2,
         "HTTP 101 preceded a quorum's durable connection reference"
     );
     let mut b = connect(&fixture.gateways[1].address).await;
@@ -432,8 +420,8 @@ async fn scenario() -> Vec<String> {
         .await
         .expect("slow socket remained open");
     assert!(
-        !matches!(ended, Some(Ok(Message::Text(_)))),
-        "overflow leaked queued slow frames"
+        matches!(ended, None | Some(Err(_)) | Some(Ok(Message::Close(_)))),
+        "overflow did not terminate the slow socket"
     );
     invoke(&fixture, 1, b"healthy").await.unwrap();
     receive(&mut a, "healthy").await;
@@ -558,49 +546,82 @@ async fn in_flight_input_budget() {
         2,
         "cancelled socket reservation leaked or replayed"
     );
+    // The acknowledgement above settles the first dispatch. This next 48-byte
+    // reservation cannot fit if the earlier 48/32-byte reservations leaked;
+    // unlike the tiny "ok" exchange, it tests the actual remaining budget.
+    backend.hold_message.store(true, Ordering::SeqCst);
+    held.send(Message::Binary(vec![b'P'; 48].into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::select! {
+            biased;
+            terminal = held.next() => panic!("settled queue reservation was not released: {terminal:?}"),
+            () = backend.entered.notified() => {},
+        }
+    }).await.expect("follow-up budget probe neither entered the handler nor terminated");
+    backend.resume.notify_one();
+    set(&mut held, "ok").await;
+    assert_eq!(backend.messages.load(Ordering::SeqCst), 4);
 }
 
 async fn stalled_owner_does_not_block_other_gateways() {
-    let backend = Arc::new(Backend::default());
-    let limits = Limits {
-        callback_concurrency: 2,
-        callback_ms: 1000,
-        ..Limits::default()
-    };
-    let fixture = Fixture::new_with_gateways(Arc::new(ExecutorAdapter(backend)), limits, 3).await;
-    let _slow = connect(&fixture.gateways[0].address).await;
-    let mut fast = connect(&fixture.gateways[1].address).await;
-    let mut later = connect(&fixture.gateways[2].address).await;
-    // Owners are visited in Gateway name order: slow first, fast second, later third.
-    // Lookup stays real and responsive; only the first owner's Apply has no result.
-    fixture.gateways[0]
-        .endpoint
-        .stall_apply
-        .store(true, Ordering::SeqCst);
-    let holder = fixture.hosts[0].clone();
-    let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(1);
-    let broadcast = tokio::spawn(async move {
-        holder
-            .acquire(&actor())
-            .await
-            .unwrap()
-            .invoke(b"isolated".to_vec())
-            .await
-    });
-    tokio::time::timeout(
-        deadline.saturating_duration_since(bedrock_lib::monotonic_now()),
-        async {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let backend = Arc::new(Backend::default());
+        let limits = Limits {
+            callback_concurrency: 2,
+            callback_ms: 1000,
+            ..Limits::default()
+        };
+        let fixture =
+            Fixture::new_with_gateways(Arc::new(ExecutorAdapter(backend)), limits, 3).await;
+        let _slow = connect(&fixture.gateways[0].address).await;
+        let mut fast = connect(&fixture.gateways[1].address).await;
+        let mut later = connect(&fixture.gateways[2].address).await;
+        // Owners are visited in Gateway name order: slow first, fast second, later third.
+        // Lookup stays real and responsive; only the first owner's Apply has no result.
+        fixture.gateways[0]
+            .endpoint
+            .stall_apply
+            .store(true, Ordering::SeqCst);
+        let holder = fixture.hosts[0].clone();
+        let mut broadcast = tokio::spawn(async move {
+            holder
+                .acquire(&actor())
+                .await
+                .unwrap()
+                .invoke(b"isolated".to_vec())
+                .await
+        });
+        tokio::select! {
+            biased;
+            _ = &mut broadcast => panic!("broadcast completed before the stalled Apply began"),
+            () = fixture.gateways[0].endpoint.apply_started.notified() => {},
+        }
+        // Lookup/acquisition time is covered by the outer deadline, not this delivery budget.
+        tokio::time::timeout(Duration::from_millis(200), async {
             receive(&mut fast, "isolated").await;
             receive(&mut later, "isolated").await;
-        },
-    )
+        })
+        .await
+        .expect("a stalled first owner blocked a later healthy Gateway past the callback deadline");
+        assert!(
+            fixture.gateways[0]
+                .endpoint
+                .apply_active
+                .load(Ordering::SeqCst)
+                > 0
+                && !broadcast.is_finished(),
+            "healthy deliveries waited for the stalled owner's timeout"
+        );
+        tokio::time::timeout(Duration::from_secs(2), broadcast)
+            .await
+            .expect("broadcast did not finish within its callback budget plus completion margin")
+            .unwrap()
+            .unwrap();
+    })
     .await
-    .expect("a stalled first owner blocked a later healthy Gateway past the callback deadline");
-    assert!(
-        !broadcast.is_finished(),
-        "healthy deliveries waited for the stalled owner's timeout"
-    );
-    broadcast.await.unwrap().unwrap();
+    .expect("stalled-owner scenario exceeded its setup/overall deadline");
 }
 
 #[cfg(not(madsim))]

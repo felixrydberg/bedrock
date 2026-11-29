@@ -24,6 +24,10 @@ rm -rf "$work" && mkdir -p "$work"
 # catches mistakes in the model itself. handoff's single point cannot split a range, so membership checks
 # DirectoryCoverage.
 BUGS='
+websocket_transport close-before-drain InputBeforeClose
+websocket_transport release-inflight BytesRemainCharged
+websocket_transport release-closing-bytes BytesRemainCharged
+websocket_transport release-closing-slot PhysicalSlotsCharged
 websockets accept-before-commit AcceptedRecorded
 websockets forget-roster RecoveredRoster
 websockets keep-attachment AttachmentLifetime
@@ -270,7 +274,7 @@ bug() {
     fi
 }
 
-models="websockets websockets-local alarms relays cells follows merge materialized kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty cell volume-base volume-handoff volume-wipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small"
+models="websocket_transport websockets websockets-local alarms relays cells follows merge materialized kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty cell volume-base volume-handoff volume-wipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small"
 case "${1:-}" in
     bugs) ;;
     "") for model in $models; do pass "$model"; done ;;

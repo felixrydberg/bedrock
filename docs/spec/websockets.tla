@@ -3,6 +3,8 @@ EXTENDS Naturals, Sequences, FiniteSets
 \* #123 / S-15. Quorum commits, recovery and single-serving-holder leases
 \* compose with volume.tla. Epoch is the existing actor Writer.epoch, not a
 \* membership epoch. An emitted callback may arrive after its holder stops.
+\* Emit is actual transport handoff, not preparing an RPC future; unsent work
+\* is cancelled on stop. websocket_transport.tla refines physical cleanup/drain.
 CONSTANTS Gateways, Connections, Events, MaxEpoch, Capacity, Bug
 Owner(c) == IF c = "c2" THEN "g2" ELSE "g1"
 Birth(c) == IF c = "c3" THEN 1 ELSE 0
@@ -29,6 +31,8 @@ Accept(c) == /\ c \in s.live /\ c \notin s.accepted /\ c \notin s.retired
              /\ (c \in s.roster \/ Bug = "accept-before-commit")
              /\ s' = [s EXCEPT !.accepted = @ \cup {c}]
 \* A delivered close retires the ID. A lost close retains the candidate.
+\* Graceful accepted input has drained before this final logical cleanup;
+\* callback visibility and retained physical reservations are refined separately.
 Close(c, lost) == /\ c \in s.live /\ s.scope = 0
                  /\ (lost \/ s.actor = "serving")
                  /\ s' = [s EXCEPT !.live = @ \ {c}, !.accepted = @ \ {c},

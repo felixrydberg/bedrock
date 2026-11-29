@@ -479,6 +479,20 @@ impl Awake {
             .is_some_and(Storage::serving)
     }
 
+    pub(crate) async fn wait_stopped(&self, storage: &Storage) {
+        let stopped = self.stopped.notified();
+        tokio::pin!(stopped);
+        stopped.as_mut().enable();
+        if !self.serving() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = stopped => {},
+            () = storage.wait_stopped() => {},
+        }
+    }
+
     fn touch(&self) {
         *self.last.lock().unwrap_or_else(PoisonError::into_inner) = bedrock_lib::monotonic_now();
     }
@@ -561,16 +575,17 @@ impl Awake {
                                         })?;
                                     self.socket_event.store(number, Ordering::Relaxed);
                                     let socket_event = matches!(event, Event::Socket(_));
-                                    let serving = || self.serving();
                                     let mut context = Context::new(
                                         &self.actor,
                                         &storage,
                                         self.sockets.as_deref(),
                                         number,
-                                        &serving,
+                                        self,
                                     );
-                                    context.prepare(&event).await?;
-                                    let result = instance.event(event, &mut context).await;
+                                    let result = match context.prepare(&event).await {
+                                        Ok(()) => instance.event(event, &mut context).await,
+                                        Err(error) => Err(error),
+                                    };
                                     context.finish(result, socket_event).await
                                 };
                                 if cancellable {

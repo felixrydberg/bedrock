@@ -6,6 +6,11 @@ use tonic::Status;
 use crate::datasets::capabilities::GATEWAY;
 use crate::volume as pb;
 
+pub const MAX_ROSTER: usize = 4096;
+pub const SNAPSHOT_BYTES: usize = crate::kv::MAX_MESSAGE_BYTES / 2;
+// A 32-byte ID plus protobuf fields and the repeated-message envelope.
+pub const SNAPSHOT_OVERHEAD: usize = 48;
+
 /// Resource limits shared by the Gateway transport and the actor's event scope.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
@@ -65,10 +70,11 @@ impl Limits {
             || self.queue_messages > tokio::sync::Semaphore::MAX_PERMITS
             || self.frame_bytes > self.effect_bytes
             || self.attachment_bytes > self.effect_bytes
+            || self.attachment_bytes > SNAPSHOT_BYTES - SNAPSHOT_OVERHEAD
             || self.effect_bytes > crate::kv::MAX_MESSAGE_BYTES / 2
             || self.queue_bytes > self.total_queue_bytes
             || self.total_queue_bytes > u32::MAX as usize
-            || self.roster > 4096
+            || self.roster > MAX_ROSTER
             || self.effects > 4096
             || self.callback_concurrency > 16
         {

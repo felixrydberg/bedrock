@@ -34,6 +34,11 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
+    fn budget(&self, owners: usize) -> Duration {
+        Duration::from_millis(self.limits.callback_ms)
+            / owners.div_ceil(self.limits.callback_concurrency).max(1) as u32
+    }
+
     pub fn new(admin: &Admin, client: Arc<Client>, limits: Limits) -> Result<Self, Status> {
         limits.validate()?;
         let results = Family::default();
@@ -87,7 +92,7 @@ pub struct Context<'a> {
     effects: Vec<pb::SocketEffect>,
     bytes: usize,
     event: u64,
-    serving: &'a (dyn Fn() -> bool + Send + Sync),
+    authority: &'a super::host::Awake,
 }
 
 fn key(id: &str) -> Vec<u8> {
@@ -104,13 +109,28 @@ fn failure(detail: impl Into<String>) -> Error {
     Error::Handler(detail.into())
 }
 
+fn decode(value: pb::Value) -> Result<Option<pb::SocketConnection>, Error> {
+    let Some(bytes) = value.value else {
+        return Ok(None);
+    };
+    let corrupt =
+        |detail: String| Error::Volume(super::volume::Error::Rpc(Status::data_loss(detail)));
+    let reference = pb::SocketConnection::decode(bytes.as_slice())
+        .map_err(|error| corrupt(format!("socket roster: {error}")))?;
+    websockets::connection(&reference).map_err(|error| corrupt(error.to_string()))?;
+    if key(&reference.id) != value.key {
+        return Err(corrupt("invalid socket roster key".into()));
+    }
+    Ok(Some(reference))
+}
+
 impl<'a> Context<'a> {
     pub(crate) fn new(
         actor: &'a pb::Actor,
         storage: &'a Storage,
         settings: Option<&'a Settings>,
         event: u64,
-        serving: &'a (dyn Fn() -> bool + Send + Sync),
+        authority: &'a super::host::Awake,
     ) -> Self {
         Self {
             actor,
@@ -123,7 +143,7 @@ impl<'a> Context<'a> {
             effects: Vec::new(),
             bytes: 0,
             event,
-            serving,
+            authority,
         }
     }
 
@@ -136,7 +156,9 @@ impl<'a> Context<'a> {
         if self.references.is_some() {
             return Ok(());
         }
-        let limit = self.settings()?.limits.roster;
+        self.settings()?;
+        // Configuration limits new registrations; existing rosters remain readable after a lower cap.
+        let limit = websockets::MAX_ROSTER;
         let mut references = BTreeMap::new();
         let mut start = PREFIX.to_vec();
         'pages: loop {
@@ -158,26 +180,15 @@ impl<'a> Context<'a> {
                 }
                 start = value.key.clone();
                 start.push(0);
-                let bytes = value
-                    .value
+                let reference = decode(value)?
                     .ok_or_else(|| failure("socket roster scan returned a tombstone"))?;
-                let reference = pb::SocketConnection::decode(bytes.as_slice()).map_err(|e| {
-                    Error::Volume(super::volume::Error::Rpc(Status::data_loss(format!(
-                        "socket roster: {e}"
-                    ))))
-                })?;
-                websockets::connection(&reference).map_err(|e| {
-                    Error::Volume(super::volume::Error::Rpc(Status::data_loss(e.message())))
-                })?;
-                if key(&reference.id) != value.key
-                    || references.insert(reference.id.clone(), reference).is_some()
-                {
+                if references.insert(reference.id.clone(), reference).is_some() {
                     return Err(Error::Volume(super::volume::Error::Rpc(Status::data_loss(
                         "invalid socket roster key",
                     ))));
                 }
                 if references.len() > limit {
-                    return Err(failure("socket roster exceeds configured cap"));
+                    return Err(failure("socket roster exceeds supported bound"));
                 }
             }
             if !more {
@@ -193,37 +204,66 @@ impl<'a> Context<'a> {
             return Ok(());
         };
         websockets::event(event, &self.settings()?.limits).map_err(|e| failure(e.to_string()))?;
-        self.load().await?;
         let reference = event.connection.as_ref().expect("validated connection");
-        let references = self.references.as_mut().expect("loaded roster");
-        match pb::socket_event::Kind::try_from(event.kind).expect("validated kind") {
+        let kind = pb::socket_event::Kind::try_from(event.kind).expect("validated kind");
+        if matches!(
+            kind,
+            pb::socket_event::Kind::Close | pb::socket_event::Kind::Error
+        ) {
+            let id_key = key(&reference.id);
+            let mut values = self.storage.get(vec![id_key.clone()]).await?;
+            if values.len() != 1 || values[0].key != id_key {
+                return Err(Error::Volume(super::volume::Error::Rpc(Status::data_loss(
+                    "invalid socket roster read",
+                ))));
+            }
+            if let Some(saved) = decode(values.remove(0))?
+                && &saved != reference
+            {
+                return Err(failure("connection owner does not match its roster"));
+            }
+            self.retiring.insert(reference.id.clone());
+            return Ok(());
+        }
+        self.load().await?;
+        match kind {
             pb::socket_event::Kind::Open => {
-                if references.contains_key(&reference.id) {
+                if self
+                    .references
+                    .as_ref()
+                    .unwrap()
+                    .contains_key(&reference.id)
+                {
                     return Err(failure("connection is already registered"));
                 }
-                if references.len() >= self.settings.expect("configured").limits.roster {
+                let limit = self.settings()?.limits.roster;
+                if self.references.as_ref().unwrap().len() >= limit {
+                    self.connections().await?;
+                    let retiring = &self.retiring;
+                    self.references
+                        .as_mut()
+                        .unwrap()
+                        .retain(|id, _| !retiring.contains(id));
+                    self.snapshots = None;
+                }
+                if self.references.as_ref().unwrap().len() >= limit {
                     return Err(failure("actor connection limit"));
                 }
                 self.opening = Some(reference.clone());
-                references.insert(reference.id.clone(), reference.clone());
+                self.references
+                    .as_mut()
+                    .unwrap()
+                    .insert(reference.id.clone(), reference.clone());
             }
-            kind => {
-                match references.get(&reference.id) {
-                    Some(saved) if saved != reference => {
-                        return Err(failure("connection owner does not match its roster"));
-                    }
-                    None if kind == pb::socket_event::Kind::Message => {
-                        return Err(failure("connection was retired"));
-                    }
-                    _ => {}
+            kind => match self.references.as_ref().unwrap().get(&reference.id) {
+                Some(saved) if saved != reference => {
+                    return Err(failure("connection owner does not match its roster"));
                 }
-                if matches!(
-                    kind,
-                    pb::socket_event::Kind::Close | pb::socket_event::Kind::Error
-                ) {
-                    self.retiring.insert(reference.id.clone());
+                None if kind == pb::socket_event::Kind::Message => {
+                    return Err(failure("connection was retired"));
                 }
-            }
+                _ => {}
+            },
         }
         Ok(())
     }
@@ -249,42 +289,55 @@ impl<'a> Context<'a> {
         let actor = self.actor;
         let client = &settings.client;
         let max_attachment = settings.limits.attachment_bytes;
+        let budget = settings.budget(groups.len());
+        let page_len = (websockets::SNAPSHOT_BYTES
+            / (max_attachment + websockets::SNAPSHOT_OVERHEAD))
+            .min(settings.limits.roster);
         let mut pending = stream::iter(groups.into_values().map(|(member, refs)| async move {
-            let request = pb::SocketLookup {
-                actor: Some(actor.clone()),
-                ids: refs.iter().map(|r| r.id.clone()).collect(),
-            };
-            let expired = bedrock_lib::monotonic_now() >= deadline;
-            let call: futures_util::future::BoxFuture<'_, Result<pb::SocketSnapshots, Status>> =
-                Box::pin(client.call_member(&member, |channel| async move {
-                    pb::sockets_client::SocketsClient::new(channel)
-                        .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
-                        .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
-                        .lookup(request)
-                        .await
-                }));
-            let result = if expired {
-                None
-            } else {
-                Some(
-                    tokio::time::timeout(
-                        deadline.saturating_duration_since(bedrock_lib::monotonic_now()),
-                        call,
-                    )
-                    .await,
+            let owner_deadline = deadline.min(bedrock_lib::monotonic_now() + budget);
+            let mut snapshots: Vec<_> = refs
+                .into_iter()
+                .map(|reference| Connection {
+                    reference,
+                    outcome: pb::SocketOutcome::Unavailable,
+                    attachment: Vec::new(),
+                })
+                .collect();
+            for page in snapshots.chunks_mut(page_len) {
+                if bedrock_lib::monotonic_now() >= owner_deadline {
+                    break;
+                }
+                let request = pb::SocketLookup {
+                    actor: Some(actor.clone()),
+                    ids: page
+                        .iter()
+                        .map(|connection| connection.reference.id.clone())
+                        .collect(),
+                };
+                let call: futures_util::future::BoxFuture<'_, Result<pb::SocketSnapshots, Status>> =
+                    Box::pin(client.call_member(&member, |channel| async move {
+                        pb::sockets_client::SocketsClient::new(channel)
+                            .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
+                            .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
+                            .lookup(request)
+                            .await
+                    }));
+                let Ok(Ok(answer)) = tokio::time::timeout(
+                    owner_deadline.saturating_duration_since(bedrock_lib::monotonic_now()),
+                    call,
                 )
-            };
-            let answer = match result {
-                Some(Ok(Ok(answer))) => Some(answer),
-                _ => None,
-            };
-            let mut received: BTreeMap<String, pb::SocketSnapshot> = answer
-                .map(|a| a.sockets.into_iter().map(|s| (s.id.clone(), s)).collect())
-                .unwrap_or_default();
-            refs.into_iter()
-                .map(|reference| {
-                    let snapshot = received.remove(&reference.id);
-                    let (outcome, attachment) = match snapshot {
+                .await
+                else {
+                    break;
+                };
+                let mut received: BTreeMap<_, _> = answer
+                    .sockets
+                    .into_iter()
+                    .map(|s| (s.id.clone(), s))
+                    .collect();
+                for connection in page {
+                    let snapshot = received.remove(&connection.reference.id);
+                    (connection.outcome, connection.attachment) = match snapshot {
                         Some(s)
                             if s.outcome == pb::SocketOutcome::Accepted as i32
                                 && s.attachment.len() <= max_attachment =>
@@ -299,13 +352,9 @@ impl<'a> Context<'a> {
                         }
                         _ => (pb::SocketOutcome::Unavailable, Vec::new()),
                     };
-                    Connection {
-                        reference,
-                        outcome,
-                        attachment,
-                    }
-                })
-                .collect::<Vec<_>>()
+                }
+            }
+            snapshots
         }))
         // An unavailable first owner must not prevent later healthy owners from starting.
         .buffer_unordered(settings.limits.callback_concurrency);
@@ -385,7 +434,7 @@ impl<'a> Context<'a> {
         result: Result<Vec<u8>, Error>,
         socket_event: bool,
     ) -> Result<Vec<u8>, Error> {
-        if !(self.serving)() {
+        if !self.authority.serving() {
             return Err(super::volume::Error::Fenced(
                 "the host stopped the actor before socket roster commit".into(),
             )
@@ -421,7 +470,7 @@ impl<'a> Context<'a> {
             self.storage.commit(changes).await?;
         }
         let payload = result?;
-        if !(self.serving)() {
+        if !self.authority.serving() {
             return Err(super::volume::Error::Fenced(
                 "the host stopped the actor before socket output".into(),
             )
@@ -459,10 +508,12 @@ impl<'a> Context<'a> {
         let actor = self.actor;
         let epoch = self.storage.epoch();
         let event = self.event;
-        let serving = self.serving;
+        let authority = self.authority;
+        let storage = self.storage;
+        let budget = settings.budget(groups.len());
         let mut pending = stream::iter(groups.into_values().map(|(member, effects)| async move {
             let ids: BTreeSet<_> = effects.iter().map(|effect| effect.id.clone()).collect();
-            if !serving() || bedrock_lib::monotonic_now() >= deadline {
+            if !authority.serving() || bedrock_lib::monotonic_now() >= deadline {
                 return pb::SocketReport {
                     results: ids
                         .into_iter()
@@ -481,21 +532,29 @@ impl<'a> Context<'a> {
                 event,
                 effects,
             };
+            let owner_deadline = deadline.min(bedrock_lib::monotonic_now() + budget);
             let call: futures_util::future::BoxFuture<'_, Result<pb::SocketReport, Status>> =
                 Box::pin(settings.client.call_member(&member, |channel| async move {
+                    if !authority.serving() {
+                        return Err(Status::aborted("holder stopped before Apply"));
+                    }
                     pb::sockets_client::SocketsClient::new(channel)
                         .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
                         .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
                         .apply(request)
                         .await
                 }));
-            let result = tokio::time::timeout(
-                deadline.saturating_duration_since(bedrock_lib::monotonic_now()),
-                call,
-            )
-            .await;
+            // Cancel transport readiness and the one-shot RPC together; an emitted packet cannot be recalled.
+            let result = tokio::select! {
+                biased;
+                () = authority.wait_stopped(storage) => Err(Status::aborted("holder stopped during Apply; outcome unknown")),
+                result = tokio::time::timeout(
+                    owner_deadline.saturating_duration_since(bedrock_lib::monotonic_now()),
+                    call,
+                ) => result.unwrap_or_else(|_| Err(Status::deadline_exceeded("Gateway callback deadline; outcome unknown"))),
+            };
             match result {
-                Ok(Ok(report)) => {
+                Ok(report) => {
                     let mut results: BTreeMap<_, _> = report
                         .results
                         .into_iter()
@@ -514,11 +573,8 @@ impl<'a> Context<'a> {
                             .collect(),
                     }
                 }
-                other => {
-                    let detail = match other {
-                        Ok(Err(status)) => format!("{}: {}", status.code(), status.message()),
-                        _ => "Gateway callback deadline; outcome unknown".into(),
-                    };
+                Err(status) => {
+                    let detail = format!("{}: {}", status.code(), status.message());
                     pb::SocketReport {
                         results: ids
                             .into_iter()

@@ -53,6 +53,9 @@ The model stages at most one abstract frame per `(event, socket)`. The runtime
 can batch multiple sends, attachment changes and close effects under one event
 tuple; transport tests must check within-batch ordering, overflow and outcomes.
 The queue bound models per-socket messages, not byte/global memory accounting.
+The separate [transport refinement](websocket_transport.md) checks graceful
+input drain and retention of physical connection slots and byte reservations
+through cleanup, without changing the lifecycle model's bounds.
 
 The invariants have deliberate negative controls registered in `scripts/tlc.sh`:
 
@@ -113,6 +116,22 @@ Gateway owner contracts live under `crates/gateway/tests/unit/`. Connection
 enumeration reports unavailable owners and lazily prunes certified missing IDs;
 it does not infer permanent loss from an expired RPC deadline.
 
+Lookup pages account for the configured maximum attachment size and reply
+overhead under the existing 128 MiB snapshot bound. Successful pages remain
+usable if a later page fails. Lookup and Apply divide the total callback budget
+among owner waves, so a stalled first owner cannot consume every later owner's
+time. An Apply is attempted once; serving loss cancels pending transport/RPC
+work, while an already handed-off packet remains an unknown outcome.
+
+The configured roster cap limits new registrations. Admission at capacity first
+reconciles confirmed missing connections; unavailable references still count.
+Existing rosters remain readable after lowering the cap, and Close/Error reads
+and validates its individual reference directly. Peer Close drains accepted
+input in order before actor Close. Overflow hides a connection immediately but
+retains its physical slot and outstanding byte charges until owner cleanup.
+Automatic Pong replies bypass the application queue, and valid control frames
+remain allowed when the application message limit is below 125 bytes.
+
 ## Runtime validation (2026-11-27)
 
 Validation includes the merged S-16 / #124 changes at main commit
@@ -150,3 +169,42 @@ Cleanup removed this task's `~/bedrock-123-db1e`,
 `~/bedrock-123-baseline-target` directories (about 49 GiB), plus temporary
 archives, validation helpers and TLC state files. Validation logs and the
 shared sccache were retained. No Docker artifacts or VHDX compaction were involved.
+
+## Review validation (2026-11-28–29)
+
+The review fixes were validated on the same S-16 baseline above, without merging
+later main changes. No dependencies were added. The duplicate large-roster
+finding is handled by Compute's bounded Lookup paging; the Gateway's existing
+reply limit remains enforced.
+
+| Check | Result |
+| --- | --- |
+| Formatting; normal and madsim workspace/all-target Clippy with `-D warnings` | Passed |
+| Normal `cargo test --workspace` | 789 passed, 7 ignored |
+| Focused native Gateway and WebSocket contracts | 7 Gateway tests and 11 service contracts passed |
+| Focused madsim WebSocket, actor-host and alarm contracts; shared limits | 13 service contracts and 2 limit tests passed |
+| WebSocket seeds 1–500 | Every seed passed and matched its second run |
+| Independent-process replay | Seeds 1, 42 and 500 matched fingerprints `34a8b2d171b51d6d`, `a872872d29d1e470` and `32f3ce926535692d` |
+| New callback contracts under scheduling seeds 42 and 500 | All six passed for each seed |
+| Runtime negative controls | Restoring the pre-fix runtime caused all 12 targeted regressions to fail; isolated Apply-budget and early-upgrade mutations also failed their intended assertions |
+| Transport model | Full new bounds: 2,068 distinct states, depth 23; all 4 deliberate bugs caught |
+| Lifecycle model | Separate diagnostic: 69,546 distinct states, depth 27; all 16 full-bounds deliberate bugs caught |
+
+The negative-control runs compiled successfully, and each changed source file
+was restored byte for byte before repeating the positive native checks. The
+HTTP upgrade observer records successful replicated roster writes before the
+101 response is handed to HTTP, rather than inspecting only final storage.
+The large-attachment test crosses the real 128 MiB reply boundary, and the
+coalesced Text/Close test uses one actual transport write.
+
+All builds and tests used one Cargo job, one test thread and one-CPU WSL
+affinity; TLC used one worker and a 2 GiB heap. The full lifecycle baseline was
+not rerun, and its committed bounds, invariants and negative controls were not
+weakened. The full madsim workspace suite was not repeated; its historical
+blockers are recorded above. The opt-in S3 crash suite and nightly history
+remain unrun.
+
+Cleanup removed `~/bedrock-123-review-db1e` and
+`~/bedrock-123-review-db1e-madsim` (about 39 GiB), plus generated validation
+helpers, negative-control configs and TLC state directories. Logs and shared
+sccache were retained. No Docker artifacts or VHDX compaction were involved.

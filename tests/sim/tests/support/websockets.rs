@@ -1,5 +1,5 @@
 //! Real volume, actor, callback and HTTP transports; only control-plane hints are fixed.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,6 +15,9 @@ use bedrock_lib::admin::Admin;
 use bedrock_lib::client::{Client, Location};
 use bedrock_lib::placement::{Owner, State};
 use bedrock_lib::replication::pb as rp;
+use bedrock_lib::storage::{
+    KeyRange, Scan, Snapshot, StorageEngine, StorageResult, StorageStats, WriteBatch, WriteOp,
+};
 use bedrock_lib::transport::{Peers, tls};
 use bedrock_lib::volume as pb;
 use bedrock_lib::websockets::Limits;
@@ -22,7 +25,89 @@ use bedrock_volume::serve::Service;
 use bedrock_volume::store::Store;
 use hyper_util::rt::TokioIo;
 use prost::Message;
+use tokio::sync::Notify;
 use tonic::{Request, Response, Status, Streaming};
+
+#[derive(Default)]
+struct DurabilityState {
+    durable: BTreeMap<String, BTreeSet<u16>>,
+    upgrades: Vec<BTreeMap<String, BTreeSet<u16>>>,
+}
+/// Snapshots the real durable-write ledger before an HTTP 101 is handed to hyper.
+#[derive(Default)]
+pub struct Durability(Mutex<DurabilityState>);
+impl Durability {
+    fn written(&self, slot: u16, ids: Vec<String>) {
+        let mut state = self.0.lock().unwrap();
+        for id in ids {
+            state.durable.entry(id).or_default().insert(slot);
+        }
+    }
+    fn response_ready(&self) {
+        let mut state = self.0.lock().unwrap();
+        let durable = state.durable.clone();
+        state.upgrades.push(durable);
+    }
+    pub fn copies_before_first_upgrade(&self, id: &str) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .upgrades
+            .first()
+            .and_then(|snapshot| snapshot.get(id))
+            .map_or(0, BTreeSet::len)
+    }
+}
+/// Observes successful adapter writes, before Store can acknowledge them. It never fabricates durability.
+struct ObservedEngine {
+    inner: Arc<dyn StorageEngine>,
+    slot: u16,
+    observer: Arc<Durability>,
+}
+impl StorageEngine for ObservedEngine {
+    fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+        self.inner.get(key)
+    }
+    fn scan(&self, range: &KeyRange) -> StorageResult<Scan<'_>> {
+        self.inner.scan(range)
+    }
+    fn write(&self, batch: WriteBatch) -> StorageResult<()> {
+        let ids = batch
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                WriteOp::Put { value, .. } => pb::Entry::decode(value.as_slice()).ok(),
+                _ => None,
+            })
+            .flat_map(|entry| entry.changes)
+            .filter_map(|change| change.value)
+            .filter_map(|value| pb::SocketConnection::decode(value.as_slice()).ok())
+            .filter(|connection| bedrock_lib::websockets::connection(connection).is_ok())
+            .map(|connection| connection.id)
+            .collect();
+        self.inner.write(batch)?;
+        self.observer.written(self.slot, ids);
+        Ok(())
+    }
+    fn revision(&self, name: &str) -> StorageResult<Option<u64>> {
+        self.inner.revision(name)
+    }
+    fn snapshot(&self) -> StorageResult<Box<dyn Snapshot + '_>> {
+        self.inner.snapshot()
+    }
+    fn restore(&self, from: &dyn Snapshot) -> StorageResult<()> {
+        self.inner.restore(from)
+    }
+    fn stats(&self) -> StorageResult<StorageStats> {
+        self.inner.stats()
+    }
+    fn disk_usage(&self) -> StorageResult<u64> {
+        self.inner.disk_usage()
+    }
+    fn health(&self) -> StorageResult<()> {
+        self.inner.health()
+    }
+}
 
 pub fn actor() -> pb::Actor {
     pb::Actor {
@@ -178,6 +263,18 @@ pub struct OwnerEndpoint {
     pub current: Mutex<Arc<Sockets>>,
     pub unavailable: AtomicBool,
     pub stall_apply: AtomicBool,
+    pub apply_started: Notify,
+    pub apply_active: AtomicUsize,
+    pub apply_calls: AtomicUsize,
+    pub stall_lookup: AtomicBool,
+    pub lookup_started: Notify,
+    pub lookups_before_unavailable: AtomicUsize,
+}
+struct ActiveApply<'a>(&'a AtomicUsize);
+impl Drop for ActiveApply<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 #[tonic::async_trait]
 impl pb::sockets_server::Sockets for OwnerEndpoint {
@@ -185,16 +282,39 @@ impl pb::sockets_server::Sockets for OwnerEndpoint {
         &self,
         request: Request<pb::SocketLookup>,
     ) -> Result<Response<pb::SocketSnapshots>, Status> {
-        if self.unavailable.load(Ordering::SeqCst) {
+        self.lookup_started.notify_one();
+        if self.unavailable.load(Ordering::SeqCst)
+            || self.lookups_before_unavailable.load(Ordering::SeqCst) == 0
+        {
             return Err(Status::unavailable("owner partition"));
         }
+        if self.stall_lookup.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         let current = self.current.lock().unwrap().clone();
-        pb::sockets_server::Sockets::lookup(current.as_ref(), request).await
+        let answer = pb::sockets_server::Sockets::lookup(current.as_ref(), request).await?;
+        let mut left = self.lookups_before_unavailable.load(Ordering::SeqCst);
+        while left != usize::MAX && left != 0 {
+            match self.lookups_before_unavailable.compare_exchange_weak(
+                left,
+                left - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(current) => left = current,
+            }
+        }
+        Ok(answer)
     }
     async fn apply(
         &self,
         request: Request<pb::SocketApply>,
     ) -> Result<Response<pb::SocketReport>, Status> {
+        self.apply_calls.fetch_add(1, Ordering::SeqCst);
+        self.apply_active.fetch_add(1, Ordering::SeqCst);
+        let _active = ActiveApply(&self.apply_active);
+        self.apply_started.notify_one();
         if self.unavailable.load(Ordering::SeqCst) {
             return Err(Status::unavailable("owner partition"));
         }
@@ -253,7 +373,7 @@ impl Gateway {
 pub struct Fixture {
     pub hosts: Vec<ActorHost>,
     pub computes: Vec<String>,
-    pub stores: Vec<Arc<Store>>,
+    pub durability: Arc<Durability>,
     pub volumes_online: Vec<Arc<AtomicBool>>,
     pub gateways: Vec<Gateway>,
     pub compute_online: Arc<AtomicBool>,
@@ -279,21 +399,32 @@ impl Fixture {
         limits: Limits,
         count: u16,
     ) -> Self {
+        Self::new_with_compute_limits(executor, limits.clone(), [limits.clone(), limits], count)
+            .await
+    }
+    pub async fn new_with_compute_limits(
+        executor: Arc<dyn Executor>,
+        limits: Limits,
+        compute_limits: [Limits; 2],
+        count: u16,
+    ) -> Self {
         let mut slots = Vec::new();
-        let mut stores = Vec::new();
         let mut volumes_online = Vec::new();
+        let durability = Arc::new(Durability::default());
         for i in 0..3 {
             let name = format!("volume-{i}");
             #[cfg(not(madsim))]
-            let engine = Arc::new(bedrock_lib::storage::memory::MemoryEngine::new("volume"));
+            let engine: Arc<dyn StorageEngine> =
+                Arc::new(bedrock_lib::storage::memory::MemoryEngine::new("volume"));
             #[cfg(madsim)]
-            let engine = Arc::new(bedrock_lib::storage::sim::SimEngine::new(
-                &name,
-                Arc::new(|_| None),
-                None,
-                false,
-            ));
-            let store = Arc::new(Store::new(engine));
+            let engine: Arc<dyn StorageEngine> = Arc::new(
+                bedrock_lib::storage::sim::SimEngine::new(&name, Arc::new(|_| None), None, false),
+            );
+            let store = Arc::new(Store::new(Arc::new(ObservedEngine {
+                inner: engine,
+                slot: i,
+                observer: durability.clone(),
+            })));
             store.hold(0, 0, 0).unwrap();
             let service = Service::new(&Admin::new(), store.clone(), &name, "cell", "dc").unwrap();
             *service.directory.write().unwrap() = BTreeMap::from([(
@@ -330,7 +461,6 @@ impl Fixture {
                     host: "127.0.0.1".into(),
                 },
             });
-            stores.push(store);
             volumes_online.push(online);
         }
         let control = Arc::new(Control {
@@ -376,7 +506,7 @@ impl Fixture {
                 Arc::new(RustExecutor::new([])),
                 executor.clone(),
             )
-            .with_sockets(&admin, client, limits.clone())
+            .with_sockets(&admin, client, compute_limits[i as usize].clone())
             .unwrap();
             let service = ComputeEndpoint {
                 inner: Actors::new(host.clone(), holder),
@@ -432,9 +562,17 @@ impl Fixture {
                 current: Mutex::new(sockets),
                 unavailable: AtomicBool::new(false),
                 stall_apply: AtomicBool::new(false),
+                apply_started: Notify::new(),
+                apply_active: AtomicUsize::new(0),
+                apply_calls: AtomicUsize::new(0),
+                stall_lookup: AtomicBool::new(false),
+                lookup_started: Notify::new(),
+                lookups_before_unavailable: AtomicUsize::new(usize::MAX),
             });
             let callback_server = tonic::transport::Server::builder().add_service(
-                pb::sockets_server::SocketsServer::from_arc(endpoint.clone()),
+                pb::sockets_server::SocketsServer::from_arc(endpoint.clone())
+                    .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
+                    .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),
             );
             #[cfg(not(madsim))]
             tokio::spawn(callback_server.serve_with_incoming(
@@ -450,18 +588,28 @@ impl Fixture {
             let listener = listen(8500 + i).await;
             let address = listener.local_addr().unwrap().to_string();
             let public = endpoint.clone();
+            let observer = durability.clone();
             tokio::spawn(async move {
                 loop {
                     let (io, _) = listener.accept().await.unwrap();
                     let endpoint = public.clone();
+                    let observer = observer.clone();
                     tokio::spawn(async move {
                         let service = hyper::service::service_fn(move |request| {
                             let sockets = endpoint.current.lock().unwrap().clone();
+                            let observer = observer.clone();
                             async move {
-                                sockets
+                                let response = sockets
                                     .upgrade(actor(), request)
                                     .await
-                                    .map_err(|e| std::io::Error::other(e.to_string()))
+                                    .map_err(|e| std::io::Error::other(e.to_string()));
+                                if response
+                                    .as_ref()
+                                    .is_ok_and(|response| response.status() == 101)
+                                {
+                                    observer.response_ready();
+                                }
+                                response
                             }
                         });
                         let _ = hyper::server::conn::http1::Builder::new()
@@ -482,7 +630,7 @@ impl Fixture {
         Self {
             hosts,
             computes,
-            stores,
+            durability,
             volumes_online,
             gateways,
             compute_online,

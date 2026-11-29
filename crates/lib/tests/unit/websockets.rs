@@ -3,6 +3,14 @@ use super::*;
 #[test]
 fn externally_supplied_limits_cannot_overflow_runtime_budgets() {
     Limits::default().validate().unwrap();
+    let mut largest_attachment = Limits {
+        attachment_bytes: SNAPSHOT_BYTES - SNAPSHOT_OVERHEAD,
+        effect_bytes: SNAPSHOT_BYTES,
+        ..Limits::default()
+    };
+    largest_attachment.validate().unwrap();
+    largest_attachment.attachment_bytes += 1;
+    assert!(largest_attachment.validate().is_err());
     for invalid in [
         Limits {
             queue_messages: usize::MAX,

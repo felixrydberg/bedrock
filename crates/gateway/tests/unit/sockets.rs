@@ -59,6 +59,8 @@ fn register(owner: &Sockets, digit: char) -> (String, Arc<Notify>, watch::Receiv
             attachment: Vec::new(),
             last: (0, 0),
             closing: false,
+            draining: false,
+            flush: false,
             outgoing: VecDeque::new(),
             bytes: 0,
             messages: 0,
@@ -207,6 +209,22 @@ async fn effects_validate_before_mutation_and_overflow_only_closes_the_full_conn
     let results = apply(&owner, 1, 2, vec![send(&full), send(&healthy)]).await;
     assert_eq!(results[0].outcome, pb::SocketOutcome::Overloaded as i32);
     assert_eq!(results[1].outcome, pb::SocketOutcome::Accepted as i32);
+    assert_eq!(
+        owner.state().connections.len(),
+        2,
+        "closing transports still consume admission slots"
+    );
+    assert_eq!(
+        owner.state().bytes,
+        10,
+        "overflow cannot free the five bytes still owned by its transport"
+    );
+    owner.consumed(&full, 5);
+    assert_eq!(
+        owner.state().bytes,
+        10,
+        "cancelled work remains charged until owner cleanup"
+    );
     stopped.changed().await.unwrap();
     assert!(*stopped.borrow());
     assert_eq!(
@@ -217,6 +235,9 @@ async fn effects_validate_before_mutation_and_overflow_only_closes_the_full_conn
         lookup(&owner, &healthy).await.outcome,
         pb::SocketOutcome::Accepted as i32
     );
+    owner.remove(&full);
+    assert_eq!(owner.state().connections.len(), 1);
+    assert_eq!(owner.state().bytes, 5);
 }
 
 #[tokio::test]
@@ -339,4 +360,167 @@ async fn real_socket_receives_queued_frames_and_close_releases_the_transport() {
         lookup(&owner, &id).await.outcome,
         pb::SocketOutcome::Missing as i32
     );
+}
+
+async fn wire(
+    owner: &Arc<Sockets>,
+    digit: char,
+) -> (
+    String,
+    WebSocketStream<tokio::net::TcpStream>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (id, notify, stopped) = register(owner, digit);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (accepted, connected) = tokio::join!(
+        listener.accept(),
+        tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+    );
+    let (server, _) = accepted.unwrap();
+    let client = WebSocketStream::from_raw_socket(connected.unwrap(), Role::Client, None).await;
+    let connection = pb::SocketConnection {
+        id: id.clone(),
+        gateway: Some(owner.owner.clone()),
+    };
+    let running = owner.clone();
+    let task_id = id.clone();
+    let task = tokio::spawn(async move {
+        let _ = running
+            .run(actor(), connection, server, notify, stopped)
+            .await;
+        running.remove(&task_id);
+    });
+    (id, client, task)
+}
+
+#[tokio::test]
+async fn automatic_pong_accepts_full_control_payload_with_a_tiny_application_limit() {
+    let owner = owner(Limits {
+        frame_bytes: 1,
+        ..Limits::default()
+    });
+    let (id, mut client, task) = wire(&owner, 'e').await;
+    let payload = vec![b'P'; 125];
+    client
+        .send(Message::Ping(payload.clone().into()))
+        .await
+        .unwrap();
+    let pong = tokio::time::timeout(Duration::from_secs(2), client.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(pong, Message::Pong(payload.into()));
+    owner.state().connections[&id].stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn automatic_pong_is_sent_once_without_using_a_full_application_budget() {
+    let owner = owner(Limits {
+        queue_messages: 1,
+        queue_bytes: 1,
+        total_queue_bytes: 1,
+        ..Limits::default()
+    });
+    let (id, mut client, task) = wire(&owner, 'f').await;
+    assert!(owner.reserve(&id, 1));
+    client
+        .send(Message::Ping(b"ping".as_slice().into()))
+        .await
+        .unwrap();
+    let pong = tokio::time::timeout(Duration::from_secs(2), client.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(pong, Message::Pong(b"ping".as_slice().into()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), client.next())
+            .await
+            .is_err(),
+        "one Ping produced more than one reply"
+    );
+    assert_eq!(owner.state().bytes, 1);
+    assert_eq!(owner.state().connections[&id].messages, 1);
+    owner.state().connections[&id].stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(owner.state().bytes, 0);
+}
+
+#[tokio::test]
+async fn overflow_does_not_admit_a_replacement_until_the_physical_owner_cleans_up() {
+    let owner = owner(Limits {
+        connections: 1,
+        queue_messages: 1,
+        ..Limits::default()
+    });
+    let (id, notify, stopped) = register(&owner, '1');
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (accepted, connected) = tokio::join!(
+        listener.accept(),
+        tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+    );
+    let (server, _) = accepted.unwrap();
+    let _client = connected.unwrap();
+    let release = Arc::new(Notify::new());
+    let held = release.clone();
+    let running = owner.clone();
+    let held_id = id.clone();
+    let task = tokio::spawn(async move {
+        // Delay the transport owner, as if it had not yet been scheduled after an overflow.
+        held.notified().await;
+        let connection = pb::SocketConnection {
+            id: held_id.clone(),
+            gateway: Some(running.owner.clone()),
+        };
+        let _ = running
+            .run(actor(), connection, server, notify, stopped)
+            .await;
+        running.remove(&held_id);
+    });
+    let send = || {
+        effect(
+            &id,
+            pb::socket_effect::Action::Send(pb::SocketFrame {
+                data: vec![1],
+                text: false,
+            }),
+        )
+    };
+    let result = apply(&owner, 1, 1, vec![send(), send()]).await;
+    assert_eq!(result[1].outcome, pb::SocketOutcome::Overloaded as i32);
+    assert_eq!(
+        lookup(&owner, &id).await.outcome,
+        pb::SocketOutcome::Missing as i32
+    );
+    let request = hyper::Request::builder()
+        .method("GET")
+        .uri("/")
+        .header("Host", "localhost")
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(())
+        .unwrap();
+    assert_eq!(
+        owner.upgrade(actor(), request).await.unwrap_err().code(),
+        tonic::Code::ResourceExhausted
+    );
+    assert_eq!(owner.state().bytes, 1);
+    assert!(!task.is_finished());
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(owner.state().connections.is_empty());
+    assert_eq!(owner.state().bytes, 0);
 }

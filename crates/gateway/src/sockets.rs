@@ -11,7 +11,7 @@ use bedrock_lib::replication::pb::Member;
 use bedrock_lib::transport::Caller;
 use bedrock_lib::{
     volume as pb,
-    websockets::{self, Limits},
+    websockets::{self, Limits, SNAPSHOT_BYTES, SNAPSHOT_OVERHEAD},
 };
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::Full;
@@ -35,6 +35,8 @@ struct Connection {
     attachment: Vec<u8>,
     last: (u64, u64),
     closing: bool,
+    draining: bool,
+    flush: bool,
     outgoing: VecDeque<Message>,
     bytes: usize,
     messages: usize,
@@ -98,7 +100,9 @@ impl Sockets {
         let Some(connection) = state.connections.get_mut(id) else {
             return false;
         };
-        if connection.messages >= self.limits.queue_messages
+        if connection.closing
+            || connection.draining
+            || connection.messages >= self.limits.queue_messages
             || connection.bytes + bytes > self.limits.queue_bytes
             || total + bytes > self.limits.total_queue_bytes
         {
@@ -113,24 +117,12 @@ impl Sockets {
     fn consumed(&self, id: &str, bytes: usize) {
         let mut state = self.state();
         if let Some(connection) = state.connections.get_mut(id) {
+            if connection.closing {
+                return;
+            }
             connection.bytes -= bytes;
             connection.messages -= 1;
             state.bytes -= bytes;
-        }
-    }
-
-    fn enqueue(&self, id: &str, message: Message) -> bool {
-        if !self.reserve(id, message.len()) {
-            self.remove(id);
-            return false;
-        }
-        let mut state = self.state();
-        if let Some(connection) = state.connections.get_mut(id) {
-            connection.outgoing.push_back(message);
-            connection.notify.notify_one();
-            true
-        } else {
-            false
         }
     }
 
@@ -184,6 +176,8 @@ impl Sockets {
                     attachment: Vec::new(),
                     last: (0, 0),
                     closing: false,
+                    draining: false,
+                    flush: false,
                     outgoing: VecDeque::new(),
                     bytes: 0,
                     messages: 0,
@@ -257,12 +251,12 @@ impl Sockets {
     {
         let config = WebSocketConfig::default()
             .max_message_size(Some(self.limits.frame_bytes))
-            .max_frame_size(Some(self.limits.frame_bytes));
+            .max_frame_size(Some(self.limits.frame_bytes.max(125)));
         let socket = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
         let (mut sink, mut stream) = socket.split();
         let id = &connection.id;
         let (inputs, mut events) = mpsc::channel(self.limits.queue_messages);
-        let reader = async {
+        let reader = async move {
             while let Some(message) = stream.next().await {
                 match message {
                     Ok(Message::Text(text)) => {
@@ -293,9 +287,10 @@ impl Sockets {
                             break;
                         }
                     }
-                    Ok(Message::Ping(data)) => {
-                        if !self.enqueue(id, Message::Pong(data)) {
-                            break;
+                    Ok(Message::Ping(_)) => {
+                        if let Some(entry) = self.state().connections.get_mut(id) {
+                            entry.flush = true;
+                            entry.notify.notify_one();
                         }
                     }
                     Ok(Message::Pong(_)) => {}
@@ -306,12 +301,19 @@ impl Sockets {
                                 reason: value.reason.to_string(),
                             })
                             .filter(|value| websockets::close(value).is_ok());
+                        if let Some(entry) = self.state().connections.get_mut(id) {
+                            entry.draining = true;
+                            entry.flush = true;
+                            entry.notify.notify_one();
+                        }
+                        drop(inputs);
                         return (pb::socket_event::Kind::Close, close);
                     }
                     Err(_) => return (pb::socket_event::Kind::Error, None),
                     Ok(Message::Frame(_)) => {}
                 }
             }
+            drop(inputs);
             (pb::socket_event::Kind::Error, None)
         };
         let execute = async {
@@ -327,12 +329,32 @@ impl Sockets {
                 let result = self.event(actor.clone(), event).await;
                 self.consumed(id, bytes);
                 if result.is_err() {
-                    break;
+                    return false;
                 }
             }
+            true
         };
         let writer = async {
             loop {
+                let (flush, draining) = self
+                    .state()
+                    .connections
+                    .get_mut(id)
+                    .map(|entry| (std::mem::take(&mut entry.flush), entry.draining))
+                    .unwrap_or((false, false));
+                if flush {
+                    let result = tokio::time::timeout(
+                        Duration::from_millis(self.limits.callback_ms),
+                        sink.flush(),
+                    )
+                    .await;
+                    if !matches!(result, Ok(Ok(()))) && !draining {
+                        return (pb::socket_event::Kind::Error, None);
+                    }
+                }
+                if draining {
+                    return (pb::socket_event::Kind::Close, None);
+                }
                 let message = self
                     .state()
                     .connections
@@ -366,13 +388,44 @@ impl Sockets {
                 }
             }
         };
-        let terminal = tokio::select! {
-            biased;
-            _ = stopped.changed() => (pb::socket_event::Kind::Error, None),
-            terminal = writer => terminal,
-            () = execute => (pb::socket_event::Kind::Error, None),
-            terminal = reader => terminal,
+        let terminal = {
+            tokio::pin!(reader, execute, writer);
+            let mut peer_closed = false;
+            let mut terminal = tokio::select! {
+                biased;
+                _ = stopped.changed() => (pb::socket_event::Kind::Error, None),
+                terminal = &mut writer => terminal,
+                _ = &mut execute => (pb::socket_event::Kind::Error, None),
+                terminal = &mut reader => {
+                    peer_closed = terminal.0 == pb::socket_event::Kind::Close;
+                    terminal
+                },
+            };
+            if peer_closed {
+                // A Close seals the channel; accepted inputs must finish before the terminal actor event.
+                let drained = tokio::select! {
+                    biased;
+                    _ = stopped.changed() => false,
+                    drained = &mut execute => drained,
+                    _ = &mut writer => {
+                        tokio::select! {
+                            biased;
+                            _ = stopped.changed() => false,
+                            drained = &mut execute => drained,
+                        }
+                    },
+                };
+                if !drained {
+                    terminal = (pb::socket_event::Kind::Error, None);
+                }
+            }
+            terminal
         };
+        // Callback visibility ends before the final flush; physical reservations end in the owner cleanup.
+        if let Some(entry) = self.state().connections.get_mut(id) {
+            entry.closing = true;
+            entry.attachment.clear();
+        }
         // Tungstenite queued the protocol reply when the peer sent Close. Bound its final flush too.
         let _ = tokio::time::timeout(Duration::from_millis(self.limits.callback_ms), sink.close())
             .await;
@@ -408,8 +461,7 @@ impl pb::sockets_server::Sockets for Sockets {
             .ids
             .iter()
             .map(|id| {
-                id.len()
-                    + 16
+                SNAPSHOT_OVERHEAD
                     + state
                         .connections
                         .get(id)
@@ -417,7 +469,7 @@ impl pb::sockets_server::Sockets for Sockets {
                         .map_or(0, |entry| entry.attachment.len())
             })
             .sum();
-        if bytes > bedrock_lib::kv::MAX_MESSAGE_BYTES / 2 {
+        if bytes > SNAPSHOT_BYTES {
             return Err(Status::resource_exhausted("socket snapshot byte limit"));
         }
         let sockets = request
@@ -496,6 +548,7 @@ impl pb::sockets_server::Sockets for Sockets {
                     .filter(|entry| entry.actor == key && !entry.closing)
                 {
                     None => pb::SocketOutcome::Missing,
+                    Some(entry) if entry.draining => pb::SocketOutcome::Unavailable,
                     Some(entry) if order <= entry.last => pb::SocketOutcome::Stale,
                     Some(entry) => {
                         entry.last = order;
@@ -537,8 +590,8 @@ impl pb::sockets_server::Sockets for Sockets {
                         {
                             outcome = pb::SocketOutcome::Overloaded;
                             outcomes.insert(effect.id.clone(), outcome);
-                            let entry = state.connections.remove(&effect.id).unwrap();
-                            state.bytes -= entry.bytes;
+                            entry.closing = true;
+                            entry.attachment.clear();
                             let _ = entry.stop.send(true);
                             entry.notify.notify_one();
                         } else {
