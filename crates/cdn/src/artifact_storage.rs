@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bedrock_lib::health::storage::{State, StorageHealth};
-use bedrock_lib::storage::{StorageError, StorageResult};
+use bedrock_lib::storage::{ErrorContext, StorageError, StorageResult};
 use bytes::Bytes;
 use tokio_stream::{Stream, StreamExt};
 
@@ -66,10 +66,11 @@ pub trait CacheStorage: Send + Sync {
 #[cfg(not(madsim))]
 pub use bedrock_lib::cdn::S3;
 
-#[cfg(any(test, feature = "test-support"))]
+// Simulation builds use it as their S3 and cache (B-23a).
+#[cfg(any(test, feature = "test-support", madsim))]
 pub use memory::Memory;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support", madsim))]
 #[path = "../tests/support/memory.rs"]
 mod memory;
 
@@ -103,6 +104,27 @@ impl Artifacts {
         let hash = Hash::of(&body);
         self.origin.put(&hash, body).await?;
         Ok(hash)
+    }
+
+    /// The artifacts cached on this node: its local availability, apart from which ranges it owns (#82 / B-34). Each was
+    /// verified when cached and is verified again when read, which evicts a damaged one. A quarantined cache serves
+    /// nothing and takes no fills, so its inventory is unavailable rather than held or empty.
+    pub fn inventory(&self) -> StorageResult<std::collections::BTreeSet<Hash>> {
+        if !self.healthy() {
+            return Err(StorageError::Unavailable(ErrorContext {
+                engine: "cache",
+                instance: DATASET.into(),
+                file: None,
+                partition: None,
+                detail: "the artifact cache is quarantined".into(),
+            }));
+        }
+        Ok(self
+            .cache
+            .inventory()?
+            .into_iter()
+            .map(|(hash, _)| hash)
+            .collect())
     }
 
     /// The verified artifact, or `Ok(None)` when the origin has no artifact by that hash.
