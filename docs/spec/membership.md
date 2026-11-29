@@ -74,7 +74,8 @@ all membership changes until it returns.
   share the namespace's one revision order.
 - **Assignment.** Only the membership publisher writes, and only once membership has nothing left to write, so it
   plans from applied membership. Each pass runs `placement::assign` (#18 / B-15) per dataset, over the members whose
-  `datasets` include it, with 3 replicas and at most 16 ranges moving, and applies the handoff steps below. It then
+  `datasets` include it, with the service's owners per range and ranges moving at once (the relay's `[membership]` `replicas` and `max_moving`
+  per service; by default 2 owners for `cdn` (B-34), 3 for the rest, and 16 moving), and applies the handoff steps below. It then
   waits for its subscription to apply the writes, as for membership. Every write carries the revision its plan was read
   at (checked during ordered Raft application), plus its internal leadership term, so a publisher planning from a stale
   view or superseded leadership cannot overwrite newer state. A failed write abandons
@@ -266,6 +267,13 @@ relay of a majority side represents a single committed publisher in this abstrac
 algorithm. Actual leadership belongs to Raft. Relay partitions in this model are two transitive sides. `Tick` advances absence clocks:
 one per relay and node (`gone`), plus the node's real absence (`gap`). Nodes connect, disconnect, drain, leave
 gracefully and restart; relays crash, recover and change sides.
+
+`Write` lets the assigner write any owner set within the directory rules, so how many owners a range gets and how many
+ranges move at once are plans the model already admits. The per-service `replicas` and `max_moving` settings (#82 /
+B-34) therefore need no model change. Artifact availability is not part of this protocol either: a held-only
+`FetchRequest` reads only the asked holder's verified local copy, and `Sources::missing` only makes a reader skip
+that holder for that artifact for a second. Neither writes committed state, and a holder without the bytes answers
+`NOT_FOUND`, so the reader tries the next holder or S3.
 
 Invariants and properties:
 
@@ -466,7 +474,7 @@ relay and checks a fresh subscriber, rejects minority writes and wrong peer loca
 scenario runs
 for seeds 1, 2 and 42, twice each, comparing traces. It also covers join, relay failover, restart within grace,
 drain, a cut-off node, a killed node, all relays down, and service and cell isolation. Its placement scenario
-starts four CDN members in one cell and one in another. Every node sees three ready owners per range in its own
+starts four CDN members in one cell and one in another. Every node sees two ready owners per range in its own
 cell, and a killed member's ranges move to the others only after the grace period. Unit tests cover
 `membership::place`, directory decoding, `placement::handoff` and the stale-view owner check. Replay one seed with
 `BEDROCK_MEMBERSHIP_SEED=42` and the simulation flags in [relays.md](relays.md#checks-and-load-measurement).

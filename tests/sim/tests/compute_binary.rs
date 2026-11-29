@@ -123,7 +123,8 @@ fn relay(ip: &str) -> RelayConfig {
                 .collect(),
             bootstrap: true,
             grace_ms: 20_000,
-            volume_replicas: 3,
+            replicas: Default::default(),
+            max_moving: Default::default(),
         }),
         write_token: Some(TOKEN.into()),
     }
@@ -383,7 +384,9 @@ async fn scenario(multicell: bool) -> Vec<String> {
                     .iter()
                     .map(|peer| (format!("{peer}:7000"), (*peer).into()))
                     .collect();
-                membership.volume_replicas = if multicell { 1 } else { 3 };
+                membership
+                    .replicas
+                    .insert(VOLUME.into(), if multicell { 1 } else { 3 });
                 bedrock_relay::run(config)
             });
             cell_nodes[cell].push(node);

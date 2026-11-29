@@ -11,6 +11,7 @@ EXTENDS Naturals, FiniteSets
 \* #103 / B-62: health is per point, since a verified quarantine names only its damaged ranges. A member with any
 \* unhealthy point still gets no new ranges; handoff.tla checks what the points change.
 \* #22 / B-21: handoff.tla checks how owners become ready and how ranges are revoked.
+\* #82 / B-34: Write admits any owner set, so per-service owner counts and moving caps need no change here.
 \* #68 / B-21b: an operator writes a drain record into the same namespace (pubDrain), and deletes it to cancel.
 \* CompleteDrain marks it drained only after the node owns no ranges; the record still excludes it from new assignments.
 \* Bug names a deliberate bug for the check that must catch it (scripts/tlc.sh); "none" is the protocol.
