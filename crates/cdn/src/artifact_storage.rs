@@ -201,8 +201,18 @@ impl Artifacts {
     }
 
     /// The artifacts cached on this node: its local availability, apart from which ranges it owns (#82 / B-34). Each was
-    /// verified when cached and is verified again when read.
+    /// verified when cached and is verified again when read, which evicts a damaged one. A quarantined cache serves
+    /// nothing and takes no fills, so its inventory is unavailable rather than held or empty.
     pub fn inventory(&self) -> StorageResult<std::collections::BTreeSet<Hash>> {
+        if !self.healthy() {
+            return Err(StorageError::Unavailable(ErrorContext {
+                engine: "cache",
+                instance: DATASET.into(),
+                file: None,
+                partition: None,
+                detail: "the artifact cache is quarantined".into(),
+            }));
+        }
         Ok(self
             .cache
             .inventory()?

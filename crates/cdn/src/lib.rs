@@ -240,11 +240,12 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
     let mut serving = bedrock_lib::transport::serve(router, config.node.listen, tls);
     let mut readiness = tokio::time::interval(Duration::from_millis(100));
     let mut shutdown = std::pin::pin!(node::shutdown_signal());
+    let mut result = Ok(());
     loop {
         tokio::select! {biased;
             ()=&mut shutdown=>break,
             served=&mut serving=>{
-                served.map_err(|e| ConfigError(format!("listen {}: {e}", config.node.listen)))?;
+                result = served.map_err(|e| ConfigError(format!("listen {}: {e}", config.node.listen)));
                 break;
             },
             _=readiness.tick()=>{
@@ -267,7 +268,7 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
     session.drain().await;
     serving.close().await;
     tracing::info!("shutting down");
-    Ok(())
+    result
 }
 
 #[cfg(test)]

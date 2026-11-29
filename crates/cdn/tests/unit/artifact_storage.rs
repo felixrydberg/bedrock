@@ -165,6 +165,11 @@ async fn repeated_corruption_quarantines_the_cache_and_reads_bypass_it() {
         reads,
         "a quarantined cache is not read"
     );
+    // Prewarming (#82 / B-34) must not count its entries as held.
+    assert!(matches!(
+        artifacts.inventory(),
+        Err(StorageError::Unavailable(_))
+    ));
 }
 
 #[tokio::test]

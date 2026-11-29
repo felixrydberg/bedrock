@@ -13,10 +13,13 @@ use bedrock_cdn::paths::ref_key;
 use bedrock_lib::admin::Admin;
 use bedrock_lib::health::protection;
 use bedrock_lib::health::storage::StorageHealth;
+use bedrock_lib::membership::View;
 use bedrock_lib::node::{
     ApiConfig, Budget, Location, MembershipSettings, NodeConfig, RelayConfig, Role, ServiceConfig,
     Tier,
 };
+use bedrock_lib::placement::{self, State};
+use bedrock_lib::relays::client::Session;
 use bedrock_lib::s3::S3Config;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
@@ -196,13 +199,18 @@ async fn check() -> Vec<String> {
     let mut trace = Vec::new();
     // A client that only asks holders for their copies; its own S3 is empty.
     let admin = Admin::new();
+    // The cell's placement as members see it, read without joining.
+    let peers = Arc::new(Peers::new(&admin));
+    let (view, target) = View::new("cdn", CELL);
+    let relays = RELAYS.iter().map(|ip| format!("{ip}:7000")).collect();
+    let session = Session::start(peers.clone(), relays, vec![target]).unwrap();
     let asker = Transfer::new(
         Arc::new(Artifacts::new(
             Arc::new(Memory::default()),
             Arc::new(Memory::default()),
             StorageHealth::new(&admin),
         )),
-        Arc::new(Peers::new(&admin)),
+        peers.clone(),
         &protection::Metrics::new(&admin),
     );
     // The publish uploads first (B-33), then retains.
@@ -227,14 +235,20 @@ async fn check() -> Vec<String> {
                 // Held-only: a node without a verified copy answers nothing and reads no S3.
                 if let Ok(Some(bytes)) = asker.held(&format!("{ip}:7000"), sha256).await {
                     assert_eq!(bytes, artifact(i));
-                    held.push(ip);
+                    held.push(format!("{ip}:7000"));
                 }
             }
-            assert!(
-                held.len() <= 2,
-                "only the two owners hold {sha256}: {held:?}"
-            );
-            if held.len() == 2 {
+            view.refresh(&session, &peers).unwrap();
+            let (members, directory) = (view.members().unwrap(), view.directory("cdn").unwrap());
+            let owners = placement::owners(&directory, placement::content(&sha256.0));
+            // A range mid-handoff is unsettled, not misplaced: wait for two ready owners.
+            let settled = owners.len() == 2 && owners.iter().all(|o| o.state == State::Ready);
+            let mut owned: Vec<String> = owners
+                .iter()
+                .filter_map(|o| Some(members.get(&o.node)?.address.clone()))
+                .collect();
+            owned.sort();
+            if settled && held == owned {
                 trace.push(format!(
                     "{} {i} held by {held:?}",
                     started.elapsed().as_millis()
@@ -243,7 +257,7 @@ async fn check() -> Vec<String> {
             }
             assert!(
                 bedrock_lib::monotonic_now() < deadline,
-                "two verified holders of {sha256}; now {held:?}"
+                "the owners {owned:?} alone hold {sha256}; now {held:?}"
             );
             sleep(Duration::from_millis(500)).await;
         }
