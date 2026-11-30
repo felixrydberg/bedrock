@@ -4,8 +4,9 @@ bedrock/crates/
 │   ├── membership        # shared half: the announced entry, the published namespace layout and the View
 │   ├── health
 │   ├── buckets
-│   ├── cdn               # cdn path rows, ref keys and the publish client, linked by bedrock-cdn and the deploy plane
+│   ├── cdn               # cdn path rows, ref keys, the publish client and get_path/get_artifact, for bedrock-cdn's callers
 │   ├── placement         # directory types and the read side; the write side lives in relay
+│   ├── reads             # the Reads service ranged owners serve (bedrock-quicksilver, bedrock-cdn)
 │   ├── replication
 │   ├── relays
 │   ├── reconciliation

@@ -27,7 +27,7 @@ use crate::admin::Admin;
 use crate::datasets::capabilities::{GATEWAY, QUICKSILVER};
 use crate::membership::{self, Directories};
 use crate::placement;
-use crate::relays::sources::Sources;
+use crate::relays::sources::{Sources, readers};
 use crate::replication::pb;
 use crate::transport::{Class, Peers, tls};
 
@@ -36,7 +36,7 @@ const INFRASTRUCTURE: &str = "infrastructure";
 pub const IDLE_TTL: Duration = Duration::from_secs(10 * 60);
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// Newer tables fetched by one read after every candidate failed, before it gives up.
-const REFRESHES: usize = 2;
+pub(crate) const REFRESHES: usize = 2;
 /// Keys per range and page when a list sets no limit.
 pub const LIST_LIMIT: u32 = 1000;
 /// Encoded bytes of one range's list reply: tonic's default decode limit.
@@ -261,7 +261,7 @@ impl Client {
                 service: service.into(),
             };
             let reply = self
-                .call(relay, None, |channel| async move {
+                .call(relay, None, Class::Control, TIMEOUT, |channel| async move {
                     pb::relay_client::RelayClient::new(channel)
                         .routes(request)
                         .await
@@ -506,13 +506,62 @@ impl Client {
         F: FnOnce(Channel) -> Fut,
         Fut: Future<Output = Result<tonic::Response<T>, Status>>,
     {
+        self.call_member_on(member, Class::Control, TIMEOUT, call)
+            .await
+    }
+
+    /// [`Client::call_member`] on traffic `class`, bounded by `timeout`: bulk transfers such as CDN artifacts.
+    pub async fn call_member_on<T, F, Fut>(
+        &self,
+        member: &pb::Member,
+        class: Class,
+        timeout: Duration,
+        call: F,
+    ) -> Result<T, Status>
+    where
+        F: FnOnce(Channel) -> Fut,
+        Fut: Future<Output = Result<tonic::Response<T>, Status>>,
+    {
         let identity = tls::Identity {
             service: member.service.clone(),
             cell: member.cell.clone(),
             node_id: member.node_id.clone(),
             host: crate::transport::host_of(&member.address).into(),
         };
-        self.call(&member.address, Some(identity), call).await
+        self.call(&member.address, Some(identity), class, timeout, call)
+            .await
+    }
+
+    /// Members of `table` to ask for `hash` of `dataset`: its holders best first ([`Sources::select`]), then every other
+    /// ready member in rendezvous order ([`readers`]). For services whose members all answer by fetching what they
+    /// lack, e.g. CDN artifacts (#83 / B-35).
+    pub fn holders_first(&self, table: &Table, dataset: &str, hash: u64) -> Vec<pb::Member> {
+        let directory = table.directories.get(dataset).cloned().unwrap_or_default();
+        let mut members: Vec<pb::Member> = self
+            .sources
+            .select(
+                &table.members,
+                &directory,
+                self.peers.health(),
+                &self.domain,
+                dataset,
+                "",
+                hash,
+                0,
+            )
+            .into_iter()
+            .cloned()
+            .collect();
+        let rest = table
+            .members
+            .values()
+            .filter(|m| !members.iter().any(|h| h.node_id == m.node_id));
+        let rest: Vec<pb::Member> = readers(rest, self.peers.health(), hash)
+            .into_iter()
+            .cloned()
+            .collect();
+        members.extend(rest);
+        members
     }
 
     /// Calls a relay at `address`; the server must present a relay's (or the writer's) certificate.
@@ -521,7 +570,8 @@ impl Client {
         F: FnOnce(Channel) -> Fut,
         Fut: Future<Output = Result<tonic::Response<T>, Status>>,
     {
-        self.call(address, None, call).await
+        self.call(address, None, Class::Control, TIMEOUT, call)
+            .await
     }
 
     /// Up to `limit` keys of `namespace` with `prefix` after `start_after`, in key order, merged across every range of
@@ -664,6 +714,8 @@ impl Client {
         &self,
         address: &str,
         identity: Option<tls::Identity>,
+        class: Class,
+        timeout: Duration,
         call: F,
     ) -> Result<T, Status>
     where
@@ -671,13 +723,13 @@ impl Client {
         Fut: Future<Output = Result<tonic::Response<T>, Status>>,
     {
         let channel = match identity {
-            Some(identity) => self.peers.pinned(address, Class::Control, identity),
-            None => self.peers.channel(address, Class::Control),
+            Some(identity) => self.peers.pinned(address, class, identity),
+            None => self.peers.channel(address, class),
         }
         .map_err(|e| Status::unavailable(e.to_string()))?;
         let reply = self
             .peers
-            .call(address, Class::Control, TIMEOUT, call(channel))
+            .call(address, class, timeout, call(channel))
             .await?;
         Ok(reply.into_inner())
     }

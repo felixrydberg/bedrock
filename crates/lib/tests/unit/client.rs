@@ -150,6 +150,16 @@ fn table(revision: u64, ranges: &[(u64, &[(&str, &str)])]) -> pb::RoutesReply {
 
 /// [`table`] with members of `cell`.
 fn table_in(cell: &str, revision: u64, ranges: &[(u64, &[(&str, &str)])]) -> pb::RoutesReply {
+    table_of(DATASET, cell, revision, ranges)
+}
+
+/// [`table_in`] for `dataset`, whose service has the same name.
+fn table_of(
+    dataset: &str,
+    cell: &str,
+    revision: u64,
+    ranges: &[(u64, &[(&str, &str)])],
+) -> pb::RoutesReply {
     let mut entries = Vec::new();
     let mut members = BTreeMap::new();
     for (start, owners) in ranges {
@@ -167,17 +177,17 @@ fn table_in(cell: &str, revision: u64, ranges: &[(u64, &[(&str, &str)])]) -> pb:
                 .collect(),
         };
         entries.push(pb::StateEntry {
-            key: format!("range/{DATASET}/{start:016x}").into_bytes(),
+            key: format!("range/{dataset}/{start:016x}").into_bytes(),
             value: range.encode_to_vec(),
         });
     }
     for (node, address) in members {
         let member = pb::Member {
             node_id: node.clone(),
-            service: "quicksilver".into(),
+            service: dataset.into(),
             cell: cell.into(),
             address,
-            datasets: vec![DATASET.into()],
+            datasets: vec![dataset.into()],
             ..Default::default()
         };
         entries.push(pb::StateEntry {
@@ -536,4 +546,144 @@ async fn a_read_of_another_cell_falls_back_through_the_tiers_gateways() {
         1,
         "no Gateway in the cell"
     );
+}
+
+/// A `cdn` owner serving binary values, as `Reads` does on a `bedrock-cdn` node.
+async fn cdn_owner(mode: Mode, revision: u64, entries: &[(Vec<u8>, Vec<u8>)]) -> String {
+    let holder = Holder {
+        mode,
+        revision,
+        entries: entries.iter().cloned().collect(),
+    };
+    serve(
+        tonic::transport::Server::builder().add_service(pb::reads_server::ReadsServer::new(holder)),
+    )
+    .await
+}
+
+/// #83 / B-35 acceptance through the shared client: a row decodes, a missing row is `None`, and a row behind
+/// `min_revision` is never returned, whether owners turn the read away or one answers below it.
+#[tokio::test]
+async fn get_path_reads_rows_at_or_after_the_minimum_revision() {
+    use crate::cdn::{Hash, PathRow, get_path, path_key};
+    let row = PathRow {
+        sha256: Hash::of(b"<html>"),
+        content_type: "text/html".into(),
+        size: 6,
+    };
+    let entries = [(
+        path_key("d1", "/index.html").unwrap(),
+        row.encode().unwrap(),
+    )];
+    let owner = cdn_owner(Mode::Serve, 9, &entries).await;
+    let relay = Relay::default();
+    *relay.table.lock().unwrap() = table_of("cdn", "c1", 1, &[(0, &[("cdn-1", &owner)])]);
+    let client = client(&relay).await;
+    let got = get_path(&client, "deployments", "d1", "/index.html", 9).await;
+    assert_eq!(got.unwrap(), Some(row.clone()));
+    let got = get_path(&client, "deployments", "d1", "/missing", 9).await;
+    assert_eq!(got.unwrap(), None);
+    // An owner answering below the minimum is refused rather than trusted.
+    assert!(
+        get_path(&client, "deployments", "d1", "/index.html", 10)
+            .await
+            .is_err()
+    );
+    assert!(
+        get_path(&client, "deployments", "d/1", "/index.html", 0)
+            .await
+            .is_err()
+    );
+
+    let behind = cdn_owner(Mode::Behind, 0, &entries).await;
+    *relay.table.lock().unwrap() = table_of("cdn", "c1", 2, &[(0, &[("cdn-1", &behind)])]);
+    let client = self::client(&relay).await;
+    let got = get_path(&client, "deployments", "d1", "/index.html", 9).await;
+    assert!(got.is_err(), "{got:?}");
+}
+
+/// A CDN node's `Retrieve`: the artifact in chunks, or not found.
+struct Retriever(Option<axum::body::Bytes>);
+
+type Chunks = Pin<Box<dyn Stream<Item = Result<crate::cdn::pb::Chunk, Status>> + Send>>;
+
+#[tonic::async_trait]
+impl crate::cdn::pb::retrieval_server::Retrieval for Retriever {
+    type RetrieveStream = Chunks;
+
+    async fn retrieve(
+        &self,
+        _: Request<crate::cdn::pb::RetrieveRequest>,
+    ) -> Result<Response<Chunks>, Status> {
+        let bytes = self
+            .0
+            .clone()
+            .ok_or_else(|| Status::not_found("no artifact"))?;
+        let half = bytes.len() / 2;
+        let chunks = [bytes.slice(..half), bytes.slice(half..)]
+            .map(|data| Ok(crate::cdn::pb::Chunk { data }));
+        Ok(Response::new(Box::pin(tokio_stream::iter(chunks))))
+    }
+}
+
+async fn retriever(bytes: Option<&[u8]>) -> String {
+    let service = Retriever(bytes.map(axum::body::Bytes::copy_from_slice));
+    serve(tonic::transport::Server::builder().add_service(
+        crate::cdn::pb::retrieval_server::RetrievalServer::new(service),
+    ))
+    .await
+}
+
+/// #83 / B-35 acceptance through the shared client: with both holders down a non-holder CDN node serves the artifact,
+/// damaged bytes are never returned, and a node's not-found (S3 proved it absent) is `None`.
+#[tokio::test]
+async fn get_artifact_falls_through_holders_to_any_cdn_node_and_verifies() {
+    use crate::cdn::{Hash, get_artifact};
+    let artifact = b"artifact bytes".as_slice();
+    let sha256 = Hash::of(artifact);
+    let down = "127.0.0.1:1";
+    let damaged = retriever(Some(b"damaged bytes")).await;
+    let good = retriever(Some(artifact)).await;
+    let relay = Relay::default();
+    let mut routes = table_of("cdn", "c1", 1, &[(0, &[("h1", down), ("h2", &damaged)])]);
+    let other = pb::Member {
+        node_id: "n3".into(),
+        service: "cdn".into(),
+        cell: "c1".into(),
+        address: good,
+        datasets: vec!["cdn".into()],
+        ..Default::default()
+    };
+    routes.entries.push(pb::StateEntry {
+        key: b"n3".to_vec(),
+        value: other.encode_to_vec(),
+    });
+    *relay.table.lock().unwrap() = routes;
+    let client = client(&relay).await;
+    let got = get_artifact(&client, &sha256).await.unwrap();
+    assert_eq!(got.as_deref(), Some(artifact));
+
+    let absent = retriever(None).await;
+    *relay.table.lock().unwrap() = table_of("cdn", "c1", 2, &[(0, &[("h1", &absent)])]);
+    let client = self::client(&relay).await;
+    assert_eq!(get_artifact(&client, &sha256).await.unwrap(), None);
+}
+
+/// When every CDN node in the cached table fails, `get_artifact` fetches a newer table, a bounded number of times.
+#[tokio::test]
+async fn get_artifact_refetches_a_stale_table_a_bounded_number_of_times() {
+    use crate::cdn::{Hash, get_artifact};
+    let artifact = b"artifact bytes".as_slice();
+    let sha256 = Hash::of(artifact);
+    let relay = Relay::default();
+    *relay.table.lock().unwrap() = table_of("cdn", "c1", 1, &[(0, &[("gone", "127.0.0.1:1")])]);
+    let client = client(&relay).await;
+    assert!(get_artifact(&client, &sha256).await.is_err());
+    assert_eq!(relay.fetches.load(Ordering::Relaxed), 1 + REFRESHES);
+
+    let good = retriever(Some(artifact)).await;
+    *relay.table.lock().unwrap() = table_of("cdn", "c1", 2, &[(0, &[("new", &good)])]);
+    let got = get_artifact(&client, &sha256).await.unwrap();
+    assert_eq!(got.as_deref(), Some(artifact));
+    assert_eq!(relay.fetches.load(Ordering::Relaxed), 2 + REFRESHES);
 }
