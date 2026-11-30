@@ -107,6 +107,9 @@ Full B-29 deployment acceptance remains blocked by [#148 / S-20b](https://github
 [#124 / S-16](https://github.com/felixrydberg/bedrock/issues/124) (actor simulation/crash harness). This includes the full
 three-cell loss and real deployment crash matrix, dashboards and remote latency/compaction measurements. The user
 explicitly kept S-18 focused on the implementation and three-slot checks pending those issues.
+Both have since landed; [#61 / B-29](https://github.com/felixrydberg/bedrock/issues/61) adds the real-process run
+(`scripts/crash.sh kv`) and the three-cell KV loss check in `tests/sim/tests/compute_binary.rs`. Dashboards remain a
+follow-up and no remote latency is measured.
 
 The full TLA+ configuration remains `kv_actor.cfg`: three revisions, four time units and two holders. Its initial
 two-worker, 4 GiB run was stopped at 24,061,202 distinct states with 10,318,417 queued; it did not finish. The separate

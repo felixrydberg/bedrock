@@ -6,6 +6,7 @@
 #   scripts/crash.sh sweep 10     Ten runs with consecutive seeds; lists the failures.
 #   scripts/crash.sh volume       Kills real bedrock-volume slots at every append delivery boundary (#124 / S-16).
 #   scripts/crash.sh operations   Scale out, an operator drain and removal, and a rolling restart under writes (#104).
+#   scripts/crash.sh kv           Customer KV through real Compute, Gateway, volume and KV nodes under kills (#61).
 #
 # BEDROCK_CRASH_SEED picks the workload and faults; a run is not deterministic, so a failing seed may not repeat.
 # BEDROCK_CRASH_FAULTS=none runs without faults. Each run's configs, data, logs and faults.log stay in
@@ -18,7 +19,8 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/bedrock-crash-target-$(basena
 export BEDROCK_CRASH_BINS="$CARGO_TARGET_DIR/release"
 
 build() {
-    cargo build --release -p bedrock-api -p bedrock-relay -p bedrock-quicksilver -p bedrock-kv -p bedrock-cdn -p bedrock-volume
+    cargo build --release -p bedrock-api -p bedrock-relay -p bedrock-quicksilver -p bedrock-kv -p bedrock-cdn -p bedrock-volume \
+        -p bedrock-gateway -p bedrock-compute
     cargo test --release -p bedrock-crash --test crash --no-run 2>&1 | sed -n 's/.*Executable .*(\(.*\))$/\1/p'
 }
 
@@ -52,6 +54,12 @@ case "${1:-}" in
         "$test" --ignored --exact operations_keep_every_invariant --nocapture 2>&1 |
             grep -E '^CRASH |broke|Logs|Rerun|panicked'
         ;;
+    kv)
+        test="$(build | tail -1)"
+        s3
+        "$test" --ignored --exact kv_serves_every_acknowledged_write_across_kills --nocapture 2>&1 |
+            grep -E '^CRASH |broke|Logs|Rerun|panicked'
+        ;;
     run)
         test="$(build | tail -1)"
         s3
@@ -68,5 +76,5 @@ case "${1:-}" in
         echo "$2 runs, $failed failed"
         [ "$failed" -eq 0 ]
         ;;
-    *) sed -n '2,11p' "$0"; exit 2 ;;
+    *) sed -n '2,12p' "$0"; exit 2 ;;
 esac

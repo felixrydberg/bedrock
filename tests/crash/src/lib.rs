@@ -16,6 +16,7 @@
 // outside on purpose, and never runs under madsim.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+pub mod kv;
 pub mod operations;
 mod proxy;
 pub mod volume;
@@ -166,6 +167,8 @@ enum Kind {
     Cdn,
     Kv,
     Volume,
+    Gateway,
+    Compute,
 }
 
 impl Kind {
@@ -177,6 +180,8 @@ impl Kind {
             Kind::Cdn => "bedrock-cdn",
             Kind::Kv => "bedrock-kv",
             Kind::Volume => "bedrock-volume",
+            Kind::Gateway => "bedrock-gateway",
+            Kind::Compute => "bedrock-compute",
         }
     }
 
@@ -195,7 +200,7 @@ pub struct Node {
     kind: Kind,
     listen: u16,
     admin: u16,
-    /// The API's HTTP write port; 0 for the others.
+    /// The API's HTTP write port, or a KV node's REST port (#61 / B-29); 0 for the others.
     write: u16,
     /// What every other process dials instead of `listen`, and `write`.
     proxy: Proxy,
@@ -319,7 +324,7 @@ impl Cluster {
             let data = options.dir.join(&name);
             fs::create_dir_all(&data).unwrap();
             let listen = free_port(&mut reserved);
-            let write = if kind == Kind::Api {
+            let write = if matches!(kind, Kind::Api | Kind::Kv) {
                 free_port(&mut reserved)
             } else {
                 0
@@ -463,6 +468,9 @@ impl Cluster {
                     tables += &format!("{:?} = {:?}\n", voter.address(), voter.name);
                 }
             }
+            Kind::Gateway | Kind::Compute => {
+                top += &format!("relays = {}\n", list(self.addresses(Kind::Relay)));
+            }
             Kind::Quicksilver | Kind::Cdn | Kind::Kv | Kind::Volume => {
                 let datasets: Vec<String> = node
                     .kind
@@ -479,6 +487,12 @@ impl Cluster {
                 );
                 if matches!(node.kind, Kind::Volume | Kind::Cdn) {
                     top += "cache_mb = 16\n";
+                }
+                if node.kind == Kind::Kv {
+                    top += &format!(
+                        "manage_listen = \"127.0.0.1:{}\"\nwrite_token = {TOKEN:?}\n",
+                        node.write
+                    );
                 }
                 if matches!(node.kind, Kind::Kv | Kind::Volume | Kind::Cdn) {
                     tables += &format!(
