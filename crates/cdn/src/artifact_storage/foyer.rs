@@ -15,7 +15,7 @@ use bedrock_lib::storage::{ErrorContext, StorageError, StorageResult};
 use bytes::Bytes;
 use foyer::{
     BlockEngineConfig, DeviceBuilder, FsDeviceBuilder, HybridCache, HybridCacheBuilder,
-    PsyncIoEngineConfig, RecoverMode,
+    HybridCachePolicy, PsyncIoEngineConfig, RecoverMode,
 };
 
 use super::{Body, CacheStorage, Hash, body, collect};
@@ -50,8 +50,11 @@ impl Foyer {
             .with_capacity((disk_mb << 20) as usize)
             .build()
             .map_err(|e| failed(None, e))?;
+        // Written to disk as inserted, not when the memory tier evicts it: a holder's copies survive a crash or restart
+        // (#84 / B-36), rather than only a clean `close`.
         let cache = HybridCacheBuilder::new()
             .with_name("cdn_artifacts")
+            .with_policy(HybridCachePolicy::WriteOnInsertion)
             .memory((memory_mb << 20) as usize)
             .with_weighter(|_, value: &Bytes| value.len())
             .storage()

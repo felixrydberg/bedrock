@@ -1,0 +1,178 @@
+{
+  "title": "Bedrock CDN",
+  "uid": "bedrock-cdn",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "tags": [
+    "bedrock",
+    "cdn"
+  ],
+  "description": "Artifact retrieval and L2 placement of bedrock-cdn (#84 / B-36), from each node's /metrics.",
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "panels": [
+    {
+      "id": 0,
+      "type": "timeseries",
+      "title": "Hit rate by tier",
+      "description": "Share of retrievals each tier answered: cache, l2 (a holder's copy), peer, s3. Every retrieval asks the cache first.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum by (tier) (rate(bedrock_fallback_tier_reads_total{dataset=\"cdn\",outcome=\"hit\"}[5m])) / ignoring(tier) group_left sum(rate(bedrock_fallback_tier_reads_total{dataset=\"cdn\",tier=\"cache\"}[5m]))",
+          "legendFormat": "{{tier}}"
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "S3 fallback",
+      "description": "Share of retrievals whose serving node went to S3 itself, and S3 bytes read per byte served to callers. A cold artifact read through a holder's peer fetch counts as a peer hit, so the byte ratio shows S3 load that retrievals and prewarming cause.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum(rate(bedrock_fallback_tier_reads_total{dataset=\"cdn\",tier=\"s3\"}[5m])) / sum(rate(bedrock_fallback_tier_reads_total{dataset=\"cdn\",tier=\"cache\"}[5m]))",
+          "legendFormat": "retrievals reaching S3"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum(rate(bedrock_cdn_transfer_bytes_total{flow=\"from_s3\"}[5m])) / sum(rate(bedrock_cdn_transfer_bytes_total{flow=\"to_caller\"}[5m]))",
+          "legendFormat": "S3 bytes per byte served"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "L2 replicas",
+      "description": "Verified copies holders keep of the artifacts their ranges retain (two per artifact per cell), and copies still to fetch.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum(bedrock_cdn_l2_replicas)",
+          "legendFormat": "held"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum(bedrock_reconcile_pending{reconciler=\"prewarm\"})",
+          "legendFormat": "missing"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Transfer throughput",
+      "description": "Verified artifact bytes read from S3 and peers, and served to peers and callers.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum by (flow) (rate(bedrock_cdn_transfer_bytes_total[5m]))",
+          "legendFormat": "{{flow}}"
+        }
+      ]
+    }
+  ]
+}
