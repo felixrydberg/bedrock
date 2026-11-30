@@ -1,0 +1,28 @@
+syntax = "proto3";
+
+// CDN artifacts by SHA-256 (`cdn.md` §3), served by `bedrock-cdn` on the bulk traffic class. Artifacts are named by their
+// SHA-256, so every call is an idempotent read and the receiver verifies what arrives.
+package bedrock.artifact;
+
+// Transfer between CDN nodes (#79 / B-31).
+service ArtifactTransfer {
+  // The artifact as a stream of chunks; `NOT_FOUND` when neither the node nor S3 has it. The serving node fetches a
+  // missing artifact from S3 itself, never from other peers. With `held_only`, it serves only a verified local copy and
+  // answers `NOT_FOUND` without reading S3: an availability check through real traffic (#82 / B-34).
+  rpc Fetch(FetchRequest) returns (stream Chunk);
+}
+
+// Retrieval for the CDN's callers, e.g. Gateways and compute hosts (#83 / B-35, `bedrock_lib::cdn::get_artifact`).
+service Retrieval {
+  // The artifact as a stream of chunks, from the node's cache, the artifact's L2 holders, peers, then S3. `NOT_FOUND`
+  // only when S3 has no artifact by that hash; an unreachable source never proves it missing.
+  rpc Retrieve(RetrieveRequest) returns (stream Chunk);
+}
+
+// `hash` is the artifact's 32-byte SHA-256.
+message FetchRequest {
+  bytes hash = 1;
+  bool held_only = 2;
+}
+message RetrieveRequest { bytes hash = 1; }
+message Chunk { bytes data = 1; }

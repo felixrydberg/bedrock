@@ -208,6 +208,7 @@ fn compute(ip: &'static str, multicell: bool) -> NodeHandle {
             ComputeConfig {
                 node: node(&compute_name(ip), ip),
                 relays: addresses(&RELAYS),
+                sockets: Default::default(),
                 sibling_relays: siblings(0, multicell),
             },
             Arc::new(RustExecutor::new([(Kind::D1, counter)])),
@@ -418,6 +419,7 @@ async fn scenario(multicell: bool) -> Vec<String> {
             public_listen: format!("{GATEWAY}:7080").parse().unwrap(),
             public_limit: bedrock_gateway::PUBLIC_LIMIT,
             actor_cache: bedrock_gateway::actors::CACHE,
+            sockets: Default::default(),
         })
     });
     let hosts: BTreeMap<String, NodeHandle> = COMPUTES
@@ -691,6 +693,7 @@ async fn scenario(multicell: bool) -> Vec<String> {
                             payload: b"incr".to_vec(),
                             host: String::new(),
                             alarm_ms: None,
+                            socket: None,
                         })
                         .await
                         .ok()

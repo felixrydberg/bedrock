@@ -4,8 +4,9 @@ bedrock/crates/
 │   ├── membership        # shared half: the announced entry, the published namespace layout and the View
 │   ├── health
 │   ├── buckets
-│   ├── cdn               # cdn path rows, ref keys and the publish client, linked by bedrock-cdn and the deploy plane
+│   ├── cdn               # cdn path rows, ref keys, the publish client and get_path/get_artifact, for bedrock-cdn's callers
 │   ├── placement         # directory types and the read side; the write side lives in relay
+│   ├── reads             # the Reads service ranged owners serve (bedrock-quicksilver, bedrock-cdn)
 │   ├── replication
 │   ├── relays
 │   ├── reconciliation
@@ -116,6 +117,12 @@ head, and copies of one node's disk, damaged on purpose, must break `GapFreeAppl
 and `NoLostAck`. Unlike the simulation a run is not deterministic: the kernel decides the interleaving, so a failing seed
 may not repeat; its configs, data, logs and `faults.log` stay in `/tmp/bedrock-crash-<seed>`. SIGKILL keeps the page
 cache, so power loss is not covered. Stale writers are not covered yet.
+
+`scripts/crash.sh operations` (#104 / B-63) runs no random faults: it starts a spare Quicksilver and CDN node, drains one
+original node of each through `CellControl.Write`, checks that each drained disk is empty and removes the node, then
+restarts every process in turn. Each range must keep its dataset's replica count of owners (`node::default_replicas`:
+3 for Quicksilver, 2 for the CDN) that hold data throughout, and the run ends with the same convergence, disk and
+damage checks.
 
 Assertions check only this process's own memory, and stay on in release: a release build aborts on panic and on integer
 overflow, so containers must restart on exit. Data from disk or the network is never asserted on, because one bad event

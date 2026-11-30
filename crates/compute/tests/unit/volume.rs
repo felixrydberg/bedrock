@@ -19,6 +19,16 @@ fn an_entry_commits_on_two_voting_slots_once_the_noop_does() {
     assert_eq!(quorum_point(&[5, 5, 0], &[true, false, true], 3), None);
 }
 
+/// #126 / S-18: a maximum entry moved at the floor rate still makes its deadline, so it is not resent forever on a slow
+/// link or host; a heartbeat keeps the short one.
+#[test]
+fn a_call_deadline_allows_moving_its_bytes_at_the_floor_rate() {
+    assert_eq!(deadline(0), CALL);
+    let transfer = Duration::from_secs_f64(MAX_ENTRY_BYTES as f64 / FLOOR_BYTES_PER_SEC as f64);
+    assert!(deadline(MAX_ENTRY_BYTES) >= CALL + transfer - Duration::from_millis(1));
+    assert!(deadline(LOG_PAGE_BYTES) > deadline(MAX_ENTRY_BYTES));
+}
+
 fn topology(cells: &[&str]) -> (Regions, Topology) {
     let topology = Topology {
         format_version: 1,

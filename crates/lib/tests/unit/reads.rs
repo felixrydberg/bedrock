@@ -1,7 +1,7 @@
 use super::*;
-use bedrock_lib::placement::{Owner, State};
-use bedrock_lib::storage::memory::MemoryEngine;
-use bedrock_lib::storage::{StorageEngine, WriteBatch};
+use crate::placement::{Owner, State};
+use crate::storage::memory::MemoryEngine;
+use crate::storage::{StorageEngine, WriteBatch};
 
 const NS: &str = "infrastructure";
 const DS: &str = "quicksilver";

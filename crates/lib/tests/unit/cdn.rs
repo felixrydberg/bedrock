@@ -337,7 +337,7 @@ async fn the_write_api_client_posts_one_bulk_and_maps_rejections() {
     use axum::routing::post;
     // The first key picks the answer; every request goes to the one namespace the client accepts.
     let answer = |body: Bytes| async move {
-        let bulk = pb::Bulk::decode(body).unwrap();
+        let bulk = crate::replication::pb::Bulk::decode(body).unwrap();
         match &bulk.changes[0].key[..] {
             b"big" => (StatusCode::PAYLOAD_TOO_LARGE, String::new()),
             b"busy" => (StatusCode::TOO_MANY_REQUESTS, String::new()),

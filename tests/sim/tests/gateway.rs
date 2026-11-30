@@ -175,6 +175,7 @@ fn gateway(name: &str, ip: &str, cell: &str, relays: &[&str]) -> GatewayConfig {
         public_listen: format!("{ip}:7080").parse().unwrap(),
         public_limit: bedrock_gateway::PUBLIC_LIMIT,
         actor_cache: bedrock_gateway::actors::CACHE,
+        sockets: Default::default(),
     }
 }
 

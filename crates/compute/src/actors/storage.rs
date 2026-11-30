@@ -29,6 +29,7 @@ use rusqlite::{Connection, OpenFlags, Transaction};
 use sqlite_plugin::flags::{AccessFlags, LockLevel, OpenKind, OpenOpts};
 use sqlite_plugin::vars;
 use sqlite_plugin::vfs::{RegisterOpts, Vfs, VfsHandle, VfsResult};
+use tokio::sync::Notify;
 use tonic::Status;
 
 use super::volume::{Error, Writer};
@@ -48,14 +49,16 @@ struct Inner {
     db: Mutex<Option<Db>>,
     /// Set once a commit's outcome is unknown to this storage (its caller was cancelled).
     fenced: AtomicBool,
+    fenced_changed: Notify,
 }
 
 /// Fences the storage when dropped armed: a commit future cancelled before its quorum answered.
-struct Barrier<'a>(&'a AtomicBool);
+struct Barrier<'a>(&'a Inner);
 
 impl Drop for Barrier<'_> {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.fenced.store(true, Ordering::Relaxed);
+        self.0.fenced_changed.notify_waiters();
     }
 }
 
@@ -65,12 +68,27 @@ impl Storage {
             writer,
             db: Mutex::new(None),
             fenced: AtomicBool::new(false),
+            fenced_changed: Notify::new(),
         }))
     }
 
     /// Whether this storage may still be read and written: not fenced, and its writer serving.
     pub(crate) fn serving(&self) -> bool {
         !self.0.fenced.load(Ordering::Relaxed) && self.0.writer.serving()
+    }
+
+    pub(crate) async fn wait_stopped(&self) {
+        let changed = self.0.fenced_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if !self.serving() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = changed => {},
+            () = self.0.writer.wait_stopped() => {},
+        }
     }
 
     fn check(&self) -> Result<(), Error> {
@@ -148,7 +166,7 @@ impl Storage {
         committed_at: u64,
     ) -> Result<u64, Error> {
         self.check()?;
-        let barrier = Barrier(&self.0.fenced);
+        let barrier = Barrier(&self.0);
         let committed = self.0.writer.commit(changes, alarm, committed_at).await;
         std::mem::forget(barrier);
         committed

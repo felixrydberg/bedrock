@@ -737,6 +737,7 @@ async fn scenario() -> Vec<String> {
             public_listen: format!("{GATEWAY}:7080").parse().unwrap(),
             public_limit: bedrock_gateway::PUBLIC_LIMIT,
             actor_cache: bedrock_gateway::actors::CACHE,
+            sockets: Default::default(),
         })
     });
     let compute_nodes: Vec<_> = COMPUTES.into_iter().map(compute).collect();

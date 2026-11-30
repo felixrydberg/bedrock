@@ -87,6 +87,7 @@ pub async fn serve(
                     let Some(tls) = tls else {
                         let _ = http1::Builder::new()
                             .serve_connection(TokioIo::new(stream), service)
+                            .with_upgrades()
                             .await;
                         return;
                     };
@@ -94,6 +95,7 @@ pub async fn serve(
                         Ok(stream) => {
                             let _ = http1::Builder::new()
                                 .serve_connection(TokioIo::new(stream), service)
+                                .with_upgrades()
                                 .await;
                         }
                         Err(error) => tracing::debug!(%error, "http tls handshake rejected"),

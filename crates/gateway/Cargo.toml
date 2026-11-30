@@ -7,6 +7,11 @@ rust-version.workspace = true
 [dependencies]
 axum.workspace = true
 bedrock-lib.workspace = true
+futures-util.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tokio-tungstenite.workspace = true
 prometheus-client.workspace = true
 serde.workspace = true
 tokio.workspace = true
