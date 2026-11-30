@@ -345,15 +345,18 @@ async fn capacity_reconciliation_reclaims_only_confirmed_missing_connections() {
 
 #[cfg_attr(madsim, madsim::test)]
 #[cfg_attr(not(madsim), tokio::test)]
-async fn lowering_the_registration_cap_does_not_block_close_or_error_cleanup() {
+async fn lowering_the_registration_cap_preserves_lookup_and_terminal_cleanup() {
     in_node(async {
         let backend = Arc::new(Backend::default());
         let original = Limits {
             roster: 2,
+            callback_concurrency: 1,
+            callback_ms: 32,
             ..Limits::default()
         };
         let lower = Limits {
             roster: 1,
+            callback_ms: 2,
             ..original.clone()
         };
         let fixture = Fixture::new_with_compute_limits(
@@ -364,7 +367,7 @@ async fn lowering_the_registration_cap_does_not_block_close_or_error_cleanup() {
         )
         .await;
         let mut first = connect(&fixture.gateways[0].address).await;
-        let second = connect(&fixture.gateways[0].address).await;
+        let second = connect(&fixture.gateways[1].address).await;
         let references = backend.opened.lock().unwrap().clone();
         tokio::time::timeout(
             bedrock_compute::actors::host::IDLE + Duration::from_secs(3),
@@ -378,6 +381,28 @@ async fn lowering_the_registration_cap_does_not_block_close_or_error_cleanup() {
         .unwrap();
         fixture.publish_second_holder();
         fixture.hosts[1].acquire(&actor()).await.unwrap();
+        let recovered = snapshot(&fixture, 1).await;
+        assert_eq!(recovered.len(), references.len());
+        for reference in &references {
+            assert!(
+                recovered.iter().any(|result| result.id == reference.id
+                    && result.outcome == pb::SocketOutcome::Accepted as i32),
+                "lowering the cap starved an existing owner's Lookup"
+            );
+        }
+        let presence_before: Vec<_> = fixture
+            .gateways
+            .iter()
+            .map(|gateway| gateway.endpoint.presence_only_calls.load(Ordering::SeqCst))
+            .collect();
+        assert!(try_connect(&fixture.gateways[0].address).await.is_err());
+        for (gateway, before) in fixture.gateways.iter().zip(presence_before) {
+            assert_eq!(
+                gateway.endpoint.presence_only_calls.load(Ordering::SeqCst),
+                before + 1,
+                "admission did not reconcile an existing owner after lowering the cap"
+            );
+        }
         first.close(None).await.unwrap();
         wait_terminal(&backend, &references[0].id, pb::socket_event::Kind::Close).await;
         let remaining = snapshot(&fixture, 1).await;

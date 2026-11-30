@@ -100,7 +100,7 @@ fields use `bedrock_lib::websockets::Limits` defaults:
 | Pending per connection | 64 messages, 1 MiB (including in-flight input) |
 | Gateway | 4,096 connections, 64 MiB pending across connections |
 | Actor roster / event effects | 1,024 references / 128 effects, 1 MiB |
-| Owner callbacks / input recovery | 4 concurrent, 1 s total callback budget / 15 s |
+| Owner callbacks / input recovery | 4 concurrent, 1 s configured callback budget / 15 s |
 
 The Gateway exposes `Sockets::upgrade` as a mountable HTTP handler, plus internal
 `Sockets.Lookup` and `Sockets.Apply` RPCs. The public listener remains B-57b / #140.
@@ -135,6 +135,12 @@ number of owner waves (`ceil(roster / callback_concurrency)`). Each wave's
 share reserves one millisecond for timer rounding within the total deadline.
 A 1 ms budget with two sequential owners is rejected rather than promising
 two network attempts under a deadline the runtime timers cannot enforce.
+
+Lookup uses a separate bounded total budget of at least
+ceil(4096 / callback_concurrency) + 1 milliseconds, independent of the current
+registration cap. A larger configured callback budget still applies. This
+preserves positive Lookup slices after lowering the cap; Apply keeps its
+configured total deadline and is still attempted only once.
 
 The configured roster cap limits new registrations. Admission at capacity first
 reconciles confirmed missing connections; unavailable references still count.
@@ -263,3 +269,24 @@ Cleanup removed `~/bedrock-123-review2-db1e` and
 `~/bedrock-123-review2-db1e-madsim` (about 40 GiB), generated helpers, temporary
 negative-control configs and TLC state directories. Validation logs and shared
 sccache were retained. No Docker artifacts or VHDX compaction were involved.
+
+## Recovered-roster timing regression (2026-11-30)
+
+The regression moves an actor with two live Gateway owners from roster cap 2,
+callback budget 32 ms and concurrency 1 to cap 1 with a valid 2 ms budget.
+Both original IDs must still enumerate as Accepted, and rejected admission
+must query both owners using presence-only Lookup. Close/Error cleanup and
+eventual admission under the lower cap remain covered by the same contract.
+
+The pre-fix implementation failed the Lookup assertion with simulation seed 1.
+The fixed source was restored byte for byte afterward. Normal and simulation
+service contracts passed, including callback scheduling seeds 42 and 500.
+
+Formatting and normal/simulation workspace-all-target Clippy passed with
+warnings denied. Native workspace tests passed 791 with 7 ignored; affected
+simulation contracts passed 15. Seeds 1-500 each replayed twice, and independent
+processes matched seeds 1, 42 and 500 (fingerprints 34a8b2d171b51d6d,
+a872872d29d1e470 and 0ca3f0dff86f89e5). Builds used one Cargo job and one test
+thread, with two CPUs for native checks and one for simulation. Full madsim
+workspace and TLC explorations were not repeated; the model change is
+comments-only and all committed bounds/configs remain unchanged.

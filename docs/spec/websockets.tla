@@ -8,6 +8,8 @@ EXTENDS Naturals, Sequences, FiniteSets
 \* Lookup is read-only, including presence-only admission and split retries.
 \* Payload/deadline exhaustion preserves unknown roster candidates; only a
 \* certified Missing result or explicit Close permits pruning (UnknownRetained).
+\* Lookup timing covers the supported recovered roster independently of the
+\* current registration cap; Apply retains its configured one-shot deadline.
 CONSTANTS Gateways, Connections, Events, MaxEpoch, Capacity, Bug
 Owner(c) == IF c = "c2" THEN "g2" ELSE "g1"
 Birth(c) == IF c = "c3" THEN 1 ELSE 0

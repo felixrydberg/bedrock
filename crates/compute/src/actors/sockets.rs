@@ -34,10 +34,10 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
-    fn budget(&self, owners: usize) -> Duration {
+    fn budget(&self, owners: usize, callback_ms: u64) -> Duration {
         let waves = owners.div_ceil(self.limits.callback_concurrency).max(1) as u32;
         // Leave one timer tick per wave inside the shared deadline.
-        Duration::from_millis(self.limits.callback_ms.saturating_sub(u64::from(waves))) / waves
+        Duration::from_millis(callback_ms.saturating_sub(u64::from(waves))) / waves
     }
 
     pub fn new(admin: &Admin, client: Arc<Client>, limits: Limits) -> Result<Self, Status> {
@@ -290,12 +290,16 @@ impl<'a> Context<'a> {
                 .1
                 .push(reference.clone());
         }
-        let deadline =
-            bedrock_lib::monotonic_now() + Duration::from_millis(settings.limits.callback_ms);
+        // A lower registration cap must not starve references recovered under an older cap.
+        let callback_ms = settings
+            .limits
+            .callback_ms
+            .max(websockets::MAX_ROSTER.div_ceil(settings.limits.callback_concurrency) as u64 + 1);
+        let deadline = bedrock_lib::monotonic_now() + Duration::from_millis(callback_ms);
         let actor = self.actor;
         let client = &settings.client;
         let max_attachment = settings.limits.attachment_bytes;
-        let budget = settings.budget(groups.len());
+        let budget = settings.budget(groups.len(), callback_ms);
         let page_len = websockets::SNAPSHOT_BYTES
             / (if presence_only { 0 } else { max_attachment } + websockets::SNAPSHOT_OVERHEAD);
         let retained = Mutex::new(0);
@@ -538,7 +542,7 @@ impl<'a> Context<'a> {
         let event = self.event;
         let authority = self.authority;
         let storage = self.storage;
-        let budget = settings.budget(groups.len());
+        let budget = settings.budget(groups.len(), settings.limits.callback_ms);
         let mut pending = stream::iter(groups.into_values().map(|(member, effects)| async move {
             let ids: BTreeSet<_> = effects.iter().map(|effect| effect.id.clone()).collect();
             if !authority.serving() || bedrock_lib::monotonic_now() >= deadline {
