@@ -82,11 +82,11 @@ fn addresses(ips: &[&str]) -> Vec<String> {
 
 fn api() -> ApiConfig {
     ApiConfig {
-        bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
         node: node("api", API),
         write_listen: format!("{API}:7002").parse().unwrap(),
         write_token: TOKEN.into(),
         retention: Default::default(),
+        bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
         s3: S3Config {
             endpoint: "http://10.0.18.99:9000".into(),
             bucket: "bedrock".into(),
@@ -113,7 +113,8 @@ fn relay(ip: &str) -> RelayConfig {
                 .collect(),
             bootstrap: true,
             grace_ms: 20_000,
-            volume_replicas: 3,
+            replicas: Default::default(),
+            max_moving: Default::default(),
         }),
         write_token: Some(TOKEN.into()),
     }

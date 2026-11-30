@@ -24,7 +24,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{Config, Metrics, Reconcile, Reconciler};
-use crate::admin::Admin;
 use crate::health::storage::{self, State, StorageHealth};
 use crate::relays::client::{Rebuilder, Session};
 use crate::relays::ranges::Range;
@@ -124,6 +123,7 @@ impl Reconcile for Rebuild {
                 .get(dataset, layer)
                 .map(|r| r.ranges)
                 .unwrap_or_default();
+
             if ranges.is_empty()
                 && let Some(found) = restore.narrow().await?
                 && self.health.narrow(dataset, layer, found.clone())
@@ -197,6 +197,7 @@ impl Restore for Reinitialise {
 
     async fn restore(&self, ranges: &[Range]) -> StorageResult<()> {
         let _busy = self.busy.lock().await;
+
         if ranges.is_empty() {
             let empty = MemoryEngine::new("empty");
             self.engine.restore(&*empty.snapshot()?)?;
@@ -238,7 +239,7 @@ fn verify(
     engine: &dyn StorageEngine,
     widen: &dyn Fn(&[Range]) -> StorageResult<Vec<Range>>,
 ) -> StorageResult<Option<Vec<Range>>> {
-    let Ok(mut ranges) = storage::listed(engine) else {
+    let Ok(mut ranges) = engine.snapshot().and_then(|s| storage::listed(s.as_ref())) else {
         return Ok(None);
     };
     let mut discarded = Vec::new();
@@ -296,9 +297,9 @@ fn hashes(range: &KeyRange) -> Option<Range> {
 
 /// Rebuilds a binary's quarantined dataset engines in the background: each of `engines` (its
 /// [`StorageHealth::wrap_replication`] handle, wrapped as `layer`) is reinitialised and re-bootstrapped through `session`.
-/// `seed` seeds retry jitter (B-23a).
+/// `seed` seeds retry jitter (B-23a). `metrics` are the process's one set, shared with its other reconcilers.
 pub fn start(
-    admin: &Admin,
+    metrics: &Metrics,
     health: &Arc<StorageHealth>,
     session: &Session,
     layer: &'static str,
@@ -328,7 +329,7 @@ pub fn start(
         "rebuild",
         Arc::new(Rebuild::new(health.clone(), sources)),
         config,
-        &Metrics::new(admin),
+        metrics,
     );
     tokio::spawn(reconciler.run(INTERVAL))
 }

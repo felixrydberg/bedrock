@@ -163,7 +163,10 @@ impl StorageHealth {
             Ok(Some(marker)) => {
                 // A narrowed record whose ranges cannot be read means the whole instance.
                 let ranges = (marker == NARROWED)
-                    .then(|| listed(monitored.inner.as_ref()).ok())
+                    .then(|| {
+                        let snapshot = monitored.inner.snapshot().ok()?;
+                        listed(snapshot.as_ref()).ok()
+                    })
                     .flatten()
                     .unwrap_or_default();
                 let mut report = monitored.source.report.lock().unwrap();
@@ -418,9 +421,10 @@ pub fn list(engine: &dyn StorageEngine, ranges: &[Range], narrowed: bool) -> Sto
     engine.write(mark)
 }
 
-/// The ranges `engine`'s quarantine record lists; an error if a listing cannot be read as a range.
-pub fn listed(engine: &dyn StorageEngine) -> StorageResult<Vec<Range>> {
-    let names = engine.snapshot()?.revisions_in(&[prefixed(LISTED)])?;
+/// The ranges `snapshot`'s quarantine record lists; an error if a listing cannot be read as a range. Their data may
+/// already be discarded while their subscriptions' progress remains, so they are no copy until the record is released.
+pub fn listed(snapshot: &dyn Snapshot) -> StorageResult<Vec<Range>> {
+    let names = snapshot.revisions_in(&[prefixed(LISTED)])?;
     names
         .keys()
         .map(|name| {
@@ -518,6 +522,21 @@ impl Monitored {
         self.call_on(None, result)
     }
 
+    /// A read of revisions, unreported when it reads only the quarantine record. Every reader of the record takes an
+    /// unreadable one for the whole instance, and a whole rebuild replaces it; reporting its failure would quarantine a
+    /// rebuilding source again before that restore, on every attempt (VOPR seed 163). Startup reports it itself.
+    fn revisions_call<T>(
+        &self,
+        record: bool,
+        result: impl FnOnce() -> StorageResult<T>,
+    ) -> StorageResult<T> {
+        if !record {
+            return self.call(result);
+        }
+        self.gate(None)?;
+        result()
+    }
+
     fn call_on<T>(
         &self,
         keys: Option<&KeyRange>,
@@ -548,6 +567,11 @@ impl Monitored {
             }
         }))
     }
+}
+
+/// Whether revision `name`, or a range of names starting there, is the quarantine record.
+fn record(name: &str) -> bool {
+    name.starts_with(QUARANTINED)
 }
 
 /// The single key `key`.
@@ -581,7 +605,7 @@ impl StorageEngine for Monitored {
     }
 
     fn revision(&self, name: &str) -> StorageResult<Option<u64>> {
-        self.call(|| self.inner.revision(name))
+        self.revisions_call(record(name), || self.inner.revision(name))
     }
 
     fn snapshot(&self) -> StorageResult<Box<dyn Snapshot + '_>> {
@@ -645,7 +669,8 @@ impl Snapshot for MonitoredSnapshot<'_> {
     }
 
     fn revision(&self, name: &str) -> StorageResult<Option<u64>> {
-        self.owner.call(|| self.inner.revision(name))
+        self.owner
+            .revisions_call(record(name), || self.inner.revision(name))
     }
 
     fn revisions(&self) -> StorageResult<BTreeMap<String, u64>> {
@@ -656,7 +681,11 @@ impl Snapshot for MonitoredSnapshot<'_> {
         &self,
         ranges: &[crate::storage::Names],
     ) -> StorageResult<BTreeMap<String, u64>> {
-        self.owner.call(|| self.inner.revisions_in(ranges))
+        let end = prefixed(QUARANTINED).1;
+        let only_record =
+            !ranges.is_empty() && ranges.iter().all(|(from, to)| record(from) && *to <= end);
+        self.owner
+            .revisions_call(only_record, || self.inner.revisions_in(ranges))
     }
 }
 

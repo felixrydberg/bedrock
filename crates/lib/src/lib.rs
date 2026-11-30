@@ -2,6 +2,7 @@
 
 pub mod actors;
 pub mod admin;
+pub mod cdn;
 pub mod client;
 pub mod datasets;
 pub mod health;
@@ -10,6 +11,7 @@ pub mod kv;
 pub mod membership;
 pub mod node;
 pub mod placement;
+pub mod reads;
 pub mod reconciliation;
 pub mod relays;
 pub mod replication;

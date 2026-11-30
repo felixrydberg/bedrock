@@ -21,8 +21,7 @@
 //!   storage call before its commit, and drops an instance whose commit failed (`super::storage`, #115 / S-07), so a
 //!   pending write that is later lost never leaves the host (user decision 2026-11-15).
 //! - **Placement.** [`slot_nodes`] maps an actor to its slots' nodes through each slot cell's `volume` routing table.
-//!   The `bedrock-compute` binary passes its own cell's table (#147 / S-20); sibling cells' tables through
-//!   `Relay.Routes` are #148 / S-20b.
+//!   The `bedrock-compute` binary uses the shared topology and sibling-cell route lookup (#148 / S-20b).
 //!
 //! Topology transitions (joint majorities of two slot sets) are not here yet: a writer uses one slot set and carries its
 //! topology version (user decision 2026-11-15).
@@ -57,6 +56,10 @@ pub const MAX_ENTRY_BYTES: usize = bedrock_lib::kv::MAX_ENTRY_BYTES;
 /// Pages one SQLite read miss fetches, aligned (user decision 2026-11-15).
 pub const CHUNK_PAGES: u32 = 64;
 const CALL: Duration = Duration::from_secs(2);
+/// The slowest transfer a call carrying a large entry or log page is allowed: [`deadline`] adds the time to move its
+/// bytes at this rate to [`CALL`], so a maximum entry gets about 16 s rather than timing out and being resent forever
+/// (#126 / S-18). Heartbeats keep [`CALL`]; a writer still fences on them.
+const FLOOR_BYTES_PER_SEC: u64 = 16 << 20;
 /// Ended claims one heartbeat carries, so it stays far below the message limit; the rest follow with later heartbeats.
 const ENDED_PER_BEAT: usize = 256;
 const RETRY: Duration = Duration::from_millis(100);
@@ -131,6 +134,19 @@ pub fn slot_nodes(
     topology: &Topology,
     tables: &BTreeMap<String, Arc<Table>>,
 ) -> Result<[Slot; SLOTS], Error> {
+    slot_nodes_without(id, topology, tables, None)
+}
+
+/// [`slot_nodes`], with the slot of `lost`, a cell whose table could not be fetched, left unreachable: every call to it
+/// fails, so a claim and its commits need the other two slots (`statefull/v2.md` §7, #148 / S-20b). A cell holding two
+/// slots (a DC of fewer than three cells) is never left out: without it no quorum remains.
+// ponytail: the writer keeps this slot unreachable until the actor sleeps, even after the cell returns.
+pub fn slot_nodes_without(
+    id: &ActorId,
+    topology: &Topology,
+    tables: &BTreeMap<String, Arc<Table>>,
+    lost: Option<&str>,
+) -> Result<[Slot; SLOTS], Error> {
     let cells = actors::slots(id, topology).map_err(Error::Placement)?;
     let hash = ActorId::hash_of(&id.to_string()).map_err(Error::Placement)?;
     let mut nodes = Vec::with_capacity(SLOTS);
@@ -138,6 +154,19 @@ pub fn slot_nodes(
         let n = cells[..k].iter().filter(|c| *c == cell).count();
         let missing =
             |what: &str| Error::Unavailable(format!("cell {cell} has no {what} for slot {k}"));
+        if lost == Some(*cell) && cells.iter().filter(|c| *c == cell).count() == 1 {
+            nodes.push(Slot {
+                cell: (*cell).to_owned(),
+                address: String::new(),
+                identity: tls::Identity {
+                    service: VOLUME.into(),
+                    cell: (*cell).to_owned(),
+                    node_id: String::new(),
+                    host: String::new(),
+                },
+            });
+            continue;
+        }
         let table = tables.get(*cell).ok_or_else(|| missing("volume table"))?;
         let owner = table
             .directories
@@ -162,9 +191,27 @@ pub fn slot_nodes(
     Ok(nodes.try_into().expect("one node per slot"))
 }
 
+/// How long a call that moves up to `bytes` may take.
+fn deadline(bytes: usize) -> Duration {
+    CALL + Duration::from_millis(bytes as u64 * 1000 / FLOOR_BYTES_PER_SEC)
+}
+
 async fn call<T, Fut>(
     peers: &Peers,
     slot: &Slot,
+    f: impl FnOnce(VolumeClient<Channel>) -> Fut,
+) -> Result<T, Status>
+where
+    Fut: Future<Output = Result<tonic::Response<T>, Status>>,
+{
+    call_moving(peers, slot, 0, f).await
+}
+
+/// [`call`] for a request or reply of up to `bytes`, with a [`deadline`] that allows for moving them.
+async fn call_moving<T, Fut>(
+    peers: &Peers,
+    slot: &Slot,
+    bytes: usize,
     f: impl FnOnce(VolumeClient<Channel>) -> Fut,
 ) -> Result<T, Status>
 where
@@ -177,7 +224,7 @@ where
         .call(
             &slot.address,
             Class::Control,
-            CALL,
+            deadline(bytes),
             f(VolumeClient::new(channel)
                 .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
                 .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)),
@@ -554,7 +601,8 @@ struct Joined {
 impl Drop for Joined {
     fn drop(&mut self) {
         let mut nodes = self.host.lock();
-        for slot in &self.slots {
+        // An unreachable slot's placeholder (no address) can never record an ending; queued, it would never leave.
+        for slot in self.slots.iter().filter(|s| !s.address.is_empty()) {
             let node = Host::node(&mut nodes, slot);
             for &epoch in &self.claimed {
                 node.ended.push(pb::Ended {
@@ -667,9 +715,10 @@ async fn replicate(shared: Arc<Shared>, i: usize) {
         let from = request.entries[0].seq;
         let last = request.entries.last().expect("an append carries entries");
         let (through, release) = (last.seq, last.kind == Kind::Release as i32);
-        let answer = call(
+        let answer = call_moving(
             &shared.joined.host.peers,
             &shared.joined.slots[i],
+            request.encoded_len(),
             |mut c| async move {
                 if release {
                     c.release(request).await
@@ -1537,7 +1586,7 @@ async fn recover(
             from,
             limit: LOG_PAGE,
         };
-        let reply = call(peers, slot, |c| async move {
+        let reply = call_moving(peers, slot, LOG_PAGE_BYTES, |c| async move {
             c.max_decoding_message_size(LOG_PAGE_BYTES)
                 .log(request)
                 .await

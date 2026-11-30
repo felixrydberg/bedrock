@@ -1,10 +1,9 @@
 # Unified Distributed Metadata & KV Architecture
 
-> Customer-KV write/read storage below is superseded by decision 16 and
-> [stateful actors §8 KV](statefull/v2.md#8-execution-workers-and-products-on-actors) (#126 / S-18).
-> Each namespace now has a built-in Compute actor, acknowledged by its volume-slot SSD quorum; its bytes join volume
-> range databases. `bedrock-kv` serves the REST API and per-cell value caches, with misses routed through the Gateway
-> to that holder. It opens no S3 namespace reader. Quicksilver retains the shared pushed-data protocol described here.
+> Customer KV's writes, storage and reads are specified in
+> [stateful actors §8 KV](statefull/v2.md#8-execution-workers-and-products-on-actors) (decision 16, #126 / S-18):
+> one built-in Compute actor per namespace, acknowledged by its volume-slot SSD quorum. This document covers the
+> pushed-data protocol (Quicksilver, CDN) and the shared storage and recovery contracts.
 
 ## 1. Overview
 
@@ -13,15 +12,12 @@ A globally distributed, S3-backed key-value platform inspired by Cloudflare Quic
 The platform initially supports two datasets:
 
 - **Quicksilver:** Critical infrastructure metadata, including deployment routing, D1 ownership, Durable Object placement, KV namespace ownership, and system configuration.
-- **KV:** Customer key-value stores with home-region writes, one S3 database per namespace, and read-only caches in every cell.
+- **KV:** Customer key-value stores, one `kv` actor per namespace (`statefull/v2.md` §8).
 
-Both datasets share the **write API and sequence system**, but run as separate binaries:
-`bedrock-quicksilver` (Quicksilver, subscribed through regional relays into L1/L2 buckets) and `bedrock-kv`
-(customer KV, read from S3 by cache readers with no virtual buckets or dataset subscriptions; it uses the cell's relays
-only for membership). See `feature-drafts.md` §4 decisions 11 and 12, and §9
-"Customer KV: S3 Namespace Readers". Where this document still describes customer-KV origin cells, those decisions win.
-Decision 15 moves Auth and API-key checks to `bedrock-gateway`, and it wins where this document places them in
-`bedrock-quicksilver`. Auth serving is deferred until Gateway exists; Quicksilver no longer hosts or places it.
+They run as separate binaries: `bedrock-quicksilver` (Quicksilver, subscribed through regional relays into L1/L2
+buckets) and `bedrock-kv` (customer KV's REST API and per-cell value caches, with no virtual buckets or dataset
+subscriptions; it uses the cell's relays only for membership). Decision 15 moves Auth and API-key checks to
+`bedrock-gateway`, and it wins where this document places them in `bedrock-quicksilver`. Auth serving is deferred until Gateway exists; Quicksilver no longer hosts or places it.
 
 Storage engines are interchangeable through a common Rust abstraction.
 
@@ -107,9 +103,7 @@ There are no exposed application-level shards. Regional L2 hash-range partitioni
 | `on_demand` | Active subscribers only | Requested data |
 | `full_replica` | All eligible datacenters | Complete namespace |
 
-These push policies apply to Quicksilver; Auth serving awaits Gateway. Customer KV has no push policy: it is read from its S3 namespace
-database by `bedrock-kv` cache readers (§9 "Customer KV: S3 Namespace Readers"). The earlier `cached` and `home_only`
-policies described an origin cell and are superseded.
+These push policies apply to Quicksilver; Auth serving awaits Gateway. Customer KV has no push policy (`statefull/v2.md` §8).
 
 **Global** means all eligible datacenters receive updates, but older, unpinned data may be evicted.
 
@@ -160,7 +154,7 @@ Each component is its own binary, all built on the shared `lib` crate.
 | `bedrock-relay` | Replication fan-out, replay and cell membership |
 | `bedrock-quicksilver`, role `l1` | Per-node local cache of Quicksilver |
 | `bedrock-quicksilver`, role `l2` | Cell-wide Quicksilver spread over relay-assigned hash ranges |
-| `bedrock-kv` | Customer KV: S3-backed namespace readers and caches, no virtual buckets |
+| `bedrock-kv` | Customer KV: REST API, per-cell value caches and namespace management, no virtual buckets |
 
 `l1` and `l2` can coexist in one `bedrock-quicksilver` process. Relays run as their own process on a few machines per cell.
 Customer KV runs in its own `bedrock-kv` process so tenant load cannot take down Quicksilver
@@ -431,31 +425,13 @@ A cell is a self-contained cluster: its own membership, placement directory, L2 
   deploy or relay bug takes down one cell. Large sites split into several cells.
 - Relays per cell grow with the node count (minimum 3, since membership publication needs a majority; B-12), so connections and egress never sit on one machine.
 - Each cell has its own placement directory. Cells do not know each other's ranges.
-- Reads stay inside the cell, except customer KV misses (below).
+- Reads stay inside the cell, except customer KV misses, which go to the namespace's actor.
 - Cells apply revisions independently. A client moved between cells uses minimum-revision reads so it never sees an older value.
 - Losing a cell moves its traffic to cold caches elsewhere. Misses are coalesced at each receiving node, and shared read capacity (S3, namespace opens, recent-state reads) has bounded concurrency and queues per cell to absorb it; there is no global deduplication across nodes.
 - Moving client traffic between cells is out of scope for now.
 
-### Customer KV: S3 Namespace Readers
-
-The earlier origin-cell and regional-tier design is superseded by `feature-drafts.md` §4 decisions 11 (2026-10-29) and
-12 (2026-10-31). In short:
-
-- **Storage.** Each namespace is its own database in S3, written by one logical `bedrock-api` writer. No cell or node owns it.
-- **Readers.** Only the namespace's home region runs its read-only SlateDB namespace reader. It keeps an engine handle and
-  may cache blocks locally. Other regions do not open SlateDB databases for that namespace; they cache returned values
-  for at most 60 seconds.
-- **Routing.** Hash `(namespace, key)` over healthy `bedrock-kv` nodes in the request's cell to select a preferred value
-  cache. On a miss, resolve the home region through Quicksilver and forward to its namespace reader. There are no virtual
-  buckets or durable cache ownership; another eligible local cache may serve.
-- **Freshness.** Minimum-revision reads need a sufficiently new namespace view, including for absence and `LIST`. The
-  standalone writer acknowledges only after its S3 flush, so a lagging reader view is publication polling: the reader
-  polls every 1 s while open and a minimum-revision read waits up to 2 s, then fails as unavailable (B-39). A recent-state
-  path to the writer arrives with Raft (B-09b), whose committed tail precedes S3.
-- **Adding capacity** adds value-cache capacity to a cell. A home-region reader may be reopened after eviction; a drain
-  releases local handles/cache state, never S3 data.
-
-The L1/L2 bucket model in the rest of this document applies to Quicksilver and CDN; Auth serving awaits Gateway.
+The L1/L2 bucket model in this document applies to Quicksilver and CDN; Auth serving awaits Gateway. Customer KV has no
+buckets (`statefull/v2.md` §8).
 
 ```text
             Home writer
@@ -472,7 +448,8 @@ cell-a relays  cell-b relays   L1/L2
 
 ## 10. Regional Relays
 
-Regional relays serve both Quicksilver and KV.
+Regional relays replicate the pushed datasets, Quicksilver and CDN. Customer KV uses them only for membership:
+`bedrock-kv` subscribes to no dataset, so none of the replication, subscription or cache-miss duties below apply to it.
 
 Responsibilities:
 
@@ -520,9 +497,9 @@ quicksilver/infrastructure
   rev 408 → SET d1/123/owner
   rev 409 → DELETE node/456
 
-kv/customer-123/store-A
-  rev 550 → SET foo
-  rev 551 → DELETE bar
+cdn/deployments
+  rev 550 → SET path/d1/index.html
+  rev 551 → DELETE ref/{sha256}/d0
 ```
 
 Lagging nodes request missing revisions from nearby relays before falling back to authoritative history.
@@ -541,9 +518,7 @@ Relays must accurately advertise which contiguous revision ranges are available.
 
 #### B. Cache Fills
 
-There is no separate cache-fill broadcast channel. For customer KV, the home-region SlateDB reader fetches blocks from S3
-and returns values to the cell's preferred `bedrock-kv` cache; that cache may fill the requester's L1 (§9).
-Fills never travel up the relay tree.
+There is no separate cache-fill broadcast channel. Fills never travel up the relay tree.
 
 An older cache fill must never overwrite a newer value or an applied delete. A fill carries the sequence its source
 had applied, which must be at least the receiver's own applied sequence for the namespace. The receiver inserts it
@@ -584,37 +559,11 @@ Critical ownership transitions use fencing epochs.
 
 ## 12. Customer KV Write Sequence
 
-Customer KV request-rate limits are out of scope at this stage, including Cloudflare's request-rate policies. A future
-shared platform rate-limit infrastructure (B-56 in `feature-drafts.md`) will provide this functionality for KV and other
-services. Current size/storage quotas, bounded queues, coalescing and backpressure still protect service capacity.
-
-Example: a namespace homed in Europe is cached in America.
-
-1. The request reaches any API node.
-2. The namespace directory identifies its home writer.
-3. The request is forwarded to the authoritative region.
-4. The writer assigns a namespace revision and commits the operation to the namespace's S3 database (B-11).
-5. Readers see it once they refresh to a namespace view that includes it, or immediately for a minimum-revision read,
-   which waits for that view or uses the writer's recent committed state.
-
-No relay carries customer-KV events.
+See `statefull/v2.md` §8: writes go through the Gateway to the namespace's `kv` actor.
 
 ## 13. Customer KV Read Sequence
 
-Example: a Frankfurt node requests a key whose namespace is homed in Paris.
-
-1. The Gateway or Compute host has already checked the caller. Check namespace deletion state, then the optional L1, and route a miss to the
-   preferred healthy value-cache node in the Frankfurt cell, selected by rendezvous hash of `(namespace, key)`.
-2. On a cell cache miss, resolve the home region through Quicksilver and forward the request to the Paris namespace
-   reader. Only that home-region reader opens the namespace's SlateDB database; it serves cached blocks or fetches needed
-   ranges from S3.
-3. Return the value to Frankfurt, cache it there for at most 60 seconds, and return it to the requester. If the home
-   reader was evicted, reopen it on demand.
-4. Validate expiration and the namespace-view revision. A minimum-revision read must bypass cached values that cannot
-   prove the requested revision.
-
-A minimum-revision read requires a namespace view at least that new, including for an absence or `LIST`. No subscription
-is created on read.
+See `statefull/v2.md` §8: optional L1, the cell value cache, then the namespace's `kv` actor.
 
 ## 14. L3 — Atomic Materialized State and Retained Events
 
@@ -652,36 +601,18 @@ Startup never reconstructs current state by replaying a separate raw journal.
 Missing referenced objects, corruption and unavailability are explicit errors;
 only an absent application key is Ok(None). Native block checksums protect ranged
 SST reads. Single-key reads use indexed storage rather than a whole namespace scan.
-B-39 adds customer-KV readers and caches; local pushed StorageEngine and
+B-39 adds read-only readers (below); local pushed StorageEngine and
 CDN artifact CacheStorage retain their existing contracts.
 
-### Customer-KV Readers (B-39)
+### Readers (B-39)
 
 - A reader is a SlateDB `DbReader` with a managed checkpoint, which protects its
-  view's files from GC without writing namespace data, so it never fences the
-  writer. All readers in a process share one block cache.
+  view's files from GC without writing data, so it never fences the writer.
 - A read takes the view's revision first and the value after it. The answer's
   revision is therefore a lower bound on the value's: safe for minimum-revision
   reads and cache fills.
-- One reader per active home namespace. Handle pressure closes the least recently
-  used one, 15 minutes idle closes any; an in-flight read keeps its reader until it
-  finishes. Closing a reader never touches S3.
-- The value cache has one process-wide byte budget, entries live at most 60 s, and
-  one namespace may fill at most an eighth of it. Absences are not cached.
-- A cold open replays the WAL since the writer's last L0 flush and keeps it in
-  memory, so a reader's memory is bounded by the writer, not by the reader's
-  memtable setting. The writer flushes to L0 at 8 MiB and pauses writes once
-  16 MiB is unflushed, so a reader holds at most about 16 MiB. Afterwards a point
-  read fetches index and blocks, not the namespace.
-- A node's memory budget is split into quarters: one for the shared block cache,
-  one for headroom (value cache and process), and two for readers at their
-  16 MiB worst case. A 1 GiB node keeps at most 32 readers open.
-- Deleting a namespace records `deleting_at` and keeps its storage. An explicit
-  purge after a 20-minute grace, longer than a reader's idle close, closes this
-  node's readers, fences the writer, deletes `kv/{id}/` and then the directory
-  record; there is no undelete. A namespace deleted without a recorded time is not
-  purgeable until it is deleted again. A reader left open elsewhere fails rather
-  than reading the namespace as empty.
+- Track O's volume ranges read their S3 database through it (S-02). B-39's
+  customer-KV namespace readers and purge are superseded by S-18.
 
 ### Future Raft Integration
 
@@ -981,7 +912,7 @@ Introduce regional relays, persistent update streams and bounded replay history.
 
 ### Phase 5 — Regional Caching
 
-Implement per-node L1, relay-assigned L2 hash ranges for Quicksilver, healthy-peer discovery, customer-KV S3 readers with cache-affinity routing, and automatic redistribution.
+Implement per-node L1, relay-assigned L2 hash ranges for Quicksilver, healthy-peer discovery, and automatic redistribution.
 
 ### Phase 6 — Advanced Optimization
 
@@ -1001,7 +932,7 @@ Add `full_replica` placement, adaptive cache promotion, regional load balancing,
 8. **Global, on-demand and full-replica policies** control replication and retention of pushed datasets.
 9. **Every cell independently operates an L1/L2 cluster.** A datacenter is one or more cells.
 10. **A tree of relays coordinates replication, cache discovery, and recent event replay.**
-11. **Customer KV is read from S3 by cache readers routed by `(namespace, key)`, with no virtual buckets.**
+11. **Customer KV is one `kv` actor per namespace, read through per-cell value caches, with no virtual buckets.**
 12. **S3 persists atomic namespace state and time-retained events in SlateDB.**
 13. **Local cache failures trigger automatic fallback and rebuilding.**
 14. **Unhealthy storage is isolated without unnecessarily disabling unrelated services.**

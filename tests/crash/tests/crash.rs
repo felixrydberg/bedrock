@@ -76,3 +76,18 @@ async fn volume_slots_keep_every_acknowledged_commit_across_kills() {
         ),
     }
 }
+
+/// #104 / B-63: a scale-out, an operator drain and removal, and a rolling restart of real processes under writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the release binaries and an S3 service: scripts/crash.sh operations"]
+async fn operations_keep_every_invariant() {
+    let options = bedrock_crash::Options::from_env();
+    let (seed, dir) = (options.seed, options.dir.clone());
+    match bedrock_crash::operations::run(options).await {
+        Ok(outcome) => println!("CRASH operations seed={seed} {outcome:?}"),
+        Err(violation) => panic!(
+            "seed {seed} broke {violation}\nLogs: {}\nRerun: BEDROCK_CRASH_SEED={seed} scripts/crash.sh operations",
+            dir.display()
+        ),
+    }
+}

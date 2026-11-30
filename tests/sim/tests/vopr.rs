@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bedrock_lib::admin::Admin;
+use bedrock_lib::health::storage::listed;
 use bedrock_lib::membership::{self, View};
 use bedrock_lib::node::{
     ApiConfig, Budget, ConfigError, Location, MembershipSettings, NodeConfig, RelayConfig,
@@ -32,6 +33,7 @@ use bedrock_lib::node::{
 };
 use bedrock_lib::placement::{Directory, Owner, State, hash_of};
 use bedrock_lib::relays::client::{Selection, Session, Target, applied_at, applied_ranges};
+use bedrock_lib::relays::ranges::overlaps;
 use bedrock_lib::replication::materialized::Retention;
 use bedrock_lib::replication::pb;
 use bedrock_lib::s3::S3Config;
@@ -161,6 +163,10 @@ const REGRESSIONS: &[(u64, &str)] = &[
     // health/scrub.rs (#103 / B-62): a damaged revision nothing read again stayed hidden after faults stopped. Traced.
     // `the_walk_reads_revisions_so_hidden_damage_there_quarantines`.
     (481, ALL),
+    // health/storage.rs (#148 / S-20b sweep): a rebuild's read of a damaged quarantine listing was reported, quarantining the
+    // rebuilding source again before the restore that replaces the listing, on every attempt. Traced.
+    // `a_damaged_quarantine_listing_does_not_stop_its_rebuild`.
+    (163, ALL),
 ];
 
 /// Seeds that never failed: a quick sample of every fault class.
@@ -177,7 +183,7 @@ const STALE_API: &str = "10.0.5.2";
 /// The relays above the cell, between it and the API.
 const REGION_RELAYS: [&str; 2] = ["10.0.5.61", "10.0.5.62"];
 const RELAYS: [&str; 3] = ["10.0.5.11", "10.0.5.12", "10.0.5.13"];
-/// One more of each than replicas, as a real cell has: nodes then differ in what they own, and ranges split and move.
+/// More of each than replicas (3 for Quicksilver, 2 for the CDN), as a real cell has: nodes then differ in what they own, and ranges split and move.
 const QUICKSILVERS: [&str; 4] = ["10.0.5.21", "10.0.5.22", "10.0.5.23", "10.0.5.24"];
 const CDNS: [&str; 4] = ["10.0.5.31", "10.0.5.32", "10.0.5.33", "10.0.5.34"];
 const KVS: [&str; 2] = ["10.0.5.41", "10.0.5.42"];
@@ -186,13 +192,9 @@ const OBSERVER: &str = "10.0.5.51";
 const CLIENT: &str = "10.0.5.52";
 
 /// The workload's streams: every pushed dataset's namespaces.
-const STREAMS: [(&str, &str); 3] = [
-    ("quicksilver", "infrastructure"),
-    ("cdn", "pages"),
-    ("cdn", "workers"),
-];
+const STREAMS: [(&str, &str); 2] = [("quicksilver", "infrastructure"), ("cdn", "deployments")];
 /// Streams the external subscriber follows whole.
-const FOLLOWED: [(&str, &str); 2] = [("quicksilver", "infrastructure"), ("cdn", "pages")];
+const FOLLOWED: [(&str, &str); 2] = [("quicksilver", "infrastructure"), ("cdn", "deployments")];
 const GRACE: Duration = Duration::from_secs(5);
 /// How long the safety phase runs unless `BEDROCK_VOPR_SECONDS` says otherwise.
 const SAFETY: Duration = Duration::from_secs(60);
@@ -810,7 +812,8 @@ fn relay(name: &str, ip: &str, replay_max_bytes: Option<u64>) -> RelayConfig {
                 .collect(),
             bootstrap: true,
             grace_ms: GRACE.as_millis() as u64,
-            volume_replicas: 3,
+            replicas: Default::default(),
+            max_moving: Default::default(),
         }),
         write_token: Some(TOKEN.into()),
     }
@@ -1115,14 +1118,21 @@ async fn writer(run: Arc<Run>, id: usize) {
 }
 
 /// Every validated copy `process` holds now. An engine with a damaged record is skipped: it cannot pass as healthy, since
-/// reads of the record fail.
+/// reads of the record fail. So is a range its quarantine record lists: a crash between discarding its data and
+/// forgetting its progress leaves both on disk, and the record keeps it quarantined until a rebuild releases it.
 fn copies(run: &Run, process: &Process) -> Vec<Sample> {
     let mut samples = Vec::new();
     for dataset in process.datasets {
         let Some(frozen) = readable(run, &process.dir, dataset) else {
             continue;
         };
+        let Ok(quarantined) = listed(&frozen) else {
+            continue;
+        };
         for (namespace, span, revision) in applied_ranges(&frozen, dataset).unwrap() {
+            if quarantined.iter().any(|listed| overlaps(*listed, span)) {
+                continue;
+            }
             let entries = frozen.scan(&l2_span(span.0, span.1)).unwrap();
             let held = entries
                 .map(Result::unwrap)
@@ -1602,7 +1612,7 @@ fn unconverged(run: &Run, processes: &[Process]) -> Option<Violation> {
         }
         for (range, owners) in &placed {
             let settled = owners.iter().all(|(_, s)| *s == OwnerState::Ready);
-            if !settled || owners.len() != hosts.min(3) {
+            if !settled || owners.len() != hosts.min(bedrock_lib::node::default_replicas(dataset)) {
                 let detail = format!("{dataset} range {range:x?} has owners {owners:?}");
                 return waiting("RedundancyRestored", detail);
             }

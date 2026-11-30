@@ -29,6 +29,76 @@ impl Executor for MustNotStart {
     }
 }
 
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn a_failed_claim_notifies_placement_and_leaves_the_next_request_to_retry() {
+    use bedrock_compute::actors::volume;
+    use bedrock_lib::transport::tls;
+
+    struct Unreachable(AtomicUsize, AtomicUsize);
+    #[async_trait]
+    impl Placement for Unreachable {
+        async fn slots(&self, _actor: &pb::Actor) -> Result<([Slot; 3], u64), Error> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok((
+                std::array::from_fn(|i| Slot {
+                    cell: format!("cell-{i}"),
+                    address: "127.0.0.1:0".into(),
+                    identity: tls::Identity {
+                        service: "volume".into(),
+                        cell: format!("cell-{i}"),
+                        node_id: format!("v-{i}"),
+                        host: "127.0.0.1".into(),
+                    },
+                }),
+                7,
+            ))
+        }
+
+        fn failed(&self, _actor: &pb::Actor, version: u64, error: &volume::Error) {
+            assert_eq!(version, 7);
+            assert!(matches!(error, volume::Error::Unavailable(_)));
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let admin = Admin::new();
+    let placement = Arc::new(Unreachable(AtomicUsize::new(0), AtomicUsize::new(0)));
+    let host = ActorHost::new(
+        &admin,
+        "cell-1",
+        "dc1",
+        Host::start(Arc::new(Peers::new(&admin)), pb::Holder::default()),
+        placement.clone(),
+        Arc::new(MustNotStart),
+        Arc::new(MustNotStart),
+    );
+    for attempt in 1..=2 {
+        assert!(matches!(
+            host.acquire(&pb::Actor::default()).await,
+            Err(Error::Volume(volume::Error::Unavailable(_)))
+        ));
+        assert_eq!(
+            placement.0.load(Ordering::SeqCst),
+            attempt,
+            "one placement per caller request"
+        );
+        assert_eq!(
+            placement.1.load(Ordering::SeqCst),
+            attempt,
+            "the failed view can be invalidated before returning"
+        );
+        assert_eq!(host.awake().await, 0);
+    }
+    // Administrative deletion also claims the actor and must refresh the same cached placement on failure.
+    assert!(matches!(
+        host.delete(&pb::Actor::default()).await,
+        Err(Error::Volume(volume::Error::Unavailable(_)))
+    ));
+    assert_eq!(placement.0.load(Ordering::SeqCst), 3);
+    assert_eq!(placement.1.load(Ordering::SeqCst), 3);
+}
+
 #[test]
 fn failed_acquisitions_propagate_errors_and_retry_placement() {
     let runtime = tokio::runtime::Builder::new_current_thread()

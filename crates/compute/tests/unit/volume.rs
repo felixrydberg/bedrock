@@ -19,6 +19,16 @@ fn an_entry_commits_on_two_voting_slots_once_the_noop_does() {
     assert_eq!(quorum_point(&[5, 5, 0], &[true, false, true], 3), None);
 }
 
+/// #126 / S-18: a maximum entry moved at the floor rate still makes its deadline, so it is not resent forever on a slow
+/// link or host; a heartbeat keeps the short one.
+#[test]
+fn a_call_deadline_allows_moving_its_bytes_at_the_floor_rate() {
+    assert_eq!(deadline(0), CALL);
+    let transfer = Duration::from_secs_f64(MAX_ENTRY_BYTES as f64 / FLOOR_BYTES_PER_SEC as f64);
+    assert!(deadline(MAX_ENTRY_BYTES) >= CALL + transfer - Duration::from_millis(1));
+    assert!(deadline(LOG_PAGE_BYTES) > deadline(MAX_ENTRY_BYTES));
+}
+
 fn topology(cells: &[&str]) -> (Regions, Topology) {
     let topology = Topology {
         format_version: 1,
@@ -86,6 +96,32 @@ fn slots_map_to_the_owner_at_their_occurrence_in_the_cell() {
     // A missing sibling table is unavailable, not a guess.
     let tables = BTreeMap::from([("a".into(), table("a", &["a1", "a2"]))]);
     let missing = slot_nodes(&id, &topology, &tables);
+    assert!(matches!(missing, Err(Error::Unavailable(_))));
+}
+
+#[test]
+fn an_unreachable_cell_with_one_slot_is_placed_as_a_slot_that_fails() {
+    let (regions, three) = topology(&["a", "b", "c"]);
+    let id = ActorId::from_name(&regions, "eu", "ns", "x").unwrap();
+    let cells = bedrock_lib::actors::slots(&id, &three).unwrap();
+    let lost = cells[1];
+    let tables: BTreeMap<String, Arc<Table>> = cells
+        .iter()
+        .filter(|c| **c != lost)
+        .map(|c| ((*c).to_string(), table(c, &[&format!("{c}1")])))
+        .collect();
+    let slots = slot_nodes_without(&id, &three, &tables, Some(lost)).unwrap();
+    assert_eq!(slots[1].cell, lost);
+    assert!(slots[1].address.is_empty(), "nothing to dial");
+    assert_eq!(slots[0].address, format!("{0}1.{0}:7000", cells[0]));
+
+    // A cell holding two slots of a two-cell DC is never left out: the remaining slot is no quorum.
+    let (regions, two) = topology(&["a", "b"]);
+    let id = ActorId::from_name(&regions, "eu", "ns", "x").unwrap();
+    let cells = bedrock_lib::actors::slots(&id, &two).unwrap();
+    let other = cells[1];
+    let tables = BTreeMap::from([(other.to_string(), table(other, &[&format!("{other}1")]))]);
+    let missing = slot_nodes_without(&id, &two, &tables, Some(cells[0]));
     assert!(matches!(missing, Err(Error::Unavailable(_))));
 }
 
@@ -238,6 +274,15 @@ fn a_join_guard_leaves_the_heartbeat_set_when_dropped() {
             let epochs: Vec<u64> = node.ended.iter().map(|e| e.epoch).collect();
             assert_eq!(epochs, [4, 7]);
         }
+        drop(nodes);
+
+        // An unreachable slot's placeholder can never record an ending, so none is queued for it.
+        let mut lost = slots.clone();
+        lost[2].address = String::new();
+        let mut fourth = host.join(&lost, &pb::Actor::default());
+        fourth.claimed.push(9);
+        drop(fourth);
+        assert!(!host.lock().contains_key(""));
     });
 }
 

@@ -1470,31 +1470,6 @@ async fn a_read_after_an_idle_move_rereads_a_catalog_cached_before_a_split() {
     );
 }
 
-/// Configured sibling relays must name exactly the other cells of this node's DC.
-#[test]
-fn sibling_relays_must_match_the_dc() {
-    use bedrock_lib::actors::{Dc, Topology};
-    let topology = Topology {
-        dcs: vec![Dc {
-            name: "dc-1".into(),
-            cells: vec!["cell-1".into(), "cell-2".into(), "cell-3".into()],
-        }],
-        ..Default::default()
-    };
-    let check = |dc: &str, cells: &[&str]| {
-        let configured = cells.iter().map(|c| c.to_string()).collect();
-        super::placement::sibling_mismatch(&topology, dc, "cell-1", &configured)
-    };
-    assert_eq!(check("dc-1", &["cell-2", "cell-3"]), None);
-    assert!(check("dc-1", &["cell-2"]).unwrap().contains("cell-3"));
-    assert!(
-        check("dc-1", &["cell-2", "cell-3", "cell-9"])
-            .unwrap()
-            .contains("cell-9")
-    );
-    assert!(check("dc-2", &[]).is_some());
-}
-
 #[cfg(not(madsim))]
 mod slate {
     use std::fmt;

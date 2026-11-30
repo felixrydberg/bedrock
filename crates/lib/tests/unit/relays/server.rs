@@ -994,7 +994,7 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
     set(&|i| i.confirming = false);
     assert_eq!(hub.ready(), expected);
 
-    // Every fixed namespace counts, even one no write has reached the relay for yet.
+    // A fixed namespace counts even when no write has reached the relay for it yet.
     hub.push_ranges(&me, ranges("cdn", 3));
     hub.ranges_acked(1, ack("cdn", 3));
     let follow = |namespace: &str| {
@@ -1010,9 +1010,8 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
                 interest(0),
             );
     };
-    follow("pages");
-    assert_eq!(hub.ready(), expected, "`workers` is not followed yet");
-    follow("workers");
+    assert_eq!(hub.ready(), expected, "`deployments` is not followed yet");
+    follow("deployments");
     let mut both = expected.clone();
     both.insert((me, "cdn".to_string()), vec![(whole.0, whole.1, 0)]);
     assert_eq!(hub.ready(), both);
@@ -1270,12 +1269,12 @@ async fn a_refused_push_is_pushed_again_on_the_next_pass() {
 #[test]
 fn a_stream_started_past_this_relays_history_moves_its_head_to_the_cursor() {
     let hub = hub();
-    let key = ("cdn".to_owned(), "workers".to_owned());
+    let key = ("cdn".to_owned(), "deployments".to_owned());
     hub.observe_head(&key, 124);
     assert_eq!(hub.resume_from(&key, 127), 127);
     assert_eq!(hub.source_head(&key), Some(126));
 
-    let fresh = ("cdn".to_owned(), "pages".to_owned());
+    let fresh = ("quicksilver".to_owned(), "infrastructure".to_owned());
     assert_eq!(hub.resume_from(&fresh, 1), 1);
     assert_eq!(
         hub.source_head(&fresh),
@@ -1351,6 +1350,7 @@ async fn routes_return_a_services_published_namespace_to_callers_in_the_cell() {
         .unwrap()
         .into_inner();
     assert_eq!(reply.revision, 3);
+    assert_eq!(reply.cell, "cell");
     assert_eq!(
         reply.entries,
         [pb::StateEntry {
@@ -1358,30 +1358,46 @@ async fn routes_return_a_services_published_namespace_to_callers_in_the_cell() {
             value: b"quicksilver.cell".to_vec(),
         }]
     );
-    let foreign = hub.routes(ask("quicksilver", Some(caller("kv", "other", "kv-9"))));
-    assert_eq!(
-        foreign.await.unwrap_err().code(),
-        tonic::Code::PermissionDenied
-    );
+    // All registered services may read every local table. Across cells only volume/compute read volume, and
+    // Gateways read Gateway tables (#148 / S-20b, #113 / S-05, #89 / B-57).
+    for service in crate::membership::SERVICES {
+        for wanted in crate::membership::SERVICES {
+            for cell in ["cell", "other"] {
+                let result = hub
+                    .routes(ask(wanted, Some(caller(service, cell, "node"))))
+                    .await;
+                let allowed = cell == "cell"
+                    || (wanted == "volume" && matches!(service, "volume" | "compute"))
+                    || (wanted == "gateway" && service == "gateway");
+                if allowed {
+                    let reply = result.unwrap().into_inner();
+                    assert_eq!(reply.cell, "cell");
+                    assert_eq!(reply.revision, 3);
+                    assert_eq!(
+                        reply.entries[0].value,
+                        format!("{wanted}.cell").as_bytes(),
+                        "{service} in {cell} requesting {wanted}"
+                    );
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().code(),
+                        tonic::Code::PermissionDenied,
+                        "{service} in {cell} requesting {wanted}"
+                    );
+                }
+            }
+        }
+    }
     let unknown = hub.routes(ask("nope", Some(caller("kv", "cell", "kv-1"))));
     assert_eq!(
         unknown.await.unwrap_err().code(),
         tonic::Code::InvalidArgument
     );
-    // A sibling cell's volume node reaches an actor's slots here, so it may fetch volume routes (#113 / S-05), and
-    // nothing else; another service from that cell may not.
-    let sibling = hub.routes(ask("volume", Some(caller("volume", "other", "volume-9"))));
-    assert_eq!(sibling.await.unwrap().into_inner().revision, 3);
-    let other = hub.routes(ask(
-        "quicksilver",
-        Some(caller("volume", "other", "volume-9")),
-    ));
+    let unregistered = hub.routes(ask("volume", Some(caller("nope", "cell", "node"))));
     assert_eq!(
-        other.await.unwrap_err().code(),
+        unregistered.await.unwrap_err().code(),
         tonic::Code::PermissionDenied
     );
-    let kv = hub.routes(ask("volume", Some(caller("kv", "other", "kv-9"))));
-    assert_eq!(kv.await.unwrap_err().code(), tonic::Code::PermissionDenied);
     // An upper-tier Gateway resolves any cell's Gateways (#89 / B-57), and nothing else of that cell.
     let gateways = hub.routes(ask("gateway", Some(caller("gateway", "", "gw-dc"))));
     assert_eq!(gateways.await.unwrap().into_inner().revision, 3);

@@ -41,6 +41,9 @@ pub const IDLE: Duration = Duration::from_secs(10);
 pub trait Placement: Send + Sync {
     /// The actor's three slot nodes and the topology version they come from.
     async fn slots(&self, actor: &pb::Actor) -> Result<([Slot; SLOTS], u64), Error>;
+
+    /// A claim could not use the selected slots. Refresh obsolete views on the next request, never retry here.
+    fn failed(&self, _actor: &pb::Actor, _version: u64, _error: &volume::Error) {}
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -233,7 +236,10 @@ impl ActorHost {
                     super::storage::now_ms(),
                 )
                 .await
-                .map_err(Error::from),
+                .map_err(|error| {
+                    self.0.placement.failed(actor, version, &error);
+                    Error::from(error)
+                }),
                 Err(error) => Err(error),
             }
         };
@@ -271,7 +277,13 @@ impl Inner {
     async fn wake(&self, actor: &pb::Actor) -> Result<Arc<Awake>, Error> {
         let started = bedrock_lib::monotonic_now();
         let (slots, version) = self.placement.slots(actor).await?;
-        let writer = Writer::open(self.volume.clone(), actor.clone(), slots, version).await?;
+        let writer = match Writer::open(self.volume.clone(), actor.clone(), slots, version).await {
+            Ok(writer) => writer,
+            Err(error) => {
+                self.placement.failed(actor, version, &error);
+                return Err(error.into());
+            }
+        };
         let kind = label(actor.kind);
         self.metrics
             .claim

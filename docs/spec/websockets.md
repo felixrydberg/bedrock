@@ -290,3 +290,23 @@ a872872d29d1e470 and 0ca3f0dff86f89e5). Builds used one Cargo job and one test
 thread, with two CPUs for native checks and one for simulation. Full madsim
 workspace and TLC explorations were not repeated; the model change is
 comments-only and all committed bounds/configs remain unchanged.
+
+## Integration with origin/main (2026-11-30)
+
+Merged main at b149e17e931bfb18a7b7305294a7631843523b6c. The four marked
+conflicts preserve both socket and sibling-relay configuration, the socket
+event's boxed protobuf field, artifact byte mappings, and both simulation
+fixture settings. Simulation Clippy exposed an unmarked duplicate
+bulk_max_bytes field in the KV actor fixture; the duplicate was removed.
+
+Formatting and normal/simulation workspace-all-target Clippy passed with
+warnings denied. Native workspace tests passed 827 with 8 ignored. The selected
+simulation suite passed 23 contracts: WebSockets, actor host/alarms/workload,
+one-cell and three-cell Compute binary replay, KV actors and volume cells.
+All 8 callback contracts also passed scheduling seeds 42 and 500. Native jobs
+used two CPUs, simulation one, with one Cargo job and one test thread.
+
+The selected scenarios include their retained-seed replay and deliberate-bug
+checks. An additional 500-seed WebSocket sweep was not repeated because other
+issue sessions held the host's heavy-job lock. Full simulation workspace,
+nightly and opt-in real-binary S3 checks were not run.

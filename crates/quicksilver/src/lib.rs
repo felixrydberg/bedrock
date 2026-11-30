@@ -1,7 +1,6 @@
 //! `bedrock-quicksilver`: hosts the `quicksilver` dataset (control-plane data in relay-assigned L2 hash ranges).
 
 pub mod namespaces;
-pub mod operations;
 pub mod storage;
 
 use bedrock_lib::datasets::{self, CachePolicy, Dataset, Policy, Registry, ReplicationPolicy};
@@ -83,7 +82,7 @@ pub async fn run(config: ServiceConfig) -> Result<(), ConfigError> {
     )
     .map_err(|e| ConfigError(e.to_string()))?;
     let rebuilding = bedrock_lib::reconciliation::rebuild::start(
-        &admin,
+        &bedrock_lib::reconciliation::Metrics::new(&admin),
         &storage,
         &session,
         "engine",
@@ -100,7 +99,7 @@ pub async fn run(config: ServiceConfig) -> Result<(), ConfigError> {
             .collect(),
     );
     // Owners answer the shared client's reads of their ranges (#56 / B-25).
-    let reads = operations::Reads {
+    let reads = bedrock_lib::reads::Reads {
         node_id: config.node.node_id.clone(),
         cell: config.node.location.cell.clone(),
         members: members.clone(),
