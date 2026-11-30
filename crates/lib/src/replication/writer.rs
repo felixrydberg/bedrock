@@ -194,6 +194,19 @@ impl Writer {
         self.log.clone()
     }
 
+    /// Returns a freshness head only while the namespace is available and not fenced.
+    pub(crate) fn fresh_head(&self, dataset: &str, namespace: &str) -> Option<u64> {
+        if self.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        let ns = self.namespace(dataset, namespace);
+        let state = ns.state.try_lock().ok()?;
+        if state.fenced || state.unresolved.is_some() {
+            return None;
+        }
+        Some(self.log.head(dataset, namespace).get())
+    }
+
     pub async fn open(clock: fn() -> u64, config: Persistence) -> StorageResult<Arc<Self>> {
         config.retention.validate()?;
         let log = Arc::new(MemoryLog::with_retention(

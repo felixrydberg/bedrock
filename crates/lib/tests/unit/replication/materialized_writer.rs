@@ -590,6 +590,8 @@ async fn a_stale_writer_that_finds_another_writers_commits_fences_itself() {
             ),
             "{fault:?}"
         );
+        assert_eq!(stale.fresh_head("kv", "one"), None);
+        assert!(current.fresh_head("kv", "one").is_some());
         assert_eq!(
             stale.commit(write(Some("late"), None)).await,
             Err(CommitError::Fenced)

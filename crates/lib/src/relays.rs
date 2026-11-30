@@ -783,11 +783,13 @@ impl Hub {
             return;
         }
         let answer = if let Some(writer) = &self.0.writer {
-            Some(pb::Fresh {
-                head: writer.log().head(&ask.dataset, &ask.namespace).get(),
-                age_ms: 0,
-                ..ask
-            })
+            writer
+                .fresh_head(&ask.dataset, &ask.namespace)
+                .map(|head| pb::Fresh {
+                    head,
+                    age_ms: 0,
+                    ..ask
+                })
         } else {
             let mut asks = self.0.fresh.lock().unwrap();
             let answer = asks.ask(id, &ask, crate::monotonic_now());
