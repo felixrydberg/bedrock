@@ -609,8 +609,64 @@ fn measure(directory: &Directory, members: &mut BTreeMap<String, pb::Member>) {
                     }),
                     bytes: bytes as u64,
                     middle: if high < end { high as u64 } else { 0 },
+                    ..Default::default()
                 });
         }
+    }
+}
+
+/// Measures, plans and completes handoffs until a plan changes nothing, checking each plan: the same inputs give the
+/// same plan, at most 16 ranges move, and with the measured weights unchanged no pass moves hashes back to a member
+/// that just gave them up or off one that just took them.
+fn passes(
+    directory: &mut Directory,
+    members: &mut BTreeMap<String, pb::Member>,
+    measure: impl Fn(&Directory, &mut BTreeMap<String, pb::Member>),
+) {
+    // Each move: the hashes, the owners leaving them and the owners taking them.
+    type Move = (u128, u128, BTreeSet<String>, BTreeSet<String>);
+    let mut moved_before: Vec<Move> = Vec::new();
+    for pass in 0.. {
+        assert!(pass < 200, "placement did not converge");
+        measure(directory, members);
+        let changes = assign(directory, members, &BTreeSet::new(), R, 16);
+        assert_eq!(changes, assign(directory, members, &BTreeSet::new(), R, 16));
+        if changes.is_empty() {
+            return;
+        }
+        directory.extend(changes.clone());
+        assert!(moving(directory) <= 16);
+        let nodes = |owners: &[Owner], state| {
+            owners
+                .iter()
+                .filter(|o| o.state == state)
+                .map(|o| o.node.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        let moved: Vec<Move> = changes
+            .iter()
+            .map(|(start, owners)| {
+                let from = u128::from(*start);
+                (
+                    from,
+                    from + size(directory, *start),
+                    nodes(owners, State::Leaving),
+                    nodes(owners, State::Populating),
+                )
+            })
+            .collect();
+        // Pass 0 may stop at the cap of 16 moves, so other replicas of the same hashes may still move.
+        for (a, b, leaving, taking) in &moved {
+            for (c, d, gave, took) in &moved_before {
+                let overlap = a < d && c < b;
+                assert!(
+                    !overlap || (took.is_disjoint(leaving) && gave.is_disjoint(taking)),
+                    "pass {pass} moved [{a:x}, {b:x}) back and forth"
+                );
+            }
+        }
+        moved_before = moved;
+        settle(directory, members);
     }
 }
 
@@ -640,57 +696,7 @@ fn volume_members_balance_on_skewed_stored_bytes() {
     };
     assert!(shares(&directory).iter().any(|s| *s > 1.15));
 
-    // Each move: the hashes, the owners leaving them and the owners taking them.
-    type Move = (u128, u128, BTreeSet<String>, BTreeSet<String>);
-    let mut moved_before: Vec<Move> = Vec::new();
-    for pass in 0.. {
-        assert!(pass < 100, "placement did not converge on bytes");
-        measure(&directory, &mut members);
-        let changes = assign(&directory, &members, &BTreeSet::new(), R, 16);
-        // The same directory, membership and sizes give the same plan.
-        assert_eq!(
-            changes,
-            assign(&directory, &members, &BTreeSet::new(), R, 16)
-        );
-        if changes.is_empty() {
-            break;
-        }
-        directory.extend(changes.clone());
-        assert!(moving(&directory) <= 16);
-        let nodes = |owners: &[Owner], state| {
-            owners
-                .iter()
-                .filter(|o| o.state == state)
-                .map(|o| o.node.clone())
-                .collect::<BTreeSet<_>>()
-        };
-        let moved: Vec<Move> = changes
-            .iter()
-            .map(|(start, owners)| {
-                let from = u128::from(*start);
-                (
-                    from,
-                    from + size(&directory, *start),
-                    nodes(owners, State::Leaving),
-                    nodes(owners, State::Populating),
-                )
-            })
-            .collect();
-        // With the stored bytes unchanged, a pass never moves hashes the previous pass moved off a member that just took
-        // them, or back to one that just gave them up. Pass 0 stops at the cap of 16 moves, so other replicas of the
-        // same hashes may still move.
-        for (a, b, leaving, taking) in &moved {
-            for (c, d, gave, took) in &moved_before {
-                let overlap = a < d && c < b;
-                assert!(
-                    !overlap || (took.is_disjoint(leaving) && gave.is_disjoint(taking)),
-                    "pass {pass} moved [{a:x}, {b:x}) back and forth"
-                );
-            }
-        }
-        moved_before = moved;
-        settle(&mut directory, &members);
-    }
+    passes(&mut directory, &mut members, measure);
     for share in shares(&directory) {
         assert!(
             (0.85..=1.15).contains(&share),
@@ -756,6 +762,7 @@ fn a_hot_range_one_hash_wide_is_not_moved_to_overfill_another_member() {
             }),
             bytes,
             middle: 0,
+            ..Default::default()
         }];
     }
     // Moving the hot hash whole would leave its taker twice over target, and the next plan would move it on.
@@ -764,4 +771,210 @@ fn a_hot_range_one_hash_wide_is_not_moved_to_overfill_another_member() {
         !changes.contains_key(&0),
         "the indivisible hot range moved: {changes:?}"
     );
+}
+
+/// A load: `uniform` spread evenly over the hash space, plus `hot` actors at their hashes.
+struct Served {
+    uniform: f64,
+    hot: Vec<(u128, f64)>,
+}
+
+impl Served {
+    fn within(&self, start: u128, end: u128) -> f64 {
+        let hot: f64 = self
+            .hot
+            .iter()
+            .filter(|(at, _)| start <= *at && *at < end)
+            .map(|(_, load)| load)
+            .sum();
+        self.uniform * (end - start) as f64 / SPACE as f64 + hot
+    }
+
+    /// What each volume node publishes: the load it served in each sub-bucket of every range it holds ready or
+    /// leaving, and its stored bytes, even across the space.
+    fn measure(&self, directory: &Directory, members: &mut BTreeMap<String, pb::Member>) {
+        for member in members.values_mut() {
+            member.sizes.clear();
+        }
+        for (&start, owners) in directory {
+            let (from, end) = (
+                u128::from(start),
+                u128::from(start) + size(directory, start),
+            );
+            let edge = |i| sub_bucket(from, end, i);
+            let load: Vec<u64> = (0..LOAD_BUCKETS)
+                .map(|i| self.within(edge(i), edge(i + 1)).round() as u64)
+                .collect();
+            for owner in owners.iter().filter(|o| o.state != State::Populating) {
+                members
+                    .get_mut(&owner.node)
+                    .unwrap()
+                    .sizes
+                    .push(pb::RangeSize {
+                        span: Some(pb::Span {
+                            start,
+                            end: end as u64,
+                        }),
+                        bytes: ((end - from) >> 24) as u64,
+                        load: load.clone(),
+                        ..Default::default()
+                    });
+            }
+        }
+    }
+
+    /// Each member's served load over its target: the cell's load times `R`, shared evenly.
+    fn shares(&self, directory: &Directory, count: usize) -> BTreeMap<String, f64> {
+        let mut held = BTreeMap::<String, f64>::new();
+        for (&start, owners) in directory {
+            let from = u128::from(start);
+            for owner in owners.iter().filter(|o| holds(o)) {
+                *held.entry(owner.node.clone()).or_default() +=
+                    self.within(from, from + size(directory, start));
+            }
+        }
+        let target = self.target(count);
+        held.into_iter().map(|(n, l)| (n, l / target)).collect()
+    }
+
+    fn target(&self, count: usize) -> f64 {
+        R as f64 * self.within(0, SPACE) / count as f64
+    }
+}
+
+fn volume_cell() -> BTreeMap<String, pb::Member> {
+    let mut members = cell(12, 4);
+    for member in members.values_mut() {
+        member.service = "volume".into();
+    }
+    members
+}
+
+#[test]
+fn volume_members_balance_on_skewed_load_with_even_bytes() {
+    let mut members = volume_cell();
+    let mut directory = Directory::new();
+    converge(&mut directory, &members, &BTreeSet::new());
+    // Bytes are even, but eight hot actors in the first range serve half as much as the rest of the cell, each a sixth
+    // of a member's share. Actors much larger than that may not pack within the band: one larger than a share is only
+    // isolated (below).
+    let first = size(&directory, 0);
+    let served = Served {
+        uniform: 64_000.0,
+        hot: (1..=8).map(|i| (first * i / 9, 4_000.0)).collect(),
+    };
+    let shares = served.shares(&directory, members.len());
+    assert!(shares.values().any(|s| *s > 1.15), "{shares:?}");
+    passes(&mut directory, &mut members, |d, m| served.measure(d, m));
+    for (node, share) in served.shares(&directory, members.len()) {
+        assert!(
+            (0.85..=1.15).contains(&share),
+            "{node} serves {share:.3} of its load share"
+        );
+    }
+}
+
+#[test]
+fn a_hot_actor_is_isolated_but_never_split_or_moved() {
+    let mut members = volume_cell();
+    let mut directory = Directory::new();
+    converge(&mut directory, &members, &BTreeSet::new());
+    // One actor serves as much as the rest of the cell: three times a member's share.
+    let hot = size(&directory, 0) / 3;
+    let served = Served {
+        uniform: 12_000.0,
+        hot: vec![(hot, 12_000.0)],
+    };
+    let holders = |directory: &Directory| {
+        let mut nodes: Vec<String> = owners(directory, hot as u64)
+            .iter()
+            .filter(|o| holds(o))
+            .map(|o| o.node.clone())
+            .collect();
+        nodes.sort();
+        nodes
+    };
+    let before = holders(&directory);
+    for pass in 0.. {
+        assert!(pass < 100, "placement did not converge");
+        served.measure(&directory, &mut members);
+        let changes = assign(&directory, &members, &BTreeSet::new(), R, 16);
+        if changes.is_empty() {
+            break;
+        }
+        directory.extend(changes);
+        // Moving the hot actor would only make its taker as hot: it stays where it is.
+        assert_eq!(holders(&directory), before);
+        settle(&mut directory, &members);
+    }
+    // Its range narrowed around it, and its holders gave away nearly all else they held.
+    let (&start, _) = directory.range(..=hot as u64).next_back().unwrap();
+    let span = size(&directory, start);
+    assert!(span < SPACE >> 12, "the hot range still spans {span:x}");
+    let alone = served.within(u128::from(start), u128::from(start) + span);
+    let shares = served.shares(&directory, members.len());
+    for node in &before {
+        let held = shares[node] * served.target(members.len());
+        assert!(held < alone * 1.05, "{node} kept {held} besides {alone}");
+    }
+}
+
+#[test]
+fn a_range_whose_flush_lag_stays_over_the_bound_is_split_and_part_moved() {
+    let mut members = volume_cell();
+    let mut directory = Directory::new();
+    converge(&mut directory, &members, &BTreeSet::new());
+    let served = Served {
+        uniform: 64_000.0,
+        hot: Vec::new(),
+    };
+    served.measure(&directory, &mut members);
+    assert!(assign(&directory, &members, &BTreeSet::new(), R, 16).is_empty());
+    let (&start, owners) = directory.iter().nth(1).unwrap();
+    let (maintainer, other) = (owners[0].node.clone(), owners[1].node.clone());
+    let lag = |members: &mut BTreeMap<String, pb::Member>, node: &str, lag_ms| {
+        for size in &mut members.get_mut(node).unwrap().sizes {
+            if size.span.unwrap().start == start {
+                size.lag_ms = lag_ms;
+            }
+        }
+    };
+    // Behind, but not for long enough; and another holder writes no database, so its lag does not count.
+    lag(&mut members, &maintainer, FLUSH_LAG_MS - 1);
+    lag(&mut members, &other, FLUSH_LAG_MS);
+    assert!(assign(&directory, &members, &BTreeSet::new(), R, 16).is_empty());
+    lag(&mut members, &maintainer, FLUSH_LAG_MS);
+    // The cap on moving ranges holds.
+    assert!(assign(&directory, &members, &BTreeSet::new(), R, 0).is_empty());
+    let changes = assign(&directory, &members, &BTreeSet::new(), R, 16);
+    let span = size(&directory, start);
+    let (&at, moved) = changes.iter().find(|(at, _)| **at > start).unwrap();
+    assert!(
+        u128::from(at) < u128::from(start) + span,
+        "split inside the range"
+    );
+    assert!(
+        moved
+            .iter()
+            .any(|o| o.node == maintainer && o.state == State::Leaving)
+    );
+    assert_eq!(
+        moved
+            .iter()
+            .filter(|o| o.state == State::Populating)
+            .count(),
+        1
+    );
+    // An evenly loaded range is cut at the sub-bucket edge in its middle.
+    assert_eq!(
+        u128::from(at),
+        sub_bucket(
+            u128::from(start),
+            u128::from(start) + span,
+            LOAD_BUCKETS / 2
+        )
+    );
+    // The member taking the part may now give something else up, within the same cap.
+    directory.extend(changes);
+    assert!(moving(&directory) <= 16);
 }

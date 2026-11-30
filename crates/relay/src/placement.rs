@@ -7,17 +7,21 @@
 //!   owners `ready` as their relays report them so and removes `leaving` ones (#22 / B-21). [`merges`] joins neighbours
 //!   whose owners are the same again (#66 / B-61).
 //! - A range weighs its share of the hash space, or, once members report range sizes (`volume`, #111 / S-03), its stored
-//!   bytes. A range no holder has reported yet weighs its hash span at the reported ranges' average bytes per hash. A
-//!   split cuts where the estimated bytes divide as wanted: half on each side of the reported middle, spread evenly. A
-//!   member is moved to within [`FILL`] of its target only once it is [`TRIGGER`] away, so sizes must drift by the
-//!   difference before a range moves again.
+//!   bytes, or, once they report served load (#127 / S-19), its smoothed load: load replaces bytes. A range no holder has
+//!   reported yet weighs its hash span at the reported ranges' average weight per hash. A split by bytes cuts where the
+//!   estimated bytes divide as wanted, half on each side of the reported middle, spread evenly; a split by load cuts
+//!   only at the edges of the reported sub-buckets, so a hot actor's load is never guessed to lie on both sides. A member
+//!   is moved to within [`FILL`] of its target only once it is [`TRIGGER`] away, so weights must drift by the difference
+//!   before a range moves again.
+//! - A range whose maintainer reports its flush lag at [`FLUSH_LAG_MS`] or more is split near its middle and one part
+//!   handed to another member, so each part gets its own database writer (#127 / S-19).
 //!
 //! The directory types and the read side ([`bedrock_lib::placement::owners`] and the rest) stay in `bedrock-lib`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 
-use bedrock_lib::placement::{Directory, Owner, State};
+use bedrock_lib::placement::{Directory, FLUSH_LAG_MS, LOAD_BUCKETS, Owner, State, sub_bucket};
 use bedrock_lib::replication::pb;
 
 /// The hash space is `[0, 2⁶⁴)`.
@@ -30,76 +34,116 @@ const TRIGGER: f64 = 0.15;
 const TRIES: usize = 16;
 /// Bytes the whole hash space weighs on top of what it stores, so an empty or new cell still spreads ranges by hash.
 const EMPTY: u128 = 1 << 30;
+/// Weight per unit of reported load, so small loads keep their resolution as integer weights.
+const LOAD_SCALE: f64 = 1000.0;
+/// By load, the whole hash space weighs this share of the reported load on top, so cold ranges still spread by hash.
+const LOAD_FLOOR: f64 = 1.0 / 64.0;
 
-/// A member's report of one span it holds, from `start` (its key) to `end`.
+/// What placement weighs ranges by.
+#[derive(Clone, Copy, PartialEq)]
+enum By {
+    Hash,
+    Bytes,
+    Load,
+}
+
+/// A member's report of one span it holds, from `start` (its key) to `end`, as cumulative points `(hash, weight below
+/// it)` from `(start, 0)` to `(end, total)`, linear between them.
 struct Report {
     end: u128,
-    bytes: f64,
-    middle: Option<u128>,
+    points: Vec<(u128, f64)>,
 }
 
-impl Report {
-    /// Estimated bytes from `start` to `x`: half of them on each side of the middle, spread evenly.
-    fn below(&self, start: u128, x: u128) -> f64 {
-        let x = x.clamp(start, self.end);
-        let part =
-            |from: u128, to: u128, bytes: f64| bytes * (x - from) as f64 / (to - from) as f64;
-        match self.middle {
-            Some(m) if x <= m => part(start, m, self.bytes / 2.0),
-            Some(m) => self.bytes / 2.0 + part(m, self.end, self.bytes / 2.0),
-            None => part(start, self.end, self.bytes),
-        }
+/// The weight below `x` on the piecewise linear `points`, clamped to their ends.
+fn below(points: &[(u128, f64)], x: u128) -> f64 {
+    let (first, last) = (points[0], points[points.len() - 1]);
+    let x = x.clamp(first.0, last.0);
+    let i = points.partition_point(|p| p.0 < x);
+    if i == 0 {
+        return first.1;
     }
+    let (a, b) = (points[i - 1], points[i]);
+    a.1 + (b.1 - a.1) * (x - a.0) as f64 / (b.0 - a.0) as f64
 }
 
-/// A member's reports by start.
-fn reports_of(member: &pb::Member) -> BTreeMap<u128, Report> {
+/// A member's reports by start, of bytes, or of load: a span without a load report is left out.
+fn reports_of(member: &pb::Member, by: By) -> BTreeMap<u128, Report> {
     member
         .sizes
         .iter()
         .filter_map(|size| {
             let span = size.span.as_ref()?;
+            let start = u128::from(span.start);
             let end = if span.end == 0 {
                 SPACE
             } else {
                 u128::from(span.end)
             };
-            let report = Report {
-                end,
-                bytes: size.bytes as f64,
-                middle: (size.middle != 0).then_some(u128::from(size.middle)),
+            let points = match by {
+                By::Load if size.load.is_empty() => return None,
+                By::Load if size.load.len() == 1 => vec![(start, 0.0), (end, size.load[0] as f64)],
+                By::Load => {
+                    let mut total = 0.0;
+                    let mut points = vec![(start, 0.0)];
+                    for (i, load) in size.load.iter().enumerate() {
+                        total += *load as f64;
+                        points.push((
+                            sub_bucket(start, end, (i + 1) * LOAD_BUCKETS / size.load.len()),
+                            total,
+                        ));
+                    }
+                    points.dedup_by(|b, a| {
+                        let same = a.0 == b.0;
+                        if same {
+                            a.1 = b.1;
+                        }
+                        same
+                    });
+                    points
+                }
+                _ => {
+                    let bytes = size.bytes as f64;
+                    match size.middle {
+                        0 => vec![(start, 0.0), (end, bytes)],
+                        m => vec![(start, 0.0), (u128::from(m), bytes / 2.0), (end, bytes)],
+                    }
+                }
             };
-            Some((u128::from(span.start), report))
+            Some((start, Report { end, points }))
         })
         .collect()
 }
 
-/// The estimated bytes of `[start, end)` when `reports` cover all of it, with the middle of a report of exactly it.
+/// Cumulative points `(hash, weight below it)`, as in [`Report`].
+type Points = [(u128, f64)];
+
+/// The estimated weight of `[start, end)` when `reports` cover all of it, with the points of a report of exactly it.
 fn estimate(
     reports: &BTreeMap<u128, Report>,
     start: u128,
     end: u128,
-) -> Option<(f64, Option<u128>)> {
-    let (mut bytes, mut covered, mut middle) = (0.0, 0, None);
+) -> Option<(f64, Option<&Points>)> {
+    let (mut weight, mut covered, mut points) = (0.0, 0, None);
     for (&from, report) in reports
         .range(..end)
         .rev()
         .take_while(|(_, r)| r.end > start)
     {
-        bytes += report.below(from, end) - report.below(from, start);
+        weight += below(&report.points, end) - below(&report.points, start);
         covered += report.end.min(end) - from.max(start);
         if (from, report.end) == (start, end) {
-            middle = report.middle;
+            points = Some(report.points.as_slice());
         }
     }
-    (covered == end - start).then_some((bytes, middle))
+    (covered == end - start).then_some((weight, points))
 }
 
 /// The entries to write so every range has `replicas` owners, in distinct failure domains when possible, and members
 /// hold their capacity-weighted share. At most `max_moving` ranges are in handoff at once, counting those already moving.
 /// Ranges of members missing from `members` (removed after the grace period) are reassigned; draining, unhealthy and
 /// non-`l2` members get nothing new, and the ranges a draining member holds hand off like any `leaving` owner's
-/// (#68 / B-21b). Decreasing `replicas` removes excess owners through bounded leaving handoffs.
+/// (#68 / B-21b). Decreasing `replicas` removes excess owners through bounded leaving handoffs. A range whose flush lag
+/// stays over [`FLUSH_LAG_MS`] is split and part of it moved, within the same cap.
 pub fn assign(
     directory: &Directory,
     members: &BTreeMap<String, pb::Member>,
@@ -109,6 +153,7 @@ pub fn assign(
 ) -> Directory {
     let mut plan = Plan::new(directory, members, unhealthy, replicas);
     plan.repair(replicas, max_moving);
+    plan.relieve(max_moving);
     plan.rebalance(max_moving);
     for owners in plan.ranges.values() {
         let nodes: BTreeSet<&str> = owners.iter().map(|owner| owner.node.as_str()).collect();
@@ -132,11 +177,13 @@ struct Plan<'a> {
     order: BTreeSet<(u64, &'a str)>,
     /// Ranges with an owner not yet `ready`.
     moving: usize,
-    /// Each range's weight: its hash span, or its estimated bytes once members report sizes.
+    /// Each range's weight: its hash span, its estimated bytes, or its estimated load.
     weights: BTreeMap<u64, u128>,
-    /// Reported byte middles of ranges as reported, which splits cut around.
-    middles: BTreeMap<u64, u128>,
-    bytes: bool,
+    /// By bytes or load, each range's weight below each of its points, as in [`Report`], which splits cut by.
+    points: BTreeMap<u64, Vec<(u128, f64)>>,
+    by: By,
+    /// Ready ranges whose maintainer reports its flush lag over the bound, with that maintainer.
+    lagging: Vec<(u64, String)>,
 }
 
 impl<'a> Plan<'a> {
@@ -152,10 +199,20 @@ impl<'a> Plan<'a> {
         for owners in ranges.values_mut() {
             owners.retain(|o| members.contains_key(&o.node));
         }
+        let by = if members
+            .values()
+            .any(|m| m.sizes.iter().any(|s| s.load.iter().any(|l| *l > 0)))
+        {
+            By::Load
+        } else if members.values().any(|m| !m.sizes.is_empty()) {
+            By::Bytes
+        } else {
+            By::Hash
+        };
         let reports: BTreeMap<&str, _> = members
             .iter()
             .filter(|(_, m)| !m.sizes.is_empty())
-            .map(|(id, m)| (id.as_str(), reports_of(m)))
+            .map(|(id, m)| (id.as_str(), reports_of(m, by)))
             .collect();
         let mut plan = Plan {
             members,
@@ -166,8 +223,9 @@ impl<'a> Plan<'a> {
             order: BTreeSet::new(),
             moving: 0,
             weights: BTreeMap::new(),
-            middles: BTreeMap::new(),
-            bytes: !reports.is_empty(),
+            points: BTreeMap::new(),
+            by,
+            lagging: Vec::new(),
         };
         // The largest estimate of any owner holding the whole range.
         let mut known = BTreeMap::new();
@@ -180,24 +238,55 @@ impl<'a> Plan<'a> {
             if let Some(best) = estimates.reduce(|a, b| if b.0 > a.0 { b } else { a }) {
                 known.insert(start, best);
             }
+            // The first owner not populating writes the range database (`bedrock-volume`'s `cold::maintainer`).
+            let maintainer = owners.iter().find(|o| o.state != State::Populating);
+            let lag = maintainer.and_then(|o| {
+                let span = members.get(&o.node)?.sizes.iter().find(|s| {
+                    s.span.as_ref().is_some_and(|s| {
+                        u128::from(s.start) == from
+                            && (if s.end == 0 { SPACE } else { u128::from(s.end) }) == end
+                    })
+                })?;
+                Some((span.lag_ms, o.node.clone()))
+            });
+            if let Some((lag, node)) = lag
+                && lag >= FLUSH_LAG_MS
+                && owners.iter().all(|o| o.state == State::Ready)
+            {
+                plan.lagging.push((start, node));
+            }
         }
-        let (bytes, span): (f64, u128) = known.keys().fold((0.0, 0), |(b, s), start| {
+        let (sum, span): (f64, u128) = known.keys().fold((0.0, 0), |(b, s), start| {
             (b + known[start].0, s + plan.span(*start))
         });
-        let density = if span > 0 { bytes / span as f64 } else { 0.0 };
+        let density = if span > 0 { sum / span as f64 } else { 0.0 };
+        // Weight per unit reported, and what the whole space weighs on top.
+        let (scale, floor) = match by {
+            By::Load => (LOAD_SCALE, (sum * LOAD_SCALE * LOAD_FLOOR).max(LOAD_SCALE)),
+            _ => (1.0, EMPTY as f64),
+        };
         for start in plan.ranges.keys().copied().collect::<Vec<_>>() {
             let span = plan.span(start);
-            let weight = match known.get(&start) {
-                _ if !plan.bytes => span,
-                Some((bytes, middle)) => {
-                    if let Some(middle) = middle {
-                        plan.middles.insert(start, *middle);
-                    }
-                    bytes.round() as u128 + span * EMPTY / SPACE
-                }
-                None => (span as f64 * density).round() as u128 + span * EMPTY / SPACE,
-            };
+            if by == By::Hash {
+                plan.weights.insert(start, span);
+                continue;
+            }
+            let (from, end) = (u128::from(start), plan.end(start));
+            let unknown = [(from, 0.0), (end, span as f64 * density)];
+            let (_, points) = known.get(&start).copied().unwrap_or((0.0, None));
+            let points: Vec<(u128, f64)> = match points {
+                Some(points) => points.to_vec(),
+                None => match known.get(&start) {
+                    Some((estimate, _)) => vec![(from, 0.0), (end, *estimate)],
+                    None => unknown.to_vec(),
+                },
+            }
+            .into_iter()
+            .map(|(x, w)| (x, w * scale + (x - from) as f64 * floor / SPACE as f64))
+            .collect();
+            let weight = points[points.len() - 1].1.round() as u128;
             plan.weights.insert(start, weight);
+            plan.points.insert(start, points);
         }
         let starts: Vec<u64> = plan.ranges.keys().copied().collect();
         for start in starts {
@@ -290,7 +379,7 @@ impl<'a> Plan<'a> {
                         .filter(|room| *room > 0)
                         .map_or(size, |room| room.min(size))
                 };
-                let at = self.split(start, piece);
+                let at = self.split(start, piece).unwrap_or(start);
                 for node in picks {
                     self.add(at, node);
                 }
@@ -440,7 +529,7 @@ impl<'a> Plan<'a> {
         let piece = self.piece(d, u);
         for &start in self.held.get(d)? {
             let owners = &self.ranges[&start];
-            let indivisible = self.bytes && self.span(start) < 2 && self.size(start) > piece;
+            let indivisible = self.cut(start, piece).is_none();
             if self.size(start) == 0
                 || indivisible
                 || owners
@@ -472,7 +561,9 @@ impl<'a> Plan<'a> {
 
     /// Hands the tail of `d`'s range to `u`, a [`Plan::piece`] of it.
     fn give(&mut self, start: u64, d: &'a str, u: &'a str) {
-        let at = self.split(start, self.piece(d, u));
+        let at = self
+            .split(start, self.piece(d, u))
+            .expect("donor ranges can be cut to the piece");
         self.mark_leaving(at, d);
         self.add(at, u);
         self.moving += 1;
@@ -490,42 +581,146 @@ impl<'a> Plan<'a> {
         self.set_load(node, self.load[node] - self.size(start));
     }
 
-    /// Splits off the last `piece` of a range's weight and returns where it starts; the whole range if it is no larger,
-    /// or if the range is one hash wide.
-    fn split(&mut self, start: u64, piece: u128) -> u64 {
-        let size = self.size(start);
+    /// Where to cut a range so a part weighing at most `piece` moves: `(start of the part, cut)`, the cut being the
+    /// range's end when it moves whole. By hash and bytes the part is the tail weighing `piece`; by load it is the
+    /// heaviest head or tail ending at a sub-bucket edge. `None` when no such part exists: the range is one hash wide,
+    /// or, by load, every edge leaves more than `piece` on both sides.
+    fn cut(&self, start: u64, piece: u128) -> Option<(u64, u128)> {
+        let (size, from, end) = (self.size(start), u128::from(start), self.end(start));
         if piece >= size {
-            return start;
+            return Some((start, end));
         }
-        let (from, end) = (u128::from(start), self.end(start));
-        let at = if !self.bytes {
-            start + (size - piece) as u64
-        } else if end - from < 2 {
-            return start;
-        } else {
-            let (w, p) = (size as f64, piece as f64);
-            let share = |part: f64, of: f64, hashes: u128| (hashes as f64 * part / of) as u128;
-            let at = match self.middles.get(&start) {
-                Some(&m) if p <= w / 2.0 => end - share(p, w / 2.0, end - m),
-                Some(&m) => m - share(p - w / 2.0, w / 2.0, m - from),
-                None => end - share(p, w, end - from),
+        if self.by == By::Hash {
+            let at = start + (size - piece) as u64;
+            return Some((at, u128::from(at)));
+        }
+        if end - from < 2 {
+            return None;
+        }
+        let points = &self.points[&start];
+        if self.by == By::Bytes {
+            // The hash below which the weight is `size - piece`.
+            let want = (size - piece) as f64;
+            let i = points
+                .partition_point(|p| p.1 < want)
+                .clamp(1, points.len() - 1);
+            let ((x0, w0), (x1, w1)) = (points[i - 1], points[i]);
+            let at = if w1 > w0 {
+                x0 + ((x1 - x0) as f64 * (want - w0) / (w1 - w0)) as u128
+            } else {
+                x1
             };
-            at.clamp(from + 1, end - 1) as u64
-        };
+            let at = at.clamp(from + 1, end - 1);
+            return Some((at as u64, at));
+        }
+        let mut best: Option<(u128, u64, u128)> = None;
+        for &(at, below) in &points[1..points.len() - 1] {
+            let head = (below.round() as u128).min(size);
+            for (part, moving) in [(size - head, at as u64), (head, start)] {
+                if part > 0 && part <= piece && best.is_none_or(|(b, _, _)| part > b) {
+                    best = Some((part, moving, at));
+                }
+            }
+        }
+        best.map(|(_, moving, at)| (moving, at))
+    }
+
+    /// Splits off a part of a range weighing at most `piece`, as [`Plan::cut`] finds it, and returns where the part
+    /// starts: `start` itself when the whole range is the part; `None` when no part fits.
+    fn split(&mut self, start: u64, piece: u128) -> Option<u64> {
+        let (moving, at) = self.cut(start, piece)?;
+        if at < self.end(start) {
+            self.split_at(start, at);
+        }
+        Some(moving)
+    }
+
+    /// Splits a range at the hash `at` inside it; both parts keep its owners.
+    fn split_at(&mut self, start: u64, at: u128) {
+        let (size, from) = (self.size(start), u128::from(start));
         assert!(
-            piece > 0 && at > start,
+            from < at && at < self.end(start),
             "a split must fall inside the range"
         );
-        self.weights.insert(start, size - piece);
-        self.weights.insert(at, piece);
-        self.middles.remove(&start);
+        let at = at as u64;
+        let head = match self.by {
+            By::Hash => u128::from(at) - from,
+            _ => {
+                let points = self.points.remove(&start).expect("weighed by points");
+                let cut = below(&points, u128::from(at));
+                let mut head: Vec<_> = points
+                    .iter()
+                    .copied()
+                    .filter(|p| p.0 < u128::from(at))
+                    .collect();
+                head.push((u128::from(at), cut));
+                let mut tail = vec![(u128::from(at), 0.0)];
+                tail.extend(
+                    points
+                        .iter()
+                        .filter(|p| p.0 > u128::from(at))
+                        .map(|&(x, w)| (x, w - cut)),
+                );
+                self.points.insert(start, head);
+                self.points.insert(at, tail);
+                (cut.round() as u128).min(size)
+            }
+        };
+        self.weights.insert(start, head);
+        self.weights.insert(at, size - head);
         let owners = self.ranges[&start].clone();
         for owner in owners.iter().filter(|o| holds(o)) {
             let node = self.members.get_key_value(&owner.node).unwrap().0.as_str();
             self.held.get_mut(node).unwrap().insert(at);
         }
         self.ranges.insert(at, owners);
-        at
+    }
+
+    /// Splits each lagging range near the middle of its weight and hands the upper part from its maintainer to the
+    /// least-loaded eligible member that does not own it, so each part gets a database writer of its own, the moved
+    /// one on another node. A range one hash wide moves whole. Within the cap on moving ranges.
+    fn relieve(&mut self, max_moving: usize) {
+        for (start, maintainer) in std::mem::take(&mut self.lagging) {
+            if self.moving >= max_moving {
+                return;
+            }
+            let Some(new) = self.pick(start, 1).first().copied() else {
+                continue;
+            };
+            let (from, end) = (u128::from(start), self.end(start));
+            let at = if end - from < 2 {
+                start
+            } else if self.by == By::Hash {
+                let at = from + (end - from) / 2;
+                self.split_at(start, at);
+                at as u64
+            } else {
+                // The cut closest to half the weight: any point by load, anywhere by bytes.
+                let points = &self.points[&start];
+                let half = points[points.len() - 1].1 / 2.0;
+                let at = if self.by == By::Load {
+                    points[1..points.len() - 1]
+                        .iter()
+                        .min_by(|a, b| (a.1 - half).abs().total_cmp(&(b.1 - half).abs()))
+                        .map(|p| p.0)
+                } else {
+                    let piece = (self.size(start) / 2).max(1);
+                    self.cut(start, piece)
+                        .map(|(_, at)| at)
+                        .filter(|at| *at < end)
+                };
+                match at {
+                    Some(at) => {
+                        self.split_at(start, at);
+                        at as u64
+                    }
+                    None => start,
+                }
+            };
+            self.mark_leaving(at, &maintainer);
+            self.add(at, new);
+            self.moving += 1;
+        }
     }
 
     fn add(&mut self, start: u64, node: &'a str) {

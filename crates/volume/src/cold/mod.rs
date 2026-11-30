@@ -273,6 +273,8 @@ pub struct Cold {
     writers: Mutex<BTreeMap<(u64, u64), Arc<Maintained>>>,
     /// When a fenced span may be opened again.
     fenced: Mutex<BTreeMap<(u64, u64), Instant>>,
+    /// Since when each maintained span has ended its flush rounds with work left or an error (#127 / S-19).
+    behind: Mutex<BTreeMap<(u64, u64), Instant>>,
     /// Catalogs cold reads and copies used, by cell; dropped when a read through one fails.
     catalogs: Mutex<BTreeMap<String, Arc<Catalog>>>,
     /// The last owed actor [`Cold::settle`] tried, by key: the next tick starts after it, so an actor whose truncation
@@ -319,6 +321,7 @@ impl Cold {
             node: node.to_owned(),
             writers: Mutex::default(),
             fenced: Mutex::default(),
+            behind: Mutex::default(),
             catalogs: Mutex::default(),
             settle_cursor: Mutex::default(),
             mark: Mutex::new(0),
@@ -357,6 +360,16 @@ impl Cold {
         self.writer((start, end)).map_or(0, |m| m.db.size())
     }
 
+    /// How long the database of `[start, end)` has been behind its slot log, by this node's flush rounds; zero when it
+    /// caught up in the last round or this node does not write it.
+    pub fn lag(&self, start: u64, end: u64) -> Duration {
+        self.behind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(start, end))
+            .map_or(Duration::ZERO, Instant::elapsed)
+    }
+
     /// One flush round: every range this node maintains, then the truncations other slots still owe. Ranges it no
     /// longer maintains are closed. Errors are logged per range; one range's trouble does not hold up the others.
     pub async fn tick(&self, directory: &Directory) {
@@ -383,16 +396,32 @@ impl Cold {
         for maintained in stale {
             close(&maintained.name, maintained.db.as_ref()).await;
         }
-        for (start, end) in ranges {
+        self.behind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|span, _| ranges.contains(span));
+        for &(start, end) in &ranges {
+            let mut caught_up = false;
             for _ in 0..FLUSH_ROUNDS {
                 match self.flush(start, end).await {
                     Ok(true) => continue,
-                    Ok(false) => break,
+                    Ok(false) => {
+                        caught_up = true;
+                        break;
+                    }
                     Err(error) => {
                         tracing::warn!(%error, start, end, "range flush failed");
                         break;
                     }
                 }
+            }
+            let mut behind = self.behind.lock().unwrap_or_else(PoisonError::into_inner);
+            if caught_up {
+                behind.remove(&(start, end));
+            } else {
+                behind
+                    .entry((start, end))
+                    .or_insert_with(bedrock_lib::monotonic_now);
             }
         }
         self.settle().await;

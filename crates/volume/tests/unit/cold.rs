@@ -2252,3 +2252,23 @@ async fn an_append_past_a_flush_still_landing_is_taken() {
     assert_eq!(answer.refused, Refusal::None as i32, "{answer:?}");
     assert_eq!(answer.slot.unwrap().end.unwrap().seq, 3);
 }
+
+/// A range whose flushes keep failing or leaving work has a flush lag that grows from the first such round, and none
+/// once a round catches up (#127 / S-19).
+#[tokio::test(start_paused = true)]
+async fn flush_lag_counts_from_the_first_round_left_behind() {
+    let bucket = Memory::default();
+    let n = node(&bucket, "n1", u64::MAX);
+    claim(&n.store, 0);
+    append(&n.store, 0, 0, vec![entry(1, &[("a", Some("1"))])], 1).unwrap();
+    assert_eq!(n.cold.lag(0, 0), Duration::ZERO);
+    bucket.fail(u64::MAX, false);
+    n.cold.tick(&n.directory).await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    n.cold.tick(&n.directory).await;
+    assert!(n.cold.lag(0, 0) >= Duration::from_secs(5));
+    bucket.fail(0, false);
+    n.cold.tick(&n.directory).await;
+    assert_eq!(n.cold.lag(0, 0), Duration::ZERO);
+    assert_eq!(flushed(&n.store, 0), 1);
+}
