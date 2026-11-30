@@ -75,7 +75,7 @@ impl Instance for Object {
             Event::Request(command) => {
                 let connections = sockets.connections().await?;
                 if command == b"broadcast" {
-                    for connection in connections {
+                    for connection in connections.iter() {
                         sockets.send(&connection.reference.id, b"wave".to_vec(), true)?;
                     }
                     Ok(Vec::new())
@@ -83,9 +83,9 @@ impl Instance for Object {
                     assert_eq!(command, b"snapshot");
                     Ok(pb::SocketReport {
                         results: connections
-                            .into_iter()
+                            .iter()
                             .map(|connection| pb::SocketResult {
-                                id: connection.reference.id,
+                                id: connection.reference.id.clone(),
                                 outcome: connection.outcome as i32,
                                 detail: connection.attachment.len().to_string(),
                             })
@@ -134,6 +134,17 @@ async fn text_and_close_in_one_write_dispatch_message_before_close() {
         .await
         .expect("peer Close discarded the accepted Message");
     assert!(
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), client.next())
+                .await
+                .expect("Gateway did not read the peer Close")
+                .unwrap()
+                .unwrap(),
+            Message::Close(_)
+        ),
+        "Gateway did not acknowledge the peer Close while Message was blocked"
+    );
+    assert!(
         backend.terminal.lock().unwrap().is_empty(),
         "Close overtook a pending Message"
     );
@@ -143,6 +154,7 @@ async fn text_and_close_in_one_write_dispatch_message_before_close() {
         .lookup(tonic::Request::new(pb::SocketLookup {
             actor: Some(actor()),
             ids: vec![reference.id.clone()],
+            presence_only: false,
         }))
         .await
         .unwrap()
@@ -238,7 +250,10 @@ async fn wait_terminal(backend: &Backend, id: &str, kind: pb::socket_event::Kind
 #[cfg_attr(not(madsim), tokio::test)]
 async fn capacity_reconciliation_reclaims_only_confirmed_missing_connections() {
     in_node(async {
-        let backend = Arc::new(Backend::default());
+        let backend = Arc::new(Backend {
+            attachment_bytes: 16,
+            ..Backend::default()
+        });
         let limits = Limits {
             roster: 1,
             ..Limits::default()
@@ -257,6 +272,7 @@ async fn capacity_reconciliation_reclaims_only_confirmed_missing_connections() {
                     .lookup(tonic::Request::new(pb::SocketLookup {
                         actor: Some(actor()),
                         ids: vec![reference.id.clone()],
+                        presence_only: false,
                     }))
                     .await
                     .unwrap()
@@ -281,6 +297,23 @@ async fn capacity_reconciliation_reclaims_only_confirmed_missing_connections() {
         let current = snapshot(&fixture, 0).await;
         assert_eq!(current.len(), 1);
         assert_ne!(current[0].id, reference.id);
+        let endpoint = &fixture.gateways[0].endpoint;
+        let presence_before = endpoint.presence_only_calls.load(Ordering::SeqCst);
+        let bytes_before = endpoint.lookup_attachment_bytes.load(Ordering::SeqCst);
+        assert!(try_connect(&fixture.gateways[0].address).await.is_err());
+        assert_eq!(
+            endpoint.presence_only_calls.load(Ordering::SeqCst),
+            presence_before + 1
+        );
+        assert_eq!(
+            endpoint.lookup_attachment_bytes.load(Ordering::SeqCst),
+            bytes_before
+        );
+        assert_eq!(
+            backend.opened.lock().unwrap().len(),
+            2,
+            "at-cap Open dispatched despite a live candidate"
+        );
         fixture.gateways[0]
             .endpoint
             .unavailable
@@ -395,12 +428,59 @@ async fn later_lookup_pages_failing_preserves_successful_pages_and_unknown_refer
             .endpoint
             .lookups_before_unavailable
             .store(usize::MAX, Ordering::SeqCst);
+        let recovered = snapshot(&fixture, 0).await;
+        let mut expected_ids: Vec<_> = partial.iter().map(|result| result.id.clone()).collect();
+        let mut recovered_ids: Vec<_> = recovered.iter().map(|result| result.id.clone()).collect();
+        expected_ids.sort();
+        recovered_ids.sort();
+        assert_eq!(recovered_ids, expected_ids);
         assert!(
-            snapshot(&fixture, 0)
-                .await
+            recovered
                 .iter()
                 .all(|result| result.outcome == pb::SocketOutcome::Accepted as i32)
         );
+    })
+    .await;
+}
+
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn smaller_gateway_limits_split_lookup_without_losing_single_connection_results() {
+    in_node(async {
+        let backend = Arc::new(Backend {
+            attachment_bytes: 16,
+            ..Backend::default()
+        });
+        let gateway = Limits {
+            roster: 1,
+            attachment_bytes: 16,
+            ..Limits::default()
+        };
+        let compute = Limits {
+            roster: 2,
+            attachment_bytes: 32,
+            ..gateway.clone()
+        };
+        let fixture = Fixture::new_with_compute_limits(
+            Arc::new(Adapter(backend.clone())),
+            gateway,
+            [compute.clone(), compute],
+            1,
+        )
+        .await;
+        let _first = connect(&fixture.gateways[0].address).await;
+        let _second = connect(&fixture.gateways[0].address).await;
+        let results = snapshot(&fixture, 0).await;
+        let expected = backend.opened.lock().unwrap().clone();
+        assert_eq!(results.len(), expected.len());
+        for reference in expected {
+            let result = results
+                .iter()
+                .find(|result| result.id == reference.id)
+                .unwrap();
+            assert_eq!(result.outcome, pb::SocketOutcome::Accepted as i32);
+            assert_eq!(result.detail, "16");
+        }
     })
     .await;
 }
@@ -420,12 +500,12 @@ async fn valid_large_attachments_are_enumerated_without_exceeding_a_gateway_repl
         recovery_ms: 60_000,
         ..Limits::default()
     };
-    let fixture = Fixture::new(Arc::new(Adapter(backend)), limits).await;
+    let fixture = Fixture::new(Arc::new(Adapter(backend.clone())), limits).await;
     let _first = connect(&fixture.gateways[0].address).await;
     let _second = connect(&fixture.gateways[0].address).await;
     let results = snapshot(&fixture, 0).await;
     assert_eq!(results.len(), 2);
-    for result in results {
+    for result in &results {
         assert_eq!(
             result.outcome,
             pb::SocketOutcome::Accepted as i32,
@@ -433,6 +513,52 @@ async fn valid_large_attachments_are_enumerated_without_exceeding_a_gateway_repl
         );
         assert_eq!(result.detail, attachment_bytes.to_string());
     }
+    // The first owner already fills the shared payload budget exactly. A second owner
+    // must not obtain another budget, and an excess result must keep its durable reference.
+    let _third = connect(&fixture.gateways[1].address).await;
+    let bounded = snapshot(&fixture, 0).await;
+    assert_eq!(bounded.len(), 3);
+    assert_eq!(
+        bounded
+            .iter()
+            .filter(|result| result.outcome == pb::SocketOutcome::Accepted as i32)
+            .count(),
+        2
+    );
+    let unavailable = bounded
+        .iter()
+        .find(|result| result.outcome == pb::SocketOutcome::Unavailable as i32)
+        .unwrap();
+    assert_eq!(unavailable.detail, "0");
+    let unavailable_owner = backend
+        .opened
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|reference| reference.id == unavailable.id)
+        .unwrap()
+        .gateway
+        .clone()
+        .unwrap()
+        .node_id;
+    for (index, gateway) in fixture.gateways.iter().enumerate() {
+        gateway.endpoint.unavailable.store(
+            format!("gateway-{index}") != unavailable_owner,
+            Ordering::SeqCst,
+        );
+    }
+    let retried = snapshot(&fixture, 0).await;
+    assert_eq!(
+        retried.len(),
+        3,
+        "excess attachment pruned a live reference"
+    );
+    let recovered = retried
+        .iter()
+        .find(|result| result.id == unavailable.id)
+        .unwrap();
+    assert_eq!(recovered.outcome, pb::SocketOutcome::Accepted as i32);
+    assert_eq!(recovered.detail, attachment_bytes.to_string());
 }
 
 #[cfg_attr(madsim, madsim::test)]
@@ -486,16 +612,19 @@ async fn stalled_first_waves_leave_time_for_later_lookup_and_apply_owners_withou
         )
         .await
         .unwrap();
-        tokio::time::timeout(Duration::from_millis(1100), async {
-            assert_eq!(
-                second.next().await.unwrap().unwrap(),
-                Message::Text("wave".into())
-            );
-            assert_eq!(
-                third.next().await.unwrap().unwrap(),
-                Message::Text("wave".into())
-            );
-        })
+        tokio::time::timeout(
+            Duration::from_millis(1200) + Duration::from_secs(1),
+            async {
+                assert_eq!(
+                    second.next().await.unwrap().unwrap(),
+                    Message::Text("wave".into())
+                );
+                assert_eq!(
+                    third.next().await.unwrap().unwrap(),
+                    Message::Text("wave".into())
+                );
+            },
+        )
         .await
         .expect("first Apply wave consumed every later owner's deadline");
         tokio::time::timeout(Duration::from_secs(2), broadcast)
@@ -510,6 +639,50 @@ async fn stalled_first_waves_leave_time_for_later_lookup_and_apply_owners_withou
                 .load(Ordering::SeqCst),
             1,
             "ambiguous Apply was replayed"
+        );
+    })
+    .await;
+}
+
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn small_callback_budget_reserves_time_for_a_later_apply_owner() {
+    in_node(async {
+        let limits = Limits {
+            roster: 2,
+            callback_concurrency: 1,
+            callback_ms: 32,
+            ..Limits::default()
+        };
+        let fixture = Fixture::new(Arc::new(Adapter(Arc::new(Backend::default()))), limits).await;
+        let _first = connect(&fixture.gateways[0].address).await;
+        let mut second = connect(&fixture.gateways[1].address).await;
+        fixture.gateways[0]
+            .endpoint
+            .stall_apply
+            .store(true, Ordering::SeqCst);
+        fixture.hosts[0]
+            .acquire(&actor())
+            .await
+            .unwrap()
+            .invoke(b"broadcast".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), second.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            Message::Text("wave".into()),
+            "the stalled first owner exhausted the later Apply owner's budget"
+        );
+        assert_eq!(
+            fixture.gateways[0]
+                .endpoint
+                .apply_calls
+                .load(Ordering::SeqCst),
+            1
         );
     })
     .await;

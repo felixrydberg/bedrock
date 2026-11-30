@@ -238,7 +238,12 @@ message SocketEffect {
 enum SocketOutcome { ACCEPTED = 0; MISSING = 1; OVERLOADED = 2; UNAVAILABLE = 3; UNCERTAIN = 4; STALE = 5; }
 message SocketResult { string id = 1; SocketOutcome outcome = 2; string detail = 3; }
 message SocketReport { repeated SocketResult results = 1; }
-message SocketLookup { Actor actor = 1; repeated string ids = 2; }
+message SocketLookup {
+  Actor actor = 1;
+  repeated string ids = 2;
+  // Admission needs liveness only; omit attachment payloads from the response.
+  bool presence_only = 3;
+}
 message SocketSnapshot { string id = 1; SocketOutcome outcome = 2; bytes attachment = 3; }
 message SocketSnapshots { repeated SocketSnapshot sockets = 1; }
 message SocketApply {

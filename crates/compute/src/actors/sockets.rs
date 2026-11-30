@@ -1,7 +1,7 @@
 //! S-15: recoverable references and event-scoped outputs; transport/attachments remain at the Gateway.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bedrock_lib::admin::Admin;
@@ -35,8 +35,9 @@ pub(crate) struct Settings {
 
 impl Settings {
     fn budget(&self, owners: usize) -> Duration {
-        Duration::from_millis(self.limits.callback_ms)
-            / owners.div_ceil(self.limits.callback_concurrency).max(1) as u32
+        let waves = owners.div_ceil(self.limits.callback_concurrency).max(1) as u32;
+        // Leave one timer tick per wave inside the shared deadline.
+        Duration::from_millis(self.limits.callback_ms.saturating_sub(u64::from(waves))) / waves
     }
 
     pub fn new(admin: &Admin, client: Arc<Client>, limits: Limits) -> Result<Self, Status> {
@@ -86,7 +87,7 @@ pub struct Context<'a> {
     storage: &'a Storage,
     settings: Option<&'a Settings>,
     references: Option<BTreeMap<String, pb::SocketConnection>>,
-    snapshots: Option<Vec<Connection>>,
+    snapshots: Option<Arc<[Connection]>>,
     opening: Option<pb::SocketConnection>,
     retiring: BTreeSet<String>,
     effects: Vec<pb::SocketEffect>,
@@ -238,13 +239,12 @@ impl<'a> Context<'a> {
                 }
                 let limit = self.settings()?.limits.roster;
                 if self.references.as_ref().unwrap().len() >= limit {
-                    self.connections().await?;
+                    self.lookup(true).await?;
                     let retiring = &self.retiring;
                     self.references
                         .as_mut()
                         .unwrap()
                         .retain(|id, _| !retiring.contains(id));
-                    self.snapshots = None;
                 }
                 if self.references.as_ref().unwrap().len() >= limit {
                     return Err(failure("actor connection limit"));
@@ -269,11 +269,17 @@ impl<'a> Context<'a> {
     }
 
     /// Enumerates all durable candidates, preserving unavailable owner results explicitly.
-    pub async fn connections(&mut self) -> Result<Vec<Connection>, Error> {
+    pub async fn connections(&mut self) -> Result<Arc<[Connection]>, Error> {
         self.load().await?;
         if let Some(snapshots) = &self.snapshots {
             return Ok(snapshots.clone());
         }
+        let snapshots = self.lookup(false).await?;
+        self.snapshots = Some(snapshots.clone());
+        Ok(snapshots)
+    }
+
+    async fn lookup(&mut self, presence_only: bool) -> Result<Arc<[Connection]>, Error> {
         let settings = self.settings()?;
         let mut groups: BTreeMap<Owner, (Member, Vec<pb::SocketConnection>)> = BTreeMap::new();
         for reference in self.references.as_ref().expect("loaded roster").values() {
@@ -290,9 +296,10 @@ impl<'a> Context<'a> {
         let client = &settings.client;
         let max_attachment = settings.limits.attachment_bytes;
         let budget = settings.budget(groups.len());
-        let page_len = (websockets::SNAPSHOT_BYTES
-            / (max_attachment + websockets::SNAPSHOT_OVERHEAD))
-            .min(settings.limits.roster);
+        let page_len = websockets::SNAPSHOT_BYTES
+            / (if presence_only { 0 } else { max_attachment } + websockets::SNAPSHOT_OVERHEAD);
+        let retained = Mutex::new(0);
+        let retained = &retained;
         let mut pending = stream::iter(groups.into_values().map(|(member, refs)| async move {
             let owner_deadline = deadline.min(bedrock_lib::monotonic_now() + budget);
             let mut snapshots: Vec<_> = refs
@@ -303,12 +310,18 @@ impl<'a> Context<'a> {
                     attachment: Vec::new(),
                 })
                 .collect();
-            for page in snapshots.chunks_mut(page_len) {
+            let mut pages: VecDeque<_> = (0..snapshots.len())
+                .step_by(page_len)
+                .map(|start| (start, (start + page_len).min(snapshots.len())))
+                .collect();
+            while let Some((start, end)) = pages.pop_front() {
                 if bedrock_lib::monotonic_now() >= owner_deadline {
                     break;
                 }
+                let page = &mut snapshots[start..end];
                 let request = pb::SocketLookup {
                     actor: Some(actor.clone()),
+                    presence_only,
                     ids: page
                         .iter()
                         .map(|connection| connection.reference.id.clone())
@@ -322,13 +335,22 @@ impl<'a> Context<'a> {
                             .lookup(request)
                             .await
                     }));
-                let Ok(Ok(answer)) = tokio::time::timeout(
+                let answer = match tokio::time::timeout(
                     owner_deadline.saturating_duration_since(bedrock_lib::monotonic_now()),
                     call,
                 )
                 .await
-                else {
-                    break;
+                {
+                    Ok(Ok(answer)) => answer,
+                    Ok(Err(error)) if error.code() == tonic::Code::ResourceExhausted => {
+                        if end - start > 1 {
+                            let mid = start + (end - start) / 2;
+                            pages.push_front((mid, end));
+                            pages.push_front((start, mid));
+                        }
+                        continue;
+                    }
+                    _ => break,
                 };
                 let mut received: BTreeMap<_, _> = answer
                     .sockets
@@ -340,9 +362,16 @@ impl<'a> Context<'a> {
                     (connection.outcome, connection.attachment) = match snapshot {
                         Some(s)
                             if s.outcome == pb::SocketOutcome::Accepted as i32
-                                && s.attachment.len() <= max_attachment =>
+                                && s.attachment.len() <= max_attachment
+                                && (!presence_only || s.attachment.is_empty()) =>
                         {
-                            (pb::SocketOutcome::Accepted, s.attachment)
+                            let mut bytes = retained.lock().unwrap();
+                            if s.attachment.len() <= websockets::SNAPSHOT_BYTES - *bytes {
+                                *bytes += s.attachment.len();
+                                (pb::SocketOutcome::Accepted, s.attachment)
+                            } else {
+                                (pb::SocketOutcome::Unavailable, Vec::new())
+                            }
                         }
                         Some(s)
                             if s.outcome == pb::SocketOutcome::Missing as i32
@@ -369,8 +398,7 @@ impl<'a> Context<'a> {
             }
         }
         snapshots.sort_by(|a, b| a.reference.id.cmp(&b.reference.id));
-        self.snapshots = Some(snapshots.clone());
-        Ok(snapshots)
+        Ok(snapshots.into())
     }
 
     fn push(&mut self, effect: pb::SocketEffect) -> Result<(), Error> {

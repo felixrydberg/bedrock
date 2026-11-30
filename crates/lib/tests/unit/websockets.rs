@@ -11,6 +11,20 @@ fn externally_supplied_limits_cannot_overflow_runtime_budgets() {
     largest_attachment.validate().unwrap();
     largest_attachment.attachment_bytes += 1;
     assert!(largest_attachment.validate().is_err());
+    let mut rounding = Limits {
+        callback_ms: 1,
+        callback_concurrency: 1,
+        roster: 2,
+        ..Limits::default()
+    };
+    assert_eq!(
+        rounding.validate().unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    rounding.callback_ms = 2;
+    assert!(rounding.validate().is_err());
+    rounding.callback_ms = 3;
+    rounding.validate().unwrap();
     for invalid in [
         Limits {
             queue_messages: usize::MAX,

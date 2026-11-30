@@ -77,6 +77,7 @@ impl Limits {
             || self.roster > MAX_ROSTER
             || self.effects > 4096
             || self.callback_concurrency > 16
+            || self.callback_ms <= self.roster.div_ceil(self.callback_concurrency) as u64
         {
             return Err(Status::invalid_argument(
                 "invalid WebSocket resource limits",

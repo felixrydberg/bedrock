@@ -30,22 +30,32 @@ use tonic::{Request, Response, Status, Streaming};
 
 #[derive(Default)]
 struct DurabilityState {
-    durable: BTreeMap<String, BTreeSet<u16>>,
+    logs: BTreeMap<(u16, Vec<u8>), Vec<String>>,
     upgrades: Vec<BTreeMap<String, BTreeSet<u16>>>,
 }
 /// Snapshots the real durable-write ledger before an HTTP 101 is handed to hyper.
 #[derive(Default)]
 pub struct Durability(Mutex<DurabilityState>);
 impl Durability {
-    fn written(&self, slot: u16, ids: Vec<String>) {
-        let mut state = self.0.lock().unwrap();
-        for id in ids {
-            state.durable.entry(id).or_default().insert(slot);
-        }
+    fn copies(&self, id: &str) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .logs
+            .iter()
+            .filter(|(_, ids)| ids.iter().any(|stored| stored == id))
+            .map(|((slot, _), _)| *slot)
+            .collect::<BTreeSet<_>>()
+            .len()
     }
     fn response_ready(&self) {
         let mut state = self.0.lock().unwrap();
-        let durable = state.durable.clone();
+        let mut durable: BTreeMap<String, BTreeSet<u16>> = BTreeMap::new();
+        for ((slot, _), ids) in &state.logs {
+            for id in ids {
+                durable.entry(id.clone()).or_default().insert(*slot);
+            }
+        }
         state.upgrades.push(durable);
     }
     pub fn copies_before_first_upgrade(&self, id: &str) -> usize {
@@ -72,21 +82,47 @@ impl StorageEngine for ObservedEngine {
         self.inner.scan(range)
     }
     fn write(&self, batch: WriteBatch) -> StorageResult<()> {
-        let ids = batch
-            .ops
-            .iter()
-            .filter_map(|op| match op {
-                WriteOp::Put { value, .. } => pb::Entry::decode(value.as_slice()).ok(),
-                _ => None,
-            })
-            .flat_map(|entry| entry.changes)
-            .filter_map(|change| change.value)
-            .filter_map(|value| pb::SocketConnection::decode(value.as_slice()).ok())
-            .filter(|connection| bedrock_lib::websockets::connection(connection).is_ok())
-            .map(|connection| connection.id)
-            .collect();
+        // Serialize observation with the underlying write: concurrent actor batches must not
+        // reorder a successful delete and put in the ledger after returning from the adapter.
+        let mut state = self.observer.0.lock().unwrap();
+        let ops = batch.ops.clone();
         self.inner.write(batch)?;
-        self.observer.written(self.slot, ids);
+        for op in ops {
+            match op {
+                WriteOp::Put { key, value } => {
+                    let ids = bedrock_volume::store::prefix_len(&key)
+                        .filter(|&len| key[len..].starts_with(b"log/") && key.len() == len + 12)
+                        .and_then(|_| pb::Entry::decode(value.as_slice()).ok())
+                        .into_iter()
+                        .flat_map(|entry| entry.changes)
+                        .filter_map(|change| {
+                            let value = change.value?;
+                            let connection = pb::SocketConnection::decode(value.as_slice()).ok()?;
+                            (change.key
+                                == [b"bedrock/socket/".as_slice(), connection.id.as_bytes()]
+                                    .concat())
+                            .then_some(connection)
+                        })
+                        .filter(|connection| {
+                            bedrock_lib::websockets::connection(connection).is_ok()
+                        })
+                        .map(|connection| connection.id)
+                        .collect::<Vec<_>>();
+                    state.logs.remove(&(self.slot, key.clone()));
+                    if !ids.is_empty() {
+                        state.logs.insert((self.slot, key), ids);
+                    }
+                }
+                WriteOp::Delete { key } => {
+                    state.logs.remove(&(self.slot, key));
+                }
+                WriteOp::DeleteRange(range) => {
+                    state
+                        .logs
+                        .retain(|(slot, key), _| *slot != self.slot || !range.contains(key));
+                }
+            }
+        }
         Ok(())
     }
     fn revision(&self, name: &str) -> StorageResult<Option<u64>> {
@@ -264,17 +300,12 @@ pub struct OwnerEndpoint {
     pub unavailable: AtomicBool,
     pub stall_apply: AtomicBool,
     pub apply_started: Notify,
-    pub apply_active: AtomicUsize,
     pub apply_calls: AtomicUsize,
+    pub presence_only_calls: AtomicUsize,
+    pub lookup_attachment_bytes: AtomicUsize,
     pub stall_lookup: AtomicBool,
     pub lookup_started: Notify,
     pub lookups_before_unavailable: AtomicUsize,
-}
-struct ActiveApply<'a>(&'a AtomicUsize);
-impl Drop for ActiveApply<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
 }
 #[tonic::async_trait]
 impl pb::sockets_server::Sockets for OwnerEndpoint {
@@ -282,6 +313,9 @@ impl pb::sockets_server::Sockets for OwnerEndpoint {
         &self,
         request: Request<pb::SocketLookup>,
     ) -> Result<Response<pb::SocketSnapshots>, Status> {
+        if request.get_ref().presence_only {
+            self.presence_only_calls.fetch_add(1, Ordering::SeqCst);
+        }
         self.lookup_started.notify_one();
         if self.unavailable.load(Ordering::SeqCst)
             || self.lookups_before_unavailable.load(Ordering::SeqCst) == 0
@@ -293,6 +327,15 @@ impl pb::sockets_server::Sockets for OwnerEndpoint {
         }
         let current = self.current.lock().unwrap().clone();
         let answer = pb::sockets_server::Sockets::lookup(current.as_ref(), request).await?;
+        self.lookup_attachment_bytes.fetch_add(
+            answer
+                .get_ref()
+                .sockets
+                .iter()
+                .map(|socket| socket.attachment.len())
+                .sum(),
+            Ordering::SeqCst,
+        );
         let mut left = self.lookups_before_unavailable.load(Ordering::SeqCst);
         while left != usize::MAX && left != 0 {
             match self.lookups_before_unavailable.compare_exchange_weak(
@@ -312,8 +355,6 @@ impl pb::sockets_server::Sockets for OwnerEndpoint {
         request: Request<pb::SocketApply>,
     ) -> Result<Response<pb::SocketReport>, Status> {
         self.apply_calls.fetch_add(1, Ordering::SeqCst);
-        self.apply_active.fetch_add(1, Ordering::SeqCst);
-        let _active = ActiveApply(&self.apply_active);
         self.apply_started.notify_one();
         if self.unavailable.load(Ordering::SeqCst) {
             return Err(Status::unavailable("owner partition"));
@@ -373,16 +414,95 @@ impl Gateway {
 pub struct Fixture {
     pub hosts: Vec<ActorHost>,
     pub computes: Vec<String>,
+    pub compute_admins: Vec<Arc<Admin>>,
     pub durability: Arc<Durability>,
     pub volumes_online: Vec<Arc<AtomicBool>>,
     pub gateways: Vec<Gateway>,
     pub compute_online: Arc<AtomicBool>,
     pub compute_refused: Arc<AtomicUsize>,
     pub lose_message_reply: Arc<AtomicBool>,
+    stores: Vec<Arc<Store>>,
     control: Arc<Control>,
     second: rp::Member,
 }
 impl Fixture {
+    /// Exercise real tail replacement on a separate actor before any HTTP upgrade. Its
+    /// uncommitted candidate must disappear from the observer when Store deletes its log.
+    pub fn replace_uncommitted_socket_tail(&self) -> String {
+        let reference = pb::SocketConnection {
+            id: "f".repeat(32),
+            gateway: Some(self.gateways[0].owner.clone()),
+        };
+        let mut target = actor();
+        target.id = format!("eu_{}a", "c".repeat(25));
+        let target = bedrock_volume::store::Actor::new(&target).unwrap();
+        let holder = pb::Holder {
+            cell: "cell".into(),
+            host: "tail-regression".into(),
+        };
+        for store in &self.stores[..2] {
+            let (answer, _) = store.claim(&target, &holder, 1, 0, |_| false).unwrap();
+            assert_eq!(answer.refused, pb::Refusal::None as i32);
+            let outcome = store
+                .append(
+                    &target,
+                    &pb::AppendRequest {
+                        holder: Some(holder.clone()),
+                        epoch: 1,
+                        entries: vec![
+                            pb::Entry {
+                                seq: 1,
+                                epoch: 1,
+                                kind: pb::entry::Kind::Noop as i32,
+                                ..Default::default()
+                            },
+                            pb::Entry {
+                                seq: 2,
+                                epoch: 1,
+                                changes: vec![pb::Change {
+                                    key: [b"bedrock/socket/".as_slice(), reference.id.as_bytes()]
+                                        .concat(),
+                                    value: Some(reference.encode_to_vec()),
+                                }],
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(outcome.answer.refused, pb::Refusal::None as i32);
+            assert_eq!(outcome.answer.slot.as_ref().unwrap().committed, 0);
+        }
+        assert_eq!(self.durability.copies(&reference.id), 2);
+        for store in &self.stores[..2] {
+            let (answer, _) = store.claim(&target, &holder, 2, 0, |_| false).unwrap();
+            assert_eq!(answer.refused, pb::Refusal::None as i32);
+            let outcome = store
+                .append(
+                    &target,
+                    &pb::AppendRequest {
+                        holder: Some(holder.clone()),
+                        epoch: 2,
+                        entries: vec![pb::Entry {
+                            seq: 1,
+                            epoch: 2,
+                            kind: pb::entry::Kind::Noop as i32,
+                            ..Default::default()
+                        }],
+                        commit: 1,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(outcome.answer.refused, pb::Refusal::None as i32);
+            let (_, entries, _) = store.log(&target, &holder, 2, 1, 10).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert!(entries[0].changes.is_empty());
+        }
+        reference.id
+    }
+
     pub fn publish_second_holder(&self) {
         self.control
             .computes
@@ -410,6 +530,7 @@ impl Fixture {
     ) -> Self {
         let mut slots = Vec::new();
         let mut volumes_online = Vec::new();
+        let mut stores = Vec::new();
         let durability = Arc::new(Durability::default());
         for i in 0..3 {
             let name = format!("volume-{i}");
@@ -426,6 +547,7 @@ impl Fixture {
                 observer: durability.clone(),
             })));
             store.hold(0, 0, 0).unwrap();
+            stores.push(store.clone());
             let service = Service::new(&Admin::new(), store.clone(), &name, "cell", "dc").unwrap();
             *service.directory.write().unwrap() = BTreeMap::from([(
                 0,
@@ -483,6 +605,7 @@ impl Fixture {
         let lose_message_reply = Arc::new(AtomicBool::new(false));
         let mut hosts = Vec::new();
         let mut computes = Vec::new();
+        let mut compute_admins = Vec::new();
         for i in 0..2 {
             let admin = Admin::new();
             let peers = Arc::new(Peers::new(&admin));
@@ -523,6 +646,7 @@ impl Fixture {
                 .await,
             );
             hosts.push(host);
+            compute_admins.push(admin);
         }
         let first = member("compute-0", "compute", computes[0].clone());
         let second = member("compute-1", "compute", computes[1].clone());
@@ -563,8 +687,9 @@ impl Fixture {
                 unavailable: AtomicBool::new(false),
                 stall_apply: AtomicBool::new(false),
                 apply_started: Notify::new(),
-                apply_active: AtomicUsize::new(0),
                 apply_calls: AtomicUsize::new(0),
+                presence_only_calls: AtomicUsize::new(0),
+                lookup_attachment_bytes: AtomicUsize::new(0),
                 stall_lookup: AtomicBool::new(false),
                 lookup_started: Notify::new(),
                 lookups_before_unavailable: AtomicUsize::new(usize::MAX),
@@ -630,12 +755,14 @@ impl Fixture {
         Self {
             hosts,
             computes,
+            compute_admins,
             durability,
             volumes_online,
             gateways,
             compute_online,
             compute_refused,
             lose_message_reply,
+            stores,
             control,
             second,
         }

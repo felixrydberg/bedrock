@@ -124,7 +124,7 @@ impl Instance for Object {
         match event {
             Event::Alarm(_) => {
                 self.storage.commit_with_alarm(Vec::new(), None).await?;
-                for connection in connections {
+                for connection in connections.iter() {
                     sockets.send(
                         &connection.reference.id,
                         [b"alarm:".as_slice(), &connection.attachment].concat(),
@@ -135,11 +135,11 @@ impl Instance for Object {
             Event::Request(command) if command == b"snapshot" => {
                 return Ok(pb::SocketSnapshots {
                     sockets: connections
-                        .into_iter()
+                        .iter()
                         .map(|connection| pb::SocketSnapshot {
-                            id: connection.reference.id,
+                            id: connection.reference.id.clone(),
                             outcome: connection.outcome as i32,
-                            attachment: connection.attachment,
+                            attachment: connection.attachment.clone(),
                         })
                         .collect(),
                 }
@@ -150,7 +150,7 @@ impl Instance for Object {
                 self.storage.commit_with_alarm(Vec::new(), Some(at)).await?;
             }
             Event::Request(command) => {
-                for connection in &connections {
+                for connection in connections.iter() {
                     let data = if command == b"fail"
                         || command == b"hang"
                         || command == b"fence"
@@ -272,9 +272,11 @@ async fn scenario() -> Vec<String> {
     let limits = Limits {
         queue_messages: 2,
         callback_ms: 200,
+        roster: 16,
         ..Limits::default()
     };
     let fixture = Fixture::new(Arc::new(ExecutorAdapter(backend.clone())), limits).await;
+    let truncated_id = fixture.replace_uncommitted_socket_tail();
     let first_address = fixture.gateways[0].address.clone();
     let mut opening = tokio::spawn(async move { connect(&first_address).await });
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -295,6 +297,13 @@ async fn scenario() -> Vec<String> {
     assert!(
         fixture.durability.copies_before_first_upgrade(&first_id) >= 2,
         "HTTP 101 preceded a quorum's durable connection reference"
+    );
+    assert_eq!(
+        fixture
+            .durability
+            .copies_before_first_upgrade(&truncated_id),
+        0,
+        "HTTP 101 durability snapshot counted a truncated uncommitted log"
     );
     let mut b = connect(&fixture.gateways[1].address).await;
     set(&mut a, "A").await;
@@ -438,6 +447,7 @@ async fn scenario() -> Vec<String> {
             .lookup(tonic::Request::new(pb::SocketLookup {
                 actor: Some(actor()),
                 ids: vec![first_id.clone()],
+                presence_only: false,
             }))
             .await
             .unwrap()
@@ -511,6 +521,7 @@ async fn in_flight_input_budget() {
         queue_bytes: 64,
         total_queue_bytes: 64,
         callback_ms: 200,
+        roster: 16,
         ..Limits::default()
     };
     let fixture = Fixture::new(Arc::new(ExecutorAdapter(backend.clone())), limits).await;
@@ -598,27 +609,29 @@ async fn stalled_owner_does_not_block_other_gateways() {
             _ = &mut broadcast => panic!("broadcast completed before the stalled Apply began"),
             () = fixture.gateways[0].endpoint.apply_started.notified() => {},
         }
-        // Lookup/acquisition time is covered by the outer deadline, not this delivery budget.
-        tokio::time::timeout(Duration::from_millis(200), async {
-            receive(&mut fast, "isolated").await;
-            receive(&mut later, "isolated").await;
-        })
-        .await
-        .expect("a stalled first owner blocked a later healthy Gateway past the callback deadline");
-        assert!(
-            fixture.gateways[0]
-                .endpoint
-                .apply_active
-                .load(Ordering::SeqCst)
-                > 0
-                && !broadcast.is_finished(),
-            "healthy deliveries waited for the stalled owner's timeout"
+        let uncertain = || {
+            fixture.compute_admins[0]
+                .render()
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix(
+                        "bedrock_compute_socket_outputs_total{outcome=\"uncertain\"} ",
+                    )
+                })
+                .map_or(0, |value| value.parse::<u64>().unwrap())
+        };
+        assert_eq!(uncertain(), 0);
+        receive(&mut fast, "isolated").await;
+        receive(&mut later, "isolated").await;
+        // Compute records this outcome only after its stalled Apply future completes.
+        // A server-side active RPC can survive the client's timeout and proves no ordering.
+        assert_eq!(
+            uncertain(),
+            0,
+            "healthy deliveries waited for the stalled Apply completion"
         );
-        tokio::time::timeout(Duration::from_secs(2), broadcast)
-            .await
-            .expect("broadcast did not finish within its callback budget plus completion margin")
-            .unwrap()
-            .unwrap();
+        broadcast.await.unwrap().unwrap();
+        assert_eq!(uncertain(), 1, "stalled Apply did not complete on Compute");
     })
     .await
     .expect("stalled-owner scenario exceeded its setup/overall deadline");

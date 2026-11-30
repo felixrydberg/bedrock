@@ -123,6 +123,19 @@ among owner waves, so a stalled first owner cannot consume every later owner's
 time. An Apply is attempted once; serving loss cancels pending transport/RPC
 work, while an already handed-off packet remains an unknown outcome.
 
+Lookup also bounds aggregate retained attachment payloads to 128 MiB per event,
+shared across pages and owners. Results exceeding that bound are unavailable,
+not missing. The event caches and returns a shared snapshot without copying
+the aggregate. Admission reconciliation requests presence only, so attachments
+are omitted. A rejected multi-ID Lookup can be split into smaller read-only
+requests under its original deadline; Apply is never retried this way.
+
+Callback configuration must provide more milliseconds than the configured
+number of owner waves (`ceil(roster / callback_concurrency)`). Each wave's
+share reserves one millisecond for timer rounding within the total deadline.
+A 1 ms budget with two sequential owners is rejected rather than promising
+two network attempts under a deadline the runtime timers cannot enforce.
+
 The configured roster cap limits new registrations. Admission at capacity first
 reconciles confirmed missing connections; unavailable references still count.
 Existing rosters remain readable after lowering the cap, and Close/Error reads
@@ -207,4 +220,46 @@ remain unrun.
 Cleanup removed `~/bedrock-123-review-db1e` and
 `~/bedrock-123-review-db1e-madsim` (about 39 GiB), plus generated validation
 helpers, negative-control configs and TLC state directories. Logs and shared
+sccache were retained. No Docker artifacts or VHDX compaction were involved.
+
+## Follow-up review validation (2026-11-30)
+
+The follow-up adds the aggregate attachment bound, shared event snapshot,
+presence-only admission, read-only Lookup subdivision and timer-rounding margin
+described above. Native `cargo test --workspace` passed 791 tests with 7 ignored.
+Formatting and normal workspace/all-target Clippy with `-D warnings` passed;
+the focused Gateway, shared-limit and service suites passed 7, 2 and 13 tests.
+
+Restoring the prior runtime caught four regressions: attachment-free admission,
+mixed Gateway/Compute Lookup limits, aggregate payload retention and later-owner
+delivery under a small callback budget. Separate mutations of log-deletion
+tracking and timer-budget validation each failed their intended assertion.
+Every temporary source change was restored byte for byte; the positive native
+checks passed again afterward.
+
+The transport baseline completed 2,068 distinct states at depth 23, and the
+separate lifecycle diagnostic completed 69,546 at depth 27. All 20 full-bounds
+deliberate bugs violated their expected invariants. The full lifecycle baseline
+was not rerun; its bounds, invariants, configs and deliberate bugs are unchanged.
+
+Builds used one Cargo job and one test thread. The native
+`volume_client_limits` binary repeatedly retransmitted its maximum-size bulk
+under one-CPU affinity; its running process completed after receiving two CPUs,
+without restarting or changing the test. Other checks used one-CPU WSL affinity;
+TLC used one worker, a 2 GiB heap and `ActiveProcessorCount=1`.
+
+Simulation-mode workspace/all-target Clippy passed with `-D warnings`. The
+affected WebSocket, actor-host and alarm contracts passed 15 tests, and the
+shared-limit suite passed 2. All 8 callback contracts also passed with scheduling
+seeds 42 and 500. Full madsim workspace was not repeated; opt-in S3 crash and
+nightly checks remain unrun. Their prior limits are recorded above.
+
+WebSocket seeds 1–500 each passed and reproduced their observed trace on a
+second run, including the real uncommitted-tail truncation before upgrade.
+Independent processes matched seeds 1, 42 and 500 with fingerprints
+`34a8b2d171b51d6d`, `a872872d29d1e470` and `32f3ce926535692d`.
+
+Cleanup removed `~/bedrock-123-review2-db1e` and
+`~/bedrock-123-review2-db1e-madsim` (about 40 GiB), generated helpers, temporary
+negative-control configs and TLC state directories. Validation logs and shared
 sccache were retained. No Docker artifacts or VHDX compaction were involved.

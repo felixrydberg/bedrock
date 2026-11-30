@@ -462,11 +462,15 @@ impl pb::sockets_server::Sockets for Sockets {
             .iter()
             .map(|id| {
                 SNAPSHOT_OVERHEAD
-                    + state
-                        .connections
-                        .get(id)
-                        .filter(|entry| entry.actor == key && !entry.closing)
-                        .map_or(0, |entry| entry.attachment.len())
+                    + if request.presence_only {
+                        0
+                    } else {
+                        state
+                            .connections
+                            .get(id)
+                            .filter(|entry| entry.actor == key && !entry.closing)
+                            .map_or(0, |entry| entry.attachment.len())
+                    }
             })
             .sum();
         if bytes > SNAPSHOT_BYTES {
@@ -484,7 +488,11 @@ impl pb::sockets_server::Sockets for Sockets {
                     Some(entry) => pb::SocketSnapshot {
                         id,
                         outcome: pb::SocketOutcome::Accepted as i32,
-                        attachment: entry.attachment.clone(),
+                        attachment: if request.presence_only {
+                            Vec::new()
+                        } else {
+                            entry.attachment.clone()
+                        },
                     },
                     None => pb::SocketSnapshot {
                         id,

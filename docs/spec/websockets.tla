@@ -5,6 +5,9 @@ EXTENDS Naturals, Sequences, FiniteSets
 \* membership epoch. An emitted callback may arrive after its holder stops.
 \* Emit is actual transport handoff, not preparing an RPC future; unsent work
 \* is cancelled on stop. websocket_transport.tla refines physical cleanup/drain.
+\* Lookup is read-only, including presence-only admission and split retries.
+\* Payload/deadline exhaustion preserves unknown roster candidates; only a
+\* certified Missing result or explicit Close permits pruning (UnknownRetained).
 CONSTANTS Gateways, Connections, Events, MaxEpoch, Capacity, Bug
 Owner(c) == IF c = "c2" THEN "g2" ELSE "g1"
 Birth(c) == IF c = "c3" THEN 1 ELSE 0

@@ -102,6 +102,7 @@ async fn lookup(owner: &Sockets, id: &str) -> pb::SocketSnapshot {
         .lookup(Request::new(pb::SocketLookup {
             actor: Some(actor()),
             ids: vec![id.into()],
+            presence_only: false,
         }))
         .await
         .unwrap()
@@ -245,11 +246,13 @@ async fn authenticated_callbacks_reject_other_services_and_requests_are_bounded(
     let owner = owner(Limits {
         roster: 4096,
         attachment_bytes: 64 * 1024,
+        callback_ms: 2000,
         ..Limits::default()
     });
     let mut request = Request::new(pb::SocketLookup {
         actor: Some(actor()),
         ids: vec![],
+        presence_only: false,
     });
     request.extensions_mut().insert(Caller {
         service: "gateway".into(),
@@ -264,6 +267,7 @@ async fn authenticated_callbacks_reject_other_services_and_requests_are_bounded(
     let excessive = Request::new(pb::SocketLookup {
         actor: Some(actor()),
         ids: vec!["a".repeat(32); owner.limits.roster + 1],
+        presence_only: false,
     });
     assert_eq!(
         owner.lookup(excessive).await.unwrap_err().code(),
@@ -283,6 +287,7 @@ async fn authenticated_callbacks_reject_other_services_and_requests_are_bounded(
     let amplified = Request::new(pb::SocketLookup {
         actor: Some(actor()),
         ids: vec![id; owner.limits.roster],
+        presence_only: false,
     });
     assert_eq!(
         owner.lookup(amplified).await.unwrap_err().code(),
