@@ -5,6 +5,7 @@
 #   scripts/crash.sh run          One run of BEDROCK_CRASH_SECONDS (default 60) of faults, then convergence and checks.
 #   scripts/crash.sh sweep 10     Ten runs with consecutive seeds; lists the failures.
 #   scripts/crash.sh volume       Kills real bedrock-volume slots at every append delivery boundary (#124 / S-16).
+#   scripts/crash.sh operations   Scale out, an operator drain and removal, and a rolling restart under writes (#104).
 #
 # BEDROCK_CRASH_SEED picks the workload and faults; a run is not deterministic, so a failing seed may not repeat.
 # BEDROCK_CRASH_FAULTS=none runs without faults. Each run's configs, data, logs and faults.log stay in
@@ -45,6 +46,12 @@ case "${1:-}" in
         "$test" --ignored --exact volume_slots_keep_every_acknowledged_commit_across_kills --nocapture 2>&1 |
             grep -E '^CRASH |broke|Logs|Rerun|panicked'
         ;;
+    operations)
+        test="$(build | tail -1)"
+        s3
+        "$test" --ignored --exact operations_keep_every_invariant --nocapture 2>&1 |
+            grep -E '^CRASH |broke|Logs|Rerun|panicked'
+        ;;
     run)
         test="$(build | tail -1)"
         s3
@@ -61,5 +68,5 @@ case "${1:-}" in
         echo "$2 runs, $failed failed"
         [ "$failed" -eq 0 ]
         ;;
-    *) sed -n '2,10p' "$0"; exit 2 ;;
+    *) sed -n '2,11p' "$0"; exit 2 ;;
 esac

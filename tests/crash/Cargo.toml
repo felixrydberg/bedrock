@@ -19,6 +19,7 @@ prost.workspace = true
 rand = "0.8"
 rcgen = "0.14"
 tokio = { workspace = true, features = ["io-util"] }
+tonic.workspace = true
 
 [lints]
 workspace = true

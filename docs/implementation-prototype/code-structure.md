@@ -118,6 +118,11 @@ and `NoLostAck`. Unlike the simulation a run is not deterministic: the kernel de
 may not repeat; its configs, data, logs and `faults.log` stay in `/tmp/bedrock-crash-<seed>`. SIGKILL keeps the page
 cache, so power loss is not covered. Stale writers are not covered yet.
 
+`scripts/crash.sh operations` (#104 / B-63) runs no random faults: it starts a spare Quicksilver and CDN node, drains one
+original node of each through `CellControl.Write`, checks that each drained disk is empty and removes the node, then
+restarts every process in turn. Each range must keep three owners that hold data throughout, and the run ends with
+the same convergence, disk and damage checks.
+
 Assertions check only this process's own memory, and stay on in release: a release build aborts on panic and on integer
 overflow, so containers must restart on exit. Data from disk or the network is never asserted on, because one bad event
 reaches every relay; it fails with an explicit error.

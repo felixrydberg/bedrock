@@ -479,6 +479,16 @@ cell, and a killed member's ranges move to the others only after the grace perio
 `membership::place`, directory decoding, `placement::handoff` and the stale-view owner check. Replay one seed with
 `BEDROCK_MEMBERSHIP_SEED=42` and the simulation flags in [relays.md](relays.md#checks-and-load-measurement).
 
+#104 / B-63 adds operations under load. The membership scenario `operations_keep_redundancy_and_data_and_replay_per_seed`
+scales out, cancels a drain mid-handoff, scales in, drains below the replica count (which moves nothing), drains the cell
+(which moves nothing and gives a joiner no range) and restarts every holder and relay in turn. Throughout, every range
+keeps three owners holding its data and every handoff keeps a serving owner. After each step, data follows ownership.
+`tests/sim/tests/operations.rs` runs real Quicksilver owners with a reader using the shared client through a scale-out,
+three node drains, a cancel, a cell drain and a rolling restart. Each answer is checked against the writer's history,
+at no lower revision than the last one the reader saw. A separate probe client fetches its routing table before the
+scale-out and reads again only once the three original owners have drained, so every owner its table names rejects the
+read and it has to fetch a newer table. Replay with `BEDROCK_OPERATIONS_SEED`.
+
 On 2026-10-31 in WSL Ubuntu, every check listed in [relays.md](relays.md#checks-and-load-measurement) passed:
 format, native and simulation clippy, native tests (176 shared-core unit tests) and simulation tests (129
 shared-core unit tests). That includes the membership scenario, whose seeds 1, 2 and 42 each produced the same
