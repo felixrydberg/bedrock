@@ -14,6 +14,7 @@ use bedrock_lib::health::storage::StorageHealth;
 use bedrock_lib::membership::{self, View};
 use bedrock_lib::node::{
     ApiConfig, Budget, Location, MembershipSettings, NodeConfig, RelayConfig, Tier,
+    default_replicas,
 };
 use bedrock_lib::placement::hash_of;
 use bedrock_lib::placement::{Directory, State};
@@ -260,11 +261,12 @@ impl Leaf {
     }
 }
 
-/// Every `cdn` range has two ready owners from `members` (#82 / B-34), or all of them when there are fewer.
+/// Every `cdn` range has its replica count of ready owners from `members` (#82 / B-34), or all of them when there are
+/// fewer.
 fn placed(directory: &Directory, members: &[&str]) -> bool {
     directory.contains_key(&0)
         && directory.values().all(|owners| {
-            owners.len() == members.len().min(2)
+            owners.len() == members.len().min(default_replicas("cdn"))
                 && owners
                     .iter()
                     .all(|o| o.state == State::Ready && members.contains(&o.node.as_str()))
@@ -1439,8 +1441,8 @@ fn placed_now(leaf: &Leaf) -> Placement {
         .collect()
 }
 
-/// Runs throughout the operations scenario: the directory tiles the hash space, every range keeps three owners holding
-/// its data (`ready` or `leaving`), and no change leaves a range without a serving owner. No member stays down past
+/// Runs throughout the operations scenario: the directory tiles the hash space, every range keeps the `cdn` replica
+/// count of owners holding its data (`ready` or `leaving`), and no change leaves a range without a serving owner. No member stays down past
 /// the grace period there, so every member counts as healthy. A restarted reference bootstraps its view again, so a
 /// handoff is checked only between views whose revision did not go back.
 async fn redundancy(reference: Arc<Leaf>, members: BTreeSet<String>) {
@@ -1459,7 +1461,10 @@ async fn redundancy(reference: Arc<Leaf>, members: BTreeSet<String>) {
                 .iter()
                 .filter(|(_, state)| *state != OwnerState::Populating)
                 .count();
-            assert!(holding >= 3, "range {range:x?} fell to {owners:?}");
+            assert!(
+                holding >= default_replicas("cdn"),
+                "range {range:x?} fell to {owners:?}"
+            );
         }
         match &before {
             Some((seen, earlier)) if *seen <= revision => {
@@ -1479,7 +1484,7 @@ fn holds(leaf: &Leaf, node: &str) -> bool {
 
 /// #104 / B-63: operating a live cell while writes run. It scales out, cancels a drain mid-handoff, scales in, drains
 /// below the replica count, drains the whole cell and restarts every holder and relay in turn. Throughout, every range
-/// keeps three owners holding its data ([`redundancy`]); after each step, data follows ownership ([`check_data`]), which
+/// keeps the `cdn` replica count of owners holding its data ([`redundancy`]); after each step, data follows ownership ([`check_data`]), which
 /// also proves that nobody keeps a partial copy outside its ranges.
 async fn operations() -> Vec<String> {
     let handle = Handle::current();
@@ -1665,25 +1670,33 @@ async fn operations() -> Vec<String> {
     mark(&mut trace, "scaled in", &q1);
 
     // Draining below the replica count moves nothing: no member is left to take the ranges, so the target keeps them.
-    order(
-        "holder-3",
-        Some(draining(Scope::Node("holder-3".into()), 1)),
-    )
-    .await
-    .unwrap();
+    // holder-3 drains first, which leaves the replica count of members owning every range; holder-2's drain then has no
+    // eligible taker.
+    let two = ["holder-1", "holder-2"];
+    assert_eq!(two.len(), default_replicas("cdn"));
+    for id in ["holder-3", "holder-2"] {
+        order(id, Some(draining(Scope::Node(id.into()), 1)))
+            .await
+            .unwrap();
+        if id == "holder-3" {
+            settled("holder-3 drained", &q1, &two).await;
+        }
+    }
     let deadline = bedrock_lib::monotonic_now() + GRACE + IDLE;
     while bedrock_lib::monotonic_now() < deadline {
         assert!(
-            placed(&q1.directory_of("cdn"), &three),
+            placed(&q1.directory_of("cdn"), &two),
             "a drain below the replica count moved a range"
         );
         sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(
-        state_of("holder-3").await.unwrap(),
+        state_of("holder-2").await.unwrap(),
         Some(drain::State::Draining)
     );
+    order("holder-2", None).await.unwrap();
     order("holder-3", None).await.unwrap();
+    settled("drains below replicas cancelled", &q1, &three).await;
     check_data(
         "drain below replicas",
         &model,

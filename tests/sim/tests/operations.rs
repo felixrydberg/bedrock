@@ -104,7 +104,8 @@ fn relay(ip: &str) -> RelayConfig {
                 .collect(),
             bootstrap: true,
             grace_ms: GRACE.as_millis() as u64,
-            volume_replicas: 3,
+            replicas: Default::default(),
+            max_moving: Default::default(),
         }),
         write_token: Some(TOKEN.into()),
     }
@@ -297,11 +298,11 @@ async fn directory() -> Option<Directory> {
     )
 }
 
-/// Every range has three `ready` owners from `owners`.
+/// Every range has its configured number of `ready` owners, all from `owners`.
 fn placed(directory: &Directory, owners: &[String]) -> bool {
     !directory.is_empty()
         && directory.values().all(|listed| {
-            listed.len() == 3
+            listed.len() == bedrock_lib::node::default_replicas("quicksilver")
                 && listed
                     .iter()
                     .all(|o| o.state == State::Ready && owners.contains(&o.node))
