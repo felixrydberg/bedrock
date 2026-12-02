@@ -978,3 +978,34 @@ fn a_range_whose_flush_lag_stays_over_the_bound_is_split_and_part_moved() {
     directory.extend(changes);
     assert!(moving(&directory) <= 16);
 }
+
+#[test]
+fn a_lagging_range_whose_draining_maintainer_repair_hands_off_is_not_relieved_twice() {
+    let mut members = volume_cell();
+    let mut directory = Directory::new();
+    converge(&mut directory, &members, &BTreeSet::new());
+    let served = Served {
+        uniform: 64_000.0,
+        hot: Vec::new(),
+    };
+    served.measure(&directory, &mut members);
+    let (&start, owners) = directory.iter().nth(1).unwrap();
+    let maintainer = owners[0].node.clone();
+    let member = members.get_mut(&maintainer).unwrap();
+    member.status = pb::member::Status::Draining as i32;
+    for size in &mut member.sizes {
+        if size.span.unwrap().start == start {
+            size.lag_ms = FLUSH_LAG_MS;
+        }
+    }
+    // The drain hands the maintainer's ranges off first; relieving the same range again must not mark it leaving twice
+    // or add a fourth holder.
+    let changes = assign(&directory, &members, &BTreeSet::new(), R, 16);
+    directory.extend(changes);
+    for owners in directory.values() {
+        assert!(
+            owners.iter().filter(|o| holds(o)).count() <= R,
+            "{owners:?}"
+        );
+    }
+}

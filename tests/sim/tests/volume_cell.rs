@@ -636,17 +636,15 @@ async fn read_back(acked: Vec<u64>) -> usize {
         .unwrap()
 }
 
-/// The actor's range in `directory`: its start, its end and its owners, sorted.
-fn hot_range(directory: &Directory) -> (u64, u128, Vec<String>) {
+/// The actor's range in `directory`: its start and its end.
+fn hot_range(directory: &Directory) -> (u64, u128) {
     let hash = store::Actor::new(&actor()).unwrap().hash();
-    let (&start, owners) = directory.range(..=hash).next_back().unwrap();
+    let (&start, _) = directory.range(..=hash).next_back().unwrap();
     let end = directory
         .range(start + 1..)
         .next()
         .map_or(1 << 64, |(next, _)| u128::from(*next));
-    let mut nodes: Vec<String> = owners.iter().map(|o| o.node.clone()).collect();
-    nodes.sort();
-    (start, end, nodes)
+    (start, end)
 }
 
 /// #127 / S-19: four volume nodes, three replicas, and one actor serving all of the cell's load. Placement by load
@@ -681,9 +679,14 @@ async fn hot_actor() -> Vec<String> {
         })
         .await
         .unwrap();
-    let (start, end, owners) = hot_range(&settled);
+    let (start, end) = hot_range(&settled);
     let wide = end - u128::from(start);
-    trace.push(format!("hot actor on {owners:?} in [{start:x}, {end:x})"));
+    // The actor's slots in slot order, which a narrowing must leave exactly as they are.
+    let before = observer
+        .spawn(async { names(&slots().await.expect("the actor's slots")) })
+        .await
+        .unwrap();
+    trace.push(format!("hot actor on {before:?} in [{start:x}, {end:x})"));
 
     let holder = Arc::new(Holder::default());
     holder.writing.store(true, Ordering::SeqCst);
@@ -697,12 +700,11 @@ async fn hot_actor() -> Vec<String> {
         .spawn(async move {
             let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(900);
             loop {
-                let (start, end, now) = hot_range(&directory().await);
-                // Its slots never move, however its range is cut.
-                assert!(
-                    now.iter().all(|n| owners.contains(n)),
-                    "the hot actor's range moved to {now:?}"
-                );
+                let (start, end) = hot_range(&directory().await);
+                // Its slots never move or change order, however its range is cut.
+                if let Some(now) = slots().await {
+                    assert_eq!(names(&now), before, "the hot actor's slots moved");
+                }
                 if (end - u128::from(start)) * 16 <= wide {
                     return (start, end);
                 }

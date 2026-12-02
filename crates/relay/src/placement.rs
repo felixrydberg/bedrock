@@ -684,6 +684,13 @@ impl<'a> Plan<'a> {
             if self.moving >= max_moving {
                 return;
             }
+            // `repair` may have handed the range off already, a draining maintainer's included.
+            let owners = &self.ranges[&start];
+            if !owners.iter().all(|o| o.state == State::Ready)
+                || !owners.iter().any(|o| o.node == maintainer)
+            {
+                continue;
+            }
             let Some(new) = self.pick(start, 1).first().copied() else {
                 continue;
             };

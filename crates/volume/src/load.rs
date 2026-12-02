@@ -96,11 +96,11 @@ impl Load {
         ranges
             .values()
             .map(|range| {
-                let loads = range.smoothed.iter().map(|l| l.round() as u64);
                 if range.age >= SETTLE {
-                    loads.collect()
+                    range.smoothed.iter().map(|l| l.round() as u64).collect()
                 } else {
-                    vec![loads.sum()]
+                    // Summed before rounding, so a load inherited thinly across sub-buckets is not lost.
+                    vec![range.smoothed.iter().sum::<f64>().round() as u64]
                 }
             })
             .collect()

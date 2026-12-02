@@ -2272,3 +2272,37 @@ async fn flush_lag_counts_from_the_first_round_left_behind() {
     assert_eq!(n.cold.lag(0, 0), Duration::ZERO);
     assert_eq!(flushed(&n.store, 0), 1);
 }
+
+/// Purge pages left over after a tick are not flush lag: no slot log is behind (#127 / S-19).
+#[tokio::test(start_paused = true)]
+async fn purge_work_left_over_is_not_flush_lag() {
+    let bucket = Memory::default();
+    let Node {
+        store,
+        cold,
+        directory,
+        ..
+    } = node(&bucket, "n1", u64::MAX);
+    let cold = cold.with_grace(Duration::ZERO);
+    claim(&store, 0);
+    // More pages than one tick's rounds purge.
+    let keys: Vec<String> = (0..PURGE_PAGE * (FLUSH_ROUNDS + 1))
+        .map(|i| format!("k{i:05}"))
+        .collect();
+    let changes: Vec<(&str, Option<&str>)> = keys.iter().map(|k| (k.as_str(), Some("v"))).collect();
+    append(&store, 0, 0, vec![entry(1, &changes)], 1).unwrap();
+    cold.tick(&directory).await;
+    let delete = pb::Entry {
+        kind: pb::entry::Kind::Delete as i32,
+        ..entry(2, &[])
+    };
+    append(&store, 0, 1, vec![delete.clone()], 1).unwrap();
+    append(&store, 0, 1, vec![delete], 2).unwrap();
+    cold.tick(&directory).await;
+    assert!(
+        !store.expired(0, 0, u64::MAX).unwrap().is_empty(),
+        "purge pages are left"
+    );
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(cold.lag(0, 0), Duration::ZERO);
+}

@@ -401,16 +401,19 @@ impl Cold {
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|span, _| ranges.contains(span));
         for &(start, end) in &ranges {
+            // Whether the last round left slot logs unflushed; purge work left over does not count.
             let mut caught_up = false;
             for _ in 0..FLUSH_ROUNDS {
                 match self.flush(start, end).await {
-                    Ok(true) => continue,
-                    Ok(false) => {
-                        caught_up = true;
-                        break;
+                    Ok((more, backlog)) => {
+                        caught_up = !backlog;
+                        if !more {
+                            break;
+                        }
                     }
                     Err(error) => {
                         tracing::warn!(%error, start, end, "range flush failed");
+                        caught_up = false;
                         break;
                     }
                 }
@@ -660,9 +663,10 @@ impl Cold {
         Ok(None)
     }
 
-    /// Flushes one batch of range `[start, end)` into `name` and truncates what it holds. Returns whether more actors
-    /// wait than one batch took.
-    async fn flush(&self, start: u64, end: u64) -> Result<bool, Status> {
+    /// Flushes one batch of range `[start, end)` into `name` and truncates what it holds. Returns whether more work
+    /// waits than one batch took, and whether that includes slot logs left unflushed (#127 / S-19's flush lag), not only
+    /// purges.
+    async fn flush(&self, start: u64, end: u64) -> Result<(bool, bool), Status> {
         let span = (start, end);
         // Only the flush loop opens writers, so no other open of the span races this one.
         let maintained = match self.writer(span) {
@@ -676,7 +680,7 @@ impl Cold {
                         .insert(span, opened.clone());
                     opened
                 }
-                None => return Ok(false),
+                None => return Ok((false, false)),
             },
         };
         let mut known_points = maintained.known.lock().await;
@@ -685,6 +689,7 @@ impl Cold {
         let mut written = Vec::new();
         let mut truncate = Vec::new();
         let mut more = false;
+        let mut backlog = false;
         // Deleted actors whose grace period ended (S-05b): point deletes of their keys join this batch, so deletion
         // adds no commit of its own. Once they are durable the tombstone leaves the expiry index; it stays itself.
         let before = wall_ms().saturating_sub(self.grace.as_millis() as u64);
@@ -729,6 +734,7 @@ impl Cold {
         for actor in self.store.dirty(start, end) {
             if bytes >= FLUSH_BYTES {
                 more = true;
+                backlog = true;
                 break;
             }
             if !self.placement.first_here(&actor).await? {
@@ -775,6 +781,7 @@ impl Cold {
                 }
             }
             more |= pending.more;
+            backlog |= pending.more;
             if pending.through <= known.seq {
                 truncate.push((actor, pending.through));
                 continue;
@@ -815,7 +822,7 @@ impl Cold {
                 .await?
                 .map_err(status)?;
         }
-        Ok(more)
+        Ok((more, backlog))
     }
 
     /// Truncates the actor's own slot here and records that its other slots owe the same, which [`Cold::settle`] asks of

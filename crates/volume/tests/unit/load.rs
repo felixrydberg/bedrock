@@ -56,3 +56,18 @@ fn a_hash_is_counted_in_the_sub_bucket_placement_cuts_around() {
     let top = u64::MAX;
     assert_eq!(bucket(HALF, 1 << 64, top), LOAD_BUCKETS - 1);
 }
+
+#[test]
+fn a_new_range_publishes_its_inherited_total_even_when_thin_per_sub_bucket() {
+    let load = Load::default();
+    load.measure(&[(0, 0)]);
+    for i in 0..LOAD_BUCKETS as u64 {
+        load.record(i << 58, 1);
+    }
+    load.measure(&[(0, 0)]);
+    // Each half inherits a quarter per old sub-bucket, an eighth per new one: rounded one by one, nothing.
+    assert_eq!(
+        load.measure(&[(0, HALF), (HALF, 0)]),
+        vec![vec![8], vec![8]]
+    );
+}
