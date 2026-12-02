@@ -295,22 +295,26 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
         } else {
             self.get(&lane, &hash, &[]).await
         };
-        if let Ok(Some(bytes)) = &got {
-            self.metrics.moved("to_peer", bytes);
-        }
-        answer(&hash, got)
+        answer(&hash, got, &self.metrics, "to_peer")
     }
 }
 
-/// The artifact streamed in chunks, or the status of a failed lookup.
-fn answer(hash: &Hash, got: StorageResult<Option<Bytes>>) -> Result<Response<Chunks>, Status> {
+/// The artifact streamed in chunks, or the status of a failed lookup. Each chunk counts toward `flow` as it is
+/// emitted, so an abandoned stream counts only what was sent.
+fn answer(
+    hash: &Hash,
+    got: StorageResult<Option<Bytes>>,
+    metrics: &Metrics,
+    flow: &'static str,
+) -> Result<Response<Chunks>, Status> {
     match got {
         // The stream is polled only as the bulk connection's flow control allows.
         Ok(Some(bytes)) => {
+            let metrics = metrics.clone();
             let chunks = (0..bytes.len()).step_by(CHUNK).map(move |at| {
-                Ok(pb::Chunk {
-                    data: bytes.slice(at..bytes.len().min(at + CHUNK)),
-                })
+                let data = bytes.slice(at..bytes.len().min(at + CHUNK));
+                metrics.moved(flow, &data);
+                Ok(pb::Chunk { data })
             });
             Ok(Response::new(Box::pin(tokio_stream::iter(chunks))))
         }
@@ -411,11 +415,12 @@ impl pb::retrieval_server::Retrieval for Retrieval {
         let hash = <[u8; 32]>::try_from(&request.get_ref().hash[..])
             .map(Hash)
             .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))?;
-        let got = self.get_artifact(&lane, &hash).await;
-        if let Ok(Some(bytes)) = &got {
-            self.metrics.moved("to_caller", bytes);
-        }
-        answer(&hash, got)
+        answer(
+            &hash,
+            self.get_artifact(&lane, &hash).await,
+            &self.metrics,
+            "to_caller",
+        )
     }
 }
 

@@ -50,8 +50,8 @@ impl Foyer {
             .with_capacity((disk_mb << 20) as usize)
             .build()
             .map_err(|e| failed(None, e))?;
-        // Written to disk as inserted, not when the memory tier evicts it: a holder's copies survive a crash or restart
-        // (#84 / B-36), rather than only a clean `close`.
+        // Queued for disk as inserted, not when the memory tier evicts it (#84 / B-36). `put` returns before the write
+        // lands, so a crash or restart keeps only the copies whose writes finished; the rest are refetched.
         let cache = HybridCacheBuilder::new()
             .with_name("cdn_artifacts")
             .with_policy(HybridCachePolicy::WriteOnInsertion)

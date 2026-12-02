@@ -113,11 +113,11 @@ impl Reconcile for Prewarm {
                 desired.insert(sha256, sources);
             }
         }
-        // An unavailable inventory leaves the last count; `actual` reports the failure.
-        if let Ok(held) = self.artifacts.inventory() {
-            let replicas = desired.keys().filter(|hash| held.contains(hash)).count();
-            self.replicas.set(replicas as i64);
-        }
+        // An unavailable (quarantined) cache serves nothing, so it holds no replicas; `actual` reports the failure.
+        let replicas = self.artifacts.inventory().map_or(0, |held| {
+            desired.keys().filter(|hash| held.contains(hash)).count()
+        });
+        self.replicas.set(replicas as i64);
         Ok(desired)
     }
 

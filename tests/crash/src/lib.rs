@@ -210,6 +210,8 @@ pub struct Node {
     config: PathBuf,
     log: PathBuf,
     child: Mutex<Option<Child>>,
+    /// Starts and exits seen so far: a process generation, so a restart between two looks is never missed.
+    generation: AtomicUsize,
 }
 
 impl Node {
@@ -381,6 +383,7 @@ impl Cluster {
                 },
                 data,
                 child: Mutex::new(None),
+                generation: AtomicUsize::new(0),
             }));
         }
         let s3_port = options
@@ -570,6 +573,7 @@ impl Cluster {
             .spawn()
             .unwrap_or_else(|error| panic!("{} did not start: {error}", node.kind.binary()));
         *node.child.lock().unwrap() = Some(child);
+        node.generation.fetch_add(1, Ordering::SeqCst);
     }
 
     /// SIGKILL, as a crash or `kill -9` would.
@@ -585,6 +589,7 @@ impl Cluster {
         let mut child = node.child.lock().unwrap();
         let status = child.as_mut()?.try_wait().ok()??;
         *child = None;
+        node.generation.fetch_add(1, Ordering::SeqCst);
         Some(status)
     }
 

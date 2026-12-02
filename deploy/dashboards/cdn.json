@@ -28,7 +28,7 @@
       "id": 0,
       "type": "timeseries",
       "title": "Hit rate by tier",
-      "description": "Share of retrievals each tier answered: cache, l2 (a holder's copy), peer, s3. Every retrieval asks the cache first.",
+      "description": "Share of retrieval chain walks each tier answered: cache, l2 (a holder's copy), peer, s3. Concurrent retrievals of one artifact on a node share one walk, so these are shares of walks, not of requests; bedrock_read_coalesced counts the requests that waited on another's walk.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -61,7 +61,7 @@
       "id": 1,
       "type": "timeseries",
       "title": "S3 fallback",
-      "description": "Share of retrievals whose serving node went to S3 itself, and S3 bytes read per byte served to callers. A cold artifact read through a holder's peer fetch counts as a peer hit, so the byte ratio shows S3 load that retrievals and prewarming cause.",
+      "description": "Share of retrieval chain walks whose serving node went to S3 itself (concurrent retrievals of one artifact share a walk), and S3 bytes read per byte served to callers. A cold artifact read through a holder's peer fetch counts as a peer hit, so the byte ratio shows the S3 load that retrievals and prewarming cause.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -86,7 +86,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "sum(rate(bedrock_fallback_tier_reads_total{dataset=\"cdn\",tier=\"s3\"}[5m])) / sum(rate(bedrock_fallback_tier_reads_total{dataset=\"cdn\",tier=\"cache\"}[5m]))",
-          "legendFormat": "retrievals reaching S3"
+          "legendFormat": "walks reaching S3"
         },
         {
           "refId": "B",

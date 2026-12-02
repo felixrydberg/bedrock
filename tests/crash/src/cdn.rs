@@ -8,10 +8,11 @@
 //! 2. kills a cell relay in each cell and a region relay while a second deployment publishes;
 //! 3. kills one L2 holder: reads keep being served from the other holder without S3, and a new owner restores two
 //!    verified holders;
-//! 4. corrupts a holder's artifact cache on disk while it is down: no node ever serves bytes that fail their SHA-256,
-//!    and two verified holders return;
-//! 5. sends many concurrent requests in both regions for an artifact no node has: every caller gets it, and S3 is read
-//!    at most twice per cell;
+//! 4. corrupts every copy a holder keeps on disk while it is down: asked directly, it serves each artifact verified,
+//!    and each damaged artifact is held verified again;
+//! 5. sends many concurrent requests in both regions for an artifact no node has, with S3's replies held until they
+//!    all arrived: every caller gets it, they share the fetches, and each cell reads at most two copies' payload from
+//!    S3;
 //! 6. kills `bedrock-cdn` on a machine: that machine's `bedrock-quicksilver` and `bedrock-kv` stay up and ready;
 //! 7. kills `bedrock-quicksilver` and `bedrock-kv` on a machine: that machine's `bedrock-cdn` stays ready and serves.
 //!
@@ -236,13 +237,14 @@ impl Side {
     /// `sha256` is held, verified, by both of its range's ready owners. Other nodes may hold copies too: retrieval fills
     /// their caches, and a range's former owner keeps its copies until eviction (B-44).
     async fn two_holders(&self, cluster: &Cluster, sha256: &Hash) -> Result<(), Attempt> {
+        // Probed before the table is read, so an owner assigned meanwhile must hold the bytes on the next try.
+        let held = self.holders(cluster, sha256).await?;
         let table = self.table().await?;
         let directory = table.directories.get("cdn").cloned().unwrap_or_default();
         let owners = placement::owners(&directory, placement::content(&sha256.0));
         let mut owned: Vec<String> = owners.iter().map(|o| o.node.clone()).collect();
         owned.sort();
         let settled = owners.len() == 2 && owners.iter().all(|o| o.state == State::Ready);
-        let held = self.holders(cluster, sha256).await?;
         if settled && owned.iter().all(|owner| held.contains(owner)) {
             Ok(())
         } else {
@@ -367,11 +369,18 @@ async fn samples(nodes: &[&Arc<Node>], name: &str, labels: &[&str]) -> Result<Ve
     Ok(found)
 }
 
-/// The write API, signalling once its first bulk committed, so relays can be killed between a deployment's bulks.
+/// The write API, pausing after a deployment's first bulk commits: it reports the revision and waits for the driver
+/// to kill relays before the next bulk starts. A dropped acknowledgment fails the publish.
 struct Signalling {
     api: Arc<dyn Bulks>,
-    first: tokio::sync::watch::Sender<Option<u64>>,
+    first: std::sync::Mutex<Option<Pause>>,
 }
+
+/// Where the first bulk's revision goes, and the driver's go-ahead.
+type Pause = (
+    tokio::sync::oneshot::Sender<u64>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 #[async_trait::async_trait]
 impl Bulks for Signalling {
@@ -381,8 +390,13 @@ impl Bulks for Signalling {
         changes: bedrock_lib::cdn::Changes,
     ) -> Result<u64, bedrock_lib::cdn::Error> {
         let revision = self.api.commit(namespace, changes).await?;
-        self.first
-            .send_if_modified(|first| first.replace(revision).is_none());
+        let first = self.first.lock().unwrap().take();
+        if let Some((committed, resume)) = first {
+            let _ = committed.send(revision);
+            resume.await.map_err(|_| {
+                bedrock_lib::cdn::Error::Invalid("the driver stopped before the kills".into())
+            })?;
+        }
         Ok(revision)
     }
 }
@@ -557,29 +571,29 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     // 2. Relays die while a deployment publishes.
     let d2 = deployment(seed, "d2", 24, 8 << 10);
     let relays = ["relay-eu-1", "relay-us-2", "region-eu-1"].map(|name| named(run, name));
-    let (first, mut committed) = tokio::sync::watch::channel(None);
+    let (first, committed) = tokio::sync::oneshot::channel();
+    let (resume, resumed) = tokio::sync::oneshot::channel();
     let publishing = {
         let d2 = d2.clone();
         let publisher = Publisher {
             origin: origin.clone(),
             bulks: Arc::new(Signalling {
                 api: publisher.bulks.clone(),
-                first,
+                first: std::sync::Mutex::new(Some((first, resumed))),
             }),
             bulk_max_bytes: BULK_MAX_BYTES,
         };
         tokio::spawn(async move { publisher.publish(NAMESPACE, "d2", &d2).await })
     };
-    let first = *committed
-        .wait_for(Option::is_some)
+    let first = committed
         .await
         .map_err(|_| broke("Published", "d2 committed no bulk".into()))?;
-    let first = first.unwrap();
     for relay in relays {
         run.record(format!("kill {} during publish", relay.name));
         cluster.kill(relay);
         kills += 1;
     }
+    let _ = resume.send(());
     let revision = publishing.await.unwrap().map_err(|e| published("d2", e))?;
     if revision <= first {
         return Err(broke(
@@ -629,7 +643,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         .into_iter()
         .filter(|n| n.name != killed.name)
         .collect();
-    let before = s3_bytes(&live).await?;
+    let (generations_before, before) = (generations(&live), s3_bytes(&live).await?);
     run.record(format!("kill holder {}", killed.name));
     cluster.kill(killed);
     kills += 1;
@@ -637,6 +651,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         eventually(run, async || eu.serves("d1", &d1[..1], 0).await).await?;
     }
     let after = s3_bytes(&live).await?;
+    restarted(&live, &generations_before)?;
     if after > before {
         return Err(broke(
             "ServedFromL2",
@@ -683,7 +698,12 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         } else {
             Err(waiting(
                 "CachePersisted",
-                format!("{} has no artifact on disk", damaged.name),
+                format!(
+                    "{} has {} of its {} artifacts on disk",
+                    damaged.name,
+                    copies.len(),
+                    owned.len()
+                ),
             ))
         }
     })
@@ -691,7 +711,18 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     cluster.kill(damaged);
     kills += 1;
     let copies = on_disk(&cache, &owned);
-    corrupt(&copies, d1[0].bytes.len());
+    if copies.len() != owned.len() {
+        return Err(broke(
+            "CachePersisted",
+            format!(
+                "{} kept {} of {} copies on disk",
+                damaged.name,
+                copies.len(),
+                owned.len()
+            ),
+        ));
+    }
+    corrupt(&copies);
     run.record(format!(
         "{} down; damaged its {} copies on disk",
         damaged.name,
@@ -699,32 +730,49 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     ));
     cluster.start(damaged);
     back(run, damaged).await?;
+    // The damaged node itself, asked directly, serves each damaged artifact verified: its checks drop the bad copy.
+    for file in &owned {
+        let sha256 = Hash::of(&file.bytes);
+        eventually(run, async || match us.retrieve_at(damaged, &sha256).await {
+            Ok(bytes) if bytes == file.bytes => Ok(()),
+            Ok(bytes) => Err(Attempt::Broke(broke(
+                "ServedVerified",
+                format!(
+                    "{} served {} wrong bytes of {sha256}",
+                    damaged.name,
+                    bytes.len()
+                ),
+            ))),
+            Err(e) => Err(waiting("ServedVerified", format!("{}: {e}", damaged.name))),
+        })
+        .await?;
+    }
+    eventually(run, async || us.serves("d1", &d1, 0).await).await?;
+    // Each damaged artifact is held verified again by its owners: the damaged node, or new owners if its range moved.
+    // A held-only ask serves only verified bytes, so a damaged copy cannot pass.
+    let mut moved = 0;
+    for file in &owned {
+        let sha256 = Hash::of(&file.bytes);
+        eventually(run, async || us.two_holders(cluster, &sha256).await).await?;
+        let table = us
+            .table()
+            .await
+            .map_err(|_| broke("Placed", "no us table".into()))?;
+        let directory = table.directories.get("cdn").cloned().unwrap_or_default();
+        if !placement::owners(&directory, placement::content(&sha256.0))
+            .iter()
+            .any(|o| o.node == damaged.name)
+        {
+            moved += 1;
+        }
+    }
     for sha256 in hashes(&d1) {
         eventually(run, async || us.two_holders(cluster, &sha256).await).await?;
     }
-    eventually(run, async || us.serves("d1", &d1, 0).await).await?;
-    // Foyer's entry checksum drops a damaged copy on read, so it is a miss: the restarted node, whose counters start
-    // at zero, fetched every damaged copy again.
-    let refetched = metric(
-        &[damaged],
-        "bedrock_cdn_transfer_bytes_total",
-        &["flow=\"from_"],
-    )
-    .await?;
-    let wanted = (copies.len() * d1[0].bytes.len()) as f64;
-    if copies.is_empty() || refetched < wanted {
-        return Err(broke(
-            "DamageReplaced",
-            format!(
-                "{} refetched {refetched} bytes after {} copies were damaged",
-                damaged.name,
-                copies.len()
-            ),
-        ));
-    }
     run.record(format!(
-        "{} serves only verified bytes after damage",
-        damaged.name
+        "{} replaced its {} damaged copies ({moved} moved to other owners)",
+        damaged.name,
+        copies.len()
     ));
 
     // 5. Many concurrent cold requests for one artifact.
@@ -745,7 +793,20 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
             ));
         }
     }
-    let before = s3_bytes(&all).await?;
+    // Verified S3 payload per cell, in copies of the artifact, and requests that waited on another's fetch.
+    let cells: Vec<Vec<&Arc<Node>>> = sides
+        .iter()
+        .map(|side| cdn_nodes(run, Some(side.cell)))
+        .collect();
+    let coalesced = || metric(&all, "bedrock_read_coalesced_total", &[]);
+    let generations_before = generations(&all);
+    let mut before = Vec::new();
+    for nodes in &cells {
+        before.push(s3_bytes(nodes).await?);
+    }
+    let shared_before = coalesced().await?;
+    // S3's replies are held until every caller reached the cold path, so they must share the fetches in flight.
+    cluster.s3.set(super::proxy::Mode::StallReplies);
     let mut requests = tokio::task::JoinSet::new();
     for side in &sides {
         for _ in 0..COLD_REQUESTS {
@@ -753,6 +814,27 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
             requests.spawn(async move { get_artifact(&client, &sha256).await });
         }
     }
+    let fetching = eventually(run, async || {
+        let running = metric(
+            &all,
+            "bedrock_read_limit_running",
+            &["source=\"artifact_s3\""],
+        )
+        .await
+        .map_err(Attempt::Broke)?;
+        if running >= sides.len() as f64 {
+            Ok(())
+        } else {
+            Err(waiting(
+                "ColdShared",
+                format!("{running} S3 fetches in flight"),
+            ))
+        }
+    })
+    .await;
+    sleep(Duration::from_secs(1)).await;
+    cluster.s3.set(super::proxy::Mode::Open);
+    fetching?;
     for got in requests.join_all().await {
         match got {
             Ok(Some(bytes)) if bytes == cold => {}
@@ -764,21 +846,25 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
             }
         }
     }
-    let read = s3_bytes(&all).await? - before;
-    if read > (4 * cold.len()) as f64 {
+    restarted(&all, &generations_before)?;
+    let mut copies = Vec::new();
+    for (nodes, before) in cells.iter().zip(before) {
+        copies.push((s3_bytes(nodes).await? - before) / cold.len() as f64);
+    }
+    let shared = coalesced().await? - shared_before;
+    // The budget is verified payload, not GET requests: at most two copies of the artifact per cell.
+    if copies.iter().any(|&c| c > 2.0) || shared < COLD_REQUESTS as f64 {
         return Err(broke(
             "ColdCoalesced",
             format!(
-                "{} cold requests read {read} bytes of a {}-byte artifact from S3",
-                sides.len() * COLD_REQUESTS,
-                cold.len()
+                "{} cold requests read {copies:?} copies from S3 per cell; {shared} shared a fetch",
+                sides.len() * COLD_REQUESTS
             ),
         ));
     }
     run.record(format!(
-        "{} cold requests read {} copies from S3",
-        sides.len() * COLD_REQUESTS,
-        read / cold.len() as f64
+        "{} cold requests read {copies:?} copies from S3 per cell; {shared} shared a fetch",
+        sides.len() * COLD_REQUESTS
     ));
 
     // 6. Kill bedrock-cdn on a machine; its other processes are unaffected.
@@ -876,7 +962,9 @@ async fn unaffected(
     mut serve: impl AsyncFnMut() -> Result<(), String>,
 ) -> Result<(), Violation> {
     let until = Instant::now() + WATCH;
+    let start = generations(nodes);
     while Instant::now() < until {
+        restarted(nodes, &start).map_err(|v| broke("Unaffected", v.detail))?;
         for node in nodes {
             if let Some(status) = run.cluster.exited(node) {
                 return Err(broke(
@@ -896,9 +984,40 @@ async fn unaffected(
     Ok(())
 }
 
-/// The copies of `artifacts` in the Foyer files under `dir`, as (file, offset of the artifact's bytes).
-fn on_disk(dir: &std::path::Path, artifacts: &[File]) -> Vec<(std::path::PathBuf, usize)> {
-    let mut found = Vec::new();
+/// Each node's process generation, which changes with every start or exit.
+fn generations(nodes: &[&Arc<Node>]) -> Vec<usize> {
+    nodes
+        .iter()
+        .map(|node| node.generation.load(std::sync::atomic::Ordering::SeqCst))
+        .collect()
+}
+
+/// Fails when a node started or exited since `before` was taken, so its counters or readiness no longer compare.
+fn restarted(nodes: &[&Arc<Node>], before: &[usize]) -> Result<(), Violation> {
+    let now = generations(nodes);
+    match nodes
+        .iter()
+        .zip(now.iter().zip(before))
+        .find(|(_, (now, was))| now != was)
+    {
+        Some((node, _)) => Err(broke(
+            "SameProcess",
+            format!("{} restarted meanwhile", node.name),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// One artifact's whole payload in a Foyer file.
+struct Copy {
+    file: std::path::PathBuf,
+    at: usize,
+    size: usize,
+}
+
+/// The copies of `artifacts` found whole in the Foyer files under `dir`, by artifact.
+fn on_disk(dir: &std::path::Path, artifacts: &[File]) -> std::collections::BTreeMap<Hash, Copy> {
+    let mut found = std::collections::BTreeMap::new();
     for entry in std::fs::read_dir(dir.join("foyer"))
         .into_iter()
         .flatten()
@@ -908,21 +1027,34 @@ fn on_disk(dir: &std::path::Path, artifacts: &[File]) -> Vec<(std::path::PathBuf
             continue;
         };
         for file in artifacts {
-            // A 4 KiB prefix of random bytes appears nowhere else.
+            // A 4 KiB prefix of random bytes appears nowhere else; the whole payload must follow it.
             let prefix = &file.bytes[..4096];
-            if let Some(at) = bytes.windows(prefix.len()).position(|w| w == prefix) {
-                found.push((entry.path(), at));
+            let whole = bytes
+                .windows(prefix.len())
+                .enumerate()
+                .filter(|(_, window)| *window == prefix)
+                .map(|(at, _)| at)
+                .find(|&at| bytes.get(at..at + file.bytes.len()) == Some(&file.bytes[..]));
+            if let Some(at) = whole {
+                found.insert(
+                    Hash::of(&file.bytes),
+                    Copy {
+                        file: entry.path(),
+                        at,
+                        size: file.bytes.len(),
+                    },
+                );
             }
         }
     }
     found
 }
 
-/// Flips one byte in the middle of each copy `on_disk` found.
-fn corrupt(copies: &[(std::path::PathBuf, usize)], size: usize) {
-    for (path, at) in copies {
-        let mut bytes = std::fs::read(path).unwrap();
-        bytes[at + size / 2] ^= 0xff;
-        std::fs::write(path, bytes).unwrap();
+/// Flips one byte in the middle of each copy.
+fn corrupt(copies: &std::collections::BTreeMap<Hash, Copy>) {
+    for copy in copies.values() {
+        let mut bytes = std::fs::read(&copy.file).unwrap();
+        bytes[copy.at + copy.size / 2] ^= 0xff;
+        std::fs::write(&copy.file, bytes).unwrap();
     }
 }
