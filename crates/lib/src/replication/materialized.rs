@@ -500,6 +500,11 @@ impl Materialized {
         Ok(view)
     }
 
+    /// Reads through this handle, which fails `Fenced` once another writer has taken the store; never reopens it.
+    pub async fn owned(&self) -> StorageResult<()> {
+        self.db.get(META_KEY).await.map(|_| ())
+    }
+
     pub async fn view(&self) -> StorageResult<View> {
         let _guard = self.tracked.lock().await;
         self.read_view().await

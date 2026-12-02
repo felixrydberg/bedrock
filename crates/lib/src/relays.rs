@@ -778,13 +778,14 @@ impl Hub {
     /// A subscriber's freshness ask (#140 / B-57b). The writer answers from its live head; a relay from an answer to
     /// its own upward ask. An ask about anything else, or an answer that finds a full queue, is dropped: the asker's
     /// proofs only age.
-    fn fresh(&self, id: u64, ask: pb::Fresh) {
+    async fn fresh(&self, id: u64, ask: pb::Fresh) {
         if !fresh::askable(&ask.dataset, &ask.namespace) {
             return;
         }
         let answer = if let Some(writer) = &self.0.writer {
             writer
                 .fresh_head(&ask.dataset, &ask.namespace)
+                .await
                 .map(|head| pb::Fresh {
                     head,
                     age_ms: 0,
@@ -2686,7 +2687,7 @@ impl pb::relay_server::Relay for Hub {
                             Some(pb::relay_request::Kind::Progress(true))=>{},
                             Some(pb::relay_request::Kind::Member(m))=>if !hub.member(id,m){break},
                             Some(pb::relay_request::Kind::Ranges(a))=>hub.ranges_acked(id,a),
-                            Some(pb::relay_request::Kind::Fresh(f))=>hub.fresh(id,f),
+                            Some(pb::relay_request::Kind::Fresh(f))=>hub.fresh(id,f).await,
                             _=>break,
                         }},
                         _=>break,

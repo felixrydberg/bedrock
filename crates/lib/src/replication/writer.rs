@@ -194,14 +194,23 @@ impl Writer {
         self.log.clone()
     }
 
-    /// Returns a freshness head only while the namespace is available and not fenced.
-    pub(crate) fn fresh_head(&self, dataset: &str, namespace: &str) -> Option<u64> {
+    /// Returns a freshness head only while this writer still owns the namespace in storage (#140 / B-57b). Ownership is
+    /// checked by a read through the open handle, never by reopening, which would take the store back from its owner.
+    /// A namespace this writer has not opened, or one busy committing, proves nothing this time.
+    pub(crate) async fn fresh_head(&self, dataset: &str, namespace: &str) -> Option<u64> {
         if self.closed.load(Ordering::SeqCst) {
             return None;
         }
         let ns = self.namespace(dataset, namespace);
-        let state = ns.state.try_lock().ok()?;
+        let mut state = ns.state.try_lock().ok()?;
         if state.fenced || state.unresolved.is_some() {
+            return None;
+        }
+        let source = state.source.clone()?;
+        if let Err(error) = source.owned().await {
+            if matches!(error, StorageError::Fenced(_)) {
+                state.fenced = true;
+            }
             return None;
         }
         Some(self.log.head(dataset, namespace).get())

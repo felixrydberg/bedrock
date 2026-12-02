@@ -590,8 +590,9 @@ async fn a_stale_writer_that_finds_another_writers_commits_fences_itself() {
             ),
             "{fault:?}"
         );
-        assert_eq!(stale.fresh_head("kv", "one"), None);
-        assert!(current.fresh_head("kv", "one").is_some());
+        assert_eq!(stale.fresh_head("kv", "one").await, None);
+        // The stale writer's reopen took the store, so the current one can no longer prove freshness.
+        assert_eq!(current.fresh_head("kv", "one").await, None);
         assert_eq!(
             stale.commit(write(Some("late"), None)).await,
             Err(CommitError::Fenced)
@@ -602,9 +603,12 @@ async fn a_stale_writer_that_finds_another_writers_commits_fences_itself() {
             Err(CommitError::Fenced)
         );
         let restarted = open().await.unwrap();
+        let head = commits + u64::from(held) + 1 + u64::from(fault.1 == StoreFault::Ambiguous);
+        assert_eq!(restarted.commit(write(Some("after"), None)).await, Ok(head));
         assert_eq!(
-            restarted.commit(write(Some("after"), None)).await,
-            Ok(commits + u64::from(held) + 1 + u64::from(fault.1 == StoreFault::Ambiguous))
+            restarted.fresh_head("kv", "one").await,
+            Some(head),
+            "the owner proves its head"
         );
     }
 }
