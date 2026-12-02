@@ -1,39 +1,54 @@
-//! Single-node ordered commits (#9 / B-09, #11 / B-11).
-//! Each SlateDB batch atomically stores original events, resolved values, retry results
-//! and progress. Only remote durability allows a response or subscription publication.
-//! Future B-09b commits through Raft first and uses the same persistence operation.
+//! Ordered commits through the write API's Raft group (#9 / B-09, #11 / B-11, #75 / B-09b,
+//! `docs/spec/raft_writer.tla`).
+//!
+//! A write is proposed to the [`quorum`] log and commits once a majority has fsynced it. Only the leader applies: it
+//! assigns the namespace revision, answers retries from the durable retry records plus the retained tail, and persists
+//! batches through [`Materialized::persist`] with the Raft position they represent. In [`Ack::Quorum`] the leader
+//! answers and publishes to relays once it has applied the write; in [`Ack::Durable`] once the batch holding it is
+//! remote-durable. A one-voter group in durable mode is the standalone writer.
+//!
+//! A newly elected leader opens every namespace database, which fences the previous leader's handles, and replays the
+//! log after the truncation cutoff, skipping what each database already represents. Committed, applied, durable and
+//! visible positions stay separate: see [`Writer::positions`]. The log is truncated only through a cutoff that a
+//! verified native checkpoint of every namespace touched since the last cutoff covers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Duration;
 
-use prometheus_client::{
-    encoding::EncodeLabelSet,
-    metrics::{counter::Counter, family::Family},
-};
-use tokio::sync::oneshot;
+use prometheus_client::encoding::EncodeLabelSet;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
+use prost::Message as _;
+use serde::Deserialize;
+use tokio::sync::{mpsc, oneshot};
 
-use super::log::MemoryLog;
+use super::log::{MemoryLog, Watched};
 use super::materialized::{
-    Committed, Materialized, Persisted, Retention, Retries, RetryRecord, Snapshot, View,
-    validate_scope,
+    Committed, Materialized, Persisted, RaftPosition, Retention, Retries, RetryRecord, Snapshot,
+    View, checkpoint_position, represented, validate_scope,
 };
-use super::{Event, Operation, stream};
+use super::quorum::{self, Command, Event as RaftEvent, Reply};
+use super::raft::{Input, Machine, Store};
+use super::{Event, Operation, pb, stream};
 use crate::admin::Admin;
 use crate::storage::namespace::NamespaceFactory;
-use crate::storage::{ErrorContext, StorageError, StorageResult};
+use crate::storage::{ErrorContext, StorageEngine, StorageError, StorageResult};
+use crate::transport::Peers;
 
-pub const EPOCH: u64 = 1;
 /// A recovery lease lapses after this long without transfer progress.
-const RECOVERY_LEASE: std::time::Duration = std::time::Duration::from_secs(60);
+const RECOVERY_LEASE: Duration = Duration::from_secs(60);
 /// Renewal never extends a recovery lease past this age.
-const RECOVERY_MAX: std::time::Duration = std::time::Duration::from_secs(600);
-/// Maximum writes waiting for the next namespace batch.
-pub const MAX_QUEUED: usize = 1024;
+const RECOVERY_MAX: Duration = Duration::from_secs(600);
 /// The largest bulk the writer commits: its changes' protobuf size, the same as a `Bulk` request body holding them. A committed event must fit one relay delivery frame
 /// (4 MiB) with room to spare, or its stream stalls. `bedrock-api` caps bulks lower by configuration.
 pub const MAX_BULK_BYTES: usize = 2 * 1024 * 1024;
+/// The longest wait between failed persistence attempts of a namespace.
+const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Write {
@@ -51,6 +66,7 @@ pub struct Write {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitError {
     Invalid(String),
+    /// The retained tail is full, or the log refused more uncommitted entries.
     Busy,
     /// The namespace moved past [`Write::expected`] to `head`; nothing was written. A caller that planned from a
     /// lagging replica re-reads at `head` and plans again (#56 / B-25).
@@ -58,7 +74,9 @@ pub enum CommitError {
         head: u64,
     },
     Fenced,
-    /// Persistence may have completed; retry with the same idempotency key.
+    /// This voter does not lead; [`Writer::leader`] names who does, when known.
+    NotLeader,
+    /// The write may still commit; retry with the same idempotency key.
     Unavailable(String),
 }
 
@@ -66,7 +84,7 @@ impl fmt::Display for CommitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(reason) => write!(f, "invalid write: {reason}"),
-            Self::Busy => f.write_str("too many writes waiting in this namespace"),
+            Self::Busy => f.write_str("too many writes waiting for persistence"),
             Self::Conflict { head } => {
                 write!(
                     f,
@@ -74,11 +92,71 @@ impl fmt::Display for CommitError {
                 )
             }
             Self::Fenced => f.write_str("another writer owns this namespace"),
+            Self::NotLeader => f.write_str("this write API voter is not the leader"),
             Self::Unavailable(detail) => write!(f, "commit outcome unknown: {detail}"),
         }
     }
 }
 impl std::error::Error for CommitError {}
+
+/// When a write is acknowledged and published to relays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Ack {
+    /// Once a majority has fsynced it and the leader applied it. Losing a majority at once can lose what SlateDB had
+    /// not made durable yet.
+    Quorum,
+    /// Once its namespace database is also remote-durable.
+    #[default]
+    Durable,
+}
+
+/// The Raft group's tunables (`[raft]` in `bedrock-api`'s config).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub ack: Ack,
+    /// Writes are refused with 429 while this many applied entries wait for persistence.
+    pub max_tail_entries: usize,
+    /// ... or while their events take this many bytes.
+    pub max_tail_bytes: usize,
+    /// The largest batch one persistence writes.
+    pub batch_bytes: usize,
+    /// In quorum mode, how long a namespace gathers entries before persisting them.
+    pub persist_interval_ms: u64,
+    /// Once this many entries wait, every namespace persists at once.
+    pub flush_entries: usize,
+    /// The log is truncated once this many entries follow the last cutoff.
+    pub truncate_entries: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            ack: Ack::Durable,
+            max_tail_entries: 65_536,
+            max_tail_bytes: 256 * 1024 * 1024,
+            batch_bytes: 1024 * 1024,
+            persist_interval_ms: 100,
+            flush_entries: 10_000,
+            truncate_entries: 10_000,
+        }
+    }
+}
+
+impl Settings {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_tail_entries == 0
+            || self.max_tail_bytes == 0
+            || self.batch_bytes == 0
+            || self.flush_entries == 0
+            || self.truncate_entries == 0
+        {
+            return Err("raft limits must be positive".into());
+        }
+        Ok(())
+    }
+}
 
 pub struct Persistence {
     pub factory: Arc<dyn NamespaceFactory>,
@@ -86,9 +164,30 @@ pub struct Persistence {
     pub metrics: PersistenceMetrics,
 }
 
+/// The Raft group this writer votes in.
+pub struct Group {
+    /// This voter's 1-based position in `voters`.
+    pub id: u64,
+    /// Every voter's replication address, in voter-ID order. Fixed: changing it is B-67.
+    pub voters: Vec<String>,
+    /// Where each voter takes writes, for leader hints; empty when unknown.
+    pub writes: Vec<String>,
+    /// The local fsynced log.
+    pub engine: Arc<dyn StorageEngine>,
+    /// Raft traffic to the other voters; `None` for a single voter.
+    pub peers: Option<Arc<Peers>>,
+    pub settings: Settings,
+}
+
 #[derive(Clone, Default)]
 pub struct PersistenceMetrics {
     runs: Family<PersistenceLabel, Counter>,
+    commit: Option<Histogram>,
+    recovery: Option<Histogram>,
+    leaderships: Counter,
+    tail_entries: Gauge,
+    tail_bytes: Gauge,
+    persistence_lag: Gauge,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -99,11 +198,47 @@ struct PersistenceLabel {
 
 impl PersistenceMetrics {
     pub fn new(admin: &Admin) -> Self {
-        let metrics = Self::default();
+        let commit = Histogram::new(exponential_buckets(0.0005, 2.0, 16));
+        let recovery = Histogram::new(exponential_buckets(0.01, 2.0, 14));
+        let metrics = Self {
+            commit: Some(commit.clone()),
+            recovery: Some(recovery.clone()),
+            ..Self::default()
+        };
         admin.register(
             "retention_runs",
             "Event-triggered namespace expiry cleanup runs by outcome",
             metrics.runs.clone(),
+        );
+        admin.register(
+            "writer_commit_seconds",
+            "From proposal to the leader's answer: quorum commit, apply and, in durable mode, persistence",
+            commit,
+        );
+        admin.register(
+            "writer_recovery_seconds",
+            "A new leader's rebuild from the namespace databases and the log before it takes writes",
+            recovery,
+        );
+        admin.register(
+            "writer_leaderships",
+            "Times this voter became the write leader",
+            metrics.leaderships.clone(),
+        );
+        admin.register(
+            "writer_tail_entries",
+            "Applied entries waiting for persistence (the retained tail)",
+            metrics.tail_entries.clone(),
+        );
+        admin.register(
+            "writer_tail_bytes",
+            "Event bytes of the retained tail",
+            metrics.tail_bytes.clone(),
+        );
+        admin.register(
+            "writer_persistence_lag_entries",
+            "Log entries between the leader's applied index and the oldest unpersisted one",
+            metrics.persistence_lag.clone(),
         );
         metrics
     }
@@ -115,44 +250,6 @@ impl PersistenceMetrics {
             })
             .inc();
     }
-}
-
-pub struct Writer {
-    clock: fn() -> u64,
-    log: Arc<MemoryLog>,
-    namespaces: Mutex<BTreeMap<(String, String), Arc<Namespace>>>,
-    persistence: Persistence,
-    slots: tokio::sync::Semaphore,
-    closed: AtomicBool,
-}
-
-#[derive(Default)]
-struct Namespace {
-    queue: Mutex<Vec<Queued>>,
-    state: tokio::sync::Mutex<State>,
-    flow: Mutex<CleanupFlow>,
-}
-
-#[derive(Default)]
-struct CleanupFlow {
-    running: bool,
-    requested: u64,
-}
-
-struct Queued {
-    write: Write,
-    done: oneshot::Sender<Result<u64, CommitError>>,
-}
-
-#[derive(Default)]
-struct State {
-    source: Option<Arc<Materialized>>,
-    head: u64,
-    committed_at: u64,
-    retries: Retries,
-    unresolved: Option<Vec<Committed>>,
-    fenced: bool,
-    recovery: Vec<std::sync::Weak<RecoveryLease>>,
 }
 
 /// Keeps the committed tail after a coherent view available while it is transferred.
@@ -189,212 +286,508 @@ fn unavailable(detail: &str) -> StorageError {
     })
 }
 
+fn fenced(dataset: &str, namespace: &str, detail: String) -> StorageError {
+    StorageError::Fenced(ErrorContext {
+        engine: "writer",
+        instance: format!("{dataset}/{namespace}"),
+        file: None,
+        partition: None,
+        detail,
+    })
+}
+
+/// How far each position has reached (introspection; the metrics carry only totals).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Positions {
+    /// The Raft commit index this voter knows.
+    pub committed: u64,
+    /// The last log index the leader applied; 0 on a follower.
+    pub applied: u64,
+    /// The truncation cutoff: every entry through it is in a verified checkpoint.
+    pub truncated: u64,
+    /// Applied entries waiting for persistence.
+    pub tail: usize,
+}
+
+/// One namespace's position on the leader: `head` is applied (and visible in quorum mode), `durable` persisted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamespacePosition {
+    pub dataset: String,
+    pub namespace: String,
+    pub head: u64,
+    pub durable: u64,
+    pub tail: usize,
+}
+
+pub struct Writer {
+    clock: fn() -> u64,
+    persistence: Persistence,
+    settings: Settings,
+    writes: Vec<String>,
+    input: mpsc::Sender<Input<Command>>,
+    store: Store<quorum::Log>,
+    status: Arc<RwLock<quorum::Leadership>>,
+    leader: RwLock<Option<Arc<Leader>>>,
+    /// Served while this voter does not lead, so readers see nothing rather than a stale leadership's log.
+    idle: Arc<MemoryLog>,
+    /// Why the last leadership could not start, until one does.
+    failed: Mutex<Option<StorageError>>,
+    started: Watched<u64>,
+    service: quorum::Service,
+    closed: AtomicBool,
+    slots: tokio::sync::Semaphore,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+/// One leadership: the state it rebuilt and everything it has applied since.
+struct Leader {
+    term: u64,
+    log: Arc<MemoryLog>,
+    /// It applied an entry of its own term, so everything committed before is applied too.
+    ready: AtomicBool,
+    stopped: Watched<bool>,
+    applied: AtomicU64,
+    namespaces: Mutex<BTreeMap<(String, String), Arc<Namespace>>>,
+    tail_entries: AtomicUsize,
+    tail_bytes: AtomicUsize,
+    truncating: AtomicBool,
+    /// Serializes opening databases: a second open would fence the first.
+    loading: tokio::sync::Mutex<()>,
+    /// The truncation records this leadership applied, newest last; older checkpoints are released.
+    records: Mutex<VecDeque<pb::Truncation>>,
+}
+
+struct Namespace {
+    dataset: String,
+    name: String,
+    state: Mutex<State>,
+    source: tokio::sync::Mutex<Option<Arc<Materialized>>>,
+    wake: tokio::sync::Notify,
+    flow: Mutex<CleanupFlow>,
+    recovery: Mutex<Vec<Weak<RecoveryLease>>>,
+}
+
+#[derive(Default)]
+struct CleanupFlow {
+    running: bool,
+    requested: u64,
+}
+
+#[derive(Default)]
+struct State {
+    head: u64,
+    committed_at: u64,
+    retries: Retries,
+    /// The last log index the applied state includes; replay skips entries at or below it.
+    represented: u64,
+    /// The persisted revision and the Raft index it represents.
+    durable: u64,
+    durable_index: u64,
+    tail: VecDeque<Tailed>,
+    /// Answers held until `durable` reaches their revision (durable mode).
+    waiting: Vec<(u64, Reply, Result<u64, CommitError>)>,
+    fenced: bool,
+}
+
+struct Tailed {
+    index: u64,
+    term: u64,
+    entry: Committed,
+    bytes: usize,
+}
+
 impl Writer {
-    pub fn log(&self) -> Arc<MemoryLog> {
-        self.log.clone()
+    /// A one-voter group in durable mode over an in-memory log: the standalone writer. Waits until it leads.
+    pub async fn open(clock: fn() -> u64, persistence: Persistence) -> StorageResult<Arc<Self>> {
+        let group = Group {
+            id: 1,
+            voters: vec!["local".into()],
+            writes: Vec::new(),
+            engine: Arc::new(crate::storage::memory::MemoryEngine::new("raft")),
+            peers: None,
+            settings: Settings::default(),
+        };
+        Self::start(clock, persistence, group).await
     }
 
-    pub async fn open(clock: fn() -> u64, config: Persistence) -> StorageResult<Arc<Self>> {
-        config.retention.validate()?;
-        let log = Arc::new(MemoryLog::with_retention(
+    /// Joins `group`. A single voter returns once it leads and has rebuilt its namespaces, or with the error that
+    /// stopped it; a voter of a larger group returns at once.
+    pub async fn start(
+        clock: fn() -> u64,
+        persistence: Persistence,
+        group: Group,
+    ) -> StorageResult<Arc<Self>> {
+        persistence.retention.validate()?;
+        group
+            .settings
+            .validate()
+            .map_err(|detail| unavailable(&detail))?;
+        if group.id == 0 || group.id as usize > group.voters.len() {
+            return Err(unavailable("this voter is not in the configured voters"));
+        }
+        let mut base = (0, 0);
+        if quorum::fresh(&*group.engine).map_err(|detail| unavailable(&detail))? {
+            let factory = persistence.factory.as_ref();
+            for (dataset, namespace) in factory.namespaces().await? {
+                // Alone, this voter is the only writer, so opening fences nobody; in a group, opening would fence the
+                // leader.
+                let position = if group.voters.len() == 1 {
+                    let source = Materialized::open(factory, &dataset, &namespace).await?;
+                    let progress = source.progress().await;
+                    source.close().await?;
+                    progress?.raft
+                } else {
+                    represented(factory, &dataset, &namespace).await?
+                };
+                if let Some(position) = position {
+                    base = base.max((position.index, position.term));
+                }
+            }
+        }
+        let saved = quorum::open(&*group.engine, &group.voters, base)
+            .map_err(|detail| unavailable(&detail))?;
+        let truncated = saved.disk.position().0;
+        let (events, receiver) = mpsc::unbounded_channel();
+        let status = Arc::new(RwLock::new(quorum::Leadership::default()));
+        let single = group.voters.len() == 1;
+        let (store, input, raft) = quorum::start(
+            group.id,
+            group.voters.clone(),
+            saved,
+            group.engine.clone(),
+            group.peers.clone(),
             clock,
-            config.retention.event_retention_ms,
-        ));
+            events,
+            status.clone(),
+        )
+        .map_err(|detail| unavailable(&detail))?;
         let writer = Arc::new(Self {
             clock,
-            log,
-            namespaces: Mutex::default(),
-            persistence: config,
-            slots: tokio::sync::Semaphore::new(4),
+            idle: Arc::new(MemoryLog::with_retention(
+                clock,
+                persistence.retention.event_retention_ms,
+            )),
+            persistence,
+            settings: group.settings,
+            writes: group.writes,
+            service: quorum::Service {
+                id: group.id,
+                voters: group.voters,
+                input: input.clone(),
+            },
+            input,
+            store,
+            status,
+            leader: RwLock::new(None),
+            failed: Mutex::new(None),
+            started: Watched::new(0),
             closed: AtomicBool::new(false),
+            slots: tokio::sync::Semaphore::new(4),
+            tasks: Mutex::new(vec![raft]),
         });
-        let result = async {
-            for (dataset, namespace) in writer.persistence.factory.namespaces().await? {
-                validate_scope(&dataset, &namespace)?;
-                let ns = writer.namespace(&dataset, &namespace);
-                let mut state = ns.state.lock().await;
-                writer.source(&mut state, &dataset, &namespace).await?;
+        let applier = tokio::spawn(writer.clone().apply_events(receiver, truncated));
+        writer.tasks.lock().unwrap().push(applier);
+        if single {
+            writer
+                .started
+                .wait_until(|_| writer.serving() || writer.failed.lock().unwrap().is_some())
+                .await;
+            let failed = writer.failed.lock().unwrap().clone();
+            if let Some(error) = failed {
+                let _ = writer.close().await;
+                return Err(error);
             }
-            Ok(())
-        }
-        .await;
-        if let Err(error) = result {
-            let _ = writer.close().await;
-            return Err(error);
         }
         Ok(writer)
     }
 
-    async fn source(
-        &self,
-        state: &mut State,
-        dataset: &str,
-        namespace: &str,
-    ) -> StorageResult<Arc<Materialized>> {
+    /// Raft traffic from the other voters, served beside the relay sessions in packets of up to
+    /// [`quorum::MAX_PACKET`].
+    pub fn raft_service(self: &Arc<Self>) -> RaftService {
+        RaftService(self.clone())
+    }
+
+    /// The leader's committed events, which relays stream. Empty while this voter does not lead.
+    pub fn log(&self) -> Arc<MemoryLog> {
+        match self.current() {
+            Some(leader) => leader.log.clone(),
+            None => self.idle.clone(),
+        }
+    }
+
+    /// Leads and has applied everything committed before its term, so it may answer writes and relay sessions.
+    pub fn serving(&self) -> bool {
+        self.current()
+            .is_some_and(|leader| leader.ready.load(Ordering::SeqCst))
+    }
+
+    /// Where the current leader takes writes, if known.
+    pub fn leader(&self) -> Option<String> {
+        let leader = self.status.read().unwrap().leader;
+        self.writes.get(leader.checked_sub(1)? as usize).cloned()
+    }
+
+    pub fn positions(&self) -> Positions {
+        let saved = self.store.0.read().unwrap();
+        let (committed, truncated) = (saved.hard.commit, saved.disk.truncated().0);
+        drop(saved);
+        let leader = self.current();
+        Positions {
+            committed,
+            applied: leader
+                .as_ref()
+                .map_or(0, |l| l.applied.load(Ordering::SeqCst)),
+            truncated,
+            tail: leader.map_or(0, |l| l.tail_entries.load(Ordering::SeqCst)),
+        }
+    }
+
+    /// Every namespace with a retained tail, for introspection.
+    pub fn tails(&self) -> Vec<NamespacePosition> {
+        let Some(leader) = self.current() else {
+            return Vec::new();
+        };
+        let namespaces: Vec<_> = leader
+            .namespaces
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        namespaces
+            .into_iter()
+            .filter_map(|ns| {
+                let state = ns.state.lock().unwrap();
+                (!state.tail.is_empty()).then(|| NamespacePosition {
+                    dataset: ns.dataset.clone(),
+                    namespace: ns.name.clone(),
+                    head: state.head,
+                    durable: state.durable,
+                    tail: state.tail.len(),
+                })
+            })
+            .collect()
+    }
+
+    fn current(&self) -> Option<Arc<Leader>> {
+        self.leader
+            .read()
+            .unwrap()
+            .clone()
+            .filter(|leader| !leader.stopped.get())
+    }
+
+    fn serving_leader(&self) -> StorageResult<Arc<Leader>> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(unavailable("writer closed"));
         }
-        // Opening the store again would take it back from the writer that fenced this one.
-        if state.fenced {
-            return Err(StorageError::Fenced(ErrorContext {
-                engine: "writer",
-                instance: format!("{dataset}/{namespace}"),
-                file: None,
-                partition: None,
-                detail: "another writer owns this namespace".into(),
-            }));
-        }
-        if let Some(source) = &state.source {
-            return Ok(source.clone());
-        }
-        let source = Arc::new(
-            Materialized::open(self.persistence.factory.as_ref(), dataset, namespace).await?,
-        );
-        let restored = async {
-            let progress = source.progress().await?;
-            if progress.raft.is_some() {
-                return Err(unavailable(
-                    "Raft-backed namespace requires the Raft writer",
-                ));
+        self.current()
+            .filter(|leader| leader.ready.load(Ordering::SeqCst))
+            .ok_or_else(|| unavailable("this write API voter is not the leader"))
+    }
+
+    pub async fn commit(self: &Arc<Self>, write: Write) -> Result<u64, CommitError> {
+        validate(&write)?;
+        let started = crate::monotonic_now();
+        let leader = self.serving_leader().map_err(|_| {
+            if self.closed.load(Ordering::SeqCst) {
+                CommitError::Unavailable("writer closed".into())
+            } else {
+                CommitError::NotLeader
             }
-            // A reopen after `discard` keeps the log, which holds what was durable. It gains what became durable since,
-            // such as a batch whose flush landed but reported failure, and may lack nothing.
-            let head = self.log.head(dataset, namespace).get();
-            if progress.sequence < head {
-                return Err(StorageError::Corruption(ErrorContext {
-                    engine: "writer",
-                    instance: format!("{dataset}/{namespace}"),
-                    file: None,
-                    partition: None,
-                    detail: format!(
-                        "reopened store is at {} behind durable head {head}",
-                        progress.sequence
-                    ),
-                }));
-            }
-            let entries = source.events().await?;
-            // Durable events past the log are this writer's unresolved batch, or none. Anything else another writer
-            // committed while this one was away (the stale publisher): it fences itself rather than retry its batch on
-            // top of them. A namespace this writer never held has no log to compare.
-            if head > 0 || state.unresolved.is_some() {
-                let tail: Vec<_> = entries
-                    .iter()
-                    .filter(|entry| entry.event.sequence > head)
-                    .collect();
-                let unresolved = state.unresolved.as_deref().unwrap_or_default();
-                if !tail.is_empty() && !tail.iter().copied().eq(unresolved) {
-                    return Err(StorageError::Fenced(ErrorContext {
-                        engine: "writer",
-                        instance: format!("{dataset}/{namespace}"),
-                        file: None,
-                        partition: None,
-                        detail: format!(
-                            "another writer committed through {} past this writer's {head}",
-                            progress.sequence
-                        ),
-                    }));
+        })?;
+        if leader.tail_entries.load(Ordering::SeqCst) >= self.settings.max_tail_entries
+            || leader.tail_bytes.load(Ordering::SeqCst) >= self.settings.max_tail_bytes
+        {
+            return Err(CommitError::Busy);
+        }
+        let (value, changes, bulk) = match write.operation {
+            Operation::Set(value) => (Some(value), Vec::new(), false),
+            Operation::Delete => (None, Vec::new(), false),
+            Operation::Bulk(changes) => (
+                None,
+                changes
+                    .into_iter()
+                    .map(|(key, value)| pb::Change { key, value })
+                    .collect(),
+                true,
+            ),
+        };
+        let proposal = pb::Proposal {
+            dataset: write.dataset,
+            namespace: write.namespace,
+            key: write.key,
+            value,
+            changes,
+            bulk,
+            idempotency_key: write.idempotency_key.unwrap_or_default(),
+            expected: write.expected,
+            at: 0,
+        };
+        let (reply, answer) = oneshot::channel();
+        self.input
+            .send(Input::Command(Command::Write(proposal, reply)))
+            .await
+            .map_err(|_| CommitError::Unavailable("write log stopped".into()))?;
+        let result = answer
+            .await
+            .unwrap_or_else(|_| Err(CommitError::Unavailable("writer stopped".into())));
+        if let Some(histogram) = &self.persistence.metrics.commit {
+            histogram.observe(started.elapsed().as_secs_f64());
+        }
+        result
+    }
+
+    /// Applies committed entries and follows leadership changes, in log order.
+    async fn apply_events(
+        self: Arc<Self>,
+        mut events: mpsc::UnboundedReceiver<RaftEvent>,
+        mut handed: u64,
+    ) {
+        while let Some(event) = events.recv().await {
+            match event {
+                RaftEvent::Entry(entry, reply) => {
+                    handed = entry.index;
+                    match self.current() {
+                        Some(leader) => leader.apply(&self, &entry, reply).await,
+                        None => {
+                            if let Some(reply) = reply {
+                                let _ = reply.send(Err(CommitError::NotLeader));
+                            }
+                        }
+                    }
+                }
+                RaftEvent::Role { leader, term } => {
+                    self.step_down().await;
+                    let mut backoff = Duration::from_millis(100);
+                    // A voter of a larger group keeps trying while it still leads; a single voter reports the failure.
+                    while leader
+                        && !self.closed.load(Ordering::SeqCst)
+                        && !self.lead(term, handed).await
+                        && self.service.voters.len() > 1
+                        && events.is_empty()
+                    {
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                    }
                 }
             }
-            if head == 0 {
-                self.log
-                    .reset(dataset, namespace, progress.pruned_through)
-                    .map_err(|detail| unavailable(&detail))?;
+        }
+        self.step_down().await;
+    }
+
+    /// Rebuilds every namespace from its database and replays the log through `handed`. False if a database failed.
+    async fn lead(self: &Arc<Self>, term: u64, handed: u64) -> bool {
+        let started = crate::monotonic_now();
+        let leader = Arc::new(Leader {
+            term,
+            log: Arc::new(MemoryLog::with_retention(
+                self.clock,
+                self.persistence.retention.event_retention_ms,
+            )),
+            ready: AtomicBool::new(false),
+            stopped: Watched::new(false),
+            applied: AtomicU64::new(0),
+            namespaces: Mutex::default(),
+            tail_entries: AtomicUsize::new(0),
+            tail_bytes: AtomicUsize::new(0),
+            truncating: AtomicBool::new(false),
+            loading: tokio::sync::Mutex::new(()),
+            records: Mutex::default(),
+        });
+        let rebuilt = async {
+            for (dataset, namespace) in self.persistence.factory.namespaces().await? {
+                validate_scope(&dataset, &namespace)?;
+                leader.load(self, &dataset, &namespace).await?;
             }
-            for entry in entries
-                .into_iter()
-                .filter(|entry| entry.event.sequence > head)
-            {
-                self.log
-                    .append(entry.event)
-                    .map_err(|detail| unavailable(&detail))?;
-            }
-            if self.log.head(dataset, namespace).get() != progress.sequence {
-                return Err(unavailable("restored events do not reach the durable head"));
-            }
-            state.head = progress.sequence;
-            state.committed_at = progress.committed_at;
-            state.retries = progress.retries.into();
-            Ok(())
+            Ok::<_, StorageError>(())
         }
         .await;
-        if let Err(error) = restored {
-            if matches!(error, StorageError::Fenced(_)) {
-                state.fenced = true;
-                state.unresolved = None;
-            }
-            let _ = source.close().await;
-            return Err(error);
+        if let Err(error) = rebuilt {
+            tracing::error!(%error, term, "write leader could not rebuild its namespaces");
+            leader.stop().await;
+            *self.failed.lock().unwrap() = Some(error);
+            self.started.update(|v| *v += 1);
+            return false;
         }
-        state.source = Some(source.clone());
-        Ok(source)
+        let (truncated, entries) = {
+            let saved = self.store.0.read().unwrap();
+            let entries: Vec<_> = saved
+                .entries
+                .iter()
+                .filter(|entry| entry.index <= handed)
+                .cloned()
+                .collect();
+            (saved.disk.truncated().0, entries)
+        };
+        leader.applied.store(truncated, Ordering::SeqCst);
+        if let Some(cut) = self.store.0.read().unwrap().disk.cut.clone() {
+            leader.records.lock().unwrap().push_back(cut);
+        }
+        *self.leader.write().unwrap() = Some(leader.clone());
+        for entry in &entries {
+            leader.apply(self, entry, None).await;
+        }
+        self.persistence.metrics.leaderships.inc();
+        if let Some(histogram) = &self.persistence.metrics.recovery {
+            histogram.observe(started.elapsed().as_secs_f64());
+        }
+        *self.failed.lock().unwrap() = None;
+        self.started.update(|v| *v += 1);
+        tracing::info!(
+            term,
+            truncated,
+            replayed = entries.len(),
+            "leading the write API"
+        );
+        true
     }
 
-    /// SlateDB closes a database for good when one of its background tasks fails, which a single failed S3 request can
-    /// cause. So a failed handle is dropped, and the next use reopens the namespace from the store, as a restart would,
-    /// which fences the old handle. Closing it instead could flush the failed batch. A fenced one stays fenced: another
-    /// writer owns the namespace.
-    fn discard(state: &mut State, error: &StorageError) {
-        if matches!(error, StorageError::Fenced(_)) {
-            state.fenced = true;
-        } else {
-            state.source = None;
+    async fn step_down(&self) {
+        let leader = self.leader.write().unwrap().take();
+        if let Some(leader) = leader {
+            leader.stop().await;
+            self.started.update(|v| *v += 1);
         }
     }
 
-    /// A coherent view, discarding the handle if it fails.
-    async fn read_view(
-        &self,
-        state: &mut State,
+    /// Owns a complete coherent view of the durable state.
+    pub async fn bootstrap(
+        self: &Arc<Self>,
         dataset: &str,
         namespace: &str,
     ) -> StorageResult<View> {
-        let view = self.source(state, dataset, namespace).await?.view().await;
+        validate_scope(dataset, namespace)?;
+        let leader = self.serving_leader()?;
+        let ns = leader.namespace(self, dataset, namespace).await?;
+        // Settle the retained tail first, so the view is everything applied, or say why it cannot be.
+        while !ns.state.lock().unwrap().tail.is_empty() {
+            leader.persist_batch(self, &ns).await?;
+        }
+        let source = ns.source(self).await?;
+        let view = source.view().await;
         if let Err(error) = &view {
-            Self::discard(state, error);
+            ns.discard(&source, error).await;
         }
         view
     }
 
-    /// Owns a complete coherent view before releasing the namespace gate.
-    pub async fn bootstrap(&self, dataset: &str, namespace: &str) -> StorageResult<View> {
-        validate_scope(dataset, namespace)?;
-        let ns = self.namespace(dataset, namespace);
-        let mut state = ns.state.lock().await;
-        self.settle(&mut state, dataset, namespace).await?;
-        self.read_view(&mut state, dataset, namespace).await
-    }
-
-    /// Settles a failed flush before a read that needs a coherent view. Waiting for a later commit could wait forever: a
-    /// membership publisher writes only once its own bootstrap succeeded.
-    async fn settle(&self, state: &mut State, dataset: &str, namespace: &str) -> StorageResult<()> {
-        if state.fenced {
-            return Err(unavailable("another writer owns this namespace"));
-        }
-        self.source(state, dataset, namespace).await?;
-        if let Some(entries) = state.unresolved.take() {
-            self.persist(state, entries)
-                .await
-                .map_err(|error| unavailable(&error.to_string()))?;
-        }
-        Ok(())
-    }
-
     pub async fn begin_recovery(
-        &self,
+        self: &Arc<Self>,
         dataset: &str,
         namespace: &str,
     ) -> StorageResult<(Snapshot, Arc<RecoveryLease>)> {
         validate_scope(dataset, namespace)?;
-        let ns = self.namespace(dataset, namespace);
-        let mut state = ns.state.lock().await;
-        self.settle(&mut state, dataset, namespace).await?;
-        state
-            .recovery
-            .retain(|lease| lease.upgrade().is_some_and(|l| l.valid()));
-        if state.recovery.len() >= 4 {
-            return Err(unavailable("namespace recovery capacity exhausted"));
+        let leader = self.serving_leader()?;
+        let ns = leader.namespace(self, dataset, namespace).await?;
+        {
+            let mut recovery = ns.recovery.lock().unwrap();
+            recovery.retain(|lease| lease.upgrade().is_some_and(|l| l.valid()));
+            if recovery.len() >= 4 {
+                return Err(unavailable("namespace recovery capacity exhausted"));
+            }
         }
-        let source = self.source(&mut state, dataset, namespace).await?;
+        let source = ns.source(self).await?;
         // File protection outlasts bounded capture plus the absolute tail lease.
         let view = tokio::time::timeout(
             RECOVERY_LEASE,
@@ -404,7 +797,7 @@ impl Writer {
         .map_err(|_| unavailable("snapshot capture timed out"))
         .and_then(|view| view);
         if let Err(error) = &view {
-            Self::discard(&mut state, error);
+            ns.discard(&source, error).await;
         }
         let view = view?;
         let now = crate::monotonic_now();
@@ -415,12 +808,12 @@ impl Writer {
             expires: Mutex::new(now + RECOVERY_LEASE),
             deadline: now + RECOVERY_MAX,
         });
-        state.recovery.push(Arc::downgrade(&lease));
+        ns.recovery.lock().unwrap().push(Arc::downgrade(&lease));
         Ok((view, lease))
     }
 
     pub async fn recovery_events(
-        &self,
+        self: &Arc<Self>,
         dataset: &str,
         namespace: &str,
         from: u64,
@@ -435,14 +828,21 @@ impl Writer {
                 "recovery lease expired or invalid scope/cursor",
             ));
         }
-        let (source, durable) = {
-            let ns = self.namespace(dataset, namespace);
-            let mut state = ns.state.lock().await;
-            let source = self.source(&mut state, dataset, namespace).await?;
-            (source, state.head)
-        };
-        // The namespace gate is released so commits continue during the bounded read. The store can also hold batches
-        // whose flush has not succeeded, and a crash may yet erase those, so nothing past the durable head goes out.
+        let leader = self.serving_leader()?;
+        let ns = leader.namespace(self, dataset, namespace).await?;
+        let durable = ns.state.lock().unwrap().durable;
+        if from > durable {
+            // Applied but not yet persisted: the leader's log has it, and in durable mode nothing past `durable` is
+            // visible anyway.
+            return leader
+                .log
+                .read(dataset, namespace, from, 256)
+                .await
+                .map_err(|status| unavailable(status.message()));
+        }
+        let source = ns.source(self).await?;
+        // The store can also hold batches whose flush has not succeeded, and a crash may yet erase those, so nothing
+        // past the durable head goes out.
         Ok(source
             .events_from(from, 256)
             .await?
@@ -453,37 +853,41 @@ impl Writer {
     }
 
     /// Cleanup is the only post-response flow. It never decides commit success.
-    pub async fn cleanup(&self, dataset: &str, namespace: &str) -> StorageResult<()> {
+    pub async fn cleanup(self: &Arc<Self>, dataset: &str, namespace: &str) -> StorageResult<()> {
         validate_scope(dataset, namespace)?;
-        let ns = self.namespace(dataset, namespace);
-        let mut state = ns.state.lock().await;
-        if state.fenced || state.unresolved.is_some() {
+        let leader = self.serving_leader()?;
+        let ns = leader.namespace(self, dataset, namespace).await?;
+        let (fenced, committed_at) = {
+            let state = ns.state.lock().unwrap();
+            (state.fenced, state.committed_at)
+        };
+        if fenced {
             return Ok(());
         }
-        let source = self.source(&mut state, dataset, namespace).await?;
+        let source = ns.source(self).await?;
         let _slot = self
             .slots
             .acquire()
             .await
             .map_err(|_| unavailable("persistence closed"))?;
-        let now = (self.clock)().max(state.committed_at);
-        state
-            .recovery
-            .retain(|lease| lease.upgrade().is_some_and(|l| l.valid()));
-        let through = state
-            .recovery
-            .iter()
-            .filter_map(std::sync::Weak::upgrade)
-            .map(|lease| lease.boundary)
-            .min()
-            .unwrap_or(u64::MAX);
+        let now = (self.clock)().max(committed_at);
+        let through = {
+            let mut recovery = ns.recovery.lock().unwrap();
+            recovery.retain(|lease| lease.upgrade().is_some_and(|l| l.valid()));
+            recovery
+                .iter()
+                .filter_map(Weak::upgrade)
+                .map(|lease| lease.boundary)
+                .min()
+                .unwrap_or(u64::MAX)
+        };
         let removed = match source
             .cleanup_through(now, &self.persistence.retention, through)
             .await
         {
             Ok(removed) => removed,
             Err(error) => {
-                Self::discard(&mut state, &error);
+                ns.discard(&source, &error).await;
                 return Err(error);
             }
         };
@@ -491,222 +895,27 @@ impl Writer {
             removed <= through,
             "cleanup removed through {removed}, past recovery boundary {through}"
         );
-        self.log
+        leader
+            .log
             .prune(dataset, namespace, removed)
             .map_err(|detail| unavailable(&detail))?;
-        state.retries.expire(now);
         Ok(())
     }
 
     pub async fn close(&self) -> StorageResult<()> {
         self.closed.store(true, Ordering::SeqCst);
-        let namespaces: Vec<_> = self.namespaces.lock().unwrap().values().cloned().collect();
-        let mut failure = None;
-        for ns in namespaces {
-            let mut state = ns.state.lock().await;
-            if let Some(source) = state.source.take()
-                && let Err(error) = source.close().await
-            {
-                failure.get_or_insert(error);
-            }
+        let leader = self.leader.write().unwrap().take();
+        let failure = match leader {
+            Some(leader) => leader.stop().await,
+            None => None,
+        };
+        for task in self.tasks.lock().unwrap().drain(..) {
+            task.abort();
         }
         failure.map_or(Ok(()), Err)
     }
 
-    pub async fn commit(self: &Arc<Self>, write: Write) -> Result<u64, CommitError> {
-        validate(&write)?;
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(CommitError::Unavailable("writer closed".into()));
-        }
-        let ns = self.namespace(&write.dataset, &write.namespace);
-        let (done, committed) = oneshot::channel();
-        {
-            let mut queue = ns.queue.lock().unwrap();
-            if queue.len() >= MAX_QUEUED {
-                return Err(CommitError::Busy);
-            }
-            queue.push(Queued { write, done });
-        }
-        // Caller cancellation cannot interrupt persistence between buffering and durability.
-        tokio::spawn(self.clone().drain(ns));
-        committed
-            .await
-            .unwrap_or_else(|_| Err(CommitError::Unavailable("writer stopped".into())))
-    }
-
-    fn namespace(&self, dataset: &str, namespace: &str) -> Arc<Namespace> {
-        self.namespaces
-            .lock()
-            .unwrap()
-            .entry((dataset.into(), namespace.into()))
-            .or_default()
-            .clone()
-    }
-
-    async fn drain(self: Arc<Self>, ns: Arc<Namespace>) {
-        let mut state = ns.state.lock().await;
-        let queued = std::mem::take(&mut *ns.queue.lock().unwrap());
-        if queued.is_empty() {
-            return;
-        }
-        let dataset = queued[0].write.dataset.clone();
-        let name = queued[0].write.namespace.clone();
-        let setup = if state.fenced {
-            Err(CommitError::Fenced)
-        } else {
-            self.source(&mut state, &dataset, &name)
-                .await
-                .map(|_| ())
-                .map_err(commit_error)
-        };
-        if let Err(error) = setup {
-            for item in queued {
-                let _ = item.done.send(Err(error.clone()));
-            }
-            return;
-        }
-        if let Some(entries) = state.unresolved.take()
-            && let Err(error) = self.persist(&mut state, entries).await
-        {
-            for item in queued {
-                let _ = item.done.send(Err(error.clone()));
-            }
-            return;
-        }
-        let committed_at = (self.clock)().max(state.committed_at);
-        let Some(retry_expires_at) =
-            committed_at.checked_add(self.persistence.retention.retry_retention_ms)
-        else {
-            for item in queued {
-                let _ = item.done.send(Err(CommitError::Unavailable(
-                    "retry expiry exceeds timestamp range".into(),
-                )));
-            }
-            return;
-        };
-        state.retries.expire(committed_at);
-        let mut entries = Vec::new();
-        let mut in_batch = BTreeMap::new();
-        let mut waiting = Vec::new();
-        // Answered after persistence: `head` may count this batch's earlier writes, which a failed flush leaves unpublished.
-        let mut conflicts = Vec::new();
-        for Queued { write, done } in queued {
-            let key = write.idempotency_key;
-            if let Some(sequence) = key
-                .as_ref()
-                .and_then(|key| state.retries.get(key))
-                .map(|retry| retry.sequence)
-            {
-                let _ = done.send(Ok(sequence));
-                continue;
-            }
-            if let Some(&sequence) = key.as_ref().and_then(|key| in_batch.get(key)) {
-                waiting.push((done, sequence));
-                continue;
-            }
-            let head = state.head + entries.len() as u64;
-            if write.expected.is_some_and(|expected| expected != head) {
-                conflicts.push((done, head));
-                continue;
-            }
-            let Some(sequence) = state
-                .head
-                .checked_add(entries.len() as u64)
-                .and_then(|n| n.checked_add(1))
-            else {
-                let _ = done.send(Err(CommitError::Unavailable(
-                    "namespace revision exhausted".into(),
-                )));
-                continue;
-            };
-            if let Some(key) = &key {
-                in_batch.insert(key.clone(), sequence);
-            }
-            entries.push(Committed {
-                event: Event {
-                    stream: stream(&write.dataset, 0),
-                    dataset: write.dataset,
-                    namespace: write.namespace,
-                    sequence,
-                    epoch: EPOCH,
-                    committed_at,
-                    key: write.key,
-                    operation: write.operation,
-                },
-                retry_expires_at: if key.is_some() { retry_expires_at } else { 0 },
-                retry_key: key,
-            });
-            waiting.push((done, sequence));
-        }
-        let result = if entries.is_empty() {
-            Ok(())
-        } else {
-            self.persist(&mut state, entries).await
-        };
-        drop(state);
-        for (done, sequence) in waiting {
-            let _ = done.send(result.clone().map(|()| sequence));
-        }
-        for (done, head) in conflicts {
-            let _ = done.send(result.clone().and(Err(CommitError::Conflict { head })));
-        }
-        if result.is_ok() {
-            self.schedule_cleanup(ns, dataset, name);
-        }
-    }
-
-    async fn persist(&self, state: &mut State, entries: Vec<Committed>) -> Result<(), CommitError> {
-        let _slot = self
-            .slots
-            .acquire()
-            .await
-            .map_err(|_| CommitError::Unavailable("persistence closed".into()))?;
-        let source = state
-            .source
-            .as_ref()
-            .expect("source opened before persistence");
-        match source.persist(&entries, None).await {
-            Ok(Persisted {
-                sequence,
-                committed_at,
-                ..
-            }) => {
-                assert!(sequence >= state.head, "the namespace head moved backwards");
-                let last = entries.last().map(|entry| entry.event.clone());
-                for entry in entries {
-                    if entry.event.sequence > state.head {
-                        if let Some(key) = entry.retry_key {
-                            let retry = RetryRecord {
-                                sequence: entry.event.sequence,
-                                expires_at: entry.retry_expires_at,
-                            };
-                            state.retries.insert(key, retry);
-                        }
-                        self.log
-                            .append(entry.event)
-                            .expect("batch continues durable log");
-                    }
-                }
-                if let Some(last) = last {
-                    assert_eq!(sequence, last.sequence, "persisted a different head");
-                    let log = self.log.head(&last.dataset, &last.namespace).get();
-                    assert_eq!(log, sequence, "the log and the durable head disagree");
-                }
-                state.head = sequence;
-                state.committed_at = committed_at;
-                Ok(())
-            }
-            Err(error) => {
-                if !matches!(error, StorageError::Fenced(_)) {
-                    state.unresolved = Some(entries);
-                }
-                Self::discard(state, &error);
-                Err(commit_error(error))
-            }
-        }
-    }
-
-    fn schedule_cleanup(self: &Arc<Self>, ns: Arc<Namespace>, dataset: String, name: String) {
+    fn schedule_cleanup(self: &Arc<Self>, ns: Arc<Namespace>) {
         {
             let mut flow = ns.flow.lock().unwrap();
             flow.requested = flow.requested.saturating_add(1);
@@ -719,8 +928,11 @@ impl Writer {
         tokio::spawn(async move {
             loop {
                 let requested = ns.flow.lock().unwrap().requested;
-                let result = writer.cleanup(&dataset, &name).await;
-                writer.persistence.metrics.record(&dataset, result.is_err());
+                let result = writer.cleanup(&ns.dataset, &ns.name).await;
+                writer
+                    .persistence
+                    .metrics
+                    .record(&ns.dataset, result.is_err());
                 let mut flow = ns.flow.lock().unwrap();
                 if flow.requested <= requested {
                     flow.running = false;
@@ -731,10 +943,630 @@ impl Writer {
     }
 }
 
-fn commit_error(error: StorageError) -> CommitError {
-    match error {
-        StorageError::Fenced(_) => CommitError::Fenced,
-        error => CommitError::Unavailable(error.to_string()),
+impl Namespace {
+    /// The open database, reopened after a failure. Reopening fences whoever held it; if the store then represents
+    /// log entries this leadership never applied, another leader wrote it, and this one is stale.
+    async fn source(&self, writer: &Writer) -> StorageResult<Arc<Materialized>> {
+        if writer.closed.load(Ordering::SeqCst) {
+            return Err(unavailable("writer closed"));
+        }
+        let mut slot = self.source.lock().await;
+        if self.state.lock().unwrap().fenced {
+            return Err(fenced(
+                &self.dataset,
+                &self.name,
+                "another writer owns this namespace".into(),
+            ));
+        }
+        if let Some(source) = &*slot {
+            return Ok(source.clone());
+        }
+        let source = Arc::new(
+            Materialized::open(
+                writer.persistence.factory.as_ref(),
+                &self.dataset,
+                &self.name,
+            )
+            .await?,
+        );
+        let progress = match source.progress().await {
+            Ok(progress) => progress,
+            Err(error) => {
+                let _ = source.close().await;
+                return Err(error);
+            }
+        };
+        let index = progress.raft.map_or(0, |position| position.index);
+        let stale = {
+            let mut state = self.state.lock().unwrap();
+            let stale = index > state.represented || progress.sequence > state.head;
+            if stale {
+                state.fenced = true;
+            } else if progress.sequence > state.durable {
+                // A batch whose flush landed but reported failure.
+                state.durable = progress.sequence;
+                state.durable_index = index;
+            }
+            stale
+        };
+        if stale {
+            let _ = source.close().await;
+            return Err(fenced(
+                &self.dataset,
+                &self.name,
+                format!("another writer persisted log index {index} past this leader's"),
+            ));
+        }
+        *slot = Some(source.clone());
+        Ok(source)
+    }
+
+    /// SlateDB closes a database for good when one of its background tasks fails, which a single failed S3 request can
+    /// cause. So a failed handle is dropped, and the next use reopens it, which fences the old handle. A fenced one
+    /// stays fenced: another writer owns the namespace.
+    async fn discard(&self, failed: &Arc<Materialized>, error: &StorageError) {
+        if matches!(error, StorageError::Fenced(_)) {
+            self.state.lock().unwrap().fenced = true;
+        }
+        let mut slot = self.source.lock().await;
+        if slot
+            .as_ref()
+            .is_some_and(|source| Arc::ptr_eq(source, failed))
+        {
+            *slot = None;
+        }
+    }
+}
+
+impl Leader {
+    async fn stop(&self) -> Option<StorageError> {
+        if self.stopped.get() {
+            return None;
+        }
+        self.stopped.update(|v| *v = true);
+        let namespaces: Vec<_> = self.namespaces.lock().unwrap().values().cloned().collect();
+        let mut failure = None;
+        for ns in namespaces {
+            ns.wake.notify_one();
+            let waiting = std::mem::take(&mut ns.state.lock().unwrap().waiting);
+            for (_, reply, _) in waiting {
+                let _ = reply.send(Err(CommitError::Unavailable(
+                    "leadership ended before persistence".into(),
+                )));
+            }
+            if let Some(source) = ns.source.lock().await.take()
+                && let Err(error) = source.close().await
+                && !matches!(error, StorageError::Fenced(_))
+            {
+                failure.get_or_insert(error);
+            }
+        }
+        failure
+    }
+
+    /// Opens a namespace's database and restores its durable state and retained events.
+    async fn load(
+        self: &Arc<Self>,
+        writer: &Arc<Writer>,
+        dataset: &str,
+        namespace: &str,
+    ) -> StorageResult<Arc<Namespace>> {
+        let _loading = self.loading.lock().await;
+        if let Some(ns) = self
+            .namespaces
+            .lock()
+            .unwrap()
+            .get(&(dataset.into(), namespace.into()))
+        {
+            return Ok(ns.clone());
+        }
+        let source = Arc::new(
+            Materialized::open(writer.persistence.factory.as_ref(), dataset, namespace).await?,
+        );
+        let restored = async {
+            let progress = source.progress().await?;
+            let events = source.events().await?;
+            self.log
+                .reset(dataset, namespace, progress.pruned_through)
+                .map_err(|detail| unavailable(&detail))?;
+            for entry in events {
+                self.log
+                    .append(entry.event)
+                    .map_err(|detail| unavailable(&detail))?;
+            }
+            if self.log.head(dataset, namespace).get() != progress.sequence {
+                return Err(unavailable("restored events do not reach the durable head"));
+            }
+            Ok(progress)
+        }
+        .await;
+        let progress = match restored {
+            Ok(progress) => progress,
+            Err(error) => {
+                let _ = source.close().await;
+                return Err(error);
+            }
+        };
+        let index = progress.raft.map_or(0, |position| position.index);
+        let ns = Arc::new(Namespace {
+            dataset: dataset.into(),
+            name: namespace.into(),
+            state: Mutex::new(State {
+                head: progress.sequence,
+                committed_at: progress.committed_at,
+                retries: progress.retries.into(),
+                represented: index,
+                durable: progress.sequence,
+                durable_index: index,
+                ..State::default()
+            }),
+            source: tokio::sync::Mutex::new(Some(source)),
+            wake: tokio::sync::Notify::new(),
+            flow: Mutex::default(),
+            recovery: Mutex::default(),
+        });
+        self.namespaces
+            .lock()
+            .unwrap()
+            .insert((dataset.into(), namespace.into()), ns.clone());
+        tokio::spawn(self.clone().persist_loop(writer.clone(), ns.clone()));
+        Ok(ns)
+    }
+
+    /// The namespace, loaded on first use. A load failure is retried until it succeeds or the leadership ends: the
+    /// entries after it cannot be applied without it.
+    async fn namespace(
+        self: &Arc<Self>,
+        writer: &Arc<Writer>,
+        dataset: &str,
+        namespace: &str,
+    ) -> StorageResult<Arc<Namespace>> {
+        let mut backoff = Duration::from_millis(50);
+        loop {
+            match self.load(writer, dataset, namespace).await {
+                Ok(ns) => return Ok(ns),
+                Err(error) if self.stopped.get() => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%error, dataset, namespace, "loading a namespace for the write leader");
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+            }
+        }
+    }
+
+    /// Applies one committed entry, in log order (`Apply` in raft_writer.tla).
+    async fn apply(
+        self: &Arc<Self>,
+        writer: &Arc<Writer>,
+        entry: &raft::eraftpb::Entry,
+        reply: Option<Reply>,
+    ) {
+        let answer = |reply: Option<Reply>, result: Result<u64, CommitError>| {
+            if let Some(reply) = reply {
+                let _ = reply.send(result);
+            }
+        };
+        self.applied.store(entry.index, Ordering::SeqCst);
+        if entry.term == self.term {
+            self.ready.store(true, Ordering::SeqCst);
+        }
+        if entry.data.is_empty() {
+            return;
+        }
+        let kind = match pb::LogEntry::decode(entry.data.as_ref()) {
+            Ok(pb::LogEntry { kind: Some(kind) }) => kind,
+            _ => {
+                // The Raft layer already validated it.
+                return answer(
+                    reply,
+                    Err(CommitError::Unavailable("undecodable log entry".into())),
+                );
+            }
+        };
+        let proposal = match kind {
+            pb::log_entry::Kind::Truncation(cut) => {
+                self.truncated(writer, cut);
+                return;
+            }
+            pb::log_entry::Kind::Write(proposal) => proposal,
+        };
+        let Ok(ns) = self
+            .namespace(writer, &proposal.dataset, &proposal.namespace)
+            .await
+        else {
+            return answer(
+                reply,
+                Err(CommitError::Unavailable("leadership ended".into())),
+            );
+        };
+        let durable_mode = writer.settings.ack == Ack::Durable;
+        let mut state = ns.state.lock().unwrap();
+        if state.fenced {
+            // Another leader holds the database: this leadership is stale.
+            drop(state);
+            return answer(reply, Err(CommitError::Fenced));
+        }
+        if entry.index <= state.represented {
+            // The database already has it (replay after a restart or failover).
+            drop(state);
+            return answer(
+                reply,
+                Err(CommitError::Unavailable(
+                    "replayed entry; retry with the idempotency key".into(),
+                )),
+            );
+        }
+        state.represented = entry.index;
+        let at = proposal.at.max(state.committed_at);
+        state.retries.expire(at);
+        let key = (!proposal.idempotency_key.is_empty()).then_some(proposal.idempotency_key);
+        let (result, needs) =
+            if let Some(retry) = key.as_ref().and_then(|key| state.retries.get(key)) {
+                (Ok(retry.sequence), retry.sequence)
+            } else if proposal
+                .expected
+                .is_some_and(|expected| expected != state.head)
+            {
+                (Err(CommitError::Conflict { head: state.head }), state.head)
+            } else if let (Some(sequence), Some(expires)) = (
+                state.head.checked_add(1),
+                at.checked_add(writer.persistence.retention.retry_retention_ms),
+            ) {
+                let operation = if proposal.bulk {
+                    Operation::Bulk(
+                        proposal
+                            .changes
+                            .into_iter()
+                            .map(|c| (c.key, c.value))
+                            .collect(),
+                    )
+                } else {
+                    proposal.value.map_or(Operation::Delete, Operation::Set)
+                };
+                let event = Event {
+                    stream: stream(&proposal.dataset, 0),
+                    dataset: proposal.dataset,
+                    namespace: proposal.namespace,
+                    sequence,
+                    epoch: entry.term,
+                    committed_at: at,
+                    key: proposal.key,
+                    operation,
+                };
+                let bytes = pb::Event::from(event.clone()).encoded_len();
+                if let Some(key) = &key {
+                    state.retries.insert(
+                        key.clone(),
+                        RetryRecord {
+                            sequence,
+                            expires_at: expires,
+                        },
+                    );
+                }
+                state.head = sequence;
+                state.committed_at = at;
+                if !durable_mode {
+                    self.log
+                        .append(event.clone())
+                        .expect("applied events continue the leader's log");
+                }
+                state.tail.push_back(Tailed {
+                    index: entry.index,
+                    term: entry.term,
+                    entry: Committed {
+                        event,
+                        retry_expires_at: if key.is_some() { expires } else { 0 },
+                        retry_key: key,
+                    },
+                    bytes,
+                });
+                self.tail_entries.fetch_add(1, Ordering::SeqCst);
+                self.tail_bytes.fetch_add(bytes, Ordering::SeqCst);
+                ns.wake.notify_one();
+                (Ok(sequence), sequence)
+            } else {
+                (
+                    Err(CommitError::Unavailable(
+                        "namespace revision exhausted".into(),
+                    )),
+                    0,
+                )
+            };
+        if durable_mode && needs > state.durable {
+            if let Some(reply) = reply {
+                state.waiting.push((needs, reply, result));
+            }
+            return;
+        }
+        let idle = state.tail.is_empty();
+        drop(state);
+        answer(reply, result);
+        if idle {
+            // A retry or conflict is namespace activity too: it may find expired events to clean up.
+            writer.schedule_cleanup(ns);
+        }
+    }
+
+    /// A committed truncation record: release the checkpoints of records two behind it.
+    fn truncated(self: &Arc<Self>, writer: &Arc<Writer>, cut: pb::Truncation) {
+        self.truncating.store(false, Ordering::SeqCst);
+        let released = {
+            let mut records = self.records.lock().unwrap();
+            if records.back().is_some_and(|last| last.index >= cut.index) {
+                return;
+            }
+            records.push_back(cut);
+            (records.len() > 2).then(|| records.pop_front()).flatten()
+        };
+        if let Some(old) = released {
+            let factory = writer.persistence.factory.clone();
+            tokio::spawn(async move {
+                for checkpoint in old.checkpoints {
+                    // ponytail: a failed release only leaks one checkpoint; GC it by name if it ever matters.
+                    if let Err(error) = factory
+                        .delete_checkpoint(
+                            &checkpoint.dataset,
+                            &checkpoint.namespace,
+                            &checkpoint.id,
+                        )
+                        .await
+                    {
+                        tracing::warn!(%error, "releasing a truncation checkpoint");
+                    }
+                }
+            });
+        }
+    }
+
+    /// Persists the namespace's retained tail in batches until the leadership ends.
+    async fn persist_loop(self: Arc<Self>, writer: Arc<Writer>, ns: Arc<Namespace>) {
+        let mut backoff = Duration::from_millis(50);
+        loop {
+            if self.stopped.get() {
+                return;
+            }
+            if ns.state.lock().unwrap().tail.is_empty() {
+                tokio::select! {
+                    biased;
+                    () = ns.wake.notified() => {}
+                    _ = self.stopped.wait_until(|stopped| *stopped) => return,
+                }
+                continue;
+            }
+            if writer.settings.ack == Ack::Quorum
+                && self.tail_entries.load(Ordering::SeqCst) < writer.settings.flush_entries
+            {
+                tokio::time::sleep(Duration::from_millis(writer.settings.persist_interval_ms))
+                    .await;
+            }
+            match self.persist_batch(&writer, &ns).await {
+                Ok(()) => {
+                    backoff = Duration::from_millis(50);
+                    writer.schedule_cleanup(ns.clone());
+                    self.maybe_truncate(&writer);
+                }
+                Err(StorageError::Fenced(_)) => {
+                    tracing::error!(
+                        dataset = ns.dataset,
+                        namespace = ns.name,
+                        "write leader fenced"
+                    );
+                    let waiting = std::mem::take(&mut ns.state.lock().unwrap().waiting);
+                    for (_, reply, _) in waiting {
+                        let _ = reply.send(Err(CommitError::Fenced));
+                    }
+                    // Another leader holds the store: this leadership is stale.
+                    self.ready.store(false, Ordering::SeqCst);
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, dataset = ns.dataset, namespace = ns.name, "persisting the retained tail");
+                    // The entries are committed and persistence keeps trying; a caller retries with its key.
+                    let waiting = std::mem::take(&mut ns.state.lock().unwrap().waiting);
+                    for (_, reply, _) in waiting {
+                        let _ = reply.send(Err(CommitError::Unavailable(error.to_string())));
+                    }
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+            }
+        }
+    }
+
+    /// `Persist` and `Flush` in raft_writer.tla: one atomic batch with the Raft position of its last entry.
+    async fn persist_batch(
+        self: &Arc<Self>,
+        writer: &Arc<Writer>,
+        ns: &Arc<Namespace>,
+    ) -> StorageResult<()> {
+        let source = ns.source(writer).await?;
+        let (batch, position) = {
+            let state = ns.state.lock().unwrap();
+            let mut bytes = 0;
+            let mut batch = Vec::new();
+            let mut position = None;
+            for tailed in &state.tail {
+                if !batch.is_empty() && bytes + tailed.bytes > writer.settings.batch_bytes {
+                    break;
+                }
+                bytes += tailed.bytes;
+                batch.push(tailed.entry.clone());
+                position = Some(RaftPosition {
+                    index: tailed.index,
+                    term: tailed.term,
+                });
+            }
+            (batch, position)
+        };
+        let Some(position) = position else {
+            return Ok(());
+        };
+        let _slot = writer
+            .slots
+            .acquire()
+            .await
+            .map_err(|_| unavailable("persistence closed"))?;
+        let persisted = source.persist(&batch, Some(position)).await;
+        let Persisted { sequence, .. } = match persisted {
+            Ok(persisted) => persisted,
+            Err(error) => {
+                ns.discard(&source, &error).await;
+                return Err(error);
+            }
+        };
+        let mut released = Vec::new();
+        let mut state = ns.state.lock().unwrap();
+        while state
+            .tail
+            .front()
+            .is_some_and(|t| t.index <= position.index)
+        {
+            let tailed = state.tail.pop_front().expect("checked");
+            self.tail_entries.fetch_sub(1, Ordering::SeqCst);
+            self.tail_bytes.fetch_sub(tailed.bytes, Ordering::SeqCst);
+            if writer.settings.ack == Ack::Durable {
+                self.log
+                    .append(tailed.entry.event)
+                    .expect("persisted events continue the leader's log");
+            }
+        }
+        assert!(
+            sequence >= state.durable,
+            "the namespace's durable revision moved backwards"
+        );
+        state.durable = sequence;
+        state.durable_index = position.index;
+        let durable = state.durable;
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut state.waiting)
+            .into_iter()
+            .partition(|(needs, ..)| *needs <= durable);
+        state.waiting = waiting;
+        released.extend(ready);
+        drop(state);
+        for (_, reply, result) in released {
+            let _ = reply.send(result);
+        }
+        let metrics = &writer.persistence.metrics;
+        metrics
+            .tail_entries
+            .set(self.tail_entries.load(Ordering::SeqCst) as i64);
+        metrics
+            .tail_bytes
+            .set(self.tail_bytes.load(Ordering::SeqCst) as i64);
+        let oldest = self.oldest_unpersisted();
+        let applied = self.applied.load(Ordering::SeqCst);
+        metrics
+            .persistence_lag
+            .set(oldest.map_or(0, |oldest| applied.saturating_sub(oldest) + 1) as i64);
+        Ok(())
+    }
+
+    fn oldest_unpersisted(&self) -> Option<u64> {
+        let namespaces: Vec<_> = self.namespaces.lock().unwrap().values().cloned().collect();
+        namespaces
+            .iter()
+            .filter_map(|ns| ns.state.lock().unwrap().tail.front().map(|t| t.index))
+            .min()
+    }
+
+    /// `Checkpoint` and `Truncate` in raft_writer.tla. Once enough entries follow the last cutoff, cut where every
+    /// earlier entry is persisted, checkpoint and verify every namespace touched since the last cutoff, and commit the
+    /// record through the log.
+    fn maybe_truncate(self: &Arc<Self>, writer: &Arc<Writer>) {
+        let truncated = writer.store.0.read().unwrap().disk.truncated().0;
+        let applied = self.applied.load(Ordering::SeqCst);
+        if applied.saturating_sub(truncated) < writer.settings.truncate_entries
+            || self.truncating.swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        let cut = self
+            .oldest_unpersisted()
+            .map_or(applied, |oldest| oldest - 1);
+        if cut <= truncated {
+            self.truncating.store(false, Ordering::SeqCst);
+            return;
+        }
+        let (leader, writer) = (self.clone(), writer.clone());
+        tokio::spawn(async move {
+            if let Err(error) = leader.truncate(&writer, truncated, cut).await {
+                tracing::warn!(%error, cut, "truncating the write log");
+                leader.truncating.store(false, Ordering::SeqCst);
+            }
+        });
+    }
+
+    async fn truncate(
+        self: &Arc<Self>,
+        writer: &Arc<Writer>,
+        truncated: u64,
+        cut: u64,
+    ) -> StorageResult<()> {
+        let namespaces: Vec<_> = self.namespaces.lock().unwrap().values().cloned().collect();
+        let mut checkpoints = Vec::new();
+        // Every namespace touched since the last cutoff, open or idle, including those touched after `cut`.
+        for ns in namespaces {
+            let (represented, durable_index) = {
+                let state = ns.state.lock().unwrap();
+                (state.represented, state.durable_index)
+            };
+            if represented <= truncated || durable_index == 0 {
+                continue;
+            }
+            let source = ns.source(writer).await?;
+            let id = source.checkpoint().await?;
+            let position = checkpoint_position(
+                writer.persistence.factory.as_ref(),
+                &ns.dataset,
+                &ns.name,
+                &id,
+            )
+            .await?;
+            // Everything of this namespace through `cut` was persisted before the checkpoint.
+            let covered = position.is_some_and(|position| position.index >= durable_index.min(cut));
+            if !covered {
+                return Err(StorageError::Corruption(ErrorContext {
+                    engine: "writer",
+                    instance: format!("{}/{}", ns.dataset, ns.name),
+                    file: None,
+                    partition: None,
+                    detail: format!("checkpoint {id} does not cover log index {durable_index}"),
+                }));
+            }
+            checkpoints.push(pb::NamespaceCheckpoint {
+                dataset: ns.dataset.clone(),
+                namespace: ns.name.clone(),
+                id,
+                index: position.map_or(0, |position| position.index),
+            });
+        }
+        let term = raft::Storage::term(&writer.store, cut)
+            .map_err(|error| unavailable(&error.to_string()))?;
+        let record = pb::Truncation {
+            index: cut,
+            term,
+            voters: writer.service.voters.clone(),
+            checkpoints,
+        };
+        writer
+            .input
+            .send(Input::Command(Command::Truncate(record)))
+            .await
+            .map_err(|_| unavailable("write log stopped"))
+    }
+}
+
+/// The tonic service for [`Writer::raft_service`].
+pub struct RaftService(Arc<Writer>);
+
+#[tonic::async_trait]
+impl pb::writer_raft_server::WriterRaft for RaftService {
+    async fn step(
+        &self,
+        request: tonic::Request<pb::WriterPacket>,
+    ) -> Result<tonic::Response<pb::WriterAck>, tonic::Status> {
+        pb::writer_raft_server::WriterRaft::step(&self.0.service, request).await
     }
 }
 
@@ -748,6 +1580,15 @@ pub(crate) fn encoded_change_len(key: &[u8], value: Option<&[u8]>) -> usize {
 fn validate(write: &Write) -> Result<(), CommitError> {
     validate_scope(&write.dataset, &write.namespace)
         .map_err(|error| CommitError::Invalid(error.to_string()))?;
+    if write
+        .idempotency_key
+        .as_ref()
+        .is_some_and(|key| key.is_empty())
+    {
+        return Err(CommitError::Invalid(
+            "idempotency key must not be empty".into(),
+        ));
+    }
     let Operation::Bulk(changes) = &write.operation else {
         if write.key.is_empty() {
             return Err(CommitError::Invalid("key must not be empty".into()));

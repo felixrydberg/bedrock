@@ -290,3 +290,33 @@ service Reads {
   rpc Get(GetRequest) returns (GetReply);
   rpc List(ListRequest) returns (ListReply);
 }
+
+// The write API's Raft group (#75 / B-09b): fixed voters, listed by advertised address in voter-ID order.
+message WriterPacket { repeated string voters = 1; bytes payload = 2; }
+message WriterAck { repeated string voters = 1; }
+service WriterRaft { rpc Step(WriterPacket) returns (WriterAck); }
+
+// A write API Raft log entry. The leader stamps `at` once; every voter applies the same entries in order and assigns
+// the same namespace revisions from them.
+message Proposal {
+  string dataset = 1;
+  string namespace = 2;
+  bytes key = 3;
+  optional bytes value = 4;
+  repeated Change changes = 5;
+  bool bulk = 6;
+  string idempotency_key = 7;
+  optional uint64 expected = 8;
+  uint64 at = 9;
+}
+// A namespace's verified native checkpoint, covering every log entry through `index` that touched it.
+message NamespaceCheckpoint { string dataset = 1; string namespace = 2; string id = 3; uint64 index = 4; }
+// The log through `index` is truncated: the checkpoints cover every namespace that the truncated entries touched.
+message Truncation {
+  uint64 index = 1;
+  uint64 term = 2;
+  repeated string voters = 3;
+  repeated NamespaceCheckpoint checkpoints = 4;
+}
+// One committed log entry: a write or a truncation record.
+message LogEntry { oneof kind { Proposal write = 1; Truncation truncation = 2; } }

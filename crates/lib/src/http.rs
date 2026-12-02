@@ -120,3 +120,24 @@ pub async fn send(
         .await
         .map_err(|_| format!("{addr} did not answer within {timeout:?}"))?
 }
+
+/// Sends `request(address)` to each of the write API's `addresses` in turn, until one answers other than 503 (a Raft
+/// follower, or a leader that cannot take writes now) and is reachable (#75 / B-09b). Returns the last answer or error.
+pub async fn send_first(
+    addresses: &[String],
+    tls: Option<&Tls>,
+    request: impl Fn(&str) -> Result<hyper::Request<http_body_util::Full<axum::body::Bytes>>, String>,
+    timeout: std::time::Duration,
+) -> Result<(StatusCode, axum::body::Bytes), String> {
+    let mut last = Err("no write API address configured".to_owned());
+    for address in addresses {
+        last = send(address, tls, request(address)?, timeout).await;
+        if last
+            .as_ref()
+            .is_ok_and(|(status, _)| *status != StatusCode::SERVICE_UNAVAILABLE)
+        {
+            break;
+        }
+    }
+    last
+}

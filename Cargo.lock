@@ -399,7 +399,9 @@ dependencies = [
  "percent-encoding",
  "prometheus-client",
  "prost",
+ "protobuf",
  "protoc-bin-vendored",
+ "raft",
  "rcgen",
  "rocksdb",
  "rustls",
@@ -407,6 +409,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "slatedb",
+ "slog",
  "subtle",
  "tempfile",
  "tokio-rustls",
@@ -415,6 +418,7 @@ dependencies = [
  "tower-service",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "x509-parser",
 ]
 

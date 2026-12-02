@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 pub mod membership;
 pub mod placement;
-mod raft_runtime;
 
 /// Runs the node until Ctrl-C or SIGTERM. `main` and the simulation both start here.
 pub async fn run(config: RelayConfig) -> Result<(), ConfigError> {

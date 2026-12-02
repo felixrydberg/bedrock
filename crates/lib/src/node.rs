@@ -101,8 +101,10 @@ pub struct ServiceConfig {
     pub datasets: Vec<String>,
     /// Relay endpoints to subscribe through, cell relays first.
     pub relays: Vec<String>,
-    /// `bedrock-api` endpoint for writes, its `write_listen`.
-    pub api: String,
+    /// `bedrock-api` write endpoints, each voter's `write_listen`, tried in order (#75 / B-09b). One string is a list
+    /// of one.
+    #[serde(deserialize_with = "one_or_many")]
+    pub api: Vec<String>,
     pub s3_endpoint: String,
 }
 
@@ -322,6 +324,68 @@ pub struct ApiConfig {
     /// [`crate::replication::writer::MAX_BULK_BYTES`]. A larger write is split by its caller.
     #[serde(default = "default_bulk_max_bytes")]
     pub bulk_max_bytes: usize,
+    /// The write API's Raft group (#75 / B-09b). Without voters, this node is a group of one.
+    #[serde(default)]
+    pub raft: RaftConfig,
+}
+
+/// `[raft]` in `bedrock-api`'s config.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct RaftConfig {
+    /// Every voter's advertised replication address, this node's included, in voter-ID order. The voters are fixed:
+    /// changing them is B-67.
+    pub voters: Vec<String>,
+    /// Each voter's write endpoint, in the same order, sent as the leader hint when a follower refuses a write.
+    pub writes: Vec<String>,
+    #[serde(flatten)]
+    pub settings: crate::replication::writer::Settings,
+}
+
+impl RaftConfig {
+    /// This node's 1-based voter ID and the voter list, defaulting to a group of one.
+    pub fn group(&self, advertised: &str) -> Result<(u64, Vec<String>), ConfigError> {
+        let voters = if self.voters.is_empty() {
+            vec![advertised.to_owned()]
+        } else {
+            self.voters.clone()
+        };
+        let mut sorted = voters.clone();
+        sorted.sort();
+        if sorted.windows(2).any(|pair| pair[0] == pair[1]) || voters.iter().any(String::is_empty) {
+            return Err(ConfigError(
+                "raft.voters must be distinct and nonempty".into(),
+            ));
+        }
+        if !self.writes.is_empty() && self.writes.len() != voters.len() {
+            return Err(ConfigError(
+                "raft.writes must name one write endpoint per voter".into(),
+            ));
+        }
+        self.settings.validate().map_err(ConfigError)?;
+        let id = voters
+            .iter()
+            .position(|voter| voter == advertised)
+            .ok_or_else(|| {
+                ConfigError(format!(
+                    "raft.voters does not list this node's {advertised}"
+                ))
+            })?;
+        Ok((id as u64 + 1, voters))
+    }
+}
+
+fn one_or_many<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::One(one) => vec![one],
+        OneOrMany::Many(many) => many,
+    })
 }
 
 pub const DEFAULT_BULK_MAX_BYTES: usize = 1024 * 1024;
@@ -339,6 +403,7 @@ impl fmt::Debug for ApiConfig {
             .field("s3", &self.s3)
             .field("retention", &self.retention)
             .field("bulk_max_bytes", &self.bulk_max_bytes)
+            .field("raft", &self.raft)
             .finish()
     }
 }

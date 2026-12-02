@@ -119,7 +119,7 @@ pub async fn run(config: KvConfig) -> Result<(), ConfigError> {
                 &admin,
                 directory_view,
                 namespaces::Api {
-                    address: config.api.clone(),
+                    addresses: config.api.clone(),
                     token: token.clone(),
                     tls: tls.clone(),
                 },

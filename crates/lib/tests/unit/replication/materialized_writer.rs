@@ -41,8 +41,19 @@ fn config(
     }
 }
 
+/// The leader's state for a namespace it has loaded.
+pub(super) fn namespace(writer: &Writer, dataset: &str, namespace: &str) -> Arc<Namespace> {
+    writer
+        .current()
+        .expect("leading")
+        .namespaces
+        .lock()
+        .unwrap()[&(dataset.to_owned(), namespace.to_owned())]
+        .clone()
+}
+
 async fn idle(writer: &Writer) {
-    let namespace = writer.namespace("kv", "one");
+    let namespace = namespace(writer, "kv", "one");
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::task::yield_now().await;
         while namespace.flow.lock().unwrap().running {
@@ -435,12 +446,10 @@ async fn idle_stream_expiry_is_immediate_and_live_retry_triggers_physical_cleanu
         Ok(1)
     );
     idle(&writer).await;
-    let source = writer
-        .namespace("kv", "one")
-        .state
+    let source = namespace(&writer, "kv", "one")
+        .source
         .lock()
         .await
-        .source
         .as_ref()
         .unwrap()
         .clone();

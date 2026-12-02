@@ -1,5 +1,5 @@
-//! Atomic event/state persistence (#11 / B-11). Standalone acknowledgement follows
-//! remote durability; future Raft supplies committed batches through the same path.
+//! Atomic event/state persistence (#11 / B-11). The Raft writer (#75 / B-09b) persists committed batches with the Raft
+//! position they represent; its durable mode acknowledges after remote durability.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -535,12 +535,15 @@ impl Materialized {
         Ok(progress)
     }
 
+    /// Buffers `entries` without flushing: not durable, so nothing may acknowledge it. [`Self::persist`] is the write
+    /// path (it applies and flushes, and with no entries flushes what is buffered); this stages a batch for the
+    /// buffered-versus-durable storage tests.
     pub async fn apply(&self, entries: &[Committed]) -> StorageResult<()> {
         let mut slot = self.tracked.lock().await;
         self.apply_locked(&mut slot, entries, None).await
     }
 
-    /// The common standalone/future-Raft persistence operation. All events, values,
+    /// The writer's persistence operation. All events, values,
     /// retry results and progress enter ONE atomic write, followed by remote durability.
     /// A returned position is not a native checkpoint or permission to purge Raft.
     pub async fn persist(
@@ -850,18 +853,50 @@ impl Materialized {
         Ok(pruned_through)
     }
 
-    pub async fn publish(&self) -> StorageResult<u64> {
-        let mut slot = self.tracked.lock().await;
-        let view = self.take_tracked(&mut slot).await?;
-        let sequence = view.sequence;
-        *slot = Some(view);
-        self.db.flush().await?;
-        Ok(sequence)
-    }
-
     pub async fn close(&self) -> StorageResult<()> {
         let _guard = self.tracked.lock().await;
         self.db.close().await
+    }
+
+    /// A native checkpoint of everything persisted (#75 / B-09b). It is separate from the progress record: it stays
+    /// readable as it is while the live database moves on, so it can cover a truncated Raft log prefix.
+    pub async fn checkpoint(&self) -> StorageResult<String> {
+        let _guard = self.tracked.lock().await;
+        self.db.checkpoint().await
+    }
+}
+
+/// The Raft position a namespace's durable database represents, read without opening it for writing (which would fence
+/// its writer). `None` without a database or a represented position.
+pub async fn represented(
+    factory: &dyn NamespaceFactory,
+    dataset: &str,
+    namespace: &str,
+) -> StorageResult<Option<RaftPosition>> {
+    let Some(reader) = factory.open_reader(dataset, namespace).await? else {
+        return Ok(None);
+    };
+    let record = reader.get(META_KEY).await;
+    let _ = reader.close().await;
+    match record? {
+        None => Ok(None),
+        Some(record) => Ok(decode_state(dataset, namespace, &record)?.raft),
+    }
+}
+
+/// The Raft position checkpoint `id` of a namespace represents, read and validated from the checkpoint itself.
+pub async fn checkpoint_position(
+    factory: &dyn NamespaceFactory,
+    dataset: &str,
+    namespace: &str,
+    id: &str,
+) -> StorageResult<Option<RaftPosition>> {
+    let reader = factory.open_checkpoint(dataset, namespace, id).await?;
+    let record = reader.get(META_KEY).await;
+    let _ = reader.close().await;
+    match record? {
+        None => Ok(None),
+        Some(record) => Ok(decode_state(dataset, namespace, &record)?.raft),
     }
 }
 

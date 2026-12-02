@@ -78,9 +78,10 @@ corruption handling, ambiguous I/O, stale asynchronous publishers, real S3 crash
 acceptance, bounded resource usage, relay streams or the full #25 / B-23 gate and
 seven-night history. Those require implementation tests and separate model work.
 
-## Future Raft boundary
+## Raft boundary
 
-B-09b is future work. A majority-fsynced committed entry may then be acknowledged
+B-09b (#75) implements this; [`raft_writer.tla`](raft_writer.md) checks it. A majority-fsynced committed entry may be
+acknowledged
 before SlateDB persistence. The leader must retain the committed but not yet
 SlateDB-durable tail and include it in retry lookup and recovery. It batches those
 entries through the same atomic persistence operation, with represented Raft
