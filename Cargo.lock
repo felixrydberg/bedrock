@@ -305,6 +305,7 @@ dependencies = [
  "madsim-tokio",
  "madsim-tonic",
  "object_store",
+ "prometheus-client",
  "serde",
  "sha2",
  "tempfile",
@@ -334,6 +335,7 @@ dependencies = [
 name = "bedrock-crash"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bedrock-compute",
  "bedrock-lib",
  "bedrock-sim",

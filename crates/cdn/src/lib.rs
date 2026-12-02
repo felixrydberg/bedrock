@@ -210,7 +210,13 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
     );
     // Peers fetch artifacts on the bulk class; holders prewarm and repair what their ranges retain (#82 / B-34).
     let protection = protection::Metrics::new(&admin);
-    let transfer = Arc::new(Transfer::new(artifacts.clone(), peers.clone(), &protection));
+    let cdn_metrics = artifact_transfer::Metrics::new(&admin);
+    let transfer = Arc::new(Transfer::new(
+        artifacts.clone(),
+        peers.clone(),
+        &protection,
+        &cdn_metrics,
+    ));
     // Callers retrieve artifacts through the cache, L2 holders, peers and S3, and path rows from their owners (#83 / B-35).
     let retrieval = Retrieval::new(
         transfer.clone(),
@@ -244,6 +250,7 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
                 lane: format!("{}/warm", config.node.location.cell),
                 artifacts: artifacts.clone(),
                 transfer: transfer.clone(),
+                replicas: cdn_metrics.replicas.clone(),
             };
             let settings = reconciliation::Config {
                 burst: 64,

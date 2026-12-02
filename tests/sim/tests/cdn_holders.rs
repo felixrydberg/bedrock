@@ -156,6 +156,15 @@ async fn retain(sha256: &Hash) {
     }
 }
 
+/// The CDN node at `ip`; simulation runs without TLS, so its identity is not checked.
+fn peer(ip: &str) -> bedrock_lib::replication::pb::Member {
+    bedrock_lib::replication::pb::Member {
+        node_id: ip.into(),
+        address: format!("{ip}:7000"),
+        ..Default::default()
+    }
+}
+
 fn artifact(i: usize) -> Bytes {
     format!("artifact {i}").repeat(1000).into()
 }
@@ -212,6 +221,7 @@ async fn check() -> Vec<String> {
         )),
         peers.clone(),
         &protection::Metrics::new(&admin),
+        &Default::default(),
     );
     // The publish uploads first (B-33), then retains.
     let s3 = Memory::shared();
@@ -233,7 +243,7 @@ async fn check() -> Vec<String> {
             let mut held = Vec::new();
             for ip in HOLDERS {
                 // Held-only: a node without a verified copy answers nothing and reads no S3.
-                if let Ok(Some(bytes)) = asker.held(&format!("{ip}:7000"), sha256).await {
+                if let Ok(Some(bytes)) = asker.held(&peer(ip), sha256).await {
                     assert_eq!(bytes, artifact(i));
                     held.push(format!("{ip}:7000"));
                 }
