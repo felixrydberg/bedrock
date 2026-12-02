@@ -343,10 +343,20 @@ async fn flush_failures_before_and_after_durability_preserve_the_original_batch(
             Ok(1)
         );
         // Retrying an uncertain flush reuses exactly the buffered event and fixed expiry, on a reopened handle when the
-        // first never became durable.
+        // first never became durable. Only the represented Raft position in the progress record moves on: the retry's
+        // own log entry is persisted with it.
+        let rows = |batch: &Changes| -> Changes {
+            batch
+                .iter()
+                .filter(|(key, _)| key != b"m")
+                .cloned()
+                .collect()
+        };
         let retried = factory.controls.writes.lock().unwrap().clone();
         assert!(
-            retried.iter().all(|batch| *batch == writes[0]),
+            retried
+                .iter()
+                .all(|batch| rows(batch) == rows(&writes[0]) || rows(batch).is_empty()),
             "{retried:?}"
         );
         let before = writer.bootstrap("kv", "a").await.unwrap();

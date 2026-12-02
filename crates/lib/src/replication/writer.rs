@@ -345,6 +345,8 @@ struct Leader {
     log: Arc<MemoryLog>,
     /// It applied an entry of its own term, so everything committed before is applied too.
     ready: AtomicBool,
+    /// Another writer holds one of its databases: this leadership is stale.
+    fenced: AtomicBool,
     stopped: Watched<bool>,
     applied: AtomicU64,
     namespaces: Mutex<BTreeMap<(String, String), Arc<Namespace>>>,
@@ -392,7 +394,9 @@ struct State {
 struct Tailed {
     index: u64,
     term: u64,
-    entry: Committed,
+    /// `None` for an entry that changed nothing (a retry or a conflict). Persisting its position anyway keeps a replay
+    /// from deciding it again after cleanup removed the retry record it was answered from.
+    entry: Option<Committed>,
     bytes: usize,
 }
 
@@ -592,6 +596,11 @@ impl Writer {
         let leader = self.serving_leader().map_err(|_| {
             if self.closed.load(Ordering::SeqCst) {
                 CommitError::Unavailable("writer closed".into())
+            } else if self
+                .current()
+                .is_some_and(|leader| leader.fenced.load(Ordering::SeqCst))
+            {
+                CommitError::Fenced
             } else {
                 CommitError::NotLeader
             }
@@ -686,6 +695,7 @@ impl Writer {
                 self.persistence.retention.event_retention_ms,
             )),
             ready: AtomicBool::new(false),
+            fenced: AtomicBool::new(false),
             stopped: Watched::new(false),
             applied: AtomicU64::new(0),
             namespaces: Mutex::default(),
@@ -764,10 +774,10 @@ impl Writer {
         while !ns.state.lock().unwrap().tail.is_empty() {
             leader.persist_batch(self, &ns).await?;
         }
-        let source = ns.source(self).await?;
+        let source = ns.source(self, &leader).await?;
         let view = source.view().await;
         if let Err(error) = &view {
-            ns.discard(&source, error).await;
+            ns.discard(self, &source, error).await;
         }
         view
     }
@@ -787,7 +797,7 @@ impl Writer {
                 return Err(unavailable("namespace recovery capacity exhausted"));
             }
         }
-        let source = ns.source(self).await?;
+        let source = ns.source(self, &leader).await?;
         // File protection outlasts bounded capture plus the absolute tail lease.
         let view = tokio::time::timeout(
             RECOVERY_LEASE,
@@ -797,7 +807,7 @@ impl Writer {
         .map_err(|_| unavailable("snapshot capture timed out"))
         .and_then(|view| view);
         if let Err(error) = &view {
-            ns.discard(&source, error).await;
+            ns.discard(self, &source, error).await;
         }
         let view = view?;
         let now = crate::monotonic_now();
@@ -840,7 +850,7 @@ impl Writer {
                 .await
                 .map_err(|status| unavailable(status.message()));
         }
-        let source = ns.source(self).await?;
+        let source = ns.source(self, &leader).await?;
         // The store can also hold batches whose flush has not succeeded, and a crash may yet erase those, so nothing
         // past the durable head goes out.
         Ok(source
@@ -857,14 +867,16 @@ impl Writer {
         validate_scope(dataset, namespace)?;
         let leader = self.serving_leader()?;
         let ns = leader.namespace(self, dataset, namespace).await?;
-        let (fenced, committed_at) = {
+        let (skip, committed_at) = {
             let state = ns.state.lock().unwrap();
-            (state.fenced, state.committed_at)
+            // Unpersisted entries were decided against retry records cleanup might remove, and a replay decides them
+            // again: they reach the store first.
+            (state.fenced || !state.tail.is_empty(), state.committed_at)
         };
-        if fenced {
+        if skip {
             return Ok(());
         }
-        let source = ns.source(self).await?;
+        let source = ns.source(self, &leader).await?;
         let _slot = self
             .slots
             .acquire()
@@ -887,7 +899,7 @@ impl Writer {
         {
             Ok(removed) => removed,
             Err(error) => {
-                ns.discard(&source, &error).await;
+                ns.discard(self, &source, &error).await;
                 return Err(error);
             }
         };
@@ -946,7 +958,8 @@ impl Writer {
 impl Namespace {
     /// The open database, reopened after a failure. Reopening fences whoever held it; if the store then represents
     /// log entries this leadership never applied, another leader wrote it, and this one is stale.
-    async fn source(&self, writer: &Writer) -> StorageResult<Arc<Materialized>> {
+    async fn source(&self, writer: &Writer, leader: &Leader) -> StorageResult<Arc<Materialized>> {
+        let applied = leader.applied.load(Ordering::SeqCst);
         if writer.closed.load(Ordering::SeqCst) {
             return Err(unavailable("writer closed"));
         }
@@ -976,36 +989,53 @@ impl Namespace {
                 return Err(error);
             }
         };
-        let index = progress.raft.map_or(0, |position| position.index);
-        let stale = {
+        let (index, term) = progress
+            .raft
+            .map_or((0, 0), |position| (position.index, position.term));
+        // Only committed entries are persisted. In a group, a store past what this leader applied, written in no newer
+        // term, holds entries it has yet to apply (a deposed leader persisted them): wait. A group of one has no other
+        // leader, so anything past it is another writer's. A newer term means a newer leader, and
+        // a store within what this leader applied yet different is another writer's: this leadership is stale.
+        let verdict = {
             let mut state = self.state.lock().unwrap();
-            let stale = index > state.represented || progress.sequence > state.head;
-            if stale {
+            if index > applied && term <= leader.term && writer.service.voters.len() > 1 {
+                Some(false)
+            } else if index > state.represented || progress.sequence > state.head {
                 state.fenced = true;
-            } else if progress.sequence > state.durable {
-                // A batch whose flush landed but reported failure.
-                state.durable = progress.sequence;
-                state.durable_index = index;
+                Some(true)
+            } else {
+                if progress.sequence > state.durable {
+                    // A batch whose flush landed but reported failure.
+                    state.durable = progress.sequence;
+                    state.durable_index = index;
+                }
+                None
             }
-            stale
         };
-        if stale {
+        if let Some(stale) = verdict {
             let _ = source.close().await;
-            return Err(fenced(
-                &self.dataset,
-                &self.name,
-                format!("another writer persisted log index {index} past this leader's"),
-            ));
+            return Err(if stale {
+                fenced(
+                    &self.dataset,
+                    &self.name,
+                    format!("another writer persisted log index {index} past this leader's"),
+                )
+            } else {
+                unavailable("the store is ahead of the applied log; retrying once it is applied")
+            });
         }
         *slot = Some(source.clone());
         Ok(source)
     }
 
     /// SlateDB closes a database for good when one of its background tasks fails, which a single failed S3 request can
-    /// cause. So a failed handle is dropped, and the next use reopens it, which fences the old handle. A fenced one
-    /// stays fenced: another writer owns the namespace.
-    async fn discard(&self, failed: &Arc<Materialized>, error: &StorageError) {
-        if matches!(error, StorageError::Fenced(_)) {
+    /// cause. So a failed handle is dropped, and the next use reopens it, which fences the old handle.
+    ///
+    /// A fenced handle: in a group of one nothing else may write, so another writer opened the store and this one
+    /// stops. In a larger group a deposed leader that reopened fenced it, so it is dropped too, and reopening lets
+    /// [`Self::source`] decide which of the two is stale.
+    async fn discard(&self, writer: &Writer, failed: &Arc<Materialized>, error: &StorageError) {
+        if matches!(error, StorageError::Fenced(_)) && writer.service.voters.len() == 1 {
             self.state.lock().unwrap().fenced = true;
         }
         let mut slot = self.source.lock().await;
@@ -1201,6 +1231,7 @@ impl Leader {
         let at = proposal.at.max(state.committed_at);
         state.retries.expire(at);
         let key = (!proposal.idempotency_key.is_empty()).then_some(proposal.idempotency_key);
+        let mut changed = false;
         let (result, needs) =
             if let Some(retry) = key.as_ref().and_then(|key| state.retries.get(key)) {
                 (Ok(retry.sequence), retry.sequence)
@@ -1254,16 +1285,15 @@ impl Leader {
                 state.tail.push_back(Tailed {
                     index: entry.index,
                     term: entry.term,
-                    entry: Committed {
+                    entry: Some(Committed {
                         event,
                         retry_expires_at: if key.is_some() { expires } else { 0 },
                         retry_key: key,
-                    },
+                    }),
                     bytes,
                 });
-                self.tail_entries.fetch_add(1, Ordering::SeqCst);
                 self.tail_bytes.fetch_add(bytes, Ordering::SeqCst);
-                ns.wake.notify_one();
+                changed = true;
                 (Ok(sequence), sequence)
             } else {
                 (
@@ -1273,19 +1303,38 @@ impl Leader {
                     0,
                 )
             };
+        // A namespace with no revision has nothing a replay could decide differently.
+        if changed || state.head > 0 {
+            if !changed {
+                state.tail.push_back(Tailed {
+                    index: entry.index,
+                    term: entry.term,
+                    entry: None,
+                    bytes: 0,
+                });
+            }
+            self.tail_entries.fetch_add(1, Ordering::SeqCst);
+            ns.wake.notify_one();
+            self.gauges(writer);
+        }
         if durable_mode && needs > state.durable {
             if let Some(reply) = reply {
                 state.waiting.push((needs, reply, result));
             }
             return;
         }
-        let idle = state.tail.is_empty();
         drop(state);
         answer(reply, result);
-        if idle {
-            // A retry or conflict is namespace activity too: it may find expired events to clean up.
-            writer.schedule_cleanup(ns);
-        }
+    }
+
+    fn gauges(&self, writer: &Writer) {
+        let metrics = &writer.persistence.metrics;
+        metrics
+            .tail_entries
+            .set(self.tail_entries.load(Ordering::SeqCst) as i64);
+        metrics
+            .tail_bytes
+            .set(self.tail_bytes.load(Ordering::SeqCst) as i64);
     }
 
     /// A committed truncation record: release the checkpoints of records two behind it.
@@ -1346,7 +1395,7 @@ impl Leader {
                     writer.schedule_cleanup(ns.clone());
                     self.maybe_truncate(&writer);
                 }
-                Err(StorageError::Fenced(_)) => {
+                Err(StorageError::Fenced(_)) if ns.state.lock().unwrap().fenced => {
                     tracing::error!(
                         dataset = ns.dataset,
                         namespace = ns.name,
@@ -1357,6 +1406,7 @@ impl Leader {
                         let _ = reply.send(Err(CommitError::Fenced));
                     }
                     // Another leader holds the store: this leadership is stale.
+                    self.fenced.store(true, Ordering::SeqCst);
                     self.ready.store(false, Ordering::SeqCst);
                     return;
                 }
@@ -1380,7 +1430,7 @@ impl Leader {
         writer: &Arc<Writer>,
         ns: &Arc<Namespace>,
     ) -> StorageResult<()> {
-        let source = ns.source(writer).await?;
+        let source = ns.source(writer, self).await?;
         let (batch, position) = {
             let state = ns.state.lock().unwrap();
             let mut bytes = 0;
@@ -1391,7 +1441,7 @@ impl Leader {
                     break;
                 }
                 bytes += tailed.bytes;
-                batch.push(tailed.entry.clone());
+                batch.extend(tailed.entry.clone());
                 position = Some(RaftPosition {
                     index: tailed.index,
                     term: tailed.term,
@@ -1411,7 +1461,7 @@ impl Leader {
         let Persisted { sequence, .. } = match persisted {
             Ok(persisted) => persisted,
             Err(error) => {
-                ns.discard(&source, &error).await;
+                ns.discard(writer, &source, &error).await;
                 return Err(error);
             }
         };
@@ -1425,9 +1475,11 @@ impl Leader {
             let tailed = state.tail.pop_front().expect("checked");
             self.tail_entries.fetch_sub(1, Ordering::SeqCst);
             self.tail_bytes.fetch_sub(tailed.bytes, Ordering::SeqCst);
-            if writer.settings.ack == Ack::Durable {
+            if writer.settings.ack == Ack::Durable
+                && let Some(committed) = tailed.entry
+            {
                 self.log
-                    .append(tailed.entry.event)
+                    .append(committed.event)
                     .expect("persisted events continue the leader's log");
             }
         }
@@ -1447,13 +1499,8 @@ impl Leader {
         for (_, reply, result) in released {
             let _ = reply.send(result);
         }
+        self.gauges(writer);
         let metrics = &writer.persistence.metrics;
-        metrics
-            .tail_entries
-            .set(self.tail_entries.load(Ordering::SeqCst) as i64);
-        metrics
-            .tail_bytes
-            .set(self.tail_bytes.load(Ordering::SeqCst) as i64);
         let oldest = self.oldest_unpersisted();
         let applied = self.applied.load(Ordering::SeqCst);
         metrics
@@ -1514,7 +1561,7 @@ impl Leader {
             if represented <= truncated || durable_index == 0 {
                 continue;
             }
-            let source = ns.source(writer).await?;
+            let source = ns.source(writer, self).await?;
             let id = source.checkpoint().await?;
             let position = checkpoint_position(
                 writer.persistence.factory.as_ref(),
