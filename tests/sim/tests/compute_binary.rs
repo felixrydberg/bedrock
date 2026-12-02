@@ -465,13 +465,17 @@ async fn scenario(multicell: bool) -> Vec<String> {
         id: id.to_string(),
         kind: Kind::D1 as i32,
     };
-    // A KV namespace whose actor also keeps its first slot in cell A, so the lost cell holds one of its slots.
+    // A KV namespace whose actor also keeps its first slot in cell A, so the lost cell holds one of its slots, and
+    // wakes on the same host as the counter, so killing that host kills the KV holder too.
     let kv_namespace = (0u64..)
         .map(|n| format!("{n:032x}"))
         .find(|ns| {
             let kv_actor = kv::actor(&regions, "eu", ns).unwrap();
             let kv_id = ActorId::parse(&regions, &kv_actor.id).unwrap();
             actors::cells_of(&kv_id, &topology).unwrap()[0] == CELL
+                && actors::wake_host(&kv_id, &topology, &members, |_| true)
+                    .unwrap()
+                    .is_some_and(|host| host.node_id == wake)
         })
         .unwrap();
     let kv_record = kv::Record {

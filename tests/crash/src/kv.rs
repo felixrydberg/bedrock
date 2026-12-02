@@ -4,9 +4,10 @@
 //!
 //! - **API.** Bulk writes with metadata and TTL, values, metadata, bulk reads, deletes, bulk deletes and prefix listing
 //!   whose pages alternate nodes while the namespace revision moves.
-//! - **Retry.** A write whose reply is cut is retried with its idempotency key: the retry, also after both Compute hosts
-//!   were killed in turn so the holder moved, returns the original revision, and the next write takes the next one.
-//! - **No S3 on the write path.** With S3 refused, home-DC writes are still acknowledged.
+//! - **Retry.** A write whose reply is lost commits at the next revision, and retries with its idempotency key, also
+//!   while each Compute host in turn is down so the holder moves, return that revision; the next write takes the next.
+//! - **No S3 on the commit path.** With S3 refused, overwrites of a key still in the overlay are acknowledged. Keys
+//!   flushed to the cold tier, or never written, are read from S3 for their quota charge, by design.
 //! - **Load.** Writers and readers run while a Compute host, a volume slot, a KV cache node or a relay is killed and
 //!   restarted in turn. Every write must be acknowledged within [`BOUND`] (retrying its idempotency key), and a read
 //!   at an acknowledged write's revision never returns an older value, nor one never written. The retry namespace
@@ -20,7 +21,7 @@
 //! Leader changes wait for #75 / B-09b.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -50,6 +51,8 @@ const KEYS_PER_WRITER: u64 = 4;
 const BOUND: Duration = Duration::from_secs(120);
 /// The TTL key's lifetime, Cloudflare's minimum.
 const TTL: u64 = 60;
+/// One REST exchange; a write after a holder kill waits out a slot lease and a wake.
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn broke(invariant: &'static str, detail: String) -> Violation {
     Violation { invariant, detail }
@@ -64,23 +67,82 @@ async fn rest(
     retry: Option<&str>,
     body: impl Into<Vec<u8>>,
 ) -> Option<(u16, Bytes)> {
-    let mut headers = vec![
-        ("authorization", format!("Bearer {TOKEN}")),
-        ("content-type", "application/json".to_owned()),
-    ];
+    exchange(cluster, node, method, path, retry, body)
+        .await
+        .ok()
+}
+
+/// [`rest`], with why there was no answer.
+async fn exchange(
+    cluster: &Cluster,
+    node: &Node,
+    method: &str,
+    path: &str,
+    retry: Option<&str>,
+    body: impl Into<Vec<u8>>,
+) -> Result<(u16, Bytes), String> {
+    revised(cluster, node, method, path, retry, body)
+        .await
+        .map(|(status, body, _)| (status, body))
+}
+
+/// [`exchange`], with the answer's `x-bedrock-revision`.
+async fn revised(
+    cluster: &Cluster,
+    node: &Node,
+    method: &str,
+    path: &str,
+    retry: Option<&str>,
+    body: impl Into<Vec<u8>>,
+) -> Result<(u16, Bytes, Option<u64>), String> {
+    let mut request = hyper::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "kv")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/json");
     if let Some(retry) = retry {
-        headers.push(("idempotency-key", retry.to_owned()));
+        request = request.header("idempotency-key", retry);
     }
+    let request = request
+        .body(http_body_util::Full::new(Bytes::from(body.into())))
+        .unwrap();
     let address = format!("127.0.0.1:{}", node.write_proxy.as_ref().unwrap().port);
-    request(
-        Some(&cluster.tls),
-        &address,
-        method,
-        path,
-        &headers,
-        body.into(),
-    )
-    .await
+    let identity = Identity {
+        service: "kv".into(),
+        cell: CELL.into(),
+        node_id: node.name.clone(),
+        host: "127.0.0.1".into(),
+    };
+    let attempt = async {
+        let io = cluster
+            .tls
+            .dial_to(&address, &identity)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(io))
+                .await
+                .map_err(|e| e.to_string())?;
+        tokio::spawn(connection);
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = response.status().as_u16();
+        let revision = response
+            .headers()
+            .get("x-bedrock-revision")
+            .and_then(|v| v.to_str().ok()?.parse().ok());
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .map_err(|e| e.to_string())?
+            .to_bytes();
+        Ok((status, body, revision))
+    };
+    tokio::time::timeout(TIMEOUT, attempt)
+        .await
+        .map_err(|_| format!("no answer within {TIMEOUT:?}"))?
 }
 
 fn parsed(body: &[u8]) -> Value {
@@ -98,7 +160,7 @@ async fn write(
     let nodes: Vec<_> = cluster.of(Kind::Kv).collect();
     let deadline = Instant::now() + BOUND;
     for attempt in 0.. {
-        match rest(
+        let answer = exchange(
             cluster,
             nodes[attempt % nodes.len()],
             method,
@@ -106,14 +168,20 @@ async fn write(
             Some(retry),
             body,
         )
-        .await
-        {
-            Some((200, reply)) => {
-                return parsed(&reply)["result"]["revision"]
+        .await;
+        match &answer {
+            Ok((200, _)) if Instant::now() > deadline => {
+                return Err(broke(
+                    "write acknowledged within the bound",
+                    format!("{method} {path} ({retry}) acknowledged after {BOUND:?}"),
+                ));
+            }
+            Ok((200, reply)) => {
+                return parsed(reply)["result"]["revision"]
                     .as_u64()
                     .ok_or_else(|| broke("write reply", format!("{path}: {reply:?}")));
             }
-            Some((status, reply)) if (400..500).contains(&status) && status != 429 => {
+            Ok((status, reply)) if (400..500).contains(status) && *status != 429 => {
                 return Err(broke(
                     "write accepted",
                     format!("{method} {path}: {status} {reply:?}"),
@@ -122,7 +190,7 @@ async fn write(
             _ if Instant::now() >= deadline => {
                 return Err(broke(
                     "write acknowledged within the bound",
-                    format!("{method} {path} ({retry}) after {BOUND:?}"),
+                    format!("{method} {path} ({retry}) after {BOUND:?}, last {answer:?}"),
                 ));
             }
             _ => sleep(Duration::from_millis(300)).await,
@@ -141,6 +209,37 @@ async fn read(cluster: &Cluster, node: &Node, path: &str) -> Result<(u16, Bytes)
                 return Err(broke(
                     "read answered within the bound",
                     format!("{}: GET {path}", node.name),
+                ));
+            }
+            _ => sleep(Duration::from_millis(300)).await,
+        }
+    }
+}
+
+/// A GET of a value at `min_revision` on `node`, retried like [`read`]: its status and body, after checking that a found
+/// value's `x-bedrock-revision` is at least `min_revision`.
+async fn value_at(
+    cluster: &Cluster,
+    node: &Node,
+    path: &str,
+    min_revision: u64,
+) -> Result<(u16, Bytes), Violation> {
+    let deadline = Instant::now() + BOUND;
+    loop {
+        match revised(cluster, node, "GET", path, None, Vec::new()).await {
+            Ok((200, body, revision)) => {
+                expect(
+                    "a value's revision is at least the minimum",
+                    revision.is_some_and(|r| r >= min_revision),
+                    || format!("{}: GET {path}: {revision:?}", node.name),
+                )?;
+                return Ok((200, body));
+            }
+            Ok((status, body, _)) if status < 500 => return Ok((status, body)),
+            answer if Instant::now() >= deadline => {
+                return Err(broke(
+                    "read answered within the bound",
+                    format!("{}: GET {path}, last {answer:?}", node.name),
                 ));
             }
             _ => sleep(Duration::from_millis(300)).await,
@@ -230,13 +329,19 @@ async fn reader(cluster: Arc<Cluster>, load: Arc<Load>, ns: String, seed: u64) {
         let node = nodes.choose(&mut rng).unwrap();
         let path = format!("{ROOT}/{ns}/values/{key}?min_revision={revision}");
         let started = Instant::now();
-        let answer = rest(&cluster, node, "GET", &path, None, Vec::new()).await;
+        let answer = revised(&cluster, node, "GET", &path, None, Vec::new()).await;
         load.reads.fetch_add(1, Ordering::Relaxed);
         let read = match answer {
-            Some((200, body)) => std::str::from_utf8(&body)
+            Ok((200, _, at)) if at.is_none_or(|at| at < revision) => {
+                return load.fail(broke(
+                    "a value's revision is at least the minimum",
+                    format!("{}: {key} at {at:?}, min_revision {revision}", node.name),
+                ));
+            }
+            Ok((200, body, _)) => std::str::from_utf8(&body)
                 .ok()
                 .and_then(|s| s.parse::<u64>().ok()),
-            Some((404, _)) => {
+            Ok((404, _, _)) => {
                 return load.fail(broke(
                     "acknowledged keys read",
                     format!("{}: {key} absent at min_revision {revision}", node.name),
@@ -283,16 +388,22 @@ async fn bounce(cluster: &Cluster, node: &Node, down: Duration) {
     until_ready(node).await;
 }
 
-/// Kills a Compute host, a volume slot, a KV cache node or a relay in turn until the load stops; the faults run.
-async fn faults(cluster: Arc<Cluster>, load: Arc<Load>, seed: u64) -> usize {
+/// Kills a Compute host, a volume slot, a KV cache node or a relay in turn until the load stops: one of each kind
+/// first, so a short run still covers them all. Returns the faults run and the kinds they covered.
+async fn faults(cluster: Arc<Cluster>, load: Arc<Load>, seed: u64) -> (usize, BTreeSet<String>) {
     let mut rng = StdRng::seed_from_u64(seed);
-    let targets: Vec<_> = [Kind::Compute, Kind::Volume, Kind::Kv, Kind::Relay]
+    let groups: Vec<Vec<_>> = [Kind::Compute, Kind::Volume, Kind::Kv, Kind::Relay]
         .into_iter()
-        .flat_map(|kind| cluster.of(kind).cloned().collect::<Vec<_>>())
+        .map(|kind| cluster.of(kind).cloned().collect())
         .collect();
-    let mut count = 0;
+    let longest = groups.iter().map(Vec::len).max().unwrap_or(0);
+    let targets: Vec<_> = (0..longest)
+        .flat_map(|i| groups.iter().filter_map(move |group| group.get(i).cloned()))
+        .collect();
+    let (mut count, mut kinds) = (0, BTreeSet::new());
     while !load.stop.load(Ordering::Relaxed) {
         let node = &targets[count % targets.len()];
+        kinds.insert(format!("{:?}", node.kind));
         bounce(
             &cluster,
             node,
@@ -302,7 +413,7 @@ async fn faults(cluster: Arc<Cluster>, load: Arc<Load>, seed: u64) -> usize {
         count += 1;
         sleep(Duration::from_millis(rng.gen_range(1_000..3_000))).await;
     }
-    count
+    (count, kinds)
 }
 
 fn percentiles(samples: &Mutex<Vec<u64>>) -> [u64; 3] {
@@ -350,19 +461,15 @@ pub async fn run(options: Options) -> Result<KvOutcome, Violation> {
         cluster.start(node);
     }
     setup(&cluster, &options).await;
+    // A fresh namespace, before any of its events expire (60 s): the expiry cleanup scans the cold tier.
+    let hot = namespace(&cluster, "no-s3").await?;
+    no_s3(&cluster, &hot).await?;
     let (ns, idle) = (
         namespace(&cluster, "load").await?,
         namespace(&cluster, "retry").await?,
     );
     let ttl_written = api(&cluster, &ns).await?;
     let retried_revision = retry(&cluster, &idle).await?;
-    // Every process stays up while S3 refuses: a home-DC write needs no S3 call.
-    cluster.s3.set(Mode::Refuse);
-    for n in 0..10 {
-        let path = format!("{ROOT}/{ns}/values/no-s3-{n}");
-        write(&cluster, &path, "PUT", &format!("no-s3-{n}"), "v").await?;
-    }
-    cluster.s3.set(Mode::Open);
 
     let load = Arc::new(Load::default());
     let mut tasks = Vec::new();
@@ -392,10 +499,16 @@ pub async fn run(options: Options) -> Result<KvOutcome, Violation> {
     for task in tasks {
         task.await.unwrap();
     }
-    let faults = faulting.await.unwrap();
+    let (faults, kinds) = faulting.await.unwrap();
     if let Some(violation) = load.failure.lock().unwrap().clone() {
         return Err(violation);
     }
+    expect("every kind was killed under load", kinds.len() == 4, || {
+        format!("only {kinds:?}; raise BEDROCK_CRASH_SECONDS")
+    })?;
+    // Reads the readers checked while the faults ran, before anything healed.
+    let checked = load.read_ms.lock().unwrap().len();
+    expect("reads were checked under faults", checked > 0, String::new)?;
     for node in &cluster.nodes {
         if !node.running() {
             cluster.start(node);
@@ -481,19 +594,55 @@ async fn setup(cluster: &Cluster, options: &Options) {
     }
 }
 
+/// With S3 refused, overwrites of a key still in the slots' overlay are acknowledged: the commit needs no S3 call. A
+/// KV write reads each key's old value for its quota charge and the retry record of its idempotency key, and once
+/// events or values expire its cleanup scans the expiry index. A key flushed to the cold tier (every second) or never
+/// written, and every scan of a flushed actor, is read from S3 by design (user decision, 2026-11-30). So these
+/// overwrites carry no idempotency key and run in a namespace with nothing expired yet: nothing is faulted here, and
+/// each must be answered. A flush between the first
+/// write and the refusal would make the first overwrite such a read, so that round starts again.
+async fn no_s3(cluster: &Cluster, ns: &str) -> Result<(), Violation> {
+    let path = format!("{ROOT}/{ns}/values/no-s3");
+    let kv = cluster.of(Kind::Kv).next().unwrap();
+    let mut last = String::new();
+    for round in 0..3 {
+        write(cluster, &path, "PUT", &format!("no-s3-{round}"), "open").await?;
+        cluster.s3.set(Mode::Refuse);
+        let mut acknowledged = 0;
+        for n in 0..10 {
+            match exchange(cluster, kv, "PUT", &path, None, n.to_string()).await {
+                Ok((200, _)) => acknowledged += 1,
+                answer => {
+                    last = format!("overwrite {n} of round {round}: {answer:?}");
+                    break;
+                }
+            }
+        }
+        cluster.s3.set(Mode::Open);
+        if acknowledged == 10 {
+            return Ok(());
+        }
+    }
+    Err(broke("a commit needs no S3 call", last))
+}
+
 /// Creates a namespace and waits until a write to it is acknowledged; its ID.
 async fn namespace(cluster: &Cluster, title: &str) -> Result<String, Violation> {
     let kv = cluster.of(Kind::Kv).next().unwrap();
     let deadline = Instant::now() + BOUND;
+    // Create is not idempotent: an attempt whose answer was lost may have created its title, so each takes its own.
+    let mut attempt = 0;
     let id = loop {
-        let body = json!({ "title": title }).to_string();
-        if let Some((200, reply)) = rest(cluster, kv, "POST", ROOT, None, body).await
-            && let Some(id) = parsed(&reply)["result"]["id"].as_str()
+        attempt += 1;
+        let body = json!({ "title": format!("{title}-{attempt}") }).to_string();
+        let answer = exchange(cluster, kv, "POST", ROOT, None, body).await;
+        if let Ok((200, reply)) = &answer
+            && let Some(id) = parsed(reply)["result"]["id"].as_str()
         {
             break id.to_owned();
         }
         expect("namespace created", Instant::now() < deadline, || {
-            title.into()
+            format!("{title}: {answer:?}")
         })?;
         sleep(Duration::from_millis(500)).await;
     };
@@ -517,7 +666,6 @@ async fn api(cluster: &Cluster, ns: &str) -> Result<Instant, Violation> {
         .collect();
     bulk.push(json!({"key": "api/meta", "value": "m", "metadata": {"source": "crash"}}));
     bulk.push(json!({"key": "api/ttl", "value": "t", "expiration_ttl": TTL}));
-    let ttl_written = Instant::now();
     let r1 = write(
         cluster,
         &format!("{root}/bulk"),
@@ -526,20 +674,24 @@ async fn api(cluster: &Cluster, ns: &str) -> Result<Instant, Violation> {
         &Value::from(bulk).to_string(),
     )
     .await?;
+    // The holder resolves the TTL when it admits the write, before this acknowledgement.
+    let ttl_written = Instant::now();
     for node in &nodes {
-        let got = read(
+        let got = value_at(
             cluster,
             node,
             &format!("{root}/values/api/list/3?min_revision={r1}"),
+            r1,
         )
         .await?;
         expect("bulk value", got == (200, Bytes::from("v3")), || {
             format!("{}: {got:?}", node.name)
         })?;
-        let got = read(
+        let got = value_at(
             cluster,
             node,
             &format!("{root}/values/api/ttl?min_revision={r1}"),
+            r1,
         )
         .await?;
         expect(
@@ -593,11 +745,17 @@ async fn api(cluster: &Cluster, ns: &str) -> Result<Instant, Violation> {
         if body["result_info"]["list_complete"].as_bool() != Some(false) {
             break;
         }
-        cursor = body["result_info"]["cursor"]
-            .as_str()
-            .unwrap_or("")
-            .to_owned();
+        let next = body["result_info"]["cursor"].as_str().unwrap_or("");
+        expect(
+            "an incomplete page has a new cursor",
+            !next.is_empty() && next != cursor,
+            || format!("{body}"),
+        )?;
+        cursor = next.to_owned();
         page += 1;
+        expect("five keys list in three pages", page < 3, || {
+            format!("{names:?}")
+        })?;
         write(
             cluster,
             &format!("{root}/values/api/other-{page}"),
@@ -659,31 +817,64 @@ async fn api(cluster: &Cluster, ns: &str) -> Result<Instant, Violation> {
     Ok(ttl_written)
 }
 
-/// A write whose reply was cut, retried before and after the holder moved; its revision.
+/// A write whose reply was lost, retried while each Compute host in turn is down; its revision.
 async fn retry(cluster: &Cluster, ns: &str) -> Result<u64, Violation> {
     let kv = cluster.of(Kind::Kv).next().unwrap();
+    let base = write(
+        cluster,
+        &format!("{ROOT}/{ns}/values/base"),
+        "PUT",
+        "base-1",
+        "b",
+    )
+    .await?;
     let path = format!("{ROOT}/{ns}/values/retried");
-    let proxy = kv.write_proxy.as_ref().unwrap();
-    proxy.set(Mode::CutReplies);
-    let cut = rest(cluster, kv, "PUT", &path, Some("retried-1"), "first").await;
-    proxy.set(Mode::Open);
-    expect("cut reply", cut.is_none(), || format!("{cut:?}"))?;
-    let revision = write(cluster, &path, "PUT", "retried-1", "first").await?;
+    // The Gateway's replies are held: the KV node's open connection carries the write to the holder, which commits it,
+    // and the answer never comes back, so the outcome is unknown. (Holding the KV node's own replies would hold its TLS
+    // handshake, and the write would never arrive.)
+    let gateway = cluster.of(Kind::Gateway).next().unwrap();
+    gateway.proxy.set(Mode::StallReplies);
+    let lost = rest(cluster, kv, "PUT", &path, Some("retried-1"), "first").await;
+    gateway.proxy.set(Mode::Open);
+    // The KV node gives up on the holder and answers a retryable 503, or no answer arrives at all.
+    expect(
+        "the lost reply is not an acknowledgement",
+        !matches!(lost, Some((200, _))),
+        || format!("{lost:?}"),
+    )?;
+    // It committed at the next revision before any retry.
+    let revision = base + 1;
+    let (status, body) = value_at(
+        cluster,
+        kv,
+        &format!("{path}?min_revision={revision}"),
+        revision,
+    )
+    .await?;
+    expect(
+        "the write whose reply was lost committed",
+        status == 200 && body == "first",
+        || format!("{status} {body:?}"),
+    )?;
     let again = write(cluster, &path, "PUT", "retried-1", "first").await?;
     expect(
         "a retry returns the original revision",
         again == revision,
         || format!("{revision} then {again}"),
     )?;
+    // Each Compute host in turn is down while the retry runs, so one of these retries runs with the holder gone.
     for node in cluster.of(Kind::Compute) {
-        bounce(cluster, node, Duration::from_secs(1)).await;
+        cluster.kill(node);
+        let moved = write(cluster, &path, "PUT", "retried-1", "first").await;
+        cluster.start(node);
+        until_ready(node).await;
+        let moved = moved?;
+        expect(
+            "a retry while the holder is down returns the original revision",
+            moved == revision,
+            || format!("{} down: {revision} then {moved}", node.name),
+        )?;
     }
-    let moved = write(cluster, &path, "PUT", "retried-1", "first").await?;
-    expect(
-        "a retry after the holder moved returns the original revision",
-        moved == revision,
-        || format!("{revision} then {moved}"),
-    )?;
     let next = write(
         cluster,
         &format!("{ROOT}/{ns}/values/next"),
@@ -698,6 +889,22 @@ async fn retry(cluster: &Cluster, ns: &str) -> Result<u64, Violation> {
         || format!("{revision} then {next}"),
     )?;
     Ok(revision)
+}
+
+/// Actor wakes the Compute hosts have counted since they started.
+async fn wakes(cluster: &Cluster) -> u64 {
+    let mut sum = 0;
+    for node in cluster.of(Kind::Compute) {
+        let address = format!("127.0.0.1:{}", node.admin);
+        if let Some((_, body)) = request(None, &address, "GET", "/metrics", &[], Vec::new()).await {
+            sum += String::from_utf8_lossy(&body)
+                .lines()
+                .filter(|line| line.starts_with("bedrock_compute_actor_wake_seconds_count"))
+                .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+                .sum::<u64>();
+        }
+    }
+    sum
 }
 
 /// After the load: every key's last acknowledged value on both nodes, the sleeping actor's value, the TTL expiry and
@@ -717,10 +924,11 @@ async fn finish(
     )?;
     for node in cluster.of(Kind::Kv) {
         for (key, (value, revision)) in &acked {
-            let got = read(
+            let got = value_at(
                 cluster,
                 node,
                 &format!("{ROOT}/{ns}/values/{key}?min_revision={revision}"),
+                *revision,
             )
             .await?;
             expect(
@@ -729,12 +937,19 @@ async fn finish(
                 || format!("{}: {key}={value} at {revision}: {got:?}", node.name),
             )?;
         }
-        // A bulk read is a holder event, so the idle namespace's actor wakes for it.
+        // A bulk read is a holder event: the idle namespace's actor, asleep since before the load, wakes for it.
+        let before = wakes(cluster).await;
         let body = json!({"keys": ["retried"], "with_metadata": true}).to_string();
         let path = format!("{ROOT}/{idle}/bulk/get");
         let (status, reply) = rest(cluster, node, "POST", &path, None, body)
             .await
             .unwrap_or_default();
+        if node.name == "kv-1" {
+            let after = wakes(cluster).await;
+            expect("the idle actor woke", after > before, || {
+                format!("wakes {before} then {after}")
+            })?;
+        }
         let value = parsed(&reply)["result"]["values"]["retried"]["value"].clone();
         expect(
             "a sleeping actor wakes with its value",
@@ -755,12 +970,17 @@ async fn finish(
         for query in ["dataset=kv", "service=kv"] {
             let path = format!("/introspect/namespaces?{query}");
             let answer = request(None, &address, "GET", &path, &[], Vec::new()).await;
-            let items = answer
-                .as_ref()
-                .map(|(_, body)| parsed(body)["items"].clone());
+            // KV nodes follow only their own membership stream.
+            let customer = answer.as_ref().map(|(_, body)| {
+                parsed(body)["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|item| item["dataset"] != "membership")
+            });
             expect(
                 "no customer-KV relay subscription",
-                items == Some(json!([])),
+                customer == Some(false),
                 || format!("{}: {path}: {answer:?}", relay.name),
             )?;
         }

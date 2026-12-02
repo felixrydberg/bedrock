@@ -514,7 +514,10 @@ impl Cluster {
             .unwrap();
         let child = Command::new(self.options.bins.join(node.kind.binary()))
             .env("BEDROCK_CONFIG", &node.config)
-            .env("RUST_LOG", "info")
+            .env(
+                "RUST_LOG",
+                std::env::var("BEDROCK_CRASH_LOG").unwrap_or("info".into()),
+            )
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
