@@ -121,6 +121,12 @@ to the cold tier (every second) or never written is read from S3. The user scope
 write's expiry cleanup skip a scan no slot can answer, so cleanup lags rather than failing the write (`kv_actor.tla`
 already lets cleanup lag). With S3 refused, overwrites without an idempotency key of a key still in the overlay commit.
 
+It also found that a cell Gateway excluded every Compute host whose breaker was open, so a host that came back after
+a kill never received the call that would close its breaker; once the other host died, the cell answered "no healthy
+compute host" (409) until the Gateway restarted. The Gateway now picks hosts with the breakers' routing rule, where an
+open breaker past its backoff takes the next call as its probe. The run passed again for seeds 61 and 62 on
+2026-12-03 after merging main.
+
 The full TLA+ configuration remains `kv_actor.cfg`: three revisions, four time units and two holders. Its initial
 two-worker, 4 GiB run was stopped at 24,061,202 distinct states with 10,318,417 queued; it did not finish. The separate
 `kv_actor-local.cfg` checks two revisions at the same time/holder bounds and carries all fourteen deliberate bugs.

@@ -26,7 +26,6 @@ use bedrock_lib::actors::{self, ActorId, Kind, Regions, Topology};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::{Client, Location, targeted};
 use bedrock_lib::datasets::capabilities::COMPUTE;
-use bedrock_lib::health::State;
 use bedrock_lib::transport::Peers;
 use bedrock_lib::volume as pb;
 use prometheus_client::encoding::EncodeLabelSet;
@@ -402,10 +401,15 @@ impl Router {
         let member = loop {
             let table = self.client.routes(COMPUTE, stale).await?;
             let members: Vec<_> = table.members.values().cloned().collect();
+            // The breakers' own routing rule: an open breaker whose backoff has passed is usable, so the next event is
+            // its probe, and with none usable every host is tried. Excluding every open breaker would keep a host
+            // that came back out of service forever, since no traffic could close its breaker (#61 / B-29).
+            let addresses: Vec<&str> = members.iter().map(|m| m.address.as_str()).collect();
+            let usable = self.peers.health().route(&addresses);
             let healthy = |node: &str| {
-                members.iter().any(|m| {
-                    m.node_id == node && self.peers.health().state(&m.address) != State::Open
-                })
+                members
+                    .iter()
+                    .any(|m| m.node_id == node && usable.contains(&&m.address.as_str()))
             };
             let named = members.iter().find(|m| {
                 !request.host.is_empty() && m.node_id == request.host && m.cell == self.home.cell
