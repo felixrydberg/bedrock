@@ -776,6 +776,8 @@ impl Cold {
                     None => {
                         // The slot dropped entries no database holds: never write over that gap.
                         tracing::error!(database = %maintained.name, "a slot is flushed beyond its range database");
+                        // Its slot log stays unflushed: that is flush lag.
+                        backlog = true;
                         continue;
                     }
                 }

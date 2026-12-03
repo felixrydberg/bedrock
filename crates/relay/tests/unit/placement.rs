@@ -1009,3 +1009,46 @@ fn a_lagging_range_whose_draining_maintainer_repair_hands_off_is_not_relieved_tw
         );
     }
 }
+
+#[test]
+fn a_lagging_range_is_not_relieved_onto_a_member_that_narrows_its_failure_domains() {
+    let mut members = volume_cell();
+    let mut directory = Directory::new();
+    converge(&mut directory, &members, &BTreeSet::new());
+    let served = Served {
+        uniform: 64_000.0,
+        hot: Vec::new(),
+    };
+    served.measure(&directory, &mut members);
+    let (&start, owners) = directory.iter().nth(1).unwrap();
+    let maintainer = owners[0].node.clone();
+    let domains: BTreeSet<String> = owners
+        .iter()
+        .map(|o| members[&o.node].failure_domain.clone())
+        .collect();
+    assert_eq!(domains.len(), R);
+    for size in &mut members.get_mut(&maintainer).unwrap().sizes {
+        if size.span.unwrap().start == start {
+            size.lag_ms = FLUSH_LAG_MS;
+        }
+    }
+    // Only members in the other owners' domains are left to take a part: any of them would narrow the range to two
+    // domains, so the lag waits instead.
+    let maintainer_domain = members[&maintainer].failure_domain.clone();
+    let unhealthy: BTreeSet<String> = members
+        .iter()
+        .filter(|(id, m)| {
+            **id != maintainer
+                && (m.failure_domain == maintainer_domain || !domains.contains(&m.failure_domain))
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    let changes = assign(&directory, &members, &unhealthy, R, 16);
+    assert!(
+        changes
+            .values()
+            .flatten()
+            .all(|o| !(o.node == maintainer && o.state == State::Leaving)),
+        "{changes:?}"
+    );
+}

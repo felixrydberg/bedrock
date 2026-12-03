@@ -677,7 +677,7 @@ impl<'a> Plan<'a> {
     }
 
     /// Splits each lagging range near the middle of its weight and hands the upper part from its maintainer to the
-    /// least-loaded eligible member that does not own it, so each part gets a database writer of its own, the moved
+    /// least-loaded eligible member that does not own it and keeps the range's failure-domain spread, so each part gets a database writer of its own, the moved
     /// one on another node. A range one hash wide moves whole. Within the cap on moving ranges.
     fn relieve(&mut self, max_moving: usize) {
         for (start, maintainer) in std::mem::take(&mut self.lagging) {
@@ -691,9 +691,26 @@ impl<'a> Plan<'a> {
             {
                 continue;
             }
-            let Some(new) = self.pick(start, 1).first().copied() else {
+            // The least-loaded member that spreads the range furthest, never less than the maintainer does, as in
+            // `donor_range`.
+            let others = owners
+                .iter()
+                .map(|o| o.node.as_str())
+                .filter(|n| *n != maintainer);
+            let before = self.spread(others.clone().chain([maintainer.as_str()]));
+            let Some((after, new)) = self
+                .order
+                .iter()
+                .map(|&(_, n)| n)
+                .filter(|n| !owners.iter().any(|o| o.node == *n))
+                .map(|n| (self.spread(others.clone().chain([n])), n))
+                .min_by_key(|(after, _)| std::cmp::Reverse(*after))
+            else {
                 continue;
             };
+            if after < before {
+                continue;
+            }
             let (from, end) = (u128::from(start), self.end(start));
             let at = if end - from < 2 {
                 start

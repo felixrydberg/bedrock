@@ -2306,3 +2306,30 @@ async fn purge_work_left_over_is_not_flush_lag() {
     tokio::time::advance(Duration::from_secs(5)).await;
     assert_eq!(cold.lag(0, 0), Duration::ZERO);
 }
+
+/// A slot flushed beyond its range database, with no cell holding it that far, stays unflushed: that is flush lag
+/// (#127 / S-19).
+#[tokio::test(start_paused = true)]
+async fn a_slot_flushed_beyond_every_database_is_flush_lag() {
+    let n = node(&Memory::default(), "n1", u64::MAX);
+    claim(&n.store, 0);
+    append(&n.store, 0, 0, vec![entry(1, &[("a", Some("1"))])], 1).unwrap();
+    n.cold.tick(&n.directory).await;
+    assert_eq!(flushed(&n.store, 0), 1);
+    append(&n.store, 0, 1, vec![entry(2, &[("a", Some("2"))])], 2).unwrap();
+    // The same slots over an empty bucket: no database holds the actor at its flushed point.
+    let databases: Arc<dyn Databases> = Arc::new(Memory::default());
+    let readers = Readers::new(databases.clone(), 4, &Metrics::new(&Admin::new()));
+    let cold = Cold::new(
+        n.store.clone(),
+        databases,
+        n.here.clone(),
+        readers,
+        "cell-1",
+        "n1",
+    );
+    cold.tick(&n.directory).await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert!(cold.lag(0, 0) >= Duration::from_secs(5));
+    assert_eq!(flushed(&n.store, 0), 1);
+}
