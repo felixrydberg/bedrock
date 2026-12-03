@@ -514,6 +514,42 @@ async fn a_handle_closed_by_a_failed_flush_is_reopened() {
     assert_eq!(writer.log().head("kv", "one").get(), 3);
 }
 
+/// A freshness read that closes the handle discards it, so the next ask reopens the namespace instead of failing until
+/// a commit happens to reopen it (#140 / B-57b).
+#[tokio::test]
+async fn a_handle_closed_by_a_failed_freshness_read_is_reopened() {
+    let failing = Arc::new(AtomicBool::new(false));
+    let broken = Arc::new(AtomicBool::new(false));
+    let store = {
+        let (failing, broken) = (failing.clone(), broken.clone());
+        Arc::new(SimFactory::new(Arc::new(move |access| {
+            if access == StoreAccess::Open {
+                broken.store(false, Ordering::SeqCst);
+                return None;
+            }
+            if access == StoreAccess::Read && failing.load(Ordering::SeqCst) {
+                broken.store(true, Ordering::SeqCst);
+            }
+            broken
+                .load(Ordering::SeqCst)
+                .then_some(StoreFault::Unavailable)
+        })))
+    };
+    let writer = Writer::open(
+        early,
+        config(store, Retention::default(), PersistenceMetrics::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(writer.commit(write(Some("first"), None)).await, Ok(1));
+    assert_eq!(writer.fresh_head("kv", "one").await, Some(1));
+    failing.store(true, Ordering::SeqCst);
+    assert_eq!(writer.fresh_head("kv", "one").await, None);
+    failing.store(false, Ordering::SeqCst);
+    assert_eq!(writer.fresh_head("kv", "one").await, Some(1));
+    assert_eq!(writer.fresh_head("kv", "unheld").await, None);
+}
+
 /// Found by the simulation (#25 / B-23): a membership publisher waits for a bootstrap before it writes, so waiting for a
 /// later commit to settle a failed flush deadlocked them.
 #[tokio::test]

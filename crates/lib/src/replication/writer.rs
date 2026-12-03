@@ -196,7 +196,9 @@ impl Writer {
 
     /// Returns a freshness head only while this writer still owns the namespace in storage (#140 / B-57b). Ownership is
     /// checked by a read through the open handle, never by reopening, which would take the store back from its owner.
-    /// A namespace this writer has not opened, or one busy committing, proves nothing this time.
+    /// A namespace this writer has not held, or one busy committing, proves nothing this time. A failed handle is
+    /// discarded and reopened by the next ask, as the commit path does, and that reopen fences this writer if another
+    /// one committed meanwhile.
     pub(crate) async fn fresh_head(&self, dataset: &str, namespace: &str) -> Option<u64> {
         if self.closed.load(Ordering::SeqCst) {
             return None;
@@ -206,11 +208,17 @@ impl Writer {
         if state.fenced || state.unresolved.is_some() {
             return None;
         }
-        let source = state.source.clone()?;
-        if let Err(error) = source.owned().await {
-            if matches!(error, StorageError::Fenced(_)) {
-                state.fenced = true;
+        let source = match state.source.clone() {
+            Some(source) => source,
+            // Reopened sources were just read, which checks ownership.
+            None if state.head > 0 => {
+                self.source(&mut state, dataset, namespace).await.ok()?;
+                return Some(self.log.head(dataset, namespace).get());
             }
+            None => return None,
+        };
+        if let Err(error) = source.owned().await {
+            Self::discard(&mut state, &error);
             return None;
         }
         Some(self.log.head(dataset, namespace).get())
