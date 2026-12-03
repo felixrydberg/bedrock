@@ -12,8 +12,8 @@
 #
 # BEDROCK_CRASH_SEED picks the workload and faults; a run is not deterministic, so a failing seed may not repeat.
 # BEDROCK_CRASH_FAULTS=none runs without faults; BEDROCK_CRASH_LOG sets the processes' RUST_LOG (default info). Each
-# run's configs, data, logs and faults.log stay in BEDROCK_CRASH_DIR, by default /tmp/bedrock-crash-<seed>. Needs
-# Docker for SeaweedFS (container bedrock-crash-s3).
+# run's configs, data and logs stay in BEDROCK_CRASH_DIR, by default /tmp/bedrock-crash-<seed>, with faults.log for
+# run and sweep. Needs Docker for SeaweedFS (container bedrock-crash-s3).
 # Builds go to CARGO_TARGET_DIR, by default ~/bedrock-crash-target-<checkout folder>, never shared between checkouts.
 set -euo pipefail
 

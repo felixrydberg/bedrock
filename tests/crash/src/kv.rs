@@ -277,6 +277,10 @@ struct Load {
     acked: Mutex<BTreeMap<String, (u64, u64)>>,
     reads: AtomicU64,
     unanswered: AtomicU64,
+    /// Set while a killed process is down or restarting.
+    down: AtomicBool,
+    /// Checked reads sent while `down` was set.
+    reads_while_down: AtomicU64,
     write_ms: Mutex<Vec<u64>>,
     read_ms: Mutex<Vec<u64>>,
 }
@@ -341,6 +345,7 @@ async fn reader(cluster: Arc<Cluster>, load: Arc<Load>, ns: String, seed: u64) {
         let node = nodes.choose(&mut rng).unwrap();
         let path = format!("{ROOT}/{ns}/values/{key}?min_revision={revision}");
         let started = Instant::now();
+        let while_down = load.down.load(Ordering::Relaxed);
         let answer = revised(&cluster, node, "GET", &path, None, Vec::new()).await;
         // Every value the answer can hold had been sent by now.
         let sent = load.sent.lock().unwrap()[&key];
@@ -387,6 +392,9 @@ async fn reader(cluster: Arc<Cluster>, load: Arc<Load>, ns: String, seed: u64) {
                     format!("{}: {key}={read}, only {sent} sent", node.name),
                 ));
             }
+            Some(_) if while_down => {
+                load.reads_while_down.fetch_add(1, Ordering::Relaxed);
+            }
             Some(_) => {}
             None => return load.fail(broke("value bytes", format!("{}: {key}", node.name))),
         }
@@ -417,12 +425,14 @@ async fn faults(cluster: Arc<Cluster>, load: Arc<Load>, seed: u64) -> (usize, BT
     while !load.stop.load(Ordering::Relaxed) {
         let node = &targets[count % targets.len()];
         kinds.insert(format!("{:?}", node.kind));
+        load.down.store(true, Ordering::Relaxed);
         bounce(
             &cluster,
             node,
             Duration::from_millis(rng.gen_range(500..4_000)),
         )
         .await;
+        load.down.store(false, Ordering::Relaxed);
         count += 1;
         sleep(Duration::from_millis(rng.gen_range(1_000..3_000))).await;
     }
@@ -519,9 +529,12 @@ pub async fn run(options: Options) -> Result<KvOutcome, Violation> {
     expect("every kind was killed under load", kinds.len() == 4, || {
         format!("only {kinds:?}; raise BEDROCK_CRASH_SECONDS")
     })?;
-    // Reads the readers checked while the faults ran, before anything healed.
-    let checked = load.read_ms.lock().unwrap().len();
-    expect("reads were checked under faults", checked > 0, String::new)?;
+    let checked = load.reads_while_down.load(Ordering::Relaxed);
+    expect(
+        "reads were checked while a process was down",
+        checked > 0,
+        String::new,
+    )?;
     for node in &cluster.nodes {
         if !node.running() {
             cluster.start(node);
@@ -734,11 +747,13 @@ async fn api(cluster: &Cluster, ns: &str) -> Result<Instant, Violation> {
     .await
     .unwrap_or_default();
     let values = parsed(&reply)["result"]["values"].clone();
-    expect(
-        "bulk read",
-        status == 200 && values["api/meta"]["value"] == "m" && values["api/absent"].is_null(),
-        || format!("{status} {values}"),
-    )?;
+    let wanted = json!({
+        "api/meta": {"value": "m", "metadata": {"source": "crash"}},
+        "api/absent": null,
+    });
+    expect("bulk read", status == 200 && values == wanted, || {
+        format!("{status} {values}")
+    })?;
 
     // Pages alternate nodes while writes outside the prefix move the revision.
     let (mut names, mut cursor, mut page) = (Vec::new(), String::new(), 0);
@@ -747,15 +762,21 @@ async fn api(cluster: &Cluster, ns: &str) -> Result<Instant, Violation> {
             format!("{root}/keys?prefix=api/list/&limit=2&cursor={cursor}&min_revision={r1}");
         let (status, body) = read(cluster, nodes[page % 2], &path).await?;
         let body = parsed(&body);
-        expect("list page", status == 200, || format!("{status} {body}"))?;
+        let keys = body["result"].as_array().cloned().unwrap_or_default();
+        // Five keys at two a page: 2, 2, then 1 with the listing complete.
+        let last = page == 2;
+        expect(
+            "list pages of 2, 2 and 1",
+            status == 200
+                && keys.len() == if last { 1 } else { 2 }
+                && body["result_info"]["list_complete"].as_bool() == Some(last),
+            || format!("page {page}: {status} {body}"),
+        )?;
         names.extend(
-            body["result"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            keys.iter()
                 .map(|k| k["name"].as_str().unwrap_or("").to_owned()),
         );
-        if body["result_info"]["list_complete"].as_bool() != Some(false) {
+        if last {
             break;
         }
         let next = body["result_info"]["cursor"].as_str().unwrap_or("");
@@ -766,9 +787,6 @@ async fn api(cluster: &Cluster, ns: &str) -> Result<Instant, Violation> {
         )?;
         cursor = next.to_owned();
         page += 1;
-        expect("five keys list in three pages", page < 3, || {
-            format!("{names:?}")
-        })?;
         write(
             cluster,
             &format!("{root}/values/api/other-{page}"),
@@ -904,20 +922,31 @@ async fn retry(cluster: &Cluster, ns: &str) -> Result<u64, Violation> {
     Ok(revision)
 }
 
-/// Actor wakes the Compute hosts have counted since they started.
-async fn wakes(cluster: &Cluster) -> u64 {
+/// Actor wakes the Compute hosts have counted since they started. Every host must answer with a complete metrics page;
+/// one with no wake since its restart has no counter line yet, which counts as zero.
+async fn wakes(cluster: &Cluster) -> Result<u64, Violation> {
     let mut sum = 0;
     for node in cluster.of(Kind::Compute) {
         let address = format!("127.0.0.1:{}", node.admin);
-        if let Some((_, body)) = request(None, &address, "GET", "/metrics", &[], Vec::new()).await {
-            sum += String::from_utf8_lossy(&body)
-                .lines()
+        let answer = request(None, &address, "GET", "/metrics", &[], Vec::new()).await;
+        let count = answer.as_ref().and_then(|(status, body)| {
+            let page = String::from_utf8_lossy(body);
+            if *status != 200 || !page.trim_end().ends_with("# EOF") {
+                return None;
+            }
+            page.lines()
                 .filter(|line| line.starts_with("bedrock_compute_actor_wake_seconds_count"))
-                .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
-                .sum::<u64>();
-        }
+                .map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+                .sum::<Option<u64>>()
+        });
+        sum += count.ok_or_else(|| {
+            broke(
+                "wake counter readable",
+                format!("{}: {answer:?}", node.name),
+            )
+        })?;
     }
-    sum
+    Ok(sum)
 }
 
 /// After the load: every key's last acknowledged value on both nodes, the sleeping actor's value, the TTL expiry and
@@ -951,14 +980,14 @@ async fn finish(
             )?;
         }
         // A bulk read is a holder event: the idle namespace's actor, asleep since before the load, wakes for it.
-        let before = wakes(cluster).await;
+        let before = wakes(cluster).await?;
         let body = json!({"keys": ["retried"], "with_metadata": true}).to_string();
         let path = format!("{ROOT}/{idle}/bulk/get");
         let (status, reply) = rest(cluster, node, "POST", &path, None, body)
             .await
             .unwrap_or_default();
         if node.name == "kv-1" {
-            let after = wakes(cluster).await;
+            let after = wakes(cluster).await?;
             expect("the idle actor woke", after > before, || {
                 format!("wakes {before} then {after}")
             })?;
