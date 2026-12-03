@@ -152,6 +152,8 @@ struct State {
     retries: Retries,
     unresolved: Option<Vec<Committed>>,
     fenced: bool,
+    /// This writer opened the namespace once, so a discarded handle may be reopened by a freshness ask.
+    held: bool,
     recovery: Vec<std::sync::Weak<RecoveryLease>>,
 }
 
@@ -211,7 +213,7 @@ impl Writer {
         let source = match state.source.clone() {
             Some(source) => source,
             // Reopened sources were just read, which checks ownership.
-            None if state.head > 0 => {
+            None if state.held => {
                 self.source(&mut state, dataset, namespace).await.ok()?;
                 return Some(self.log.head(dataset, namespace).get());
             }
@@ -356,6 +358,7 @@ impl Writer {
             return Err(error);
         }
         state.source = Some(source.clone());
+        state.held = true;
         Ok(source)
     }
 

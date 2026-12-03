@@ -548,6 +548,13 @@ async fn a_handle_closed_by_a_failed_freshness_read_is_reopened() {
     failing.store(false, Ordering::SeqCst);
     assert_eq!(writer.fresh_head("kv", "one").await, Some(1));
     assert_eq!(writer.fresh_head("kv", "unheld").await, None);
+    // A held namespace with no writes yet recovers the same way.
+    writer.bootstrap("kv", "empty").await.unwrap();
+    assert_eq!(writer.fresh_head("kv", "empty").await, Some(0));
+    failing.store(true, Ordering::SeqCst);
+    assert_eq!(writer.fresh_head("kv", "empty").await, None);
+    failing.store(false, Ordering::SeqCst);
+    assert_eq!(writer.fresh_head("kv", "empty").await, Some(0));
 }
 
 /// Found by the simulation (#25 / B-23): a membership publisher waits for a bootstrap before it writes, so waiting for a
