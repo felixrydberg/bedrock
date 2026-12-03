@@ -97,6 +97,7 @@ fn holder(me: &str, owners: &[(&str, String)], origin: Arc<Counted>) -> Holder {
         artifacts.clone(),
         Arc::new(Peers::new(&admin)),
         &protection::Metrics::new(&admin),
+        &Default::default(),
     ));
     let sha256 = Hash::of(&artifact());
     let key = ref_key(&sha256, "d1").unwrap();
@@ -115,6 +116,7 @@ fn holder(me: &str, owners: &[(&str, String)], origin: Arc<Counted>) -> Holder {
         lane: "cell-a/warm".into(),
         artifacts,
         transfer: transfer.clone(),
+        replicas: Default::default(),
     };
     let config = reconciliation::Config {
         burst: 100,
@@ -176,9 +178,9 @@ async fn pair(together: bool, owners: &[(&str, String)], origin: Arc<Counted>) {
             .collect::<Vec<_>>()
     };
 
-    let first_address = &owners[0].1;
+    let first_member = &members[owners[0].0];
     assert_eq!(
-        second.transfer.held(first_address, &sha256).await.unwrap(),
+        second.transfer.held(first_member, &sha256).await.unwrap(),
         None,
         "cold"
     );
@@ -203,7 +205,7 @@ async fn pair(together: bool, owners: &[(&str, String)], origin: Arc<Counted>) {
 
     sleep(RECHECK).await;
     assert_eq!(lookup(), ["a", "b"]);
-    let held = second.transfer.held(first_address, &sha256).await.unwrap();
+    let held = second.transfer.held(first_member, &sha256).await.unwrap();
     assert_eq!(held, Some(artifact()));
     assert_eq!(origin.gets.load(Ordering::SeqCst), 1);
 }
@@ -351,6 +353,7 @@ fn reader(
         artifacts,
         Arc::new(Peers::new(&admin)),
         &protection,
+        &Default::default(),
     ));
     let (members, directory) = view(owners);
     bedrock_cdn::artifact_transfer::Retrieval::new(

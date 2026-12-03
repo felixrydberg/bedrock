@@ -58,6 +58,7 @@ fn node(origin: Arc<Gated>) -> Node {
         Arc::new(artifacts),
         Arc::new(Peers::new(&admin)),
         &protection::Metrics::new(&admin),
+        &Metrics::new(&admin),
     );
     Node {
         admin,
@@ -97,6 +98,15 @@ async fn peer_fetch(addr: String, hash: Hash) -> Bytes {
         body.extend_from_slice(&chunk.data);
     }
     body.freeze()
+}
+
+/// The peer serving at `address`; without TLS its identity is not checked.
+fn peer(address: &str) -> bedrock_lib::replication::pb::Member {
+    bedrock_lib::replication::pb::Member {
+        node_id: address.into(),
+        address: address.into(),
+        ..Default::default()
+    }
 }
 
 fn artifact(len: usize) -> Bytes {
@@ -186,7 +196,7 @@ async fn a_peers_copy_is_streamed_verified_and_cached() {
     let origin = Gated::new(&[], true);
     let receiver = node(origin.clone());
 
-    let got = receiver.transfer.get("cell-a", &hash, &[addr]).await;
+    let got = receiver.transfer.get("cell-a", &hash, &[peer(&addr)]).await;
     assert_eq!(got.unwrap().unwrap(), artifact);
     assert_eq!(origin.gets.load(Ordering::SeqCst), 0);
     assert!(receiver.cache.contains(&hash).await.unwrap());
@@ -197,11 +207,31 @@ async fn a_peers_copy_is_streamed_verified_and_cached() {
             && !metrics.contains(r#"class="Control""#),
         "{metrics}"
     );
+    // The dashboards' transfer bytes (#84 / B-36): the holder read S3 and served its peer, which received the bytes.
+    let size = artifact.len();
+    assert!(
+        metrics.contains(&format!(
+            r#"bedrock_cdn_transfer_bytes_total{{flow="from_peer"}} {size}"#
+        )),
+        "{metrics}"
+    );
+    let served = holder.admin.render();
+    for flow in ["from_s3", "to_peer"] {
+        assert!(
+            served.contains(&format!(
+                r#"bedrock_cdn_transfer_bytes_total{{flow="{flow}"}} {size}"#
+            )),
+            "{served}"
+        );
+    }
 
     // Neither the peer nor S3 has it: a missing artifact, not an error.
     let missing = Hash::of(b"missing");
     let addr = serve(holder.transfer.clone()).await;
-    let got = receiver.transfer.get("cell-a", &missing, &[addr]).await;
+    let got = receiver
+        .transfer
+        .get("cell-a", &missing, &[peer(&addr)])
+        .await;
     assert_eq!(got.unwrap(), None);
 }
 
@@ -223,11 +253,11 @@ async fn nodes_fetching_from_each_other_do_not_wait_on_each_other() {
 
     let a_get = tokio::spawn({
         let transfer = a.transfer.clone();
-        async move { transfer.get("cell-a/warm", &hash, &[b_addr]).await }
+        async move { transfer.get("cell-a/warm", &hash, &[peer(&b_addr)]).await }
     });
     let b_get = tokio::spawn({
         let transfer = b.transfer.clone();
-        async move { transfer.get("cell-a/warm", &hash, &[a_addr]).await }
+        async move { transfer.get("cell-a/warm", &hash, &[peer(&a_addr)]).await }
     });
     // Each node's S3 is read for the other's request, not held up behind its own fetch.
     let reached = async {
@@ -269,7 +299,7 @@ async fn a_truncated_transfer_is_rejected() {
     let origin = Gated::new(&[&artifact], true);
     let receiver = node(origin.clone());
 
-    let got = receiver.transfer.get("cell-a", &hash, &[addr]).await;
+    let got = receiver.transfer.get("cell-a", &hash, &[peer(&addr)]).await;
     assert_eq!(got.unwrap().unwrap(), artifact);
     assert_eq!(origin.gets.load(Ordering::SeqCst), 1);
     let cached = Origin::get(&*receiver.cache, &hash).await.unwrap();

@@ -1,9 +1,10 @@
 //! #104 / B-63: operating a real cluster while writes run. The harness starts a spare `bedrock-quicksilver` and
 //! `bedrock-cdn` (scale out), drains one original node of each through the operator path (`CellControl.Write` over
 //! mutual TLS with the operator token), checks that each drained node's disk holds nothing, removes it, and then restarts
-//! every remaining process in turn. Through the scale-out and drains, the directory must keep three owners holding each
-//! range and no handoff may leave one without a serving owner. The run then ends as a crash run does: convergence, every
-//! node's disk checked against the history, and the damage checks. The operations are the faults, so no fault drivers run.
+//! every remaining process in turn. Through the scale-out and drains, the directory must keep each range held by its
+//! dataset's replica count of owners (`node::default_replicas`: 3 for Quicksilver, 2 for the CDN), and no handoff may
+//! leave one without a serving owner. The run then ends as a crash run does: convergence, every node's disk checked
+//! against the history, and the damage checks. The operations are the faults, so no fault drivers run.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::collections::BTreeSet;
@@ -74,8 +75,8 @@ fn listed(run: &Run, dataset: &str, node: &str) -> Result<bool, Violation> {
         .map_err(|error| broke("RedundancyRestored", format!("no {dataset} view: {error}")))
 }
 
-/// Runs through the scale-out and the drains, while no process is down: each range keeps three owners holding its data
-/// (`ready` or `leaving`), and no change of the directory leaves a range without a serving owner.
+/// Runs through the scale-out and the drains, while no process is down: each range keeps its dataset's replica count of
+/// owners holding its data (`ready` or `leaving`), and no change of the directory leaves a range without a serving owner.
 async fn redundancy(run: Arc<Run>) {
     let mut before: [Option<Placement>; 2] = [None, None];
     let healthy: BTreeSet<String> = run.cluster.nodes.iter().map(|n| n.name.clone()).collect();
@@ -91,7 +92,7 @@ async fn redundancy(run: Arc<Run>) {
                     .iter()
                     .filter(|(_, state)| *state != OwnerState::Populating)
                     .count();
-                if holding < 3 {
+                if holding < bedrock_lib::node::default_replicas(dataset) {
                     run.check(Err(broke(
                         "DrainKeepsRedundancy",
                         format!("{dataset} range {range:x?} fell to {owners:?}"),

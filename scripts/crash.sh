@@ -6,6 +6,7 @@
 #   scripts/crash.sh sweep 10     Ten runs with consecutive seeds; lists the failures.
 #   scripts/crash.sh volume       Kills real bedrock-volume slots at every append delivery boundary (#124 / S-16).
 #   scripts/crash.sh operations   Scale out, an operator drain and removal, and a rolling restart under writes (#104).
+#   scripts/crash.sh cdn          The CDN end to end in two regions: publish, retrieval, kills and cache damage (#84).
 #   scripts/crash.sh kv           Customer KV through real Compute, Gateway, volume and KV nodes under kills (#61).
 #                                 Its kills are its scenario, so it ignores BEDROCK_CRASH_FAULTS.
 #
@@ -56,6 +57,12 @@ case "${1:-}" in
         "$test" --ignored --exact operations_keep_every_invariant --nocapture 2>&1 |
             grep -E '^CRASH |broke|Logs|Rerun|panicked'
         ;;
+    cdn)
+        test="$(build | tail -1)"
+        s3
+        "$test" --ignored --exact cdn_scenarios_pass_in_two_regions --nocapture 2>&1 |
+            grep -E '^CRASH |broke|Logs|Rerun|panicked'
+        ;;
     kv)
         test="$(build | tail -1)"
         s3
@@ -78,5 +85,5 @@ case "${1:-}" in
         echo "$2 runs, $failed failed"
         [ "$failed" -eq 0 ]
         ;;
-    *) sed -n '2,16p' "$0"; exit 2 ;;
+    *) sed -n '2,17p' "$0"; exit 2 ;;
 esac
