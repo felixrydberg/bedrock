@@ -204,6 +204,12 @@ async fn read(cluster: &Cluster, node: &Node, path: &str) -> Result<(u16, Bytes)
     let deadline = Instant::now() + BOUND;
     loop {
         match rest(cluster, node, "GET", path, None, Vec::new()).await {
+            Some((status, _)) if status < 500 && Instant::now() > deadline => {
+                return Err(broke(
+                    "read answered within the bound",
+                    format!("{}: GET {path} answered after {BOUND:?}", node.name),
+                ));
+            }
             Some((status, body)) if status < 500 => return Ok((status, body)),
             _ if Instant::now() >= deadline => {
                 return Err(broke(
@@ -227,6 +233,12 @@ async fn value_at(
     let deadline = Instant::now() + BOUND;
     loop {
         match revised(cluster, node, "GET", path, None, Vec::new()).await {
+            Ok((status, _, _)) if status < 500 && Instant::now() > deadline => {
+                return Err(broke(
+                    "read answered within the bound",
+                    format!("{}: GET {path} answered after {BOUND:?}", node.name),
+                ));
+            }
             Ok((200, body, revision)) => {
                 expect(
                     "a value's revision is at least the minimum",
@@ -330,6 +342,8 @@ async fn reader(cluster: Arc<Cluster>, load: Arc<Load>, ns: String, seed: u64) {
         let path = format!("{ROOT}/{ns}/values/{key}?min_revision={revision}");
         let started = Instant::now();
         let answer = revised(&cluster, node, "GET", &path, None, Vec::new()).await;
+        // Every value the answer can hold had been sent by now.
+        let sent = load.sent.lock().unwrap()[&key];
         load.reads.fetch_add(1, Ordering::Relaxed);
         let read = match answer {
             Ok((200, _, at)) if at.is_none_or(|at| at < revision) => {
@@ -357,7 +371,6 @@ async fn reader(cluster: Arc<Cluster>, load: Arc<Load>, ns: String, seed: u64) {
             .lock()
             .unwrap()
             .push(started.elapsed().as_millis() as u64);
-        let sent = load.sent.lock().unwrap()[&key];
         match read {
             Some(read) if read < value => {
                 return load.fail(broke(
@@ -970,13 +983,10 @@ async fn finish(
         for query in ["dataset=kv", "service=kv"] {
             let path = format!("/introspect/namespaces?{query}");
             let answer = request(None, &address, "GET", &path, &[], Vec::new()).await;
-            // KV nodes follow only their own membership stream.
-            let customer = answer.as_ref().map(|(_, body)| {
-                parsed(body)["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|item| item["dataset"] != "membership")
+            // A 200 with an items array, holding only the KV nodes' own membership stream.
+            let customer = answer.as_ref().and_then(|(status, body)| {
+                let items = parsed(body)["items"].as_array()?.clone();
+                (*status == 200).then(|| items.iter().any(|item| item["dataset"] != "membership"))
             });
             expect(
                 "no customer-KV relay subscription",

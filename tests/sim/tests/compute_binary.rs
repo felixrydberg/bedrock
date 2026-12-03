@@ -697,17 +697,21 @@ async fn scenario(multicell: bool) -> Vec<String> {
                 });
                 let read =
                     until("KV read after the loss", AVAILABLE, || kv_call(get.clone())).await;
+                // As above: the attempt that succeeds must also be in time.
+                assert!(bedrock_lib::monotonic_now() - killed <= AVAILABLE);
                 assert!(read.revision >= acknowledged);
                 assert_eq!(
                     read.items[0].value.as_ref().map(|v| v.value.as_slice()),
                     Some(b"kept".as_slice()),
                     "no acknowledged KV write is lost with a cell"
                 );
+                let writing = bedrock_lib::monotonic_now();
                 let next = until("KV write after the loss", AVAILABLE, || {
                     kv_call(kv_write("after", "after-loss"))
                 })
                 .await
                 .revision;
+                assert!(bedrock_lib::monotonic_now() - writing <= AVAILABLE);
                 assert_eq!(next, acknowledged + 1);
                 trace.push(format!("kv after the loss at {next}"));
                 return trace;
