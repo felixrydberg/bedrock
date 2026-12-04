@@ -307,8 +307,8 @@ impl Writer {
             let entries = source.events().await?;
             // Durable events past the log are this writer's unresolved batch, or none. Anything else another writer
             // committed while this one was away (the stale publisher): it fences itself rather than retry its batch on
-            // top of them. A namespace this writer never held has no log to compare.
-            if head > 0 || state.unresolved.is_some() {
+            // top of them. A namespace this writer never held has no log to compare; one it held empty compares with none.
+            if state.held || head > 0 || state.unresolved.is_some() {
                 let tail: Vec<_> = entries
                     .iter()
                     .filter(|entry| entry.event.sequence > head)
