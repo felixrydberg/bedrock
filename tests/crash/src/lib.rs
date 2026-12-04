@@ -17,6 +17,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub mod cdn;
+pub mod kv;
 pub mod operations;
 mod proxy;
 pub mod volume;
@@ -167,6 +168,8 @@ enum Kind {
     Cdn,
     Kv,
     Volume,
+    Gateway,
+    Compute,
 }
 
 impl Kind {
@@ -178,6 +181,8 @@ impl Kind {
             Kind::Cdn => "bedrock-cdn",
             Kind::Kv => "bedrock-kv",
             Kind::Volume => "bedrock-volume",
+            Kind::Gateway => "bedrock-gateway",
+            Kind::Compute => "bedrock-compute",
         }
     }
 
@@ -201,7 +206,7 @@ pub struct Node {
     cell: &'static str,
     listen: u16,
     admin: u16,
-    /// The API's HTTP write port; 0 for the others.
+    /// The API's HTTP write port, or a KV node's REST port (#61 / B-29); 0 for the others.
     write: u16,
     /// What every other process dials instead of `listen`, and `write`.
     proxy: Proxy,
@@ -361,7 +366,7 @@ impl Cluster {
             let data = options.dir.join(&name);
             fs::create_dir_all(&data).unwrap();
             let listen = free_port(&mut reserved);
-            let write = if kind == Kind::Api {
+            let write = if matches!(kind, Kind::Api | Kind::Kv) {
                 free_port(&mut reserved)
             } else {
                 0
@@ -526,6 +531,9 @@ impl Cluster {
                     tables += &format!("{:?} = {:?}\n", voter.address(), voter.name);
                 }
             }
+            Kind::Gateway | Kind::Compute => {
+                top += &format!("relays = {}\n", list(local(Kind::Relay)));
+            }
             Kind::Quicksilver | Kind::Cdn | Kind::Kv | Kind::Volume => {
                 let datasets: Vec<String> = node
                     .kind
@@ -545,6 +553,12 @@ impl Cluster {
                     // Several Foyer blocks, so copies written as cached reach disk (#84 / B-36).
                     Kind::Cdn => top += "cache_mb = 64\n",
                     _ => {}
+                }
+                if node.kind == Kind::Kv {
+                    top += &format!(
+                        "manage_listen = \"127.0.0.1:{}\"\nwrite_token = {TOKEN:?}\n",
+                        node.write
+                    );
                 }
                 if matches!(node.kind, Kind::Kv | Kind::Volume | Kind::Cdn) {
                     tables += &format!(
@@ -566,7 +580,10 @@ impl Cluster {
             .unwrap();
         let child = Command::new(self.options.bins.join(node.kind.binary()))
             .env("BEDROCK_CONFIG", &node.config)
-            .env("RUST_LOG", "info")
+            .env(
+                "RUST_LOG",
+                std::env::var("BEDROCK_CRASH_LOG").unwrap_or("info".into()),
+            )
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)

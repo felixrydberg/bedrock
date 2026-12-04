@@ -60,7 +60,7 @@ const BOUNDARIES: [Boundary; 4] = [
     Boundary::Between,
 ];
 
-fn topology() -> Topology {
+pub(super) fn topology() -> Topology {
     Topology {
         format_version: ids::FORMAT_VERSION,
         region: "eu".into(),
@@ -204,7 +204,7 @@ async fn release(writer: Writer) {
 
 /// Whether three ready owners hold every `volume` range; otherwise what the relays answered. A new client each time: a
 /// client keeps a table until told it is stale.
-async fn ready_owners(peers: &Arc<Peers>, relays: Vec<String>) -> Result<(), String> {
+pub(super) async fn ready_owners(peers: &Arc<Peers>, relays: Vec<String>) -> Result<(), String> {
     let client = Client::new(&Admin::new(), peers.clone(), relays, String::new());
     let table = client
         .routes(VOLUME, None)
@@ -221,7 +221,7 @@ async fn ready_owners(peers: &Arc<Peers>, relays: Vec<String>) -> Result<(), Str
     }
 }
 
-async fn until_ready(node: &Node) {
+pub(super) async fn until_ready(node: &Node) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !ready(node).await {
         assert!(Instant::now() < deadline, "{} did not come back", node.name);
@@ -276,7 +276,7 @@ async fn kill_at(
 
 /// Stops the cluster however the run ends: a failed assertion would otherwise leave its processes running, holding the
 /// heavy-job lock a `flock` around the harness handed them.
-struct Stopping<'a>(&'a Cluster);
+pub(super) struct Stopping<'a>(pub(super) &'a Cluster);
 
 impl Drop for Stopping<'_> {
     fn drop(&mut self) {

@@ -139,6 +139,10 @@ async fn every_candidate_open_fails_open() {
     health.trip("b");
     assert_eq!(health.route(&["a", "b"]), [&"a", &"b"]);
     assert!(health.route::<&str>(&[]).is_empty());
+    // Without the fallback, none is usable until a backoff passes; then that peer's probe is.
+    assert!(health.usable(&["a", "b"]).is_empty());
+    sleep(BASE_BACKOFF).await;
+    assert_eq!(health.usable(&["a", "b"]), [&"a", &"b"]);
 
     let metrics = admin.render();
     assert!(

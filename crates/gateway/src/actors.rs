@@ -9,7 +9,7 @@
 //!   target cell in `bedrock-cell` metadata ([`Client::through_gateways`]); they pick the cell as for reads.
 //! - **Delivery.** The target cell's Gateway hands it to the named host, or on a miss to the wake host among its own
 //!   cell's healthy `compute` members ([`actors::host_in`]). A miss tries `cells_of(id)` in order, skipping a cell with
-//!   no healthy host.
+//!   no healthy host; with none, it answers `UNAVAILABLE`.
 //! - **Redirects.** The host's `Acquire` serves, wakes, or redirects to the live holder. The entry Gateway follows at most
 //!   [`REDIRECTS`], then answers `UNAVAILABLE` (a retryable 503).
 //! - **At most once per request.** A host that took the event answers with its outcome, failures included. A forwarding
@@ -26,7 +26,6 @@ use bedrock_lib::actors::{self, ActorId, Kind, Regions, Topology};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::{Client, Location, targeted};
 use bedrock_lib::datasets::capabilities::COMPUTE;
-use bedrock_lib::health::State;
 use bedrock_lib::transport::Peers;
 use bedrock_lib::volume as pb;
 use prometheus_client::encoding::EncodeLabelSet;
@@ -327,7 +326,6 @@ impl Router {
             .map_err(placement)?
             .name
             .clone();
-        let mut last = Status::unavailable("no cell to wake the actor in");
         for cell in actors::cells_of(&id, topology).map_err(placement)? {
             let place = Place {
                 dc: dc.clone(),
@@ -341,11 +339,15 @@ impl Router {
                 .await
             {
                 Ok(reply) => return Ok((dc, reply)),
-                Err(status) if status.code() == Code::FailedPrecondition => last = status,
+                Err(status) if status.code() == Code::FailedPrecondition => {}
                 Err(status) => return Err(status),
             }
         }
-        Err(last)
+        // Every cell refused before dispatch, e.g. while its hosts' breakers back off: safe to retry.
+        Err(Status::unavailable(format!(
+            "no healthy compute host in any cell of {}; retry",
+            actor.id
+        )))
     }
 
     /// Sends to `place`: delivered here in this cell, otherwise through the target DC's Gateways.
@@ -402,10 +404,15 @@ impl Router {
         let member = loop {
             let table = self.client.routes(COMPUTE, stale).await?;
             let members: Vec<_> = table.members.values().cloned().collect();
+            // An open breaker whose backoff has passed is usable, so the next event is its probe: excluding every open
+            // breaker kept a host that came back out of service forever, since no traffic could close it (#61 / B-29).
+            // No fail-open: a cell with none usable refuses, so a miss tries the next cell.
+            let addresses: Vec<&str> = members.iter().map(|m| m.address.as_str()).collect();
+            let usable = self.peers.health().usable(&addresses);
             let healthy = |node: &str| {
-                members.iter().any(|m| {
-                    m.node_id == node && self.peers.health().state(&m.address) != State::Open
-                })
+                members
+                    .iter()
+                    .any(|m| m.node_id == node && usable.contains(&&m.address.as_str()))
             };
             let named = members.iter().find(|m| {
                 !request.host.is_empty() && m.node_id == request.host && m.cell == self.home.cell

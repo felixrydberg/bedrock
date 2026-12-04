@@ -347,6 +347,7 @@ dependencies = [
  "prost",
  "rand 0.8.8",
  "rcgen",
+ "serde_json",
 ]
 
 [[package]]

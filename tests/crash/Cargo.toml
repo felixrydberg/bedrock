@@ -19,6 +19,7 @@ hyper-util.workspace = true
 prost.workspace = true
 rand = "0.8"
 rcgen = "0.14"
+serde_json = "1"
 tokio = { workspace = true, features = ["io-util"] }
 tonic.workspace = true
 
