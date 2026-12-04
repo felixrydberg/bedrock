@@ -27,7 +27,7 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use tonic::{Code, Status};
 
-use crate::client::Client;
+use crate::client::{Client, Location, targeted};
 use crate::datasets::capabilities::CDN;
 use crate::replication::materialized::validate_scope;
 use crate::replication::writer::{CommitError, Write, Writer, encoded_change_len};
@@ -582,6 +582,101 @@ async fn retrieve(
         tracing::warn!(node = %member.node_id, %sha256, status = %last, "artifact retrieval failed");
     }
     None
+}
+
+/// Whether every artifact of `hashes` is held verified by both its L2 holders in the caller's cell (#93 / B-45). A CDN
+/// node of the cell groups them by owner from its placement directory and asks each owner; `false` covers an owner
+/// that is down, lacks a copy, or a range without two owners. Holders fetch an artifact when its first ref key arrives
+/// (B-34), so a published set turns ready on its own. Waiting is optional: a miss falls back to S3, cold.
+pub async fn ready(client: &Client, hashes: &[Hash]) -> Result<bool, Status> {
+    let request = pb::Hashes {
+        hashes: hashes
+            .iter()
+            .map(|h| Bytes::copy_from_slice(&h.0))
+            .collect(),
+    };
+    let first = hashes
+        .first()
+        .map_or(0, |h| crate::placement::content(&h.0));
+    let mut stale = None;
+    let mut last = Status::unavailable("no cdn node in this cell");
+    for _ in 0..=crate::client::REFRESHES {
+        let table = client.routes(CDN, stale).await?;
+        stale = Some(table.revision);
+        for member in client.holders_first(&table, CDN, first) {
+            let request = request.clone();
+            match client
+                .call_member(&member, |channel| async move {
+                    pb::readiness_client::ReadinessClient::new(channel)
+                        .ready(request)
+                        .await
+                })
+                .await
+            {
+                Ok(reply) => return Ok(reply.ready),
+                Err(status) => last = status,
+            }
+        }
+    }
+    Err(last)
+}
+
+/// [`ready`] in `target`'s cell: directly in the caller's own cell, otherwise through a Gateway.
+pub async fn ready_in(client: &Client, target: &Location, hashes: &[Hash]) -> Result<bool, Status> {
+    if client.at_home(target)? {
+        return ready(client, hashes).await;
+    }
+    let request = pb::Hashes {
+        hashes: hashes
+            .iter()
+            .map(|h| Bytes::copy_from_slice(&h.0))
+            .collect(),
+    };
+    let reply = client
+        .through_gateways(target, |channel| {
+            let request = targeted(request.clone(), CDN, &target.cell);
+            async move {
+                pb::readiness_client::ReadinessClient::new(channel)
+                    .ready(request?)
+                    .await
+            }
+        })
+        .await?;
+    Ok(reply.ready)
+}
+
+/// How often [`wait_ready`] asks the cells not yet ready.
+const POLL: Duration = Duration::from_secs(1);
+
+/// Asks `cells` until at least `threshold` of them report `hashes` [`ready`], or `timeout` passes; returns which cells
+/// were ready, in `cells` order. Pass `cells.len()` to wait for all. A cell that fails to answer counts as not ready.
+pub async fn wait_ready(
+    client: &Client,
+    cells: &[Location],
+    hashes: &[Hash],
+    threshold: usize,
+    timeout: Duration,
+) -> Vec<bool> {
+    let deadline = crate::monotonic_now() + timeout;
+    let mut ready = vec![false; cells.len()];
+    loop {
+        for (cell, ready) in cells.iter().zip(&mut ready) {
+            if *ready {
+                continue;
+            }
+            match ready_in(client, cell, hashes).await {
+                Ok(answer) => *ready = answer,
+                Err(status) => {
+                    tracing::info!(cell = %cell.cell, %status, "readiness: cell unavailable")
+                }
+            }
+        }
+        if ready.iter().filter(|r| **r).count() >= threshold || crate::monotonic_now() >= deadline {
+            return ready;
+        }
+        tokio::time::sleep(POLL.min(deadline.saturating_duration_since(crate::monotonic_now())))
+            .await;
+    }
 }
 
 #[cfg(test)]
