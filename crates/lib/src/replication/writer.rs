@@ -308,13 +308,17 @@ impl Writer {
             // Durable events past the log are this writer's unresolved batch, or none. Anything else another writer
             // committed while this one was away (the stale publisher): it fences itself rather than retry its batch on
             // top of them. A namespace this writer never held has no log to compare; one it held empty compares with none.
+            // Every revision past its head must still be retained: one already pruned was not its own.
             if state.held || head > 0 || state.unresolved.is_some() {
                 let tail: Vec<_> = entries
                     .iter()
                     .filter(|entry| entry.event.sequence > head)
                     .collect();
                 let unresolved = state.unresolved.as_deref().unwrap_or_default();
-                if !tail.is_empty() && !tail.iter().copied().eq(unresolved) {
+                if progress.sequence > head
+                    && (tail.len() as u64 != progress.sequence - head
+                        || !tail.iter().copied().eq(unresolved))
+                {
                     return Err(StorageError::Fenced(ErrorContext {
                         engine: "writer",
                         instance: format!("{dataset}/{namespace}"),

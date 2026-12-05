@@ -590,6 +590,62 @@ async fn a_writer_that_held_a_namespace_empty_fences_itself_on_reopen() {
     );
 }
 
+/// Another writer's commits are found even after cleanup pruned them all: the stale writer's reopen sees the durable
+/// head past its own with nothing retained to account for it (#140 / B-57b).
+#[tokio::test]
+async fn a_writer_that_held_a_namespace_fences_itself_after_the_other_writers_commits_are_pruned() {
+    static NOW: AtomicU64 = AtomicU64::new(1_000);
+    fn now() -> u64 {
+        NOW.load(Ordering::SeqCst)
+    }
+    let failing = Arc::new(AtomicBool::new(false));
+    let store = flaky_reads(&failing);
+    let open = || {
+        Writer::open(
+            now,
+            config(
+                store.clone(),
+                Retention {
+                    event_retention_ms: 50,
+                    retry_retention_ms: 500,
+                },
+                PersistenceMetrics::default(),
+            ),
+        )
+    };
+    let stale = open().await.unwrap();
+    stale.bootstrap("kv", "one").await.unwrap();
+    failing.store(true, Ordering::SeqCst);
+    assert_eq!(stale.fresh_head("kv", "one").await, None);
+    failing.store(false, Ordering::SeqCst);
+    let current = open().await.unwrap();
+    assert_eq!(
+        current.commit(write(Some("current"), Some("r"))).await,
+        Ok(1)
+    );
+    NOW.store(1_100, Ordering::SeqCst);
+    // A retry triggers the cleanup that prunes revision 1.
+    assert_eq!(
+        current.commit(write(Some("current"), Some("r"))).await,
+        Ok(1)
+    );
+    idle(&current).await;
+    let source = current
+        .namespace("kv", "one")
+        .state
+        .lock()
+        .await
+        .source
+        .clone()
+        .unwrap();
+    assert_eq!(source.progress().await.unwrap().pruned_through, 1);
+    assert_eq!(stale.fresh_head("kv", "one").await, None);
+    assert_eq!(
+        stale.commit(write(Some("late"), None)).await,
+        Err(CommitError::Fenced)
+    );
+}
+
 /// Found by the simulation (#25 / B-23): a membership publisher waits for a bootstrap before it writes, so waiting for a
 /// later commit to settle a failed flush deadlocked them.
 #[tokio::test]
