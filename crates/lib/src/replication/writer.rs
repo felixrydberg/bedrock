@@ -339,6 +339,8 @@ pub struct Writer {
     service: quorum::Service,
     closed: AtomicBool,
     slots: tokio::sync::Semaphore,
+    /// One permit per write from admission to its answer, so committed writes still queued for the applier count too.
+    admitted: tokio::sync::Semaphore,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -374,6 +376,8 @@ struct Namespace {
     wake: tokio::sync::Notify,
     flow: Mutex<CleanupFlow>,
     recovery: Mutex<Vec<Weak<RecoveryLease>>>,
+    /// One persistence at a time, so completions arrive in order.
+    persisting: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -393,8 +397,6 @@ struct State {
     durable: u64,
     durable_index: u64,
     tail: VecDeque<Tailed>,
-    /// The latest commit time applied, retries and conflicts included. Every later entry is applied at or after it.
-    stamped: u64,
     /// Answers held until `durable` reaches their revision (durable mode).
     waiting: Vec<(u64, Reply, Result<u64, CommitError>)>,
     fenced: bool,
@@ -461,6 +463,7 @@ impl Writer {
         let saved = quorum::open(&*group.engine, &group.voters, base, group.bootstrap)
             .map_err(|detail| unavailable(&detail))?;
         let truncated = saved.disk.position().0;
+        let admitted = group.settings.max_tail_entries;
         let (events, receiver) = mpsc::unbounded_channel();
         let status = Arc::new(RwLock::new(quorum::Leadership::default()));
         let single = group.voters.len() == 1;
@@ -497,6 +500,7 @@ impl Writer {
             started: Watched::new(0),
             closed: AtomicBool::new(false),
             slots: tokio::sync::Semaphore::new(4),
+            admitted: tokio::sync::Semaphore::new(admitted),
             tasks: Mutex::new(vec![raft]),
         });
         let applier = tokio::spawn(writer.clone().apply_events(receiver, truncated));
@@ -625,6 +629,7 @@ impl Writer {
         {
             return Err(CommitError::Busy);
         }
+        let _admitted = self.admitted.try_acquire().map_err(|_| CommitError::Busy)?;
         let (value, changes, bulk) = match write.operation {
             Operation::Set(value) => (Some(value), Vec::new(), false),
             Operation::Delete => (None, Vec::new(), false),
@@ -895,22 +900,22 @@ impl Writer {
         validate_scope(dataset, namespace)?;
         let leader = self.serving_leader()?;
         let ns = leader.namespace(self, dataset, namespace).await?;
-        // Unpersisted entries were decided against retry records cleanup might remove, and a replay decides them again:
-        // they reach the store first. Cleanup's time is the namespace's latest applied commit time, which every later
-        // entry is applied at or after, so a record that answers a later retry is still live then and is kept.
-        let now = loop {
-            let (fenced, empty, stamped) = {
+        // Retry records expire only at the store's last revision time, which every later entry is applied at or
+        // after, so a record that answers a later retry is kept. The tail reaches the store first.
+        loop {
+            let (fenced, empty) = {
                 let state = ns.state.lock().unwrap();
-                (state.fenced, state.tail.is_empty(), state.stamped)
+                (state.fenced, state.tail.is_empty())
             };
             if fenced {
                 return Ok(());
             }
             if empty {
-                break (self.clock)().min(stamped);
+                break;
             }
             leader.persist_batch(self, &ns).await?;
-        };
+        }
+        let now = (self.clock)();
         let source = ns.source(self, &leader).await?;
         let _slot = self
             .slots
@@ -998,6 +1003,10 @@ impl Namespace {
             return Err(unavailable("writer closed"));
         }
         let mut slot = self.source.lock().await;
+        // A stopped leadership opens nothing: that would fence the next leader. `stop` marks it before taking slots.
+        if leader.stopped.get() {
+            return Err(unavailable("leadership ended"));
+        }
         if self.state.lock().unwrap().fenced {
             return Err(fenced(
                 &self.dataset,
@@ -1162,13 +1171,13 @@ impl Leader {
                 represented: index,
                 durable: progress.sequence,
                 durable_index: index,
-                stamped: progress.committed_at,
                 ..State::default()
             }),
             source: tokio::sync::Mutex::new(Some(source)),
             wake: tokio::sync::Notify::new(),
             flow: Mutex::default(),
             recovery: Mutex::default(),
+            persisting: tokio::sync::Mutex::default(),
         });
         self.namespaces
             .lock()
@@ -1211,6 +1220,10 @@ impl Leader {
     ) {
         self.apply_entry(writer, entry, reply).await;
         self.applied.store(entry.index, Ordering::SeqCst);
+        // Entries that leave no tail (conflicts on an empty namespace) never reach persistence's trigger.
+        if self.tail_entries.load(Ordering::SeqCst) == 0 {
+            self.maybe_truncate(writer);
+        }
     }
 
     async fn apply_entry(
@@ -1275,82 +1288,87 @@ impl Leader {
             );
         }
         state.represented = entry.index;
-        let at = proposal.at.max(state.committed_at).max(state.stamped);
-        state.stamped = at;
-        state.retries.expire(at);
+        // Decided only from what the store keeps (the last revision's time and its retry records) and the entry itself,
+        // so a rebuild after a flush of nothing but positions decides a replay the same way.
+        let at = proposal.at.max(state.committed_at);
         let key = (!proposal.idempotency_key.is_empty()).then_some(proposal.idempotency_key);
         let mut changed = false;
-        let (result, needs) =
-            if let Some(retry) = key.as_ref().and_then(|key| state.retries.get(key)) {
-                (Ok(retry.sequence), retry.sequence)
-            } else if proposal
-                .expected
-                .is_some_and(|expected| expected != state.head)
-            {
-                (Err(CommitError::Conflict { head: state.head }), state.head)
-            } else if let (Some(sequence), Some(expires)) = (
-                state.head.checked_add(1),
-                at.checked_add(writer.persistence.retention.retry_retention_ms),
-            ) {
-                let operation = if proposal.bulk {
-                    Operation::Bulk(
-                        proposal
-                            .changes
-                            .into_iter()
-                            .map(|c| (c.key, c.value))
-                            .collect(),
-                    )
-                } else {
-                    proposal.value.map_or(Operation::Delete, Operation::Set)
-                };
-                let event = Event {
-                    stream: stream(&proposal.dataset, 0),
-                    dataset: proposal.dataset,
-                    namespace: proposal.namespace,
-                    sequence,
-                    epoch: entry.term,
-                    committed_at: at,
-                    key: proposal.key,
-                    operation,
-                };
-                let bytes = pb::Event::from(event.clone()).encoded_len();
-                if let Some(key) = &key {
-                    state.retries.insert(
-                        key.clone(),
-                        RetryRecord {
-                            sequence,
-                            expires_at: expires,
-                        },
-                    );
-                }
-                state.head = sequence;
-                state.committed_at = at;
-                if !durable_mode {
-                    self.log
-                        .append(event.clone())
-                        .expect("applied events continue the leader's log");
-                }
-                state.tail.push_back(Tailed {
-                    index: entry.index,
-                    term: entry.term,
-                    entry: Some(Committed {
-                        event,
-                        retry_expires_at: if key.is_some() { expires } else { 0 },
-                        retry_key: key,
-                    }),
-                    bytes,
-                });
-                self.tail_bytes.fetch_add(bytes, Ordering::SeqCst);
-                changed = true;
-                (Ok(sequence), sequence)
-            } else {
-                (
-                    Err(CommitError::Unavailable(
-                        "namespace revision exhausted".into(),
-                    )),
-                    0,
+        let (result, needs) = if let Some(retry) = key
+            .as_ref()
+            .and_then(|key| state.retries.get(key))
+            .filter(|retry| retry.expires_at > at)
+        {
+            (Ok(retry.sequence), retry.sequence)
+        } else if proposal
+            .expected
+            .is_some_and(|expected| expected != state.head)
+        {
+            (Err(CommitError::Conflict { head: state.head }), state.head)
+        } else if let (Some(sequence), Some(expires)) = (
+            state.head.checked_add(1),
+            at.checked_add(writer.persistence.retention.retry_retention_ms),
+        ) {
+            let operation = if proposal.bulk {
+                Operation::Bulk(
+                    proposal
+                        .changes
+                        .into_iter()
+                        .map(|c| (c.key, c.value))
+                        .collect(),
                 )
+            } else {
+                proposal.value.map_or(Operation::Delete, Operation::Set)
             };
+            let event = Event {
+                stream: stream(&proposal.dataset, 0),
+                dataset: proposal.dataset,
+                namespace: proposal.namespace,
+                sequence,
+                epoch: entry.term,
+                committed_at: at,
+                key: proposal.key,
+                operation,
+            };
+            let bytes = pb::Event::from(event.clone()).encoded_len();
+            // As the store expires them: at each revision's commit time.
+            state.retries.expire(at);
+            if let Some(key) = &key {
+                state.retries.insert(
+                    key.clone(),
+                    RetryRecord {
+                        sequence,
+                        expires_at: expires,
+                    },
+                );
+            }
+            state.head = sequence;
+            state.committed_at = at;
+            if !durable_mode {
+                self.log
+                    .append(event.clone())
+                    .expect("applied events continue the leader's log");
+            }
+            state.tail.push_back(Tailed {
+                index: entry.index,
+                term: entry.term,
+                entry: Some(Committed {
+                    event,
+                    retry_expires_at: if key.is_some() { expires } else { 0 },
+                    retry_key: key,
+                }),
+                bytes,
+            });
+            self.tail_bytes.fetch_add(bytes, Ordering::SeqCst);
+            changed = true;
+            (Ok(sequence), sequence)
+        } else {
+            (
+                Err(CommitError::Unavailable(
+                    "namespace revision exhausted".into(),
+                )),
+                0,
+            )
+        };
         // A namespace with no revision has nothing a replay could decide differently.
         if changed || state.head > 0 {
             if !changed {
@@ -1478,6 +1496,7 @@ impl Leader {
         writer: &Arc<Writer>,
         ns: &Arc<Namespace>,
     ) -> StorageResult<()> {
+        let _persisting = ns.persisting.lock().await;
         let source = ns.source(writer, self).await?;
         let (batch, position) = {
             let state = ns.state.lock().unwrap();
@@ -1581,7 +1600,7 @@ impl Leader {
         }
         let cut = self
             .oldest_unpersisted()
-            .map_or(applied, |oldest| oldest - 1);
+            .map_or(applied, |oldest| (oldest - 1).min(applied));
         if cut <= truncated || self.checkpointing.swap(true, Ordering::SeqCst) {
             return;
         }

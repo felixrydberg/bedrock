@@ -793,3 +793,74 @@ async fn the_first_truncation_record_names_every_touched_namespace() {
     assert_eq!(cut.voters, ["local"]);
     assert!(cut.index >= 1 && cut.term >= 1);
 }
+
+/// A committed write entry stamped `at` by whichever leader proposed it.
+fn stamped(index: u64, term: u64, write: Write, at: u64) -> raft::eraftpb::Entry {
+    let Operation::Set(value) = write.operation else {
+        unreachable!()
+    };
+    let proposal = pb::Proposal {
+        dataset: write.dataset,
+        namespace: write.namespace,
+        key: write.key,
+        value: Some(value),
+        changes: Vec::new(),
+        bulk: false,
+        idempotency_key: write.idempotency_key.unwrap_or_default(),
+        expected: write.expected,
+        at,
+    };
+    raft::eraftpb::Entry {
+        index,
+        term,
+        data: pb::LogEntry {
+            kind: Some(pb::log_entry::Kind::Write(proposal)),
+        }
+        .encode_to_vec()
+        .into(),
+        ..Default::default()
+    }
+}
+
+/// #75 / B-09b: a conflict past a retry's expiry persists only its log position. An entry stamped earlier by another
+/// leader's clock is decided the same by the live leader and by one rebuilt from that store.
+#[tokio::test]
+async fn a_rebuilt_leader_decides_a_retry_as_the_live_one_did() {
+    let factory = Factory::default();
+    let log: Arc<dyn StorageEngine> = Arc::new(crate::storage::memory::MemoryEngine::new("raft"));
+    let writer = start_on(factory.clone(), quorum(), log.clone()).await;
+    assert_eq!(writer.commit(set("a", "x", "1", Some("k"))).await, Ok(1));
+    let past = clock() + Retention::default().retry_retention_ms + 10;
+    let mut conflict = set("a", "x", "2", None);
+    conflict.expected = Some(9);
+    let leader = writer.current().unwrap();
+    leader
+        .apply(&writer, &stamped(1_000, leader.term, conflict, past), None)
+        .await;
+    until("marker persisted", || writer.positions().tail == 0).await;
+    let retry = || {
+        stamped(
+            1_001,
+            leader.term,
+            set("a", "x", "1", Some("k")),
+            clock() + 1,
+        )
+    };
+    // The live decision never reaches the store, so the rebuilt leader replays it.
+    factory.controls.block_flush.store(true, Ordering::SeqCst);
+    leader.apply(&writer, &retry(), None).await;
+    let live = sequences(&events(&writer, "a").await);
+    factory.controls.entered.notified().await;
+    factory.inner.crash().unwrap();
+    crash(writer);
+
+    let restarted = start_on(factory, quorum(), log).await;
+    let rebuilt = restarted.current().unwrap();
+    rebuilt.apply(&restarted, &retry(), None).await;
+    assert_eq!(sequences(&events(&restarted, "a").await), live);
+    assert_eq!(live, [1], "the key was still live at the retry's stamp");
+    // Stamped past its expiry, the retry is a new revision.
+    let late = stamped(1_002, rebuilt.term, set("a", "x", "1", Some("k")), past);
+    rebuilt.apply(&restarted, &late, None).await;
+    assert_eq!(sequences(&events(&restarted, "a").await), [1, 2]);
+}

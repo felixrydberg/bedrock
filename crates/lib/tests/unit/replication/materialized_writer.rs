@@ -214,15 +214,12 @@ async fn event_and_retry_retention_windows_are_independent_and_survive_crash() {
         )
         .await
         .unwrap();
-        // Cleanup runs at the namespace's latest commit time, so a conflicting write at `later` brings it there.
-        let conflict = Write {
-            expected: Some(9),
+        // Retry records expire at revisions: one at `later` expires a short-lived one.
+        let other = Write {
+            key: b"other".to_vec(),
             ..write(Some("x"), None)
         };
-        assert_eq!(
-            writer.commit(conflict).await,
-            Err(CommitError::Conflict { head: 1 })
-        );
+        assert_eq!(writer.commit(other).await, Ok(2));
         writer.cleanup("kv", "one").await.unwrap();
         let view = writer.bootstrap("kv", "one").await.unwrap();
         assert_eq!(view.pruned_through, expected_pruned);
@@ -904,7 +901,7 @@ async fn a_replayed_retry_keeps_its_original_revision_after_cleanup() {
     })
     .await
     .unwrap();
-    // Cleanup runs at the namespace's latest commit time: a conflict at 1_200 brings it there.
+    // A conflict past the record's expiry changes no revision, so cleanup keeps the record.
     NOW.store(1_200, Ordering::SeqCst);
     let conflict = Write {
         expected: Some(9),
@@ -921,7 +918,7 @@ async fn a_replayed_retry_keeps_its_original_revision_after_cleanup() {
             .await
             .unwrap()
             .retries
-            .is_empty()
+            .contains_key("k")
     );
     factory.crash().unwrap();
     super::tests::crash(writer);

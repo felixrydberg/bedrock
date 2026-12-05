@@ -408,6 +408,8 @@ pub(crate) fn start(
             tracing::error!(%error, "write log stopped");
         }
         actor.fail_pending("write log stopped");
+        // A stopped actor leads nothing: a leader still loading a namespace stops retrying.
+        actor.status.write().unwrap().leader = 0;
         let _ = actor.events.send(Event::Role {
             leader: false,
             term: actor.role.1,

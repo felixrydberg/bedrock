@@ -822,7 +822,9 @@ impl Materialized {
             view.pruned_through = entry.event.sequence;
             changes.push((encoded, None));
         }
-        for retry_key in view.retries.expire(now) {
+        // Retries expire no later than the last revision, as committing does, so a writer that decides retries from
+        // what is stored decides them the same before and after cleanup.
+        for retry_key in view.retries.expire(now.min(view.committed_at)) {
             changes.push((key(b'r', retry_key.as_bytes()), None));
         }
         if changes.is_empty() {

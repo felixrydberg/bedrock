@@ -534,17 +534,7 @@ async fn gc_protects_the_bootstrap_tail_until_lease_is_released() {
     .await;
     let (view, lease) = writer.begin_recovery("auth", "keys").await.unwrap();
     commit(&writer, "auth", "keys", Operation::Delete).await;
-    // Cleanup runs at the namespace's latest commit time: a conflicting write, which changes nothing, brings it to 3000.
     CLOCK.store(3000, Ordering::SeqCst);
-    let conflict = || Write {
-        dataset: "auth".into(),
-        namespace: "keys".into(),
-        key: b"key".to_vec(),
-        operation: Operation::Delete,
-        idempotency_key: None,
-        expected: Some(99),
-    };
-    assert!(writer.commit(conflict()).await.is_err());
     writer.cleanup("auth", "keys").await.unwrap();
     let tail = writer
         .recovery_events("auth", "keys", view.sequence + 1, &lease)
