@@ -930,7 +930,12 @@ fn a_range_whose_flush_lag_stays_over_the_bound_is_split_and_part_moved() {
     };
     served.measure(&directory, &mut members);
     assert!(assign(&directory, &members, &BTreeSet::new(), R, 16).is_empty());
-    let (&start, owners) = directory.iter().nth(1).unwrap();
+    // A maintainer holding the most has load to spare within the band; one under its target would wait.
+    let held = loads(&directory);
+    let (&start, owners) = directory
+        .iter()
+        .max_by_key(|(_, owners)| held[&owners[0].node])
+        .unwrap();
     let (maintainer, other) = (owners[0].node.clone(), owners[1].node.clone());
     let lag = |members: &mut BTreeMap<String, pb::Member>, node: &str, lag_ms| {
         for size in &mut members.get_mut(node).unwrap().sizes {
@@ -947,17 +952,16 @@ fn a_range_whose_flush_lag_stays_over_the_bound_is_split_and_part_moved() {
     // The cap on moving ranges holds.
     assert!(assign(&directory, &members, &BTreeSet::new(), R, 0).is_empty());
     let changes = assign(&directory, &members, &BTreeSet::new(), R, 16);
-    let span = size(&directory, start);
-    let (&at, moved) = changes.iter().find(|(at, _)| **at > start).unwrap();
-    assert!(
-        u128::from(at) < u128::from(start) + span,
-        "split inside the range"
-    );
-    assert!(
-        moved
-            .iter()
-            .any(|o| o.node == maintainer && o.state == State::Leaving)
-    );
+    let end = u128::from(start) + size(&directory, start);
+    let (&at, moved) = changes
+        .iter()
+        .find(|(at, owners)| {
+            (start..end as u64).contains(*at)
+                && owners
+                    .iter()
+                    .any(|o| o.node == maintainer && o.state == State::Leaving)
+        })
+        .unwrap();
     assert_eq!(
         moved
             .iter()
@@ -965,17 +969,22 @@ fn a_range_whose_flush_lag_stays_over_the_bound_is_split_and_part_moved() {
             .count(),
         1
     );
-    // An evenly loaded range is cut at the sub-bucket edge in its middle.
-    assert_eq!(
-        u128::from(at),
-        sub_bucket(
-            u128::from(start),
-            u128::from(start) + span,
-            LOAD_BUCKETS / 2
-        )
-    );
+    // Half of an evenly loaded cell's range is more than any member has room for, so a smaller part moves: split
+    // inside the range, and the member taking it ends within the band.
+    let next = changes
+        .range(at + 1..)
+        .next()
+        .map_or(end, |(next, _)| u128::from(*next));
+    assert!(at > start || next < end, "split inside the range");
+    directory.extend(changes.clone());
+    let shares = served.shares(&directory, members.len());
+    let taker = &moved
+        .iter()
+        .find(|o| o.state == State::Populating)
+        .unwrap()
+        .node;
+    assert!(shares[taker] <= 1.0 + FILL + 0.01, "{}", shares[taker]);
     // The member taking the part may now give something else up, within the same cap.
-    directory.extend(changes);
     assert!(moving(&directory) <= 16);
 }
 
@@ -1051,4 +1060,61 @@ fn a_lagging_range_is_not_relieved_onto_a_member_that_narrows_its_failure_domain
             .all(|o| !(o.node == maintainer && o.state == State::Leaving)),
         "{changes:?}"
     );
+}
+
+#[test]
+fn a_lagging_hot_actor_moves_only_to_a_member_with_room_for_it() {
+    // docs/spec/placement.tla's NoReturn counterexample: three members, one replica, each range one hot actor, and
+    // relieve takes the only move. The next plan, with the same loads, must not hand the actor back to its maintainer.
+    let mut members = cell(3, 3);
+    for member in members.values_mut() {
+        member.service = "volume".into();
+    }
+    let ids: Vec<String> = members.keys().cloned().collect();
+    let third = (SPACE / 3) as u64;
+    let mut directory: Directory = (0..3)
+        .map(|i| {
+            (
+                third * i as u64,
+                vec![Owner {
+                    node: ids[i].clone(),
+                    state: State::Ready,
+                }],
+            )
+        })
+        .collect();
+    let hot = |i: u128| u128::from(third) * i + u128::from(third) * 3 / 4;
+    let served = Served {
+        uniform: 300.0,
+        // The lagging range's actor is the cell's hottest, still within the band.
+        hot: (0..3)
+            .map(|i| (hot(i), if i == 0 { 11_000.0 } else { 10_000.0 }))
+            .collect(),
+    };
+    let maintainer = ids[0].clone();
+    let held = |directory: &Directory| {
+        let (_, owners) = directory.range(..=hot(0) as u64).next_back().unwrap();
+        owners
+            .iter()
+            .filter(|o| holds(o))
+            .any(|o| o.node == maintainer)
+    };
+    served.measure(&directory, &mut members);
+    assert!(assign(&directory, &members, &BTreeSet::new(), 1, 1).is_empty());
+    for size in &mut members.get_mut(&maintainer).unwrap().sizes {
+        if size.span.unwrap().start == 0 {
+            size.lag_ms = FLUSH_LAG_MS;
+        }
+    }
+    // No member has room for the hot actor, so it stays and only a part that fits moves; before the fix it moved and the
+    // next plan handed it back.
+    for round in 0..10 {
+        directory.extend(assign(&directory, &members, &BTreeSet::new(), 1, 1));
+        settle(&mut directory, &members);
+        assert!(
+            held(&directory),
+            "round {round}: the hot actor left {maintainer}: {directory:?}"
+        );
+        served.measure(&directory, &mut members);
+    }
 }

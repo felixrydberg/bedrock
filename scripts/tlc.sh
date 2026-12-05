@@ -201,6 +201,13 @@ volume_dc-small any-move NoLostAck
 volume_dc-small serve-moved OneWriter
 volume_dc-small flush S3Committed
 volume_dc-small reach NewNeverServes
+placement no-cap MovingCap
+placement unfit NoReturn
+placement narrow SpreadKept
+placement whole NoReturn
+placement-single no-cap MovingCap
+placement-single unfit NoReturn
+placement-single whole NoReturn
 '
 
 tlc() {
@@ -244,7 +251,7 @@ bug() {
     fi
 }
 
-models="alarms relays cells follows merge materialized kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty cell volume-base volume-handoff volume-wipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small"
+models="alarms relays cells follows merge materialized kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty cell volume-base volume-handoff volume-wipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small placement placement-single"
 case "${1:-}" in
     bugs) ;;
     "") for model in $models; do pass "$model"; done ;;

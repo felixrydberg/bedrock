@@ -677,8 +677,10 @@ impl<'a> Plan<'a> {
     }
 
     /// Splits each lagging range near the middle of its weight and hands the upper part from its maintainer to the
-    /// least-loaded eligible member that does not own it and keeps the range's failure-domain spread, so each part gets a database writer of its own, the moved
-    /// one on another node. A range one hash wide moves whole. Within the cap on moving ranges.
+    /// least-loaded eligible member that does not own it and keeps the range's failure-domain spread, so each part gets
+    /// a database writer of its own, the moved one on another node. The moved part fits the band as in `rebalance`: if
+    /// the upper half does not, the heaviest part that does moves, and with none the range waits. Within the cap on
+    /// moving ranges.
     fn relieve(&mut self, max_moving: usize) {
         for (start, maintainer) in std::mem::take(&mut self.lagging) {
             if self.moving >= max_moving {
@@ -711,35 +713,43 @@ impl<'a> Plan<'a> {
             if after < before {
                 continue;
             }
-            let (from, end) = (u128::from(start), self.end(start));
-            let at = if end - from < 2 {
-                start
+            // The part above the cut closest to half the weight, if it fits the band as a `rebalance` move must;
+            // otherwise the heaviest part that does. A part beyond the band could come straight back by the next plan,
+            // and its lag with it (`docs/spec/placement.tla`, NoReturn). With none, the range waits.
+            let piece = self.piece(&maintainer, new);
+            let (size, from, end) = (self.size(start), u128::from(start), self.end(start));
+            let middle = if end - from < 2 {
+                None
             } else if self.by == By::Hash {
-                let at = from + (end - from) / 2;
-                self.split_at(start, at);
-                at as u64
+                Some(from + (end - from) / 2)
             } else {
-                // The cut closest to half the weight: any point by load, anywhere by bytes.
+                // Any point by load, anywhere by bytes.
                 let points = &self.points[&start];
                 let half = points[points.len() - 1].1 / 2.0;
-                let at = if self.by == By::Load {
+                if self.by == By::Load {
                     points[1..points.len() - 1]
                         .iter()
                         .min_by(|a, b| (a.1 - half).abs().total_cmp(&(b.1 - half).abs()))
                         .map(|p| p.0)
                 } else {
-                    let piece = (self.size(start) / 2).max(1);
-                    self.cut(start, piece)
+                    self.cut(start, (size / 2).max(1))
                         .map(|(_, at)| at)
                         .filter(|at| *at < end)
-                };
-                match at {
-                    Some(at) => {
-                        self.split_at(start, at);
-                        at as u64
-                    }
-                    None => start,
                 }
+            };
+            let upper = |at: u128| match self.by {
+                By::Hash => end - at,
+                _ => size - (below(&self.points[&start], at).round() as u128).min(size),
+            };
+            let at = match middle.filter(|at| upper(*at) <= piece) {
+                Some(at) => {
+                    self.split_at(start, at);
+                    at as u64
+                }
+                None => match self.split(start, piece) {
+                    Some(at) => at,
+                    None => continue,
+                },
             };
             self.mark_leaving(at, &maintainer);
             self.add(at, new);
