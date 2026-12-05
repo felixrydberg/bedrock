@@ -1020,6 +1020,35 @@ fn a_lagging_range_whose_draining_maintainer_repair_hands_off_is_not_relieved_tw
 }
 
 #[test]
+fn an_unhealthy_lagging_maintainer_keeps_its_range() {
+    let mut members = volume_cell();
+    let mut directory = Directory::new();
+    converge(&mut directory, &members, &BTreeSet::new());
+    let served = Served {
+        uniform: 64_000.0,
+        hot: Vec::new(),
+    };
+    served.measure(&directory, &mut members);
+    let (&start, owners) = directory.iter().nth(1).unwrap();
+    let maintainer = owners[0].node.clone();
+    let end = start + size(&directory, start) as u64;
+    for size in &mut members.get_mut(&maintainer).unwrap().sizes {
+        if size.span.unwrap().start == start {
+            size.lag_ms = FLUSH_LAG_MS;
+        }
+    }
+    // An unhealthy member has no target, so relief cannot weigh its band: the range stays, and nothing panics.
+    let unhealthy = BTreeSet::from([maintainer.clone()]);
+    let changes = assign(&directory, &members, &unhealthy, R, 16);
+    assert!(
+        changes.range(start..end).all(|(_, owners)| owners
+            .iter()
+            .all(|o| o.node != maintainer || o.state == State::Ready)),
+        "{changes:?}"
+    );
+}
+
+#[test]
 fn a_lagging_range_is_not_relieved_onto_a_member_that_narrows_its_failure_domains() {
     let mut members = volume_cell();
     let mut directory = Directory::new();

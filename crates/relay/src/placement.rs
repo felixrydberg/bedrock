@@ -716,6 +716,10 @@ impl<'a> Plan<'a> {
             // The part above the cut closest to half the weight, if it fits the band as a `rebalance` move must;
             // otherwise the heaviest part that does. A part beyond the band could come straight back by the next plan,
             // and its lag with it (`docs/spec/placement.tla`, NoReturn). With none, the range waits.
+            // An ineligible (unhealthy) maintainer has no target to keep within the band: it keeps the range.
+            if !self.target.contains_key(maintainer.as_str()) {
+                continue;
+            }
             let piece = self.piece(&maintainer, new);
             let (size, from, end) = (self.size(start), u128::from(start), self.end(start));
             let middle = if end - from < 2 {
@@ -741,13 +745,29 @@ impl<'a> Plan<'a> {
                 By::Hash => end - at,
                 _ => size - (below(&self.points[&start], at).round() as u128).min(size),
             };
+            // The part `cut` finds, weighed as `split_at` will weigh it: a cut by bytes may land past `piece`.
+            let fallback = self.cut(start, piece).filter(|&(moving, at)| {
+                let part = if at >= end {
+                    size
+                } else if moving == start {
+                    size - upper(at)
+                } else {
+                    upper(at)
+                };
+                part <= piece
+            });
             let at = match middle.filter(|at| upper(*at) <= piece) {
                 Some(at) => {
                     self.split_at(start, at);
                     at as u64
                 }
-                None => match self.split(start, piece) {
-                    Some(at) => at,
+                None => match fallback {
+                    Some((moving, at)) => {
+                        if at < end {
+                            self.split_at(start, at);
+                        }
+                        moving
+                    }
                     None => continue,
                 },
             };
