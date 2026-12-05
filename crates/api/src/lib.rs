@@ -52,6 +52,13 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
         )));
     }
     let (id, voters) = config.raft.group(&config.node.advertised())?;
+    // Voters accept Raft traffic only over mutual TLS.
+    #[cfg(not(madsim))]
+    if voters.len() > 1 && config.node.tls.is_none() {
+        return Err(ConfigError(
+            "a write API group of more than one voter requires tls".into(),
+        ));
+    }
     #[cfg(not(madsim))]
     let factory = Arc::new(bedrock_lib::storage::slate::SlateFactory::new(
         bedrock_lib::s3::object_store(&config.s3)
@@ -65,6 +72,7 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
         peers: (voters.len() > 1).then(|| peers.clone()),
         voters,
         writes: config.raft.writes.clone(),
+        bootstrap: config.raft.bootstrap,
         engine: raft_log(&config.node)
             .map_err(|e| ConfigError(format!("opening the Raft log: {e}")))?,
         settings: config.raft.settings.clone(),
@@ -257,25 +265,28 @@ async fn commit(
 /// `/introspect/writer`: the Raft positions and every namespace's retained tail.
 fn introspection(writer: &Writer) -> String {
     let positions = writer.positions();
-    let tails: Vec<String> = writer
+    let namespaces: Vec<_> = writer
         .tails()
         .into_iter()
         .map(|t| {
-            format!(
-                r#"{{"dataset":{:?},"namespace":{:?},"head":{},"durable":{},"tail":{}}}"#,
-                t.dataset, t.namespace, t.head, t.durable, t.tail
-            )
+            serde_json::json!({
+                "dataset": t.dataset,
+                "namespace": t.namespace,
+                "head": t.head,
+                "durable": t.durable,
+                "tail": t.tail,
+            })
         })
         .collect();
-    format!(
-        r#"{{"serving":{},"committed":{},"applied":{},"truncated":{},"tail":{},"namespaces":[{}]}}"#,
-        writer.serving(),
-        positions.committed,
-        positions.applied,
-        positions.truncated,
-        positions.tail,
-        tails.join(",")
-    )
+    serde_json::json!({
+        "serving": writer.serving(),
+        "committed": positions.committed,
+        "applied": positions.applied,
+        "truncated": positions.truncated,
+        "tail": positions.tail,
+        "namespaces": namespaces,
+    })
+    .to_string()
 }
 
 /// The local Raft log, beside this node's other state.

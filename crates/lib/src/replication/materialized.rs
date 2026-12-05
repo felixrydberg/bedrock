@@ -876,7 +876,24 @@ pub async fn represented(
     let Some(reader) = factory.open_reader(dataset, namespace).await? else {
         return Ok(None);
     };
-    let record = reader.get(META_KEY).await;
+    let record = async {
+        if let Some(record) = reader.get(META_KEY).await? {
+            return Ok(Some(record));
+        }
+        // An empty database has no record; data without one is corruption. The first commit may land between the two
+        // reads, and it writes the record with its data.
+        if reader.scan(b"", None, 1).await?.is_empty() {
+            return Ok(None);
+        }
+        match reader.get(META_KEY).await? {
+            Some(record) => Ok(Some(record)),
+            None => Err(StorageError::Corruption(context(
+                &format!("{dataset}/{namespace}"),
+                "namespace data has no atomic revision metadata",
+            ))),
+        }
+    }
+    .await;
     let _ = reader.close().await;
     match record? {
         None => Ok(None),

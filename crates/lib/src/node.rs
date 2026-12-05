@@ -338,6 +338,8 @@ pub struct RaftConfig {
     pub voters: Vec<String>,
     /// Each voter's write endpoint, in the same order, sent as the leader hint when a follower refuses a write.
     pub writes: Vec<String>,
+    /// Set on every voter for the group's first start only: a voter of a larger group creates an empty log only then.
+    pub bootstrap: bool,
     #[serde(flatten)]
     pub settings: crate::replication::writer::Settings,
 }
@@ -382,10 +384,13 @@ fn one_or_many<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<
         One(String),
         Many(Vec<String>),
     }
-    Ok(match OneOrMany::deserialize(deserializer)? {
-        OneOrMany::One(one) => vec![one],
-        OneOrMany::Many(many) => many,
-    })
+    match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::One(one) => Ok(vec![one]),
+        OneOrMany::Many(many) if many.is_empty() => {
+            Err(serde::de::Error::custom("needs at least one address"))
+        }
+        OneOrMany::Many(many) => Ok(many),
+    }
 }
 
 pub const DEFAULT_BULK_MAX_BYTES: usize = 1024 * 1024;

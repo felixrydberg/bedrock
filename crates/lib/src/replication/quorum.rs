@@ -219,6 +219,7 @@ pub(crate) fn open(
     engine: &dyn StorageEngine,
     voters: &[String],
     base: (u64, u64),
+    bootstrap: bool,
 ) -> Result<Saved<Log>, String> {
     engine.health().map_err(|e| e.to_string())?;
     let identity = voters.join("\n").into_bytes();
@@ -231,6 +232,13 @@ pub(crate) fn open(
             .is_some()
         {
             return Err("write log has entries without its identity record".into());
+        }
+        if voters.len() > 1 && !bootstrap {
+            return Err(
+                "the write log is empty: a voter of a group only creates one on the group's first start \
+                 (raft.bootstrap); a replaced disk needs a membership change (B-67)"
+                    .into(),
+            );
         }
         let mut snapshot = Snapshot::default();
         snapshot.mut_metadata().set_conf_state(conf(count));
@@ -275,7 +283,7 @@ pub(crate) fn open(
     }
     let hard = match engine.get(HARD).map_err(|e| e.to_string())? {
         Some(bytes) => HardState::parse_from_bytes(&bytes).map_err(|e| e.to_string())?,
-        None => HardState::default(),
+        None => return Err("write log has its identity but no hard state".into()),
     };
     let snapshot = match engine.get(SNAPSHOT).map_err(|e| e.to_string())? {
         Some(bytes) => Snapshot::parse_from_bytes(&bytes).map_err(|e| e.to_string())?,
@@ -292,12 +300,19 @@ pub(crate) fn open(
     };
     let point = cut.as_ref().map_or((0, 0), |cut| (cut.index, cut.term));
     let mut entries = Vec::new();
+    let mut written = Vec::new();
     for item in engine
         .scan(&KeyRange::prefix(ENTRY.to_vec()))
         .map_err(|e| e.to_string())?
     {
         let (_, bytes) = item.map_err(|e| e.to_string())?;
-        entries.push(Entry::parse_from_bytes(&bytes).map_err(|e| e.to_string())?);
+        let entry = Entry::parse_from_bytes(&bytes).map_err(|e| e.to_string())?;
+        written.push((entry.index, entry.term));
+        // A crash between saving a truncation record and deleting what it covers leaves those entries; the next
+        // persist deletes them.
+        if entry.index > point.0 {
+            entries.push(entry);
+        }
     }
     let saved = Saved {
         disk: Log {
@@ -305,7 +320,7 @@ pub(crate) fn open(
             // Nothing is applied after a restart: the leader rebuilds from the cutoff.
             applied: point,
             truncated: point,
-            written: entries.iter().map(|e| (e.index, e.term)).collect(),
+            written,
             written_snapshot: (snapshot.get_metadata().index, snapshot.get_metadata().term),
             cut,
         },
@@ -565,12 +580,12 @@ impl pb::writer_raft_server::WriterRaft for Service {
     ) -> Result<Response<pb::WriterAck>, Status> {
         #[cfg(not(madsim))]
         let caller =
-            Some(Caller::of(&request).ok_or_else(|| {
+            Some(Caller::of(&request).cloned().ok_or_else(|| {
                 Status::unauthenticated("write Raft traffic requires mutual TLS")
             })?);
         #[cfg(madsim)]
-        let caller = Caller::of(&request);
-        if let Some(caller) = caller {
+        let caller = Caller::of(&request).cloned();
+        if let Some(caller) = &caller {
             caller.require(&["api"], None)?;
         }
         let packet = request.into_inner();
@@ -594,6 +609,15 @@ impl pb::writer_raft_server::WriterRaft for Service {
             return Err(Status::permission_denied(
                 "Raft packet is not between configured voters",
             ));
+        }
+        // The certificate must name the voter the packet claims to come from.
+        if let Some(caller) = &caller {
+            let host = crate::transport::host_of(&self.voters[message.from as usize - 1]);
+            if !caller.hosts.iter().any(|name| name == host) {
+                return Err(Status::permission_denied(
+                    "Raft packet sender is not the voter it claims to be",
+                ));
+            }
         }
         let (tx, rx) = oneshot::channel();
         self.input

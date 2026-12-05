@@ -54,6 +54,7 @@ fn config(ip: &str, ack: Ack) -> ApiConfig {
         raft: RaftConfig {
             voters: VOTERS.iter().map(|ip| format!("{ip}:7000")).collect(),
             writes: VOTERS.iter().map(|ip| format!("{ip}:7002")).collect(),
+            bootstrap: true,
             settings: Settings {
                 ack,
                 // Long enough that the isolated leader holds unpublished writes.
@@ -194,15 +195,23 @@ async fn scenario(ack: Ack) -> Vec<String> {
                 let key = format!("w{i}");
                 acked.insert(key.clone(), commit(&all, &key, "v").await);
             }
-            // Isolate the leader with writes it applied but the store has not published.
+            // Isolate the leader from the other voters, both ways, with writes it applied but the store has not
+            // published. Clients still reach it, and it cannot commit without a majority.
+            let started = bedrock_lib::monotonic_now();
             let old = nodes[first].id();
-            NetSim::current().clog_node(old);
+            let peers: Vec<_> = (0..VOTERS.len())
+                .filter(|i| *i != first)
+                .map(|i| nodes[i].id())
+                .collect();
+            for peer in &peers {
+                NetSim::current().clog_link(old, *peer);
+                NetSim::current().clog_link(*peer, old);
+            }
             let isolated = vec![all[first].clone()];
             assert!(
                 put(&isolated, "stale", "never").await.is_err(),
                 "an isolated leader committed a write"
             );
-            let started = bedrock_lib::monotonic_now();
             let others: Vec<String> = all
                 .iter()
                 .enumerate()
@@ -220,7 +229,10 @@ async fn scenario(ack: Ack) -> Vec<String> {
                 acked.insert(key.clone(), commit(&others, &key, "v").await);
             }
             // The old leader rejoins as a follower; then the new leader dies and restarts.
-            NetSim::current().unclog_node(old);
+            for peer in &peers {
+                NetSim::current().unclog_link(old, *peer);
+                NetSim::current().unclog_link(*peer, old);
+            }
             Handle::current().kill(nodes[second].id());
             let third = wait_for_leader(Some(second)).await;
             trace.push(format!("leader {third}"));

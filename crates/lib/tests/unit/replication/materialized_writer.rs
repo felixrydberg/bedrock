@@ -214,6 +214,15 @@ async fn event_and_retry_retention_windows_are_independent_and_survive_crash() {
         )
         .await
         .unwrap();
+        // Cleanup runs at the namespace's latest commit time, so a conflicting write at `later` brings it there.
+        let conflict = Write {
+            expected: Some(9),
+            ..write(Some("x"), None)
+        };
+        assert_eq!(
+            writer.commit(conflict).await,
+            Err(CommitError::Conflict { head: 1 })
+        );
         writer.cleanup("kv", "one").await.unwrap();
         let view = writer.bootstrap("kv", "one").await.unwrap();
         assert_eq!(view.pruned_through, expected_pruned);
@@ -849,6 +858,7 @@ fn group(log: Arc<dyn crate::storage::StorageEngine>, settings: Settings) -> Gro
         writes: Vec::new(),
         engine: log,
         peers: None,
+        bootstrap: false,
         settings,
     }
 }
@@ -894,7 +904,16 @@ async fn a_replayed_retry_keeps_its_original_revision_after_cleanup() {
     })
     .await
     .unwrap();
+    // Cleanup runs at the namespace's latest commit time: a conflict at 1_200 brings it there.
     NOW.store(1_200, Ordering::SeqCst);
+    let conflict = Write {
+        expected: Some(9),
+        ..write(Some("x"), None)
+    };
+    assert_eq!(
+        writer.commit(conflict).await,
+        Err(CommitError::Conflict { head: 1 })
+    );
     writer.cleanup("kv", "one").await.unwrap();
     assert!(
         writer
@@ -905,7 +924,7 @@ async fn a_replayed_retry_keeps_its_original_revision_after_cleanup() {
             .is_empty()
     );
     factory.crash().unwrap();
-    drop(writer);
+    super::tests::crash(writer);
 
     let restarted = start().await.unwrap();
     assert_eq!(restarted.bootstrap("kv", "one").await.unwrap().sequence, 1);

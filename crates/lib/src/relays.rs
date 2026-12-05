@@ -1700,6 +1700,9 @@ impl Hub {
                     _=recheck.as_mut(), if local_recovery=>recheck.as_mut().reset(crate::monotonic_now()+PROGRESS),
                 }
             } else if let Some(writer) = &self.0.writer {
+                if !writer.serving() {
+                    return Err(not_leader());
+                }
                 let head = writer.log().head(&key.0.0, &key.0.1);
                 tokio::select! {biased;
                     _=changes.wait_until(|v|*v!=local_version)=>{},

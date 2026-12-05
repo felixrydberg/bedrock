@@ -73,9 +73,12 @@ TLC 2.19 (tools jar v1.8.0), Java 24, `-Xmx4g`.
 
 ## Limits
 
-The model starts from empty databases. In the code, a voter that creates its log over existing databases starts it
-after the highest Raft position any of them represents, as if truncated there; in quorum mode, losing every voter's log
-at once loses what was committed but not yet persisted (the issue's known limit). No fairness or liveness is checked. The model does not prove raft-rs's voting, SlateDB's fencing implementation or
+The model starts from empty databases and never loses a fsynced log. In the code, a voter of a group creates an empty
+log only on the group's first start (`raft.bootstrap`): a replaced disk refuses to start rather than vote again or
+lead without the committed entries it lost, and rejoining one needs a membership change (B-67). A group of one creates
+its log over existing databases after the highest Raft position any of them represents, as if truncated there; in
+durable mode that loses nothing, and in quorum mode a lost log loses what was committed but not yet persisted (the
+issue's known limit). No fairness or liveness is checked. The model does not prove raft-rs's voting, SlateDB's fencing implementation or
 checkpoint internals, retry expiry (`materialized.tla` checks it), multi-key values, bulk atomicity (also
 `materialized.tla`), relay streams, or membership changes (B-67). Restoring a namespace from its checkpoint is not
 automated: the live database always covers its checkpoint, and the checkpoint is what keeps a truncated prefix

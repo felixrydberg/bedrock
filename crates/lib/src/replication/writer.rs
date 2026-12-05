@@ -176,6 +176,9 @@ pub struct Group {
     pub engine: Arc<dyn StorageEngine>,
     /// Raft traffic to the other voters; `None` for a single voter.
     pub peers: Option<Arc<Peers>>,
+    /// This is the group's first start, so an empty log may be created. A voter of a larger group refuses to create one
+    /// otherwise: a replaced disk would vote again in terms it already voted in.
+    pub bootstrap: bool,
     pub settings: Settings,
 }
 
@@ -352,7 +355,8 @@ struct Leader {
     namespaces: Mutex<BTreeMap<(String, String), Arc<Namespace>>>,
     tail_entries: AtomicUsize,
     tail_bytes: AtomicUsize,
-    truncating: AtomicBool,
+    /// The applied index when a truncation started, 0 when none is under way.
+    truncating: AtomicU64,
     /// Serializes opening databases: a second open would fence the first.
     loading: tokio::sync::Mutex<()>,
     /// The truncation records this leadership applied, newest last; older checkpoints are released.
@@ -386,6 +390,8 @@ struct State {
     durable: u64,
     durable_index: u64,
     tail: VecDeque<Tailed>,
+    /// The latest commit time applied, retries and conflicts included. Every later entry is applied at or after it.
+    stamped: u64,
     /// Answers held until `durable` reaches their revision (durable mode).
     waiting: Vec<(u64, Reply, Result<u64, CommitError>)>,
     fenced: bool,
@@ -409,6 +415,7 @@ impl Writer {
             writes: Vec::new(),
             engine: Arc::new(crate::storage::memory::MemoryEngine::new("raft")),
             peers: None,
+            bootstrap: false,
             settings: Settings::default(),
         };
         Self::start(clock, persistence, group).await
@@ -448,7 +455,7 @@ impl Writer {
                 }
             }
         }
-        let saved = quorum::open(&*group.engine, &group.voters, base)
+        let saved = quorum::open(&*group.engine, &group.voters, base, group.bootstrap)
             .map_err(|detail| unavailable(&detail))?;
         let truncated = saved.disk.position().0;
         let (events, receiver) = mpsc::unbounded_channel();
@@ -573,6 +580,11 @@ impl Writer {
             .collect()
     }
 
+    /// The Raft layer's own view of leadership, updated outside the ordered apply queue.
+    fn leads(&self) -> bool {
+        self.status.read().unwrap().leader == self.service.id
+    }
+
     fn current(&self) -> Option<Arc<Leader>> {
         self.leader
             .read()
@@ -674,7 +686,7 @@ impl Writer {
                         && !self.closed.load(Ordering::SeqCst)
                         && !self.lead(term, handed).await
                         && self.service.voters.len() > 1
-                        && events.is_empty()
+                        && self.leads()
                     {
                         tokio::time::sleep(backoff).await;
                         backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -683,6 +695,12 @@ impl Writer {
             }
         }
         self.step_down().await;
+        // The Raft actor stopped: a start still waiting for leadership gives up.
+        self.failed
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| unavailable("write log stopped"));
+        self.started.update(|v| *v += 1);
     }
 
     /// Rebuilds every namespace from its database and replays the log through `handed`. False if a database failed.
@@ -701,7 +719,7 @@ impl Writer {
             namespaces: Mutex::default(),
             tail_entries: AtomicUsize::new(0),
             tail_bytes: AtomicUsize::new(0),
-            truncating: AtomicBool::new(false),
+            truncating: AtomicU64::new(0),
             loading: tokio::sync::Mutex::new(()),
             records: Mutex::default(),
         });
@@ -810,6 +828,12 @@ impl Writer {
             ns.discard(self, &source, error).await;
         }
         let view = view?;
+        // A failed flush can leave a buffered batch in the handle; in durable mode nothing past `durable` is visible.
+        if self.settings.ack == Ack::Durable && view.sequence > ns.state.lock().unwrap().durable {
+            ns.discard(self, &source, &unavailable("buffered state"))
+                .await;
+            return Err(unavailable("the namespace has unpersisted writes; retry"));
+        }
         let now = crate::monotonic_now();
         let lease = Arc::new(RecoveryLease {
             dataset: dataset.into(),
@@ -867,22 +891,28 @@ impl Writer {
         validate_scope(dataset, namespace)?;
         let leader = self.serving_leader()?;
         let ns = leader.namespace(self, dataset, namespace).await?;
-        let (skip, committed_at) = {
-            let state = ns.state.lock().unwrap();
-            // Unpersisted entries were decided against retry records cleanup might remove, and a replay decides them
-            // again: they reach the store first.
-            (state.fenced || !state.tail.is_empty(), state.committed_at)
+        // Unpersisted entries were decided against retry records cleanup might remove, and a replay decides them again:
+        // they reach the store first. Cleanup's time is the namespace's latest applied commit time, which every later
+        // entry is applied at or after, so a record that answers a later retry is still live then and is kept.
+        let now = loop {
+            let (fenced, empty, stamped) = {
+                let state = ns.state.lock().unwrap();
+                (state.fenced, state.tail.is_empty(), state.stamped)
+            };
+            if fenced {
+                return Ok(());
+            }
+            if empty {
+                break (self.clock)().min(stamped);
+            }
+            leader.persist_batch(self, &ns).await?;
         };
-        if skip {
-            return Ok(());
-        }
         let source = ns.source(self, &leader).await?;
         let _slot = self
             .slots
             .acquire()
             .await
             .map_err(|_| unavailable("persistence closed"))?;
-        let now = (self.clock)().max(committed_at);
         let through = {
             let mut recovery = ns.recovery.lock().unwrap();
             recovery.retain(|lease| lease.upgrade().is_some_and(|l| l.valid()));
@@ -1128,6 +1158,7 @@ impl Leader {
                 represented: index,
                 durable: progress.sequence,
                 durable_index: index,
+                stamped: progress.committed_at,
                 ..State::default()
             }),
             source: tokio::sync::Mutex::new(Some(source)),
@@ -1155,7 +1186,8 @@ impl Leader {
         loop {
             match self.load(writer, dataset, namespace).await {
                 Ok(ns) => return Ok(ns),
-                Err(error) if self.stopped.get() => return Err(error),
+                // Role loss reaches the Raft status at once, while the apply queue is held here.
+                Err(error) if self.stopped.get() || !writer.leads() => return Err(error),
                 Err(error) => {
                     tracing::warn!(%error, dataset, namespace, "loading a namespace for the write leader");
                     tokio::time::sleep(backoff).await;
@@ -1165,8 +1197,19 @@ impl Leader {
         }
     }
 
-    /// Applies one committed entry, in log order (`Apply` in raft_writer.tla).
+    /// Applies one committed entry, in log order (`Apply` in raft_writer.tla). It counts as applied only once handled,
+    /// tail included, so a truncation never cuts past an entry still on its way to a tail.
     async fn apply(
+        self: &Arc<Self>,
+        writer: &Arc<Writer>,
+        entry: &raft::eraftpb::Entry,
+        reply: Option<Reply>,
+    ) {
+        self.apply_entry(writer, entry, reply).await;
+        self.applied.store(entry.index, Ordering::SeqCst);
+    }
+
+    async fn apply_entry(
         self: &Arc<Self>,
         writer: &Arc<Writer>,
         entry: &raft::eraftpb::Entry,
@@ -1177,8 +1220,8 @@ impl Leader {
                 let _ = reply.send(result);
             }
         };
-        self.applied.store(entry.index, Ordering::SeqCst);
-        if entry.term == self.term {
+        // A fenced leadership stays stale for its term.
+        if entry.term == self.term && !self.fenced.load(Ordering::SeqCst) {
             self.ready.store(true, Ordering::SeqCst);
         }
         if entry.data.is_empty() {
@@ -1228,7 +1271,8 @@ impl Leader {
             );
         }
         state.represented = entry.index;
-        let at = proposal.at.max(state.committed_at);
+        let at = proposal.at.max(state.committed_at).max(state.stamped);
+        state.stamped = at;
         state.retries.expire(at);
         let key = (!proposal.idempotency_key.is_empty()).then_some(proposal.idempotency_key);
         let mut changed = false;
@@ -1339,7 +1383,7 @@ impl Leader {
 
     /// A committed truncation record: release the checkpoints of records two behind it.
     fn truncated(self: &Arc<Self>, writer: &Arc<Writer>, cut: pb::Truncation) {
-        self.truncating.store(false, Ordering::SeqCst);
+        self.truncating.store(0, Ordering::SeqCst);
         let released = {
             let mut records = self.records.lock().unwrap();
             if records.back().is_some_and(|last| last.index >= cut.index) {
@@ -1523,8 +1567,11 @@ impl Leader {
     fn maybe_truncate(self: &Arc<Self>, writer: &Arc<Writer>) {
         let truncated = writer.store.0.read().unwrap().disk.truncated().0;
         let applied = self.applied.load(Ordering::SeqCst);
-        if applied.saturating_sub(truncated) < writer.settings.truncate_entries
-            || self.truncating.swap(true, Ordering::SeqCst)
+        let window = writer.settings.truncate_entries;
+        // A record that never committed (the proposal was dropped) is retried a window later.
+        let started = self.truncating.load(Ordering::SeqCst);
+        if applied.saturating_sub(truncated) < window
+            || (started != 0 && applied < started.saturating_add(window))
         {
             return;
         }
@@ -1532,14 +1579,14 @@ impl Leader {
             .oldest_unpersisted()
             .map_or(applied, |oldest| oldest - 1);
         if cut <= truncated {
-            self.truncating.store(false, Ordering::SeqCst);
             return;
         }
+        self.truncating.store(applied.max(1), Ordering::SeqCst);
         let (leader, writer) = (self.clone(), writer.clone());
         tokio::spawn(async move {
             if let Err(error) = leader.truncate(&writer, truncated, cut).await {
                 tracing::warn!(%error, cut, "truncating the write log");
-                leader.truncating.store(false, Ordering::SeqCst);
+                leader.truncating.store(0, Ordering::SeqCst);
             }
         });
     }

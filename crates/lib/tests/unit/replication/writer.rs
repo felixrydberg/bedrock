@@ -176,11 +176,23 @@ pub(super) async fn start_on(
             writes: Vec::new(),
             engine: log,
             peers: None,
+            bootstrap: false,
             settings,
         },
     )
     .await
     .unwrap()
+}
+
+/// Stops `writer` as a crash would: its tasks end and nothing it buffered is flushed. The storage stays as it is.
+pub(super) fn crash(writer: Arc<Writer>) {
+    writer.closed.store(true, Ordering::SeqCst);
+    if let Some(leader) = writer.leader.write().unwrap().take() {
+        leader.stopped.update(|stopped| *stopped = true);
+    }
+    for task in writer.tasks.lock().unwrap().drain(..) {
+        task.abort();
+    }
 }
 
 fn set(namespace: &str, key: &str, value: &str, idempotency_key: Option<&str>) -> Write {
@@ -265,7 +277,7 @@ async fn acknowledged_writes_and_keys_survive_a_restart() {
     writer.commit(set("a", "y", "2", None)).await.unwrap();
     let before = events(&writer, "a").await;
     store.inner.crash().unwrap();
-    drop(writer);
+    crash(writer);
 
     let writer = open(store).await;
     assert_eq!(events(&writer, "a").await, before);
@@ -670,7 +682,7 @@ async fn a_write_acknowledged_before_publication_survives_a_crash() {
     factory.controls.entered.notified().await;
     // The leader dies with the flush in flight: S3 holds revision 1 only.
     factory.inner.crash().unwrap();
-    drop(writer);
+    crash(writer);
 
     let restarted = start_on(factory.clone(), quorum(), log.clone()).await;
     assert_eq!(sequences(&events(&restarted, "a").await), [1, 2]);
@@ -693,7 +705,7 @@ async fn a_write_acknowledged_before_publication_survives_a_crash() {
 
     // A replay over a database that already has everything applies nothing twice.
     factory.inner.crash().unwrap();
-    drop(restarted);
+    crash(restarted);
     let again = start_on(factory, quorum(), log).await;
     assert_eq!(sequences(&events(&again, "a").await), [1, 2, 3]);
     assert_eq!(again.commit(set("a", "z", "4", None)).await, Ok(4));
@@ -718,25 +730,30 @@ async fn truncation_checkpoints_an_idle_namespace_and_keeps_it_recoverable() {
             Ok(i)
         );
     }
-    until("truncated", || writer.positions().truncated > 1).await;
     // The first record covers the idle namespace; a later one need not, as nothing touched it since.
-    let idle = writer
-        .current()
-        .unwrap()
-        .records
-        .lock()
-        .unwrap()
-        .iter()
-        .flat_map(|record| record.checkpoints.clone())
-        .find(|checkpoint| checkpoint.namespace == "idle")
-        .expect("a truncation record covers the idle namespace");
+    let covering = || {
+        writer
+            .current()
+            .unwrap()
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|record| record.checkpoints.clone())
+            .find(|checkpoint| checkpoint.namespace == "idle")
+    };
+    until("a truncation record covers the idle namespace", || {
+        covering().is_some()
+    })
+    .await;
+    let idle = covering().unwrap();
     let position = checkpoint_position(&factory, "kv", "idle", &idle.id)
         .await
         .unwrap()
         .unwrap();
     assert!(position.index >= idle.index && idle.index >= 2);
     factory.inner.crash().unwrap();
-    drop(writer);
+    crash(writer);
 
     let restarted = start_on(factory, settings, log).await;
     let view = restarted.bootstrap("kv", "idle").await.unwrap();
