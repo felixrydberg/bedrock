@@ -419,6 +419,8 @@ async fn scenario(multicell: bool) -> Vec<String> {
             node: node("gw", GATEWAY),
             relays: addresses(&RELAYS),
             internal_limit: bedrock_gateway::INTERNAL_LIMIT,
+            public_listen: format!("{GATEWAY}:7080").parse().unwrap(),
+            public_limit: bedrock_gateway::PUBLIC_LIMIT,
             actor_cache: bedrock_gateway::actors::CACHE,
             sockets: Default::default(),
         })

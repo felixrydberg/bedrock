@@ -269,6 +269,32 @@ certificate's cell (bugs `unchecked`, which accepts any announced cell, and `sti
 `unattributed`, which keeps any reply). `Relay.Cells` reads sessions only and, like `Tick`, never advances
 applied state, so `relays.tla` is unchanged.
 
+## Freshness request (#140 / B-57b)
+
+Decision 15's fail-closed bound. A cell Gateway follows `auth/keys` and every 5 seconds sends `Fresh` on its relay
+session, asking how current the writer's head of that namespace is. Only the fixed namespaces of a pushed dataset can
+be asked about, which bounds what a relay keeps. The writer answers from its live head with age 0. A relay never
+answers from its own head, which cannot reveal a stopped parent: it reuses an answer it got less than 5 seconds ago,
+adding the time it held it, or else the newest ask of each subscriber waits and the relay sends one ask upward (another
+only after 5 seconds, in case the first was lost). Every ask carries an id the answer echoes, and an asker adds the time
+since it sent that ask to the answer's age, so each tier counts both what it held and its round trip, and no clocks are
+compared. A new upstream session asks again for everything waiting; answers to the old session's asks are dropped.
+
+A leaf keeps each answer as a proof: the writer's head, and the earliest time it can have been read. It is fresh while
+some proof is younger than 30 seconds and it has applied that proof's head (`Proven::fresh`). A relay cut off from its
+parent, or any lost or delayed message, can only let proofs age out, so the Gateway reports `gateway_fresh` 0 and
+`Gateway::fresh` fails closed. Asks and answers never touch applied state, like `Tick`. The steady-state age is at most
+the 5-second poll plus 5 seconds of reuse per tier plus round trips, well under the bound.
+
+`freshness.tla` checks this with two relays between the writer and the Gateway, in relative time: every timestamp is an
+age that `Tick` advances, capped at `Bound`, so behaviors run for ever in a finite state space. `FailClosed`: a
+Gateway that accepts holds every write committed `Bound` ticks ago. Its bugs: `own-head` (a relay answers from its own
+copy), `no-age` (reuse without the held time), `no-rtt` (no round trip added), `no-id` (the round trip measured from
+the newest ask, not the one answered) and `head-only` (accepting without having applied the head). The reachability
+check `NeverFreshAfterWrite` shows the Gateway can be fresh. `relays.tla` is unchanged: freshness advances no applied
+state. Not built yet: decision 15's move to a sibling relay when the writer's head moves while the Gateway's stream does
+not; until then a Gateway whose relay is cut off fails closed until the relay reconnects upward.
+
 ## Introspection and metrics (#17 / B-18b)
 
 `bedrock-relay` serves read-only JSON on its admin listener at `/introspect/{view}`. Every list view is

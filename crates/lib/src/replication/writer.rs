@@ -29,8 +29,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::log::{MemoryLog, Watched};
 use super::materialized::{
-    Committed, Materialized, Persisted, RaftPosition, Retention, Retries, RetryRecord, Snapshot,
-    View, checkpoint_position, represented, validate_scope,
+    Committed, Materialized, Persisted, RaftPosition, Reader, Retention, Retries, RetryRecord,
+    Snapshot, View, checkpoint_position, represented, validate_scope,
 };
 use super::quorum::{self, Command, Event as RaftEvent, Reply};
 use super::raft::{Input, Machine, Store};
@@ -585,6 +585,51 @@ impl Writer {
                 })
             })
             .collect()
+    }
+
+    /// Returns a freshness head only while this leader still owns the namespace in storage (#140 / B-57b). Ownership is
+    /// checked by a read through the open handle. A namespace this leader has not loaded, or one busy persisting,
+    /// proves nothing this time. A failed handle is discarded and reopened by the next ask; before reopening, a
+    /// read-only look finds another writer's commits, so this leader fences itself without displacing that writer.
+    pub(crate) async fn fresh_head(
+        self: &Arc<Self>,
+        dataset: &str,
+        namespace: &str,
+    ) -> Option<u64> {
+        let leader = self.serving_leader().ok()?;
+        let ns = leader
+            .namespaces
+            .lock()
+            .unwrap()
+            .get(&(dataset.to_owned(), namespace.to_owned()))
+            .cloned()?;
+        if ns.state.lock().unwrap().fenced {
+            return None;
+        }
+        let open = ns.source.try_lock().ok()?.clone();
+        let Some(source) = open else {
+            if let Some(reader) =
+                Reader::open(self.persistence.factory.as_ref(), dataset, namespace)
+                    .await
+                    .ok()?
+            {
+                let position = reader.position().await;
+                let _ = reader.close().await;
+                let mut state = ns.state.lock().unwrap();
+                if position.ok()?.sequence > state.head {
+                    state.fenced = true;
+                    return None;
+                }
+            }
+            // A reopen reads the store, which checks ownership.
+            ns.source(self, &leader).await.ok()?;
+            return Some(leader.log.head(dataset, namespace).get());
+        };
+        if let Err(error) = source.owned().await {
+            ns.discard(self, &source, &error).await;
+            return None;
+        }
+        Some(leader.log.head(dataset, namespace).get())
     }
 
     /// The Raft layer's own view of leadership, updated outside the ordered apply queue.

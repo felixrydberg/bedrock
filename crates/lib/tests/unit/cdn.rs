@@ -347,7 +347,7 @@ async fn the_write_api_client_posts_one_bulk_and_maps_rejections() {
     let app = axum::Router::new().route("/v1/cdn/deployments", post(answer));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
-    tokio::spawn(crate::http::serve(listener, app, None));
+    tokio::spawn(crate::http::serve(listener, app, None, None));
     let api = WriteApi {
         addresses: vec![address],
         token: "t".into(),

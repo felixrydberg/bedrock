@@ -97,7 +97,7 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
     let writes = TcpListener::bind(config.write_listen)
         .await
         .map_err(|e| ConfigError(format!("write_listen {}: {e}", config.write_listen)))?;
-    let writes = tokio::spawn(bedrock_lib::http::serve(writes, app, tls.clone()));
+    let writes = tokio::spawn(bedrock_lib::http::serve(writes, app, tls.clone(), None));
     let router = transport::server(tls.as_ref())
         .add_service(
             bedrock_lib::replication::pb::relay_server::RelayServer::new(

@@ -53,21 +53,44 @@ async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) 
     next.run(request).await
 }
 
-/// Serves `app` over HTTP/1 through hyper, over TLS when `tls` is set.
-pub async fn serve(listener: TcpListener, app: Router, tls: Option<Arc<Tls>>) {
+/// At most `permits` open connections, each closed after `lifetime` so idle ones cannot hold them; one more is closed
+/// at once and counted in `refused`.
+pub struct Limit {
+    pub permits: Arc<tokio::sync::Semaphore>,
+    pub lifetime: std::time::Duration,
+    pub refused: prometheus_client::metrics::counter::Counter,
+}
+
+/// Serves `app` over HTTP/1 through hyper, over TLS when `tls` is set, within `limit` when set.
+pub async fn serve(
+    listener: TcpListener,
+    app: Router,
+    tls: Option<Arc<Tls>>,
+    limit: Option<Limit>,
+) {
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                let service = TowerToHyperService::new(app.clone());
-                let Some(tls) = tls.clone() else {
-                    tokio::spawn(
-                        http1::Builder::new()
-                            .serve_connection(TokioIo::new(stream), service)
-                            .with_upgrades(),
-                    );
-                    continue;
+                let permit = match &limit {
+                    None => None,
+                    Some(limit) => match limit.permits.clone().try_acquire_owned() {
+                        Ok(permit) => Some((permit, limit.lifetime)),
+                        Err(_) => {
+                            limit.refused.inc();
+                            continue;
+                        }
+                    },
                 };
-                tokio::spawn(async move {
+                let service = TowerToHyperService::new(app.clone());
+                let tls = tls.clone();
+                let connection = async move {
+                    let Some(tls) = tls else {
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), service)
+                            .with_upgrades()
+                            .await;
+                        return;
+                    };
                     match tls.accept_optional(stream).await {
                         Ok(stream) => {
                             let _ = http1::Builder::new()
@@ -76,6 +99,15 @@ pub async fn serve(listener: TcpListener, app: Router, tls: Option<Arc<Tls>>) {
                                 .await;
                         }
                         Err(error) => tracing::debug!(%error, "http tls handshake rejected"),
+                    }
+                };
+                tokio::spawn(async move {
+                    match permit {
+                        // The permit is held until the connection ends or its lifetime runs out.
+                        Some((_permit, lifetime)) => {
+                            let _ = tokio::time::timeout(lifetime, connection).await;
+                        }
+                        None => connection.await,
                     }
                 });
             }
@@ -144,3 +176,7 @@ pub async fn send_first(
     }
     last
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/http.rs"]
+mod tests;
