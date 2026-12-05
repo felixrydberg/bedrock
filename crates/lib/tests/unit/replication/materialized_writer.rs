@@ -514,6 +514,142 @@ async fn a_handle_closed_by_a_failed_flush_is_reopened() {
     assert_eq!(writer.log().head("kv", "one").get(), 3);
 }
 
+/// A store whose handles break on a read while `failing` is set, and stay broken until reopened.
+fn flaky_reads(failing: &Arc<AtomicBool>) -> Arc<SimFactory> {
+    let failing = failing.clone();
+    let broken = Arc::new(AtomicBool::new(false));
+    Arc::new(SimFactory::new(Arc::new(move |access| {
+        if access == StoreAccess::Open {
+            broken.store(false, Ordering::SeqCst);
+            return None;
+        }
+        if access == StoreAccess::Read && failing.load(Ordering::SeqCst) {
+            broken.store(true, Ordering::SeqCst);
+        }
+        broken
+            .load(Ordering::SeqCst)
+            .then_some(StoreFault::Unavailable)
+    })))
+}
+
+/// A freshness read that closes the handle discards it, so the next ask reopens the namespace instead of failing until
+/// a commit happens to reopen it (#140 / B-57b).
+#[tokio::test]
+async fn a_handle_closed_by_a_failed_freshness_read_is_reopened() {
+    let failing = Arc::new(AtomicBool::new(false));
+    let store = flaky_reads(&failing);
+    let writer = Writer::open(
+        early,
+        config(store, Retention::default(), PersistenceMetrics::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(writer.commit(write(Some("first"), None)).await, Ok(1));
+    assert_eq!(writer.fresh_head("kv", "one").await, Some(1));
+    failing.store(true, Ordering::SeqCst);
+    assert_eq!(writer.fresh_head("kv", "one").await, None);
+    failing.store(false, Ordering::SeqCst);
+    assert_eq!(writer.fresh_head("kv", "one").await, Some(1));
+    assert_eq!(writer.fresh_head("kv", "unheld").await, None);
+    // A held namespace with no writes yet recovers the same way.
+    writer.bootstrap("kv", "empty").await.unwrap();
+    assert_eq!(writer.fresh_head("kv", "empty").await, Some(0));
+    failing.store(true, Ordering::SeqCst);
+    assert_eq!(writer.fresh_head("kv", "empty").await, None);
+    failing.store(false, Ordering::SeqCst);
+    assert_eq!(writer.fresh_head("kv", "empty").await, Some(0));
+}
+
+/// A writer that held a namespace empty, lost its handle, and reopens it on a freshness ask after another writer
+/// committed there fences itself instead of proving the other writer's head (#140 / B-57b).
+#[tokio::test]
+async fn a_writer_that_held_a_namespace_empty_fences_itself_on_reopen() {
+    let failing = Arc::new(AtomicBool::new(false));
+    let store = flaky_reads(&failing);
+    let open = || {
+        Writer::open(
+            early,
+            config(
+                store.clone(),
+                Retention::default(),
+                PersistenceMetrics::default(),
+            ),
+        )
+    };
+    let stale = open().await.unwrap();
+    stale.bootstrap("kv", "one").await.unwrap();
+    failing.store(true, Ordering::SeqCst);
+    assert_eq!(stale.fresh_head("kv", "one").await, None);
+    failing.store(false, Ordering::SeqCst);
+    let current = open().await.unwrap();
+    assert_eq!(current.commit(write(Some("current"), None)).await, Ok(1));
+    assert_eq!(stale.fresh_head("kv", "one").await, None);
+    assert_eq!(
+        stale.commit(write(Some("late"), None)).await,
+        Err(CommitError::Fenced)
+    );
+    // The stale writer saw the foreign head before opening the store, so the current writer keeps it.
+    assert_eq!(current.commit(write(Some("after"), None)).await, Ok(2));
+    assert_eq!(current.fresh_head("kv", "one").await, Some(2));
+}
+
+/// Another writer's commits are found even after cleanup pruned them all: the stale writer's reopen sees the durable
+/// head past its own with nothing retained to account for it (#140 / B-57b).
+#[tokio::test]
+async fn a_writer_that_held_a_namespace_fences_itself_after_the_other_writers_commits_are_pruned() {
+    static NOW: AtomicU64 = AtomicU64::new(1_000);
+    fn now() -> u64 {
+        NOW.load(Ordering::SeqCst)
+    }
+    let failing = Arc::new(AtomicBool::new(false));
+    let store = flaky_reads(&failing);
+    let open = || {
+        Writer::open(
+            now,
+            config(
+                store.clone(),
+                Retention {
+                    event_retention_ms: 50,
+                    retry_retention_ms: 500,
+                },
+                PersistenceMetrics::default(),
+            ),
+        )
+    };
+    let stale = open().await.unwrap();
+    stale.bootstrap("kv", "one").await.unwrap();
+    failing.store(true, Ordering::SeqCst);
+    assert_eq!(stale.fresh_head("kv", "one").await, None);
+    failing.store(false, Ordering::SeqCst);
+    let current = open().await.unwrap();
+    assert_eq!(
+        current.commit(write(Some("current"), Some("r"))).await,
+        Ok(1)
+    );
+    NOW.store(1_100, Ordering::SeqCst);
+    // A retry triggers the cleanup that prunes revision 1.
+    assert_eq!(
+        current.commit(write(Some("current"), Some("r"))).await,
+        Ok(1)
+    );
+    idle(&current).await;
+    let source = current
+        .namespace("kv", "one")
+        .state
+        .lock()
+        .await
+        .source
+        .clone()
+        .unwrap();
+    assert_eq!(source.progress().await.unwrap().pruned_through, 1);
+    assert_eq!(stale.fresh_head("kv", "one").await, None);
+    assert_eq!(
+        stale.commit(write(Some("late"), None)).await,
+        Err(CommitError::Fenced)
+    );
+    assert_eq!(current.commit(write(Some("after"), None)).await, Ok(2));
+}
+
 /// Found by the simulation (#25 / B-23): a membership publisher waits for a bootstrap before it writes, so waiting for a
 /// later commit to settle a failed flush deadlocked them.
 #[tokio::test]
@@ -590,6 +726,9 @@ async fn a_stale_writer_that_finds_another_writers_commits_fences_itself() {
             ),
             "{fault:?}"
         );
+        assert_eq!(stale.fresh_head("kv", "one").await, None);
+        // The stale writer's reopen took the store, so the current one can no longer prove freshness.
+        assert_eq!(current.fresh_head("kv", "one").await, None);
         assert_eq!(
             stale.commit(write(Some("late"), None)).await,
             Err(CommitError::Fenced)
@@ -600,9 +739,12 @@ async fn a_stale_writer_that_finds_another_writers_commits_fences_itself() {
             Err(CommitError::Fenced)
         );
         let restarted = open().await.unwrap();
+        let head = commits + u64::from(held) + 1 + u64::from(fault.1 == StoreFault::Ambiguous);
+        assert_eq!(restarted.commit(write(Some("after"), None)).await, Ok(head));
         assert_eq!(
-            restarted.commit(write(Some("after"), None)).await,
-            Ok(commits + u64::from(held) + 1 + u64::from(fault.1 == StoreFault::Ambiguous))
+            restarted.fresh_head("kv", "one").await,
+            Some(head),
+            "the owner proves its head"
         );
     }
 }

@@ -91,3 +91,33 @@ async fn operations_keep_every_invariant() {
         ),
     }
 }
+
+/// #84 / B-36: the CDN end to end in two regions, through relay, holder and process kills and cache damage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the release binaries and an S3 service: scripts/crash.sh cdn"]
+async fn cdn_scenarios_pass_in_two_regions() {
+    let options = bedrock_crash::Options::from_env();
+    let (seed, dir) = (options.seed, options.dir.clone());
+    match bedrock_crash::cdn::run(options).await {
+        Ok(outcome) => println!("CRASH cdn seed={seed} {outcome:?}"),
+        Err(violation) => panic!(
+            "seed {seed} broke {violation}\nLogs: {}\nRerun: BEDROCK_CRASH_SEED={seed} scripts/crash.sh cdn",
+            dir.display()
+        ),
+    }
+}
+
+/// #61 / B-29: customer KV through real Compute, Gateway, volume and KV processes, under kills.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the release binaries and an S3 service: scripts/crash.sh kv"]
+async fn kv_serves_every_acknowledged_write_across_kills() {
+    let options = bedrock_crash::Options::from_env();
+    let (seed, dir) = (options.seed, options.dir.clone());
+    match bedrock_crash::kv::run(options).await {
+        Ok(outcome) => println!("CRASH kv seed={seed} {outcome:?}"),
+        Err(violation) => panic!(
+            "seed {seed} broke {violation}\nLogs: {}\nRerun: BEDROCK_CRASH_SEED={seed} scripts/crash.sh kv",
+            dir.display()
+        ),
+    }
+}

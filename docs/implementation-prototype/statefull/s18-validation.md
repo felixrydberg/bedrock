@@ -102,11 +102,31 @@ independently checked for success and their markers aggregated. Replay passed wi
 markers on their own lines. A temporary Git command wrapper translated this Windows-created worktree's metadata path
 for Linux Git; neither shared harness files nor Git metadata were changed.
 
-Full B-29 deployment acceptance remains blocked by [#148 / S-20b](https://github.com/felixrydberg/bedrock/issues/148)
-(sibling-cell volume tables, dependent on #103 / B-62) and
-[#124 / S-16](https://github.com/felixrydberg/bedrock/issues/124) (actor simulation/crash harness). This includes the full
-three-cell loss and real deployment crash matrix, dashboards and remote latency/compaction measurements. The user
-explicitly kept S-18 focused on the implementation and three-slot checks pending those issues.
+At the time of S-18, full B-29 deployment acceptance was blocked by
+[#148 / S-20b](https://github.com/felixrydberg/bedrock/issues/148) (sibling-cell volume tables, dependent on #103 / B-62)
+and [#124 / S-16](https://github.com/felixrydberg/bedrock/issues/124) (actor simulation/crash harness), and the user kept
+S-18 focused on the implementation and three-slot checks. Both have since landed.
+
+[#61 / B-29](https://github.com/felixrydberg/bedrock/issues/61) adds two checks:
+- **Simulation.** `tests/sim/tests/compute_binary.rs` loses a sibling slot cell of a three-cell DC and then the KV
+  holder: the KV write acknowledged before the loss reads back, and the next write takes the next revision. Seeds 1 and
+  2 replay.
+- **Real processes.** `scripts/crash.sh kv` passed for seeds 61 and 62 on 2026-12-02 with SeaweedFS as S3 (14 kills of
+  Compute, volume, KV and relay processes in each 60-second load, every kind at least once). Its latencies are loopback numbers with faults, not
+  an SLA; dashboards remain a follow-up and no remote latency is measured.
+
+The real-process run found that "a KV write in the home DC is acknowledged without an S3 call" holds only for the
+commit. A KV write reads each key's old value for its quota charge and its idempotency key's retry record; a key flushed
+to the cold tier (every second) or never written is read from S3. The user scoped the check to the commit, and made the
+write's expiry cleanup skip a scan no slot can answer, so cleanup lags rather than failing the write (`kv_actor.tla`
+already lets cleanup lag). With S3 refused, overwrites without an idempotency key of a key still in the overlay commit.
+
+It also found that a cell Gateway excluded every Compute host whose breaker was open, so a host that came back after
+a kill never received the call that would close its breaker; once the other host died, the cell answered "no healthy
+compute host" (409) until the Gateway restarted. The Gateway now treats an open breaker past its backoff as usable, so
+it takes the next call as its probe. A cell with no usable host still refuses, so a miss tries the next cell, and when
+every cell refuses the caller gets a retryable `UNAVAILABLE` (503) instead of a 409. The run passed again for seeds 61
+and 62 on 2026-12-03 after merging main.
 
 The full TLA+ configuration remains `kv_actor.cfg`: three revisions, four time units and two holders. Its initial
 two-worker, 4 GiB run was stopped at 24,061,202 distinct states with 10,318,417 queued; it did not finish. The separate

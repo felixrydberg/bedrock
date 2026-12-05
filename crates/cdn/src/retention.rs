@@ -16,6 +16,7 @@ use bedrock_lib::placement::{self, Directory};
 use bedrock_lib::reconciliation::Reconcile;
 use bedrock_lib::replication::pb::Member;
 use bedrock_lib::storage::{StorageEngine, StorageResult, l2_parts, l2_span};
+use prometheus_client::metrics::gauge::Gauge;
 
 use crate::artifact_storage::{Artifacts, Hash};
 use crate::artifact_transfer::Transfer;
@@ -43,7 +44,7 @@ fn ref_hash(key: &[u8]) -> Option<Hash> {
         .flatten()
 }
 
-/// The addresses `me` fetches `sha256` from before S3: the owners ahead of it in its range's directory order, or
+/// The members `me` fetches `sha256` from before S3: the owners ahead of it in its range's directory order, or
 /// `None` when `me` does not own the range. The first owner names none and reads S3; each later one names those ahead,
 /// so no two holders name each other and a cold artifact is read from S3 once per cell, the others joining that
 /// fetch through B-31 (which never forwards a peer's request). Views differing between holders only cost a second S3
@@ -53,13 +54,13 @@ pub fn sources(
     members: &BTreeMap<String, Member>,
     me: &str,
     sha256: &Hash,
-) -> Option<Vec<String>> {
+) -> Option<Vec<Member>> {
     let owners = placement::owners(directory, placement::content(&sha256.0));
     let at = owners.iter().position(|owner| owner.node == me)?;
     Some(
         owners[..at]
             .iter()
-            .filter_map(|owner| Some(members.get(&owner.node)?.address.clone()))
+            .filter_map(|owner| members.get(&owner.node).cloned())
             .collect(),
     )
 }
@@ -79,20 +80,22 @@ pub struct Prewarm {
     pub lane: String,
     pub artifacts: Arc<Artifacts>,
     pub transfer: Arc<Transfer>,
+    /// Set each pass to how many of the desired artifacts this node holds (#84 / B-36).
+    pub replicas: Gauge,
 }
 
 #[async_trait::async_trait]
 impl Reconcile for Prewarm {
     type Key = Hash;
     /// The owners ahead of this one.
-    type Desired = Vec<String>;
+    type Desired = Vec<Member>;
     type Actual = ();
-    type Repair = Vec<String>;
+    type Repair = Vec<Member>;
     type Error = String;
 
     // ponytail: scans every key this node holds each pass, and keeps every retained artifact until B-44 (#92) adds the
     // idle window and its read times. Track ref keys as they apply if scans grow slow.
-    async fn desired(&self) -> Result<BTreeMap<Hash, Vec<String>>, String> {
+    async fn desired(&self) -> Result<BTreeMap<Hash, Vec<Member>>, String> {
         let (members, directory) = (self.placement)()?;
         let mut desired = BTreeMap::new();
         for entry in self
@@ -110,6 +113,11 @@ impl Reconcile for Prewarm {
                 desired.insert(sha256, sources);
             }
         }
+        // An unavailable (quarantined) cache serves nothing, so it holds no replicas; `actual` reports the failure.
+        let replicas = self.artifacts.inventory().map_or(0, |held| {
+            desired.keys().filter(|hash| held.contains(hash)).count()
+        });
+        self.replicas.set(replicas as i64);
         Ok(desired)
     }
 
@@ -122,16 +130,16 @@ impl Reconcile for Prewarm {
     fn plan(
         &self,
         _: &Hash,
-        desired: Option<&Vec<String>>,
+        desired: Option<&Vec<Member>>,
         actual: Option<&()>,
-    ) -> Option<(u8, Vec<String>)> {
+    ) -> Option<(u8, Vec<Member>)> {
         match (desired, actual) {
             (Some(sources), None) => Some((0, sources.clone())),
             _ => None,
         }
     }
 
-    async fn repair(&self, sha256: &Hash, sources: &Vec<String>) -> Result<(), String> {
+    async fn repair(&self, sha256: &Hash, sources: &Vec<Member>) -> Result<(), String> {
         match self.transfer.get(&self.lane, sha256, sources).await {
             Ok(Some(_)) => Ok(()),
             // Publishing uploads before it writes ref keys (B-33), so this is retried rather than trusted.

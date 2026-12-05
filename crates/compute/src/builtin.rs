@@ -446,7 +446,14 @@ impl Kv {
         let mut changes = Vec::new();
         for (index, prefix) in [DATA, EVENT, RETRY].into_iter().enumerate() {
             let start = self.cleanup[index].clone();
-            let (page, more) = self.storage.scan(start.clone(), CLEAN_PAGE).await?;
+            let (page, more) = match self.storage.scan(start.clone(), CLEAN_PAGE).await {
+                Ok(page) => page,
+                // Cleanup may lag (kv_actor.tla). A scan no slot can answer now, as when S3 is down and the actor's
+                // rows are in the cold tier, leaves expired rows charged until a later event removes them, so the
+                // event itself still commits (#61 / B-29). The changes already collected match `meta`.
+                Err(volume::Error::Unavailable(_)) => return Ok(changes),
+                Err(error) => return Err(error.into()),
+            };
             if more && page.is_empty() {
                 return Err(Status::data_loss("volume cleanup scan made no progress").into());
             }

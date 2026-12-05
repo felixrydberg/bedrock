@@ -114,8 +114,15 @@ message RelayRequest {
     // Same node as Hello; changes only its status and unhealthy datasets.
     Member member = 7;
     RangesAck ranges = 8;
+    Fresh fresh = 9;
   }
 }
+// The freshness request of §4 decision 15 (#140 / B-57b, `docs/spec/freshness.tla`): how current the writer's head of a
+// whole namespace is. Asked with `id`, `head` and `age_ms` unset; the answer names the ask's `id` and carries the
+// writer's head and how old that head was when the answer left, in milliseconds. A relay answers only from an answer to
+// its own upward ask, never from its own head, and adds both the time it held the answer and its round trip to `age_ms`.
+// Never applied: like a tick, it advances no applied state.
+message Fresh { string dataset = 1; string namespace = 2; uint64 id = 3; uint64 head = 4; uint64 age_ms = 5; }
 message Welcome { uint32 version = 1; uint32 tier = 2; }
 message Delivery {
   string dataset = 1;
@@ -186,6 +193,7 @@ message RelayFrame {
     RelayError error = 5;
     bool tick = 6;
     Ranges ranges = 7;
+    Fresh fresh = 8;
   }
 }
 // A service's published membership namespace in the relay's cell: members and placement directories, as the cell
