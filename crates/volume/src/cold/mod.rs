@@ -401,30 +401,39 @@ impl Cold {
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|span, _| ranges.contains(span));
         for &(start, end) in &ranges {
-            // Whether the last round left slot logs unflushed; purge work left over does not count.
-            let mut caught_up = false;
+            // Whether the last round left slot logs unflushed; purge work left over does not count. Unknown while the
+            // writer waits out a fence, which keeps the lag as it was.
+            let mut caught_up = Some(false);
             for _ in 0..FLUSH_ROUNDS {
                 match self.flush(start, end).await {
-                    Ok((more, backlog)) => {
-                        caught_up = !backlog;
+                    Ok(Some((more, backlog))) => {
+                        caught_up = Some(!backlog);
                         if !more {
                             break;
                         }
                     }
+                    Ok(None) => {
+                        caught_up = None;
+                        break;
+                    }
                     Err(error) => {
                         tracing::warn!(%error, start, end, "range flush failed");
-                        caught_up = false;
+                        caught_up = Some(false);
                         break;
                     }
                 }
             }
             let mut behind = self.behind.lock().unwrap_or_else(PoisonError::into_inner);
-            if caught_up {
-                behind.remove(&(start, end));
-            } else {
-                behind
-                    .entry((start, end))
-                    .or_insert_with(bedrock_lib::monotonic_now);
+            match caught_up {
+                Some(true) => {
+                    behind.remove(&(start, end));
+                }
+                Some(false) => {
+                    behind
+                        .entry((start, end))
+                        .or_insert_with(bedrock_lib::monotonic_now);
+                }
+                None => {}
             }
         }
         self.settle().await;
@@ -665,8 +674,8 @@ impl Cold {
 
     /// Flushes one batch of range `[start, end)` into `name` and truncates what it holds. Returns whether more work
     /// waits than one batch took, and whether that includes slot logs left unflushed (#127 / S-19's flush lag), not only
-    /// purges.
-    async fn flush(&self, start: u64, end: u64) -> Result<(bool, bool), Status> {
+    /// purges; `None` while the writer waits out a fence.
+    async fn flush(&self, start: u64, end: u64) -> Result<Option<(bool, bool)>, Status> {
         let span = (start, end);
         // Only the flush loop opens writers, so no other open of the span races this one.
         let maintained = match self.writer(span) {
@@ -680,7 +689,7 @@ impl Cold {
                         .insert(span, opened.clone());
                     opened
                 }
-                None => return Ok((false, false)),
+                None => return Ok(None),
             },
         };
         let mut known_points = maintained.known.lock().await;
@@ -824,7 +833,7 @@ impl Cold {
                 .await?
                 .map_err(status)?;
         }
-        Ok((more, backlog))
+        Ok(Some((more, backlog)))
     }
 
     /// Truncates the actor's own slot here and records that its other slots owe the same, which [`Cold::settle`] asks of

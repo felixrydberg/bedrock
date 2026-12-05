@@ -2333,3 +2333,32 @@ async fn a_slot_flushed_beyond_every_database_is_flush_lag() {
     assert!(cold.lag(0, 0) >= Duration::from_secs(5));
     assert_eq!(flushed(&n.store, 0), 1);
 }
+
+/// A writer waiting out a fence keeps the flush lag it had, until a flush after the wait catches up (#127 / S-19).
+#[tokio::test(start_paused = true)]
+async fn flush_lag_is_kept_while_a_fenced_writer_waits() {
+    let bucket = Memory::default();
+    let old = node(&bucket, "n1", u64::MAX);
+    let new = node(&bucket, "n2", u64::MAX);
+    claim(&old.store, 0);
+    append(&old.store, 0, 0, vec![entry(1, &[("k", Some("1"))])], 1).unwrap();
+    old.cold.tick(&old.directory).await;
+    new.cold.tick(&new.directory).await;
+    claim(&old.store, 1);
+    append(&old.store, 1, 0, vec![entry(1, &[("k", Some("1"))])], 1).unwrap();
+    old.cold.tick(&old.directory).await;
+    tokio::time::sleep(FENCED_WAIT / 2).await;
+    old.cold.tick(&old.directory).await;
+    assert!(
+        old.cold.lag(0, 0) >= FENCED_WAIT / 2,
+        "lag kept within the wait"
+    );
+    tokio::time::sleep(FENCED_WAIT).await;
+    old.cold.tick(&old.directory).await;
+    assert_eq!(flushed(&old.store, 1), 1);
+    assert_eq!(
+        old.cold.lag(0, 0),
+        Duration::ZERO,
+        "caught up after the wait"
+    );
+}
