@@ -648,8 +648,9 @@ pub async fn ready_in(client: &Client, target: &Location, hashes: &[Hash]) -> Re
 /// How often [`wait_ready`] asks the cells not yet ready.
 const POLL: Duration = Duration::from_secs(1);
 
-/// Asks `cells` until at least `threshold` of them report `hashes` [`ready`], or `timeout` passes; returns which cells
-/// were ready, in `cells` order. Pass `cells.len()` to wait for all. A cell that fails to answer counts as not ready.
+/// Asks every cell of `cells` each round until at least `threshold` of them report `hashes` [`ready`] in that round, or
+/// `timeout` passes; returns each cell's latest answer, in `cells` order. Pass `cells.len()` to wait for all. A cell that
+/// fails to answer counts as not ready. No ask outlives `timeout`: at the deadline the answers so far are returned.
 pub async fn wait_ready(
     client: &Client,
     cells: &[Location],
@@ -660,16 +661,16 @@ pub async fn wait_ready(
     let deadline = crate::monotonic_now() + timeout;
     let mut ready = vec![false; cells.len()];
     loop {
-        for (cell, ready) in cells.iter().zip(&mut ready) {
-            if *ready {
-                continue;
-            }
-            match ready_in(client, cell, hashes).await {
-                Ok(answer) => *ready = answer,
-                Err(status) => {
-                    tracing::info!(cell = %cell.cell, %status, "readiness: cell unavailable")
-                }
-            }
+        for (i, cell) in cells.iter().enumerate() {
+            let left = deadline.saturating_duration_since(crate::monotonic_now());
+            let Ok(answer) = tokio::time::timeout(left, ready_in(client, cell, hashes)).await
+            else {
+                return ready;
+            };
+            ready[i] = answer.unwrap_or_else(|status| {
+                tracing::info!(cell = %cell.cell, %status, "readiness: cell unavailable");
+                false
+            });
         }
         if ready.iter().filter(|r| **r).count() >= threshold || crate::monotonic_now() >= deadline {
             return ready;
