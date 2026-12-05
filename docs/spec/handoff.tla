@@ -18,10 +18,14 @@ EXTENDS Naturals, FiniteSets, Sequences, TLC
 \* such a copy current once the node stops owning the range, so each assignment has a generation
 \* (the revision that gave it) and a report counts only for the generation it was copied for. A
 \* node can also lose its disk while it is down (Wipe).
+\* With Bytes (#91 / B-43, the `cdn` dataset) relay streams carry the data (ref keys), and the data names
+\* artifacts whose bytes the node fetches itself: bytes is whether it holds every one its copy names. Its
+\* relay counts it ready only once the streams are done and the node's report says it holds those bytes,
+\* so a leaving owner goes only once another owner holds the artifacts. The node keeps its bytes on disk.
 \* Bug names a deliberate bug for the check that must catch it (scripts/tlc.sh); "none" is the protocol.
-CONSTANTS Nodes, Points, Carriers, MaxRev, Faulty, Capped, MaxCuts, MaxFlips, Reported, Bug
+CONSTANTS Nodes, Points, Carriers, MaxRev, Faulty, Capped, MaxCuts, MaxFlips, Reported, Bytes, Bug
 VARIABLES pub, sick, bad, conn, quorum, starts, own, gen, rev, told, chan, follow, copy, view, rep, sent, known,
-          held, cuts, flips
+          held, bytes, cuts, flips
 \* rev: directory revision. told: what the relays last pushed a node for a point
 \* ("unknown" after its session ends). chan: pushed frames the node has not processed; `ok`
 \* records that the node's view has reached the revision the frame was derived from.
@@ -34,7 +38,8 @@ VARIABLES pub, sick, bad, conn, quorum, starts, own, gen, rev, told, chan, follo
 \* of the node's latest report (a generation, 0 for none); it lives in the node's session, and every
 \* acknowledgement replaces it. copy is then a ghost: the node's data is current, which it stops
 \* being once the directory drops the node, whatever the node believes.
-nvars == <<told, chan, follow, copy, view, rep, sent, known, held>>
+\* With Bytes, rep is 1 while the node's latest report says it holds the bytes, and 0 otherwise.
+nvars == <<told, chan, follow, copy, view, rep, sent, known, held, bytes>>
 vars == <<pub, sick, bad, conn, quorum, starts, own, gen, rev, nvars, cuts, flips>>
 Holds == {"ready", "leaving"}
 \* The range covering point h: the greatest start at or below it.
@@ -63,6 +68,7 @@ Init == /\ pub = [n \in Nodes |-> "absent"] /\ sick = [n \in Nodes |-> {}] /\ ba
         /\ copy = [n \in Nodes |-> [h \in Points |-> FALSE]]
         /\ view = [n \in Nodes |-> [h \in Points |-> [mine |-> "none", other |-> FALSE]]]
         /\ rep = [n \in Nodes |-> [h \in Points |-> 0]] /\ sent = rep /\ known = rep /\ held = rep
+        /\ bytes = [n \in Nodes |-> [h \in Points |-> FALSE]]
         /\ cuts = 0 /\ flips = 0
 
 \* A connect may follow a restart, which reads sick back from the quarantine marker: the same points, or
@@ -79,7 +85,7 @@ Disconnect(n) == /\ conn[n] /\ conn' = [conn EXCEPT ![n] = FALSE]
                  /\ rep' = [rep EXCEPT ![n] = [h \in Points |-> 0]]
                  /\ sent' = [sent EXCEPT ![n] = [h \in Points |-> 0]]
                  /\ cuts' = Count(cuts)
-                 /\ UNCHANGED <<pub, sick, bad, quorum, starts, own, gen, rev, follow, copy, view, known, held, flips>>
+                 /\ UNCHANGED <<pub, sick, bad, quorum, starts, own, gen, rev, follow, copy, view, known, held, bytes, flips>>
 \* A node that is down loses its disk and restarts holding nothing (Reported only; relay-fed
 \* datasets rebuild through relays.tla's LoseLocal).
 Wipe(n) == /\ Reported /\ ~conn[n] /\ \E h \in Points : held[n][h] # 0
@@ -87,7 +93,7 @@ Wipe(n) == /\ Reported /\ ~conn[n] /\ \E h \in Points : held[n][h] # 0
            /\ follow' = [follow EXCEPT ![n] = [h \in Points |-> FALSE]]
            /\ known' = [known EXCEPT ![n] = [h \in Points |-> 0]]
            /\ held' = [held EXCEPT ![n] = [h \in Points |-> 0]]
-           /\ UNCHANGED <<pub, sick, bad, conn, quorum, starts, own, gen, rev, told, chan, view, rep, sent, cuts, flips>>
+           /\ UNCHANGED <<pub, sick, bad, conn, quorum, starts, own, gen, rev, told, chan, view, rep, sent, bytes, cuts, flips>>
 Publish(n) == /\ quorum /\ conn[n] /\ pub[n] = "absent" /\ pub' = [pub EXCEPT ![n] = "ready"]
               /\ UNCHANGED <<sick, bad, conn, quorum, starts, own, gen, rev, nvars, cuts, flips>>
 \* After the grace period, or at once after a graceful leave.
@@ -116,11 +122,12 @@ Partition == /\ quorum' = ~quorum /\ flips' = Count(flips)
 \* The holding relay's readiness for n over points S, shared over the sibling stream: n
 \* processed every pushed frame (the last one assigned S), follows and holds S. With Reported the
 \* relay cannot see the copy and checks the node's report instead, which must name the current
-\* assignment's generation (bug "no-gen" takes any report).
+\* assignment's generation (bug "no-gen" takes any report). With Bytes it checks the streams and the
+\* report (bug "streams-only" only the streams, as before #91 / B-43).
 ReadyFor(n, S) == /\ conn[n]
                   /\ \A h \in S : /\ told[n][h] = "on" /\ chan[n][h] = <<>>
                                   /\ IF Reported THEN rep[n][h] # 0 /\ (rep[n][h] = Gen(h)[n] \/ Bug = "no-gen")
-                                     ELSE follow[n][h] /\ copy[n][h]
+                                     ELSE follow[n][h] /\ copy[n][h] /\ (Bytes /\ Bug # "streams-only" => rep[n][h] # 0)
 \* The publisher writes one range entry `o` at start p, splitting the covering range when p
 \* is new. Any plan within these rules: new owners are published ready members carrying the
 \* dataset; a populating owner becomes ready only from its relay's readiness; owners leave
@@ -153,7 +160,7 @@ Write(p, o) ==
                         IF h \in S /\ (o[m] = "none" \/ cur[m] = "none") THEN FALSE ELSE copy[m][h]]]
                ELSE copy
     /\ rev' = rev + 1
-    /\ UNCHANGED <<pub, sick, bad, conn, quorum, told, chan, follow, view, rep, sent, known, held, cuts, flips>>
+    /\ UNCHANGED <<pub, sick, bad, conn, quorum, told, chan, follow, view, rep, sent, known, held, bytes, cuts, flips>>
 
 \* The node's relay pushes, from the published directory, whether it owns h in any state, and the
 \* generation. Dropping h from the pushed set is the revoke. A relay may skip revisions: a revoke
@@ -164,12 +171,13 @@ Push(n, h) == LET on == IF Entry(h)[n] # "none" THEN "on" ELSE "off"
               /\ told' = [told EXCEPT ![n][h] = on]
               /\ sent' = [sent EXCEPT ![n][h] = g]
               /\ chan' = [chan EXCEPT ![n][h] = Append(@, [ok |-> view[n] = Current(n), on |-> on = "on", gen |-> g])]
-              /\ UNCHANGED <<pub, sick, bad, conn, quorum, starts, own, gen, rev, follow, copy, view, rep, known, held, cuts, flips>>
+              /\ UNCHANGED <<pub, sick, bad, conn, quorum, starts, own, gen, rev, follow, copy, view, rep, known, held, bytes, cuts,
+                             flips>>
 \* A faulty relay revokes h on its own, unpublished view.
 BadRevoke(n, h) == /\ Faulty /\ conn[n]
                    /\ chan' = [chan EXCEPT ![n][h] = Append(@, [ok |-> view[n] = Current(n), on |-> FALSE, gen |-> 0])]
                    /\ UNCHANGED <<pub, sick, bad, conn, quorum, starts, own, gen, rev, told, follow, copy, view, rep, sent, known,
-                                  held, cuts, flips>>
+                                  held, bytes, cuts, flips>>
 \* The node's own directory subscription catches up, past every pushed frame's revision.
 Observe(n) == /\ conn[n] /\ view[n] # Current(n)
               /\ view' = [view EXCEPT ![n] = [h \in Points |->
@@ -178,7 +186,11 @@ Observe(n) == /\ conn[n] /\ view[n] # Current(n)
               /\ chan' = [chan EXCEPT ![n] = [h \in Points |->
                      [i \in 1..Len(chan[n][h]) |-> [chan[n][h][i] EXCEPT !.ok = TRUE]]]]
               /\ UNCHANGED <<pub, sick, bad, conn, quorum, starts, own, gen, rev, told, follow, copy, rep, sent, known, held,
-                             cuts, flips>>
+                             bytes, cuts, flips>>
+\* With Bytes, what a report says: the node holds every artifact its followed copy names, and only once that
+\* copy is complete (its relay counts a report only once the streams caught up). Bug "vacuous" counts an
+\* incomplete copy, which names nothing missing, as held.
+BytesReport(n, h, f, c, b) == IF f[n][h] /\ ((c[n][h] /\ b[n][h]) \/ (Bug = "vacuous" /\ ~c[n][h])) THEN 1 ELSE 0
 \* A revoke is confirmed only once the node's view has reached the frame's revision and
 \* shows the node without h while another owner of h is ready; otherwise it is refused.
 Confirms(n, h) == view[n][h].mine = "none" /\ view[n][h].other
@@ -190,16 +202,18 @@ Receive(n, h) == LET f == Head(chan[n][h]) IN
                  /\ chan' = [chan EXCEPT ![n][h] = Tail(@)]
                  /\ IF f.on THEN /\ follow' = [follow EXCEPT ![n][h] = TRUE]
                                  /\ known' = [known EXCEPT ![n][h] = f.gen]
-                                 /\ UNCHANGED <<copy, told, held>>
+                                 /\ UNCHANGED <<copy, told, held, bytes>>
                     ELSE IF Confirms(n, h)
                          THEN /\ follow' = [follow EXCEPT ![n][h] = FALSE]
                               /\ copy' = IF Bug = "keep" THEN copy ELSE [copy EXCEPT ![n][h] = FALSE]
                               /\ held' = [held EXCEPT ![n][h] = 0]
+                              /\ bytes' = [bytes EXCEPT ![n][h] = FALSE]
                               /\ UNCHANGED <<told, known>>
                          ELSE /\ told' = [told EXCEPT ![n][h] = "unknown"]
-                              /\ UNCHANGED <<follow, copy, known, held>>
+                              /\ UNCHANGED <<follow, copy, known, held, bytes>>
                  \* The acknowledgement carries the node's report as of after the frame.
                  /\ rep' = IF Reported THEN [rep EXCEPT ![n][h] = IF follow'[n][h] THEN held'[n][h] ELSE 0]
+                           ELSE IF Bytes THEN [rep EXCEPT ![n][h] = BytesReport(n, h, follow', copy', bytes')]
                            ELSE rep
                  /\ UNCHANGED <<pub, sick, bad, conn, quorum, starts, own, gen, rev, view, sent, cuts, flips>>
 \* Bootstrap and catch-up of a followed point (relays.tla checks how). With Reported, the node's own
@@ -213,14 +227,21 @@ Copy(n, h) == /\ conn[n] /\ follow[n][h]
                  ELSE /\ ~copy[n][h] /\ copy' = [copy EXCEPT ![n][h] = TRUE]
                       /\ UNCHANGED held
               /\ UNCHANGED <<pub, sick, bad, conn, quorum, starts, own, gen, rev, told, chan, follow, view, rep, sent, known,
-                             cuts, flips>>
+                             bytes, cuts, flips>>
+\* With Bytes, the node fetches the bytes of every artifact its followed copy names (from peers or S3:
+\* repair is the CDN's, outside this model). Without the copy it does not know what to fetch.
+Fetch(n, h) == /\ Bytes /\ conn[n] /\ follow[n][h] /\ copy[n][h] /\ ~bytes[n][h]
+               /\ bytes' = [bytes EXCEPT ![n][h] = TRUE]
+               /\ UNCHANGED <<pub, sick, bad, conn, quorum, starts, own, gen, rev, told, chan, follow, copy, view, rep, sent,
+                              known, held, cuts, flips>>
 \* The node reports the generation it holds a copy for, on the stream that carries its
 \* acknowledgements. Bug "early-report" reports the one it is still copying.
-Report(n, h) == LET r == IF ~follow[n][h] THEN 0 ELSE IF Bug = "early-report" THEN known[n][h] ELSE held[n][h] IN
-                /\ Reported /\ conn[n] /\ rep[n][h] # r
+Report(n, h) == LET r == IF Bytes THEN BytesReport(n, h, follow, copy, bytes)
+                         ELSE IF ~follow[n][h] THEN 0 ELSE IF Bug = "early-report" THEN known[n][h] ELSE held[n][h] IN
+                /\ (Reported \/ Bytes) /\ conn[n] /\ rep[n][h] # r
                 /\ rep' = [rep EXCEPT ![n][h] = r]
                 /\ UNCHANGED <<pub, sick, bad, conn, quorum, starts, own, gen, rev, told, chan, follow, copy, view, sent, known,
-                               held, cuts, flips>>
+                               held, bytes, cuts, flips>>
 
 Next == \/ Partition
         \/ \E n \in Nodes : Connect(n) \/ Disconnect(n) \/ Publish(n) \/ Remove(n)
@@ -228,7 +249,7 @@ Next == \/ Partition
                             \/ \E D \in SUBSET Points : Sicken(n, D) \/ Narrow(n, D)
         \/ \E p \in Points, o \in [Nodes -> {"none", "populating"} \cup Holds] : Write(p, o)
         \/ \E n \in Nodes, h \in Points : Push(n, h) \/ BadRevoke(n, h) \/ Receive(n, h) \/ Copy(n, h)
-                                         \/ Report(n, h) \/ Heal(n, h)
+                                         \/ Report(n, h) \/ Heal(n, h) \/ Fetch(n, h)
 Spec == Init /\ [][Next]_vars
 \* Bounds the directory revisions, pushed frames, disconnects and quorum changes TLC explores.
 Bound == /\ rev <= MaxRev /\ cuts <= MaxCuts /\ flips <= MaxFlips
@@ -242,6 +263,7 @@ TypeOK == /\ pub \in [Nodes -> {"absent", "ready"}] /\ quorum \in BOOLEAN
           /\ own \in [Points -> [Nodes -> {"none", "populating"} \cup Holds]]
           /\ told \in [Nodes -> [Points -> {"on", "off", "unknown"}]]
           /\ follow \in [Nodes -> [Points -> BOOLEAN]] /\ copy \in [Nodes -> [Points -> BOOLEAN]]
+          /\ bytes \in [Nodes -> [Points -> BOOLEAN]]
           /\ \A f \in {rep, sent, known, held} : f \in [Nodes -> [Points -> 0..MaxRev + 1]]
           /\ gen \in [Points -> [Nodes -> 0..MaxRev + 1]]
 \* Ends are implicit, so the directory covers the hash space after every write.
@@ -249,6 +271,9 @@ DirectoryCoverage == 0 \in starts
 \* Every ready or leaving owner holds the data: no owner is ready before its copy, and no
 \* node drops data the directory still has it holding, even after a faulty revoke.
 ReadyHasData == \A h \in Points, n \in Nodes : Entry(h)[n] \in Holds => copy[n][h]
+\* With Bytes, every ready or leaving owner holds the artifacts' bytes too, so with NoDropBeforeReady a
+\* range that has a holder of the bytes keeps one through every handoff (#91 / B-43).
+BytesHeld == Bytes => \A h \in Points, n \in Nodes : Entry(h)[n] \in Holds => bytes[n][h]
 \* An owner becomes ready only while it holds the data. ReadyHasData says more, but a wipe breaks
 \* that on purpose: a wiped ready owner repairs before it serves (volume.tla's `repaired`).
 \* The first write of a directory is exempt: nothing exists to copy.

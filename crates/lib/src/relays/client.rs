@@ -65,6 +65,8 @@ struct Pushed {
 
 /// A member's own record of which ranges of a dataset no relay streams (`volume`) it holds a complete copy of (#114 /
 /// S-06, `docs/spec/handoff.tla` with `Reported`). The relay counts the member ready for a range only from its report.
+/// For a streamed dataset that reports holdings (`cdn`), what the streamed data names that the member fetches itself
+/// (#91 / B-43, `Bytes`): the relay needs the report as well as the streams.
 pub trait Holdings: Send + Sync {
     /// Called once the member's own view has reached the pushed set `spans`, with the member's generation of each, before
     /// the set is acknowledged. Forgets, durably, any held range outside `spans` or held for another generation, so a
@@ -251,9 +253,34 @@ impl Session {
         peers: Arc<Peers>,
         upstreams: Vec<String>,
         targets: Vec<Target>,
-        mut member: pb::Member,
+        member: pb::Member,
         ranged: BTreeMap<String, Arc<dyn StorageEngine>>,
     ) -> Result<Self, Status> {
+        Self::join_holding(peers, upstreams, targets, member, ranged, BTreeMap::new())
+    }
+
+    /// Like [`Session::join`], where every acknowledgement of a pushed set of a dataset that
+    /// [`crate::datasets::capabilities::reports_holdings`] (`cdn`) also reports what `holdings` says it holds (#91 /
+    /// B-43). Its relay keeps only spans whose streams this session had acknowledged through their target by then: a
+    /// range whose copy is incomplete names nothing it lacks (`docs/spec/handoff.tla` with `Bytes`, bug `vacuous`). Call
+    /// [`Session::report`] when that changes, and after the streams catch up.
+    /// Returns an invalid-argument status for holdings of any other dataset, or of one not in `ranged`.
+    pub fn join_holding(
+        peers: Arc<Peers>,
+        upstreams: Vec<String>,
+        targets: Vec<Target>,
+        mut member: pb::Member,
+        ranged: BTreeMap<String, Arc<dyn StorageEngine>>,
+        holdings: BTreeMap<String, Arc<dyn Holdings>>,
+    ) -> Result<Self, Status> {
+        if holdings
+            .keys()
+            .any(|d| !crate::datasets::capabilities::reports_holdings(d) || !ranged.contains_key(d))
+        {
+            return Err(Status::invalid_argument(
+                "only ranged datasets that report holdings take them",
+            ));
+        }
         member
             .datasets
             .retain(|d| !super::pushed(d) || ranged.contains_key(d));
@@ -262,14 +289,7 @@ impl Session {
         if member.status != pb::member::Status::Ready as i32 {
             return Err(Status::invalid_argument("a joining member must be ready"));
         }
-        Self::open(
-            peers,
-            upstreams,
-            targets,
-            Some(member),
-            ranged,
-            BTreeMap::new(),
-        )
+        Self::open(peers, upstreams, targets, Some(member), ranged, holdings)
     }
 
     /// Like [`Session::join`] for a member of datasets no relay streams (`volume`): it copies their ranges itself, and
@@ -304,6 +324,12 @@ impl Session {
     /// Acknowledges the latest applied sets again with fresh reports, after a copy finished.
     pub fn report(&self) {
         self.reports.update(|v| *v = v.wrapping_add(1));
+    }
+
+    /// [`Session::report`] for a task that does not own the session.
+    pub fn reporter(&self) -> impl Fn() + Send + Sync + 'static {
+        let reports = self.reports.clone();
+        move || reports.update(|v| *v = v.wrapping_add(1))
     }
 
     fn open(
@@ -1866,8 +1892,8 @@ async fn settle(
 }
 
 /// The report on what the member holds of `frame`'s dataset, as the `ready` and `generations` of an acknowledgement:
-/// nothing for a dataset relays stream, or when its record cannot be written. `settle` for a newly applied set; a later
-/// report only reads.
+/// nothing for a dataset relays stream unless it reports holdings, or when its record cannot be written. `settle` for a
+/// newly applied set; a later report only reads.
 fn holdings(pushed: &Pushed, frame: &pb::Ranges, settle: bool) -> pb::RangesAck {
     let Some(holdings) = pushed.holdings.get(&frame.dataset) else {
         return pb::RangesAck::default();

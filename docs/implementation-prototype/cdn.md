@@ -59,7 +59,9 @@ Reuse the shared L2 range placement (`kv.md` §9–10, `feature-drafts.md` §4 d
   window are evicted from L2 and fetched from S3 again on the next miss.
 - Health reaches the relays' range assignment, so unhealthy nodes get no new ranges.
 - Track local artifact availability independently of range ownership.
-- Implement CDN-specific replica repair and range migration on top of the relay-driven handoff.
+- Implement CDN-specific replica repair and range migration on top of the relay-driven handoff. A repair asks the
+  range's other holders for their verified copies before S3, and a new owner counts as ready only once it holds the
+  range's artifacts, so a handoff never drops the last holder (#91 / B-43, [membership.md](../spec/membership.md)).
 - Allow L1 to cache path rows and artifact bytes (by sha256) in memory independently, with automatic eviction.
 
 ### Declarative Retention

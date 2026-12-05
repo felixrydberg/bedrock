@@ -141,3 +141,105 @@ fn ref_keys_parse_back_to_their_artifact() {
     assert_eq!(ref_hash(format!("ref/{artifact}").as_bytes()), None);
     assert_eq!(ref_hash(b"ref/zz"), None);
 }
+
+/// A repair asks the other owners that hold their copy first, whatever their order (#91 / B-43), never itself or a
+/// populating owner.
+#[test]
+fn repairs_ask_the_other_holding_owners_first() {
+    use bedrock_lib::placement::{Owner, State};
+    use bedrock_lib::replication::pb::Member;
+
+    let artifact = sha(5, 1);
+    let owner = |node: &str, state| Owner {
+        node: node.into(),
+        state,
+    };
+    let directory = Directory::from([(
+        0,
+        vec![
+            owner("a", State::Populating),
+            owner("b", State::Leaving),
+            owner("c", State::Ready),
+            owner("d", State::Ready),
+        ],
+    )]);
+    let members: BTreeMap<String, Member> = ["a", "b", "c"]
+        .map(|node| {
+            let member = Member {
+                node_id: node.into(),
+                ..Member::default()
+            };
+            (node.to_owned(), member)
+        })
+        .into();
+    let of = |me| {
+        holders(&directory, &members, me, &artifact)
+            .into_iter()
+            .map(|m| m.node_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(of("a"), ["b", "c"], "d is not a member");
+    assert_eq!(of("c"), ["b"]);
+}
+
+/// A range is reported held once every artifact its ref keys retain is cached or proven absent from S3 (#91 / B-43);
+/// artifacts of other ranges do not count.
+#[tokio::test]
+async fn a_range_is_held_once_its_retained_artifacts_are_cached_or_absent() {
+    use crate::artifact_storage::Memory;
+    use bedrock_lib::admin::Admin;
+    use bedrock_lib::health::storage::StorageHealth;
+    use bedrock_lib::relays::client::Holdings;
+    use bedrock_lib::replication::pb::Span;
+
+    let engine = Arc::new(MemoryEngine::new("cdn"));
+    let bytes = bytes::Bytes::from_static(b"artifact");
+    let cached = Hash::of(&bytes);
+    let missing = sha(u64::MAX, 2);
+    for artifact in [cached, missing] {
+        apply(
+            &engine,
+            "deployments",
+            &ref_key(&artifact, "d1").unwrap(),
+            Some(b"".as_slice()),
+        );
+    }
+    let artifacts = Arc::new(Artifacts::new(
+        Arc::new(Memory::default()),
+        Arc::new(Memory::default()),
+        StorageHealth::new(&Admin::new()),
+    ));
+    let holding = Holding {
+        engine: engine.clone(),
+        artifacts: artifacts.clone(),
+        absent: Absent::default(),
+    };
+    let at = placement::content(&cached.0);
+    let (own, high) = (
+        Span {
+            start: at,
+            end: at + 1,
+        },
+        Span {
+            start: u64::MAX,
+            end: 0,
+        },
+    );
+    let held = |spans: &[Span]| {
+        holding
+            .settle("cdn", spans, &[7, 8])
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(held(&[own, high]), [], "neither is cached");
+    artifacts.fill(&cached, bytes).await;
+    assert_eq!(held(&[own, high]), [(own, 7)], "generations pass through");
+    holding.absent.lock().unwrap().insert(missing);
+    assert_eq!(held(&[own, high]), [(own, 7), (high, 8)]);
+    assert_eq!(
+        holding.held("cdn", &[Span { start: 1, end: 2 }], &[]),
+        [(Span { start: 1, end: 2 }, 0)],
+        "a range retaining nothing is held"
+    );
+}

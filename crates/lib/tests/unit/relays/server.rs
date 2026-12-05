@@ -1010,11 +1010,29 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
                 interest(0),
             );
     };
+    // `cdn` also needs its member's report of the range's artifact bytes, with the latest set (#91 / B-43).
+    let held = |revision| pb::RangesAck {
+        ready: vec![pb::Span { start: 0, end: 0 }],
+        ..ack("cdn", revision)
+    };
+    // A report sent before the streams caught up rests on an incomplete copy, which names nothing missing.
+    hub.ranges_acked(1, held(3));
     assert_eq!(hub.ready(), expected, "`deployments` is not followed yet");
     follow("deployments");
+    assert_eq!(
+        hub.ready(),
+        expected,
+        "streams done, and no report sent since"
+    );
+    hub.ranges_acked(1, held(2));
+    assert_eq!(hub.ready(), expected, "a report of an older set");
+    hub.ranges_acked(1, held(3));
     let mut both = expected.clone();
-    both.insert((me, "cdn".to_string()), vec![(whole.0, whole.1, 0)]);
+    both.insert((me.clone(), "cdn".to_string()), vec![(whole.0, whole.1, 0)]);
     assert_eq!(hub.ready(), both);
+    // Each acknowledgement replaces the report: one that no longer holds the bytes takes readiness back.
+    hub.ranges_acked(1, ack("cdn", 3));
+    assert_eq!(hub.ready(), expected, "the latest report holds nothing");
 }
 
 fn caller(service: &str, cell: &str, node_id: &str) -> Caller {
