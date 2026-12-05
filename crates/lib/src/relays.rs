@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 use tokio_stream::{Stream, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::datasets::capabilities::reports_holdings;
 use crate::placement::{hash_of, in_span, valid_span};
 use crate::replication::log::Watched;
 use crate::replication::pb;
@@ -138,6 +139,23 @@ pub fn pushed(dataset: &str) -> bool {
     crate::datasets::capabilities::pushed(dataset)
 }
 
+/// Whether a member's stream of range `span` in every one of `namespaces` (with their source heads) finished any
+/// bootstrap and was acknowledged through the head seen once that held (#22 / B-21, `docs/spec/handoff.tla`, `ReadyFor`).
+fn streamed(
+    follows: &mut BTreeMap<StreamKey, Interest>,
+    dataset: &str,
+    namespaces: &[(String, u64)],
+    span: (u64, u64),
+) -> bool {
+    namespaces.iter().all(|(namespace, head)| {
+        follows
+            .get_mut(&((dataset.to_owned(), namespace.clone()), Some(span)))
+            .is_some_and(|interest| {
+                !interest.confirming && interest.acked >= *interest.target.get_or_insert(*head)
+            })
+    })
+}
+
 /// Whether a follow, or a sibling's interest, selects a pushed namespace or hash range.
 fn selectable(follow: &pb::Follow) -> bool {
     pushed(&follow.dataset)
@@ -234,6 +252,7 @@ struct Subscriber {
     ranges_acked: BTreeMap<String, u64>,
     /// For a dataset no relay streams (`volume`), the spans the member reported holding with its latest
     /// acknowledgement, each with the generation it was copied for, and that acknowledgement's revision (#114 / S-06).
+    /// For a pushed dataset that [`reports_holdings`] (`cdn`), the spans whose artifact bytes it holds (#91 / B-43).
     reported: BTreeMap<String, (u64, Vec<Held>)>,
     /// When a session that replaced one on another relay opened (#41 / B-12b).
     moved: Option<tokio::time::Instant>,
@@ -505,11 +524,27 @@ impl Hub {
         self.send(id, pb::relay_frame::Kind::Ranges(frame));
     }
 
-    fn ranges_acked(&self, id: u64, ack: pb::RangesAck) {
+    fn ranges_acked(&self, id: u64, mut ack: pb::RangesAck) {
+        let heads = reports_holdings(&ack.dataset).then(|| self.heads(&ack.dataset));
         let mut subscribers = self.0.subscribers.lock().unwrap();
         let Some(sub) = subscribers.get_mut(&id) else {
             return;
         };
+        // A streamed dataset's report counts only for spans whose streams the member had acknowledged through their
+        // target before it: acknowledgements and reports share this ordered stream, so the report was read after the
+        // member's copy caught up, and a copy still catching up, which names nothing it lacks, never counts (#91 / B-43,
+        // `docs/spec/handoff.tla` with `Bytes`, bug `vacuous`).
+        if let Some(heads) = &heads {
+            let (dataset, follows) = (&ack.dataset, &mut sub.follows);
+            let (ready, generations) = ack
+                .ready
+                .iter()
+                .zip(ack.generations.iter().chain(std::iter::repeat(&0)))
+                .filter(|(span, _)| streamed(follows, dataset, heads, (span.start, span.end)))
+                .map(|(span, generation)| (*span, *generation))
+                .unzip();
+            (ack.ready, ack.generations) = (ready, generations);
+        }
         if !ack.refused.is_empty() {
             tracing::warn!(
                 member = ?sub.member.as_ref().map(crate::membership::key),
@@ -527,7 +562,7 @@ impl Hub {
                 sub.pushed.remove(&ack.dataset);
             }
         }
-        if !pushed(&ack.dataset) {
+        if !pushed(&ack.dataset) || reports_holdings(&ack.dataset) {
             let reported = sub.reported.entry(ack.dataset.clone()).or_default();
             if ack.revision >= reported.0 {
                 *reported = (
@@ -553,7 +588,9 @@ impl Hub {
     /// never count. A pushed dataset whose namespaces the relay has not learned yet is not ready. A dataset no relay
     /// streams (`volume`) has no stream to finish: its range is ready, for a generation, once the member's latest
     /// acknowledgement, of the latest set, reports holding a copy for that generation (#114 / S-06,
-    /// `docs/spec/handoff.tla` with `Reported`). The publisher counts it only for the owner's current generation.
+    /// `docs/spec/handoff.tla` with `Reported`). The publisher counts it only for the owner's current generation. A pushed
+    /// dataset that [`reports_holdings`] (`cdn`) needs both: its streams done and the latest acknowledgement, of the
+    /// latest set, reporting the span held (#91 / B-43, `docs/spec/handoff.tla` with `Bytes`).
     pub fn ready(&self) -> siblings::Ready {
         let datasets: BTreeSet<String> = self
             .0
@@ -567,14 +604,7 @@ impl Hub {
         let heads: BTreeMap<String, Vec<(String, u64)>> = datasets
             .into_iter()
             .map(|dataset| {
-                let heads = self
-                    .namespaces(&dataset)
-                    .into_iter()
-                    .map(|namespace| {
-                        let head = self.source_head(&(dataset.clone(), namespace.clone()));
-                        (namespace, head.unwrap_or(0))
-                    })
-                    .collect();
+                let heads = self.heads(&dataset);
                 (dataset, heads)
             })
             .collect();
@@ -631,18 +661,15 @@ impl Hub {
                     .iter()
                     .map(|s| (s.start, s.end, 0))
                     .filter(|&(start, end, _)| {
-                        namespaces.iter().all(|(namespace, head)| {
-                            follows
-                                .get_mut(&(
-                                    (dataset.clone(), namespace.clone()),
-                                    Some((start, end)),
-                                ))
-                                .is_some_and(|interest| {
-                                    !interest.confirming
-                                        && interest.acked >= *interest.target.get_or_insert(*head)
-                                })
-                        })
+                        !reports_holdings(dataset)
+                            || reported.get(dataset).is_some_and(|(revision, held)| {
+                                *revision >= frame.revision
+                                    && held
+                                        .iter()
+                                        .any(|(s, e, _)| ranges::within((start, end), (*s, *e)))
+                            })
                     })
+                    .filter(|&(start, end, _)| streamed(follows, dataset, namespaces, (start, end)))
                     .collect();
                 if !spans.is_empty() {
                     ready.insert((member.clone(), dataset.clone()), spans);
@@ -650,6 +677,16 @@ impl Hub {
             }
         }
         ready
+    }
+    /// Each namespace of pushed `dataset` this relay knows, with its source head (0 when unknown).
+    fn heads(&self, dataset: &str) -> Vec<(String, u64)> {
+        self.namespaces(dataset)
+            .into_iter()
+            .map(|namespace| {
+                let head = self.source_head(&(dataset.to_owned(), namespace.clone()));
+                (namespace, head.unwrap_or(0))
+            })
+            .collect()
     }
     fn head(&self, key: &Key) -> Arc<Watched<Option<u64>>> {
         let mut heads = self.0.heads.lock().unwrap();

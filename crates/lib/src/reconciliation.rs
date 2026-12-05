@@ -3,7 +3,8 @@
 //! A [`Reconcile`] user supplies two sources keyed by the same unit (a range and owner, an artifact), and plans one
 //! idempotent repair for each key where they disagree. Each [`Reconciler::pass`] re-reads both sources, diffs them in
 //! key order and runs the due repairs, highest priority first, within a token-bucket rate limit. A failed repair backs
-//! off exponentially with seeded jitter and is planned again on later passes; nothing about a repair is persisted, so
+//! off exponentially with seeded jitter and is planned again on later passes, and one that met backpressure
+//! ([`Reconcile::backpressure`]) also ends its pass; nothing about a repair is persisted, so
 //! one interrupted by a restart shows up in the next diff and runs again. Users carry no product logic into this module.
 //!
 //! Repairs should start or advance a step and return, leaving progress to show in `actual()`, as CDN artifact replica
@@ -53,6 +54,11 @@ pub trait Reconcile: Send + Sync + 'static {
 
     /// Must be idempotent: it may run again after a failure, a restart, or before `actual()` reflects it.
     async fn repair(&self, key: &Self::Key, repair: &Self::Repair) -> Result<(), Self::Error>;
+
+    /// Whether a failed repair met backpressure, so the rest of the pass waits for a later one (#91 / B-43).
+    fn backpressure(&self, _error: &Self::Error) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -203,11 +209,13 @@ impl<R: Reconcile> Reconciler<R> {
             if !self.take_token(now) {
                 break;
             }
+            let mut busy = false;
             let failed =
                 match timeout(self.config.repair_timeout, self.source.repair(key, repair)).await {
                     Ok(Ok(())) => false,
                     Ok(Err(error)) => {
                         tracing::warn!(reconciler = self.name, ?key, %error, "repair failed");
+                        busy = self.source.backpressure(&error);
                         true
                     }
                     Err(_) => {
@@ -239,6 +247,9 @@ impl<R: Reconcile> Reconciler<R> {
                     outcome: if ok { "ok" } else { "failed" },
                 })
                 .inc();
+            if busy {
+                break;
+            }
         }
         self.metrics
             .pending

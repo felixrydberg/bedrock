@@ -21,6 +21,9 @@ fn cdn_drains_nodes_through_its_ranges_and_refuses_one_namespace() {
     assert_eq!(hooks.len(), 1);
     let node = Scope::Node("cdn-1".into());
     assert_eq!(hooks[0].drain(&node, None), Ok(Outcome::NothingToMove));
+    // Every cell holds its own copies: the cells taking a drained cell's traffic prewarm instead (#91 / B-43).
+    let cell = Scope::Cell("eu-1a".into());
+    assert_eq!(hooks[0].drain(&cell, None), Ok(Outcome::NothingToMove));
     assert!(matches!(
         hooks[0].drain(&node, Some("deployments")),
         Err(Error::Unsupported { .. })

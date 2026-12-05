@@ -77,6 +77,13 @@ pub fn pushed(dataset: &str) -> bool {
         .any(|capability| capability.dataset == dataset && capability.pushed)
 }
 
+/// Pushed datasets whose members also report holding what the streamed data names: a `cdn` range's artifact bytes
+/// (#91 / B-43, `docs/spec/handoff.tla` with `Bytes`). Their relays count a member ready for a range only once its
+/// streams are done and its latest acknowledgement reports the range held.
+pub fn reports_holdings(dataset: &str) -> bool {
+    dataset == CDN
+}
+
 /// `full_replica` datasets: the Quicksilver binary's policy (`bedrock_quicksilver::DATASETS`), visible to relays.
 pub fn full_replica(dataset: &str) -> bool {
     CAPABILITIES

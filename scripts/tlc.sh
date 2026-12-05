@@ -189,6 +189,8 @@ handoff-volume-split early-report ReadyCopied
 handoff-volume-split no-gen ReadyCopied
 handoff-volume-faulty early-report ReadyCopied
 handoff-volume-faulty no-gen ReadyCopied
+handoff-cdn streams-only BytesHeld
+handoff-cdn vacuous BytesHeld
 follows untagged NoFalseGap
 follows ahead HeldBeforeNext
 merge lower GapFreeApply
@@ -275,7 +277,7 @@ bug() {
     fi
 }
 
-models="websocket_transport websockets websockets-local alarms relays cells follows merge materialized kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty cell volume-base volume-handoff volume-wipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small"
+models="websocket_transport websockets websockets-local alarms relays cells follows merge materialized kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty handoff-cdn cell volume-base volume-handoff volume-wipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small"
 case "${1:-}" in
     bugs) ;;
     "") for model in $models; do pass "$model"; done ;;

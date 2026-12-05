@@ -17,6 +17,8 @@ struct Fake {
     fail: Mutex<BTreeMap<u32, u32>>,
     /// Repairs write [`PARTIAL`] and never finish, as if the process died mid-repair.
     hang: AtomicBool,
+    /// Keys whose repair meets backpressure.
+    busy: Mutex<BTreeSet<u32>>,
 }
 
 impl Fake {
@@ -61,6 +63,9 @@ impl Reconcile for Fake {
 
     async fn repair(&self, key: &u32, repair: &Option<u32>) -> Result<(), String> {
         self.repaired.lock().unwrap().push(*key);
+        if self.busy.lock().unwrap().contains(key) {
+            return Err("busy".into());
+        }
         if let Some(left) = self
             .fail
             .lock()
@@ -81,6 +86,10 @@ impl Reconcile for Fake {
         }
         self.actual.lock().unwrap().insert(*key, *value);
         Ok(())
+    }
+
+    fn backpressure(&self, error: &String) -> bool {
+        error == "busy"
     }
 }
 
@@ -141,6 +150,29 @@ async fn repairs_are_rate_limited() {
     sleep(Duration::from_secs(10)).await;
     let pass = reconciler.pass().await.unwrap();
     assert_eq!((pass.pending, pass.repaired), (2, 2));
+    assert!(fake.converged());
+}
+
+/// A repair that meets backpressure ends the pass, so the rest wait rather than pile onto a full queue (#91 / B-43); an
+/// ordinary failure does not.
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn backpressure_ends_the_pass_and_the_repair_backs_off() {
+    let fake = Fake::new(&[(1, 1), (2, 2), (3, 3)], &[]);
+    fake.busy.lock().unwrap().insert(1);
+    fake.fail.lock().unwrap().insert(2, 1);
+    let (_admin, mut reconciler) = reconciler(&fake, 10);
+
+    let pass = reconciler.pass().await.unwrap();
+    assert_eq!((pass.pending, pass.repaired, pass.failed), (3, 0, 1));
+    assert_eq!(*fake.repaired.lock().unwrap(), [1]);
+    // The busy key waits out its backoff; the others run, and an ordinary failure goes on to the next.
+    let pass = reconciler.pass().await.unwrap();
+    assert_eq!((pass.repaired, pass.failed), (1, 1));
+    assert_eq!(*fake.repaired.lock().unwrap(), [1, 2, 3]);
+    fake.busy.lock().unwrap().clear();
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(reconciler.pass().await.unwrap().repaired, 2);
     assert!(fake.converged());
 }
 

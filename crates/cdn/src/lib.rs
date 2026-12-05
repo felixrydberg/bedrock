@@ -182,12 +182,32 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
     let peers = Arc::new(bedrock_lib::transport::Peers::new(&admin).with_tls(tls.clone()));
     let artifacts =
         Arc::new(artifacts(&config.node, s3.as_ref(), cache_mb, storage.clone()).await?);
-    let session = bedrock_lib::relays::client::Session::join(
+    // The relays count this node ready for a `cdn` range only once it holds the range's artifacts (#91 / B-43).
+    let absent = retention::Absent::default();
+    let cdn_engine = datasets
+        .get(datasets::capabilities::CDN)
+        .and_then(|instance| instance.engine.clone().ok());
+    let mut holdings = std::collections::BTreeMap::new();
+    if let Some(engine) = &cdn_engine
+        && ranged.contains_key(datasets::capabilities::CDN)
+    {
+        let holding = retention::Holding {
+            engine: engine.clone(),
+            artifacts: artifacts.clone(),
+            absent: absent.clone(),
+        };
+        holdings.insert(
+            datasets::capabilities::CDN.to_owned(),
+            Arc::new(holding) as Arc<dyn bedrock_lib::relays::client::Holdings>,
+        );
+    }
+    let session = bedrock_lib::relays::client::Session::join_holding(
         peers.clone(),
         config.relays.clone(),
         vec![target],
         membership::member(&config, "cdn"),
         ranged,
+        holdings,
     )
     .map_err(|e| ConfigError(e.to_string()))?;
     let metrics = reconciliation::Metrics::new(&admin);
@@ -239,32 +259,29 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
             })
             .collect(),
     };
-    let prewarming = datasets
-        .get(datasets::capabilities::CDN)
-        .and_then(|instance| instance.engine.clone().ok())
-        .map(|engine| {
-            let prewarm = retention::Prewarm {
-                engine,
-                placement: placement(members.clone()),
-                me: config.node.node_id.clone(),
-                lane: format!("{}/warm", config.node.location.cell),
-                artifacts: artifacts.clone(),
-                transfer: transfer.clone(),
-                replicas: cdn_metrics.replicas.clone(),
-            };
-            let settings = reconciliation::Config {
-                burst: 64,
-                refill: Duration::from_millis(10),
-                // Above B-31's whole-transfer deadline, so a slow peer falls back to S3 within one repair.
-                repair_timeout: artifact_transfer::DEADLINE * 2,
-                base_backoff: Duration::from_secs(1),
-                max_backoff: Duration::from_secs(60),
-                seed: bedrock_lib::placement::hash_of("prewarm", &config.node.node_id, b""),
-            };
-            tokio::spawn(
-                Reconciler::new("prewarm", Arc::new(prewarm), settings, &metrics).run(PREWARM),
-            )
-        });
+    let prewarming = cdn_engine.map(|engine| {
+        let prewarm = retention::Prewarm {
+            engine,
+            placement: placement(members.clone()),
+            me: config.node.node_id.clone(),
+            lane: format!("{}/warm", config.node.location.cell),
+            artifacts: artifacts.clone(),
+            transfer: transfer.clone(),
+            replicas: cdn_metrics.replicas.clone(),
+            absent,
+            report: Box::new(session.reporter()),
+        };
+        let settings = reconciliation::Config {
+            burst: 64,
+            refill: Duration::from_millis(10),
+            // Above B-31's whole-transfer deadline, so a slow peer falls back to S3 within one repair.
+            repair_timeout: artifact_transfer::DEADLINE * 2,
+            base_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(60),
+            seed: bedrock_lib::placement::hash_of("prewarm", &config.node.node_id, b""),
+        };
+        tokio::spawn(Reconciler::new("prewarm", Arc::new(prewarm), settings, &metrics).run(PREWARM))
+    });
     let router = bedrock_lib::transport::server(tls.as_ref())
         .add_service(ArtifactTransferServer::from_arc(transfer))
         .add_service(RetrievalServer::new(retrieval))
