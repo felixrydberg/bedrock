@@ -132,7 +132,9 @@ pub async fn run(config: KvConfig) -> Result<(), ConfigError> {
             let listener = tokio::net::TcpListener::bind(listen)
                 .await
                 .map_err(|e| ConfigError(format!("manage_listen {listen}: {e}")))?;
-            Some(tokio::spawn(bedrock_lib::http::serve(listener, app, tls)))
+            Some(tokio::spawn(bedrock_lib::http::serve(
+                listener, app, tls, None,
+            )))
         }
         _ => None,
     };

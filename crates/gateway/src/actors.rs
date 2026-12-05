@@ -1,10 +1,10 @@
 //! Actor routing (#116 / S-08, `statefull/v2.md` §6). Every location here is a hint: the volume's epochs and leases keep
 //! one writer whatever a cache says (B-66), so a stale entry costs a redirect or a retry, never a second writer.
 //!
-//! - **Entry.** A request enters a cell Gateway: a Worker binding from a Compute host of the cell, or (B-57 part 2) a
-//!   public request. That Gateway reads `topology/region/{code}` (decision 15 keeps upper tiers free of Quicksilver),
-//!   computes `dc_of(id)` and `cells_of(id)` and keeps the [`Lru`] location cache (actor → DC, cell, host), learned from
-//!   answers and redirects and dropped on failure.
+//! - **Entry.** A request enters a cell Gateway: a Worker binding from a Compute host of the cell, or (with B-51's
+//!   Worker forwarding) a public request. That Gateway reads `topology/region/{code}` (decision 15 keeps upper tiers
+//!   free of Quicksilver), computes `dc_of(id)` and `cells_of(id)` and keeps the [`Lru`] location cache (actor → DC,
+//!   cell, host), learned from answers and redirects and dropped on failure.
 //! - **Forwarding.** A request for another cell goes through the target DC's Gateways, then the region's, with the
 //!   target cell in `bedrock-cell` metadata ([`Client::through_gateways`]); they pick the cell as for reads.
 //! - **Delivery.** The target cell's Gateway hands it to the named host, or on a miss to the wake host among its own

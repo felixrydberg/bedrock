@@ -209,6 +209,30 @@ struct Progress {
     error: Option<Status>,
     /// The latest rebuild generation each scope was validated after.
     rebuilt: BTreeMap<Scope, u64>,
+    /// Freshness proofs of the namespaces this session proves (#140 / B-57b).
+    fresh: super::fresh::Proofs,
+}
+
+/// Whether a session's proven namespaces are current, evaluated when asked (#140 / B-57b).
+#[derive(Clone)]
+pub struct Proven(Arc<Mutex<Progress>>);
+
+impl Proven {
+    /// Whether the session has applied the writer's head of a proven namespace as of less than
+    /// [`super::fresh::BOUND`] ago: false without such a proof, so callers that need freshness fail closed.
+    pub fn fresh(&self, dataset: &str, namespace: &str) -> bool {
+        let state = self.0.lock().unwrap();
+        let applied = state
+            .scopes
+            .get(&(dataset.to_owned(), namespace.to_owned(), None))
+            .filter(|(_, _, validated)| *validated)
+            .map(|(applied, _, _)| *applied);
+        state.fresh.fresh(
+            &(dataset.to_owned(), namespace.to_owned()),
+            applied,
+            crate::monotonic_now(),
+        )
+    }
 }
 
 /// Owns its reconnecting task. Drop aborts it; `stop` joins before storage reuse.
@@ -467,6 +491,27 @@ impl Session {
                 .all(|(_, (applied, head, validated))| {
                     *validated && head.is_some_and(|head| *applied >= head)
                 })
+    }
+
+    /// Asks the relays every [`super::fresh::POLL`] how current the writer's head of a followed whole namespace is
+    /// (#140 / B-57b). Only a pushed dataset's fixed namespaces can be proven.
+    pub fn prove(&self, dataset: &str, namespace: &str) -> Result<(), Status> {
+        if !super::fresh::askable(dataset, namespace) {
+            return Err(Status::invalid_argument(
+                "only a pushed dataset's fixed namespaces can be proven fresh",
+            ));
+        }
+        self.progress
+            .lock()
+            .unwrap()
+            .fresh
+            .prove((dataset.to_owned(), namespace.to_owned()));
+        Ok(())
+    }
+
+    /// A handle that tells whether this session's proven namespaces are current, for as long as the caller keeps it.
+    pub fn proven(&self) -> Proven {
+        Proven(self.progress.clone())
     }
 
     /// Most recent connection, protocol or local storage failure, for readiness diagnostics.
@@ -1491,8 +1536,11 @@ async fn connected(
     changed(progress, changes, |state| {
         state.connected = true;
         state.error = None;
+        state.fresh.reconnect();
     });
     let mut tick = tokio::time::interval(Duration::from_secs(10));
+    // Created once the session proves something, so other sessions keep their timers and simulation traces.
+    let mut poll: Option<tokio::time::Interval> = None;
     let mut intake = Intake::default();
     let reports = pushed.reports.clone();
     let mut reported = reports.get();
@@ -1502,6 +1550,9 @@ async fn connected(
             let mut reading =
                 std::pin::pin!(peers.call(upstream, Class::Control, IDLE, stream.message()));
             loop {
+                if poll.is_none() && progress.lock().unwrap().fresh.proving() {
+                    poll = Some(tokio::time::interval(super::fresh::POLL));
+                }
                 tokio::select! {
                     biased;
                     update = announce(member, sent.clone()) => {
@@ -1512,6 +1563,14 @@ async fn connected(
                             kind: Some(pb::relay_request::Kind::Member(update.clone())),
                         }).await?;
                         sent = Some(update);
+                    },
+                    _ = async { poll.as_mut().unwrap().tick().await }, if poll.is_some() => {
+                        let asks = progress.lock().unwrap().fresh.asks(crate::monotonic_now());
+                        for ask in asks {
+                            send(&requests, pb::RelayRequest {
+                                kind: Some(pb::relay_request::Kind::Fresh(ask)),
+                            }).await?;
+                        }
                     },
                     _ = tick.tick() => {
                         send(&requests, pb::RelayRequest {
@@ -1570,6 +1629,14 @@ async fn connected(
         };
         let (scope, action) = match frame.kind {
             Some(pb::relay_frame::Kind::Tick(true)) => continue,
+            Some(pb::relay_frame::Kind::Fresh(answer)) => {
+                progress
+                    .lock()
+                    .unwrap()
+                    .fresh
+                    .answer(&answer, crate::monotonic_now());
+                continue;
+            }
             Some(pb::relay_frame::Kind::Ranges(ranges)) => {
                 pushed.pending.insert(ranges.dataset.clone(), ranges);
                 settle(&requests, consumers, pushed, progress, changes).await?;

@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 
 use super::log::MemoryLog;
 use super::materialized::{
-    Committed, Materialized, Persisted, Retention, Retries, RetryRecord, Snapshot, View,
+    Committed, Materialized, Persisted, Reader, Retention, Retries, RetryRecord, Snapshot, View,
     validate_scope,
 };
 use super::{Event, Operation, stream};
@@ -152,6 +152,8 @@ struct State {
     retries: Retries,
     unresolved: Option<Vec<Committed>>,
     fenced: bool,
+    /// This writer opened the namespace once, so a discarded handle may be reopened by a freshness ask.
+    held: bool,
     recovery: Vec<std::sync::Weak<RecoveryLease>>,
 }
 
@@ -192,6 +194,51 @@ fn unavailable(detail: &str) -> StorageError {
 impl Writer {
     pub fn log(&self) -> Arc<MemoryLog> {
         self.log.clone()
+    }
+
+    /// Returns a freshness head only while this writer still owns the namespace in storage (#140 / B-57b). Ownership is
+    /// checked by a read through the open handle, never by reopening, which would take the store back from its owner.
+    /// A namespace this writer has not held, or one busy committing, proves nothing this time. A failed handle is
+    /// discarded and reopened by the next ask, as the commit path does, and that reopen fences this writer if another
+    /// one committed meanwhile.
+    pub(crate) async fn fresh_head(&self, dataset: &str, namespace: &str) -> Option<u64> {
+        if self.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        let ns = self.namespace(dataset, namespace);
+        let mut state = ns.state.try_lock().ok()?;
+        if state.fenced || state.unresolved.is_some() {
+            return None;
+        }
+        let source = match state.source.clone() {
+            Some(source) => source,
+            // Reopened sources were just read, which checks ownership.
+            None if state.held => {
+                // A writable open takes the store from whoever holds it, so look read-only first: a head past this
+                // writer's own means another writer committed, and this one fences itself without displacing it. A
+                // commit landing between this look and the open is still caught by the reopen, after displacing.
+                if let Some(reader) =
+                    Reader::open(self.persistence.factory.as_ref(), dataset, namespace)
+                        .await
+                        .ok()?
+                {
+                    let position = reader.position().await;
+                    let _ = reader.close().await;
+                    if position.ok()?.sequence > state.head {
+                        state.fenced = true;
+                        return None;
+                    }
+                }
+                self.source(&mut state, dataset, namespace).await.ok()?;
+                return Some(self.log.head(dataset, namespace).get());
+            }
+            None => return None,
+        };
+        if let Err(error) = source.owned().await {
+            Self::discard(&mut state, &error);
+            return None;
+        }
+        Some(self.log.head(dataset, namespace).get())
     }
 
     pub async fn open(clock: fn() -> u64, config: Persistence) -> StorageResult<Arc<Self>> {
@@ -275,14 +322,18 @@ impl Writer {
             let entries = source.events().await?;
             // Durable events past the log are this writer's unresolved batch, or none. Anything else another writer
             // committed while this one was away (the stale publisher): it fences itself rather than retry its batch on
-            // top of them. A namespace this writer never held has no log to compare.
-            if head > 0 || state.unresolved.is_some() {
+            // top of them. A namespace this writer never held has no log to compare; one it held empty compares with none.
+            // Every revision past its head must still be retained: one already pruned was not its own.
+            if state.held || head > 0 || state.unresolved.is_some() {
                 let tail: Vec<_> = entries
                     .iter()
                     .filter(|entry| entry.event.sequence > head)
                     .collect();
                 let unresolved = state.unresolved.as_deref().unwrap_or_default();
-                if !tail.is_empty() && !tail.iter().copied().eq(unresolved) {
+                if progress.sequence > head
+                    && (tail.len() as u64 != progress.sequence - head
+                        || !tail.iter().copied().eq(unresolved))
+                {
                     return Err(StorageError::Fenced(ErrorContext {
                         engine: "writer",
                         instance: format!("{dataset}/{namespace}"),
@@ -326,6 +377,7 @@ impl Writer {
             return Err(error);
         }
         state.source = Some(source.clone());
+        state.held = true;
         Ok(source)
     }
 

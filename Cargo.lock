@@ -354,6 +354,7 @@ dependencies = [
 name = "bedrock-gateway"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "bedrock-lib",
  "futures-util",
  "http-body-util",
