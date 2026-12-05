@@ -565,6 +565,11 @@ impl runtime::Policy for Actor {
     }
 }
 
+/// Whether `caller`'s certificate names the host of `voter`, the address the packet claims to come from.
+pub(crate) fn sent_by(caller: &Caller, voter: &str) -> bool {
+    caller.has_host(crate::transport::host_of(voter))
+}
+
 /// Serves Raft traffic from the other voters on the replication listener.
 pub struct Service {
     pub(crate) id: u64,
@@ -610,14 +615,12 @@ impl pb::writer_raft_server::WriterRaft for Service {
                 "Raft packet is not between configured voters",
             ));
         }
-        // The certificate must name the voter the packet claims to come from.
-        if let Some(caller) = &caller {
-            let host = crate::transport::host_of(&self.voters[message.from as usize - 1]);
-            if !caller.hosts.iter().any(|name| name == host) {
-                return Err(Status::permission_denied(
-                    "Raft packet sender is not the voter it claims to be",
-                ));
-            }
+        if let Some(caller) = &caller
+            && !sent_by(caller, &self.voters[message.from as usize - 1])
+        {
+            return Err(Status::permission_denied(
+                "Raft packet sender is not the voter it claims to be",
+            ));
         }
         let (tx, rx) = oneshot::channel();
         self.input
@@ -632,3 +635,7 @@ impl pb::writer_raft_server::WriterRaft for Service {
         }))
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/replication/quorum.rs"]
+mod tests;

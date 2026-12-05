@@ -355,8 +355,11 @@ struct Leader {
     namespaces: Mutex<BTreeMap<(String, String), Arc<Namespace>>>,
     tail_entries: AtomicUsize,
     tail_bytes: AtomicUsize,
-    /// The applied index when a truncation started, 0 when none is under way.
+    /// The applied index when the last truncation started, 0 once its record applied. A record that never committed is
+    /// retried a window later.
     truncating: AtomicU64,
+    /// A checkpoint pass is running; no second one starts meanwhile.
+    checkpointing: AtomicBool,
     /// Serializes opening databases: a second open would fence the first.
     loading: tokio::sync::Mutex<()>,
     /// The truncation records this leadership applied, newest last; older checkpoints are released.
@@ -720,6 +723,7 @@ impl Writer {
             tail_entries: AtomicUsize::new(0),
             tail_bytes: AtomicUsize::new(0),
             truncating: AtomicU64::new(0),
+            checkpointing: AtomicBool::new(false),
             loading: tokio::sync::Mutex::new(()),
             records: Mutex::default(),
         });
@@ -1578,7 +1582,7 @@ impl Leader {
         let cut = self
             .oldest_unpersisted()
             .map_or(applied, |oldest| oldest - 1);
-        if cut <= truncated {
+        if cut <= truncated || self.checkpointing.swap(true, Ordering::SeqCst) {
             return;
         }
         self.truncating.store(applied.max(1), Ordering::SeqCst);
@@ -1588,6 +1592,7 @@ impl Leader {
                 tracing::warn!(%error, cut, "truncating the write log");
                 leader.truncating.store(0, Ordering::SeqCst);
             }
+            leader.checkpointing.store(false, Ordering::SeqCst);
         });
     }
 

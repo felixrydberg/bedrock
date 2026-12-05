@@ -74,8 +74,10 @@ TLC 2.19 (tools jar v1.8.0), Java 24, `-Xmx4g`.
 ## Limits
 
 The model starts from empty databases and never loses a fsynced log. In the code, a voter of a group creates an empty
-log only on the group's first start (`raft.bootstrap`): a replaced disk refuses to start rather than vote again or
-lead without the committed entries it lost, and rejoining one needs a membership change (B-67). A group of one creates
+log only while `raft.bootstrap` is set, which is for the group's first start: set it back to false once every voter has
+created its log. With it off, a voter that kept its disk restarts as usual, and one with an empty replacement disk
+refuses to start rather than vote again or lead without the committed entries it lost; rejoining it needs a membership
+change (B-67). While `raft.bootstrap` stays on, nothing stops a replaced disk from starting a new log. A group of one creates
 its log over existing databases after the highest Raft position any of them represents, as if truncated there; in
 durable mode that loses nothing, and in quorum mode a lost log loses what was committed but not yet persisted (the
 issue's known limit). No fairness or liveness is checked. The model does not prove raft-rs's voting, SlateDB's fencing implementation or

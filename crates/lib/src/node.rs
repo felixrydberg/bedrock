@@ -338,7 +338,8 @@ pub struct RaftConfig {
     pub voters: Vec<String>,
     /// Each voter's write endpoint, in the same order, sent as the leader hint when a follower refuses a write.
     pub writes: Vec<String>,
-    /// Set on every voter for the group's first start only: a voter of a larger group creates an empty log only then.
+    /// Set on every voter for the group's first start only, then back to false: a voter of a larger group creates an
+    /// empty log only while it is set, so with it off a replaced disk refuses to start.
     pub bootstrap: bool,
     #[serde(flatten)]
     pub settings: crate::replication::writer::Settings,
