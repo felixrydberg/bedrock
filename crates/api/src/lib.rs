@@ -1,7 +1,9 @@
-//! `bedrock-api`: authoritative writes and revision ordering (B-09).
+//! `bedrock-api`: authoritative writes and revision ordering (B-09, #75 / B-09b).
 //!
-//! Writes arrive over HTTP on `write_listen` and commit through [`Writer`]; relays subscribe to the committed log on
-//! `listen` (B-10).
+//! Writes arrive over HTTP on `write_listen` and commit through [`Writer`], a fixed-voter Raft group configured under
+//! `[raft]` (a group of one without it); relays subscribe to the leader's committed log on `listen` (B-10), where the
+//! voters also exchange Raft traffic. A follower answers writes and relay sessions with 503; for a write, its
+//! `bedrock-leader` header names the leader's write endpoint when `raft.writes` lists it.
 //!
 //! `PUT /v1/{dataset}/{namespace}/{key}` sets the key to the request body and `DELETE` deletes it. The response body is
 //! the committed sequence. An `Idempotency-Key` retry returns the original sequence while it remains
@@ -25,12 +27,15 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::routing::{post, put};
 use bedrock_lib::node::{self, ApiConfig, ConfigError};
 use bedrock_lib::replication::writer::{
-    CommitError, MAX_BULK_BYTES, Persistence, PersistenceMetrics, Write, Writer,
+    CommitError, Group, MAX_BULK_BYTES, Persistence, PersistenceMetrics, Write, Writer,
 };
 use bedrock_lib::replication::{Operation, pb};
 use bedrock_lib::transport;
 use prost::Message;
 use tokio::net::TcpListener;
+
+/// On a follower's 503: the leader's write endpoint, from `raft.writes`.
+pub const LEADER: &str = "bedrock-leader";
 
 /// Runs the node until Ctrl-C or SIGTERM. `main` and the simulation both start here.
 pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
@@ -46,6 +51,14 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
             "bulk_max_bytes must be between 1 and {MAX_BULK_BYTES}"
         )));
     }
+    let (id, voters) = config.raft.group(&config.node.advertised())?;
+    // Voters accept Raft traffic only over mutual TLS.
+    #[cfg(not(madsim))]
+    if voters.len() > 1 && config.node.tls.is_none() {
+        return Err(ConfigError(
+            "a write API group of more than one voter requires tls".into(),
+        ));
+    }
     #[cfg(not(madsim))]
     let factory = Arc::new(bedrock_lib::storage::slate::SlateFactory::new(
         bedrock_lib::s3::object_store(&config.s3)
@@ -53,30 +66,55 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
     ));
     #[cfg(madsim)]
     let factory = bedrock_lib::sim::namespaces();
-    let writer = Writer::open(
+    let peers = Arc::new(transport::Peers::new(&admin).with_tls(tls.clone()));
+    let group = Group {
+        id,
+        peers: (voters.len() > 1).then(|| peers.clone()),
+        voters,
+        writes: config.raft.writes.clone(),
+        bootstrap: config.raft.bootstrap,
+        engine: raft_log(&config.node)
+            .map_err(|e| ConfigError(format!("opening the Raft log: {e}")))?,
+        settings: config.raft.settings.clone(),
+    };
+    let writer = Writer::start(
         now,
         Persistence {
             factory,
             retention: config.retention,
             metrics: PersistenceMetrics::new(&admin),
         },
+        group,
     )
     .await
     .map_err(|e| ConfigError(format!("opening durable state: {e}")))?;
+    let introspected = Arc::downgrade(&writer);
+    admin.introspect(move |view, _| {
+        let writer = introspected.upgrade().filter(|_| view == "writer")?;
+        Some(introspection(&writer))
+    });
     let app = app(writer.clone(), config.write_token, config.bulk_max_bytes)?;
     let writes = TcpListener::bind(config.write_listen)
         .await
         .map_err(|e| ConfigError(format!("write_listen {}: {e}", config.write_listen)))?;
     let writes = tokio::spawn(bedrock_lib::http::serve(writes, app, tls.clone()));
-    let router = transport::server(tls.as_ref()).add_service(
-        bedrock_lib::replication::pb::relay_server::RelayServer::new(
-            bedrock_lib::relays::Hub::writer(
-                config.node.node_id.clone(),
-                writer.clone(),
-                Arc::new(transport::Peers::new(&admin).with_tls(tls.clone())),
+    let router = transport::server(tls.as_ref())
+        .add_service(
+            bedrock_lib::replication::pb::relay_server::RelayServer::new(
+                bedrock_lib::relays::Hub::writer(
+                    config.node.node_id.clone(),
+                    writer.clone(),
+                    peers,
+                ),
             ),
-        ),
-    );
+        )
+        .add_service(
+            bedrock_lib::replication::pb::writer_raft_server::WriterRaftServer::new(
+                writer.raft_service(),
+            )
+            .max_decoding_message_size(bedrock_lib::replication::quorum::MAX_PACKET)
+            .max_encoding_message_size(bedrock_lib::replication::quorum::MAX_PACKET),
+        );
     let mut replication = transport::serve(router, config.node.listen, tls);
 
     admin.set_ready(true);
@@ -114,13 +152,19 @@ pub fn app(
     bedrock_lib::http::bearer(routes, &write_token)
 }
 
+type Answer = (StatusCode, HeaderMap, String);
+
+fn answer(status: StatusCode, body: String) -> Answer {
+    (status, HeaderMap::new(), body)
+}
+
 async fn write(
     State(writer): State<Arc<Writer>>,
     Path((dataset, namespace, key)): Path<(String, String, String)>,
     method: Method,
     headers: HeaderMap,
     value: Bytes,
-) -> (StatusCode, String) {
+) -> Answer {
     let operation = match method {
         Method::DELETE => Operation::Delete,
         _ => Operation::Set(value.to_vec()),
@@ -141,9 +185,9 @@ async fn bulk(
     Path((dataset, namespace)): Path<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
-) -> (StatusCode, String) {
+) -> Answer {
     let Ok(bulk) = pb::Bulk::decode(body) else {
-        return (StatusCode::BAD_REQUEST, "invalid bulk protobuf".into());
+        return answer(StatusCode::BAD_REQUEST, "invalid bulk protobuf".into());
     };
     let changes = bulk.changes.into_iter().map(|c| (c.key, c.value)).collect();
     commit(
@@ -164,9 +208,9 @@ async fn commit(
     key: Vec<u8>,
     operation: Operation,
     headers: &HeaderMap,
-) -> (StatusCode, String) {
+) -> Answer {
     if dataset == "kv" {
-        return (
+        return answer(
             StatusCode::BAD_REQUEST,
             "customer KV writes go through the KV actor API".into(),
         );
@@ -174,7 +218,7 @@ async fn commit(
     let idempotency_key = match headers.get("idempotency-key").map(|k| k.to_str()) {
         None => None,
         Some(Ok(key)) if !key.is_empty() => Some(key.to_owned()),
-        Some(_) => return (StatusCode::BAD_REQUEST, "invalid Idempotency-Key".into()),
+        Some(_) => return answer(StatusCode::BAD_REQUEST, "invalid Idempotency-Key".into()),
     };
     let expected = match headers.get(header::IF_MATCH).map(|revision| {
         let revision = revision.to_str().ok();
@@ -182,7 +226,7 @@ async fn commit(
     }) {
         None => None,
         Some(Some(revision)) => Some(revision),
-        Some(None) => return (StatusCode::BAD_REQUEST, "invalid If-Match".into()),
+        Some(None) => return answer(StatusCode::BAD_REQUEST, "invalid If-Match".into()),
     };
     let write = Write {
         dataset,
@@ -193,21 +237,74 @@ async fn commit(
         expected,
     };
     match writer.commit(write).await {
-        Ok(sequence) => (StatusCode::OK, sequence.to_string()),
+        Ok(sequence) => answer(StatusCode::OK, sequence.to_string()),
         Err(error) => {
             let status = match error {
                 CommitError::Invalid(_) => StatusCode::BAD_REQUEST,
                 CommitError::Busy => StatusCode::TOO_MANY_REQUESTS,
                 // The body is the head, so the caller can re-read at it and plan again.
                 CommitError::Conflict { head } => {
-                    return (StatusCode::PRECONDITION_FAILED, head.to_string());
+                    return answer(StatusCode::PRECONDITION_FAILED, head.to_string());
+                }
+                CommitError::NotLeader => {
+                    let mut headers = HeaderMap::new();
+                    if let Some(leader) = writer.leader().and_then(|l| l.parse().ok()) {
+                        headers.insert(LEADER, leader);
+                    }
+                    return (StatusCode::SERVICE_UNAVAILABLE, headers, error.to_string());
                 }
                 CommitError::Fenced | CommitError::Unavailable(_) => {
                     StatusCode::SERVICE_UNAVAILABLE
                 }
             };
-            (status, error.to_string())
+            answer(status, error.to_string())
         }
+    }
+}
+
+/// `/introspect/writer`: the Raft positions and every namespace's retained tail.
+fn introspection(writer: &Writer) -> String {
+    let positions = writer.positions();
+    let namespaces: Vec<_> = writer
+        .tails()
+        .into_iter()
+        .map(|t| {
+            serde_json::json!({
+                "dataset": t.dataset,
+                "namespace": t.namespace,
+                "head": t.head,
+                "durable": t.durable,
+                "tail": t.tail,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "serving": writer.serving(),
+        "committed": positions.committed,
+        "applied": positions.applied,
+        "truncated": positions.truncated,
+        "tail": positions.tail,
+        "namespaces": namespaces,
+    })
+    .to_string()
+}
+
+/// The local Raft log, beside this node's other state.
+fn raft_log(
+    node: &node::NodeConfig,
+) -> bedrock_lib::storage::StorageResult<Arc<dyn bedrock_lib::storage::StorageEngine>> {
+    #[cfg(not(madsim))]
+    {
+        bedrock_lib::storage::rocksdb::RocksDbAdapter::open(
+            &node.data_dir.join("raft"),
+            "raft",
+            &Default::default(),
+        )
+        .map(|engine| Arc::new(engine) as Arc<dyn bedrock_lib::storage::StorageEngine>)
+    }
+    #[cfg(madsim)]
+    {
+        Ok(bedrock_lib::sim::engine(&node.data_dir, "raft"))
     }
 }
 

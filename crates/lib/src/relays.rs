@@ -665,7 +665,9 @@ impl Hub {
             Ok(None) => {}
         }
         if let Some(writer) = &self.0.writer {
-            return Some(writer.log().head(&key.0, &key.1).get());
+            return writer
+                .serving()
+                .then(|| writer.log().head(&key.0, &key.1).get());
         }
         let head = self.head(key);
         if head.get().is_none()
@@ -1140,6 +1142,9 @@ impl Hub {
             });
         }
         if let Some(writer) = &self.0.writer {
+            if !writer.serving() {
+                return Err(not_leader());
+            }
             return writer
                 .log()
                 .read(&key.0, &key.1, from, 256)
@@ -1695,6 +1700,9 @@ impl Hub {
                     _=recheck.as_mut(), if local_recovery=>recheck.as_mut().reset(crate::monotonic_now()+PROGRESS),
                 }
             } else if let Some(writer) = &self.0.writer {
+                if !writer.serving() {
+                    return Err(not_leader());
+                }
                 let head = writer.log().head(&key.0.0, &key.0.1);
                 tokio::select! {biased;
                     _=changes.wait_until(|v|*v!=local_version)=>{},
@@ -2450,6 +2458,10 @@ pub fn authorize(
     }
 }
 
+fn not_leader() -> Status {
+    Status::unavailable("this write API voter is not the leader")
+}
+
 #[tonic::async_trait]
 impl pb::relay_server::Relay for Hub {
     async fn routes(
@@ -2548,6 +2560,15 @@ impl pb::relay_server::Relay for Hub {
         if let Some(caller) = &caller {
             authorize(caller, self.0.tier, self.cell(), tier, member.as_ref())
                 .inspect_err(|status| tracing::warn!(?caller, %status, "relay session rejected"))?;
+        }
+        // A follower of the write API's Raft group has nothing to stream: relays try their next upstream.
+        if self
+            .0
+            .writer
+            .as_ref()
+            .is_some_and(|writer| !writer.serving())
+        {
+            return Err(not_leader());
         }
         let (tx, rx) = mpsc::channel(MAX_EVENTS);
         let bytes = Arc::new(AtomicUsize::new(0));

@@ -81,6 +81,15 @@ materialized crash OrderedPositions
 materialized cleanup YoungEventsSurvive
 materialized retry RetryProtection
 materialized event PendingRetained
+raft_writer buffered CommittedRecoverable
+raft_writer uncommitted NoLostAck
+raft_writer retry-tail ConsistentApply
+raft_writer replay ConsistentApply
+raft_writer regress NoRegression
+raft_writer unfenced NoRegression
+raft_writer progress CommittedRecoverable
+raft_writer closed CommittedRecoverable
+raft_writer-durable early DurableAck
 kv_actor bulk AtomicBuffered
 kv_actor torn AtomicCommitted
 kv_actor ack NoLostAck
@@ -275,7 +284,7 @@ bug() {
     fi
 }
 
-models="websocket_transport websockets websockets-local alarms relays cells follows merge materialized kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty cell volume-base volume-handoff volume-wipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small"
+models="websocket_transport websockets websockets-local alarms relays cells follows merge materialized raft_writer raft_writer-durable raft_writer-small kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty cell volume-base volume-handoff volume-wipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small"
 case "${1:-}" in
     bugs) ;;
     "") for model in $models; do pass "$model"; done ;;

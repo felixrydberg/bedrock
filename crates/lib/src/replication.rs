@@ -6,6 +6,8 @@
 
 pub mod log;
 pub mod materialized;
+pub mod quorum;
+pub mod raft;
 pub mod writer;
 
 pub mod pb {

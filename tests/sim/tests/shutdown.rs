@@ -38,7 +38,7 @@ fn service_config(node: NodeConfig, datasets: &[Dataset]) -> ServiceConfig {
         roles: vec![Role::L1],
         datasets: datasets.iter().map(|d| d.name.to_string()).collect(),
         relays: vec!["10.0.1.3:7000".into()],
-        api: "10.0.1.4:7002".into(),
+        api: vec!["10.0.1.4:7002".into()],
         s3_endpoint: S3.into(),
     }
 }
@@ -82,6 +82,7 @@ async fn every_binary_boots_and_stops_on_ctrl_c() {
                     write_token: "simulation-writer-token".into(),
                     retention: Default::default(),
                     bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
+                    raft: Default::default(),
                     s3: S3Config {
                         endpoint: S3.into(),
                         bucket: "bedrock".into(),

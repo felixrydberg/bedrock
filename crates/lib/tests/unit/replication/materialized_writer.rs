@@ -41,8 +41,19 @@ fn config(
     }
 }
 
+/// The leader's state for a namespace it has loaded.
+pub(super) fn namespace(writer: &Writer, dataset: &str, namespace: &str) -> Arc<Namespace> {
+    writer
+        .current()
+        .expect("leading")
+        .namespaces
+        .lock()
+        .unwrap()[&(dataset.to_owned(), namespace.to_owned())]
+        .clone()
+}
+
 async fn idle(writer: &Writer) {
-    let namespace = writer.namespace("kv", "one");
+    let namespace = namespace(writer, "kv", "one");
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::task::yield_now().await;
         while namespace.flow.lock().unwrap().running {
@@ -203,6 +214,15 @@ async fn event_and_retry_retention_windows_are_independent_and_survive_crash() {
         )
         .await
         .unwrap();
+        // Cleanup runs at the namespace's latest commit time, so a conflicting write at `later` brings it there.
+        let conflict = Write {
+            expected: Some(9),
+            ..write(Some("x"), None)
+        };
+        assert_eq!(
+            writer.commit(conflict).await,
+            Err(CommitError::Conflict { head: 1 })
+        );
         writer.cleanup("kv", "one").await.unwrap();
         let view = writer.bootstrap("kv", "one").await.unwrap();
         assert_eq!(view.pruned_through, expected_pruned);
@@ -435,12 +455,10 @@ async fn idle_stream_expiry_is_immediate_and_live_retry_triggers_physical_cleanu
         Ok(1)
     );
     idle(&writer).await;
-    let source = writer
-        .namespace("kv", "one")
-        .state
+    let source = namespace(&writer, "kv", "one")
+        .source
         .lock()
         .await
-        .source
         .as_ref()
         .unwrap()
         .clone();
@@ -583,12 +601,10 @@ async fn a_stale_writer_that_finds_another_writers_commits_fences_itself() {
         for _ in 0..commits {
             current.commit(write(Some("current"), None)).await.unwrap();
         }
+        let looked = stale.bootstrap("kv", "one").await;
         assert!(
-            matches!(
-                stale.bootstrap("kv", "one").await,
-                Err(StorageError::Fenced(_))
-            ),
-            "{fault:?}"
+            matches!(looked, Err(StorageError::Fenced(_))),
+            "{fault:?}: {looked:?}"
         );
         assert_eq!(
             stale.commit(write(Some("late"), None)).await,
@@ -832,5 +848,139 @@ async fn recovery_capture_is_bounded_before_the_tail_lease_starts() {
     let result = writer.begin_recovery("kv", "one").await;
     assert!(matches!(result, Err(StorageError::Unavailable(_))));
     delayed.store(false, Ordering::SeqCst);
+    writer.close().await.unwrap();
+}
+
+fn group(log: Arc<dyn crate::storage::StorageEngine>, settings: Settings) -> Group {
+    Group {
+        id: 1,
+        voters: vec!["local".into()],
+        writes: Vec::new(),
+        engine: log,
+        peers: None,
+        bootstrap: false,
+        settings,
+    }
+}
+
+/// #75 / B-09b: a retry answered from its record changes nothing, but its log entry stays after the record expires and
+/// cleanup removes it. A replay must not decide it again as a new write.
+#[tokio::test]
+async fn a_replayed_retry_keeps_its_original_revision_after_cleanup() {
+    static NOW: AtomicU64 = AtomicU64::new(1_000);
+    fn now() -> u64 {
+        NOW.load(Ordering::SeqCst)
+    }
+    let factory = Arc::new(MemoryFactory::default());
+    let log: Arc<dyn crate::storage::StorageEngine> =
+        Arc::new(crate::storage::memory::MemoryEngine::new("raft"));
+    let retention = Retention {
+        event_retention_ms: 100,
+        retry_retention_ms: 100,
+    };
+    let settings = Settings {
+        ack: Ack::Quorum,
+        persist_interval_ms: 0,
+        ..Settings::default()
+    };
+    let start = || {
+        Writer::start(
+            now,
+            config(
+                factory.clone(),
+                retention.clone(),
+                PersistenceMetrics::default(),
+            ),
+            group(log.clone(), settings.clone()),
+        )
+    };
+    let writer = start().await.unwrap();
+    assert_eq!(writer.commit(write(Some("v"), Some("k"))).await, Ok(1));
+    assert_eq!(writer.commit(write(Some("v"), Some("k"))).await, Ok(1));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while writer.positions().tail > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Cleanup runs at the namespace's latest commit time: a conflict at 1_200 brings it there.
+    NOW.store(1_200, Ordering::SeqCst);
+    let conflict = Write {
+        expected: Some(9),
+        ..write(Some("x"), None)
+    };
+    assert_eq!(
+        writer.commit(conflict).await,
+        Err(CommitError::Conflict { head: 1 })
+    );
+    writer.cleanup("kv", "one").await.unwrap();
+    assert!(
+        writer
+            .bootstrap("kv", "one")
+            .await
+            .unwrap()
+            .retries
+            .is_empty()
+    );
+    factory.crash().unwrap();
+    super::tests::crash(writer);
+
+    let restarted = start().await.unwrap();
+    assert_eq!(restarted.bootstrap("kv", "one").await.unwrap().sequence, 1);
+    assert_eq!(restarted.commit(write(Some("w"), None)).await, Ok(2));
+}
+
+/// #75 / B-09b over real SlateDB: truncation takes native checkpoints, and each verifies.
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn real_engine_truncation_takes_verified_checkpoints() {
+    let factory = Arc::new(crate::storage::slate::SlateFactory::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let settings = Settings {
+        truncate_entries: 3,
+        ..Settings::default()
+    };
+    let writer = Writer::start(
+        early,
+        config(
+            factory.clone(),
+            Retention::default(),
+            PersistenceMetrics::default(),
+        ),
+        group(
+            Arc::new(crate::storage::memory::MemoryEngine::new("raft")),
+            settings,
+        ),
+    )
+    .await
+    .unwrap();
+    for i in 1..=10 {
+        let mut entry = write(Some(&i.to_string()), None);
+        entry.namespace = if i % 2 == 0 { "even" } else { "odd" }.into();
+        writer.commit(entry).await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while writer.positions().truncated == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the log is truncated");
+    let cut = writer.store.0.read().unwrap().disk.cut.clone().unwrap();
+    assert!(!cut.checkpoints.is_empty());
+    for checkpoint in &cut.checkpoints {
+        let position = checkpoint_position(
+            factory.as_ref(),
+            &checkpoint.dataset,
+            &checkpoint.namespace,
+            &checkpoint.id,
+        )
+        .await
+        .unwrap()
+        .expect("a checkpoint holds the progress record");
+        assert_eq!(position.index, checkpoint.index);
+    }
     writer.close().await.unwrap();
 }

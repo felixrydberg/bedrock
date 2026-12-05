@@ -219,7 +219,7 @@ async fn scenario() -> u64 {
             roles: vec![Role::L1],
             datasets: vec!["quicksilver".into()],
             relays: vec![CELL.into()],
-            api: WRITER.into(),
+            api: vec![WRITER.into()],
             s3_endpoint: "http://10.0.0.99:9000".into(),
         })
         .await
