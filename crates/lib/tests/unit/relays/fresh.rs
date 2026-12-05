@@ -27,7 +27,7 @@ fn only_fixed_namespaces_of_pushed_datasets_are_askable() {
 /// read, and it stops counting `BOUND` after that.
 #[test]
 fn every_tier_adds_its_age_and_round_trip() {
-    let t0 = Instant::now();
+    let t0 = crate::monotonic_now();
     let mut relay = Asks::default();
     let mut gateway = Proofs::default();
     gateway.prove(key());
@@ -55,7 +55,7 @@ fn every_tier_adds_its_age_and_round_trip() {
 /// A relay reuses an answer for `REUSE` with the time it held it added; then the next ask waits on a new upward one.
 #[test]
 fn a_relay_reuses_an_answer_with_its_held_time() {
-    let t0 = Instant::now();
+    let t0 = crate::monotonic_now();
     let mut relay = Asks::default();
     let first = pb::Fresh {
         dataset: "auth".into(),
@@ -76,7 +76,7 @@ fn a_relay_reuses_an_answer_with_its_held_time() {
 /// Asks waiting on one upward ask are merged; another goes up only after `REUSE`, in case the first was lost.
 #[test]
 fn waiting_asks_merge_into_one_upward_ask() {
-    let t0 = Instant::now();
+    let t0 = crate::monotonic_now();
     let mut relay = Asks::default();
     let ask = |id| pb::Fresh {
         dataset: "auth".into(),
@@ -101,7 +101,7 @@ fn waiting_asks_merge_into_one_upward_ask() {
 /// An answer counts only for an ask of this session, and only for the namespace it asked about.
 #[test]
 fn stray_answers_prove_nothing() {
-    let t0 = Instant::now();
+    let t0 = crate::monotonic_now();
     let mut gateway = Proofs::default();
     gateway.prove(key());
     let ask = gateway.asks(t0).pop().unwrap();
