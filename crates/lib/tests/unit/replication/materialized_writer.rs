@@ -588,6 +588,9 @@ async fn a_writer_that_held_a_namespace_empty_fences_itself_on_reopen() {
         stale.commit(write(Some("late"), None)).await,
         Err(CommitError::Fenced)
     );
+    // The stale writer saw the foreign head before opening the store, so the current writer keeps it.
+    assert_eq!(current.commit(write(Some("after"), None)).await, Ok(2));
+    assert_eq!(current.fresh_head("kv", "one").await, Some(2));
 }
 
 /// Another writer's commits are found even after cleanup pruned them all: the stale writer's reopen sees the durable
@@ -644,6 +647,7 @@ async fn a_writer_that_held_a_namespace_fences_itself_after_the_other_writers_co
         stale.commit(write(Some("late"), None)).await,
         Err(CommitError::Fenced)
     );
+    assert_eq!(current.commit(write(Some("after"), None)).await, Ok(2));
 }
 
 /// Found by the simulation (#25 / B-23): a membership publisher waits for a bootstrap before it writes, so waiting for a

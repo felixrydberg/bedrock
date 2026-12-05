@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 
 use super::log::MemoryLog;
 use super::materialized::{
-    Committed, Materialized, Persisted, Retention, Retries, RetryRecord, Snapshot, View,
+    Committed, Materialized, Persisted, Reader, Retention, Retries, RetryRecord, Snapshot, View,
     validate_scope,
 };
 use super::{Event, Operation, stream};
@@ -214,6 +214,21 @@ impl Writer {
             Some(source) => source,
             // Reopened sources were just read, which checks ownership.
             None if state.held => {
+                // A writable open takes the store from whoever holds it, so look read-only first: a head past this
+                // writer's own means another writer committed, and this one fences itself without displacing it. A
+                // commit landing between this look and the open is still caught by the reopen, after displacing.
+                if let Some(reader) =
+                    Reader::open(self.persistence.factory.as_ref(), dataset, namespace)
+                        .await
+                        .ok()?
+                {
+                    let position = reader.position().await;
+                    let _ = reader.close().await;
+                    if position.ok()?.sequence > state.head {
+                        state.fenced = true;
+                        return None;
+                    }
+                }
                 self.source(&mut state, dataset, namespace).await.ok()?;
                 return Some(self.log.head(dataset, namespace).get());
             }
