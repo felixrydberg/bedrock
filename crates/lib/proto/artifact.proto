@@ -10,6 +10,8 @@ service ArtifactTransfer {
   // missing artifact from S3 itself, never from other peers. With `held_only`, it serves only a verified local copy and
   // answers `NOT_FOUND` without reading S3: an availability check through real traffic (#82 / B-34).
   rpc Fetch(FetchRequest) returns (stream Chunk);
+  // Which of `hashes` the node holds verified (listed and matching its SHA-256): an owner's share of a readiness check (#93 / B-45).
+  rpc Held(Hashes) returns (Hashes);
 }
 
 // Retrieval for the CDN's callers, e.g. Gateways and compute hosts (#83 / B-35, `bedrock_lib::cdn::get_artifact`).
@@ -19,6 +21,14 @@ service Retrieval {
   rpc Retrieve(RetrieveRequest) returns (stream Chunk);
 }
 
+// Readiness of a set of artifacts in one cell (#93 / B-45, `bedrock_lib::cdn::ready`), served by `bedrock-cdn` and
+// forwarded between cells by Gateways.
+service Readiness {
+  // Whether every owner of each artifact's range in the cell's placement directory, at least two, holds it verified.
+  // An unreachable owner or a range without two owners makes the set not ready; it is never an error.
+  rpc Ready(Hashes) returns (ReadyReply);
+}
+
 // `hash` is the artifact's 32-byte SHA-256.
 message FetchRequest {
   bytes hash = 1;
@@ -26,3 +36,6 @@ message FetchRequest {
 }
 message RetrieveRequest { bytes hash = 1; }
 message Chunk { bytes data = 1; }
+// 32-byte SHA-256s.
+message Hashes { repeated bytes hashes = 1; }
+message ReadyReply { bool ready = 1; }

@@ -23,6 +23,7 @@
 //! callers reach it with `bedrock_lib::cdn::get_artifact`, and read path rows with `bedrock_lib::cdn::get_path` from the
 //! `cdn` range owners' `Reads` service.
 
+use std::collections::BTreeSet;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,6 +52,7 @@ use crate::retention::Placement;
 pub use bedrock_lib::cdn::{DEADLINE, pb};
 use pb::artifact_transfer_client::ArtifactTransferClient;
 pub use pb::artifact_transfer_server::ArtifactTransferServer;
+pub use pb::readiness_server::ReadinessServer;
 pub use pb::retrieval_server::RetrievalServer;
 
 /// Bounds each peer call and each chunk read. A peer's first answer may wait on its own S3 fetch.
@@ -203,6 +205,26 @@ impl Transfer {
         self.fetch_peer(peer, hash, true).await
     }
 
+    /// Which of `hashes` `peer` holds verified (#93 / B-45). One control-class call, answered from its inventory.
+    pub async fn held_of(&self, peer: &Member, hashes: &[Hash]) -> Result<BTreeSet<Hash>, Status> {
+        let channel = self
+            .peers
+            .pinned(&peer.address, Class::Control, identity(peer))
+            .map_err(|e| Status::unavailable(e.to_string()))?;
+        let request = pb::Hashes {
+            hashes: hashes
+                .iter()
+                .map(|h| Bytes::copy_from_slice(&h.0))
+                .collect(),
+        };
+        let mut client = ArtifactTransferClient::new(channel);
+        let reply = self
+            .peers
+            .call(&peer.address, Class::Control, TIMEOUT, client.held(request))
+            .await?;
+        hashes_of(&reply.into_inner())
+    }
+
     /// The artifact streamed from `peer` and verified, or `None` when the peer could not find it.
     async fn fetch_peer(
         &self,
@@ -210,16 +232,9 @@ impl Transfer {
         hash: &Hash,
         held_only: bool,
     ) -> Result<Option<Bytes>, Status> {
-        // Under mutual TLS an unpinned channel accepts only relays and the API: a peer must be the member it names.
-        let identity = Identity {
-            service: peer.service.clone(),
-            cell: peer.cell.clone(),
-            node_id: peer.node_id.clone(),
-            host: bedrock_lib::transport::host_of(&peer.address).into(),
-        };
         let channel = self
             .peers
-            .pinned(&peer.address, Class::Bulk, identity)
+            .pinned(&peer.address, Class::Bulk, identity(peer))
             .map_err(|e| Status::unavailable(e.to_string()))?;
         let peer = peer.address.as_str();
         let request = pb::FetchRequest {
@@ -259,6 +274,29 @@ impl Transfer {
     }
 }
 
+/// Under mutual TLS an unpinned channel accepts only relays and the API: a peer must be the member it names.
+fn identity(peer: &Member) -> Identity {
+    Identity {
+        service: peer.service.clone(),
+        cell: peer.cell.clone(),
+        node_id: peer.node_id.clone(),
+        host: bedrock_lib::transport::host_of(&peer.address).into(),
+    }
+}
+
+/// The SHA-256s of a [`pb::Hashes`], each 32 bytes.
+pub fn hashes_of(message: &pb::Hashes) -> Result<BTreeSet<Hash>, Status> {
+    message
+        .hashes
+        .iter()
+        .map(|hash| {
+            <[u8; 32]>::try_from(&hash[..])
+                .map(Hash)
+                .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))
+        })
+        .collect()
+}
+
 /// Runs `fetch` in `flights`, or joins the one running for `key`.
 async fn coalesced<K: Ord + Clone, F: Future<Output = StorageResult<Option<Bytes>>>>(
     flights: &Coalescer<K, Landed>,
@@ -296,6 +334,20 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
             self.get(&lane, &hash, &[]).await
         };
         answer(&hash, got, &self.metrics, "to_peer")
+    }
+
+    async fn held(&self, request: Request<pb::Hashes>) -> Result<Response<pb::Hashes>, Status> {
+        if let Some(caller) = Caller::of(&request) {
+            caller.require(&["cdn"], None)?;
+        }
+        let held = self
+            .artifacts
+            .held_verified(&hashes_of(request.get_ref())?)
+            .await
+            .map_err(|e| Status::unavailable(e.to_string()))?;
+        Ok(Response::new(pb::Hashes {
+            hashes: held.iter().map(|h| Bytes::copy_from_slice(&h.0)).collect(),
+        }))
     }
 }
 

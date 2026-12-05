@@ -1,9 +1,11 @@
 //! #82 / B-34 acceptance over the real entry points: after a publish writes ref keys through the API, each artifact is
 //! held, verified, by exactly two of the cell's four `bedrock-cdn` nodes, the owners of its range, and a held-only ask
-//! of any other node finds nothing. Runs the real relay, API and CDN entry points. Replay one seed with
+//! of any other node finds nothing. #93 / B-45 acceptance follows ([`readiness`]). Runs the real relay, API and CDN
+//! entry points. Replay one seed with
 //! `BEDROCK_CDN_HOLDERS_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,6 +13,7 @@ use bedrock_cdn::artifact_storage::{Artifacts, Hash, Memory, Origin};
 use bedrock_cdn::artifact_transfer::Transfer;
 use bedrock_cdn::paths::ref_key;
 use bedrock_lib::admin::Admin;
+use bedrock_lib::client::Client;
 use bedrock_lib::health::protection;
 use bedrock_lib::health::storage::StorageHealth;
 use bedrock_lib::membership::View;
@@ -29,6 +32,7 @@ use bedrock_lib::transport::Peers;
 use http_body_util::Full;
 use hyper::body::Bytes;
 use madsim::runtime::{Handle, NodeHandle, Runtime};
+use madsim::task::NodeId;
 use tokio::time::sleep;
 
 const API: &str = "10.0.6.1";
@@ -187,23 +191,24 @@ async fn scenario() -> Vec<String> {
     for ip in RELAYS {
         spawn(ip, ip, move || bedrock_relay::run(relay(ip)));
     }
+    let mut nodes = BTreeMap::new();
     for (i, ip) in HOLDERS.iter().enumerate() {
         let config = holder(&format!("cdn-{}", i + 1), ip);
-        spawn(&config.node.node_id.clone(), ip, move || {
-            bedrock_cdn::run(config.clone())
-        });
+        let name = config.node.node_id.clone();
+        let node = spawn(&name, ip, move || bedrock_cdn::run(config.clone()));
+        nodes.insert(name, node.id());
     }
     handle
         .create_node()
         .name("client")
         .ip("10.0.6.90".parse().unwrap())
         .build()
-        .spawn(check())
+        .spawn(check(nodes))
         .await
         .unwrap()
 }
 
-async fn check() -> Vec<String> {
+async fn check(nodes: BTreeMap<String, NodeId>) -> Vec<String> {
     let started = bedrock_lib::monotonic_now();
     let mut trace = Vec::new();
     // A client that only asks holders for their copies; its own S3 is empty.
@@ -272,7 +277,58 @@ async fn check() -> Vec<String> {
             sleep(Duration::from_millis(500)).await;
         }
     }
+    readiness(&hashes, &nodes, &mut trace).await;
     trace
+}
+
+/// Polls the cell's readiness (#93 / B-45) of `hashes` until it is `want`, within 180 s.
+async fn ready_becomes(client: &Client, hashes: &[Hash], want: bool, what: &str) {
+    let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(180);
+    while bedrock_lib::cdn::ready(client, hashes).await.ok() != Some(want) {
+        assert!(
+            bedrock_lib::monotonic_now() < deadline,
+            "{what} within 180 s"
+        );
+        sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// #93 / B-45 acceptance: the published set reports ready; then every first request is an L2 hit, proven by retrieving
+/// it with S3 emptied; losing a holder makes the set not ready, and its restart (an empty cache, refilled by prewarm
+/// repair) makes it ready again.
+async fn readiness(hashes: &[Hash], nodes: &BTreeMap<String, NodeId>, trace: &mut Vec<String>) {
+    let started = bedrock_lib::monotonic_now();
+    let admin = Admin::new();
+    let relays = RELAYS.iter().map(|ip| format!("{ip}:7000")).collect();
+    let client = Client::new(&admin, Arc::new(Peers::new(&admin)), relays, String::new());
+    ready_becomes(&client, hashes, true, "the published set is ready").await;
+    trace.push(format!("{} ready", started.elapsed().as_millis()));
+
+    // With S3 empty, any request that missed L2 would fail or find nothing.
+    let s3 = Memory::shared();
+    let saved = std::mem::take(&mut *s3.0.lock().unwrap());
+    for (i, sha256) in hashes.iter().enumerate() {
+        let got = bedrock_lib::cdn::get_artifact(&client, sha256).await;
+        assert_eq!(got.ok().flatten(), Some(artifact(i)), "{i} is an L2 hit");
+    }
+    *s3.0.lock().unwrap() = saved;
+    trace.push(format!("{} all l2 hits", started.elapsed().as_millis()));
+
+    // Lose a holder of the first artifact.
+    let table = client.routes("cdn", None).await.unwrap();
+    let directory = table.directories.get("cdn").cloned().unwrap_or_default();
+    let lost = placement::owners(&directory, placement::content(&hashes[0].0))[0]
+        .node
+        .clone();
+    Handle::current().kill(nodes[&lost]);
+    ready_becomes(&client, hashes, false, "losing a holder unreadies the set").await;
+    trace.push(format!(
+        "{} {lost} lost, not ready",
+        started.elapsed().as_millis()
+    ));
+    Handle::current().restart(nodes[&lost]);
+    ready_becomes(&client, hashes, true, "the set is ready again after repair").await;
+    trace.push(format!("{} ready again", started.elapsed().as_millis()));
 }
 
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
