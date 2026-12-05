@@ -62,6 +62,7 @@ fn node() -> Transfer {
         Arc::new(artifacts),
         Arc::new(Peers::new(&admin)),
         &protection::Metrics::new(&admin),
+        &Default::default(),
     )
 }
 
@@ -234,7 +235,14 @@ async fn a_trickling_peer_is_abandoned_at_the_deadline() {
             sleep(Duration::from_millis(10)).await;
             let started = bedrock_lib::monotonic_now();
             let got = node()
-                .get("cell-a", &Hash::of(&artifact()), &[peer.to_string()])
+                .get(
+                    "cell-a",
+                    &Hash::of(&artifact()),
+                    &[bedrock_lib::replication::pb::Member {
+                        address: peer.to_string(),
+                        ..Default::default()
+                    }],
+                )
                 .await;
             assert_eq!(got.unwrap().unwrap(), artifact());
             let took = bedrock_lib::monotonic_now() - started;

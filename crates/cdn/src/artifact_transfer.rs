@@ -27,14 +27,21 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bedrock_lib::admin::Admin;
 use bedrock_lib::datasets::capabilities::{CDN, COMPUTE, GATEWAY};
 use bedrock_lib::health::fallback::{self, Found, Read, ReadKey, SourceChain, Tier};
 use bedrock_lib::health::protection::{self, Coalescer, Limiter, S3_FETCHES};
 use bedrock_lib::placement;
 use bedrock_lib::relays::sources::Sources;
+use bedrock_lib::replication::pb::Member;
 use bedrock_lib::storage::{ErrorContext, StorageError, StorageResult};
+use bedrock_lib::transport::tls::Identity;
 use bedrock_lib::transport::{Caller, Class, Peers};
 use bytes::{Bytes, BytesMut};
+use prometheus_client::encoding::EncodeLabelSet;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
 use tokio_stream::Stream;
 use tonic::{Code, Request, Response, Status};
 
@@ -56,9 +63,48 @@ const PEER_LANE: &str = "peer";
 /// A finished fetch: the lane that led it, and its answer.
 type Landed = (String, StorageResult<Option<Bytes>>);
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
+struct Flow {
+    /// `from_s3`, `from_peer`, `to_peer` or `to_caller`.
+    flow: &'static str,
+}
+
+/// The CDN's dashboard inputs beside the tier outcomes of `fallback_tier_reads` (#84 / B-36), registered once per
+/// process.
+#[derive(Clone, Default)]
+pub struct Metrics {
+    bytes: Family<Flow, Counter>,
+    /// Retained artifacts of this node's ranges it holds verified: its L2 replicas.
+    pub replicas: Gauge,
+}
+
+impl Metrics {
+    pub fn new(admin: &Admin) -> Self {
+        let metrics = Metrics::default();
+        admin.register(
+            "cdn_transfer_bytes",
+            "Verified artifact bytes moved, by flow (from_s3, from_peer, to_peer, to_caller)",
+            metrics.bytes.clone(),
+        );
+        admin.register(
+            "cdn_l2_replicas",
+            "Retained artifacts of this node's ranges that it holds verified",
+            metrics.replicas.clone(),
+        );
+        metrics
+    }
+
+    fn moved(&self, flow: &'static str, bytes: &Bytes) {
+        self.bytes
+            .get_or_create(&Flow { flow })
+            .inc_by(bytes.len() as u64);
+    }
+}
+
 pub struct Transfer {
     artifacts: Arc<Artifacts>,
     peers: Arc<Peers>,
+    metrics: Metrics,
     /// Fetches asking peers. Peers' requests never join these, so two nodes asking each other never wait on each other.
     /// Keyed by the sources too: a failure behind one caller's peers says nothing about another's.
     from_peers: Coalescer<(Hash, Vec<String>), Landed>,
@@ -72,25 +118,27 @@ impl Transfer {
     pub fn new(
         artifacts: Arc<Artifacts>,
         peers: Arc<Peers>,
-        metrics: &protection::Metrics,
+        protection: &protection::Metrics,
+        metrics: &Metrics,
     ) -> Self {
         Transfer {
             artifacts,
             peers,
-            from_peers: Coalescer::new("artifact_peers", metrics),
-            from_s3: Coalescer::new("artifact", metrics),
-            s3: Limiter::new("artifact_s3", S3_FETCHES, metrics),
+            metrics: metrics.clone(),
+            from_peers: Coalescer::new("artifact_peers", protection),
+            from_s3: Coalescer::new("artifact", protection),
+            s3: Limiter::new("artifact_s3", S3_FETCHES, protection),
         }
     }
 
-    /// The verified artifact from the local cache, then `sources` (peer addresses, in order), then S3; `Ok(None)` when
+    /// The verified artifact from the local cache, then `sources` (peers, in order), then S3; `Ok(None)` when
     /// S3 has no artifact by that hash. `lane` pays for an S3 fetch: the caller's cell, or its own lane for background
     /// work, e.g. `cell-a/warm` for prewarming.
     pub async fn get(
         &self,
         lane: &str,
         hash: &Hash,
-        sources: &[String],
+        sources: &[Member],
     ) -> StorageResult<Option<Bytes>> {
         if sources.is_empty() {
             return self.fetch_s3(lane, hash).await;
@@ -108,20 +156,27 @@ impl Transfer {
             }
             self.fetch_s3(lane, hash).await
         };
-        coalesced(&self.from_peers, (*hash, sources.to_vec()), lane, fetch).await
+        let addresses = sources.iter().map(|peer| peer.address.clone()).collect();
+        coalesced(&self.from_peers, (*hash, addresses), lane, fetch).await
     }
 
-    /// The verified artifact from the first of `sources` (peer addresses, in order) that has it or reads it from S3,
+    /// The verified artifact from the first of `sources` (peers, in order) that has it or reads it from S3,
     /// then cached here; `None` when none could serve it. Not coalesced: callers coalesce.
-    async fn via_peers(&self, hash: &Hash, sources: &[String]) -> Option<Bytes> {
-        for peer in self.peers.health().route(sources) {
+    async fn via_peers(&self, hash: &Hash, sources: &[Member]) -> Option<Bytes> {
+        let addresses: Vec<&str> = sources.iter().map(|peer| peer.address.as_str()).collect();
+        for &address in self.peers.health().route(&addresses) {
+            let Some(peer) = sources.iter().find(|peer| peer.address == address) else {
+                continue;
+            };
             match self.fetch_peer(peer, hash, false).await {
                 Ok(Some(bytes)) => {
                     self.artifacts.fill(hash, bytes.clone()).await;
                     return Some(bytes);
                 }
                 Ok(None) => {}
-                Err(status) => tracing::warn!(%peer, %hash, %status, "artifact transfer failed"),
+                Err(status) => {
+                    tracing::warn!(peer = %peer.node_id, %hash, %status, "artifact transfer failed")
+                }
             }
         }
         None
@@ -133,28 +188,40 @@ impl Transfer {
                 return Ok(Some(bytes));
             }
             let _permit = self.s3.acquire(lane).await?;
-            self.artifacts.fetch_origin(hash).await
+            let got = self.artifacts.fetch_origin(hash).await;
+            if let Ok(Some(bytes)) = &got {
+                self.metrics.moved("from_s3", bytes);
+            }
+            got
         };
         coalesced(&self.from_s3, *hash, lane, fetch).await
     }
 
     /// `peer`'s verified copy of the artifact, or `None` when it holds none; it never reads S3 for this. Nothing is
     /// cached here.
-    pub async fn held(&self, peer: &str, hash: &Hash) -> Result<Option<Bytes>, Status> {
+    pub async fn held(&self, peer: &Member, hash: &Hash) -> Result<Option<Bytes>, Status> {
         self.fetch_peer(peer, hash, true).await
     }
 
     /// The artifact streamed from `peer` and verified, or `None` when the peer could not find it.
     async fn fetch_peer(
         &self,
-        peer: &str,
+        peer: &Member,
         hash: &Hash,
         held_only: bool,
     ) -> Result<Option<Bytes>, Status> {
+        // Under mutual TLS an unpinned channel accepts only relays and the API: a peer must be the member it names.
+        let identity = Identity {
+            service: peer.service.clone(),
+            cell: peer.cell.clone(),
+            node_id: peer.node_id.clone(),
+            host: bedrock_lib::transport::host_of(&peer.address).into(),
+        };
         let channel = self
             .peers
-            .channel(peer, Class::Bulk)
+            .pinned(&peer.address, Class::Bulk, identity)
             .map_err(|e| Status::unavailable(e.to_string()))?;
+        let peer = peer.address.as_str();
         let request = pb::FetchRequest {
             hash: Bytes::copy_from_slice(&hash.0),
             held_only,
@@ -187,6 +254,7 @@ impl Transfer {
                 body.len()
             )));
         }
+        self.metrics.moved("from_peer", &body);
         Ok(Some(body))
     }
 }
@@ -227,19 +295,26 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
         } else {
             self.get(&lane, &hash, &[]).await
         };
-        answer(&hash, got)
+        answer(&hash, got, &self.metrics, "to_peer")
     }
 }
 
-/// The artifact streamed in chunks, or the status of a failed lookup.
-fn answer(hash: &Hash, got: StorageResult<Option<Bytes>>) -> Result<Response<Chunks>, Status> {
+/// The artifact streamed in chunks, or the status of a failed lookup. Each chunk counts toward `flow` as it is
+/// emitted, so an abandoned stream counts only what was sent.
+fn answer(
+    hash: &Hash,
+    got: StorageResult<Option<Bytes>>,
+    metrics: &Metrics,
+    flow: &'static str,
+) -> Result<Response<Chunks>, Status> {
     match got {
         // The stream is polled only as the bulk connection's flow control allows.
         Ok(Some(bytes)) => {
+            let metrics = metrics.clone();
             let chunks = (0..bytes.len()).step_by(CHUNK).map(move |at| {
-                Ok(pb::Chunk {
-                    data: bytes.slice(at..bytes.len().min(at + CHUNK)),
-                })
+                let data = bytes.slice(at..bytes.len().min(at + CHUNK));
+                metrics.moved(flow, &data);
+                Ok(pb::Chunk { data })
             });
             Ok(Response::new(Box::pin(tokio_stream::iter(chunks))))
         }
@@ -273,6 +348,7 @@ impl ReadKey for Get {
 pub struct Retrieval {
     cell: String,
     chain: SourceChain<Get>,
+    metrics: Metrics,
 }
 
 impl Retrieval {
@@ -283,9 +359,10 @@ impl Retrieval {
         me: String,
         domain: String,
         cell: String,
-        metrics: &fallback::Metrics,
+        metrics_of_tiers: &fallback::Metrics,
         protection: &protection::Metrics,
     ) -> Self {
+        let metrics = transfer.metrics.clone();
         let placed = Arc::new(Placed {
             transfer: transfer.clone(),
             placement,
@@ -303,7 +380,8 @@ impl Retrieval {
         ];
         Retrieval {
             cell,
-            chain: SourceChain::new(CDN, tiers, metrics, protection),
+            chain: SourceChain::new(CDN, tiers, metrics_of_tiers, protection),
+            metrics,
         }
     }
 
@@ -337,7 +415,12 @@ impl pb::retrieval_server::Retrieval for Retrieval {
         let hash = <[u8; 32]>::try_from(&request.get_ref().hash[..])
             .map(Hash)
             .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))?;
-        answer(&hash, self.get_artifact(&lane, &hash).await)
+        answer(
+            &hash,
+            self.get_artifact(&lane, &hash).await,
+            &self.metrics,
+            "to_caller",
+        )
     }
 }
 
@@ -412,7 +495,7 @@ impl Tier<Get> for Holders {
         );
         let mut failed = None;
         for holder in holders.iter().filter(|m| m.node_id != self.placed.me) {
-            match transfer.held(&holder.address, &key.hash).await {
+            match transfer.held(holder, &key.hash).await {
                 Ok(Some(bytes)) => {
                     transfer.artifacts.fill(&key.hash, bytes.clone()).await;
                     return Ok(found(bytes));
@@ -440,10 +523,10 @@ impl Tier<Get> for AsPeers {
 
     async fn read(&self, key: &Get, _: u64) -> StorageResult<Read> {
         let (members, directory) = (self.0.placement)().map_err(unavailable)?;
-        let sources: Vec<String> = placement::owners(&directory, placement::content(&key.hash.0))
+        let sources: Vec<Member> = placement::owners(&directory, placement::content(&key.hash.0))
             .iter()
             .filter(|owner| owner.node != self.0.me)
-            .filter_map(|owner| Some(members.get(&owner.node)?.address.clone()))
+            .filter_map(|owner| members.get(&owner.node).cloned())
             .collect();
         Ok(match self.0.transfer.via_peers(&key.hash, &sources).await {
             Some(bytes) => found(bytes),

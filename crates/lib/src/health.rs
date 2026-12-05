@@ -132,15 +132,21 @@ impl Health {
         }
     }
 
-    /// `candidates` in order, without peers whose breaker is open. When that leaves none, all of them: a breaker bug
-    /// must not take down a whole bucket (fail open).
-    pub fn route<'a, T: AsRef<str>>(&self, candidates: &'a [T]) -> Vec<&'a T> {
+    /// `candidates` in order, without peers whose breaker is open and backing off; one past its backoff stays, so the
+    /// next call is its probe. May be empty: for a caller that has somewhere else to go.
+    pub fn usable<'a, T: AsRef<str>>(&self, candidates: &'a [T]) -> Vec<&'a T> {
         let now = now();
         let breakers = self.breakers.lock().unwrap();
-        let usable: Vec<&T> = candidates
+        candidates
             .iter()
             .filter(|p| breakers.get(p.as_ref()).is_none_or(|b| b.usable(now)))
-            .collect();
+            .collect()
+    }
+
+    /// [`Health::usable`]; when that leaves none, all of them: a breaker bug must not take down a whole bucket (fail
+    /// open).
+    pub fn route<'a, T: AsRef<str>>(&self, candidates: &'a [T]) -> Vec<&'a T> {
+        let usable = self.usable(candidates);
         if usable.is_empty() && !candidates.is_empty() {
             self.fail_open.inc();
             return candidates.iter().collect();

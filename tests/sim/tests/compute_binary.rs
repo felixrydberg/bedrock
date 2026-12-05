@@ -10,7 +10,8 @@
 //! - #148 / S-20b: in a three-cell DC, every cell stores the committed counter, and after sleeping the actor wakes
 //!   from its persisted value through the Gateway. Then a sibling slot cell is lost whole: the holder keeps
 //!   committing, and when it dies too the other host, which never read the lost cell's table, takes over within a
-//!   lease plus a wake (#124 / S-16's cell-loss check).
+//!   lease plus a wake (#124 / S-16's cell-loss check). #61 / B-29: a customer-KV write acknowledged before the loss
+//!   reads back after it and the holder's death, and the next write takes the next revision.
 //!
 //! Replay one seed with `BEDROCK_COMPUTE_BINARY_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
@@ -31,6 +32,7 @@ use bedrock_lib::actors::{self, ActorId, Dc, Kind, Regions, Topology, topology_k
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::{COMPUTE, GATEWAY as GATEWAY_SERVICE, VOLUME};
+use bedrock_lib::kv;
 use bedrock_lib::node::{
     ApiConfig, Budget, Location, MembershipSettings, NodeConfig, RelayConfig, Role, ServiceConfig,
     Tier,
@@ -209,6 +211,7 @@ fn compute(ip: &'static str, multicell: bool) -> NodeHandle {
             ComputeConfig {
                 node: node(&compute_name(ip), ip),
                 relays: addresses(&RELAYS),
+                sockets: Default::default(),
                 sibling_relays: siblings(0, multicell),
             },
             Arc::new(RustExecutor::new([(Kind::D1, counter)])),
@@ -417,6 +420,7 @@ async fn scenario(multicell: bool) -> Vec<String> {
             relays: addresses(&RELAYS),
             internal_limit: bedrock_gateway::INTERNAL_LIMIT,
             actor_cache: bedrock_gateway::actors::CACHE,
+            sockets: Default::default(),
         })
     });
     let hosts: BTreeMap<String, NodeHandle> = COMPUTES
@@ -463,6 +467,32 @@ async fn scenario(multicell: bool) -> Vec<String> {
         namespace: "ns".into(),
         id: id.to_string(),
         kind: Kind::D1 as i32,
+    };
+    // A KV namespace whose actor also keeps its first slot in cell A, so the lost cell holds one of its slots, and
+    // wakes on the same host as the counter, so killing that host kills the KV holder too.
+    let kv_namespace = (0u64..)
+        .map(|n| format!("{n:032x}"))
+        .find(|ns| {
+            let kv_actor = kv::actor(&regions, "eu", ns).unwrap();
+            let kv_id = ActorId::parse(&regions, &kv_actor.id).unwrap();
+            actors::cells_of(&kv_id, &topology).unwrap()[0] == CELL
+                && actors::wake_host(&kv_id, &topology, &members, |_| true)
+                    .unwrap()
+                    .is_some_and(|host| host.node_id == wake)
+        })
+        .unwrap();
+    let kv_record = kv::Record {
+        format_version: 1,
+        id: kv_namespace.clone(),
+        tenant: "tenant".into(),
+        title: kv_namespace.clone(),
+        home_region: "eu".into(),
+        storage: format!("kv/{kv_namespace}"),
+        storage_format: 1,
+        cache_ttl_seconds: 60,
+        state: kv::Lifecycle::Active as i32,
+        created_at: 1,
+        ..Default::default()
     };
 
     handle
@@ -597,6 +627,42 @@ async fn scenario(multicell: bool) -> Vec<String> {
                 assert_eq!(fourth, format!("{wake}#2 4"));
                 trace.extend([third, fourth]);
 
+                let directory = kv::DirectoryView::new(Arc::new(client_at(&RELAYS)));
+                let kv_call = |operation| {
+                    let request = kv::Request {
+                        tenant: "tenant".into(),
+                        operation: Some(operation),
+                        ..Default::default()
+                    };
+                    let (directory, record) = (&directory, &kv_record);
+                    async move { kv::call(directory, record, request).await.ok() }
+                };
+                let kv_write = |key: &str, retry: &str| {
+                    kv::request::Operation::Write(kv::Write {
+                        changes: vec![kv::Mutation {
+                            key: key.as_bytes().to_vec(),
+                            value: Some(kv::Stored {
+                                value: b"kept".to_vec(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                        retry: Some(retry.into()),
+                        expected: None,
+                    })
+                };
+                let record_key = format!("kv/namespaces/{kv_namespace}");
+                until("KV namespace record", Duration::from_secs(60), || {
+                    put(record_key.as_bytes(), kv_record.encode_to_vec())
+                })
+                .await;
+                let acknowledged = until("KV write", Duration::from_secs(120), || {
+                    kv_call(kv_write("before", "before-loss"))
+                })
+                .await
+                .revision;
+                trace.push(format!("kv before the loss at {acknowledged}"));
+
                 // #124 / S-16, deferred here: a sibling slot cell is lost whole (relays, Quicksilver, volume). The
                 // holder keeps committing on the two other slots.
                 let lost = slots[2];
@@ -627,6 +693,30 @@ async fn scenario(multicell: bool) -> Vec<String> {
                     "{taken} after {:?}",
                     bedrock_lib::monotonic_now() - killed
                 ));
+
+                let get = kv::request::Operation::Get(kv::Get {
+                    keys: vec![b"before".to_vec()],
+                    min_revision: acknowledged,
+                });
+                let read =
+                    until("KV read after the loss", AVAILABLE, || kv_call(get.clone())).await;
+                // As above: the attempt that succeeds must also be in time.
+                assert!(bedrock_lib::monotonic_now() - killed <= AVAILABLE);
+                assert!(read.revision >= acknowledged);
+                assert_eq!(
+                    read.items[0].value.as_ref().map(|v| v.value.as_slice()),
+                    Some(b"kept".as_slice()),
+                    "no acknowledged KV write is lost with a cell"
+                );
+                let writing = bedrock_lib::monotonic_now();
+                let next = until("KV write after the loss", AVAILABLE, || {
+                    kv_call(kv_write("after", "after-loss"))
+                })
+                .await
+                .revision;
+                assert!(bedrock_lib::monotonic_now() - writing <= AVAILABLE);
+                assert_eq!(next, acknowledged + 1);
+                trace.push(format!("kv after the loss at {next}"));
                 return trace;
             }
 
@@ -690,6 +780,7 @@ async fn scenario(multicell: bool) -> Vec<String> {
                             payload: b"incr".to_vec(),
                             host: String::new(),
                             alarm_ms: None,
+                            socket: None,
                         })
                         .await
                         .ok()

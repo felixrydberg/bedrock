@@ -124,6 +124,14 @@ restarts every process in turn. Each range must keep its dataset's replica count
 3 for Quicksilver, 2 for the CDN) that hold data throughout, and the run ends with the same convergence, disk and
 damage checks.
 
+`scripts/crash.sh cdn` (#84 / B-36) is the CDN's end-to-end acceptance run, in two cells of two regions (`eu-1a`, with
+the API, and `us-1a`), each with region and cell relays and three machines of `bedrock-quicksilver`, `bedrock-kv` and
+`bedrock-cdn`. It publishes deployments with the `lib/cdn` client and reads them from both regions with `get_path` and
+`get_artifact` as a Gateway of each cell does, through relay kills mid-publish, an L2 holder's death, a damaged artifact
+cache, concurrent cold requests and one service killed beside the others on a machine. It checks two verified holders
+per artifact per cell with held-only asks, and S3 use and replica counts through `/metrics`, the inputs of
+`deploy/dashboards/cdn.json`. It runs locally, not in CI.
+
 Assertions check only this process's own memory, and stay on in release: a release build aborts on panic and on integer
 overflow, so containers must restart on exit. Data from disk or the network is never asserted on, because one bad event
 reaches every relay; it fails with an explicit error.

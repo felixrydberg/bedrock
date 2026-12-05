@@ -1128,6 +1128,10 @@ impl Writer {
         !state.fenced
     }
 
+    pub(crate) async fn wait_stopped(&self) {
+        let _ = self.wait::<()>(|_| None).await;
+    }
+
     /// Waits until `ready` returns a value, failing once the writer stops serving, even when an acknowledgement that
     /// arrived after the fence made it ready.
     async fn wait<R>(&self, mut ready: impl FnMut(&mut State) -> Option<R>) -> Result<R, Error> {
