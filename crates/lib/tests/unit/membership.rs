@@ -115,6 +115,7 @@ fn announced_entries_are_validated() {
                     span: Some(pb::Span { start, end }),
                     bytes: 1,
                     middle,
+                    ..Default::default()
                 })
                 .collect(),
             ..ready("kv-1")
@@ -126,6 +127,19 @@ fn announced_entries_are_validated() {
     assert!(sizes(&[(5, 5, 0)]).is_err());
     assert!(sizes(&[(0, 10, 10)]).is_err());
     assert!(sizes(&[(0, 0, 0), (0, 0, 0)]).is_err());
+    // At most 64 sub-bucket loads per range (#127 / S-19).
+    let loads = |n: usize| {
+        validate(&pb::Member {
+            sizes: vec![pb::RangeSize {
+                span: Some(pb::Span { start: 0, end: 0 }),
+                load: vec![1; n],
+                ..Default::default()
+            }],
+            ..ready("kv-1")
+        })
+    };
+    assert!(loads(bedrock_lib::placement::LOAD_BUCKETS).is_ok());
+    assert!(loads(bedrock_lib::placement::LOAD_BUCKETS + 1).is_err());
 }
 
 #[test]
