@@ -274,7 +274,9 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
         let settings = reconciliation::Config {
             burst: 64,
             refill: Duration::from_millis(10),
-            // Above B-31's whole-transfer deadline, so a slow peer falls back to S3 within one repair.
+            // Two of B-31's whole-transfer deadlines: the held copies of the range's other holders share the first, and a
+            // repair whose holders used it up reads S3 at once, so a slow or hung holder falls back to S3 within one
+            // repair. Otherwise an owner ahead and then S3 have the rest.
             repair_timeout: artifact_transfer::DEADLINE * 2,
             base_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),

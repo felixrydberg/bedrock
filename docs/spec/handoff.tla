@@ -19,7 +19,8 @@ EXTENDS Naturals, FiniteSets, Sequences, TLC
 \* (the revision that gave it) and a report counts only for the generation it was copied for. A
 \* node can also lose its disk while it is down (Wipe).
 \* With Bytes (#91 / B-43, the `cdn` dataset) relay streams carry the data (ref keys), and the data names
-\* artifacts whose bytes the node fetches itself: bytes is whether it holds every one its copy names. Its
+\* artifacts whose bytes the node fetches itself: bytes is whether it holds every one its copy names that S3 has (one
+\* S3 proved absent has no bytes anywhere, so it is left out and counts as held, user decision 2026-12-04). Its
 \* relay counts it ready only once the streams are done and the node's report says it holds those bytes,
 \* so a leaving owner goes only once another owner holds the artifacts. The node keeps its bytes on disk.
 \* Bug names a deliberate bug for the check that must catch it (scripts/tlc.sh); "none" is the protocol.

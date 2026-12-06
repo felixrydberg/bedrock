@@ -30,7 +30,7 @@ use prometheus_client::metrics::gauge::Gauge;
 use tonic::{Code, Status};
 
 use crate::artifact_storage::{Artifacts, Hash};
-use crate::artifact_transfer::Transfer;
+use crate::artifact_transfer::{DEADLINE, Transfer};
 use crate::paths::ref_prefix;
 
 /// Whether `engine` holds a ref key of `sha256` in any namespace. Only meaningful on a holder of the artifact's range.
@@ -256,30 +256,40 @@ impl Reconcile for Prewarm {
     }
 
     async fn repair(&self, sha256: &Hash, sources: &Sources) -> Result<(), Error> {
-        // Held-only asks never read S3 nor wait on another fetch, so asking holders behind this one cannot loop.
+        // Held-only asks never read S3 nor wait on another fetch, so asking holders behind this one cannot loop. They
+        // share one transfer deadline, however many there are, so the rest of the repair's time is left for S3.
         let mut down = Vec::new();
-        for holder in &sources.holders {
-            match self.transfer.held(holder, sha256).await {
-                Ok(Some(bytes)) => {
-                    self.artifacts.fill(sha256, bytes).await;
-                    self.absent.lock().unwrap().remove(sha256);
-                    return Ok(());
-                }
-                Ok(None) => {}
-                Err(status) if status.code() == Code::ResourceExhausted => {
-                    return Err(Error::Busy(format!("{}: {status}", holder.node_id)));
-                }
-                Err(status) => {
-                    tracing::warn!(peer = %holder.node_id, %sha256, %status, "held copy unavailable");
-                    down.push(&holder.node_id);
+        let holders = async {
+            for holder in &sources.holders {
+                match self.transfer.held(holder, sha256).await {
+                    Ok(Some(bytes)) => return Ok(Some(bytes)),
+                    Ok(None) => {}
+                    Err(status) if status.code() == Code::ResourceExhausted => {
+                        return Err(Error::Busy(format!("{}: {status}", holder.node_id)));
+                    }
+                    Err(status) => {
+                        tracing::warn!(peer = %holder.node_id, %sha256, %status, "held copy unavailable");
+                        down.push(&holder.node_id);
+                    }
                 }
             }
-        }
-        // A peer that just failed is not waited on again.
+            Ok(None)
+        };
+        let timed_out = match tokio::time::timeout(DEADLINE, holders).await {
+            Ok(Ok(Some(bytes))) => {
+                self.artifacts.fill(sha256, bytes).await;
+                self.absent.lock().unwrap().remove(sha256);
+                return Ok(());
+            }
+            Ok(Ok(None)) => false,
+            Ok(Err(busy)) => return Err(busy),
+            Err(_) => true,
+        };
+        // A peer that just failed is not waited on again, and after holders used up their deadline S3 is read at once.
         let ahead: Vec<Member> = sources
             .ahead
             .iter()
-            .filter(|peer| !down.contains(&&peer.node_id))
+            .filter(|peer| !timed_out && !down.contains(&&peer.node_id))
             .cloned()
             .collect();
         match self.transfer.get(&self.lane, sha256, &ahead).await {

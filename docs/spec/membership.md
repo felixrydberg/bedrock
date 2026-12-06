@@ -191,22 +191,27 @@ runs it and its bugs alone.
 ### Streamed data and reported bytes (`cdn`, #91 / B-43)
 
 A `cdn` range's relay streams carry its ref keys, and those name artifacts whose bytes the node fetches itself
-(`cdn.md` §3), from the range's other holders first, then S3. Step 3 alone would make a new owner `ready` once its
+(`cdn.md` §3), from the range's other holders first, then the owners ahead of it and S3. Step 3 alone would make a new owner `ready` once its
 ref keys arrive, before it holds the bytes, and step 4 would then drop the leaving owner: after two moves of one range,
 back to back or together (a drain of both owners), no owner holds the artifacts. So a `cdn` owner needs both: its
 streams done as in step 3, and its latest `RangesAck`, of the latest set, reporting the span held
 (`capabilities::reports_holdings`). The node reports a span held once every artifact a ref key in it retains is in its
-cache, or S3 proved it absent (user decision 2026-12-04: an orphan ref key does not hold a handoff back; S3 or peers
-being unavailable does). A copy still catching up names no artifact it lacks, so it would look held: the holding relay
+cache, or S3 proved it absent (user decision 2026-12-04: an orphan ref key does not hold a handoff back). A holder that
+fails for another reason is skipped for the owners ahead and S3, and does not block on its own. A holder or S3 that is
+overloaded ends the repair pass, and an S3 error leaves the artifact missing: in either case the span stays unheld until a
+later pass fetches the artifact. A copy still catching up names no artifact it lacks, so it would look held: the holding relay
 keeps a reported span only if the member had acknowledged its streams through their target when the report arrived.
 Acknowledgements and reports share the member's ordered stream, so such a report was read after the copy caught up. The
 node acknowledges again after each prewarm pass (`Session::reporter`). Nothing is stored and there are no generations:
-each report is read afresh from the ref keys and the cache, and a revoked span has no stream, so it never counts.
+each report is read afresh from the ref keys and the cache, and a revoked span has no stream, so it never counts. A
+bootstrap of a span's stream discards the member's report of it, so only a report read after the bootstrap caught up
+counts again, and a namespace whose source head the relay does not know yet fixes no catch-up target.
 
 `handoff.tla` models this with `Bytes = TRUE` (`handoff-cdn.cfg`). `copy` is the streamed data as in step 3, `bytes`
-whether the node holds every artifact its copy names (`Fetch`, which needs the copy), and `rep` its latest report.
+whether the node holds every artifact its copy names that S3 has (`Fetch`, which needs the copy), and `rep` its latest
+report. An artifact S3 proved absent has no bytes anywhere, so nothing is owed for it and the model leaves it out.
 `BytesHeld` checks that every `ready` or `leaving` owner holds the bytes, so with `NoDropBeforeReady` a range keeps a
-holder of the bytes through every handoff. The model keeps bytes on disk: the cache persists across restarts (#84 /
+holder of every artifact S3 has through every handoff. The model keeps bytes on disk: the cache persists across restarts (#84 /
 B-36), and eviction is B-44's.
 
 | `Bug` | Breaks | What it does |

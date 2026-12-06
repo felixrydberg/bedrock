@@ -264,7 +264,8 @@ impl Session {
     /// B-43). Its relay keeps only spans whose streams this session had acknowledged through their target by then: a
     /// range whose copy is incomplete names nothing it lacks (`docs/spec/handoff.tla` with `Bytes`, bug `vacuous`). Call
     /// [`Session::report`] when that changes, and after the streams catch up.
-    /// Returns an invalid-argument status for holdings of any other dataset, or of one not in `ranged`.
+    /// Returns an invalid-argument status for holdings of any other dataset, or of one not in `ranged`, and for a ranged
+    /// dataset that reports holdings without them (so [`Session::join`] cannot range one).
     pub fn join_holding(
         peers: Arc<Peers>,
         upstreams: Vec<String>,
@@ -279,6 +280,14 @@ impl Session {
         {
             return Err(Status::invalid_argument(
                 "only ranged datasets that report holdings take them",
+            ));
+        }
+        // Without a report such a dataset would never be ready (#91 / B-43).
+        if ranged.keys().any(|d| {
+            crate::datasets::capabilities::reports_holdings(d) && !holdings.contains_key(d)
+        }) {
+            return Err(Status::invalid_argument(
+                "a ranged dataset that reports holdings needs them",
             ));
         }
         member

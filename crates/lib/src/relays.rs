@@ -141,17 +141,24 @@ pub fn pushed(dataset: &str) -> bool {
 
 /// Whether a member's stream of range `span` in every one of `namespaces` (with their source heads) finished any
 /// bootstrap and was acknowledged through the head seen once that held (#22 / B-21, `docs/spec/handoff.tla`, `ReadyFor`).
+/// A namespace whose head is unknown has nothing to catch up to yet, but fixes no target: one learned later must still
+/// be reached (#91 / B-43).
 fn streamed(
     follows: &mut BTreeMap<StreamKey, Interest>,
     dataset: &str,
-    namespaces: &[(String, u64)],
+    namespaces: &[(String, Option<u64>)],
     span: (u64, u64),
 ) -> bool {
     namespaces.iter().all(|(namespace, head)| {
         follows
             .get_mut(&((dataset.to_owned(), namespace.clone()), Some(span)))
             .is_some_and(|interest| {
-                !interest.confirming && interest.acked >= *interest.target.get_or_insert(*head)
+                let target = match (interest.target, head) {
+                    (Some(target), _) => target,
+                    (None, Some(head)) => *interest.target.insert(*head),
+                    (None, None) => 0,
+                };
+                !interest.confirming && interest.acked >= target
             })
     })
 }
@@ -601,7 +608,7 @@ impl Hub {
             .flat_map(|sub| sub.pushed.keys().cloned())
             .filter(|dataset| pushed(dataset))
             .collect();
-        let heads: BTreeMap<String, Vec<(String, u64)>> = datasets
+        let heads: BTreeMap<String, Vec<(String, Option<u64>)>> = datasets
             .into_iter()
             .map(|dataset| {
                 let heads = self.heads(&dataset);
@@ -678,13 +685,13 @@ impl Hub {
         }
         ready
     }
-    /// Each namespace of pushed `dataset` this relay knows, with its source head (0 when unknown).
-    fn heads(&self, dataset: &str) -> Vec<(String, u64)> {
+    /// Each namespace of pushed `dataset` this relay knows, with its source head when known.
+    fn heads(&self, dataset: &str) -> Vec<(String, Option<u64>)> {
         self.namespaces(dataset)
             .into_iter()
             .map(|namespace| {
                 let head = self.source_head(&(dataset.to_owned(), namespace.clone()));
-                (namespace, head.unwrap_or(0))
+                (namespace, head)
             })
             .collect()
     }
@@ -942,6 +949,16 @@ impl Hub {
                         interest.confirming = confirming;
                         if confirming {
                             interest.target = None;
+                            // A report read before this bootstrap may miss what it brings: the span waits for a new
+                            // one, read once the stream caught up again (#91 / B-43).
+                            let ((dataset, _), span) = key;
+                            if reports_holdings(dataset)
+                                && let Some((_, held)) = sub.reported.get_mut(dataset)
+                            {
+                                held.retain(|&(start, end, _)| {
+                                    span.is_some_and(|span| !ranges::overlaps((start, end), span))
+                                });
+                            }
                         }
                     }
                 }

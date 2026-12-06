@@ -1033,6 +1033,49 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
     // Each acknowledgement replaces the report: one that no longer holds the bytes takes readiness back.
     hub.ranges_acked(1, ack("cdn", 3));
     assert_eq!(hub.ready(), expected, "the latest report holds nothing");
+    hub.ranges_acked(1, held(3));
+    assert_eq!(hub.ready(), both);
+    // An unknown head fixed no target: a head learned later must still be reached.
+    let deployments = (("cdn".to_string(), "deployments".to_string()), Some(whole));
+    hub.observe_head(&deployments.0, 4);
+    assert_eq!(hub.ready(), expected, "behind the head learned later");
+    let at = |acked| {
+        hub.0
+            .subscribers
+            .lock()
+            .unwrap()
+            .get_mut(&1)
+            .unwrap()
+            .follows
+            .get_mut(&deployments)
+            .unwrap()
+            .acked = acked
+    };
+    at(4);
+    assert_eq!(hub.ready(), both);
+    // A bootstrap discards the report read before it: the span waits for one read after it caught up.
+    let begin = pb::RelayFrame {
+        kind: Some(pb::relay_frame::Kind::Bootstrap(pb::Bootstrap {
+            dataset: "cdn".into(),
+            namespace: "deployments".into(),
+            begin: true,
+            ..Default::default()
+        })),
+    };
+    assert!(hub.enqueue(1, begin, Some((&deployments, 9))).unwrap());
+    hub.0
+        .subscribers
+        .lock()
+        .unwrap()
+        .get_mut(&1)
+        .unwrap()
+        .follows
+        .get_mut(&deployments)
+        .unwrap()
+        .confirming = false;
+    assert_eq!(hub.ready(), expected, "the report predates the bootstrap");
+    hub.ranges_acked(1, held(3));
+    assert_eq!(hub.ready(), both);
 }
 
 fn caller(service: &str, cell: &str, node_id: &str) -> Caller {
