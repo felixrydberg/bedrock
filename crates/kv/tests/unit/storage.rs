@@ -88,35 +88,158 @@ fn one_namespace_cannot_take_over_the_value_cache() {
     );
 }
 
+fn read(cache: &ValueCache, namespace: &str, key: &[u8]) -> bool {
+    if cache.get(namespace, key, 0).is_some() {
+        return true;
+    }
+    cache.fill_at(namespace, key, &[0; 100], 1, bedrock_lib::monotonic_now());
+    false
+}
+
 #[test]
 fn the_value_cache_stays_within_its_budget() {
     let budget = 64 * 1024;
     let cache = ValueCache::new(&Admin::new(), budget);
     for namespace in 0..64u32 {
         for key in 0..8u32 {
-            cache.fill_at(
-                &namespace.to_string(),
-                &key.to_be_bytes(),
-                &[0; 200],
-                1,
-                bedrock_lib::monotonic_now(),
-            );
+            read(&cache, &namespace.to_string(), &key.to_be_bytes());
         }
     }
     let state = cache.inner.lock().unwrap();
     assert!(state.total <= budget);
     assert_eq!(state.total, state.by_namespace.values().sum::<u64>());
-    // The oldest fills went first.
+}
+
+#[test]
+fn one_off_reads_cannot_displace_values_read_again() {
+    let cache = ValueCache::new(&Admin::new(), 64 * 1024);
+    let hot: Vec<_> = (0..40u32).map(|n| (n % 8, n.to_be_bytes())).collect();
+    for (namespace, key) in &hot {
+        read(&cache, &namespace.to_string(), key);
+        read(&cache, &namespace.to_string(), key);
+    }
+    let rejected = |reason| cache.rejected.get_or_create(&Reason { reason }).get();
+    for n in 0..10_000u32 {
+        read(&cache, &(n % 8).to_string(), &(1_000 + n).to_be_bytes());
+    }
+    assert!(rejected("frequency") + rejected("share") > 0);
+    for (namespace, key) in &hot {
+        assert!(
+            cache.get(&namespace.to_string(), key, 0).is_some(),
+            "the scan evicted a hot value"
+        );
+    }
+
+    // A value read more often than the coldest resident one displaces it: WARM → HOT.
+    let admitted = cache.admitted.get();
+    let key = 50_000u32.to_be_bytes();
+    for _ in 0..3 {
+        read(&cache, "0", &key);
+    }
+    assert_eq!(cache.admitted.get(), admitted + 1);
+    assert!(cache.get("0", &key, 0).is_some());
+}
+
+#[test]
+fn a_namespace_at_its_share_replaces_its_own_colder_values() {
+    let budget = 8 * 1024;
+    let cache = ValueCache::new(&Admin::new(), budget);
+    for n in 0..100u32 {
+        read(&cache, "hot", &n.to_be_bytes());
+    }
+    let key = 1_000u32.to_be_bytes();
+    read(&cache, "hot", &key);
+    read(&cache, "hot", &key);
+    assert!(cache.get("hot", &key, 0).is_some());
     assert!(
-        state
-            .entries
-            .peek(&("0".into(), 0u32.to_be_bytes().to_vec()))
-            .is_none()
+        cache
+            .evicted
+            .get_or_create(&Reason { reason: "share" })
+            .get()
+            > 0
     );
-    assert!(
-        state
-            .entries
-            .peek(&("63".into(), 7u32.to_be_bytes().to_vec()))
-            .is_some()
+    assert!(cache.inner.lock().unwrap().by_namespace["hot"] <= budget / SHARE);
+}
+
+#[test]
+fn a_newer_revision_of_a_cached_key_always_replaces_it() {
+    let cache = ValueCache::new(&Admin::new(), 1 << 20);
+    read(&cache, "a", b"k");
+    cache.fill_at("a", b"k", b"new", 2, bedrock_lib::monotonic_now());
+    assert_eq!(cache.get("a", b"k", 2), Some((b"new".to_vec(), 2)));
+}
+
+/// The B-39 cache (#57): LRU under the budget, refusing fills once a namespace reaches its share.
+struct Lru {
+    entries: lru::LruCache<Id, u64>,
+    total: u64,
+    by_namespace: BTreeMap<String, u64>,
+}
+
+impl Lru {
+    fn read(&mut self, budget: u64, id: Id) -> bool {
+        if self.entries.get(&id).is_some() {
+            return true;
+        }
+        let size = (id.0.len() + id.1.len() + 100) as u64;
+        let used = self.by_namespace.entry(id.0.clone()).or_default();
+        if *used + size > budget / SHARE {
+            return false;
+        }
+        *used += size;
+        self.total += size;
+        self.entries.put(id, size);
+        while self.total > budget {
+            let (id, size) = self.entries.pop_lru().unwrap();
+            self.total -= size;
+            *self.by_namespace.get_mut(&id.0).unwrap() -= size;
+        }
+        false
+    }
+}
+
+/// Acceptance benchmark: 12 namespaces, each with a skewed set of 1,000 popular keys (70% of reads) and one-off keys
+/// (30%, a scan), against a budget smaller than the popular set. Seeded, so both caches see the same 200,000 reads.
+#[test]
+fn hit_rate_beats_the_b39_cache_on_a_skewed_workload_with_scans() {
+    let budget = 256 * 1024;
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let reads: Vec<Id> = (0..200_000u32)
+        .map(|n| {
+            let namespace = (next() % 12).to_string();
+            let key = if next() % 10 < 7 {
+                let u = (next() % 1_000_000) as f64 / 1_000_000.0;
+                (u * u * u * 1_000.0) as u32
+            } else {
+                1_000 + n
+            };
+            (namespace, key.to_be_bytes().to_vec())
+        })
+        .collect();
+
+    let cache = ValueCache::new(&Admin::new(), budget);
+    let mut old = Lru {
+        entries: lru::LruCache::unbounded(),
+        total: 0,
+        by_namespace: BTreeMap::new(),
+    };
+    let (mut hits, mut old_hits) = (0, 0);
+    for id in reads.iter().cloned() {
+        hits += u32::from(read(&cache, &id.0, &id.1));
+        old_hits += u32::from(old.read(budget, id));
+    }
+    let rate = |hits: u32| f64::from(hits) / reads.len() as f64;
+    eprintln!(
+        "hit rate: B-38 {:.3}, B-39 {:.3}",
+        rate(hits),
+        rate(old_hits)
     );
+    assert!(rate(hits) > rate(old_hits) + 0.05);
+    assert!(cache.inner.lock().unwrap().total <= budget);
 }

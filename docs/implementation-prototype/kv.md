@@ -830,6 +830,24 @@ Unhealthy data is excluded from routing until verified recovery succeeds.
 
 `global` permits ordinary eviction, while `full_replica` requires complete regional coverage.
 
+### Customer-KV value cache (#86 / B-38)
+
+The cell value cache is memory only (user decision 2026-12-06): values expire within the 60-second cache TTL, so a
+disk tier would add an engine and health handling for little reuse. A value is HOT while cached; evicted or never
+admitted, it is WARM while a count-min frequency sketch still remembers its reads, and COLD once decay forgets them.
+Every lookup counts as a read. While the process budget and the namespace's share have room, every fill is admitted.
+Under pressure a fill is admitted only if its key was read more often than the entry it would displace: the least
+recently used entry for the budget, the namespace's own for its share. A newer revision of a cached key always replaces
+it; older revisions never do. There is no recent-update window, because customer KV receives no push stream.
+
+Metrics, with no namespace labels: `kv_value_cache_lookups{result}`, `kv_value_cache_admitted`,
+`kv_value_cache_rejected{reason=frequency|share}`, `kv_value_cache_evicted{reason=expired|pressure|share}`,
+`kv_value_cache_bytes` and the `kv_read_seconds` histogram.
+
+The L1 recent-update window (`l1_recent_window_seconds`) is for pushed datasets and belongs in `quicksilver/storage`.
+Nothing evicts pushed data yet (Quicksilver is `full_replica`), so the window takes effect when pushed-data eviction
+exists.
+
 ## 17. Consistency and Failure Handling
 
 The system provides:
