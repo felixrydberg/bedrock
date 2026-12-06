@@ -1121,9 +1121,11 @@ impl Namespace {
                 Some(false)
             } else if index > state.represented
                 || progress.sequence > state.head
+                // A persist of this leader that finished since `durable` was read trimmed its entries from the tail.
                 || !landed.iter().all(|event| {
-                    state
-                        .tail
+                    event.event.sequence <= state.durable
+                        || state
+                            .tail
                         .iter()
                         .any(|tailed| tailed.entry.as_ref() == Some(event))
                 })
