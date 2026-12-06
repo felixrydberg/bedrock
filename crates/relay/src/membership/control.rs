@@ -27,7 +27,7 @@ use bedrock_lib::replication::{Event, Operation, pb};
 use bedrock_lib::storage::{KeyRange, StorageEngine, WriteBatch};
 use bedrock_lib::transport::{Caller, Class, Peers, host_of};
 
-use crate::raft_runtime::{self as raft_core, Machine, Store};
+use bedrock_lib::replication::raft::{self as raft_core, Machine, Store};
 type Saved = raft_core::Saved<Disk>;
 
 const KEY: &[u8] = b"cell-control-v1";
@@ -206,7 +206,16 @@ struct Command {
     at: u64,
 }
 
-impl Saved {
+/// The cell control's view of the shared Raft runtime's saved state.
+trait ControlSaved {
+    fn state(&self) -> &State;
+    fn open(engine: &dyn StorageEngine, config: &Config) -> Result<Self, String>
+    where
+        Self: Sized;
+    fn validate(&self) -> Result<(), String>;
+}
+
+impl ControlSaved for Saved {
     fn state(&self) -> &State {
         self.disk.state.as_ref().expect("validated control state")
     }

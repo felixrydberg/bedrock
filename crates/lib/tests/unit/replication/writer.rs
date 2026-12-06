@@ -2,9 +2,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::*;
+use crate::storage::namespace::NamespaceReader;
 use crate::storage::namespace::{Changes, NamespaceDatabase, NamespaceFactory};
 use crate::storage::sim::MemoryFactory;
-use crate::storage::{Entry, ErrorContext, StorageError, StorageResult};
+use crate::storage::{Entry, ErrorContext, StorageEngine, StorageError, StorageResult};
 use async_trait::async_trait;
 
 #[derive(Clone, Default)]
@@ -52,6 +53,29 @@ impl NamespaceFactory for Factory {
             inner: self.inner.open(dataset, namespace).await?,
             controls: self.controls.clone(),
         }))
+    }
+    async fn open_reader(
+        &self,
+        dataset: &str,
+        namespace: &str,
+    ) -> StorageResult<Option<Arc<dyn NamespaceReader>>> {
+        self.inner.open_reader(dataset, namespace).await
+    }
+    async fn open_checkpoint(
+        &self,
+        dataset: &str,
+        namespace: &str,
+        id: &str,
+    ) -> StorageResult<Arc<dyn NamespaceReader>> {
+        self.inner.open_checkpoint(dataset, namespace, id).await
+    }
+    async fn delete_checkpoint(
+        &self,
+        dataset: &str,
+        namespace: &str,
+        id: &str,
+    ) -> StorageResult<()> {
+        self.inner.delete_checkpoint(dataset, namespace, id).await
     }
 }
 
@@ -101,6 +125,9 @@ impl NamespaceDatabase for Database {
     async fn close(&self) -> StorageResult<()> {
         self.inner.close().await
     }
+    async fn checkpoint(&self) -> StorageResult<String> {
+        self.inner.checkpoint().await
+    }
 }
 
 fn clock() -> u64 {
@@ -120,6 +147,54 @@ pub(super) async fn open(factory: Factory) -> Arc<Writer> {
     .unwrap()
 }
 
+/// A single voter with `settings`.
+pub(super) async fn start(factory: Factory, settings: Settings) -> Arc<Writer> {
+    start_on(
+        factory,
+        settings,
+        Arc::new(crate::storage::memory::MemoryEngine::new("raft")),
+    )
+    .await
+}
+
+/// A single voter whose Raft log is `log`, so a restart on the same log replays it.
+pub(super) async fn start_on(
+    factory: Factory,
+    settings: Settings,
+    log: Arc<dyn StorageEngine>,
+) -> Arc<Writer> {
+    Writer::start(
+        clock,
+        Persistence {
+            factory: Arc::new(factory),
+            retention: Retention::default(),
+            metrics: PersistenceMetrics::default(),
+        },
+        Group {
+            id: 1,
+            voters: vec!["local".into()],
+            writes: Vec::new(),
+            engine: log,
+            peers: None,
+            bootstrap: false,
+            settings,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// Stops `writer` as a crash would: its tasks end and nothing it buffered is flushed. The storage stays as it is.
+pub(super) fn crash(writer: Arc<Writer>) {
+    writer.closed.store(true, Ordering::SeqCst);
+    if let Some(leader) = writer.leader.write().unwrap().take() {
+        leader.stopped.update(|stopped| *stopped = true);
+    }
+    for task in writer.tasks.lock().unwrap().drain(..) {
+        task.abort();
+    }
+}
+
 fn set(namespace: &str, key: &str, value: &str, idempotency_key: Option<&str>) -> Write {
     Write {
         dataset: "kv".into(),
@@ -133,7 +208,7 @@ fn set(namespace: &str, key: &str, value: &str, idempotency_key: Option<&str>) -
 
 async fn events(writer: &Writer, namespace: &str) -> Vec<Event> {
     writer
-        .log
+        .log()
         .read("kv", namespace, 1, usize::MAX)
         .await
         .unwrap()
@@ -202,7 +277,7 @@ async fn acknowledged_writes_and_keys_survive_a_restart() {
     writer.commit(set("a", "y", "2", None)).await.unwrap();
     let before = events(&writer, "a").await;
     store.inner.crash().unwrap();
-    drop(writer);
+    crash(writer);
 
     let writer = open(store).await;
     assert_eq!(events(&writer, "a").await, before);
@@ -280,10 +355,20 @@ async fn flush_failures_before_and_after_durability_preserve_the_original_batch(
             Ok(1)
         );
         // Retrying an uncertain flush reuses exactly the buffered event and fixed expiry, on a reopened handle when the
-        // first never became durable.
+        // first never became durable. Only the represented Raft position in the progress record moves on: the retry's
+        // own log entry is persisted with it.
+        let rows = |batch: &Changes| -> Changes {
+            batch
+                .iter()
+                .filter(|(key, _)| key != b"m")
+                .cloned()
+                .collect()
+        };
         let retried = factory.controls.writes.lock().unwrap().clone();
         assert!(
-            retried.iter().all(|batch| *batch == writes[0]),
+            retried
+                .iter()
+                .all(|batch| rows(batch) == rows(&writes[0]) || rows(batch).is_empty()),
             "{retried:?}"
         );
         let before = writer.bootstrap("kv", "a").await.unwrap();
@@ -366,27 +451,39 @@ async fn acknowledgement_waits_for_flush_of_one_atomic_event_state_retry_batch()
 
 #[tokio::test]
 async fn full_queues_and_malformed_writes_are_refused() {
-    let writer = open(Factory::default()).await;
-    // Holding the namespace as a batch in flight would, so the commits below queue.
-    let namespace = writer.namespace("kv", "a");
-    let in_flight = namespace.state.lock().await;
-    let queued: Vec<_> = (0..MAX_QUEUED)
-        .map(|i| {
-            let writer = writer.clone();
-            tokio::spawn(async move { writer.commit(set("a", "k", &i.to_string(), None)).await })
-        })
-        .collect();
-    while namespace.queue.lock().unwrap().len() < MAX_QUEUED {
-        tokio::task::yield_now().await;
+    // In quorum mode a write is answered before persistence, so a held flush fills the retained tail.
+    let factory = Factory::default();
+    factory.controls.block_flush.store(true, Ordering::SeqCst);
+    let writer = start(
+        factory.clone(),
+        Settings {
+            ack: Ack::Quorum,
+            max_tail_entries: 3,
+            persist_interval_ms: 0,
+            ..Settings::default()
+        },
+    )
+    .await;
+    for i in 1..=3 {
+        assert_eq!(
+            writer.commit(set("a", "k", &i.to_string(), None)).await,
+            Ok(i)
+        );
     }
     assert_eq!(
         writer.commit(set("a", "k", "v", None)).await,
         Err(CommitError::Busy)
     );
-    drop(in_flight);
-    for commit in queued {
-        commit.await.unwrap().unwrap();
-    }
+    factory.controls.entered.notified().await;
+    factory.controls.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while writer.positions().tail > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the tail drains once persistence resumes");
+    assert_eq!(writer.commit(set("a", "k", "v", None)).await, Ok(4));
 
     // A ranged dataset accepts only its fixed namespaces (#22 / B-21).
     let auth = |namespace: &str| Write {
@@ -539,4 +636,249 @@ fn a_bulks_counted_size_is_its_protobuf_size() {
             body.encoded_len()
         );
     }
+}
+
+fn quorum() -> Settings {
+    Settings {
+        ack: Ack::Quorum,
+        persist_interval_ms: 0,
+        ..Settings::default()
+    }
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// #75 / B-09b: a quorum-mode acknowledgement precedes S3, so a crash before publication must lose nothing: the restarted
+/// leader replays the committed log over the durable database, and retries keep their original revisions.
+#[tokio::test]
+async fn a_write_acknowledged_before_publication_survives_a_crash() {
+    let factory = Factory::default();
+    let log: Arc<dyn StorageEngine> = Arc::new(crate::storage::memory::MemoryEngine::new("raft"));
+    let writer = start_on(factory.clone(), quorum(), log.clone()).await;
+    assert_eq!(
+        writer.commit(set("a", "x", "1", Some("first"))).await,
+        Ok(1)
+    );
+    until("persisted", || writer.positions().tail == 0).await;
+    factory.controls.block_flush.store(true, Ordering::SeqCst);
+    assert_eq!(
+        writer.commit(set("a", "x", "2", Some("second"))).await,
+        Ok(2)
+    );
+    // The retained tail answers a retry before persistence; it does not apply again.
+    assert_eq!(
+        writer.commit(set("a", "x", "2", Some("second"))).await,
+        Ok(2)
+    );
+    assert_eq!(sequences(&events(&writer, "a").await), [1, 2]);
+    factory.controls.entered.notified().await;
+    // The leader dies with the flush in flight: S3 holds revision 1 only.
+    factory.inner.crash().unwrap();
+    crash(writer);
+
+    let restarted = start_on(factory.clone(), quorum(), log.clone()).await;
+    assert_eq!(sequences(&events(&restarted, "a").await), [1, 2]);
+    assert_eq!(
+        restarted.commit(set("a", "x", "2", Some("second"))).await,
+        Ok(2)
+    );
+    assert_eq!(
+        restarted.commit(set("a", "x", "1", Some("first"))).await,
+        Ok(1)
+    );
+    assert_eq!(restarted.commit(set("a", "y", "3", None)).await, Ok(3));
+    until("replayed tail persisted", || {
+        restarted.positions().tail == 0
+    })
+    .await;
+    let view = restarted.bootstrap("kv", "a").await.unwrap();
+    assert_eq!(view.sequence, 3);
+    assert_eq!(view.values[b"x".as_slice()], b"2");
+
+    // A replay over a database that already has everything applies nothing twice.
+    factory.inner.crash().unwrap();
+    crash(restarted);
+    let again = start_on(factory, quorum(), log).await;
+    assert_eq!(sequences(&events(&again, "a").await), [1, 2, 3]);
+    assert_eq!(again.commit(set("a", "z", "4", None)).await, Ok(4));
+}
+
+/// #75 / B-09b: truncation checkpoints every namespace the truncated prefix touched, including one idle since, so a
+/// restart from the truncated log still has it.
+#[tokio::test]
+async fn truncation_checkpoints_an_idle_namespace_and_keeps_it_recoverable() {
+    let factory = Factory::default();
+    let log: Arc<dyn StorageEngine> = Arc::new(crate::storage::memory::MemoryEngine::new("raft"));
+    let settings = Settings {
+        truncate_entries: 4,
+        ..Settings::default()
+    };
+    let writer = start_on(factory.clone(), settings.clone(), log.clone()).await;
+    assert_eq!(writer.commit(set("idle", "k", "kept", None)).await, Ok(1));
+    // Truncation records are log entries too; this makes two, so the first is still kept.
+    for i in 1..=5 {
+        assert_eq!(
+            writer.commit(set("busy", "k", &i.to_string(), None)).await,
+            Ok(i)
+        );
+    }
+    // The first record covers the idle namespace; a later one need not, as nothing touched it since.
+    let covering = || {
+        writer
+            .current()
+            .unwrap()
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|record| record.checkpoints.clone())
+            .find(|checkpoint| checkpoint.namespace == "idle")
+    };
+    until("a truncation record covers the idle namespace", || {
+        covering().is_some()
+    })
+    .await;
+    let idle = covering().unwrap();
+    // Two more truncations release the first record; the idle namespace's checkpoint stays, as nothing newer covers it.
+    let first = writer.positions().truncated;
+    for i in 6..=20 {
+        assert_eq!(
+            writer.commit(set("busy", "k", &i.to_string(), None)).await,
+            Ok(i)
+        );
+    }
+    until("three truncations", || {
+        writer.current().unwrap().records.lock().unwrap().len() >= 2
+            && writer.positions().truncated > first + 8
+    })
+    .await;
+    assert_eq!(
+        covering().map(|checkpoint| checkpoint.id),
+        Some(idle.id.clone())
+    );
+    let position = checkpoint_position(&factory, "kv", "idle", &idle.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(position.index >= idle.index && idle.index >= 2);
+    factory.inner.crash().unwrap();
+    crash(writer);
+
+    let restarted = start_on(factory, settings, log).await;
+    let view = restarted.bootstrap("kv", "idle").await.unwrap();
+    assert_eq!(view.values[b"k".as_slice()], b"kept");
+    assert_eq!(
+        restarted.commit(set("idle", "k", "next", None)).await,
+        Ok(2)
+    );
+    assert_eq!(restarted.commit(set("busy", "k", "21", None)).await, Ok(21));
+}
+
+/// The first truncation record covers every namespace written since the start, open or idle.
+#[tokio::test]
+async fn the_first_truncation_record_names_every_touched_namespace() {
+    let factory = Factory::default();
+    let writer = start(
+        factory.clone(),
+        Settings {
+            // The leader's empty entry and the three writes.
+            truncate_entries: 4,
+            ..Settings::default()
+        },
+    )
+    .await;
+    writer.commit(set("one", "k", "v", None)).await.unwrap();
+    writer.commit(set("two", "k", "v", None)).await.unwrap();
+    writer.commit(set("three", "k", "v", None)).await.unwrap();
+    until("truncated", || writer.positions().truncated > 0).await;
+    let cut = writer.store.0.read().unwrap().disk.cut.clone().unwrap();
+    let mut named: Vec<_> = cut
+        .checkpoints
+        .iter()
+        .map(|c| c.namespace.as_str())
+        .collect();
+    named.sort();
+    assert_eq!(named, ["one", "three", "two"]);
+    assert_eq!(cut.voters, ["local"]);
+    assert!(cut.index >= 1 && cut.term >= 1);
+}
+
+/// A committed write entry stamped `at` by whichever leader proposed it.
+fn stamped(index: u64, term: u64, write: Write, at: u64) -> raft::eraftpb::Entry {
+    let Operation::Set(value) = write.operation else {
+        unreachable!()
+    };
+    let proposal = pb::Proposal {
+        dataset: write.dataset,
+        namespace: write.namespace,
+        key: write.key,
+        value: Some(value),
+        changes: Vec::new(),
+        bulk: false,
+        idempotency_key: write.idempotency_key.unwrap_or_default(),
+        expected: write.expected,
+        at,
+        retry_retention_ms: Retention::default().retry_retention_ms,
+    };
+    raft::eraftpb::Entry {
+        index,
+        term,
+        data: pb::LogEntry {
+            kind: Some(pb::log_entry::Kind::Write(proposal)),
+        }
+        .encode_to_vec()
+        .into(),
+        ..Default::default()
+    }
+}
+
+/// #75 / B-09b: a conflict past a retry's expiry persists only its log position. An entry stamped earlier by another
+/// leader's clock is decided the same by the live leader and by one rebuilt from that store.
+#[tokio::test]
+async fn a_rebuilt_leader_decides_a_retry_as_the_live_one_did() {
+    let factory = Factory::default();
+    let log: Arc<dyn StorageEngine> = Arc::new(crate::storage::memory::MemoryEngine::new("raft"));
+    let writer = start_on(factory.clone(), quorum(), log.clone()).await;
+    assert_eq!(writer.commit(set("a", "x", "1", Some("k"))).await, Ok(1));
+    let past = clock() + Retention::default().retry_retention_ms + 10;
+    let mut conflict = set("a", "x", "2", None);
+    conflict.expected = Some(9);
+    let leader = writer.current().unwrap();
+    leader
+        .apply(&writer, &stamped(1_000, leader.term, conflict, past), None)
+        .await;
+    until("marker persisted", || writer.positions().tail == 0).await;
+    let retry = || {
+        stamped(
+            1_001,
+            leader.term,
+            set("a", "x", "1", Some("k")),
+            clock() + 1,
+        )
+    };
+    // The live decision never reaches the store, so the rebuilt leader replays it.
+    factory.controls.block_flush.store(true, Ordering::SeqCst);
+    leader.apply(&writer, &retry(), None).await;
+    let live = sequences(&events(&writer, "a").await);
+    factory.controls.entered.notified().await;
+    factory.inner.crash().unwrap();
+    crash(writer);
+
+    let restarted = start_on(factory, quorum(), log).await;
+    let rebuilt = restarted.current().unwrap();
+    rebuilt.apply(&restarted, &retry(), None).await;
+    assert_eq!(sequences(&events(&restarted, "a").await), live);
+    assert_eq!(live, [1], "the key was still live at the retry's stamp");
+    // Stamped past its expiry, the retry is a new revision.
+    let late = stamped(1_002, rebuilt.term, set("a", "x", "1", Some("k")), past);
+    rebuilt.apply(&restarted, &late, None).await;
+    assert_eq!(sequences(&events(&restarted, "a").await), [1, 2]);
 }

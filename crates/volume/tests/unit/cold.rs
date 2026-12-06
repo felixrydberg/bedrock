@@ -2264,7 +2264,7 @@ async fn flush_lag_counts_from_the_first_round_left_behind() {
     assert_eq!(n.cold.lag(0, 0), Duration::ZERO);
     bucket.fail(u64::MAX, false);
     n.cold.tick(&n.directory).await;
-    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
     n.cold.tick(&n.directory).await;
     assert!(n.cold.lag(0, 0) >= Duration::from_secs(5));
     bucket.fail(0, false);
@@ -2303,7 +2303,7 @@ async fn purge_work_left_over_is_not_flush_lag() {
         !store.expired(0, 0, u64::MAX).unwrap().is_empty(),
         "purge pages are left"
     );
-    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(cold.lag(0, 0), Duration::ZERO);
 }
 
@@ -2329,7 +2329,7 @@ async fn a_slot_flushed_beyond_every_database_is_flush_lag() {
         "n1",
     );
     cold.tick(&n.directory).await;
-    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
     assert!(cold.lag(0, 0) >= Duration::from_secs(5));
     assert_eq!(flushed(&n.store, 0), 1);
 }

@@ -93,15 +93,13 @@ protect their views with SlateDB managed checkpoints rather than inferring
 protection from a namespace progress record. Upstream attribution remains in the dependency; these
 contracts do not claim a custom timer-free fork.
 
-## Later Raft integration
+## Raft integration (#75 / B-09b)
 
-B-09b is not implemented. It will acknowledge majority-fsynced entries before
-batched SlateDB persistence, retain the committed not-yet-durable tail for retry
-lookup and recovery, and call the same persistence operation with its represented
-Raft position. A native SlateDB checkpoint is separate from progress metadata.
-Raft truncation requires a recoverable checkpoint covering every namespace in
-the truncated prefix, with Raft index, term and membership. Closed namespaces
-must remain recoverable, and stale publishers must remain fenced.
+The writer is a fixed-voter Raft group: [the write API Raft model](raft_writer.md), `raft_writer.tla`. A write commits
+once a majority fsynced it; the leader applies, retains the committed not-yet-durable tail for retry lookup and
+recovery, and calls the same persistence operation with its represented Raft position. Raft truncation requires a
+verified native checkpoint covering every namespace in the truncated prefix, with Raft index, term and voters. A
+standalone writer is a group of one in durable mode.
 
 ## Model checks (#25 / B-23 Layer 1)
 

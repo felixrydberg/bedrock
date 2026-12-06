@@ -349,7 +349,7 @@ async fn the_write_api_client_posts_one_bulk_and_maps_rejections() {
     let address = listener.local_addr().unwrap().to_string();
     tokio::spawn(crate::http::serve(listener, app, None, None));
     let api = WriteApi {
-        address,
+        addresses: vec![address],
         token: "t".into(),
         tls: None,
     };

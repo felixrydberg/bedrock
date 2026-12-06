@@ -1,4 +1,5 @@
-//! Raft storage and durable Ready processing, independent of the membership state machine.
+//! Fixed-voter Raft storage and durable Ready processing, independent of the state machine: each cell's control
+//! authority and the write API (#75 / B-09b) supply their own [`Machine`].
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -10,17 +11,17 @@ use raft::eraftpb::{ConfState, Entry, HardState, Message, MessageType, Snapshot}
 use raft::{GetEntriesContext, RawNode, Storage};
 use tokio::sync::{mpsc, oneshot};
 
-use bedrock_lib::storage::StorageEngine;
+use crate::storage::StorageEngine;
 
 /// Commands and admission policy belong to the owner; Raft traffic uses the same actor queue.
-pub(crate) enum Input<C> {
+pub enum Input<C> {
     Step(Message, oneshot::Sender<Result<(), String>>),
     Command(C),
     Sent { to: u64, snapshot: bool, ok: bool },
 }
 
 /// The owner publishes durable outcomes and leadership changes in `ready`.
-pub(crate) trait Policy {
+pub trait Policy {
     type Machine: Machine;
     type Command;
 
@@ -30,7 +31,7 @@ pub(crate) trait Policy {
 }
 
 /// Drive a fixed-voter actor, acknowledging inbound steps only after Ready processing.
-pub(crate) async fn run<P: Policy>(
+pub async fn run<P: Policy>(
     policy: &mut P,
     mut receiver: mpsc::Receiver<Input<P::Command>>,
     tick_period: Duration,
@@ -74,13 +75,13 @@ pub(crate) async fn run<P: Policy>(
 
 /// One bounded, ordered queue per peer. Dropping the owner cancels every worker.
 #[derive(Default)]
-pub(crate) struct Outbound {
-    pub(crate) queues: BTreeMap<u64, mpsc::Sender<Message>>,
+pub struct Outbound {
+    pub queues: BTreeMap<u64, mpsc::Sender<Message>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl Outbound {
-    pub(crate) fn start<C, F, Fut>(
+    pub fn start<C, F, Fut>(
         peers: impl IntoIterator<Item = u64>,
         input: mpsc::Sender<Input<C>>,
         send: F,
@@ -110,7 +111,7 @@ impl Outbound {
         outbound
     }
 
-    pub(crate) fn send(&self, mut messages: Vec<Message>) -> Vec<(u64, bool)> {
+    pub fn send(&self, mut messages: Vec<Message>) -> Vec<(u64, bool)> {
         // Stable sorting preserves each peer's order and removes map iteration from delivery order.
         messages.sort_by_key(|message| message.to);
         let mut failed = Vec::new();
@@ -139,13 +140,24 @@ impl Drop for Outbound {
 
 /// The owner validates/applies commands and encodes its durable envelope. `persist` must
 /// atomically save the machine, its applied position, and all supplied Raft state.
-pub(crate) trait Machine: Clone {
+pub trait Machine: Clone {
     type Applied;
 
     fn conf(&self) -> ConfState;
     fn position(&self) -> (u64, u64);
     fn truncated(&self) -> (u64, u64);
     fn truncate(&mut self, index: u64, term: u64);
+    /// The applied index and term the Raft snapshot stands for. A machine whose snapshot is its whole applied state
+    /// uses its position.
+    fn snapshot_point(&self) -> (u64, u64) {
+        self.position()
+    }
+    /// The index the log may be truncated through now. By default the applied position less 64 entries, once 256
+    /// are applied past the last truncation.
+    fn compact_to(&self) -> Option<u64> {
+        let applied = self.position().0;
+        (applied.saturating_sub(self.truncated().0) >= 256).then(|| applied - 64)
+    }
     fn restore(&mut self, snapshot: &Snapshot) -> Result<(), String>;
     fn apply(&mut self, entry: &Entry, results: &mut Vec<Self::Applied>) -> Result<(), String>;
     fn snapshot(&self) -> Result<Vec<u8>, String>;
@@ -159,27 +171,28 @@ pub(crate) trait Machine: Clone {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Saved<M> {
-    pub(crate) disk: M,
-    pub(crate) hard: HardState,
-    pub(crate) entries: Vec<Entry>,
-    pub(crate) snapshot: Snapshot,
+pub struct Saved<M> {
+    pub disk: M,
+    pub hard: HardState,
+    pub entries: Vec<Entry>,
+    pub snapshot: Snapshot,
 }
 
 impl<M: Machine> Saved<M> {
-    pub(crate) fn persist(&mut self, engine: &dyn StorageEngine) -> Result<(), String> {
+    pub fn persist(&mut self, engine: &dyn StorageEngine) -> Result<(), String> {
         self.disk
             .persist(&self.hard, &self.entries, &self.snapshot, engine)
     }
 
     /// Validate the fixed-voter log and durable positions before exposing them to Raft.
-    pub(crate) fn validate_raft(&self) -> Result<(), String> {
+    pub fn validate_raft(&self) -> Result<(), String> {
         let (applied, term) = self.disk.position();
+        let (point, point_term) = self.disk.snapshot_point();
         let (truncated, truncated_term) = self.disk.truncated();
         let voters = self.disk.conf();
         let meta = self.snapshot.get_metadata();
-        if meta.get_conf_state() != &voters || meta.index != applied || meta.term != term {
-            return Err("control snapshot metadata mismatch".into());
+        if meta.get_conf_state() != &voters || meta.index != point || meta.term != point_term {
+            return Err("Raft snapshot metadata mismatch".into());
         }
         if truncated > applied
             || (truncated == 0) != (truncated_term == 0)
@@ -188,29 +201,30 @@ impl<M: Machine> Saved<M> {
             || self.hard.term < term
             || (self.hard.vote != 0 && !voters.get_voters().contains(&self.hard.vote))
         {
-            return Err("invalid control durable progress".into());
+            return Err("invalid Raft durable progress".into());
         }
         for (offset, entry) in self.entries.iter().enumerate() {
             if entry.index != truncated + offset as u64 + 1
                 || entry.term == 0
                 || entry.term > self.hard.term
             {
-                return Err("invalid control log prefix".into());
+                return Err("invalid Raft log prefix".into());
             }
         }
         if !self.entries.is_sorted_by(|a, b| a.term <= b.term) {
-            return Err("control log terms regressed".into());
+            return Err("Raft log terms regressed".into());
         }
         let last = self.entries.last().map_or(truncated, |entry| entry.index);
         if self.hard.commit > last {
-            return Err("control commit exceeds durable log".into());
+            return Err("Raft commit exceeds durable log".into());
         }
         Ok(())
     }
 
     fn refresh_snapshot(&mut self) -> Result<(), String> {
-        let (index, term) = self.disk.position();
-        if index == 0 {
+        let (index, term) = self.disk.snapshot_point();
+        let meta = self.snapshot.get_metadata();
+        if index == 0 || (meta.index, meta.term) == (index, term) {
             return Ok(());
         }
         let payload = self.disk.snapshot()?;
@@ -223,8 +237,7 @@ impl<M: Machine> Saved<M> {
         Ok(())
     }
 
-    fn compact(&mut self) -> Result<(), String> {
-        let through = self.disk.position().0 - 64;
+    fn compact(&mut self, through: u64) -> Result<(), String> {
         let term = self
             .entries
             .iter()
@@ -239,7 +252,7 @@ impl<M: Machine> Saved<M> {
 
 /// Raft reads only the last synchronously persisted state, including a real state-machine snapshot.
 #[derive(Clone)]
-pub(crate) struct Store<M: Machine>(pub(crate) Arc<RwLock<Saved<M>>>);
+pub struct Store<M: Machine>(pub Arc<RwLock<Saved<M>>>);
 
 impl<M: Machine> Storage for Store<M> {
     fn initial_state(&self) -> raft::Result<raft::RaftState> {
@@ -310,7 +323,7 @@ impl<M: Machine> Storage for Store<M> {
 
 /// Process one Ready without publishing apply outcomes until all persistence succeeds.
 /// Sends retain their original position relative to Ready/LightReady persistence.
-pub(crate) fn advance<M: Machine>(
+pub fn advance<M: Machine>(
     raw: &mut RawNode<Store<M>>,
     store: &Store<M>,
     engine: &dyn StorageEngine,
@@ -359,9 +372,7 @@ pub(crate) fn advance<M: Machine>(
         for entry in ready.take_committed_entries() {
             next.disk.apply(&entry, &mut applied)?;
         }
-        if next.disk.position().0 != before_applied {
-            next.refresh_snapshot()?;
-        }
+        next.refresh_snapshot()?;
         next.persist(engine)?;
         *store.0.write().unwrap() = next;
     }
@@ -395,16 +406,14 @@ pub(crate) fn advance<M: Machine>(
     }
     let compacted = {
         let saved = store.0.read().unwrap();
-        (saved
+        saved
             .disk
-            .position()
-            .0
-            .saturating_sub(saved.disk.truncated().0)
-            >= 256)
-            .then(|| saved.clone())
+            .compact_to()
+            .filter(|&through| through > saved.disk.truncated().0)
+            .map(|through| (through, saved.clone()))
     };
-    if let Some(mut compacted) = compacted {
-        compacted.compact()?;
+    if let Some((through, mut compacted)) = compacted {
+        compacted.compact(through)?;
         compacted.persist(engine)?;
         *store.0.write().unwrap() = compacted;
     }
