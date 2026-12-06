@@ -11,6 +11,12 @@
 //! look healthy and keep the Gateway's session alive, yet the Gateway reports itself not fresh within 30 seconds and
 //! stays so; once healed it is fresh again. A public listener flooded to its limit refuses further connections while
 //! the internal listener keeps serving. Replay one seed with `BEDROCK_GATEWAY_FRESH_SEED=42`.
+//!
+//! #90 / B-42 acceptance, with a Gateway in each cell: a key written to `auth/keys` is admitted at both, and once
+//! revoked is rejected at both within 30 seconds. Behind relays cut off from the writer, an unrevoked key is rejected
+//! within 30 seconds, and a Gateway restarted there keeps the key in its durable copy yet still rejects it until a new
+//! proof arrives after healing. Each Gateway's verdict is [`Gateway::check`]'s: fresh (`gateway_fresh`) and
+//! [`bedrock_lib::auth::check`] on its own `auth` engine. Replay one seed with `BEDROCK_GATEWAY_KEYS_SEED=42`.
 #![cfg(madsim)]
 
 use std::sync::Arc;
@@ -18,6 +24,7 @@ use std::time::Duration;
 
 use bedrock_gateway::GatewayConfig;
 use bedrock_lib::admin::Admin;
+use bedrock_lib::auth;
 use bedrock_lib::client::{Client, Location as Target, gateways_key};
 use bedrock_lib::node::{
     ApiConfig, Budget, Location, MembershipSettings, NodeConfig, RelayConfig, Role, ServiceConfig,
@@ -207,10 +214,15 @@ async fn put(key: &[u8], value: Vec<u8>) -> Option<u64> {
 /// Writes `value` at `key` of `scope` (`{dataset}/{namespace}`), returning the committed revision.
 async fn put_in(scope: &str, key: &[u8], value: Vec<u8>) -> Option<u64> {
     let key = String::from_utf8(key.to_vec()).unwrap();
+    put_as(scope, &key, value, &key).await
+}
+
+/// [`put_in`] under its own idempotency key, for a second write to the same key.
+async fn put_as(scope: &str, key: &str, value: Vec<u8>, idempotency: &str) -> Option<u64> {
     let request = hyper::Request::put(format!("/v1/{scope}/{key}"))
         .header("host", "api")
         .header("authorization", format!("Bearer {TOKEN}"))
-        .header("idempotency-key", key.clone())
+        .header("idempotency-key", idempotency)
         .body(Full::new(Bytes::from(value)))
         .unwrap();
     match bedrock_lib::http::send(
@@ -273,18 +285,20 @@ async fn until<T, F: Future<Output = Option<T>>>(
 ) -> T {
     let deadline = bedrock_lib::monotonic_now() + within;
     loop {
-        if let Some(done) = attempt().await {
-            return done;
-        }
+        let done = attempt().await;
+        // Checked after the attempt too, so a success observed past the deadline still fails.
         assert!(
-            bedrock_lib::monotonic_now() < deadline,
+            bedrock_lib::monotonic_now() <= deadline,
             "{what} within {within:?}"
         );
+        if let Some(done) = done {
+            return done;
+        }
         sleep(Duration::from_millis(500)).await;
     }
 }
 
-fn hooks() {
+fn hooks() -> Arc<Disks> {
     let disks = Arc::new(Disks::new(
         Arc::new(|_| None),
         None,
@@ -292,11 +306,13 @@ fn hooks() {
         Fingerprint::new(),
     ));
     let databases = Arc::new(MemoryFactory::default());
+    let opened = disks.clone();
     install(Hooks {
-        engine: Box::new(move |dir, name| disks.open(dir, name) as Arc<dyn StorageEngine>),
+        engine: Box::new(move |dir, name| opened.open(dir, name) as Arc<dyn StorageEngine>),
         namespaces: Box::new(move || databases.clone() as Arc<dyn NamespaceFactory>),
         rpc: Box::new(|_| Box::pin(async { Ok(None) })),
     });
+    disks
 }
 
 async fn scenario() -> Vec<String> {
@@ -703,6 +719,193 @@ async fn fresh_scenario() -> Vec<String> {
         .unwrap()
 }
 
+/// Whether the cell Gateway `name` at `ip` would admit `key`, as [`bedrock_gateway::Gateway::check`] decides: fresh,
+/// and the key's record in its own `auth` copy admits it. A Gateway that does not answer admits nothing.
+async fn admits(disks: &Disks, name: &str, ip: &str, key: &str) -> bool {
+    let request = hyper::Request::get("/metrics")
+        .header("host", "admin")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let fresh =
+        bedrock_lib::http::send(&format!("{ip}:7001"), None, request, Duration::from_secs(5))
+            .await
+            .is_ok_and(|(_, body)| {
+                String::from_utf8_lossy(&body)
+                    .lines()
+                    .any(|line| line == "bedrock_gateway_fresh 1")
+            });
+    fresh && held(disks, name, key)
+}
+
+/// Whether the `auth` copy of the Gateway `name` holds `key` as admissible, freshness aside.
+fn held(disks: &Disks, name: &str, key: &str) -> bool {
+    disks
+        .get(std::path::Path::new(&format!("/data/{name}")), "auth")
+        .is_some_and(|keys| {
+            auth::check(
+                &*keys,
+                key,
+                PEER.parse().unwrap(),
+                "kv:read",
+                bedrock_lib::wall_ms(),
+            )
+            .is_ok()
+        })
+}
+
+fn record(status: auth::Status) -> Vec<u8> {
+    auth::ApiKey {
+        tenant: "t1".into(),
+        permissions: vec!["kv:read".into()],
+        status: status as i32,
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
+const PEER: &str = "203.0.113.7";
+
+async fn keys_scenario() -> Vec<String> {
+    let disks = hooks();
+    spawn("api", API, || bedrock_api::run(api()));
+    let config = region_relay();
+    let region = spawn("region-relay", REGION_RELAY, move || {
+        bedrock_relay::run(config.clone())
+    });
+    let mut dcs = Vec::new();
+    for ip in DC_RELAYS {
+        let config = dc_relay(ip);
+        dcs.push(spawn(&format!("dc-relay-{ip}"), ip, move || {
+            bedrock_relay::run(config.clone())
+        }));
+    }
+    let mut gateways = Vec::new();
+    for (cell, relays, _, gateway_ip) in CELLS {
+        for ip in relays {
+            let config = cell_relay(ip, cell, &relays);
+            spawn(&format!("relay-{ip}"), ip, move || {
+                bedrock_relay::run(config.clone())
+            });
+        }
+        let name = format!("gw-{cell}");
+        let config = gateway(&name, gateway_ip, cell, &relays);
+        let handle = spawn(&name, gateway_ip, move || {
+            bedrock_gateway::run(config.clone())
+        });
+        gateways.push((name, gateway_ip, handle));
+    }
+    let caller = Handle::current()
+        .create_node()
+        .name("caller")
+        .ip("10.0.7.90".parse().unwrap())
+        .build();
+    caller
+        .spawn(async move {
+            let mut trace = Vec::new();
+            let all = |key: String, admitted: bool| {
+                let (disks, gateways) = (&disks, &gateways);
+                async move {
+                    for (name, ip, _) in gateways {
+                        if admits(disks, name, ip, &key).await != admitted {
+                            return None;
+                        }
+                    }
+                    Some(())
+                }
+            };
+            let first = auth::generate();
+            let hash = auth::hash(&first);
+            until("key write", Duration::from_secs(60), || {
+                put_in("auth/keys", hash.as_bytes(), record(auth::Status::Active))
+            })
+            .await;
+            until("admitted everywhere", Duration::from_secs(180), || {
+                all(first.clone(), true)
+            })
+            .await;
+            trace.push("admitted in both cells".into());
+
+            let revocation = format!("revoke-{hash}");
+            until("revocation write", Duration::from_secs(30), || {
+                put_as(
+                    "auth/keys",
+                    &hash,
+                    record(auth::Status::Revoked),
+                    &revocation,
+                )
+            })
+            .await;
+            let revoked = bedrock_lib::monotonic_now();
+            until("revoked everywhere", Duration::from_secs(30), || {
+                all(first.clone(), false)
+            })
+            .await;
+            trace.push(format!(
+                "revoked in both cells after {} s",
+                revoked.elapsed().as_secs()
+            ));
+
+            let second = auth::generate();
+            let hash = auth::hash(&second);
+            until("second key write", Duration::from_secs(30), || {
+                put_in("auth/keys", hash.as_bytes(), record(auth::Status::Active))
+            })
+            .await;
+            until("second key admitted", Duration::from_secs(60), || {
+                all(second.clone(), true)
+            })
+            .await;
+
+            // Cut the writer off. Nothing is revoked, yet every key is rejected within 30 seconds.
+            let net = NetSim::current();
+            for dc in &dcs {
+                net.clog_link(dc.id(), region.id());
+                net.clog_link(region.id(), dc.id());
+            }
+            let cut = bedrock_lib::monotonic_now();
+            until("failing closed", Duration::from_secs(30), || {
+                all(second.clone(), false)
+            })
+            .await;
+            trace.push(format!(
+                "rejected in both cells {} s after the cut",
+                cut.elapsed().as_secs()
+            ));
+
+            // A restart keeps the copy but not the proof.
+            let (name, ip, handle) = &gateways[0];
+            Handle::current().kill(handle.id());
+            sleep(Duration::from_secs(1)).await;
+            Handle::current().restart(handle.id());
+            for _ in 0..45 {
+                sleep(Duration::from_secs(1)).await;
+                assert!(held(&disks, name, &second), "the durable copy lost the key");
+                assert!(
+                    !admits(&disks, name, ip, &second).await,
+                    "a restarted Gateway admitted a key without a proof"
+                );
+            }
+            trace.push("restarted Gateway kept the key and rejected it".into());
+
+            for dc in &dcs {
+                net.unclog_link(dc.id(), region.id());
+                net.unclog_link(region.id(), dc.id());
+            }
+            let healed = bedrock_lib::monotonic_now();
+            until("admitted again", Duration::from_secs(120), || {
+                all(second.clone(), true)
+            })
+            .await;
+            trace.push(format!(
+                "admitted again {} s after healing",
+                healed.elapsed().as_secs()
+            ));
+            trace
+        })
+        .await
+        .unwrap()
+}
+
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run<F: Future<Output = Vec<String>> + 'static>(
     seed: u64,
@@ -753,5 +956,21 @@ fn a_gateway_behind_a_relay_cut_off_from_its_parent_fails_closed_and_recovers() 
             "seed {seed} changed its trace"
         );
         println!("gateway freshness seed {seed}: {first:?}");
+    }
+}
+
+#[test]
+fn a_revoked_key_is_rejected_in_every_cell_within_30_seconds_or_the_check_fails_closed() {
+    const VARIABLE: &str = "BEDROCK_GATEWAY_KEYS_SEED";
+    const TEST: &str =
+        "a_revoked_key_is_rejected_in_every_cell_within_30_seconds_or_the_check_fails_closed";
+    for seed in seeds(VARIABLE) {
+        let first = run(seed, keys_scenario, VARIABLE, TEST);
+        assert_eq!(
+            first,
+            run(seed, keys_scenario, VARIABLE, TEST),
+            "seed {seed} changed its trace"
+        );
+        println!("gateway keys seed {seed}: {first:?}");
     }
 }

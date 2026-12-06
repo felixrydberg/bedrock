@@ -6,7 +6,7 @@ pub const CDN: &str = "cdn";
 pub const KV: &str = "kv";
 pub const MEMBERSHIP: &str = "membership";
 pub const VOLUME: &str = "volume";
-/// `bedrock-gateway`: cell Gateways are members of their cell (#89 / B-57), with no datasets.
+/// `bedrock-gateway`: cell Gateways are members of their cell (#89 / B-57) and follow all of `auth/keys` (#90 / B-42).
 pub const GATEWAY: &str = "gateway";
 /// `bedrock-compute`: actor hosts are members of their cell (#116 / S-08), with no datasets.
 pub const COMPUTE: &str = "compute";
@@ -23,7 +23,6 @@ struct Capability {
     ranged_service: Option<&'static str>,
 }
 
-// Auth's generic relay and writer contracts remain available; no service places it until Gateway.
 const CAPABILITIES: &[Capability] = &[
     Capability {
         dataset: QUICKSILVER,
