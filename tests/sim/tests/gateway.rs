@@ -795,7 +795,7 @@ async fn keys_scenario() -> Vec<String> {
                 net.clog_link(region.id(), dc.id());
             }
             let cut = bedrock_lib::monotonic_now();
-            until("failing closed", Duration::from_secs(31), || {
+            until("failing closed", Duration::from_secs(30), || {
                 all(second.clone(), false)
             })
             .await;
