@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bedrock_lib::client::{CELL_HEADER, Client, Location, target_of, targeted};
-use bedrock_lib::datasets::capabilities::{AUTH, COMPUTE, GATEWAY, SERVICES};
+use bedrock_lib::datasets::capabilities::{AUTH, CDN, COMPUTE, GATEWAY, SERVICES};
 use bedrock_lib::datasets::{CachePolicy, Dataset, Policy, ReplicationPolicy};
 use bedrock_lib::membership;
 use bedrock_lib::node::{self, Budget, ConfigError, NodeConfig};
@@ -374,6 +374,36 @@ impl pb::reads_server::Reads for Gateway {
     }
 }
 
+/// A cell's readiness for a set of CDN artifacts (#93 / B-45), forwarded like a read.
+#[tonic::async_trait]
+impl bedrock_lib::cdn::pb::readiness_server::Readiness for Gateway {
+    async fn ready(
+        &self,
+        request: Request<bedrock_lib::cdn::pb::Hashes>,
+    ) -> Result<Response<bedrock_lib::cdn::pb::ReadyReply>, Status> {
+        use bedrock_lib::cdn::pb::readiness_client::ReadinessClient;
+        let client = self.client.clone();
+        self.serve(
+            request,
+            |service, r: bedrock_lib::cdn::pb::Hashes| async move {
+                if service != CDN {
+                    return Err(Status::invalid_argument("readiness requests are for cdn"));
+                }
+                let hashes = r
+                    .hashes
+                    .iter()
+                    .map(|h| <[u8; 32]>::try_from(&h[..]).map(bedrock_lib::cdn::Hash))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))?;
+                let ready = bedrock_lib::cdn::ready(&client, &hashes).await?;
+                Ok(bedrock_lib::cdn::pb::ReadyReply { ready })
+            },
+            |channel, request| async move { ReadinessClient::new(channel).ready(request).await },
+        )
+        .await
+    }
+}
+
 #[tonic::async_trait]
 impl bedrock_lib::volume::actors_server::Actors for Gateway {
     /// Without a target cell the request enters here and is routed; with one it was forwarded, and is delivered in that
@@ -640,6 +670,9 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
     ));
     let router = bedrock_lib::transport::server(tls.as_ref())
         .add_service(pb::reads_server::ReadsServer::from_arc(gateway.clone()))
+        .add_service(
+            bedrock_lib::cdn::pb::readiness_server::ReadinessServer::from_arc(gateway.clone()),
+        )
         .add_service(
             bedrock_lib::volume::actors_server::ActorsServer::from_arc(gateway.clone())
                 .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)

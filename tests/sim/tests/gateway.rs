@@ -66,6 +66,9 @@ const CELLS: [(&str, [&str; 3], [&str; 2], &str); 2] = [
     ),
 ];
 
+/// Cell b's `bedrock-cdn` nodes, for a readiness ask forwarded between cells (#93 / B-45).
+const FAR_CDN: [&str; 2] = ["10.0.7.53", "10.0.7.54"];
+
 fn node(name: &str, ip: &str, cell: &str) -> NodeConfig {
     NodeConfig {
         node_id: name.into(),
@@ -338,6 +341,16 @@ async fn scenario() -> Vec<String> {
             let config = quicksilver(&name, ip, cell, &relays);
             spawn(&name, ip, move || bedrock_quicksilver::run(config.clone()));
         }
+        if cell == CELLS[1].0 {
+            for (i, ip) in FAR_CDN.iter().enumerate() {
+                let name = format!("cdn-{cell}-{i}");
+                let config = ServiceConfig {
+                    datasets: vec!["cdn".into()],
+                    ..quicksilver(&name, ip, cell, &relays)
+                };
+                spawn(&name, ip, move || bedrock_cdn::run(config.clone()));
+            }
+        }
         let name = format!("gw-{cell}");
         let config = gateway(&name, gateway_ip, cell, &relays);
         spawn(&name, gateway_ip, move || {
@@ -363,6 +376,7 @@ async fn scenario() -> Vec<String> {
         .name("caller")
         .ip("10.0.7.90".parse().unwrap())
         .build();
+    let caller_id = caller.id();
     caller
         .spawn(async move {
             let mut trace = Vec::new();
@@ -471,6 +485,60 @@ async fn scenario() -> Vec<String> {
                 .unwrap();
             assert_eq!(page.entries, [(b"probe".to_vec(), b"v".to_vec())]);
             trace.push(format!("cell b listed at {}", page.revision));
+
+            // A readiness ask of cell b (#93 / B-45) is answered by its CDN nodes through the Gateways: an empty set is
+            // ready, and an artifact nothing retains is not, once its range has two owners.
+            let far = target(far_cell);
+            let empty = until("empty set in cell b", Duration::from_secs(60), || async {
+                bedrock_lib::cdn::ready_in(&client, &far, &[]).await.ok()
+            })
+            .await;
+            assert!(empty, "an empty set is ready");
+            let unretained = bedrock_lib::cdn::Hash::of(b"never published");
+            let ready = until("readiness of cell b", Duration::from_secs(120), || async {
+                bedrock_lib::cdn::ready_in(&client, &far, &[unretained])
+                    .await
+                    .ok()
+            })
+            .await;
+            assert!(!ready, "nothing holds an unretained artifact");
+            // Waiting for one of two cells returns once cell b is ready; cell a has no CDN node, so it is not.
+            let cells = [target(home_cell), far.clone()];
+            let waited =
+                bedrock_lib::cdn::wait_ready(&client, &cells, &[], 1, Duration::from_secs(60))
+                    .await;
+            assert_eq!(waited, [false, true]);
+            // A set that never turns ready is asked until the timeout, and no longer.
+            let asked = bedrock_lib::monotonic_now();
+            let waited = bedrock_lib::cdn::wait_ready(
+                &client,
+                &cells[1..],
+                &[unretained],
+                1,
+                Duration::from_secs(3),
+            )
+            .await;
+            assert_eq!(waited, [false]);
+            let took = asked.elapsed();
+            assert!(
+                took >= Duration::from_secs(3) && took < Duration::from_millis(3100),
+                "took {took:?}"
+            );
+            // With the caller cut off, the ask still pending at the deadline (each call waits 5 s) is dropped there.
+            let net = NetSim::current();
+            net.clog_node(caller_id);
+            let asked = bedrock_lib::monotonic_now();
+            let waited =
+                bedrock_lib::cdn::wait_ready(&client, &cells[1..], &[], 1, Duration::from_secs(2))
+                    .await;
+            net.unclog_node(caller_id);
+            assert_eq!(waited, [false]);
+            let took = asked.elapsed();
+            assert!(
+                took >= Duration::from_secs(2) && took < Duration::from_millis(2100),
+                "took {took:?}"
+            );
+            trace.push("cell b answered readiness".into());
 
             // Without the DC's Gateway the read falls back to the region's.
             let before = served(REGION_GATEWAY, "region").await;

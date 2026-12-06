@@ -486,7 +486,7 @@ impl Client {
     }
 
     /// Whether `target` is the caller's own cell. Without a home, a read of another cell has nowhere to start.
-    fn at_home(&self, target: &Location) -> Result<bool, Status> {
+    pub(crate) fn at_home(&self, target: &Location) -> Result<bool, Status> {
         match &self.home {
             Some(home) => Ok(home == target),
             None => Err(Status::failed_precondition(
