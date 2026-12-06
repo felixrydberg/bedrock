@@ -316,6 +316,8 @@ message Proposal {
   string idempotency_key = 7;
   optional uint64 expected = 8;
   uint64 at = 9;
+  // The proposer's retry retention, so every leader that applies the entry decides its retries alike.
+  uint64 retry_retention_ms = 10;
 }
 // A namespace's verified native checkpoint, covering every log entry through `index` that touched it.
 message NamespaceCheckpoint { string dataset = 1; string namespace = 2; string id = 3; uint64 index = 4; }

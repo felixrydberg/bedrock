@@ -536,7 +536,7 @@ impl Writer {
     /// Leads and has applied everything committed before its term, so it may answer writes and relay sessions.
     pub fn serving(&self) -> bool {
         self.current()
-            .is_some_and(|leader| leader.ready.load(Ordering::SeqCst))
+            .is_some_and(|leader| leader.ready.load(Ordering::SeqCst) && self.leads(leader.term))
     }
 
     /// Where the current leader takes writes, if known.
@@ -632,9 +632,11 @@ impl Writer {
         Some(leader.log.head(dataset, namespace).get())
     }
 
-    /// The Raft layer's own view of leadership, updated outside the ordered apply queue.
-    fn leads(&self) -> bool {
-        self.status.read().unwrap().leader == self.service.id
+    /// The Raft layer's own view: this voter leads in `term`. Updated outside the ordered apply queue, so a leadership
+    /// still waiting for its step-down event stops serving at once.
+    fn leads(&self, term: u64) -> bool {
+        let status = *self.status.read().unwrap();
+        status.leader == self.service.id && status.term == term
     }
 
     fn current(&self) -> Option<Arc<Leader>> {
@@ -650,7 +652,7 @@ impl Writer {
             return Err(unavailable("writer closed"));
         }
         self.current()
-            .filter(|leader| leader.ready.load(Ordering::SeqCst))
+            .filter(|leader| leader.ready.load(Ordering::SeqCst) && self.leads(leader.term))
             .ok_or_else(|| unavailable("this write API voter is not the leader"))
     }
 
@@ -697,6 +699,7 @@ impl Writer {
             idempotency_key: write.idempotency_key.unwrap_or_default(),
             expected: write.expected,
             at: 0,
+            retry_retention_ms: self.persistence.retention.retry_retention_ms,
         };
         let (reply, answer) = oneshot::channel();
         self.input
@@ -739,7 +742,7 @@ impl Writer {
                         && !self.closed.load(Ordering::SeqCst)
                         && !self.lead(term, handed).await
                         && self.service.voters.len() > 1
-                        && self.leads()
+                        && self.leads(term)
                     {
                         tokio::time::sleep(backoff).await;
                         backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -777,9 +780,20 @@ impl Writer {
             loading: tokio::sync::Mutex::new(()),
             records: Mutex::default(),
         });
+        // Published before it opens anything, so `close` and a step-down stop whatever the rebuild opened. It serves
+        // nothing until it is ready.
+        *self.leader.write().unwrap() = Some(leader.clone());
+        if self.closed.load(Ordering::SeqCst) || !self.leads(term) {
+            // Closed, or a queued promotion whose term already ended: opening databases would fence the real leader.
+            self.step_down().await;
+            return false;
+        }
         let rebuilt = async {
             for (dataset, namespace) in self.persistence.factory.namespaces().await? {
                 validate_scope(&dataset, &namespace)?;
+                if !self.leads(term) {
+                    return Err(unavailable("leadership ended during the rebuild"));
+                }
                 leader.load(self, &dataset, &namespace).await?;
             }
             Ok::<_, StorageError>(())
@@ -787,7 +801,7 @@ impl Writer {
         .await;
         if let Err(error) = rebuilt {
             tracing::error!(%error, term, "write leader could not rebuild its namespaces");
-            leader.stop().await;
+            self.step_down().await;
             *self.failed.lock().unwrap() = Some(error);
             self.started.update(|v| *v += 1);
             return false;
@@ -806,7 +820,6 @@ impl Writer {
         if let Some(cut) = self.store.0.read().unwrap().disk.cut.clone() {
             leader.records.lock().unwrap().push_back(cut);
         }
-        *self.leader.write().unwrap() = Some(leader.clone());
         for entry in &entries {
             leader.apply(self, entry, None).await;
         }
@@ -846,6 +859,8 @@ impl Writer {
         while !ns.state.lock().unwrap().tail.is_empty() {
             leader.persist_batch(self, &ns).await?;
         }
+        // With no persistence in flight, the handle holds only flushed batches: a failed flush discards it.
+        let _persisting = ns.persisting.lock().await;
         let source = ns.source(self, &leader).await?;
         let view = source.view().await;
         if let Err(error) = &view {
@@ -1080,6 +1095,22 @@ impl Namespace {
         let (index, term) = progress
             .raft
             .map_or((0, 0), |position| (position.index, position.term));
+        // Revisions past `durable` landed from a flush that reported failure, or are another writer's.
+        let durable = self.state.lock().unwrap().durable;
+        let landed = if progress.sequence > durable {
+            match source
+                .events_from(durable + 1, progress.sequence - durable)
+                .await
+            {
+                Ok(landed) => landed,
+                Err(error) => {
+                    let _ = source.close().await;
+                    return Err(error);
+                }
+            }
+        } else {
+            Vec::new()
+        };
         // Only committed entries are persisted. In a group, a store past what this leader applied, written in no newer
         // term, holds entries it has yet to apply (a deposed leader persisted them): wait. A group of one has no other
         // leader, so anything past it is another writer's. A newer term means a newer leader, and
@@ -1088,7 +1119,15 @@ impl Namespace {
             let mut state = self.state.lock().unwrap();
             if index > applied && term <= leader.term && writer.service.voters.len() > 1 {
                 Some(false)
-            } else if index > state.represented || progress.sequence > state.head {
+            } else if index > state.represented
+                || progress.sequence > state.head
+                || !landed.iter().all(|event| {
+                    state
+                        .tail
+                        .iter()
+                        .any(|tailed| tailed.entry.as_ref() == Some(event))
+                })
+            {
                 state.fenced = true;
                 Some(true)
             } else {
@@ -1228,6 +1267,13 @@ impl Leader {
             .lock()
             .unwrap()
             .insert((dataset.into(), namespace.into()), ns.clone());
+        // `stop` marks the leadership before it lists the namespaces, so one inserted after that list closes here.
+        if self.stopped.get() {
+            if let Some(source) = ns.source.lock().await.take() {
+                let _ = source.close().await;
+            }
+            return Err(unavailable("leadership ended"));
+        }
         tokio::spawn(self.clone().persist_loop(writer.clone(), ns.clone()));
         Ok(ns)
     }
@@ -1245,7 +1291,7 @@ impl Leader {
             match self.load(writer, dataset, namespace).await {
                 Ok(ns) => return Ok(ns),
                 // Role loss reaches the Raft status at once, while the apply queue is held here.
-                Err(error) if self.stopped.get() || !writer.leads() => return Err(error),
+                Err(error) if self.stopped.get() || !writer.leads(self.term) => return Err(error),
                 Err(error) => {
                     tracing::warn!(%error, dataset, namespace, "loading a namespace for the write leader");
                     tokio::time::sleep(backoff).await;
@@ -1351,7 +1397,7 @@ impl Leader {
             (Err(CommitError::Conflict { head: state.head }), state.head)
         } else if let (Some(sequence), Some(expires)) = (
             state.head.checked_add(1),
-            at.checked_add(writer.persistence.retention.retry_retention_ms),
+            at.checked_add(proposal.retry_retention_ms),
         ) {
             let operation = if proposal.bulk {
                 Operation::Bulk(
@@ -1460,9 +1506,29 @@ impl Leader {
             (records.len() > 2).then(|| records.pop_front()).flatten()
         };
         if let Some(old) = released {
+            // A namespace idle since keeps its checkpoint, carried to the newest record, until a newer one covers it.
+            // ponytail: carried only in memory, so a restart leaks those checkpoints rather than losing coverage.
+            let superseded: Vec<_> = {
+                let mut records = self.records.lock().unwrap();
+                let (superseded, kept): (Vec<_>, Vec<_>) =
+                    old.checkpoints.into_iter().partition(|checkpoint| {
+                        records.iter().any(|record| {
+                            record.checkpoints.iter().any(|newer| {
+                                newer.dataset == checkpoint.dataset
+                                    && newer.namespace == checkpoint.namespace
+                            })
+                        })
+                    });
+                records
+                    .back_mut()
+                    .expect("a record was just pushed")
+                    .checkpoints
+                    .extend(kept);
+                superseded
+            };
             let factory = writer.persistence.factory.clone();
             tokio::spawn(async move {
-                for checkpoint in old.checkpoints {
+                for checkpoint in superseded {
                     // ponytail: a failed release only leaks one checkpoint; GC it by name if it ever matters.
                     if let Err(error) = factory
                         .delete_checkpoint(
@@ -1712,6 +1778,15 @@ impl Leader {
             voters: writer.service.voters.clone(),
             checkpoints,
         };
+        // The record travels as a log entry and as a lagging voter's snapshot, each in one Raft packet. One that could
+        // not would stall replication, so the log keeps growing instead.
+        // ponytail: bounded by namespaces touched per window; chunk the snapshot if that ever nears the limit.
+        if record.encoded_len() > quorum::MAX_PACKET / 2 {
+            return Err(unavailable(&format!(
+                "a truncation record naming {} checkpoints exceeds a Raft packet",
+                record.checkpoints.len()
+            )));
+        }
         writer
             .input
             .send(Input::Command(Command::Truncate(record)))

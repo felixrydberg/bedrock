@@ -747,6 +747,23 @@ async fn truncation_checkpoints_an_idle_namespace_and_keeps_it_recoverable() {
     })
     .await;
     let idle = covering().unwrap();
+    // Two more truncations release the first record; the idle namespace's checkpoint stays, as nothing newer covers it.
+    let first = writer.positions().truncated;
+    for i in 6..=20 {
+        assert_eq!(
+            writer.commit(set("busy", "k", &i.to_string(), None)).await,
+            Ok(i)
+        );
+    }
+    until("three truncations", || {
+        writer.current().unwrap().records.lock().unwrap().len() >= 2
+            && writer.positions().truncated > first + 8
+    })
+    .await;
+    assert_eq!(
+        covering().map(|checkpoint| checkpoint.id),
+        Some(idle.id.clone())
+    );
     let position = checkpoint_position(&factory, "kv", "idle", &idle.id)
         .await
         .unwrap()
@@ -762,7 +779,7 @@ async fn truncation_checkpoints_an_idle_namespace_and_keeps_it_recoverable() {
         restarted.commit(set("idle", "k", "next", None)).await,
         Ok(2)
     );
-    assert_eq!(restarted.commit(set("busy", "k", "6", None)).await, Ok(6));
+    assert_eq!(restarted.commit(set("busy", "k", "21", None)).await, Ok(21));
 }
 
 /// The first truncation record covers every namespace written since the start, open or idle.
@@ -809,6 +826,7 @@ fn stamped(index: u64, term: u64, write: Write, at: u64) -> raft::eraftpb::Entry
         idempotency_key: write.idempotency_key.unwrap_or_default(),
         expected: write.expected,
         at,
+        retry_retention_ms: Retention::default().retry_retention_ms,
     };
     raft::eraftpb::Entry {
         index,

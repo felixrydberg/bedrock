@@ -54,10 +54,11 @@ pub(crate) enum Command {
     Truncate(pb::Truncation),
 }
 
-/// Who leads, for leader hints. 0 is no known leader.
+/// Who leads in which term, for leader hints and the writer's own leadership check. 0 is no known leader.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Leadership {
     pub(crate) leader: u64,
+    pub(crate) term: u64,
 }
 
 /// The durable Raft state machine: only log bookkeeping and the latest truncation record.
@@ -305,8 +306,11 @@ pub(crate) fn open(
         .scan(&KeyRange::prefix(ENTRY.to_vec()))
         .map_err(|e| e.to_string())?
     {
-        let (_, bytes) = item.map_err(|e| e.to_string())?;
+        let (key, bytes) = item.map_err(|e| e.to_string())?;
         let entry = Entry::parse_from_bytes(&bytes).map_err(|e| e.to_string())?;
+        if key[..] != entry_key(entry.index)[..] {
+            return Err("write log entry stored under another index's key".into());
+        }
         written.push((entry.index, entry.term));
         // A crash between saving a truncation record and deleting what it covers leaves those entries; the next
         // persist deletes them.
@@ -533,6 +537,7 @@ impl Actor {
             let role = (self.raw.raft.state == StateRole::Leader, self.raw.raft.term);
             *self.status.write().unwrap() = Leadership {
                 leader: self.raw.raft.leader_id,
+                term: self.raw.raft.term,
             };
             if role != self.role {
                 self.role = role;
