@@ -2,12 +2,13 @@
 //! relays, three cell relays and three machines of `bedrock-quicksilver`, `bedrock-kv` and `bedrock-cdn`; the API runs in
 //! `eu-1a`. In turn, the run:
 //!
-//! 1. publishes a deployment through the B-33 client, then reads every path row and artifact from each region through
-//!    the B-35 calls (`get_path` at the publish revision, `get_artifact`), and finds each artifact held, verified, by
-//!    both of its range's owners in each cell, as the replica gauge counts;
+//! 1. publishes a deployment through the B-33 client, waits until each cell reports it ready (#93 / B-45), then reads
+//!    every path row and artifact from each region through the B-35 calls (`get_path` at the publish revision,
+//!    `get_artifact`) without reading S3, and finds each artifact held, verified, by both of its range's owners in each
+//!    cell, as the replica gauge counts;
 //! 2. kills a cell relay in each cell and a region relay while a second deployment publishes;
-//! 3. kills one L2 holder: reads keep being served from the other holder without S3, and a new owner restores two
-//!    verified holders;
+//! 3. kills one L2 holder: the cell reports d1 not ready, reads keep being served from the other holder without S3,
+//!    and a new owner restores two verified holders and readiness;
 //! 4. corrupts every copy a holder keeps on disk while it is down: asked directly, it serves each artifact verified,
 //!    and each damaged artifact is held verified again;
 //! 5. sends many concurrent requests in both regions for an artifact no node has, with S3's replies held until they
@@ -306,6 +307,17 @@ impl Side {
         Ok(())
     }
 
+    /// The cell reports `files`' artifacts ready (#93 / B-45) as `want`, asked as a Gateway of the cell asks.
+    async fn ready(&self, files: &[File], want: bool) -> Result<(), Attempt> {
+        match bedrock_lib::cdn::ready(&self.client, &hashes(files)).await {
+            Ok(ready) if ready == want => Ok(()),
+            other => Err(waiting(
+                "Readiness",
+                format!("{}: ready {other:?}, waiting for {want}", self.cell),
+            )),
+        }
+    }
+
     /// `sha256` from one node's `Retrieve`, as a Gateway of the cell asks it.
     async fn retrieve_at(&self, node: &Node, sha256: &Hash) -> Result<Bytes, String> {
         let channel = self
@@ -493,7 +505,23 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         .map_err(|e| published("d1", e))?;
     run.record(format!("published d1 at revision {revision}"));
     for side in &sides {
+        // #93 / B-45: once the cell reports d1 ready, its first requests read no S3.
+        eventually(run, async || side.ready(&d1, true).await).await?;
+        let nodes = cdn_nodes(run, Some(side.cell));
+        let s3 = ["flow=\"from_s3\""];
+        let before = metric(&nodes, "bedrock_cdn_transfer_bytes_total", &s3).await?;
         eventually(run, async || side.serves("d1", &d1, revision).await).await?;
+        let after = metric(&nodes, "bedrock_cdn_transfer_bytes_total", &s3).await?;
+        if after > before {
+            return Err(broke(
+                "ReadyServesFromL2",
+                format!(
+                    "{} read {} S3 bytes serving d1 after it was ready",
+                    side.cell,
+                    after - before
+                ),
+            ));
+        }
         for sha256 in hashes(&d1) {
             eventually(run, async || side.two_holders(cluster, &sha256).await).await?;
         }
@@ -518,7 +546,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         })
         .await?;
     }
-    run.record("d1 served and held twice in both cells".into());
+    run.record("d1 ready, then served from L2 alone and held twice in both cells".into());
 
     // A node without a copy serves from an L2 holder over mutual TLS, reading no S3.
     for side in &sides {
@@ -647,6 +675,8 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     run.record(format!("kill holder {}", killed.name));
     cluster.kill(killed);
     kills += 1;
+    eventually(run, async || eu.ready(&d1, false).await).await?;
+    run.record("d1 not ready in eu with a holder down".into());
     for _ in 0..8 {
         eventually(run, async || eu.serves("d1", &d1[..1], 0).await).await?;
     }
@@ -662,7 +692,8 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         ));
     }
     eventually(run, async || eu.two_holders(cluster, &sha256).await).await?;
-    run.record(format!("{} replaced", killed.name));
+    eventually(run, async || eu.ready(&d1, true).await).await?;
+    run.record(format!("{} replaced; d1 ready again", killed.name));
     cluster.start(killed);
     back(run, killed).await?;
 

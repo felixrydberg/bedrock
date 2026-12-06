@@ -170,6 +170,24 @@ impl Artifacts {
             .is_none_or(|report| report.state == State::Healthy)
     }
 
+    /// Which of `hashes` this node holds verified (#93 / B-45): listed in the inventory and matching its SHA-256 when
+    /// read. A damaged copy is evicted as [`Artifacts::cached`] does, so prewarming fetches it again.
+    // ponytail: reads every listed copy per ask; readiness callers poll only until ready. Track verification times if
+    // repeated asks for large sets show up in disk reads.
+    pub async fn held_verified(
+        &self,
+        hashes: impl IntoIterator<Item = &Hash>,
+    ) -> StorageResult<std::collections::BTreeSet<Hash>> {
+        let listed = self.inventory()?;
+        let mut held = std::collections::BTreeSet::new();
+        for hash in hashes {
+            if listed.contains(hash) && self.cached(hash).await.is_some() {
+                held.insert(*hash);
+            }
+        }
+        Ok(held)
+    }
+
     /// The cached artifact if the cache is in service and the artifact verifies. Otherwise a damaged one is evicted
     /// and reported, and the caller refetches it.
     pub(crate) async fn cached(&self, hash: &Hash) -> Option<Bytes> {
