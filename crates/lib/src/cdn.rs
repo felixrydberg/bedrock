@@ -646,12 +646,15 @@ pub async fn ready_in(client: &Client, target: &Location, hashes: &[Hash]) -> Re
     Ok(reply.ready)
 }
 
-/// How often [`wait_ready`] asks the cells not yet ready.
+/// How often [`wait_ready`] asks the cells again.
 const POLL: Duration = Duration::from_secs(1);
+/// The longest [`wait_ready`] waits, so any `timeout` gives a deadline the clock can hold.
+pub const MAX_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Asks every cell of `cells` each round until at least `threshold` of them report `hashes` [`ready`] in that round, or
 /// `timeout` passes; returns each cell's latest answer, in `cells` order. Pass `cells.len()` to wait for all. A cell that
-/// fails to answer counts as not ready. No ask outlives `timeout`: at the deadline the answers so far are returned.
+/// fails to answer counts as not ready. No ask outlives `timeout`, which is capped at [`MAX_WAIT`]: at the deadline the
+/// ask in flight is dropped, and it and the cells not yet asked in that round count as not ready.
 pub async fn wait_ready(
     client: &Client,
     cells: &[Location],
@@ -659,13 +662,14 @@ pub async fn wait_ready(
     threshold: usize,
     timeout: Duration,
 ) -> Vec<bool> {
-    let deadline = crate::monotonic_now() + timeout;
+    let deadline = crate::monotonic_now() + timeout.min(MAX_WAIT);
     let mut ready = vec![false; cells.len()];
     loop {
         for (i, cell) in cells.iter().enumerate() {
             let left = deadline.saturating_duration_since(crate::monotonic_now());
             let Ok(answer) = tokio::time::timeout(left, ready_in(client, cell, hashes)).await
             else {
+                ready[i..].fill(false);
                 return ready;
             };
             ready[i] = answer.unwrap_or_else(|status| {

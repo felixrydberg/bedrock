@@ -360,6 +360,7 @@ async fn scenario() -> Vec<String> {
         .name("caller")
         .ip("10.0.7.90".parse().unwrap())
         .build();
+    let caller_id = caller.id();
     caller
         .spawn(async move {
             let mut trace = Vec::new();
@@ -491,7 +492,8 @@ async fn scenario() -> Vec<String> {
                 bedrock_lib::cdn::wait_ready(&client, &cells, &[], 1, Duration::from_secs(60))
                     .await;
             assert_eq!(waited, [false, true]);
-            // A set that never turns ready returns at the timeout.
+            // A set that never turns ready is asked until the timeout, and no longer.
+            let asked = bedrock_lib::monotonic_now();
             let waited = bedrock_lib::cdn::wait_ready(
                 &client,
                 &cells[1..],
@@ -501,6 +503,25 @@ async fn scenario() -> Vec<String> {
             )
             .await;
             assert_eq!(waited, [false]);
+            let took = asked.elapsed();
+            assert!(
+                took >= Duration::from_secs(3) && took < Duration::from_millis(3100),
+                "took {took:?}"
+            );
+            // With the caller cut off, the ask still pending at the deadline (each call waits 5 s) is dropped there.
+            let net = NetSim::current();
+            net.clog_node(caller_id);
+            let asked = bedrock_lib::monotonic_now();
+            let waited =
+                bedrock_lib::cdn::wait_ready(&client, &cells[1..], &[], 1, Duration::from_secs(2))
+                    .await;
+            net.unclog_node(caller_id);
+            assert_eq!(waited, [false]);
+            let took = asked.elapsed();
+            assert!(
+                took >= Duration::from_secs(2) && took < Duration::from_millis(2100),
+                "took {took:?}"
+            );
             trace.push("cell b answered readiness".into());
 
             // Without the DC's Gateway the read falls back to the region's.
