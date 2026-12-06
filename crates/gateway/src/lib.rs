@@ -528,6 +528,30 @@ fn auth_engine(node: &NodeConfig) -> Result<Arc<dyn StorageEngine>, ConfigError>
         .map_err(|e| ConfigError(format!("opening auth/keys: {e}")))
 }
 
+/// Runs `join` over the durable `auth/keys` copy. A copy too damaged to read is replaced by an empty one, which the
+/// session fills from the relays: the Gateway stays unready and fails closed until it has caught up, instead of exiting
+/// on every start. Any other error is returned.
+fn join_keys<S>(
+    keys: &dyn StorageEngine,
+    join: impl Fn() -> Result<S, Status>,
+) -> Result<S, ConfigError> {
+    let joined = match join() {
+        // The marker the relay session puts on local storage errors.
+        Err(status) if status.metadata().get("bedrock-local-error").is_some() => {
+            tracing::error!(%status, "auth/keys copy unreadable; replacing it to rebuild from the relays");
+            // `restore` replaces the whole instance, so a damaged file leaves with it.
+            let empty = bedrock_lib::storage::memory::MemoryEngine::new(AUTH);
+            empty
+                .snapshot()
+                .and_then(|snapshot| keys.restore(&*snapshot))
+                .map_err(|e| ConfigError(format!("replacing auth/keys: {e}")))?;
+            join()
+        }
+        joined => joined,
+    };
+    joined.map_err(|e| ConfigError(e.to_string()))
+}
+
 /// This Gateway as a member of its cell.
 fn member(node: &NodeConfig) -> pb::Member {
     pb::Member {
@@ -590,15 +614,17 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         1 => {
             let engine = auth_engine(&config.node)?;
             let cell = config.node.location.cell.clone();
-            let (members, target) = membership::View::new(GATEWAY, &cell);
-            let session = bedrock_lib::relays::client::Session::join(
-                peers.clone(),
-                config.relays.clone(),
-                vec![target, keys(engine.clone())],
-                member(&config.node),
-                Default::default(),
-            )
-            .map_err(|e| ConfigError(e.to_string()))?;
+            let (session, members) = join_keys(&*engine, || {
+                let (members, target) = membership::View::new(GATEWAY, &cell);
+                bedrock_lib::relays::client::Session::join(
+                    peers.clone(),
+                    config.relays.clone(),
+                    vec![target, keys(engine.clone())],
+                    member(&config.node),
+                    Default::default(),
+                )
+                .map(|session| (session, members))
+            })?;
             session
                 .prove(AUTH, KEYS)
                 .map_err(|e| ConfigError(e.to_string()))?;
@@ -719,3 +745,7 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
     tracing::info!("shutting down");
     result
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/lib.rs"]
+mod tests;
