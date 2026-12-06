@@ -282,13 +282,15 @@ async fn until<T, F: Future<Output = Option<T>>>(
 ) -> T {
     let deadline = bedrock_lib::monotonic_now() + within;
     loop {
-        if let Some(done) = attempt().await {
-            return done;
-        }
+        let done = attempt().await;
+        // Checked after the attempt too, so a success observed past the deadline still fails.
         assert!(
-            bedrock_lib::monotonic_now() < deadline,
+            bedrock_lib::monotonic_now() <= deadline,
             "{what} within {within:?}"
         );
+        if let Some(done) = done {
+            return done;
+        }
         sleep(Duration::from_millis(500)).await;
     }
 }

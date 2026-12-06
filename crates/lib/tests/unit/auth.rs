@@ -69,6 +69,19 @@ fn records_admit_only_active_unexpired_permitted_keys_from_allowed_addresses() {
         },
     );
     assert_eq!(check("10.1.2.3", "kv:read", 1_000), Err(Rejected::Address));
+    // An IPv4-mapped range keeps its prefix: /120 is the IPv4 /24, and below /96 is no IPv4 range.
+    store(
+        &engine,
+        &key,
+        &ApiKey {
+            allowed_ips: vec!["::ffff:10.1.2.0/120".into(), "::ffff:10.9.0.0/95".into()],
+            ..record()
+        },
+    );
+    assert_eq!(check("::ffff:10.1.2.3", "kv:read", 1_000), Ok("t1".into()));
+    assert_eq!(check("10.1.2.3", "kv:read", 1_000), Ok("t1".into()));
+    assert_eq!(check("10.1.3.1", "kv:read", 1_000), Err(Rejected::Address));
+    assert_eq!(check("10.9.0.1", "kv:read", 1_000), Err(Rejected::Address));
     store(
         &engine,
         &key,

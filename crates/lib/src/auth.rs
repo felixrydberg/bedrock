@@ -126,7 +126,14 @@ fn contains(range: &str, ip: IpAddr) -> bool {
             Some((net, len)) => (net, Some(len.parse::<u32>().ok()?)),
             None => (range, None),
         };
-        match (net.parse::<IpAddr>().ok()?.to_canonical(), ip) {
+        let parsed = net.parse::<IpAddr>().ok()?;
+        let net = parsed.to_canonical();
+        // An IPv4-mapped range's prefix counts the 96 mapping bits: `::ffff:a.b.c.0/120` is `a.b.c.0/24`.
+        let len = match (parsed, len) {
+            (IpAddr::V6(_), Some(len)) if net.is_ipv4() => Some(len.checked_sub(96)?),
+            _ => len,
+        };
+        match (net, ip) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => {
                 let len = len.unwrap_or(32);
                 let mask = u32::MAX.checked_shl(32u32.checked_sub(len)?).unwrap_or(0);
