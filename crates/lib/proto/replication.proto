@@ -66,9 +66,12 @@ message Member {
   // for placement to balance on. Not metric labels: a cell has thousands of ranges.
   repeated RangeSize sizes = 15;
 }
-// `middle` is a hash inside the span with about half of its bytes below it, or 0 when unknown.
 message Damaged { string dataset = 1; repeated Span spans = 2; }
-message RangeSize { Span span = 1; uint64 bytes = 2; uint64 middle = 3; }
+// `middle` is a hash inside the span with about half of its bytes below it, or 0 when unknown. #127 / S-19: `load` is
+// the node's smoothed served load in the span's equal hash sub-buckets, 64 of them, or one while it is still learning
+// how load spreads inside a new span; empty when unmeasured. `lag_ms` is how long the range database this node writes
+// has been behind the slot log without catching up, 0 when it keeps up or this node writes none.
+message RangeSize { Span span = 1; uint64 bytes = 2; uint64 middle = 3; repeated uint64 load = 4; uint64 lag_ms = 5; }
 // B-16 L2 placement directory entry, under key `range/{dataset}/{start}` (16 lowercase hex digits) in the same
 // namespace as `Member`. The range ends where the dataset's next starts, or at 2^64.
 message Range {
@@ -111,8 +114,15 @@ message RelayRequest {
     // Same node as Hello; changes only its status and unhealthy datasets.
     Member member = 7;
     RangesAck ranges = 8;
+    Fresh fresh = 9;
   }
 }
+// The freshness request of §4 decision 15 (#140 / B-57b, `docs/spec/freshness.tla`): how current the writer's head of a
+// whole namespace is. Asked with `id`, `head` and `age_ms` unset; the answer names the ask's `id` and carries the
+// writer's head and how old that head was when the answer left, in milliseconds. A relay answers only from an answer to
+// its own upward ask, never from its own head, and adds both the time it held the answer and its round trip to `age_ms`.
+// Never applied: like a tick, it advances no applied state.
+message Fresh { string dataset = 1; string namespace = 2; uint64 id = 3; uint64 head = 4; uint64 age_ms = 5; }
 message Welcome { uint32 version = 1; uint32 tier = 2; }
 message Delivery {
   string dataset = 1;
@@ -183,6 +193,7 @@ message RelayFrame {
     RelayError error = 5;
     bool tick = 6;
     Ranges ranges = 7;
+    Fresh fresh = 8;
   }
 }
 // A service's published membership namespace in the relay's cell: members and placement directories, as the cell
@@ -290,3 +301,35 @@ service Reads {
   rpc Get(GetRequest) returns (GetReply);
   rpc List(ListRequest) returns (ListReply);
 }
+
+// The write API's Raft group (#75 / B-09b): fixed voters, listed by advertised address in voter-ID order.
+message WriterPacket { repeated string voters = 1; bytes payload = 2; }
+message WriterAck { repeated string voters = 1; }
+service WriterRaft { rpc Step(WriterPacket) returns (WriterAck); }
+
+// A write API Raft log entry. The leader stamps `at` once; every voter applies the same entries in order and assigns
+// the same namespace revisions from them.
+message Proposal {
+  string dataset = 1;
+  string namespace = 2;
+  bytes key = 3;
+  optional bytes value = 4;
+  repeated Change changes = 5;
+  bool bulk = 6;
+  string idempotency_key = 7;
+  optional uint64 expected = 8;
+  uint64 at = 9;
+  // The proposer's retry retention, so every leader that applies the entry decides its retries alike.
+  uint64 retry_retention_ms = 10;
+}
+// A namespace's verified native checkpoint, covering every log entry through `index` that touched it.
+message NamespaceCheckpoint { string dataset = 1; string namespace = 2; string id = 3; uint64 index = 4; }
+// The log through `index` is truncated: the checkpoints cover every namespace that the truncated entries touched.
+message Truncation {
+  uint64 index = 1;
+  uint64 term = 2;
+  repeated string voters = 3;
+  repeated NamespaceCheckpoint checkpoints = 4;
+}
+// One committed log entry: a write or a truncation record.
+message LogEntry { oneof kind { Proposal write = 1; Truncation truncation = 2; } }

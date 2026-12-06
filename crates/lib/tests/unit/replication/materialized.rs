@@ -92,7 +92,7 @@ async fn storage_contract(factory: &dyn NamespaceFactory) {
         after.values.get(b"rdelete".as_slice()),
         Some(&b"third".to_vec())
     );
-    assert_eq!(view.publish().await.unwrap(), 3);
+    assert_eq!(view.persist(&[], None).await.unwrap().sequence, 3);
     let tail = view.events_from(2, 1).await.unwrap();
     assert_eq!(tail.len(), 1);
     assert_eq!(tail[0].event.sequence, 2);
@@ -126,12 +126,12 @@ async fn crash_before_publish_loses_whole_batch_and_published_state_recovers() {
     let view = Materialized::open(&factory, "kv", "one").await.unwrap();
     view.apply(std::slice::from_ref(&initial)).await.unwrap();
     factory.crash().unwrap();
-    assert!(view.publish().await.is_err());
+    assert!(view.persist(&[], None).await.is_err());
     let recovered = Materialized::open(&factory, "kv", "one").await.unwrap();
     assert_eq!(recovered.view().await.unwrap().sequence, 0);
     assert!(recovered.view().await.unwrap().retries.is_empty());
     recovered.apply(&[initial]).await.unwrap();
-    recovered.publish().await.unwrap();
+    recovered.persist(&[], None).await.unwrap();
     let durable = recovered.view().await.unwrap();
     recovered
         .apply(&[committed(2, 200, b"m", None, Some(("delete", 900)))])
@@ -379,7 +379,7 @@ async fn ordinary_reopen_apply_and_publish_do_not_scan_namespace_values() {
         )])
         .await
         .unwrap();
-    materialized.publish().await.unwrap();
+    materialized.persist(&[], None).await.unwrap();
     materialized.close().await.unwrap();
     factory.value_scans.store(0, Ordering::SeqCst);
     factory.event_scans.store(0, Ordering::SeqCst);
@@ -393,7 +393,7 @@ async fn ordinary_reopen_apply_and_publish_do_not_scan_namespace_values() {
         .apply(&[committed(2, 200, b"key", Some(b"new"), None)])
         .await
         .unwrap();
-    materialized.publish().await.unwrap();
+    materialized.persist(&[], None).await.unwrap();
     materialized
         .cleanup(200, &Retention::default())
         .await
@@ -666,7 +666,7 @@ async fn reader_contract(factory: &dyn NamespaceFactory) {
         Err(StorageError::Unavailable(_))
     ));
 
-    writer.publish().await.unwrap();
+    writer.persist(&[], None).await.unwrap();
     let (value, position) = reader.get(b"a", 2, PUBLISHED).await.unwrap();
     assert_eq!(value, Some(b"1".to_vec()));
     assert_eq!(
@@ -682,7 +682,7 @@ async fn reader_contract(factory: &dyn NamespaceFactory) {
         .apply(&[committed(3, 300, b"a", None, None)])
         .await
         .unwrap();
-    writer.publish().await.unwrap();
+    writer.persist(&[], None).await.unwrap();
     let (value, position) = reader.get(b"a", 3, PUBLISHED).await.unwrap();
     assert_eq!((value, position.sequence), (None, 3));
     let (page, _) = reader.list(b"", None, 10, 3, PUBLISHED).await.unwrap();
@@ -793,7 +793,7 @@ async fn a_crash_never_shows_a_reader_an_unpublished_batch() {
         .apply(&[committed(1, 100, b"a", Some(b"1"), None)])
         .await
         .unwrap();
-    writer.publish().await.unwrap();
+    writer.persist(&[], None).await.unwrap();
     writer
         .apply(&[committed(2, 200, b"a", Some(b"lost"), None)])
         .await
@@ -812,7 +812,7 @@ async fn a_destroyed_namespace_fails_its_open_reader_rather_than_reading_empty()
         .apply(&[committed(1, 100, b"a", Some(b"1"), None)])
         .await
         .unwrap();
-    writer.publish().await.unwrap();
+    writer.persist(&[], None).await.unwrap();
     let reader = Reader::open(&factory, "kv", "one").await.unwrap().unwrap();
     factory.destroy("kv", "one").await.unwrap();
     assert!(matches!(

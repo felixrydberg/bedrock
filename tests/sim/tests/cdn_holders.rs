@@ -67,6 +67,7 @@ fn api() -> ApiConfig {
         write_token: TOKEN.into(),
         retention: Default::default(),
         bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
+        raft: Default::default(),
         s3: S3Config {
             endpoint: "http://10.0.6.99:9000".into(),
             bucket: "bedrock".into(),
@@ -111,7 +112,7 @@ fn holder(name: &str, ip: &str) -> ServiceConfig {
         roles: vec![Role::L2],
         datasets: vec!["cdn".into()],
         relays: RELAYS.iter().map(|ip| format!("{ip}:7000")).collect(),
-        api: format!("{API}:7002"),
+        api: vec![format!("{API}:7002")],
         s3_endpoint: "http://10.0.6.99:9000".into(),
     }
 }

@@ -288,9 +288,9 @@ impl Bulks for Arc<Writer> {
     }
 }
 
-/// `bedrock-api`'s bulk endpoint, `POST /v1/cdn/{namespace}`.
+/// `bedrock-api`'s bulk endpoint, `POST /v1/cdn/{namespace}`, on each voter in turn until the leader answers.
 pub struct WriteApi {
-    pub address: String,
+    pub addresses: Vec<String>,
     pub token: String,
     pub tls: Option<Arc<Tls>>,
 }
@@ -306,17 +306,18 @@ impl Bulks for WriteApi {
             .into_iter()
             .map(|(key, value)| replication::pb::Change { key, value })
             .collect();
-        let request = hyper::Request::builder()
-            .method(hyper::Method::POST)
-            .uri(format!("/v1/{CDN}/{namespace}"))
-            .header("host", crate::transport::host_of(&self.address))
-            .header("authorization", format!("Bearer {}", self.token))
-            .body(http_body_util::Full::new(Bytes::from(
-                replication::pb::Bulk { changes }.encode_to_vec(),
-            )))
-            .map_err(|e| Error::Invalid(e.to_string()))?;
+        let body = Bytes::from(replication::pb::Bulk { changes }.encode_to_vec());
+        let request = |address: &str| {
+            hyper::Request::builder()
+                .method(hyper::Method::POST)
+                .uri(format!("/v1/{CDN}/{namespace}"))
+                .header("host", crate::transport::host_of(address))
+                .header("authorization", format!("Bearer {}", self.token))
+                .body(http_body_util::Full::new(body.clone()))
+                .map_err(|e| e.to_string())
+        };
         let (status, body) =
-            crate::http::send(&self.address, self.tls.as_deref(), request, API_TIMEOUT)
+            crate::http::send_first(&self.addresses, self.tls.as_deref(), request, API_TIMEOUT)
                 .await
                 .map_err(Error::Unavailable)?;
         let body = String::from_utf8_lossy(&body);

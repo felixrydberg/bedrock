@@ -1,6 +1,6 @@
 //! Asynchronous storage for a materialized namespace (#11 / B-11).
 //! One atomic batch contains original events, resolved values, retries and progress.
-//! Standalone writers acknowledge only after remote flush; future Raft can commit first.
+//! The Raft writer (#75 / B-09b) acknowledges after a majority fsync (quorum mode) or remote flush (durable mode).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,6 +41,11 @@ pub trait NamespaceDatabase: Send + Sync {
     async fn write(&self, changes: Changes) -> StorageResult<()>;
     async fn flush(&self) -> StorageResult<()>;
     async fn close(&self) -> StorageResult<()>;
+    /// Captures a native checkpoint of the remote-durable state, everything flushed before the call, and returns its ID
+    /// (#75 / B-09b). Later writes, compaction and GC never change what the checkpoint reads.
+    async fn checkpoint(&self) -> StorageResult<String> {
+        Err(unsupported("native checkpoints"))
+    }
 }
 
 /// A read-only handle on a namespace database (#57 / B-39). It never writes namespace data, so opening one never fences
@@ -76,6 +81,28 @@ pub trait NamespaceFactory: Send + Sync {
     ) -> StorageResult<Option<Arc<dyn NamespaceReader>>> {
         let _ = (dataset, namespace);
         Err(unsupported("read-only namespace handles"))
+    }
+
+    /// A read-only handle pinned to checkpoint `id` of the database.
+    async fn open_checkpoint(
+        &self,
+        dataset: &str,
+        namespace: &str,
+        id: &str,
+    ) -> StorageResult<Arc<dyn NamespaceReader>> {
+        let _ = (dataset, namespace, id);
+        Err(unsupported("native checkpoints"))
+    }
+
+    /// Releases checkpoint `id`, so GC may collect what only it referenced. Deleting an absent checkpoint succeeds.
+    async fn delete_checkpoint(
+        &self,
+        dataset: &str,
+        namespace: &str,
+        id: &str,
+    ) -> StorageResult<()> {
+        let _ = (dataset, namespace, id);
+        Err(unsupported("native checkpoints"))
     }
 
     /// Deletes every object of the database, and nothing outside `{dataset}/{namespace}/`. Open handles fail afterwards;
