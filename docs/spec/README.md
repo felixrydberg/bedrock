@@ -1,6 +1,6 @@
 # Storage recovery model (#11 / B-11)
 
-Relay protocol and recovery: [#14 / B-17 and #16 / B-18](relays.md). The cells below a relay, for upper-tier Gateways: [#89 / B-57](relays.md#cells-below-a-relay-89--b-57), `cells.tla`.
+Relay protocol and recovery: [#14 / B-17 and #16 / B-18](relays.md). The cells below a relay, for upper-tier Gateways: [#89 / B-57](relays.md#cells-below-a-relay-89--b-57), `cells.tla`. The freshness request behind a Gateway's fail-closed bound: [#140 / B-57b](relays.md#freshness-request-140--b-57b), `freshness.tla`.
 Cell membership from relay streams, the L2 placement directory and range handoff: [#15 / B-12, #19 / B-16 and #22 / B-21](membership.md).
 The cell's relays now own this control authority through embedded Raft; `cell.tla` models its durable commit/apply boundary.
 `service_isolation.tla` checks that an unreadable service freezes independently, including recovery clocks and conditional writes.
@@ -10,6 +10,8 @@ Built-in customer-KV namespace semantics on that quorum protocol: [S-18 / #126](
 The full `kv_actor.cfg` and separate `kv_actor-local.cfg` check atomic bulk/revision/retry/quota and cached reads.
 Namespace-management grants and observed directory revision floors: [S-18 admission](kv_admission.md).
 Alarm timers, released and expired-holder scans, and stale wake validation: [S-09 / #117](alarms.md).
+Which volume-range moves `assign` starts from published load and flush lag (move cap, failure-domain spread, no
+range moved back while reports are steady): S-19 / #127, `placement.tla`.
 Its cold tier (range databases split and merged by clone, first-slot moves): [S-05 / #113](volume.md#cold-tier-range-databases-s-05-113), `volume_cold.tla`.
 Moving an actor to another DC (a committed MOVE entry fences the old DC, every new-DC slot is imported from S3 at the
 log's first MOVE, and only imported slots take claims): S-17 / #125, `volume_dc.tla`. `volume_dc.cfg` (two old-DC
@@ -91,15 +93,13 @@ protect their views with SlateDB managed checkpoints rather than inferring
 protection from a namespace progress record. Upstream attribution remains in the dependency; these
 contracts do not claim a custom timer-free fork.
 
-## Later Raft integration
+## Raft integration (#75 / B-09b)
 
-B-09b is not implemented. It will acknowledge majority-fsynced entries before
-batched SlateDB persistence, retain the committed not-yet-durable tail for retry
-lookup and recovery, and call the same persistence operation with its represented
-Raft position. A native SlateDB checkpoint is separate from progress metadata.
-Raft truncation requires a recoverable checkpoint covering every namespace in
-the truncated prefix, with Raft index, term and membership. Closed namespaces
-must remain recoverable, and stale publishers must remain fenced.
+The writer is a fixed-voter Raft group: [the write API Raft model](raft_writer.md), `raft_writer.tla`. A write commits
+once a majority fsynced it; the leader applies, retains the committed not-yet-durable tail for retry lookup and
+recovery, and calls the same persistence operation with its represented Raft position. Raft truncation requires a
+verified native checkpoint covering every namespace in the truncated prefix, with Raft index, term and voters. A
+standalone writer is a group of one in durable mode.
 
 ## Model checks (#25 / B-23 Layer 1)
 

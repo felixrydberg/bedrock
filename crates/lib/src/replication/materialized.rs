@@ -1,5 +1,5 @@
-//! Atomic event/state persistence (#11 / B-11). Standalone acknowledgement follows
-//! remote durability; future Raft supplies committed batches through the same path.
+//! Atomic event/state persistence (#11 / B-11). The Raft writer (#75 / B-09b) persists committed batches with the Raft
+//! position they represent; its durable mode acknowledges after remote durability.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -500,6 +500,11 @@ impl Materialized {
         Ok(view)
     }
 
+    /// Reads through this handle, which fails `Fenced` once another writer has taken the store; never reopens it.
+    pub async fn owned(&self) -> StorageResult<()> {
+        self.db.get(META_KEY).await.map(|_| ())
+    }
+
     pub async fn view(&self) -> StorageResult<View> {
         let _guard = self.tracked.lock().await;
         self.read_view().await
@@ -535,12 +540,15 @@ impl Materialized {
         Ok(progress)
     }
 
+    /// Buffers `entries` without flushing: not durable, so nothing may acknowledge it. [`Self::persist`] is the write
+    /// path (it applies and flushes, and with no entries flushes what is buffered); this stages a batch for the
+    /// buffered-versus-durable storage tests.
     pub async fn apply(&self, entries: &[Committed]) -> StorageResult<()> {
         let mut slot = self.tracked.lock().await;
         self.apply_locked(&mut slot, entries, None).await
     }
 
-    /// The common standalone/future-Raft persistence operation. All events, values,
+    /// The writer's persistence operation. All events, values,
     /// retry results and progress enter ONE atomic write, followed by remote durability.
     /// A returned position is not a native checkpoint or permission to purge Raft.
     pub async fn persist(
@@ -819,7 +827,9 @@ impl Materialized {
             view.pruned_through = entry.event.sequence;
             changes.push((encoded, None));
         }
-        for retry_key in view.retries.expire(now) {
+        // Retries expire no later than the last revision, as committing does, so a writer that decides retries from
+        // what is stored decides them the same before and after cleanup.
+        for retry_key in view.retries.expire(now.min(view.committed_at)) {
             changes.push((key(b'r', retry_key.as_bytes()), None));
         }
         if changes.is_empty() {
@@ -850,18 +860,67 @@ impl Materialized {
         Ok(pruned_through)
     }
 
-    pub async fn publish(&self) -> StorageResult<u64> {
-        let mut slot = self.tracked.lock().await;
-        let view = self.take_tracked(&mut slot).await?;
-        let sequence = view.sequence;
-        *slot = Some(view);
-        self.db.flush().await?;
-        Ok(sequence)
-    }
-
     pub async fn close(&self) -> StorageResult<()> {
         let _guard = self.tracked.lock().await;
         self.db.close().await
+    }
+
+    /// A native checkpoint of everything persisted (#75 / B-09b). It is separate from the progress record: it stays
+    /// readable as it is while the live database moves on, so it can cover a truncated Raft log prefix.
+    pub async fn checkpoint(&self) -> StorageResult<String> {
+        let _guard = self.tracked.lock().await;
+        self.db.checkpoint().await
+    }
+}
+
+/// The Raft position a namespace's durable database represents, read without opening it for writing (which would fence
+/// its writer). `None` without a database or a represented position.
+pub async fn represented(
+    factory: &dyn NamespaceFactory,
+    dataset: &str,
+    namespace: &str,
+) -> StorageResult<Option<RaftPosition>> {
+    let Some(reader) = factory.open_reader(dataset, namespace).await? else {
+        return Ok(None);
+    };
+    let record = async {
+        if let Some(record) = reader.get(META_KEY).await? {
+            return Ok(Some(record));
+        }
+        // An empty database has no record; data without one is corruption. The first commit may land between the two
+        // reads, and it writes the record with its data.
+        if reader.scan(b"", None, 1).await?.is_empty() {
+            return Ok(None);
+        }
+        match reader.get(META_KEY).await? {
+            Some(record) => Ok(Some(record)),
+            None => Err(StorageError::Corruption(context(
+                &format!("{dataset}/{namespace}"),
+                "namespace data has no atomic revision metadata",
+            ))),
+        }
+    }
+    .await;
+    let _ = reader.close().await;
+    match record? {
+        None => Ok(None),
+        Some(record) => Ok(decode_state(dataset, namespace, &record)?.raft),
+    }
+}
+
+/// The Raft position checkpoint `id` of a namespace represents, read and validated from the checkpoint itself.
+pub async fn checkpoint_position(
+    factory: &dyn NamespaceFactory,
+    dataset: &str,
+    namespace: &str,
+    id: &str,
+) -> StorageResult<Option<RaftPosition>> {
+    let reader = factory.open_checkpoint(dataset, namespace, id).await?;
+    let record = reader.get(META_KEY).await;
+    let _ = reader.close().await;
+    match record? {
+        None => Ok(None),
+        Some(record) => Ok(decode_state(dataset, namespace, &record)?.raft),
     }
 }
 

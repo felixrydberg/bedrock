@@ -494,7 +494,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     let publisher = Publisher {
         origin: origin.clone(),
         bulks: Arc::new(WriteApi {
-            address: cluster.write_address(),
+            addresses: vec![cluster.write_address()],
             token: TOKEN.into(),
             tls: Some(cluster.tls.clone()),
         }),

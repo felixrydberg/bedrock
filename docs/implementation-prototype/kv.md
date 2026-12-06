@@ -614,11 +614,12 @@ CDN artifact CacheStorage retain their existing contracts.
 - Track O's volume ranges read their S3 database through it (S-02). B-39's
   customer-KV namespace readers and purge are superseded by S-18.
 
-### Future Raft Integration
+### Raft Integration (#75 / B-09b)
 
-B-09b is not implemented by B-11. It may acknowledge after majority-fsynced commit
-before SlateDB persistence, then batch committed entries through the same atomic
-operation with represented index/term. Keep its committed not-yet-durable tail for
+B-09b runs the writer as a fixed-voter Raft group (`docs/spec/raft_writer.md`). In
+`quorum` mode it acknowledges after majority-fsynced commit before SlateDB
+persistence; in `durable` mode, after persistence too. It batches committed entries
+through the same atomic operation with represented index/term. Keep its committed not-yet-durable tail for
 retry lookup and recovery; never renew retry expiry during replay. Fence stale
 publishers as well as stale proposals.
 
@@ -626,7 +627,7 @@ A native recoverable checkpoint is separate from namespace progress. Truncate a
 Raft prefix only when that checkpoint covers every namespace affected by the prefix,
 including closed namespaces, and recovery metadata records cutoff index, term and
 membership. Track committed, buffered, remote-durable and reader-visible positions
-separately. Extend the TLA+ model before implementing this quorum/truncation protocol.
+separately (`Writer::positions` in `lib/replication/writer.rs`).
 
 ## 15. Storage-Agnostic Fault Tolerance
 

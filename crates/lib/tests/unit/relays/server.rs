@@ -871,6 +871,7 @@ async fn members_track_sessions_status_updates_and_graceful_leaves() {
             span: Some(pb::Span { start: 0, end: 0 }),
             bytes: 7,
             middle: 0,
+            ..Default::default()
         }],
         ..with(&["auth"], &["auth"])
     };

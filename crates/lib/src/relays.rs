@@ -1,5 +1,6 @@
 //! Pushed-data relay sessions, bounded fan-out and disposable replay (#14/B-17, #16/B-18).
 pub mod client;
+pub mod fresh;
 pub mod introspection;
 pub mod ranges;
 pub mod replay;
@@ -227,6 +228,9 @@ struct Inner {
     /// What each sibling shares, by address (#41 / B-12b).
     shared: Mutex<BTreeMap<String, siblings::Shared>>,
     stats: introspection::Stats,
+    /// Freshness asks from subscribers and upward (#140 / B-57b); `fresh_wanted` wakes the upstream session to send.
+    fresh: Mutex<fresh::Asks>,
+    fresh_wanted: Arc<Watched<u64>>,
 }
 
 /// `(service, node_id)`.
@@ -381,6 +385,8 @@ impl Hub {
             members_changed: Arc::new(Watched::new(0)),
             shared: Mutex::default(),
             stats: Default::default(),
+            fresh: Mutex::default(),
+            fresh_wanted: Arc::new(Watched::new(0)),
         }))
     }
     pub fn with_clock(self, clock: fn() -> u64) -> Self {
@@ -709,7 +715,9 @@ impl Hub {
             Ok(None) => {}
         }
         if let Some(writer) = &self.0.writer {
-            return Some(writer.log().head(&key.0, &key.1).get());
+            return writer
+                .serving()
+                .then(|| writer.log().head(&key.0, &key.1).get());
         }
         let head = self.head(key);
         if head.get().is_none()
@@ -791,6 +799,7 @@ impl Hub {
         next
     }
     fn remove(&self, id: u64) {
+        self.0.fresh.lock().unwrap().remove(id);
         let removed = self.0.subscribers.lock().unwrap().remove(&id);
         if let Some(sub) = removed {
             sub.closed.update(|v| *v = true);
@@ -811,6 +820,40 @@ impl Hub {
             }
         }
         self.changed();
+    }
+    /// A subscriber's freshness ask (#140 / B-57b). The writer answers from its live head; a relay from an answer to
+    /// its own upward ask. An ask about anything else, or an answer that finds a full queue, is dropped: the asker's
+    /// proofs only age.
+    async fn fresh(&self, id: u64, ask: pb::Fresh) {
+        if !fresh::askable(&ask.dataset, &ask.namespace) {
+            return;
+        }
+        let answer = if let Some(writer) = &self.0.writer {
+            writer
+                .fresh_head(&ask.dataset, &ask.namespace)
+                .await
+                .map(|head| pb::Fresh {
+                    head,
+                    age_ms: 0,
+                    ..ask
+                })
+        } else {
+            let mut asks = self.0.fresh.lock().unwrap();
+            let answer = asks.ask(id, &ask, crate::monotonic_now());
+            if asks.wanted() {
+                self.0.fresh_wanted.update(|v| *v = v.wrapping_add(1));
+            }
+            answer
+        };
+        if let Some(answer) = answer {
+            let _ = self.enqueue(
+                id,
+                pb::RelayFrame {
+                    kind: Some(pb::relay_frame::Kind::Fresh(answer)),
+                },
+                None,
+            );
+        }
     }
     /// The first member must arrive on a leaf Hello; later ones may change only its status, unhealthy datasets and range
     /// sizes.
@@ -1194,6 +1237,9 @@ impl Hub {
             });
         }
         if let Some(writer) = &self.0.writer {
+            if !writer.serving() {
+                return Err(not_leader());
+            }
             return writer
                 .log()
                 .read(&key.0, &key.1, from, 256)
@@ -1749,6 +1795,9 @@ impl Hub {
                     _=recheck.as_mut(), if local_recovery=>recheck.as_mut().reset(crate::monotonic_now()+PROGRESS),
                 }
             } else if let Some(writer) = &self.0.writer {
+                if !writer.serving() {
+                    return Err(not_leader());
+                }
                 let head = writer.log().head(&key.0.0, &key.0.1);
                 tokio::select! {biased;
                     _=changes.wait_until(|v|*v!=local_version)=>{},
@@ -2233,6 +2282,7 @@ impl Hub {
         }
         self.0.stats.connected(Some(peer));
         *last = Some(peer.to_owned());
+        self.0.fresh.lock().unwrap().reconnect();
         // Next expected revision per namespace, from namespace follows and whole-dataset follows alike.
         let mut sent = BTreeMap::<Key, u64>::new();
         let mut sent_datasets = BTreeSet::<String>::new();
@@ -2248,6 +2298,15 @@ impl Hub {
         // left it alone needs no new plan: planning walks every subscriber's follows (#66 / B-61).
         let mut planned = None;
         loop {
+            let fresh_version = self.0.fresh_wanted.get();
+            let asks = self.0.fresh.lock().unwrap().send(crate::monotonic_now());
+            for ask in asks {
+                tx.send(pb::RelayRequest {
+                    kind: Some(pb::relay_request::Kind::Fresh(ask)),
+                })
+                .await
+                .map_err(|_| Status::unavailable("upstream request queue closed"))?;
+            }
             let version = self.0.changed.get();
             if planned != Some(version) {
                 planned = Some(version);
@@ -2335,6 +2394,7 @@ impl Hub {
             }
             let message = tokio::select! {biased;
                 _=self.0.changed.wait_until(|v|*v!=version)=>continue,
+                _=self.0.fresh_wanted.wait_until(|v|*v!=fresh_version)=>continue,
                 _=idle.as_mut()=>{
                     if received+IDLE>crate::monotonic_now() {
                         idle.as_mut().reset(received+IDLE);
@@ -2417,6 +2477,23 @@ impl Hub {
                     })
                     .await
                     .map_err(|_| Status::unavailable("upstream request queue closed"))?;
+                }
+                Some(pb::relay_frame::Kind::Fresh(answer)) => {
+                    let answers = self
+                        .0
+                        .fresh
+                        .lock()
+                        .unwrap()
+                        .answered(&answer, crate::monotonic_now());
+                    for (id, answer) in answers {
+                        let _ = self.enqueue(
+                            id,
+                            pb::RelayFrame {
+                                kind: Some(pb::relay_frame::Kind::Fresh(answer)),
+                            },
+                            None,
+                        );
+                    }
                 }
                 Some(pb::relay_frame::Kind::Error(e)) => {
                     return Err(Status::new(tonic::Code::from_i32(e.code as i32), e.detail));
@@ -2502,6 +2579,10 @@ pub fn authorize(
         }
         _ => Ok(()),
     }
+}
+
+fn not_leader() -> Status {
+    Status::unavailable("this write API voter is not the leader")
 }
 
 #[tonic::async_trait]
@@ -2603,6 +2684,15 @@ impl pb::relay_server::Relay for Hub {
             authorize(caller, self.0.tier, self.cell(), tier, member.as_ref())
                 .inspect_err(|status| tracing::warn!(?caller, %status, "relay session rejected"))?;
         }
+        // A follower of the write API's Raft group has nothing to stream: relays try their next upstream.
+        if self
+            .0
+            .writer
+            .as_ref()
+            .is_some_and(|writer| !writer.serving())
+        {
+            return Err(not_leader());
+        }
         let (tx, rx) = mpsc::channel(MAX_EVENTS);
         let bytes = Arc::new(AtomicUsize::new(0));
         let events = Arc::new(AtomicUsize::new(0));
@@ -2672,6 +2762,7 @@ impl pb::relay_server::Relay for Hub {
                             Some(pb::relay_request::Kind::Progress(true))=>{},
                             Some(pb::relay_request::Kind::Member(m))=>if !hub.member(id,m){break},
                             Some(pb::relay_request::Kind::Ranges(a))=>hub.ranges_acked(id,a),
+                            Some(pb::relay_request::Kind::Fresh(f))=>hub.fresh(id,f).await,
                             _=>break,
                         }},
                         _=>break,

@@ -2,3 +2,4 @@ target
 .codex-tmp/
 deploy/local-data
 docs/spec/*_TTrace_*
+test-graphify-out/

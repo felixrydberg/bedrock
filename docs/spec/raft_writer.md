@@ -1,0 +1,87 @@
+# Write API Raft group model (#75 / B-09b)
+
+`raft_writer.tla` checks the write API as a fixed-voter Raft group over the B-11 namespace databases. Like
+`cell.tla`, it abstracts Raft's voting and log matching, which the embedded `raft` library implements, into one chosen
+log with leader completeness. It checks Bedrock's side of that boundary, following
+`crates/lib/src/replication/{quorum,writer}.rs`.
+
+## Protocol
+
+- **Commit.** A proposal commits once a majority has fsynced it (`Choose` requires the entry in a quorum's durable
+  `log`, not its buffered `pending`). `Mode = "quorum"` acknowledges after the leader applied the entry;
+  `Mode = "durable"` also waits until its namespace database represents it. Relays see what is acknowledged.
+- **Apply.** Only a leader applies. On election it rebuilds every namespace from its remote-durable database
+  (`sm = durable`) and replays the log after the truncation cutoff in order, skipping entries a database already
+  represents (`k <= s.pos`). Applying assigns the namespace revision; a retry of a live idempotency key answers its
+  original revision, and the lookup covers the durable retry records plus the retained tail (`s.keys`). Followers only
+  keep the log.
+- **Publish.** Any node that believes it leads may open a namespace database; a deposed leader cannot tell it is
+  stale. Opening fences the previous handle (SlateDB's single writer, `epoch`), a fenced handle cannot flush, and a
+  persist never moves the represented Raft position backwards. So a stale leader that reopens a database cannot
+  publish older state.
+- **Truncate.** The current leader truncates through a cutoff only when a native checkpoint of every namespace the
+  truncated prefix touched covers that namespace's last entry in it. The checkpoint is taken from remote-durable state
+  and is not the progress record; namespaces with no open handle count too. The record holds the cutoff index, term and
+  voters, and becomes the Raft snapshot.
+- **Crash.** A crash keeps fsynced logs and remote-durable databases and loses everything else: buffered log entries,
+  applied state, open handles and their buffered batches.
+
+## Invariants
+
+| Invariant | Checks |
+|---|---|
+| `CommittedRecoverable` | Every committed entry is on a majority's fsynced log after the cutoff, or in its namespace's durable database |
+| `NoLostAck` | Only committed entries are acknowledged |
+| `DurableAck` | In durable mode an acknowledged entry is already in its durable database |
+| `ConsistentApply` | A leader's namespace state equals the reference: each revision assigned once, none skipped, retries not reapplied |
+| `StoreMatches` | A durable database holds exactly the committed prefix it represents |
+| `NoRegression` | No process, stale or current, publishes an older database state (action property) |
+
+## Deliberate bugs
+
+| Bug | What it breaks | Caught by |
+|---|---|---|
+| `buffered` | commits on buffered, not fsynced, log entries | `CommittedRecoverable` |
+| `uncommitted` | acknowledges an entry in the leader's log before it commits | `NoLostAck` |
+| `retry-tail` | answers retries from durable records only, missing the retained tail | `ConsistentApply` |
+| `replay` | replays entries a database already represents | `ConsistentApply` |
+| `regress` | lets a persist move the represented position backwards | `NoRegression` |
+| `unfenced` | lets a fenced handle flush | `NoRegression` |
+| `progress` | truncates on a buffered progress record instead of a checkpoint | `CommittedRecoverable` |
+| `closed` | leaves namespaces without an open handle out of truncation coverage | `CommittedRecoverable` |
+| `early` (durable config) | acknowledges before the database is durable | `DurableAck` |
+
+## Configs
+
+All three use two namespaces, one idempotency key, `MaxTerm = 2` and `MaxEpoch = 2`.
+
+| Config | Voters | Log length | Mode | Use |
+|---|---|---|---|---|
+| `raft_writer.cfg` | 3 | 2 | quorum | full check and the bugs |
+| `raft_writer-durable.cfg` | 3 | 2 | durable | full check and `early` |
+| `raft_writer-small.cfg` | 2 | 2 | quorum | quicker local run |
+
+## Checks run on 2026-11-30
+
+TLC 2.19 (tools jar v1.8.0), Java 24, `-Xmx4g`.
+
+- `raft_writer-small.cfg`, 2 workers: no error; 140,259,707 states generated, 12,641,862 distinct, depth 33, in
+  12 min 46 s.
+- Every deliberate bug, 4 workers, each with its invariant alone, against the full configs: all nine caught (the
+  largest needed about 155,000 distinct states).
+- The full `raft_writer.cfg` and `raft_writer-durable.cfg` runs are recorded in the #75 report.
+
+## Limits
+
+The model starts from empty databases and never loses a fsynced log. In the code, a voter of a group creates an empty
+log only while `raft.bootstrap` is set, which is for the group's first start: set it back to false once every voter has
+created its log. With it off, a voter that kept its disk restarts as usual, and one with an empty replacement disk
+refuses to start rather than vote again or lead without the committed entries it lost; rejoining it needs a membership
+change (B-67). While `raft.bootstrap` stays on, nothing stops a replaced disk from starting a new log. A group of one creates
+its log over existing databases after the highest Raft position any of them represents, as if truncated there; in
+durable mode that loses nothing, and in quorum mode a lost log loses what was committed but not yet persisted (the
+issue's known limit). No fairness or liveness is checked. The model does not prove raft-rs's voting, SlateDB's fencing implementation or
+checkpoint internals, retry expiry (`materialized.tla` checks it), multi-key values, bulk atomicity (also
+`materialized.tla`), relay streams, or membership changes (B-67). Restoring a namespace from its checkpoint is not
+automated: the live database always covers its checkpoint, and the checkpoint is what keeps a truncated prefix
+recoverable if the live database must be rolled back.

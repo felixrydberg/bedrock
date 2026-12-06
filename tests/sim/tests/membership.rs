@@ -163,6 +163,7 @@ fn api() -> ApiConfig {
         write_token: TOKEN.into(),
         retention: Default::default(),
         bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
+        raft: Default::default(),
         s3: S3Config {
             endpoint: "http://10.0.2.99:9000".into(),
             bucket: "bedrock".into(),
