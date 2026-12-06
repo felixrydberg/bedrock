@@ -5,6 +5,12 @@
 //! Gateway reads its holders, for a key and for a list. A read inside cell a passes no Gateway. Once the DC Gateway is
 //! killed, the client falls back to the region's Gateway, which walks region relays, then DC relays. Replay one seed
 //! with `BEDROCK_GATEWAY_SEED=42` and the documented simulation flags.
+//!
+//! #140 / B-57b acceptance, in the same topology without Quicksilver: cell a's Gateway proves `auth/keys` current
+//! through its relays and stays fresh. Once both DC relays are cut off from the region relay, the cell relays still
+//! look healthy and keep the Gateway's session alive, yet the Gateway reports itself not fresh within 30 seconds and
+//! stays so; once healed it is fresh again. A public listener flooded to its limit refuses further connections while
+//! the internal listener keeps serving. Replay one seed with `BEDROCK_GATEWAY_FRESH_SEED=42`.
 #![cfg(madsim)]
 
 use std::sync::Arc;
@@ -26,6 +32,7 @@ use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
 use bedrock_lib::transport::Peers;
 use http_body_util::Full;
 use hyper::body::Bytes;
+use madsim::net::NetSim;
 use madsim::runtime::{Handle, NodeHandle, Runtime};
 use prost::Message;
 use tokio::time::sleep;
@@ -165,7 +172,10 @@ fn gateway(name: &str, ip: &str, cell: &str, relays: &[&str]) -> GatewayConfig {
         node: node(name, ip, cell),
         relays: addresses(relays),
         internal_limit: bedrock_gateway::INTERNAL_LIMIT,
+        public_listen: format!("{ip}:7080").parse().unwrap(),
+        public_limit: bedrock_gateway::PUBLIC_LIMIT,
         actor_cache: bedrock_gateway::actors::CACHE,
+        sockets: Default::default(),
     }
 }
 
@@ -187,8 +197,13 @@ where
 
 /// Writes `value` at `key` of `quicksilver/infrastructure`, returning the committed revision.
 async fn put(key: &[u8], value: Vec<u8>) -> Option<u64> {
+    put_in("quicksilver/infrastructure", key, value).await
+}
+
+/// Writes `value` at `key` of `scope` (`{dataset}/{namespace}`), returning the committed revision.
+async fn put_in(scope: &str, key: &[u8], value: Vec<u8>) -> Option<u64> {
     let key = String::from_utf8(key.to_vec()).unwrap();
-    let request = hyper::Request::put(format!("/v1/quicksilver/infrastructure/{key}"))
+    let request = hyper::Request::put(format!("/v1/{scope}/{key}"))
         .header("host", "api")
         .header("authorization", format!("Bearer {TOKEN}"))
         .header("idempotency-key", key.clone())
@@ -234,6 +249,19 @@ async fn served(ip: &str, role: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// A counter or gauge of the process at `ip`, 0 when absent.
+async fn value(ip: &str, name: &str) -> u64 {
+    metrics(ip)
+        .await
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{name} "))?.parse().ok())
+        .unwrap_or(0)
+}
+
+async fn fresh(ip: &str) -> bool {
+    value(ip, "bedrock_gateway_fresh").await == 1
+}
+
 async fn until<T, F: Future<Output = Option<T>>>(
     what: &str,
     within: Duration,
@@ -252,8 +280,7 @@ async fn until<T, F: Future<Output = Option<T>>>(
     }
 }
 
-async fn scenario() -> Vec<String> {
-    let handle = Handle::current();
+fn hooks() {
     let disks = Arc::new(Disks::new(
         Arc::new(|_| None),
         None,
@@ -266,6 +293,11 @@ async fn scenario() -> Vec<String> {
         namespaces: Box::new(move || databases.clone() as Arc<dyn NamespaceFactory>),
         rpc: Box::new(|_| Box::pin(async { Ok(None) })),
     });
+}
+
+async fn scenario() -> Vec<String> {
+    let handle = Handle::current();
+    hooks();
     spawn("api", API, || bedrock_api::run(api()));
     let config = region_relay();
     spawn("region-relay", REGION_RELAY, move || {
@@ -456,29 +488,201 @@ async fn scenario() -> Vec<String> {
         .unwrap()
 }
 
+/// The freshness scenario of #140 / B-57b; the trace records the simulated seconds each step took.
+async fn fresh_scenario() -> Vec<String> {
+    hooks();
+    spawn("api", API, || bedrock_api::run(api()));
+    let config = region_relay();
+    let region = spawn("region-relay", REGION_RELAY, move || {
+        bedrock_relay::run(config.clone())
+    });
+    let mut dcs = Vec::new();
+    for ip in DC_RELAYS {
+        let config = dc_relay(ip);
+        dcs.push(spawn(&format!("dc-relay-{ip}"), ip, move || {
+            bedrock_relay::run(config.clone())
+        }));
+    }
+    let (cell, relays, _, gateway_ip) = CELLS[0];
+    for ip in relays {
+        let config = cell_relay(ip, cell, &relays);
+        spawn(&format!("relay-{ip}"), ip, move || {
+            bedrock_relay::run(config.clone())
+        });
+    }
+    let mut config = gateway("gw-a", gateway_ip, cell, &relays);
+    config.public_limit = 2;
+    spawn("gw-a", gateway_ip, move || {
+        bedrock_gateway::run(config.clone())
+    });
+    let caller = Handle::current()
+        .create_node()
+        .name("caller")
+        .ip("10.0.7.90".parse().unwrap())
+        .build();
+    caller
+        .spawn(async move {
+            let mut trace = Vec::new();
+            let started = bedrock_lib::monotonic_now();
+            let revision = until("key write", Duration::from_secs(60), || {
+                put_in("auth/keys", b"k1", b"secret".to_vec())
+            })
+            .await;
+            until("fresh", Duration::from_secs(180), || async {
+                fresh(gateway_ip).await.then_some(())
+            })
+            .await;
+            trace.push(format!(
+                "key {revision} fresh after {} s",
+                started.elapsed().as_secs()
+            ));
+            // Steady state: a proof is at most a poll, a reuse per tier and the round trips old, well under 30 s.
+            for _ in 0..60 {
+                sleep(Duration::from_secs(1)).await;
+                assert!(fresh(gateway_ip).await, "fresh in steady state");
+            }
+
+            // Cut the DC relays off from the region relay. The cell relays and the Gateway's session stay up, so only
+            // the proofs can tell.
+            let net = NetSim::current();
+            for dc in &dcs {
+                net.clog_link(dc.id(), region.id());
+                net.clog_link(region.id(), dc.id());
+            }
+            let cut = bedrock_lib::monotonic_now();
+            until("failing closed", Duration::from_secs(35), || async {
+                (!fresh(gateway_ip).await).then_some(())
+            })
+            .await;
+            let closed = cut.elapsed();
+            assert!(
+                closed <= Duration::from_secs(31),
+                "failed closed after {closed:?}"
+            );
+            trace.push(format!("not fresh {} s after the cut", closed.as_secs()));
+            for _ in 0..60 {
+                sleep(Duration::from_secs(1)).await;
+                assert!(
+                    !fresh(gateway_ip).await,
+                    "a relay cut off from its parent made the Gateway look fresh"
+                );
+            }
+
+            for dc in &dcs {
+                net.unclog_link(dc.id(), region.id());
+                net.unclog_link(region.id(), dc.id());
+            }
+            let healed = bedrock_lib::monotonic_now();
+            until("fresh again", Duration::from_secs(120), || async {
+                fresh(gateway_ip).await.then_some(())
+            })
+            .await;
+            trace.push(format!(
+                "fresh {} s after healing",
+                healed.elapsed().as_secs()
+            ));
+
+            // Flood the public listener to its limit of 2: a third connection is closed on accept, while the internal
+            // listener still serves.
+            let public = format!("{gateway_ip}:7080");
+            let mut held = Vec::new();
+            for _ in 0..2 {
+                held.push(tokio::net::TcpStream::connect(&public).await.unwrap());
+            }
+            until(
+                "a public connection refused",
+                Duration::from_secs(10),
+                || async {
+                    let _ = tokio::net::TcpStream::connect(&public).await;
+                    (value(gateway_ip, "bedrock_gateway_public_refused_total").await >= 1)
+                        .then_some(())
+                },
+            )
+            .await;
+            let admin = Admin::new();
+            let peers = Peers::new(&admin);
+            let channel = peers
+                .channel(
+                    &format!("{gateway_ip}:7000"),
+                    bedrock_lib::transport::Class::Control,
+                )
+                .unwrap();
+            let request =
+                bedrock_lib::client::targeted(pb::GetRequest::default(), "none", cell).unwrap();
+            let status = pb::reads_client::ReadsClient::new(channel)
+                .get(request)
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+            trace.push("internal listener served while the public one was full".into());
+            drop(held);
+            let (status, _) = until("a public answer", Duration::from_secs(10), || async {
+                let request = hyper::Request::get("/")
+                    .header("host", "public")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+                bedrock_lib::http::send(&public, None, request, Duration::from_secs(5))
+                    .await
+                    .ok()
+            })
+            .await;
+            assert_eq!(status, hyper::StatusCode::NOT_FOUND);
+            trace.push("public listener answers 404".into());
+            trace
+        })
+        .await
+        .unwrap()
+}
+
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
-fn run(seed: u64) -> Vec<String> {
+fn run<F: Future<Output = Vec<String>> + 'static>(
+    seed: u64,
+    scenario: fn() -> F,
+    variable: &'static str,
+    test: &'static str,
+) -> Vec<String> {
     std::thread::spawn(move || Runtime::with_seed_and_config(seed, madsim::Config::default()).block_on(Box::pin(scenario())))
         .join()
         .unwrap_or_else(|failure| {
             eprintln!(
-                "Replay: BEDROCK_GATEWAY_SEED={seed} RUSTFLAGS=\"--cfg madsim\" cargo test -p bedrock-sim --test gateway -- --nocapture"
+                "Replay: {variable}={seed} RUSTFLAGS=\"--cfg madsim\" cargo test -p bedrock-sim --test gateway {test} -- --nocapture"
             );
             std::panic::resume_unwind(failure)
         })
 }
 
-fn seeds() -> Vec<u64> {
-    std::env::var("BEDROCK_GATEWAY_SEED")
+fn seeds(variable: &str) -> Vec<u64> {
+    std::env::var(variable)
         .map(|value| vec![value.parse::<u64>().unwrap()])
         .unwrap_or_else(|_| vec![1, 2, 42])
 }
 
 #[test]
 fn a_node_reads_another_cell_through_gateways_and_its_own_cell_directly() {
-    for seed in seeds() {
-        let first = run(seed);
-        assert_eq!(first, run(seed), "seed {seed} changed its trace");
+    const VARIABLE: &str = "BEDROCK_GATEWAY_SEED";
+    const TEST: &str = "a_node_reads_another_cell_through_gateways_and_its_own_cell_directly";
+    for seed in seeds(VARIABLE) {
+        let first = run(seed, scenario, VARIABLE, TEST);
+        assert_eq!(
+            first,
+            run(seed, scenario, VARIABLE, TEST),
+            "seed {seed} changed its trace"
+        );
         println!("gateway seed {seed}: {first:?}");
+    }
+}
+
+#[test]
+fn a_gateway_behind_a_relay_cut_off_from_its_parent_fails_closed_and_recovers() {
+    const VARIABLE: &str = "BEDROCK_GATEWAY_FRESH_SEED";
+    const TEST: &str = "a_gateway_behind_a_relay_cut_off_from_its_parent_fails_closed_and_recovers";
+    for seed in seeds(VARIABLE) {
+        let first = run(seed, fresh_scenario, VARIABLE, TEST);
+        assert_eq!(
+            first,
+            run(seed, fresh_scenario, VARIABLE, TEST),
+            "seed {seed} changed its trace"
+        );
+        println!("gateway freshness seed {seed}: {first:?}");
     }
 }

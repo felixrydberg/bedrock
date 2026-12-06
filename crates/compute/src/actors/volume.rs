@@ -56,6 +56,10 @@ pub const MAX_ENTRY_BYTES: usize = bedrock_lib::kv::MAX_ENTRY_BYTES;
 /// Pages one SQLite read miss fetches, aligned (user decision 2026-11-15).
 pub const CHUNK_PAGES: u32 = 64;
 const CALL: Duration = Duration::from_secs(2);
+/// The slowest transfer a call carrying a large entry or log page is allowed: [`deadline`] adds the time to move its
+/// bytes at this rate to [`CALL`], so a maximum entry gets about 16 s rather than timing out and being resent forever
+/// (#126 / S-18). Heartbeats keep [`CALL`]; a writer still fences on them.
+const FLOOR_BYTES_PER_SEC: u64 = 16 << 20;
 /// Ended claims one heartbeat carries, so it stays far below the message limit; the rest follow with later heartbeats.
 const ENDED_PER_BEAT: usize = 256;
 const RETRY: Duration = Duration::from_millis(100);
@@ -187,9 +191,27 @@ pub fn slot_nodes_without(
     Ok(nodes.try_into().expect("one node per slot"))
 }
 
+/// How long a call that moves up to `bytes` may take.
+fn deadline(bytes: usize) -> Duration {
+    CALL + Duration::from_millis(bytes as u64 * 1000 / FLOOR_BYTES_PER_SEC)
+}
+
 async fn call<T, Fut>(
     peers: &Peers,
     slot: &Slot,
+    f: impl FnOnce(VolumeClient<Channel>) -> Fut,
+) -> Result<T, Status>
+where
+    Fut: Future<Output = Result<tonic::Response<T>, Status>>,
+{
+    call_moving(peers, slot, 0, f).await
+}
+
+/// [`call`] for a request or reply of up to `bytes`, with a [`deadline`] that allows for moving them.
+async fn call_moving<T, Fut>(
+    peers: &Peers,
+    slot: &Slot,
+    bytes: usize,
     f: impl FnOnce(VolumeClient<Channel>) -> Fut,
 ) -> Result<T, Status>
 where
@@ -202,7 +224,7 @@ where
         .call(
             &slot.address,
             Class::Control,
-            CALL,
+            deadline(bytes),
             f(VolumeClient::new(channel)
                 .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
                 .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)),
@@ -693,9 +715,10 @@ async fn replicate(shared: Arc<Shared>, i: usize) {
         let from = request.entries[0].seq;
         let last = request.entries.last().expect("an append carries entries");
         let (through, release) = (last.seq, last.kind == Kind::Release as i32);
-        let answer = call(
+        let answer = call_moving(
             &shared.joined.host.peers,
             &shared.joined.slots[i],
+            request.encoded_len(),
             |mut c| async move {
                 if release {
                     c.release(request).await
@@ -1103,6 +1126,10 @@ impl Writer {
             self.shared.fence(&mut state, late_heartbeats());
         }
         !state.fenced
+    }
+
+    pub(crate) async fn wait_stopped(&self) {
+        let _ = self.wait::<()>(|_| None).await;
     }
 
     /// Waits until `ready` returns a value, failing once the writer stops serving, even when an acknowledgement that
@@ -1559,7 +1586,7 @@ async fn recover(
             from,
             limit: LOG_PAGE,
         };
-        let reply = call(peers, slot, |c| async move {
+        let reply = call_moving(peers, slot, LOG_PAGE_BYTES, |c| async move {
             c.max_decoding_message_size(LOG_PAGE_BYTES)
                 .log(request)
                 .await

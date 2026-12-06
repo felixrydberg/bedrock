@@ -5,6 +5,7 @@
 
 pub mod alarms;
 pub mod cold;
+pub mod load;
 pub mod repair;
 pub mod serve;
 pub mod store;
@@ -154,6 +155,7 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
         &node.node_id,
     ));
     let service = service.with_cold(cold.clone()).with_repair();
+    let load = service.load.clone();
     let alarms = alarms::Scanner::new(
         store.clone(),
         placement.clone(),
@@ -223,7 +225,7 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
             },
             _=measure.tick()=>{
                 let current=directory.read().unwrap_or_else(PoisonError::into_inner).clone();
-                match sizes(&store,&cold,&current,&node.node_id) {
+                match sizes(&store,&cold,&load,&current,&node.node_id) {
                     Ok(sizes) if store::worth_publishing(&published,&sizes)=>{
                         session.set_sizes(sizes.clone());
                         published=sizes;
@@ -372,10 +374,12 @@ async fn databases(
 
 /// The sizes of the ranges `node` holds ready or leaving, in order; a populating copy is still incomplete. A range
 /// database this node writes adds its manifest bytes; the middle is the slot store one, so sizing makes no S3 request.
-/// It never waits for a flush, which runs in the same loop.
+/// It never waits for a flush, which runs in the same loop. Each also carries the load served in it since the last
+/// measure, smoothed, and its flush lag (#127 / S-19).
 fn sizes(
     store: &store::Store,
     cold: &cold::Cold,
+    load: &load::Load,
     directory: &Directory,
     node: &str,
 ) -> Result<Vec<RangeSize>, bedrock_lib::storage::StorageError> {
@@ -389,8 +393,16 @@ fn sizes(
         {
             let mut size = store.size(start, end)?;
             size.bytes += cold.size(start, end);
+            size.lag_ms = cold.lag(start, end).as_millis() as u64;
             sizes.push(size);
         }
+    }
+    let spans: Vec<(u64, u64)> = sizes
+        .iter()
+        .map(|s| s.span.as_ref().map_or((0, 0), |s| (s.start, s.end)))
+        .collect();
+    for (size, loads) in sizes.iter_mut().zip(load.measure(&spans)) {
+        size.load = loads;
     }
     Ok(sizes)
 }

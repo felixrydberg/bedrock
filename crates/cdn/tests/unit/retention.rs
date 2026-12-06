@@ -115,7 +115,14 @@ fn holders_name_only_the_owners_ahead_of_them_so_no_two_name_each_other() {
             (node.to_owned(), member)
         })
         .into();
-    let of = |me| sources(&directory, &members, me, &artifact);
+    let of = |me| {
+        sources(&directory, &members, me, &artifact).map(|peers| {
+            peers
+                .into_iter()
+                .map(|peer| peer.address)
+                .collect::<Vec<_>>()
+        })
+    };
     assert_eq!(of("a"), Some(vec![]), "the first owner reads S3");
     assert_eq!(of("b"), Some(vec!["a:1".to_owned()]));
     assert_eq!(of("c"), Some(vec!["a:1".to_owned(), "b:1".to_owned()]));

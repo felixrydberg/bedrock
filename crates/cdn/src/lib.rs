@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bedrock_lib::datasets::{self, CachePolicy, Dataset, Policy, Registry, ReplicationPolicy};
-use bedrock_lib::health::protection;
 use bedrock_lib::health::storage::StorageHealth;
+use bedrock_lib::health::{fallback, protection};
 use bedrock_lib::membership;
 use bedrock_lib::node::{self, Budget, ConfigError, NodeConfig, ServiceConfig};
 use bedrock_lib::reconciliation::{self, Reconciler};
@@ -19,7 +19,7 @@ use bedrock_lib::s3::S3Config;
 use serde::Deserialize;
 
 use crate::artifact_storage::{Artifacts, CacheStorage, Origin};
-use crate::artifact_transfer::{ArtifactTransferServer, Transfer};
+use crate::artifact_transfer::{ArtifactTransferServer, Retrieval, RetrievalServer, Transfer};
 
 pub const DATASETS: &[Dataset] = &[Dataset {
     name: datasets::capabilities::CDN,
@@ -120,6 +120,17 @@ async fn artifacts(
     Ok(Artifacts::new(origin, cache, health))
 }
 
+/// This cell's members and the `cdn` placement directory, as `view` has them.
+fn placement(view: Arc<membership::View>) -> retention::Placement {
+    Box::new(move || {
+        let members = view.members().map_err(|e| e.to_string())?;
+        let directory = view
+            .directory(datasets::capabilities::CDN)
+            .map_err(|e| e.to_string())?;
+        Ok((members, directory))
+    })
+}
+
 /// Runs the node until Ctrl-C or SIGTERM. `main` and the simulation both start here.
 /// If the enabled CDN engine cannot open or is unhealthy at startup, its ranges are not followed and the node stays
 /// unready until restart; one that damage stopped opening starts empty and quarantined instead, and rebuilds. Configuration, admin startup, registry and relay session initialization errors are returned.
@@ -198,29 +209,48 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
             .collect(),
     );
     // Peers fetch artifacts on the bulk class; holders prewarm and repair what their ranges retain (#82 / B-34).
+    let protection = protection::Metrics::new(&admin);
+    let cdn_metrics = artifact_transfer::Metrics::new(&admin);
     let transfer = Arc::new(Transfer::new(
         artifacts.clone(),
         peers.clone(),
-        &protection::Metrics::new(&admin),
+        &protection,
+        &cdn_metrics,
     ));
+    // Callers retrieve artifacts through the cache, L2 holders, peers and S3, and path rows from their owners (#83 / B-35).
+    let retrieval = Retrieval::new(
+        transfer.clone(),
+        placement(members.clone()),
+        config.node.node_id.clone(),
+        config.node.location.failure_domain.clone(),
+        config.node.location.cell.clone(),
+        &fallback::Metrics::new(&admin),
+        &protection,
+    );
+    let reads = bedrock_lib::reads::Reads {
+        node_id: config.node.node_id.clone(),
+        cell: config.node.location.cell.clone(),
+        members: members.clone(),
+        engines: datasets
+            .iter()
+            .filter_map(|instance| {
+                let engine = instance.engine.as_ref().ok()?.clone();
+                Some((instance.dataset.name.to_owned(), engine))
+            })
+            .collect(),
+    };
     let prewarming = datasets
         .get(datasets::capabilities::CDN)
         .and_then(|instance| instance.engine.clone().ok())
         .map(|engine| {
-            let view = members.clone();
             let prewarm = retention::Prewarm {
                 engine,
-                placement: Box::new(move || {
-                    let members = view.members().map_err(|e| e.to_string())?;
-                    let directory = view
-                        .directory(datasets::capabilities::CDN)
-                        .map_err(|e| e.to_string())?;
-                    Ok((members, directory))
-                }),
+                placement: placement(members.clone()),
                 me: config.node.node_id.clone(),
                 lane: format!("{}/warm", config.node.location.cell),
                 artifacts: artifacts.clone(),
                 transfer: transfer.clone(),
+                replicas: cdn_metrics.replicas.clone(),
             };
             let settings = reconciliation::Config {
                 burst: 64,
@@ -236,7 +266,9 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
             )
         });
     let router = bedrock_lib::transport::server(tls.as_ref())
-        .add_service(ArtifactTransferServer::from_arc(transfer));
+        .add_service(ArtifactTransferServer::from_arc(transfer))
+        .add_service(RetrievalServer::new(retrieval))
+        .add_service(bedrock_lib::replication::pb::reads_server::ReadsServer::new(reads));
     let mut serving = bedrock_lib::transport::serve(router, config.node.listen, tls);
     let mut readiness = tokio::time::interval(Duration::from_millis(100));
     let mut shutdown = std::pin::pin!(node::shutdown_signal());

@@ -90,6 +90,9 @@ mod sim {
         pub async fn dial(&self, _: &str) -> std::io::Result<Box<dyn Io>> {
             match self.0 {}
         }
+        pub async fn dial_to(&self, _: &str, _: &Identity) -> std::io::Result<Box<dyn Io>> {
+            match self.0 {}
+        }
         pub async fn serve(
             &self,
             _: tonic::transport::server::Router,
@@ -268,6 +271,11 @@ mod adapter {
 
         pub async fn dial(&self, addr: &str) -> io::Result<Box<dyn Io>> {
             Ok(Box::new(self.connect(addr, None).await?))
+        }
+
+        /// [`Tls::dial`] to exactly the process `expected`, of any service.
+        pub async fn dial_to(&self, addr: &str, expected: &Identity) -> io::Result<Box<dyn Io>> {
+            Ok(Box::new(self.connect(addr, Some(expected)).await?))
         }
 
         async fn connect(

@@ -25,12 +25,15 @@ use axum::body::Bytes;
 use axum::http::StatusCode;
 use prost::Message;
 use sha2::{Digest, Sha256};
+use tonic::{Code, Status};
 
+use crate::client::Client;
 use crate::datasets::capabilities::CDN;
 use crate::replication::materialized::validate_scope;
 use crate::replication::writer::{CommitError, Write, Writer, encoded_change_len};
-use crate::replication::{Operation, pb};
+use crate::replication::{self, Operation};
 use crate::storage::{ErrorContext, StorageResult};
+use crate::transport::Class;
 use crate::transport::tls::Tls;
 
 /// An artifact's name: the SHA-256 of its bytes.
@@ -301,7 +304,7 @@ impl Bulks for WriteApi {
         scope(namespace)?;
         let changes = changes
             .into_iter()
-            .map(|(key, value)| pb::Change { key, value })
+            .map(|(key, value)| replication::pb::Change { key, value })
             .collect();
         let request = hyper::Request::builder()
             .method(hyper::Method::POST)
@@ -309,7 +312,7 @@ impl Bulks for WriteApi {
             .header("host", crate::transport::host_of(&self.address))
             .header("authorization", format!("Bearer {}", self.token))
             .body(http_body_util::Full::new(Bytes::from(
-                pb::Bulk { changes }.encode_to_vec(),
+                replication::pb::Bulk { changes }.encode_to_vec(),
             )))
             .map_err(|e| Error::Invalid(e.to_string()))?;
         let (status, body) =
@@ -482,6 +485,103 @@ async fn retry<T, F: Future<Output = Result<T, Error>>>(step: impl Fn() -> F) ->
             result => return result,
         }
     }
+}
+
+pub mod pb {
+    tonic::include_proto!("bedrock.artifact");
+}
+
+/// Bounds a whole artifact transfer, so a source trickling chunks cannot hold a fetch and everyone waiting on it.
+// ponytail: one bound for every size; scale it with the artifact's size once callers know it (B-32 ref keys).
+pub const DEADLINE: Duration = Duration::from_secs(120);
+
+/// The path row of `path` in `deployment_id`, read from its key's owners at `min_revision` or later (#83 / B-35), or
+/// `None` when no row exists there. An owner behind `min_revision` turns the read down and the next one is tried; an
+/// unavailable owner never proves a row missing.
+pub async fn get_path(
+    client: &Client,
+    namespace: &str,
+    deployment_id: &str,
+    path: &str,
+    min_revision: u64,
+) -> Result<Option<PathRow>, Status> {
+    let key = path_key(deployment_id, path).map_err(|e| Status::invalid_argument(e.to_string()))?;
+    let found = client.get(CDN, CDN, namespace, &key, min_revision).await?;
+    // Owners check this themselves; a row behind the caller's minimum must never be returned.
+    if found.revision < min_revision {
+        return Err(Status::aborted(format!(
+            "answered at revision {}, below {min_revision}",
+            found.revision
+        )));
+    }
+    found
+        .value
+        .map(|value| PathRow::decode(&value).map_err(|e| Status::data_loss(e.to_string())))
+        .transpose()
+}
+
+/// The verified artifact by SHA-256 (#83 / B-35), or `None` when S3 has none by that hash. Asks the CDN nodes of the
+/// caller's cell, the artifact's L2 holders first; each serves from its cache, the holders, peers or S3. When every node
+/// in the table failed, a newer table is fetched, a bounded number of times, as [`Client::get`] does.
+pub async fn get_artifact(client: &Client, sha256: &Hash) -> Result<Option<Bytes>, Status> {
+    let mut stale = None;
+    let mut last = Status::unavailable("no cdn node in this cell");
+    for _ in 0..=crate::client::REFRESHES {
+        let table = client.routes(CDN, stale).await?;
+        stale = Some(table.revision);
+        if let Some(found) = retrieve(client, &table, sha256, &mut last).await {
+            return found;
+        }
+    }
+    Err(last)
+}
+
+/// The first answer from `table`'s CDN nodes, or `None` after every one failed, the last failure kept in `last`.
+async fn retrieve(
+    client: &Client,
+    table: &crate::client::Table,
+    sha256: &Hash,
+    last: &mut Status,
+) -> Option<Result<Option<Bytes>, Status>> {
+    for member in client.holders_first(table, CDN, crate::placement::content(&sha256.0)) {
+        let request = pb::RetrieveRequest {
+            hash: Bytes::copy_from_slice(&sha256.0),
+        };
+        // ponytail: whole artifacts are buffered, as everywhere in the CDN, and a node that hangs holds the caller for
+        // up to DEADLINE before the next is tried; bound the first answer and each chunk apart if that shows.
+        let retrieve = async {
+            let mut stream = client
+                .call_member_on(&member, Class::Bulk, DEADLINE, |channel| async move {
+                    pb::retrieval_client::RetrievalClient::new(channel)
+                        .retrieve(request)
+                        .await
+                })
+                .await?;
+            let mut body = Vec::new();
+            while let Some(chunk) = stream.message().await? {
+                body.extend_from_slice(&chunk.data);
+            }
+            Ok::<_, Status>(Bytes::from(body))
+        };
+        let got = tokio::time::timeout(DEADLINE, retrieve)
+            .await
+            .unwrap_or_else(|_| Err(Status::deadline_exceeded("artifact retrieval timed out")));
+        match got {
+            Ok(body) if Hash::of(&body) == *sha256 => return Some(Ok(Some(body))),
+            Ok(body) => {
+                *last = Status::data_loss(format!(
+                    "{} bytes from {} do not match the artifact's SHA-256",
+                    body.len(),
+                    member.node_id
+                ))
+            }
+            // The node's chain reached S3, which proved the artifact absent.
+            Err(status) if status.code() == Code::NotFound => return Some(Ok(None)),
+            Err(status) => *last = status,
+        }
+        tracing::warn!(node = %member.node_id, %sha256, status = %last, "artifact retrieval failed");
+    }
+    None
 }
 
 #[cfg(test)]

@@ -1,7 +1,8 @@
 //! #82 / B-34 acceptance: the two owners of an artifact's range prewarm it from its ref key. Cold, together or with the
 //! second asking the first before it starts, they read S3 once and end with two verified copies; lookups return only
 //! holders that have the bytes; when the first owner is down or hangs, the second completes from S3 within B-31's
-//! timeout. Runs over real sockets in normal builds and simulated under `--cfg madsim`.
+//! timeout. A non-holder retrieves (#83 / B-35) from an L2 copy, and from S3 when both holders fail. Runs over real
+//! sockets in normal builds and simulated under `--cfg madsim`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -96,6 +97,7 @@ fn holder(me: &str, owners: &[(&str, String)], origin: Arc<Counted>) -> Holder {
         artifacts.clone(),
         Arc::new(Peers::new(&admin)),
         &protection::Metrics::new(&admin),
+        &Default::default(),
     ));
     let sha256 = Hash::of(&artifact());
     let key = ref_key(&sha256, "d1").unwrap();
@@ -114,6 +116,7 @@ fn holder(me: &str, owners: &[(&str, String)], origin: Arc<Counted>) -> Holder {
         lane: "cell-a/warm".into(),
         artifacts,
         transfer: transfer.clone(),
+        replicas: Default::default(),
     };
     let config = reconciliation::Config {
         burst: 100,
@@ -175,9 +178,9 @@ async fn pair(together: bool, owners: &[(&str, String)], origin: Arc<Counted>) {
             .collect::<Vec<_>>()
     };
 
-    let first_address = &owners[0].1;
+    let first_member = &members[owners[0].0];
     assert_eq!(
-        second.transfer.held(first_address, &sha256).await.unwrap(),
+        second.transfer.held(first_member, &sha256).await.unwrap(),
         None,
         "cold"
     );
@@ -202,7 +205,7 @@ async fn pair(together: bool, owners: &[(&str, String)], origin: Arc<Counted>) {
 
     sleep(RECHECK).await;
     assert_eq!(lookup(), ["a", "b"]);
-    let held = second.transfer.held(first_address, &sha256).await.unwrap();
+    let held = second.transfer.held(first_member, &sha256).await.unwrap();
     assert_eq!(held, Some(artifact()));
     assert_eq!(origin.gets.load(Ordering::SeqCst), 1);
 }
@@ -328,6 +331,99 @@ async fn the_second_holder_falls_back_to_s3_when_the_first_fails() {
                 assert!(holds(&second));
                 assert_eq!(origin.gets.load(Ordering::SeqCst), 1);
             }
+        })
+        .await
+        .unwrap();
+}
+
+/// A non-holder's retrieval (#83 / B-35) over `owners`, reading S3 from `origin`.
+#[cfg(madsim)]
+fn reader(
+    owners: &[(&str, String)],
+    origin: Arc<Counted>,
+) -> bedrock_cdn::artifact_transfer::Retrieval {
+    let admin = Admin::new();
+    let artifacts = Arc::new(Artifacts::new(
+        origin,
+        Arc::new(Memory::default()),
+        StorageHealth::new(&admin),
+    ));
+    let protection = protection::Metrics::new(&admin);
+    let transfer = Arc::new(Transfer::new(
+        artifacts,
+        Arc::new(Peers::new(&admin)),
+        &protection,
+        &Default::default(),
+    ));
+    let (members, directory) = view(owners);
+    bedrock_cdn::artifact_transfer::Retrieval::new(
+        transfer,
+        Box::new(move || Ok((members.clone(), directory.clone()))),
+        "reader".into(),
+        String::new(),
+        "cell-a".into(),
+        &bedrock_lib::health::fallback::Metrics::new(&admin),
+        &protection,
+    )
+}
+
+/// #83 acceptance: a reader is served from an L2 holder's copy without reading S3, and from S3 when one holder hangs
+/// and the other is down, within B-31's timeouts.
+#[cfg(madsim)]
+#[madsim::test]
+async fn retrieval_reads_l2_and_falls_back_to_s3_when_both_holders_fail() {
+    use bedrock_cdn::artifact_transfer::TIMEOUT;
+
+    let handle = madsim::runtime::Handle::current();
+    let hung: std::net::SocketAddr = "10.0.0.1:7000".parse().unwrap();
+    handle
+        .create_node()
+        .name("hung")
+        .ip(hung.ip())
+        .build()
+        .spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    bedrock_cdn::artifact_transfer::pb::artifact_transfer_server::ArtifactTransferServer::new(Hung),
+                )
+                .serve(hung)
+                .await
+                .unwrap()
+        });
+    handle
+        .create_node()
+        .name("reader")
+        .ip("10.0.0.4".parse().unwrap())
+        .build()
+        .spawn(async move {
+            let sha256 = Hash::of(&artifact());
+            let owners = [
+                ("a", "10.0.3.1:7000".to_owned()),
+                ("b", "10.0.3.2:7000".to_owned()),
+            ];
+            let mut first = holder("a", &owners, Arc::new(Counted::default()));
+            assert_eq!(first.prewarm.pass().await.unwrap().repaired, 1);
+            serve(owners[0].1.clone(), first.transfer.clone());
+            sleep(Duration::from_millis(10)).await;
+            let origin = Arc::new(Counted::default());
+            let got = reader(&owners, origin.clone())
+                .get_artifact("cell-a", &sha256)
+                .await;
+            assert_eq!(got.unwrap(), Some(artifact()));
+            assert_eq!(origin.gets.load(Ordering::SeqCst), 0, "served from L2");
+
+            // Down: nothing listens at the second owner's address.
+            let owners = [("a", hung.to_string()), ("b", "10.0.0.3:7000".to_owned())];
+            let origin = Arc::new(Counted::default());
+            let started = bedrock_lib::monotonic_now();
+            let got = reader(&owners, origin.clone())
+                .get_artifact("cell-a", &sha256)
+                .await;
+            let took = bedrock_lib::monotonic_now() - started;
+            assert_eq!(got.unwrap(), Some(artifact()));
+            assert_eq!(origin.gets.load(Ordering::SeqCst), 1);
+            // The hung holder is asked by the L2 tier and again as a peer, each bounded by `TIMEOUT`.
+            assert!(took < TIMEOUT * 2 + Duration::from_secs(1), "{took:?}");
         })
         .await
         .unwrap();

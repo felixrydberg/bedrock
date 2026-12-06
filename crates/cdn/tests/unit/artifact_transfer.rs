@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use bedrock_lib::admin::Admin;
+use bedrock_lib::health::fallback;
 use bedrock_lib::health::storage::StorageHealth;
 use tokio::sync::watch;
 use tokio::time::sleep;
@@ -57,6 +58,7 @@ fn node(origin: Arc<Gated>) -> Node {
         Arc::new(artifacts),
         Arc::new(Peers::new(&admin)),
         &protection::Metrics::new(&admin),
+        &Metrics::new(&admin),
     );
     Node {
         admin,
@@ -96,6 +98,15 @@ async fn peer_fetch(addr: String, hash: Hash) -> Bytes {
         body.extend_from_slice(&chunk.data);
     }
     body.freeze()
+}
+
+/// The peer serving at `address`; without TLS its identity is not checked.
+fn peer(address: &str) -> bedrock_lib::replication::pb::Member {
+    bedrock_lib::replication::pb::Member {
+        node_id: address.into(),
+        address: address.into(),
+        ..Default::default()
+    }
 }
 
 fn artifact(len: usize) -> Bytes {
@@ -185,7 +196,7 @@ async fn a_peers_copy_is_streamed_verified_and_cached() {
     let origin = Gated::new(&[], true);
     let receiver = node(origin.clone());
 
-    let got = receiver.transfer.get("cell-a", &hash, &[addr]).await;
+    let got = receiver.transfer.get("cell-a", &hash, &[peer(&addr)]).await;
     assert_eq!(got.unwrap().unwrap(), artifact);
     assert_eq!(origin.gets.load(Ordering::SeqCst), 0);
     assert!(receiver.cache.contains(&hash).await.unwrap());
@@ -196,11 +207,31 @@ async fn a_peers_copy_is_streamed_verified_and_cached() {
             && !metrics.contains(r#"class="Control""#),
         "{metrics}"
     );
+    // The dashboards' transfer bytes (#84 / B-36): the holder read S3 and served its peer, which received the bytes.
+    let size = artifact.len();
+    assert!(
+        metrics.contains(&format!(
+            r#"bedrock_cdn_transfer_bytes_total{{flow="from_peer"}} {size}"#
+        )),
+        "{metrics}"
+    );
+    let served = holder.admin.render();
+    for flow in ["from_s3", "to_peer"] {
+        assert!(
+            served.contains(&format!(
+                r#"bedrock_cdn_transfer_bytes_total{{flow="{flow}"}} {size}"#
+            )),
+            "{served}"
+        );
+    }
 
     // Neither the peer nor S3 has it: a missing artifact, not an error.
     let missing = Hash::of(b"missing");
     let addr = serve(holder.transfer.clone()).await;
-    let got = receiver.transfer.get("cell-a", &missing, &[addr]).await;
+    let got = receiver
+        .transfer
+        .get("cell-a", &missing, &[peer(&addr)])
+        .await;
     assert_eq!(got.unwrap(), None);
 }
 
@@ -222,11 +253,11 @@ async fn nodes_fetching_from_each_other_do_not_wait_on_each_other() {
 
     let a_get = tokio::spawn({
         let transfer = a.transfer.clone();
-        async move { transfer.get("cell-a/warm", &hash, &[b_addr]).await }
+        async move { transfer.get("cell-a/warm", &hash, &[peer(&b_addr)]).await }
     });
     let b_get = tokio::spawn({
         let transfer = b.transfer.clone();
-        async move { transfer.get("cell-a/warm", &hash, &[a_addr]).await }
+        async move { transfer.get("cell-a/warm", &hash, &[peer(&a_addr)]).await }
     });
     // Each node's S3 is read for the other's request, not held up behind its own fetch.
     let reached = async {
@@ -268,9 +299,128 @@ async fn a_truncated_transfer_is_rejected() {
     let origin = Gated::new(&[&artifact], true);
     let receiver = node(origin.clone());
 
-    let got = receiver.transfer.get("cell-a", &hash, &[addr]).await;
+    let got = receiver.transfer.get("cell-a", &hash, &[peer(&addr)]).await;
     assert_eq!(got.unwrap().unwrap(), artifact);
     assert_eq!(origin.gets.load(Ordering::SeqCst), 1);
     let cached = Origin::get(&*receiver.cache, &hash).await.unwrap();
     assert_eq!(cached.unwrap(), artifact);
+}
+
+/// A port nothing listens on: a holder that is down.
+const DOWN: &str = "127.0.0.1:1";
+
+/// `reader`'s retrieval, with `holders` (node ID and address) owning the whole ring in that order.
+fn retrieval(reader: &Node, holders: &[(&str, &str)]) -> Retrieval {
+    use bedrock_lib::placement::{Owner, State};
+    use bedrock_lib::replication::pb::{Member, member};
+    let members: BTreeMap<String, Member> = holders
+        .iter()
+        .map(|(node, address)| {
+            let member = Member {
+                node_id: (*node).into(),
+                service: CDN.into(),
+                address: (*address).into(),
+                status: member::Status::Ready as i32,
+                ..Member::default()
+            };
+            ((*node).to_owned(), member)
+        })
+        .collect();
+    let owners = holders
+        .iter()
+        .map(|(node, _)| Owner {
+            node: (*node).into(),
+            state: State::Ready,
+        })
+        .collect();
+    let directory: bedrock_lib::placement::Directory = [(0, owners)].into_iter().collect();
+    // Its own registry: the reader's already holds the protection metrics.
+    let admin = Admin::new();
+    Retrieval::new(
+        reader.transfer.clone(),
+        Box::new(move || Ok((members.clone(), directory.clone()))),
+        "reader".into(),
+        String::new(),
+        "cell-a".into(),
+        &fallback::Metrics::new(&admin),
+        &protection::Metrics::new(&admin),
+    )
+}
+
+/// #83 acceptance: in steady state a non-holder is served from an L2 holder's copy, S3 is not read, and the bytes are
+/// cached for the next read.
+#[tokio::test(flavor = "multi_thread")]
+async fn steady_state_reads_come_from_an_l2_holder() {
+    let artifact = artifact(CHUNK + 3);
+    let hash = Hash::of(&artifact);
+    let holder_origin = Gated::new(&[&artifact], true);
+    let holder = node(holder_origin.clone());
+    holder
+        .transfer
+        .get("cell-a/warm", &hash, &[])
+        .await
+        .unwrap();
+    let addr = serve(holder.transfer.clone()).await;
+    let origin = Gated::new(&[], true);
+    let reader = node(origin.clone());
+    let retrieval = retrieval(&reader, &[("h1", &addr), ("h2", DOWN)]);
+
+    let got = retrieval.get_artifact("cell-a", &hash).await.unwrap();
+    assert_eq!(got.unwrap(), artifact);
+    assert_eq!(origin.gets.load(Ordering::SeqCst), 0);
+    // The holder served its copy and read nothing from S3 for it.
+    assert_eq!(holder_origin.gets.load(Ordering::SeqCst), 1);
+    assert!(reader.cache.contains(&hash).await.unwrap());
+}
+
+/// #83 acceptance: with both L2 holders down, the artifact still comes from S3.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_holders_down_falls_back_to_s3() {
+    let artifact = artifact(17);
+    let hash = Hash::of(&artifact);
+    let origin = Gated::new(&[&artifact], true);
+    let reader = node(origin.clone());
+    let retrieval = retrieval(&reader, &[("h1", DOWN), ("h2", DOWN)]);
+
+    let got = retrieval.get_artifact("cell-a", &hash).await.unwrap();
+    assert_eq!(got.unwrap(), artifact);
+    assert_eq!(origin.gets.load(Ordering::SeqCst), 1);
+}
+
+/// #83 acceptance: the returned bytes always match the SHA-256. A holder sending damaged bytes is passed over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_holder_copy_is_never_returned() {
+    let artifact = artifact(CHUNK + 1);
+    let hash = Hash::of(&artifact);
+    let addr = serve(Arc::new(Truncating(artifact.clone()))).await;
+    let origin = Gated::new(&[&artifact], true);
+    let reader = node(origin.clone());
+    let retrieval = retrieval(&reader, &[("h1", &addr)]);
+
+    let got = retrieval.get_artifact("cell-a", &hash).await.unwrap();
+    assert_eq!(got.unwrap(), artifact);
+    assert_eq!(origin.gets.load(Ordering::SeqCst), 1);
+}
+
+/// A holder without a cold artifact reads it from S3 for the reader and keeps it; an artifact S3 lacks is not found.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_artifact_warms_its_holder_and_a_missing_one_is_not_found() {
+    let artifact = artifact(9);
+    let hash = Hash::of(&artifact);
+    let holder = node(Gated::new(&[&artifact], true));
+    let addr = serve(holder.transfer.clone()).await;
+    let origin = Gated::new(&[], true);
+    let reader = node(origin.clone());
+    let retrieval = retrieval(&reader, &[("h1", &addr)]);
+
+    let got = retrieval.get_artifact("cell-a", &hash).await.unwrap();
+    assert_eq!(got.unwrap(), artifact);
+    assert_eq!(origin.gets.load(Ordering::SeqCst), 0);
+    assert!(holder.cache.contains(&hash).await.unwrap());
+
+    let missing = Hash::of(b"missing");
+    assert_eq!(
+        retrieval.get_artifact("cell-a", &missing).await.unwrap(),
+        None
+    );
 }

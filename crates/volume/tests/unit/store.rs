@@ -1349,6 +1349,7 @@ fn sizes_are_republished_only_for_new_ranges_or_large_changes() {
         span: Some(Span { start, end: 0 }),
         bytes,
         middle: 0,
+        ..Default::default()
     };
     let published = [size(0, 100 << 20)];
     assert!(!worth_publishing(&published, &[size(0, 110 << 20)]));
@@ -1357,6 +1358,31 @@ fn sizes_are_republished_only_for_new_ranges_or_large_changes() {
     assert!(worth_publishing(&published, &[]));
     // Small ranges wait for a mebibyte of change.
     assert!(!worth_publishing(&[size(0, 1000)], &[size(0, 3000)]));
+    // Load (#127 / S-19): an eighth and 64 of total change, the first sub-buckets, or flush lag crossing the bound.
+    let loaded = |load: Vec<u64>, lag_ms| RangeSize {
+        load,
+        lag_ms,
+        ..size(0, 100 << 20)
+    };
+    let published = [loaded(vec![1000], 0)];
+    assert!(!worth_publishing(&published, &[loaded(vec![1100], 0)]));
+    assert!(worth_publishing(&published, &[loaded(vec![1200], 0)]));
+    assert!(!worth_publishing(
+        &[loaded(vec![10], 0)],
+        &[loaded(vec![70], 0)]
+    ));
+    assert!(worth_publishing(
+        &published,
+        &[loaded([1000].into_iter().chain([0; 63]).collect(), 0)]
+    ));
+    assert!(!worth_publishing(
+        &published,
+        &[loaded(vec![1000], FLUSH_LAG_MS - 1)]
+    ));
+    assert!(worth_publishing(
+        &published,
+        &[loaded(vec![1000], FLUSH_LAG_MS)]
+    ));
 }
 
 /// A full slot refuses new entries, but still learns the commit point for the log it holds, so a flush can truncate it

@@ -16,10 +16,13 @@
 // outside on purpose, and never runs under madsim.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+pub mod cdn;
+pub mod kv;
+pub mod operations;
 mod proxy;
 pub mod volume;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -165,6 +168,8 @@ enum Kind {
     Cdn,
     Kv,
     Volume,
+    Gateway,
+    Compute,
 }
 
 impl Kind {
@@ -176,6 +181,8 @@ impl Kind {
             Kind::Cdn => "bedrock-cdn",
             Kind::Kv => "bedrock-kv",
             Kind::Volume => "bedrock-volume",
+            Kind::Gateway => "bedrock-gateway",
+            Kind::Compute => "bedrock-compute",
         }
     }
 
@@ -188,13 +195,18 @@ impl Kind {
     }
 }
 
+/// Processes to start: their kind, name prefix and count.
+type Layout<'a> = &'a [(Kind, &'a str, usize)];
+
 /// One process of the cluster, started and killed by the harness.
 pub struct Node {
     pub name: String,
     kind: Kind,
+    /// The node's cell; its region is the cell's first part, e.g. `eu` of `eu-1a`.
+    cell: &'static str,
     listen: u16,
     admin: u16,
-    /// The API's HTTP write port; 0 for the others.
+    /// The API's HTTP write port, or a KV node's REST port (#61 / B-29); 0 for the others.
     write: u16,
     /// What every other process dials instead of `listen`, and `write`.
     proxy: Proxy,
@@ -203,6 +215,8 @@ pub struct Node {
     config: PathBuf,
     log: PathBuf,
     child: Mutex<Option<Child>>,
+    /// Starts and exits seen so far: a process generation, so a restart between two looks is never missed.
+    generation: AtomicUsize,
 }
 
 impl Node {
@@ -214,6 +228,22 @@ impl Node {
     fn running(&self) -> bool {
         self.child.lock().unwrap().is_some()
     }
+
+    fn region(&self) -> &'static str {
+        region_of(self.cell)
+    }
+}
+
+fn region_of(cell: &str) -> &str {
+    cell.split('-').next().unwrap()
+}
+
+/// Every cell's callers of the CDN's retrieval and of its holders (#84 / B-36): a Gateway, and a `cdn` peer.
+fn callers(cell: &str) -> [(String, &'static str); 2] {
+    [
+        (format!("gateway-{cell}"), "gateway"),
+        (format!("probe-{cell}"), "cdn"),
+    ]
 }
 
 /// A free loopback port, held in `reserved` so no later bind gets it before its process does.
@@ -246,21 +276,31 @@ fn certificates(dir: &Path, nodes: &[Arc<Node>]) -> TlsConfig {
     let ca = params.self_signed(&key).unwrap();
     fs::write(dir.join("tls/ca.crt"), ca.pem()).unwrap();
     let issuer = Issuer::new(params, key);
+    let cells: BTreeSet<&str> = nodes.iter().map(|node| node.cell).collect();
     let identities = nodes
         .iter()
         .map(|node| {
             (
-                node.name.as_str(),
+                node.name.clone(),
                 node.kind.binary().trim_start_matches("bedrock-"),
+                node.cell,
             )
         })
-        .chain([("harness", "relay"), (volume::HOLDER, "compute")]);
-    for (name, service) in identities {
+        .chain([
+            ("harness".to_owned(), "relay", CELL),
+            (volume::HOLDER.to_owned(), "compute", CELL),
+        ])
+        .chain(cells.into_iter().flat_map(|cell| {
+            callers(cell)
+                .into_iter()
+                .map(move |(name, service)| (name, service, cell))
+        }));
+    for (name, service, cell) in identities {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.subject_alt_names = vec![
             SanType::URI(
-                format!("bedrock://{service}/{CELL}/{name}")
+                format!("bedrock://{service}/{cell}/{name}")
                     .try_into()
                     .unwrap(),
             ),
@@ -271,7 +311,7 @@ fn certificates(dir: &Path, nodes: &[Arc<Node>]) -> TlsConfig {
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
         let cert = params.signed_by(&key, &issuer).unwrap();
-        let paths = certificate_paths(dir, name);
+        let paths = certificate_paths(dir, &name);
         fs::write(paths.cert, cert.pem()).unwrap();
         fs::write(paths.key, key.serialize_pem()).unwrap();
     }
@@ -307,18 +347,26 @@ impl Cluster {
     /// An API and `layout`'s processes. Cell relays take their stream from the region relays, or from the API when there
     /// are none.
     async fn with(options: Options, layout: &[(Kind, &str, usize)]) -> Self {
+        Self::cells(options, &[(CELL, layout)]).await
+    }
+
+    /// [`Cluster::with`] over several cells, each with its own `layout`; the API runs in [`CELL`]. Nodes reach the relays
+    /// of their own cell, and cell relays the region relays of their own region (#84 / B-36).
+    async fn cells(options: Options, cells: &[(&'static str, Layout<'_>)]) -> Self {
         let _ = fs::remove_dir_all(&options.dir);
         fs::create_dir_all(options.dir.join("logs")).unwrap();
-        let mut names = vec![("api".to_owned(), Kind::Api)];
-        for &(kind, prefix, count) in layout {
-            names.extend((1..=count).map(|i| (format!("{prefix}-{i}"), kind)));
+        let mut names = vec![("api".to_owned(), Kind::Api, CELL)];
+        for &(cell, layout) in cells {
+            for &(kind, prefix, count) in layout {
+                names.extend((1..=count).map(|i| (format!("{prefix}-{i}"), kind, cell)));
+            }
         }
         let (mut nodes, mut reserved) = (Vec::new(), Vec::new());
-        for (name, kind) in names {
+        for (name, kind, cell) in names {
             let data = options.dir.join(&name);
             fs::create_dir_all(&data).unwrap();
             let listen = free_port(&mut reserved);
-            let write = if kind == Kind::Api {
+            let write = if matches!(kind, Kind::Api | Kind::Kv) {
                 free_port(&mut reserved)
             } else {
                 0
@@ -328,6 +376,7 @@ impl Cluster {
                 log: options.dir.join("logs").join(format!("{name}.log")),
                 name,
                 kind,
+                cell,
                 listen,
                 admin: free_port(&mut reserved),
                 write,
@@ -339,6 +388,7 @@ impl Cluster {
                 },
                 data,
                 child: Mutex::new(None),
+                generation: AtomicUsize::new(0),
             }));
         }
         let s3_port = options
@@ -384,6 +434,13 @@ impl Cluster {
         self.of(kind).map(|node| node.address()).collect()
     }
 
+    fn addresses_in(&self, kind: Kind, cell: &str) -> Vec<String> {
+        self.of(kind)
+            .filter(|node| node.cell == cell)
+            .map(|node| node.address())
+            .collect()
+    }
+
     fn api(&self) -> &Node {
         self.of(Kind::Api).next().unwrap()
     }
@@ -400,8 +457,18 @@ impl Cluster {
             let quoted: Vec<_> = addresses.iter().map(|a| format!("{a:?}")).collect();
             format!("[{}]", quoted.join(", "))
         };
+        // The processes of `kind` that `node` reaches: region relays of its region, anything else of its cell.
+        let local = |kind| -> Vec<String> {
+            self.of(kind)
+                .filter(|other| match kind {
+                    Kind::Region => other.region() == node.region(),
+                    _ => other.cell == node.cell,
+                })
+                .map(|other| other.address())
+                .collect()
+        };
         let others = |kind| {
-            let addresses = self.addresses(kind);
+            let addresses = local(kind);
             list(
                 addresses
                     .into_iter()
@@ -417,7 +484,9 @@ impl Cluster {
             node.admin,
             node.data,
         );
-        let mut tables = format!("[location]\nregion = \"eu\"\ndc = \"arn1\"\ncell = {CELL:?}\n");
+        let (region, cell) = (node.region(), node.cell);
+        let dc = if region == "eu" { "arn1" } else { "iad1" };
+        let mut tables = format!("[location]\nregion = {region:?}\ndc = {dc:?}\ncell = {cell:?}\n");
         let tls = certificate_paths(&self.options.dir, &node.name);
         tables += &format!(
             "[tls]\ncert = {:?}\nkey = {:?}\nca = {:?}\n",
@@ -446,7 +515,7 @@ impl Cluster {
                 tables += &replay;
             }
             Kind::Relay => {
-                let mut upstreams = self.addresses(Kind::Region);
+                let mut upstreams = local(Kind::Region);
                 if upstreams.is_empty() {
                     upstreams.push(self.api().address());
                 }
@@ -458,9 +527,12 @@ impl Cluster {
                 tables += &replay;
                 tables += &format!("[membership]\nbootstrap = true\ngrace_ms = {GRACE_MS}\n");
                 tables += "[membership.voter_ids]\n";
-                for voter in self.of(Kind::Relay) {
+                for voter in self.of(Kind::Relay).filter(|voter| voter.cell == node.cell) {
                     tables += &format!("{:?} = {:?}\n", voter.address(), voter.name);
                 }
+            }
+            Kind::Gateway | Kind::Compute => {
+                top += &format!("relays = {}\n", list(local(Kind::Relay)));
             }
             Kind::Quicksilver | Kind::Cdn | Kind::Kv | Kind::Volume => {
                 let datasets: Vec<String> = node
@@ -472,12 +544,21 @@ impl Cluster {
                 top += &format!(
                     "roles = [\"l2\"]\ndatasets = {}\nrelays = {}\napi = {:?}\ns3_endpoint = {:?}\n",
                     list(datasets),
-                    list(self.addresses(Kind::Relay)),
+                    list(local(Kind::Relay)),
                     self.write_address(),
                     self.options.s3,
                 );
-                if matches!(node.kind, Kind::Volume | Kind::Cdn) {
-                    top += "cache_mb = 16\n";
+                match node.kind {
+                    Kind::Volume => top += "cache_mb = 16\n",
+                    // Several Foyer blocks, so copies written as cached reach disk (#84 / B-36).
+                    Kind::Cdn => top += "cache_mb = 64\n",
+                    _ => {}
+                }
+                if node.kind == Kind::Kv {
+                    top += &format!(
+                        "manage_listen = \"127.0.0.1:{}\"\nwrite_token = {TOKEN:?}\n",
+                        node.write
+                    );
                 }
                 if matches!(node.kind, Kind::Kv | Kind::Volume | Kind::Cdn) {
                     tables += &format!(
@@ -499,13 +580,17 @@ impl Cluster {
             .unwrap();
         let child = Command::new(self.options.bins.join(node.kind.binary()))
             .env("BEDROCK_CONFIG", &node.config)
-            .env("RUST_LOG", "info")
+            .env(
+                "RUST_LOG",
+                std::env::var("BEDROCK_CRASH_LOG").unwrap_or("info".into()),
+            )
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn()
             .unwrap_or_else(|error| panic!("{} did not start: {error}", node.kind.binary()));
         *node.child.lock().unwrap() = Some(child);
+        node.generation.fetch_add(1, Ordering::SeqCst);
     }
 
     /// SIGKILL, as a crash or `kill -9` would.
@@ -521,6 +606,7 @@ impl Cluster {
         let mut child = node.child.lock().unwrap();
         let status = child.as_mut()?.try_wait().ok()??;
         *child = None;
+        node.generation.fetch_add(1, Ordering::SeqCst);
         Some(status)
     }
 
@@ -854,11 +940,25 @@ struct Run {
     faults: AtomicBool,
     /// Nodes a fault is working on, which the supervisor leaves alone.
     busy: Mutex<Vec<String>>,
+    /// Nodes outside the cluster: not started yet, or drained and removed (#104 / B-63). Convergence and the disk checks
+    /// leave them out.
+    out: Mutex<BTreeSet<String>>,
     subscribed: Arc<MemoryEngine>,
     views: Views,
 }
 
 impl Run {
+    /// The nodes in the cluster now.
+    fn active(&self) -> Vec<Arc<Node>> {
+        let out = self.out.lock().unwrap();
+        self.cluster
+            .nodes
+            .iter()
+            .filter(|node| !out.contains(&node.name))
+            .cloned()
+            .collect()
+    }
+
     fn record(&self, event: String) {
         let line = format!("{:>8.3}s {event}", self.started.elapsed().as_secs_f64());
         self.log.lock().unwrap().push(line);
@@ -986,9 +1086,16 @@ async fn supervisor(run: Arc<Run>) {
                 }));
                 return;
             }
-            run.record(format!("{} exited ({status}); restarting", node.name));
             sleep(Duration::from_secs(1)).await;
+            // A drain may have claimed or removed the node meanwhile. Holding `busy` while starting keeps it from doing
+            // so in between: it claims a node in `busy` before killing it and leaves `busy` only once it is `out`.
+            let busy = run.busy.lock().unwrap();
+            if busy.contains(&node.name) || run.out.lock().unwrap().contains(&node.name) {
+                continue;
+            }
+            run.record(format!("{} exited ({status}); restarting", node.name));
             run.cluster.start(node);
+            drop(busy);
         }
     }
 }
@@ -1192,11 +1299,34 @@ async fn unconverged(run: &Run) -> Option<Violation> {
     if run.writers.load(Ordering::SeqCst) > 0 {
         return waiting("Converged", "writes are still outstanding".into());
     }
-    for node in &run.cluster.nodes {
-        if !ready(node).await {
+    for node in run.active() {
+        if !ready(&node).await {
             return waiting("RedundancyRestored", format!("{} is not ready", node.name));
         }
     }
+    if let Some(why) = unplaced(run) {
+        return Some(why);
+    }
+    let history = run.history.lock().unwrap();
+    let copies = run.subscriber_copies();
+    for (dataset, namespace) in FOLLOWED {
+        let stream = (dataset.to_owned(), namespace.to_owned());
+        let head = history.head(&stream);
+        if head > 0
+            && !copies
+                .iter()
+                .any(|c| c.stream == stream && c.revision == head)
+        {
+            let detail = format!("the subscriber has not reached {head} of {stream:?}");
+            return waiting("Converged", detail);
+        }
+    }
+    None
+}
+
+/// Why placement has not settled: each dataset's members healthy and every range `ready` on `min(3, hosts)` owners.
+fn unplaced(run: &Run) -> Option<Violation> {
+    let waiting = |invariant, detail: String| Some(Violation { invariant, detail });
     for dataset in ["quicksilver", "cdn"] {
         let observed = run.views.read(dataset, |view| {
             Ok::<_, String>((
@@ -1218,8 +1348,7 @@ async fn unconverged(run: &Run) -> Option<Violation> {
             return waiting("RedundancyRestored", detail);
         }
         let hosts = run
-            .cluster
-            .nodes
+            .active()
             .iter()
             .filter(|node| node.kind.datasets().contains(&dataset))
             .count();
@@ -1233,20 +1362,6 @@ async fn unconverged(run: &Run) -> Option<Violation> {
                 let detail = format!("{dataset} range {range:x?} has owners {owners:?}");
                 return waiting("RedundancyRestored", detail);
             }
-        }
-    }
-    let history = run.history.lock().unwrap();
-    let copies = run.subscriber_copies();
-    for (dataset, namespace) in FOLLOWED {
-        let stream = (dataset.to_owned(), namespace.to_owned());
-        let head = history.head(&stream);
-        if head > 0
-            && !copies
-                .iter()
-                .any(|c| c.stream == stream && c.revision == head)
-        {
-            let detail = format!("the subscriber has not reached {head} of {stream:?}");
-            return waiting("Converged", detail);
         }
     }
     None
@@ -1287,11 +1402,9 @@ async fn verify(run: &Run) -> Result<(), Violation> {
     }
     placements(run)?;
     let storage: Vec<_> = run
-        .cluster
-        .nodes
-        .iter()
+        .active()
+        .into_iter()
         .filter(|node| !node.kind.datasets().is_empty())
-        .cloned()
         .collect();
     // Readiness does not wait for the last writes, so a node may still be applying them: inspect it again until it has
     // caught up or the bound passes. Every inspection is checked for safety.
@@ -1382,10 +1495,20 @@ pub struct Outcome {
 
 /// One run: start the cluster, write and kill through the safety phase, converge, then check every node's disk.
 pub async fn run(options: Options) -> Result<Outcome, Violation> {
-    let cluster = Cluster::new(options.clone()).await;
+    run_with(Cluster::new(options).await, &[], drive).await
+}
+
+/// [`run`] of `cluster` with `drive`, leaving the nodes named in `out` unstarted.
+async fn run_with(
+    cluster: Cluster,
+    out: &[&str],
+    drive: impl AsyncFnOnce(&Arc<Run>) -> Result<Outcome, Violation>,
+) -> Result<Outcome, Violation> {
     cluster.create_bucket().await;
     for node in &cluster.nodes {
-        cluster.start(node);
+        if !out.contains(&node.name.as_str()) {
+            cluster.start(node);
+        }
     }
     let peers = Arc::new(Peers::new(&Admin::new()).with_tls(Some(cluster.tls.clone())));
     let subscribed = Arc::new(MemoryEngine::new("subscribed"));
@@ -1401,7 +1524,7 @@ pub async fn run(options: Options) -> Result<Outcome, Violation> {
             span: None,
         })
         .collect();
-    let relays = cluster.addresses(Kind::Relay);
+    let relays = cluster.addresses_in(Kind::Relay, CELL);
     let subscriber = Session::start(peers.clone(), relays.clone(), targets).unwrap();
     let (quicksilver, quicksilver_target) = View::new("quicksilver", CELL);
     let (cdn, cdn_target) = View::new("cdn", CELL);
@@ -1419,6 +1542,7 @@ pub async fn run(options: Options) -> Result<Outcome, Violation> {
         writers: AtomicUsize::new(WRITERS),
         faults: AtomicBool::new(true),
         busy: Mutex::default(),
+        out: Mutex::new(out.iter().map(|name| (*name).to_owned()).collect()),
         subscribed,
         views: Views {
             quicksilver,

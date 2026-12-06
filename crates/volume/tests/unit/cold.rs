@@ -2252,3 +2252,113 @@ async fn an_append_past_a_flush_still_landing_is_taken() {
     assert_eq!(answer.refused, Refusal::None as i32, "{answer:?}");
     assert_eq!(answer.slot.unwrap().end.unwrap().seq, 3);
 }
+
+/// A range whose flushes keep failing or leaving work has a flush lag that grows from the first such round, and none
+/// once a round catches up (#127 / S-19).
+#[tokio::test(start_paused = true)]
+async fn flush_lag_counts_from_the_first_round_left_behind() {
+    let bucket = Memory::default();
+    let n = node(&bucket, "n1", u64::MAX);
+    claim(&n.store, 0);
+    append(&n.store, 0, 0, vec![entry(1, &[("a", Some("1"))])], 1).unwrap();
+    assert_eq!(n.cold.lag(0, 0), Duration::ZERO);
+    bucket.fail(u64::MAX, false);
+    n.cold.tick(&n.directory).await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    n.cold.tick(&n.directory).await;
+    assert!(n.cold.lag(0, 0) >= Duration::from_secs(5));
+    bucket.fail(0, false);
+    n.cold.tick(&n.directory).await;
+    assert_eq!(n.cold.lag(0, 0), Duration::ZERO);
+    assert_eq!(flushed(&n.store, 0), 1);
+}
+
+/// Purge pages left over after a tick are not flush lag: no slot log is behind (#127 / S-19).
+#[tokio::test(start_paused = true)]
+async fn purge_work_left_over_is_not_flush_lag() {
+    let bucket = Memory::default();
+    let Node {
+        store,
+        cold,
+        directory,
+        ..
+    } = node(&bucket, "n1", u64::MAX);
+    let cold = cold.with_grace(Duration::ZERO);
+    claim(&store, 0);
+    // More pages than one tick's rounds purge.
+    let keys: Vec<String> = (0..PURGE_PAGE * (FLUSH_ROUNDS + 1))
+        .map(|i| format!("k{i:05}"))
+        .collect();
+    let changes: Vec<(&str, Option<&str>)> = keys.iter().map(|k| (k.as_str(), Some("v"))).collect();
+    append(&store, 0, 0, vec![entry(1, &changes)], 1).unwrap();
+    cold.tick(&directory).await;
+    let delete = pb::Entry {
+        kind: pb::entry::Kind::Delete as i32,
+        ..entry(2, &[])
+    };
+    append(&store, 0, 1, vec![delete.clone()], 1).unwrap();
+    append(&store, 0, 1, vec![delete], 2).unwrap();
+    cold.tick(&directory).await;
+    assert!(
+        !store.expired(0, 0, u64::MAX).unwrap().is_empty(),
+        "purge pages are left"
+    );
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(cold.lag(0, 0), Duration::ZERO);
+}
+
+/// A slot flushed beyond its range database, with no cell holding it that far, stays unflushed: that is flush lag
+/// (#127 / S-19).
+#[tokio::test(start_paused = true)]
+async fn a_slot_flushed_beyond_every_database_is_flush_lag() {
+    let n = node(&Memory::default(), "n1", u64::MAX);
+    claim(&n.store, 0);
+    append(&n.store, 0, 0, vec![entry(1, &[("a", Some("1"))])], 1).unwrap();
+    n.cold.tick(&n.directory).await;
+    assert_eq!(flushed(&n.store, 0), 1);
+    append(&n.store, 0, 1, vec![entry(2, &[("a", Some("2"))])], 2).unwrap();
+    // The same slots over an empty bucket: no database holds the actor at its flushed point.
+    let databases: Arc<dyn Databases> = Arc::new(Memory::default());
+    let readers = Readers::new(databases.clone(), 4, &Metrics::new(&Admin::new()));
+    let cold = Cold::new(
+        n.store.clone(),
+        databases,
+        n.here.clone(),
+        readers,
+        "cell-1",
+        "n1",
+    );
+    cold.tick(&n.directory).await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert!(cold.lag(0, 0) >= Duration::from_secs(5));
+    assert_eq!(flushed(&n.store, 0), 1);
+}
+
+/// A writer waiting out a fence keeps the flush lag it had, until a flush after the wait catches up (#127 / S-19).
+#[tokio::test(start_paused = true)]
+async fn flush_lag_is_kept_while_a_fenced_writer_waits() {
+    let bucket = Memory::default();
+    let old = node(&bucket, "n1", u64::MAX);
+    let new = node(&bucket, "n2", u64::MAX);
+    claim(&old.store, 0);
+    append(&old.store, 0, 0, vec![entry(1, &[("k", Some("1"))])], 1).unwrap();
+    old.cold.tick(&old.directory).await;
+    new.cold.tick(&new.directory).await;
+    claim(&old.store, 1);
+    append(&old.store, 1, 0, vec![entry(1, &[("k", Some("1"))])], 1).unwrap();
+    old.cold.tick(&old.directory).await;
+    tokio::time::sleep(FENCED_WAIT / 2).await;
+    old.cold.tick(&old.directory).await;
+    assert!(
+        old.cold.lag(0, 0) >= FENCED_WAIT / 2,
+        "lag kept within the wait"
+    );
+    tokio::time::sleep(FENCED_WAIT).await;
+    old.cold.tick(&old.directory).await;
+    assert_eq!(flushed(&old.store, 1), 1);
+    assert_eq!(
+        old.cold.lag(0, 0),
+        Duration::ZERO,
+        "caught up after the wait"
+    );
+}

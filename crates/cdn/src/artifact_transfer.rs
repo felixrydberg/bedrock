@@ -18,31 +18,43 @@
 //!   holder that answers `None` lacks the bytes, and its caller reports that to `Sources::missing`.
 //!
 //! Which peers to name (`retention::sources`, B-34), what to prewarm and what to retain (B-32) are the caller's.
+//!
+//! [`Retrieval`] serves the CDN's callers by SHA-256 (#83 / B-35) through a B-22 [`SourceChain`] over the tiers above;
+//! callers reach it with `bedrock_lib::cdn::get_artifact`, and read path rows with `bedrock_lib::cdn::get_path` from the
+//! `cdn` range owners' `Reads` service.
 
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bedrock_lib::admin::Admin;
+use bedrock_lib::datasets::capabilities::{CDN, COMPUTE, GATEWAY};
+use bedrock_lib::health::fallback::{self, Found, Read, ReadKey, SourceChain, Tier};
 use bedrock_lib::health::protection::{self, Coalescer, Limiter, S3_FETCHES};
-use bedrock_lib::storage::{StorageError, StorageResult};
+use bedrock_lib::placement;
+use bedrock_lib::relays::sources::Sources;
+use bedrock_lib::replication::pb::Member;
+use bedrock_lib::storage::{ErrorContext, StorageError, StorageResult};
+use bedrock_lib::transport::tls::Identity;
 use bedrock_lib::transport::{Caller, Class, Peers};
 use bytes::{Bytes, BytesMut};
+use prometheus_client::encoding::EncodeLabelSet;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
 use tokio_stream::Stream;
 use tonic::{Code, Request, Response, Status};
 
 use crate::artifact_storage::{Artifacts, Hash};
+use crate::retention::Placement;
 
-pub mod pb {
-    tonic::include_proto!("bedrock.artifact");
-}
+pub use bedrock_lib::cdn::{DEADLINE, pb};
 use pb::artifact_transfer_client::ArtifactTransferClient;
 pub use pb::artifact_transfer_server::ArtifactTransferServer;
+pub use pb::retrieval_server::RetrievalServer;
 
 /// Bounds each peer call and each chunk read. A peer's first answer may wait on its own S3 fetch.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
-/// Bounds a whole peer transfer, so a peer trickling chunks cannot hold a fetch and everyone waiting on it.
-// ponytail: one bound for every size; scale it with the artifact's size once callers know it (B-32 ref keys).
-pub const DEADLINE: Duration = Duration::from_secs(120);
 /// Well under gRPC's 4 MiB message limit.
 const CHUNK: usize = 256 << 10;
 /// The limiter lane of a peer's request when TLS does not name its cell.
@@ -51,9 +63,48 @@ const PEER_LANE: &str = "peer";
 /// A finished fetch: the lane that led it, and its answer.
 type Landed = (String, StorageResult<Option<Bytes>>);
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
+struct Flow {
+    /// `from_s3`, `from_peer`, `to_peer` or `to_caller`.
+    flow: &'static str,
+}
+
+/// The CDN's dashboard inputs beside the tier outcomes of `fallback_tier_reads` (#84 / B-36), registered once per
+/// process.
+#[derive(Clone, Default)]
+pub struct Metrics {
+    bytes: Family<Flow, Counter>,
+    /// Retained artifacts of this node's ranges it holds verified: its L2 replicas.
+    pub replicas: Gauge,
+}
+
+impl Metrics {
+    pub fn new(admin: &Admin) -> Self {
+        let metrics = Metrics::default();
+        admin.register(
+            "cdn_transfer_bytes",
+            "Verified artifact bytes moved, by flow (from_s3, from_peer, to_peer, to_caller)",
+            metrics.bytes.clone(),
+        );
+        admin.register(
+            "cdn_l2_replicas",
+            "Retained artifacts of this node's ranges that it holds verified",
+            metrics.replicas.clone(),
+        );
+        metrics
+    }
+
+    fn moved(&self, flow: &'static str, bytes: &Bytes) {
+        self.bytes
+            .get_or_create(&Flow { flow })
+            .inc_by(bytes.len() as u64);
+    }
+}
+
 pub struct Transfer {
     artifacts: Arc<Artifacts>,
     peers: Arc<Peers>,
+    metrics: Metrics,
     /// Fetches asking peers. Peers' requests never join these, so two nodes asking each other never wait on each other.
     /// Keyed by the sources too: a failure behind one caller's peers says nothing about another's.
     from_peers: Coalescer<(Hash, Vec<String>), Landed>,
@@ -67,25 +118,27 @@ impl Transfer {
     pub fn new(
         artifacts: Arc<Artifacts>,
         peers: Arc<Peers>,
-        metrics: &protection::Metrics,
+        protection: &protection::Metrics,
+        metrics: &Metrics,
     ) -> Self {
         Transfer {
             artifacts,
             peers,
-            from_peers: Coalescer::new("artifact_peers", metrics),
-            from_s3: Coalescer::new("artifact", metrics),
-            s3: Limiter::new("artifact_s3", S3_FETCHES, metrics),
+            metrics: metrics.clone(),
+            from_peers: Coalescer::new("artifact_peers", protection),
+            from_s3: Coalescer::new("artifact", protection),
+            s3: Limiter::new("artifact_s3", S3_FETCHES, protection),
         }
     }
 
-    /// The verified artifact from the local cache, then `sources` (peer addresses, in order), then S3; `Ok(None)` when
+    /// The verified artifact from the local cache, then `sources` (peers, in order), then S3; `Ok(None)` when
     /// S3 has no artifact by that hash. `lane` pays for an S3 fetch: the caller's cell, or its own lane for background
     /// work, e.g. `cell-a/warm` for prewarming.
     pub async fn get(
         &self,
         lane: &str,
         hash: &Hash,
-        sources: &[String],
+        sources: &[Member],
     ) -> StorageResult<Option<Bytes>> {
         if sources.is_empty() {
             return self.fetch_s3(lane, hash).await;
@@ -98,21 +151,35 @@ impl Transfer {
             if let Some(bytes) = self.artifacts.cached(hash).await {
                 return Ok(Some(bytes));
             }
-            for peer in self.peers.health().route(sources) {
-                match self.fetch_peer(peer, hash, false).await {
-                    Ok(Some(bytes)) => {
-                        self.artifacts.fill(hash, bytes.clone()).await;
-                        return Ok(Some(bytes));
-                    }
-                    Ok(None) => {}
-                    Err(status) => {
-                        tracing::warn!(%peer, %hash, %status, "artifact transfer failed")
-                    }
-                }
+            if let Some(bytes) = self.via_peers(hash, sources).await {
+                return Ok(Some(bytes));
             }
             self.fetch_s3(lane, hash).await
         };
-        coalesced(&self.from_peers, (*hash, sources.to_vec()), lane, fetch).await
+        let addresses = sources.iter().map(|peer| peer.address.clone()).collect();
+        coalesced(&self.from_peers, (*hash, addresses), lane, fetch).await
+    }
+
+    /// The verified artifact from the first of `sources` (peers, in order) that has it or reads it from S3,
+    /// then cached here; `None` when none could serve it. Not coalesced: callers coalesce.
+    async fn via_peers(&self, hash: &Hash, sources: &[Member]) -> Option<Bytes> {
+        let addresses: Vec<&str> = sources.iter().map(|peer| peer.address.as_str()).collect();
+        for &address in self.peers.health().route(&addresses) {
+            let Some(peer) = sources.iter().find(|peer| peer.address == address) else {
+                continue;
+            };
+            match self.fetch_peer(peer, hash, false).await {
+                Ok(Some(bytes)) => {
+                    self.artifacts.fill(hash, bytes.clone()).await;
+                    return Some(bytes);
+                }
+                Ok(None) => {}
+                Err(status) => {
+                    tracing::warn!(peer = %peer.node_id, %hash, %status, "artifact transfer failed")
+                }
+            }
+        }
+        None
     }
 
     async fn fetch_s3(&self, lane: &str, hash: &Hash) -> StorageResult<Option<Bytes>> {
@@ -121,28 +188,40 @@ impl Transfer {
                 return Ok(Some(bytes));
             }
             let _permit = self.s3.acquire(lane).await?;
-            self.artifacts.fetch_origin(hash).await
+            let got = self.artifacts.fetch_origin(hash).await;
+            if let Ok(Some(bytes)) = &got {
+                self.metrics.moved("from_s3", bytes);
+            }
+            got
         };
         coalesced(&self.from_s3, *hash, lane, fetch).await
     }
 
     /// `peer`'s verified copy of the artifact, or `None` when it holds none; it never reads S3 for this. Nothing is
     /// cached here.
-    pub async fn held(&self, peer: &str, hash: &Hash) -> Result<Option<Bytes>, Status> {
+    pub async fn held(&self, peer: &Member, hash: &Hash) -> Result<Option<Bytes>, Status> {
         self.fetch_peer(peer, hash, true).await
     }
 
     /// The artifact streamed from `peer` and verified, or `None` when the peer could not find it.
     async fn fetch_peer(
         &self,
-        peer: &str,
+        peer: &Member,
         hash: &Hash,
         held_only: bool,
     ) -> Result<Option<Bytes>, Status> {
+        // Under mutual TLS an unpinned channel accepts only relays and the API: a peer must be the member it names.
+        let identity = Identity {
+            service: peer.service.clone(),
+            cell: peer.cell.clone(),
+            node_id: peer.node_id.clone(),
+            host: bedrock_lib::transport::host_of(&peer.address).into(),
+        };
         let channel = self
             .peers
-            .channel(peer, Class::Bulk)
+            .pinned(&peer.address, Class::Bulk, identity)
             .map_err(|e| Status::unavailable(e.to_string()))?;
+        let peer = peer.address.as_str();
         let request = pb::FetchRequest {
             hash: Bytes::copy_from_slice(&hash.0),
             held_only,
@@ -175,6 +254,7 @@ impl Transfer {
                 body.len()
             )));
         }
+        self.metrics.moved("from_peer", &body);
         Ok(Some(body))
     }
 }
@@ -215,22 +295,263 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
         } else {
             self.get(&lane, &hash, &[]).await
         };
-        match got {
-            // The stream is polled only as the bulk connection's flow control allows.
-            Ok(Some(bytes)) => {
-                let chunks = (0..bytes.len()).step_by(CHUNK).map(move |at| {
-                    Ok(pb::Chunk {
-                        data: bytes.slice(at..bytes.len().min(at + CHUNK)),
-                    })
-                });
-                Ok(Response::new(Box::pin(tokio_stream::iter(chunks))))
-            }
-            Ok(None) => Err(Status::not_found(format!("no artifact {hash}"))),
-            Err(error @ StorageError::Overloaded(_)) => {
-                Err(Status::resource_exhausted(error.to_string()))
-            }
-            Err(error) => Err(Status::unavailable(error.to_string())),
+        answer(&hash, got, &self.metrics, "to_peer")
+    }
+}
+
+/// The artifact streamed in chunks, or the status of a failed lookup. Each chunk counts toward `flow` as it is
+/// emitted, so an abandoned stream counts only what was sent.
+fn answer(
+    hash: &Hash,
+    got: StorageResult<Option<Bytes>>,
+    metrics: &Metrics,
+    flow: &'static str,
+) -> Result<Response<Chunks>, Status> {
+    match got {
+        // The stream is polled only as the bulk connection's flow control allows.
+        Ok(Some(bytes)) => {
+            let metrics = metrics.clone();
+            let chunks = (0..bytes.len()).step_by(CHUNK).map(move |at| {
+                let data = bytes.slice(at..bytes.len().min(at + CHUNK));
+                metrics.moved(flow, &data);
+                Ok(pb::Chunk { data })
+            });
+            Ok(Response::new(Box::pin(tokio_stream::iter(chunks))))
         }
+        Ok(None) => Err(Status::not_found(format!("no artifact {hash}"))),
+        Err(error @ StorageError::Overloaded(_)) => {
+            Err(Status::resource_exhausted(error.to_string()))
+        }
+        Err(error) => Err(Status::unavailable(error.to_string())),
+    }
+}
+
+/// What a retrieval reads by: the artifact, and the limiter lane an S3 fetch for it pays from.
+pub struct Get {
+    pub lane: String,
+    pub hash: Hash,
+}
+
+impl ReadKey for Get {
+    fn cell(&self) -> &str {
+        &self.lane
+    }
+
+    fn identity(&self) -> (String, Vec<u8>) {
+        (String::new(), self.hash.0.to_vec())
+    }
+}
+
+/// Retrieval by SHA-256 for the CDN's callers (#83 / B-35): the B-22 [`SourceChain`] over this node's cache, the
+/// artifact's L2 holders ([`Transfer::held`]), the holders again as peers that read S3 for it, then S3 itself. Every
+/// tier verifies what it returns, and only S3 proves an artifact absent. Holders and peers fill this node's cache.
+pub struct Retrieval {
+    cell: String,
+    chain: SourceChain<Get>,
+    metrics: Metrics,
+}
+
+impl Retrieval {
+    /// `me` is this node's ID as the directory names it, `domain` its failure domain, `cell` its cell.
+    pub fn new(
+        transfer: Arc<Transfer>,
+        placement: Placement,
+        me: String,
+        domain: String,
+        cell: String,
+        metrics_of_tiers: &fallback::Metrics,
+        protection: &protection::Metrics,
+    ) -> Self {
+        let metrics = transfer.metrics.clone();
+        let placed = Arc::new(Placed {
+            transfer: transfer.clone(),
+            placement,
+            me,
+        });
+        let tiers: Vec<Arc<dyn Tier<Get>>> = vec![
+            Arc::new(Cache(transfer.clone())),
+            Arc::new(Holders {
+                placed: placed.clone(),
+                domain,
+                sources: Sources::default(),
+            }),
+            Arc::new(AsPeers(placed)),
+            Arc::new(FromS3(transfer)),
+        ];
+        Retrieval {
+            cell,
+            chain: SourceChain::new(CDN, tiers, metrics_of_tiers, protection),
+            metrics,
+        }
+    }
+
+    /// The verified artifact, or `Ok(None)` when S3 has none by that hash. `lane` pays for an S3 fetch: the caller's
+    /// cell.
+    pub async fn get_artifact(&self, lane: &str, hash: &Hash) -> StorageResult<Option<Bytes>> {
+        let get = Get {
+            lane: lane.to_owned(),
+            hash: *hash,
+        };
+        // ponytail: `Found` holds a `Vec`, so each retrieval copies the artifact once; make it `Bytes` if that shows.
+        Ok(self.chain.read(&get, 0).await?.value.map(Bytes::from))
+    }
+}
+
+#[tonic::async_trait]
+impl pb::retrieval_server::Retrieval for Retrieval {
+    type RetrieveStream = Chunks;
+
+    async fn retrieve(
+        &self,
+        request: Request<pb::RetrieveRequest>,
+    ) -> Result<Response<Chunks>, Status> {
+        let lane = match Caller::of(&request) {
+            Some(caller) => {
+                caller.require(&[GATEWAY, COMPUTE, CDN], Some(&self.cell))?;
+                caller.cell.clone()
+            }
+            None => self.cell.clone(),
+        };
+        let hash = <[u8; 32]>::try_from(&request.get_ref().hash[..])
+            .map(Hash)
+            .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))?;
+        answer(
+            &hash,
+            self.get_artifact(&lane, &hash).await,
+            &self.metrics,
+            "to_caller",
+        )
+    }
+}
+
+fn found(bytes: Bytes) -> Read {
+    Read::Found(Found {
+        value: Some(bytes.to_vec()),
+        revision: 0,
+    })
+}
+
+fn unavailable(detail: String) -> StorageError {
+    StorageError::Unavailable(ErrorContext {
+        engine: "retrieval",
+        instance: CDN.into(),
+        file: None,
+        partition: None,
+        detail,
+    })
+}
+
+/// This node's view of where artifacts are held.
+struct Placed {
+    transfer: Arc<Transfer>,
+    placement: Placement,
+    me: String,
+}
+
+/// The node's own verified copy.
+struct Cache(Arc<Transfer>);
+
+#[async_trait::async_trait]
+impl Tier<Get> for Cache {
+    fn name(&self) -> &'static str {
+        "cache"
+    }
+
+    async fn read(&self, key: &Get, _: u64) -> StorageResult<Read> {
+        Ok(match self.0.artifacts.cached(&key.hash).await {
+            Some(bytes) => found(bytes),
+            None => Read::Miss,
+        })
+    }
+}
+
+/// The holders' verified copies, never their S3 reads (#82 / B-34). A holder without one is reported to
+/// [`Sources::missing`], so reads skip it for [`bedrock_lib::relays::sources::RECHECK`].
+struct Holders {
+    placed: Arc<Placed>,
+    domain: String,
+    sources: Sources,
+}
+
+#[async_trait::async_trait]
+impl Tier<Get> for Holders {
+    fn name(&self) -> &'static str {
+        "l2"
+    }
+
+    async fn read(&self, key: &Get, _: u64) -> StorageResult<Read> {
+        let (members, directory) = (self.placed.placement)().map_err(unavailable)?;
+        let content = placement::content(&key.hash.0);
+        let transfer = &self.placed.transfer;
+        let holders = self.sources.select(
+            &members,
+            &directory,
+            transfer.peers.health(),
+            &self.domain,
+            CDN,
+            "",
+            content,
+            0,
+        );
+        let mut failed = None;
+        for holder in holders.iter().filter(|m| m.node_id != self.placed.me) {
+            match transfer.held(holder, &key.hash).await {
+                Ok(Some(bytes)) => {
+                    transfer.artifacts.fill(&key.hash, bytes.clone()).await;
+                    return Ok(found(bytes));
+                }
+                Ok(None) => self.sources.missing(&holder.node_id, CDN, content),
+                Err(status) => {
+                    tracing::warn!(node = %holder.node_id, hash = %key.hash, %status, "l2 holder read failed");
+                    failed = Some(status.to_string());
+                }
+            }
+        }
+        failed.map_or(Ok(Read::Miss), |detail| Err(unavailable(detail)))
+    }
+}
+
+/// The holders again, as peers that read S3 for an artifact they lack: a cold artifact is read from S3 once per
+/// holder, however many nodes ask, and its holders keep it.
+struct AsPeers(Arc<Placed>);
+
+#[async_trait::async_trait]
+impl Tier<Get> for AsPeers {
+    fn name(&self) -> &'static str {
+        "peer"
+    }
+
+    async fn read(&self, key: &Get, _: u64) -> StorageResult<Read> {
+        let (members, directory) = (self.0.placement)().map_err(unavailable)?;
+        let sources: Vec<Member> = placement::owners(&directory, placement::content(&key.hash.0))
+            .iter()
+            .filter(|owner| owner.node != self.0.me)
+            .filter_map(|owner| members.get(&owner.node).cloned())
+            .collect();
+        Ok(match self.0.transfer.via_peers(&key.hash, &sources).await {
+            Some(bytes) => found(bytes),
+            None => Read::Miss,
+        })
+    }
+}
+
+/// S3, through B-31's coalesced and limited fetch; the only tier that proves an artifact absent.
+struct FromS3(Arc<Transfer>);
+
+#[async_trait::async_trait]
+impl Tier<Get> for FromS3 {
+    fn name(&self) -> &'static str {
+        "s3"
+    }
+
+    async fn read(&self, key: &Get, _: u64) -> StorageResult<Read> {
+        Ok(match self.0.get(&key.lane, &key.hash, &[]).await? {
+            Some(bytes) => found(bytes),
+            None => Read::Found(Found {
+                value: None,
+                revision: 0,
+            }),
+        })
     }
 }
 
