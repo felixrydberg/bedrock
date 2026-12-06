@@ -68,7 +68,8 @@ The lead session plans, creates issues and starts issue sessions. Each issue is 
 
 - Run each issue in its own worktree session on the issue's GitHub-linked branch. Create the branch with `gh issue develop <number> --repo felixrydberg/bedrock --base main`, start the session from it, and have the session `git switch` to it. The app's `claude/…` branch names are not issue branches.
 - Keep one issue per branch and one PR per issue, so each change gets its own review.
-- A session's job ends at implementing the issue, running its checks, committing and pushing the linked branch. Confirm each commit message with the user in chat before committing. The user opens the PRs and archives finished sessions, so never open a PR or archive a session.
+- A session's job ends at implementing the issue, running its checks, committing and pushing the linked branch, and opening a draft PR. Once every check passes, commit and push without waiting for approval. Then run the `/pr-summary` skill against `origin/main` and save the output as `<issue>-pr-body.md` in the shared side-session-notes folder, along with the PR title. The lead opens it as a draft with `gh pr create --draft`, since auto mode blocks sessions from creating PRs. The user marks PRs ready, merges them and archives finished sessions. Never do any of those.
+- When an issue session has pushed, the lead starts the next unblocked issue, keeping the two-session limit.
 - Start at most two issue sessions at a time, and only for issues whose blockers are merged. Tell each session to check for a running heavy job before starting one (see "Power and host resources").
 - When starting sessions, give the user links to each issue and each session.
 - The user makes the design decisions a session raises, normally in that session. Do not answer a session's question for the user. If the user answers in the lead session, forward their words to the session, quoted.
