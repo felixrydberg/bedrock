@@ -6,6 +6,9 @@
 //!   through the generation it reported to its relay, and
 //! - an owner loses its disk and repairs from its peers through the topology record and the cell's routes.
 //!
+//! A second scenario puts all of the cell's load on one actor: placement by load (#127 / S-19) narrows its range around
+//! it without moving its slots.
+//!
 //! Every acknowledged commit is read back afterwards, and a seed replays the same trace. Replay one seed with
 //! `BEDROCK_VOLUME_CELL_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
@@ -400,7 +403,17 @@ fn claims(disks: &Disks, generations: &[Arc<AtomicU64>]) -> Vec<String> {
     out
 }
 
-async fn scenario(follow: bool) -> Vec<String> {
+/// A booted cell: its disks, each volume node's disk generation, the volume nodes started, and an observer node.
+struct Cell {
+    disks: Arc<Disks>,
+    generations: Vec<Arc<AtomicU64>>,
+    nodes: Vec<NodeHandle>,
+    observer: NodeHandle,
+}
+
+/// Starts the API, relays, Quicksilvers and the first `volumes` volume nodes, and writes the topology record, which
+/// repair reads to find an actor's cells.
+async fn boot(volumes: usize) -> Cell {
     let handle = Handle::current();
     let disks = Arc::new(Disks::new(
         Arc::new(|_| None),
@@ -415,7 +428,6 @@ async fn scenario(follow: bool) -> Vec<String> {
         namespaces: Box::new(move || namespaces.clone() as Arc<dyn NamespaceFactory>),
         rpc: Box::new(|_| Box::pin(async { Ok(None) })),
     });
-    let mut trace = Vec::new();
     spawn("api", API, || bedrock_api::run(api()));
     for ip in RELAYS {
         spawn(&format!("relay-{ip}"), ip, move || {
@@ -428,7 +440,7 @@ async fn scenario(follow: bool) -> Vec<String> {
         spawn(&name, ip, move || bedrock_quicksilver::run(config.clone()));
     }
     let generations: Vec<Arc<AtomicU64>> = (0..4).map(|_| Arc::default()).collect();
-    let mut nodes: Vec<NodeHandle> = VOLUMES[..3]
+    let nodes: Vec<NodeHandle> = VOLUMES[..volumes]
         .iter()
         .zip(&generations)
         .map(|((name, ip), disk)| volume(name, ip, disk.clone()))
@@ -438,8 +450,6 @@ async fn scenario(follow: bool) -> Vec<String> {
         .name("observer")
         .ip(OBSERVER.parse().unwrap())
         .build();
-
-    // The topology record, which repair reads to find an actor's cells.
     observer
         .spawn(async {
             let key = String::from_utf8(actors::topology_key("eu")).unwrap();
@@ -458,6 +468,23 @@ async fn scenario(follow: bool) -> Vec<String> {
         })
         .await
         .unwrap();
+    Cell {
+        disks,
+        generations,
+        nodes,
+        observer,
+    }
+}
+
+async fn scenario(follow: bool) -> Vec<String> {
+    let handle = Handle::current();
+    let Cell {
+        disks,
+        generations,
+        mut nodes,
+        observer,
+    } = boot(3).await;
+    let mut trace = Vec::new();
     let observed = |want: &'static [&'static str]| {
         observer.spawn(async move {
             until(
@@ -561,13 +588,19 @@ async fn scenario(follow: bool) -> Vec<String> {
         holder.reopened.load(Ordering::SeqCst)
     ));
 
-    // A new holder reads every acknowledged commit.
-    let reader = handle
+    let read = read_back(acked).await;
+    trace.push(format!("read {read}"));
+    trace
+}
+
+/// A new holder on its own node reads every acknowledged commit back; how many it read.
+async fn read_back(acked: Vec<u64>) -> usize {
+    let reader = Handle::current()
         .create_node()
         .name("compute-2")
         .ip(HOLDERS[1].parse().unwrap())
         .build();
-    let read = reader
+    reader
         .spawn(async move {
             let host = Host::start(
                 Arc::new(Peers::new(&Admin::new())),
@@ -601,18 +634,114 @@ async fn scenario(follow: bool) -> Vec<String> {
             values.len()
         })
         .await
+        .unwrap()
+}
+
+/// The actor's range in `directory`: its start and its end.
+fn hot_range(directory: &Directory) -> (u64, u128) {
+    let hash = store::Actor::new(&actor()).unwrap().hash();
+    let (&start, _) = directory.range(..=hash).next_back().unwrap();
+    let end = directory
+        .range(start + 1..)
+        .next()
+        .map_or(1 << 64, |(next, _)| u128::from(*next));
+    (start, end)
+}
+
+/// #127 / S-19: four volume nodes, three replicas, and one actor serving all of the cell's load. Placement by load
+/// narrows the actor's range around it, sub-bucket by sub-bucket, handing the cold rest to the fourth node, and never
+/// moves the actor itself: that would only make its taker as hot.
+async fn hot_actor() -> Vec<String> {
+    let Cell { observer, .. } = boot(4).await;
+    let mut trace = Vec::new();
+    let settled = observer
+        .spawn(async {
+            // Placement settles first: every range ready, and nothing changed for a minute.
+            let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(600);
+            let (mut last, mut since) = (Directory::new(), bedrock_lib::monotonic_now());
+            loop {
+                let directory = directory().await;
+                if directory != last {
+                    (last, since) = (directory.clone(), bedrock_lib::monotonic_now());
+                }
+                let ready = !directory.is_empty()
+                    && directory
+                        .values()
+                        .all(|o| o.iter().all(|o| o.state == State::Ready));
+                if ready && since.elapsed() >= Duration::from_secs(60) {
+                    return directory;
+                }
+                assert!(
+                    bedrock_lib::monotonic_now() < deadline,
+                    "placement did not settle within 600 s"
+                );
+                sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
         .unwrap();
+    let (start, end) = hot_range(&settled);
+    let wide = end - u128::from(start);
+    // The actor's slots in slot order, which a narrowing must leave exactly as they are.
+    let before = observer
+        .spawn(async { names(&slots().await.expect("the actor's slots")) })
+        .await
+        .unwrap();
+    trace.push(format!("hot actor on {before:?} in [{start:x}, {end:x})"));
+
+    let holder = Arc::new(Holder::default());
+    holder.writing.store(true, Ordering::SeqCst);
+    let computer = Handle::current()
+        .create_node()
+        .name("compute-1")
+        .ip(HOLDERS[0].parse().unwrap())
+        .build();
+    let holding = computer.spawn(hold(holder.clone(), true));
+    let narrowed = observer
+        .spawn(async move {
+            let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(900);
+            loop {
+                let (start, end) = hot_range(&directory().await);
+                // Its slots never move or change order, however its range is cut.
+                if let Some(now) = slots().await {
+                    assert_eq!(names(&now), before, "the hot actor's slots moved");
+                }
+                if (end - u128::from(start)) * 16 <= wide {
+                    return (start, end);
+                }
+                assert!(
+                    bedrock_lib::monotonic_now() < deadline,
+                    "the hot actor's range [{start:x}, {end:x}) did not narrow to a sixteenth within 900 s"
+                );
+                sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    trace.push(format!("narrowed to [{:x}, {:x})", narrowed.0, narrowed.1));
+    holder.writing.store(false, Ordering::SeqCst);
+    holding.await.unwrap();
+    let acked = holder.acked.lock().unwrap().clone();
+    trace.push(format!("acked {}", acked.len()));
+    let read = read_back(acked).await;
     trace.push(format!("read {read}"));
     trace
 }
 
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // A fresh test thread, with room for `run`'s futures, resets the simulator's seeded std map hashing.
 fn run(seed: u64, follow: bool) -> Vec<String> {
+    run_with(seed, move || scenario(follow))
+}
+
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // A fresh test thread, with room for `run`'s futures, resets the simulator's seeded std map hashing.
+fn run_with<F: Future<Output = Vec<String>> + 'static>(
+    seed: u64,
+    scenario: impl FnOnce() -> F + Send + 'static,
+) -> Vec<String> {
     std::thread::Builder::new()
         .stack_size(64 << 20)
         .spawn(move || {
             Runtime::with_seed_and_config(seed, madsim::Config::default())
-                .block_on(Box::pin(scenario(follow)))
+                .block_on(Box::pin(scenario()))
         })
         .unwrap()
         .join()
@@ -647,5 +776,18 @@ fn a_slot_left_behind_by_a_handoff_catches_up_after_another_is_wiped() {
         let first = run(seed, false);
         assert_eq!(first, run(seed, false), "seed {seed} changed its trace");
         println!("volume cell (kept slots) seed {seed}: {first:?}");
+    }
+}
+
+#[test]
+fn a_hot_actor_range_narrows_around_it_without_moving_it_and_replays_per_seed() {
+    for seed in seeds() {
+        let first = run_with(seed, hot_actor);
+        assert_eq!(
+            first,
+            run_with(seed, hot_actor),
+            "seed {seed} changed its trace"
+        );
+        println!("volume cell (hot actor) seed {seed}: {first:?}");
     }
 }

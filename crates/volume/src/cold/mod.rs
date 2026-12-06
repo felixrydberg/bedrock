@@ -273,6 +273,8 @@ pub struct Cold {
     writers: Mutex<BTreeMap<(u64, u64), Arc<Maintained>>>,
     /// When a fenced span may be opened again.
     fenced: Mutex<BTreeMap<(u64, u64), Instant>>,
+    /// Since when each maintained span has ended its flush rounds with work left or an error (#127 / S-19).
+    behind: Mutex<BTreeMap<(u64, u64), Instant>>,
     /// Catalogs cold reads and copies used, by cell; dropped when a read through one fails.
     catalogs: Mutex<BTreeMap<String, Arc<Catalog>>>,
     /// The last owed actor [`Cold::settle`] tried, by key: the next tick starts after it, so an actor whose truncation
@@ -319,6 +321,7 @@ impl Cold {
             node: node.to_owned(),
             writers: Mutex::default(),
             fenced: Mutex::default(),
+            behind: Mutex::default(),
             catalogs: Mutex::default(),
             settle_cursor: Mutex::default(),
             mark: Mutex::new(0),
@@ -357,6 +360,16 @@ impl Cold {
         self.writer((start, end)).map_or(0, |m| m.db.size())
     }
 
+    /// How long the database of `[start, end)` has been behind its slot log, by this node's flush rounds; zero when it
+    /// caught up in the last round or this node does not write it.
+    pub fn lag(&self, start: u64, end: u64) -> Duration {
+        self.behind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(start, end))
+            .map_or(Duration::ZERO, Instant::elapsed)
+    }
+
     /// One flush round: every range this node maintains, then the truncations other slots still owe. Ranges it no
     /// longer maintains are closed. Errors are logged per range; one range's trouble does not hold up the others.
     pub async fn tick(&self, directory: &Directory) {
@@ -383,16 +396,44 @@ impl Cold {
         for maintained in stale {
             close(&maintained.name, maintained.db.as_ref()).await;
         }
-        for (start, end) in ranges {
+        self.behind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|span, _| ranges.contains(span));
+        for &(start, end) in &ranges {
+            // Whether the last round left slot logs unflushed; purge work left over does not count. Unknown while the
+            // writer waits out a fence, which keeps the lag as it was.
+            let mut caught_up = Some(false);
             for _ in 0..FLUSH_ROUNDS {
                 match self.flush(start, end).await {
-                    Ok(true) => continue,
-                    Ok(false) => break,
+                    Ok(Some((more, backlog))) => {
+                        caught_up = Some(!backlog);
+                        if !more {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        caught_up = None;
+                        break;
+                    }
                     Err(error) => {
                         tracing::warn!(%error, start, end, "range flush failed");
+                        caught_up = Some(false);
                         break;
                     }
                 }
+            }
+            let mut behind = self.behind.lock().unwrap_or_else(PoisonError::into_inner);
+            match caught_up {
+                Some(true) => {
+                    behind.remove(&(start, end));
+                }
+                Some(false) => {
+                    behind
+                        .entry((start, end))
+                        .or_insert_with(bedrock_lib::monotonic_now);
+                }
+                None => {}
             }
         }
         self.settle().await;
@@ -631,9 +672,10 @@ impl Cold {
         Ok(None)
     }
 
-    /// Flushes one batch of range `[start, end)` into `name` and truncates what it holds. Returns whether more actors
-    /// wait than one batch took.
-    async fn flush(&self, start: u64, end: u64) -> Result<bool, Status> {
+    /// Flushes one batch of range `[start, end)` into `name` and truncates what it holds. Returns whether more work
+    /// waits than one batch took, and whether that includes slot logs left unflushed (#127 / S-19's flush lag), not only
+    /// purges; `None` while the writer waits out a fence.
+    async fn flush(&self, start: u64, end: u64) -> Result<Option<(bool, bool)>, Status> {
         let span = (start, end);
         // Only the flush loop opens writers, so no other open of the span races this one.
         let maintained = match self.writer(span) {
@@ -647,7 +689,7 @@ impl Cold {
                         .insert(span, opened.clone());
                     opened
                 }
-                None => return Ok(false),
+                None => return Ok(None),
             },
         };
         let mut known_points = maintained.known.lock().await;
@@ -656,6 +698,7 @@ impl Cold {
         let mut written = Vec::new();
         let mut truncate = Vec::new();
         let mut more = false;
+        let mut backlog = false;
         // Deleted actors whose grace period ended (S-05b): point deletes of their keys join this batch, so deletion
         // adds no commit of its own. Once they are durable the tombstone leaves the expiry index; it stays itself.
         let before = wall_ms().saturating_sub(self.grace.as_millis() as u64);
@@ -700,6 +743,7 @@ impl Cold {
         for actor in self.store.dirty(start, end) {
             if bytes >= FLUSH_BYTES {
                 more = true;
+                backlog = true;
                 break;
             }
             if !self.placement.first_here(&actor).await? {
@@ -741,11 +785,14 @@ impl Cold {
                     None => {
                         // The slot dropped entries no database holds: never write over that gap.
                         tracing::error!(database = %maintained.name, "a slot is flushed beyond its range database");
+                        // Its slot log stays unflushed: that is flush lag.
+                        backlog = true;
                         continue;
                     }
                 }
             }
             more |= pending.more;
+            backlog |= pending.more;
             if pending.through <= known.seq {
                 truncate.push((actor, pending.through));
                 continue;
@@ -786,7 +833,7 @@ impl Cold {
                 .await?
                 .map_err(status)?;
         }
-        Ok(more)
+        Ok(Some((more, backlog)))
     }
 
     /// Truncates the actor's own slot here and records that its other slots owe the same, which [`Cold::settle`] asks of

@@ -17,6 +17,19 @@ use sha2::{Digest, Sha256};
 
 use crate::replication::pb;
 
+/// Hash sub-buckets a `volume` node measures each range's load in (#127 / S-19): placement cuts a range only at their
+/// edges, so one hot actor is narrowed 64 times per split rather than halved.
+pub const LOAD_BUCKETS: usize = 64;
+
+/// Where sub-bucket `i` of the span `[start, end)` (`end` up to 2⁶⁴) starts; `i` = [`LOAD_BUCKETS`] gives `end`.
+pub fn sub_bucket(start: u128, end: u128, i: usize) -> u128 {
+    start + (end - start) * i as u128 / LOAD_BUCKETS as u128
+}
+
+/// A range whose database has been behind its slot log this long is split or moved by placement (#127 / S-19): its
+/// single writer cannot keep up. Nodes publish their flush lag again when it crosses this.
+pub const FLUSH_LAG_MS: u64 = 60_000;
+
 /// The namespaces of a dataset placed in L2 ranges, fixed in code; empty for every other dataset. The writer accepts no
 /// other namespace of a ranged dataset, and a member is ready for a range only once it holds all of them (#22 / B-21).
 pub fn namespaces(dataset: &str) -> &'static [&'static str] {

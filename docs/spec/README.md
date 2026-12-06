@@ -10,6 +10,8 @@ Built-in customer-KV namespace semantics on that quorum protocol: [S-18 / #126](
 The full `kv_actor.cfg` and separate `kv_actor-local.cfg` check atomic bulk/revision/retry/quota and cached reads.
 Namespace-management grants and observed directory revision floors: [S-18 admission](kv_admission.md).
 Alarm timers, released and expired-holder scans, and stale wake validation: [S-09 / #117](alarms.md).
+Which volume-range moves `assign` starts from published load and flush lag (move cap, failure-domain spread, no
+range moved back while reports are steady): S-19 / #127, `placement.tla`.
 Its cold tier (range databases split and merged by clone, first-slot moves): [S-05 / #113](volume.md#cold-tier-range-databases-s-05-113), `volume_cold.tla`.
 Moving an actor to another DC (a committed MOVE entry fences the old DC, every new-DC slot is imported from S3 at the
 log's first MOVE, and only imported slots take claims): S-17 / #125, `volume_dc.tla`. `volume_dc.cfg` (two old-DC
