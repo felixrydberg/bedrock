@@ -17,7 +17,12 @@
 //! **Freshness.** A cell Gateway follows `auth/keys` and asks its relays every 5 seconds how current the writer's head
 //! is ([`bedrock_lib::relays::fresh`], `docs/spec/freshness.tla`). Without a proof younger than 30 seconds whose head
 //! it has applied, it reports itself not fresh (`gateway_fresh` 0), and [`Gateway::fresh`] fails closed for callers that
-//! need it, such as B-42's key checks. Keys are kept in memory until B-42 gives them durable storage.
+//! need it, such as [`Gateway::check`].
+//!
+//! **API keys** (#90 / B-42). The cell Gateway keeps `auth/keys` in local durable storage (`data_dir/auth`) and is not
+//! ready until it has caught up. [`Gateway::check`] rejects a malformed key without a lookup, fails closed while not
+//! fresh, and evaluates the key's record ([`bedrock_lib::auth`]) locally: status, expiry, allowed addresses and
+//! permission. A restart keeps the copy but not the proof, so a restarted Gateway rejects keys until a new proof arrives.
 //!
 //! Actor requests (`Actors.Invoke`, #116 / S-08) are routed by [`actors::Router`] at the cell Gateway they enter and
 //! forwarded through the upper tiers like reads.
@@ -26,15 +31,17 @@ pub mod actors;
 pub mod cells;
 pub mod sockets;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bedrock_lib::client::{CELL_HEADER, Client, Location, target_of, targeted};
 use bedrock_lib::datasets::capabilities::{AUTH, COMPUTE, GATEWAY, SERVICES};
+use bedrock_lib::datasets::{CachePolicy, Dataset, Policy, ReplicationPolicy};
 use bedrock_lib::membership;
-use bedrock_lib::node::{self, ConfigError, NodeConfig};
+use bedrock_lib::node::{self, Budget, ConfigError, NodeConfig};
 use bedrock_lib::replication::pb;
+use bedrock_lib::storage::StorageEngine;
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -51,6 +58,23 @@ pub const PUBLIC_LIMIT: usize = 4096;
 pub const PUBLIC_LIFETIME: Duration = Duration::from_secs(60);
 /// The namespace a cell Gateway proves fresh: the API keys it checks (decision 15).
 pub const KEYS: &str = "keys";
+/// `auth`, complete in every cell Gateway and never evicted: a revocation must not wait for a TTL (decision 15).
+pub const DATASET: Dataset = Dataset {
+    name: AUTH,
+    defaults: Policy {
+        replication: ReplicationPolicy::FullReplica,
+        cache: CachePolicy {
+            l1_recent_window_seconds: 0,
+            l2_eviction: false,
+            pinned_prefixes: Vec::new(),
+        },
+        budget: Budget {
+            cpus: None,
+            memory_mb: None,
+            disk_mb: None,
+        },
+    },
+};
 const RETRY: Duration = Duration::from_secs(1);
 const WELCOME: Duration = Duration::from_secs(5);
 
@@ -132,8 +156,8 @@ pub struct Gateway {
     /// A cell Gateway's actor routing.
     router: Option<Arc<actors::Router>>,
     sockets: Option<Arc<sockets::Sockets>>,
-    /// A cell Gateway's proofs of `auth/keys`.
-    proven: Option<bedrock_lib::relays::client::Proven>,
+    /// A cell Gateway's proofs of `auth/keys`, and its copy.
+    keys: Option<(bedrock_lib::relays::client::Proven, Arc<dyn StorageEngine>)>,
 }
 
 impl Gateway {
@@ -156,25 +180,58 @@ impl Gateway {
             requests,
             router: None,
             sockets: None,
-            proven: None,
+            keys: None,
         }
     }
 
-    /// Checks `auth/keys` against the relay session's proofs.
-    pub fn with_proven(mut self, proven: bedrock_lib::relays::client::Proven) -> Self {
-        self.proven = Some(proven);
+    /// Checks keys against `keys`, the copy of `auth/keys` the relay session follows, while `proven` shows it current.
+    pub fn with_keys(
+        mut self,
+        proven: bedrock_lib::relays::client::Proven,
+        keys: Arc<dyn StorageEngine>,
+    ) -> Self {
+        self.keys = Some((proven, keys));
         self
     }
 
     /// Fails closed unless this is a cell Gateway whose `auth/keys` is proven current within 30 seconds (decision 15).
     pub fn fresh(&self) -> Result<(), Status> {
-        if self.proven.as_ref().is_some_and(|p| p.fresh(AUTH, KEYS)) {
+        if self.keys.as_ref().is_some_and(|(p, _)| p.fresh(AUTH, KEYS)) {
             Ok(())
         } else {
             Err(Status::unavailable(
                 "gateway has no proof of currency from the last 30 seconds",
             ))
         }
+    }
+
+    /// Admits `key` for `permission` from `peer`, returning its record, whose tenant goes on with the request. A revoked
+    /// key is rejected once the revocation is applied, and every key once the copy has gone 30 seconds unproven.
+    pub fn check(
+        &self,
+        key: &str,
+        peer: IpAddr,
+        permission: &str,
+    ) -> Result<bedrock_lib::auth::ApiKey, Status> {
+        use bedrock_lib::auth::{self, Rejected};
+        if !auth::well_formed(key) {
+            return Err(Status::unauthenticated("malformed API key"));
+        }
+        self.fresh()?;
+        let (_, keys) = self.keys.as_ref().expect("fresh only with keys");
+        auth::check(&**keys, key, peer, permission, bedrock_lib::wall_ms()).map_err(|rejected| {
+            match rejected {
+                Rejected::Malformed | Rejected::Unknown | Rejected::Revoked | Rejected::Expired => {
+                    Status::unauthenticated("invalid API key")
+                }
+                Rejected::Address | Rejected::Permission => {
+                    Status::permission_denied("API key not allowed")
+                }
+                Rejected::Storage(error) => {
+                    Status::unavailable(format!("auth/keys unreadable: {error}"))
+                }
+            }
+        })
     }
 
     /// Routes actor requests that enter or reach this cell Gateway.
@@ -421,17 +478,24 @@ pub async fn tier_of(client: &Client, relays: &[String]) -> Result<u32, Status> 
     Err(last)
 }
 
-/// `auth/keys`, followed into memory until B-42 gives it durable storage.
-fn keys() -> bedrock_lib::relays::client::Target {
+/// `auth/keys`, followed into `engine`.
+fn keys(engine: Arc<dyn StorageEngine>) -> bedrock_lib::relays::client::Target {
     bedrock_lib::relays::client::Target {
         selection: bedrock_lib::relays::client::Selection {
             dataset: AUTH.into(),
             namespace: KEYS.into(),
         },
-        engine: Arc::new(bedrock_lib::storage::memory::MemoryEngine::new(AUTH)),
+        engine,
         prefix: Vec::new(),
         span: None,
     }
+}
+
+/// The cell Gateway's durable `auth/keys` copy in `data_dir/auth`; an instance too damaged to open starts empty and
+/// quarantined, so the Gateway is neither ready nor fresh until it has caught up again.
+fn auth_engine(node: &NodeConfig) -> Result<Arc<dyn StorageEngine>, ConfigError> {
+    bedrock_lib::datasets::open_engine(&node.data_dir, &DATASET)
+        .map_err(|e| ConfigError(format!("opening auth/keys: {e}")))
 }
 
 /// This Gateway as a member of its cell.
@@ -492,14 +556,15 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
             },
         }
     };
-    let (role, session, members) = match tier {
+    let (role, session, members, keys_engine) = match tier {
         1 => {
+            let engine = auth_engine(&config.node)?;
             let cell = config.node.location.cell.clone();
             let (members, target) = membership::View::new(GATEWAY, &cell);
             let session = bedrock_lib::relays::client::Session::join(
                 peers.clone(),
                 config.relays.clone(),
-                vec![target, keys()],
+                vec![target, keys(engine.clone())],
                 member(&config.node),
                 Default::default(),
             )
@@ -507,7 +572,7 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
             session
                 .prove(AUTH, KEYS)
                 .map_err(|e| ConfigError(e.to_string()))?;
-            (Role::Cell(cell), Some(session), Some(members))
+            (Role::Cell(cell), Some(session), Some(members), Some(engine))
         }
         2 | 3 => (
             Role::Upper(cells::Cells::new(
@@ -515,6 +580,7 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
                 config.relays.clone(),
                 tier,
             )),
+            None,
             None,
             None,
         ),
@@ -543,8 +609,8 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
             .map_err(|e| ConfigError(e.to_string()))?,
         ));
     }
-    if let Some(session) = &session {
-        gateway = gateway.with_proven(session.proven());
+    if let (Some(session), Some(engine)) = (&session, keys_engine) {
+        gateway = gateway.with_keys(session.proven(), engine);
     }
     let gateway = Arc::new(gateway);
     let fresh = Gauge::<i64>::default();

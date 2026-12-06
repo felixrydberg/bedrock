@@ -2,6 +2,7 @@
 
 pub mod actors;
 pub mod admin;
+pub mod auth;
 pub mod cdn;
 pub mod client;
 pub mod datasets;

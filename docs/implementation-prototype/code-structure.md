@@ -1,6 +1,7 @@
 bedrock/crates/
 ├── lib/                  # bedrock-lib: shared distributed core (library only)
 │   ├── admin             # shared metrics registry and administrative HTTP endpoint
+│   ├── auth              # API key format and `auth/keys` records, checked by cell Gateways (B-42)
 │   ├── membership        # shared half: the announced entry, the published namespace layout and the View
 │   ├── health
 │   ├── buckets
@@ -23,7 +24,7 @@ bedrock/crates/
 │   ├── placement         # assign, handoff and merges: the L2 directory's write side
 │   └── raft_runtime      # durable Raft ready processing and state-machine contract
 │
-├── quicksilver/          # bedrock-quicksilver: quicksilver dataset; Auth awaits Gateway
+├── quicksilver/          # bedrock-quicksilver: quicksilver dataset (auth lives on Gateways)
 │   ├── storage
 │   └── namespaces
 │
