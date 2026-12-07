@@ -263,6 +263,9 @@ impl ValueCache {
         // ponytail: scans of the whole cache, only for a namespace at its share or a full cache; a per-namespace index
         // if it shows.
         let mut victims: Vec<(Id, &'static str)> = Vec::new();
+        // Membership only; the victims vector determines eviction order.
+        #[allow(clippy::disallowed_types)]
+        let mut victim_ids = std::collections::HashSet::new();
         let (mut freed, mut freed_own) = (0, 0);
         let mut reject = None;
         if used(&state) + size > share {
@@ -285,6 +288,7 @@ impl ValueCache {
                 };
                 let bytes = Cached::bytes(key, &cached.value);
                 (freed, freed_own) = (freed + bytes, freed_own + bytes);
+                victim_ids.insert(key);
                 victims.push((key.clone(), reason));
             }
         }
@@ -293,7 +297,7 @@ impl ValueCache {
                 if state.total + size <= self.budget + freed {
                     break;
                 }
-                if victims.iter().any(|(victim, _)| victim == key) {
+                if victim_ids.contains(key) {
                     continue;
                 }
                 let reason = if cached.expires <= now {
@@ -305,6 +309,7 @@ impl ValueCache {
                     break;
                 };
                 freed += Cached::bytes(key, &cached.value);
+                victim_ids.insert(key);
                 victims.push((key.clone(), reason));
             }
         }
