@@ -143,9 +143,11 @@ pub fn pushed(dataset: &str) -> bool {
 /// Whether a member's stream of range `span` in every one of `namespaces` (with their source heads) finished any
 /// bootstrap and was acknowledged through the head seen once that held (#22 / B-21, `docs/spec/handoff.tla`, `ReadyFor`).
 /// A namespace whose head is unknown has nothing to catch up to yet, but fixes no target: one learned later must still
-/// be reached (#91 / B-43).
+/// be reached (#91 / B-43). A bootstrap awaiting confirmation fixes none either. Fixing a target discards the member's
+/// holdings report of the span, as one read before may rest on a copy behind that target.
 fn streamed(
     follows: &mut BTreeMap<StreamKey, Interest>,
+    reported: &mut BTreeMap<String, (u64, Vec<Held>)>,
     dataset: &str,
     namespaces: &[(String, Option<u64>)],
     span: (u64, u64),
@@ -154,14 +156,36 @@ fn streamed(
         follows
             .get_mut(&((dataset.to_owned(), namespace.clone()), Some(span)))
             .is_some_and(|interest| {
+                if interest.confirming {
+                    return false;
+                }
                 let target = match (interest.target, head) {
                     (Some(target), _) => target,
-                    (None, Some(head)) => *interest.target.insert(*head),
+                    (None, Some(head)) => {
+                        forget_report(reported, dataset, Some(span));
+                        *interest.target.insert(*head)
+                    }
                     (None, None) => 0,
                 };
-                !interest.confirming && interest.acked >= target
+                interest.acked >= target
             })
     })
+}
+
+/// Drops `dataset`'s holdings report of the spans overlapping `span` (all of them for `None`), so they wait for a
+/// report read after their streams caught up again (#91 / B-43).
+fn forget_report(
+    reported: &mut BTreeMap<String, (u64, Vec<Held>)>,
+    dataset: &str,
+    span: Option<(u64, u64)>,
+) {
+    if reports_holdings(dataset)
+        && let Some((_, held)) = reported.get_mut(dataset)
+    {
+        held.retain(|&(start, end, _)| {
+            span.is_some_and(|span| !ranges::overlaps((start, end), span))
+        });
+    }
 }
 
 /// Whether a follow, or a sibling's interest, selects a pushed namespace or hash range.
@@ -548,12 +572,14 @@ impl Hub {
         // member's copy caught up, and a copy still catching up, which names nothing it lacks, never counts (#91 / B-43,
         // `docs/spec/handoff.tla` with `Bytes`, bug `vacuous`).
         if let Some(heads) = &heads {
-            let (dataset, follows) = (&ack.dataset, &mut sub.follows);
+            let (dataset, follows, reported) = (&ack.dataset, &mut sub.follows, &mut sub.reported);
             let (ready, generations) = ack
                 .ready
                 .iter()
                 .zip(ack.generations.iter().chain(std::iter::repeat(&0)))
-                .filter(|(span, _)| streamed(follows, dataset, heads, (span.start, span.end)))
+                .filter(|(span, _)| {
+                    streamed(follows, reported, dataset, heads, (span.start, span.end))
+                })
                 .map(|(span, generation)| (*span, *generation))
                 .unzip();
             (ack.ready, ack.generations) = (ready, generations);
@@ -673,16 +699,17 @@ impl Hub {
                     .spans
                     .iter()
                     .map(|s| (s.start, s.end, 0))
+                    // Streams first: fixing a target there discards a report read before it.
                     .filter(|&(start, end, _)| {
-                        !reports_holdings(dataset)
-                            || reported.get(dataset).is_some_and(|(revision, held)| {
-                                *revision >= frame.revision
-                                    && held
-                                        .iter()
-                                        .any(|(s, e, _)| ranges::within((start, end), (*s, *e)))
-                            })
+                        streamed(follows, reported, dataset, namespaces, (start, end))
+                            && (!reports_holdings(dataset)
+                                || reported.get(dataset).is_some_and(|(revision, held)| {
+                                    *revision >= frame.revision
+                                        && held
+                                            .iter()
+                                            .any(|(s, e, _)| ranges::within((start, end), (*s, *e)))
+                                }))
                     })
-                    .filter(|&(start, end, _)| streamed(follows, dataset, namespaces, (start, end)))
                     .collect();
                 if !spans.is_empty() {
                     ready.insert((member.clone(), dataset.clone()), spans);
@@ -992,16 +1019,9 @@ impl Hub {
                         interest.confirming = confirming;
                         if confirming {
                             interest.target = None;
-                            // A report read before this bootstrap may miss what it brings: the span waits for a new
-                            // one, read once the stream caught up again (#91 / B-43).
+                            // A report read before this bootstrap may miss what it brings.
                             let ((dataset, _), span) = key;
-                            if reports_holdings(dataset)
-                                && let Some((_, held)) = sub.reported.get_mut(dataset)
-                            {
-                                held.retain(|&(start, end, _)| {
-                                    span.is_some_and(|span| !ranges::overlaps((start, end), span))
-                                });
-                            }
+                            forget_report(&mut sub.reported, dataset, *span);
                         }
                     }
                 }

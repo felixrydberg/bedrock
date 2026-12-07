@@ -1053,6 +1053,12 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
             .acked = acked
     };
     at(4);
+    assert_eq!(
+        hub.ready(),
+        expected,
+        "the report was read while the head was unknown"
+    );
+    hub.ranges_acked(1, held(3));
     assert_eq!(hub.ready(), both);
     // A bootstrap discards the report read before it: the span waits for one read after it caught up.
     let begin = pb::RelayFrame {
@@ -1064,6 +1070,9 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
         })),
     };
     assert!(hub.enqueue(1, begin, Some((&deployments, 9))).unwrap());
+    // While it awaits confirmation no target is fixed: the head seen once it is confirmed is the one to reach.
+    assert_eq!(hub.ready(), expected, "a bootstrap awaiting confirmation");
+    hub.observe_head(&deployments.0, 9);
     hub.0
         .subscribers
         .lock()
@@ -1075,6 +1084,10 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
         .unwrap()
         .confirming = false;
     assert_eq!(hub.ready(), expected, "the report predates the bootstrap");
+    hub.ranges_acked(1, held(3));
+    assert_eq!(hub.ready(), expected, "behind the head seen once confirmed");
+    at(9);
+    assert_eq!(hub.ready(), expected, "the report was read behind the head");
     hub.ranges_acked(1, held(3));
     assert_eq!(hub.ready(), both);
 }

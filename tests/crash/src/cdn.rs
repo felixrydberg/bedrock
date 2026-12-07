@@ -727,7 +727,10 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         ));
     }
     eventually(run, async || eu.ready(&d1, true).await).await?;
-    run.record(format!("{} replaced from a peer; d1 ready again", killed.name));
+    run.record(format!(
+        "{} replaced from a peer; d1 ready again",
+        killed.name
+    ));
     cluster.start(killed);
     back(run, killed).await?;
     // #91 / B-43: rebalancing gives the rejoined node ranges, and never leaves an artifact without an available copy.

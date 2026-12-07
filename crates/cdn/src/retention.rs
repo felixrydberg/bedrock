@@ -96,8 +96,10 @@ pub fn holders(
         .collect()
 }
 
-/// Retained artifacts S3 proved absent on this node's last try: they do not hold its ranges back (#91 / B-43).
-pub type Absent = Arc<Mutex<BTreeSet<Hash>>>;
+/// Retained artifacts S3 proved absent on this node's last try, each with the ref keys (physical) retaining it then:
+/// they do not hold its ranges back while those ref keys are unchanged (#91 / B-43). A new ref key, as a publish writes
+/// after its upload, makes the evidence stale until the next try.
+pub type Absent = Arc<Mutex<BTreeMap<Hash, BTreeSet<Vec<u8>>>>>;
 
 /// What this node holds of the `cdn` ranges pushed to it (#91 / B-43), for its relay session's acknowledgements: a range
 /// counts once every artifact a ref key in it retains is held, or proven absent from S3. The session counts only ranges
@@ -109,23 +111,31 @@ pub struct Holding {
 }
 
 impl Holding {
-    /// Whether every artifact retained in `[start, end)` is held or absent; `false` when either is unreadable.
-    fn holds(&self, held: &BTreeSet<Hash>, absent: &BTreeSet<Hash>, span: &Span) -> bool {
+    /// Whether every artifact retained in `[start, end)` is held, or absent with the ref keys it has now; `false` when
+    /// either is unreadable.
+    fn holds(
+        &self,
+        held: &BTreeSet<Hash>,
+        absent: &BTreeMap<Hash, BTreeSet<Vec<u8>>>,
+        span: &Span,
+    ) -> bool {
         let Ok(entries) = self.engine.scan(&l2_span(span.start, span.end)) else {
             return false;
         };
+        let mut missing: BTreeMap<Hash, BTreeSet<Vec<u8>>> = BTreeMap::new();
         for entry in entries {
             let Ok((physical, _)) = entry else {
                 return false;
             };
             if let Some(sha256) = l2_parts(&physical).and_then(|(_, key)| ref_hash(key))
                 && !held.contains(&sha256)
-                && !absent.contains(&sha256)
             {
-                return false;
+                missing.entry(sha256).or_default().insert(physical.to_vec());
             }
         }
-        true
+        missing
+            .iter()
+            .all(|(sha256, refs)| absent.get(sha256) == Some(refs))
     }
 }
 
@@ -181,6 +191,8 @@ fn failed(error: impl fmt::Display) -> Error {
 pub struct Sources {
     pub holders: Vec<Member>,
     pub ahead: Vec<Member>,
+    /// The ref keys (physical) retaining the artifact when planned, which S3's absence is recorded against.
+    pub refs: BTreeSet<Vec<u8>>,
 }
 
 /// This cell's members and the `cdn` placement directory, as the node's membership view has them.
@@ -217,23 +229,45 @@ impl Reconcile for Prewarm {
     // ponytail: scans every key this node holds each pass, and keeps every retained artifact until B-44 (#92) adds the
     // idle window and its read times. Track ref keys as they apply if scans grow slow.
     async fn desired(&self) -> Result<BTreeMap<Hash, Sources>, Error> {
-        // What the last pass fetched reaches the relays before this pass starts more.
-        // ponytail: one acknowledgement per pass (1 s) whether or not anything changed; report on change if that shows.
-        (self.report)();
         let (members, directory) = (self.placement)().map_err(Error::Failed)?;
-        let mut desired = BTreeMap::new();
+        let mut desired: BTreeMap<Hash, Sources> = BTreeMap::new();
+        let mut unowned = BTreeSet::new();
         for entry in self.engine.scan(&l2_span(0, 0)).map_err(failed)? {
             let (physical, _) = entry.map_err(failed)?;
             let Some(sha256) = l2_parts(&physical).and_then(|(_, key)| ref_hash(key)) else {
                 continue;
             };
-            if !desired.contains_key(&sha256)
-                && let Some(ahead) = sources(&directory, &members, &self.me, &sha256)
-            {
-                let holders = holders(&directory, &members, &self.me, &sha256);
-                desired.insert(sha256, Sources { holders, ahead });
+            if !desired.contains_key(&sha256) && !unowned.contains(&sha256) {
+                match sources(&directory, &members, &self.me, &sha256) {
+                    Some(ahead) => {
+                        let holders = holders(&directory, &members, &self.me, &sha256);
+                        let refs = BTreeSet::new();
+                        desired.insert(
+                            sha256,
+                            Sources {
+                                holders,
+                                ahead,
+                                refs,
+                            },
+                        );
+                    }
+                    None => {
+                        unowned.insert(sha256);
+                    }
+                }
+            }
+            if let Some(sources) = desired.get_mut(&sha256) {
+                sources.refs.insert(physical.to_vec());
             }
         }
+        // Evidence of an artifact no longer desired, or retained by other ref keys since, is dropped.
+        self.absent
+            .lock()
+            .unwrap()
+            .retain(|sha256, refs| desired.get(sha256).is_some_and(|s| s.refs == *refs));
+        // What the last pass fetched reaches the relays before this pass starts more.
+        // ponytail: one acknowledgement per pass (1 s) whether or not anything changed; report on change if that shows.
+        (self.report)();
         // An unavailable (quarantined) cache serves nothing, so it holds no replicas; `actual` reports the failure.
         let replicas = self.artifacts.inventory().map_or(0, |held| {
             desired.keys().filter(|hash| held.contains(hash)).count()
@@ -303,9 +337,15 @@ impl Reconcile for Prewarm {
                 Ok(())
             }
             // Publishing uploads before it writes ref keys (B-33), so this is retried rather than trusted; meanwhile it
-            // does not hold the range back.
+            // does not hold the range back. A holder that could not answer may still have it, so then it does
+            // (user decision 2026-12-04: absent skips, outage blocks).
             Ok(None) => {
-                self.absent.lock().unwrap().insert(*sha256);
+                let mut absent = self.absent.lock().unwrap();
+                if down.is_empty() && !timed_out {
+                    absent.insert(*sha256, sources.refs.clone());
+                } else {
+                    absent.remove(sha256);
+                }
                 Err(Error::Failed(format!(
                     "retained artifact {sha256} is not in S3"
                 )))

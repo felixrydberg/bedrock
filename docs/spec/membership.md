@@ -196,8 +196,10 @@ ref keys arrive, before it holds the bytes, and step 4 would then drop the leavi
 back to back or together (a drain of both owners), no owner holds the artifacts. So a `cdn` owner needs both: its
 streams done as in step 3, and its latest `RangesAck`, of the latest set, reporting the span held
 (`capabilities::reports_holdings`). The node reports a span held once every artifact a ref key in it retains is in its
-cache, or S3 proved it absent (user decision 2026-12-04: an orphan ref key does not hold a handoff back). A holder that
-fails for another reason is skipped for the owners ahead and S3, and does not block on its own. A holder or S3 that is
+cache, or S3 proved it absent (user decision 2026-12-04: an orphan ref key does not hold a handoff back). That proof
+holds only while the artifact's ref keys are the ones it was checked for, and only when every holder asked answered: a
+new ref key, as a publish writes after its upload, or a holder that failed, leaves the span unheld until a later pass.
+A holder that fails for another reason is skipped for the owners ahead and S3. A holder or S3 that is
 overloaded ends the repair pass, and an S3 error leaves the artifact missing: in either case the span stays unheld until a
 later pass fetches the artifact. A copy still catching up names no artifact it lacks, so it would look held: the holding relay
 keeps a reported span only if the member had acknowledged its streams through their target when the report arrived.
@@ -205,7 +207,9 @@ Acknowledgements and reports share the member's ordered stream, so such a report
 node acknowledges again after each prewarm pass (`Session::reporter`). Nothing is stored and there are no generations:
 each report is read afresh from the ref keys and the cache, and a revoked span has no stream, so it never counts. A
 bootstrap of a span's stream discards the member's report of it, so only a report read after the bootstrap caught up
-counts again, and a namespace whose source head the relay does not know yet fixes no catch-up target.
+counts again. A namespace whose source head the relay does not know yet, or whose bootstrap awaits confirmation, fixes no
+catch-up target; when one is fixed, the member's report of the span is discarded as well, since it may rest on a copy
+behind that target. A report read while the head was unknown counts only until the head becomes known.
 
 `handoff.tla` models this with `Bytes = TRUE` (`handoff-cdn.cfg`). `copy` is the streamed data as in step 3, `bytes`
 whether the node holds every artifact its copy names that S3 has (`Fetch`, which needs the copy), and `rep` its latest

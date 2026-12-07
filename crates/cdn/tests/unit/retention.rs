@@ -235,7 +235,33 @@ async fn a_range_is_held_once_its_retained_artifacts_are_cached_or_absent() {
     assert_eq!(held(&[own, high]), [], "neither is cached");
     artifacts.fill(&cached, bytes).await;
     assert_eq!(held(&[own, high]), [(own, 7)], "generations pass through");
-    holding.absent.lock().unwrap().insert(missing);
+    // S3's absence counts only against the ref keys it was checked for (#91 / B-43).
+    let physical = |deployment| {
+        let key = ref_key(&missing, deployment).unwrap();
+        l2_key(hash_of("cdn", "deployments", &key), "deployments", &key)
+    };
+    holding
+        .absent
+        .lock()
+        .unwrap()
+        .insert(missing, BTreeSet::from([physical("d1")]));
+    assert_eq!(held(&[own, high]), [(own, 7), (high, 8)]);
+    apply(
+        &engine,
+        "deployments",
+        &ref_key(&missing, "d2").unwrap(),
+        Some(b"".as_slice()),
+    );
+    assert_eq!(
+        held(&[own, high]),
+        [(own, 7)],
+        "a new ref key, as a publish writes after its upload, makes the evidence stale"
+    );
+    holding
+        .absent
+        .lock()
+        .unwrap()
+        .insert(missing, BTreeSet::from([physical("d1"), physical("d2")]));
     assert_eq!(held(&[own, high]), [(own, 7), (high, 8)]);
     assert_eq!(
         holding.held("cdn", &[Span { start: 1, end: 2 }], &[]),
