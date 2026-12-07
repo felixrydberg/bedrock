@@ -452,6 +452,73 @@ async fn filesystem_errors_are_not_swallowed() {
     ));
 }
 
+/// Write errors leave inventory and usage matching the surviving destination, even if temporary cleanup fails.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // the test obstructs writes through the adapter's files and permissions
+async fn failed_filesystem_writes_account_for_the_surviving_destination() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for existing in [false, true] {
+        for after_rename in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let hash = Hash::of(b"artifact");
+            let cache = Filesystem::open(dir.path(), 16).unwrap();
+            let files = dir.path().join("files");
+            let file = files.join(hash.to_string());
+            if existing {
+                cache
+                    .put(&hash, body(Bytes::from_static(b"artifact")))
+                    .await
+                    .unwrap();
+                std::fs::write(&file, b"old").unwrap();
+            }
+            let tmp = dir.path().join("tmp").join(hash.to_string());
+            let permissions = std::fs::metadata(&files).unwrap().permissions();
+            if after_rename {
+                // Rename needs write/execute permission; opening the directory to sync needs read permission.
+                std::fs::set_permissions(&files, std::fs::Permissions::from_mode(0o300)).unwrap();
+            } else {
+                // Both creating the temporary file and removing it during cleanup fail.
+                std::fs::create_dir(&tmp).unwrap();
+            }
+
+            let result = cache
+                .put(&hash, body(Bytes::from_static(b"artifact")))
+                .await;
+            std::fs::set_permissions(&files, permissions).unwrap();
+            assert!(matches!(result, Err(StorageError::IoError(_))));
+            let expected: Option<&[u8]> = if after_rename {
+                Some(b"artifact")
+            } else if existing {
+                Some(b"old")
+            } else {
+                None
+            };
+            assert_eq!(cache.contains(&hash).await.unwrap(), expected.is_some());
+            assert_eq!(
+                cache.inventory().unwrap(),
+                expected
+                    .map(|bytes| vec![(hash, bytes.len() as u64)])
+                    .unwrap_or_default()
+            );
+            assert_eq!(
+                cache.usage().unwrap(),
+                expected.map_or(0, |b| b.len() as u64)
+            );
+            let actual = match cache.get(&hash).await.unwrap() {
+                Some(body) => Some(collect(body).await.unwrap()),
+                None => None,
+            };
+            assert_eq!(actual.as_deref(), expected);
+            assert_eq!(tmp.is_dir(), !after_rename);
+            cache.delete(&hash).await.unwrap();
+            assert_eq!(cache.inventory().unwrap(), vec![]);
+            assert_eq!(cache.usage().unwrap(), 0);
+        }
+    }
+}
+
 /// A file removed outside the cache reads as a miss and is no longer listed.
 #[tokio::test]
 #[allow(clippy::disallowed_methods)] // the test removes an artifact file

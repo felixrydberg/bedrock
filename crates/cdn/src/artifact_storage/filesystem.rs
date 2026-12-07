@@ -165,6 +165,12 @@ impl CacheStorage for Filesystem {
         if let Err(e) = self.write(hash, &bytes) {
             // Best effort: the next open clears `tmp/` anyway.
             let _ = remove(&self.tmp.join(hash.to_string()));
+            // A failed replacement can leave the old file; a failed directory sync leaves the new one.
+            match fs::metadata(self.files.join(hash.to_string())) {
+                Ok(metadata) => held.insert(*hash, metadata.len()),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(failed(Some(hash), e)),
+            }
             return Err(failed(Some(hash), e));
         }
         held.insert(*hash, size);
