@@ -34,6 +34,7 @@ use crate::storage::{StorageError, StorageResult};
 use leader::Leader;
 use types::{unavailable, validate};
 
+pub use super::quorum::{MemberCommand, MemberError};
 pub use leadership::RaftService;
 pub(crate) use types::encoded_change_len;
 pub use types::{
@@ -45,7 +46,6 @@ pub struct Writer {
     clock: fn() -> u64,
     persistence: Persistence,
     settings: Settings,
-    writes: Vec<String>,
     input: mpsc::Sender<Input<Command>>,
     store: Store<quorum::Log>,
     status: Arc<RwLock<quorum::Leadership>>,
@@ -70,6 +70,7 @@ impl Writer {
             id: 1,
             voters: vec!["local".into()],
             writes: Vec::new(),
+            domain: String::new(),
             engine: Arc::new(crate::storage::memory::MemoryEngine::new("raft")),
             peers: None,
             bootstrap: false,
@@ -90,9 +91,6 @@ impl Writer {
             .settings
             .validate()
             .map_err(|detail| unavailable(&detail))?;
-        if group.id == 0 || group.id as usize > group.voters.len() {
-            return Err(unavailable("this voter is not in the configured voters"));
-        }
         let mut base = (0, 0);
         if quorum::fresh(&*group.engine).map_err(|detail| unavailable(&detail))? {
             let factory = persistence.factory.as_ref();
@@ -112,16 +110,28 @@ impl Writer {
                 }
             }
         }
-        let saved = quorum::open(&*group.engine, &group.voters, base, group.bootstrap)
-            .map_err(|detail| unavailable(&detail))?;
+        let (id, saved) = quorum::open(
+            &*group.engine,
+            &group.voters,
+            &group.writes,
+            group.id,
+            base,
+            group.bootstrap,
+        )
+        .map_err(|detail| unavailable(&detail))?;
         let truncated = saved.disk.position().0;
         let admitted = group.settings.max_tail_entries;
         let (events, receiver) = mpsc::unbounded_channel();
         let status = Arc::new(RwLock::new(quorum::Leadership::default()));
-        let single = group.voters.len() == 1;
+        let single = !quorum::grouped(&saved);
+        let local = quorum::Local {
+            id,
+            voters: group.voters.clone(),
+            domain: group.domain.clone(),
+            min_voters: group.settings.min_voters.min(group.voters.len()),
+        };
         let (store, input, raft) = quorum::start(
-            group.id,
-            group.voters.clone(),
+            local,
             saved,
             group.engine.clone(),
             group.peers.clone(),
@@ -138,10 +148,11 @@ impl Writer {
             )),
             persistence,
             settings: group.settings,
-            writes: group.writes,
             service: quorum::Service {
-                id: group.id,
+                id,
                 voters: group.voters,
+                domain: group.domain,
+                store: store.clone(),
                 input: input.clone(),
             },
             input,
@@ -200,7 +211,32 @@ impl Writer {
     /// Where the current leader takes writes, if known.
     pub fn leader(&self) -> Option<String> {
         let leader = self.status.read().unwrap().leader;
-        self.writes.get(leader.checked_sub(1)? as usize).cloned()
+        let saved = self.store.0.read().unwrap();
+        let write = &saved.disk.membership.members.get(&leader)?.write;
+        (!write.is_empty()).then(|| write.clone())
+    }
+
+    /// The group's members as this node last applied them (#108 / B-67).
+    pub fn members(&self) -> Vec<pb::RaftMember> {
+        let saved = self.store.0.read().unwrap();
+        saved.disk.membership.members.values().cloned().collect()
+    }
+
+    /// Runs an operator's membership command on the leader and answers the members once it applied.
+    pub async fn member(&self, command: MemberCommand) -> Result<Vec<pb::RaftMember>, MemberError> {
+        let (reply, answer) = oneshot::channel();
+        self.input
+            .send(Input::Command(Command::Member(command, reply)))
+            .await
+            .map_err(|_| MemberError::Unavailable("write log stopped".into()))?;
+        answer
+            .await
+            .unwrap_or_else(|_| Err(MemberError::Unavailable("write log stopped".into())))
+    }
+
+    /// The group has had another member, so another leader may exist or have existed.
+    fn grouped(&self) -> bool {
+        quorum::grouped(&self.store.0.read().unwrap())
     }
 
     pub fn positions(&self) -> Positions {

@@ -1,18 +1,27 @@
-//! The write API's Raft group (#75 / B-09b, `docs/spec/raft_writer.tla`): fixed voters, a local fsynced log, and a
-//! single leader. This layer only orders and fsyncs log entries; the leader's [`super::writer`] applies them, assigning
-//! namespace revisions, and persists them through B-11. Followers keep the log and apply nothing: a new leader rebuilds
-//! from the namespace databases and replays the log after the truncation cutoff.
+//! The write API's Raft group (#75 / B-09b, `docs/spec/raft_writer.tla`): a local fsynced log and a single leader. This
+//! layer only orders and fsyncs log entries; the leader's [`super::writer`] applies them, assigning namespace
+//! revisions, and persists them through B-11. Followers keep the log and apply nothing: a new leader rebuilds from the
+//! namespace databases and replays the log after the truncation cutoff.
 //!
-//! The local log is one engine: the hard state, the latest truncation record (as the Raft snapshot) and one key per
-//! entry. Only changed entries are rewritten.
+//! Voters change only by an operator's command (#108 / B-67, `docs/spec/raft_members.tla`): a new node joins as a
+//! learner, is promoted once caught up, and a voter is removed only past the safety checks in [`Actor::member`].
+//! Nothing here changes members because a node is unreachable. Each change is one Raft configuration change, and
+//! raft-rs's pending-configuration rule keeps at most one uncommitted. Member IDs are never reused.
+//!
+//! The local log is one engine: the identity (the founding voters), this node's member ID, the hard state, the latest
+//! truncation record with the membership (as the Raft snapshot) and one key per entry. Only changed entries are
+//! rewritten.
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use prost::Message as _;
 use protobuf::Message as _;
-use raft::eraftpb::{ConfState, Entry, EntryType, HardState, Message, MessageType, Snapshot};
+use raft::eraftpb::{
+    ConfChange, ConfChangeType, ConfState, Entry, EntryType, HardState, Message, MessageType,
+    Snapshot,
+};
 use raft::{RawNode, StateRole};
 use tokio::sync::{mpsc, oneshot};
 use tonic::{Request, Response, Status};
@@ -24,14 +33,19 @@ use crate::storage::{KeyRange, StorageEngine, WriteBatch};
 use crate::transport::{Caller, Class, Peers};
 
 const IDENTITY: &[u8] = b"raft/identity";
+/// This node's member ID.
+const SELF: &[u8] = b"raft/self";
 const HARD: &[u8] = b"raft/hard";
 const SNAPSHOT: &[u8] = b"raft/snapshot";
 const ENTRY: &[u8] = b"raft/e/";
 /// The largest Raft packet: a bulk of up to `MAX_BULK_BYTES` plus framing, with room for a batch of small entries.
 pub const MAX_PACKET: usize = 16 * 1024 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(3);
-/// One Raft tick. Elections take 10 to 20 ticks, depending on the voter ID.
+/// One Raft tick. Elections take 13 to 34 ticks, depending on the member ID.
 pub const TICK: Duration = Duration::from_millis(100);
+/// A peer that answered none of the leader's packets for this long counts as unreachable for a removal. Heartbeats go
+/// out every two ticks.
+const REACHABLE: Duration = Duration::from_secs(2);
 
 fn entry_key(index: u64) -> Vec<u8> {
     [ENTRY, &index.to_be_bytes()].concat()
@@ -39,6 +53,8 @@ fn entry_key(index: u64) -> Vec<u8> {
 
 /// The answer to a write, sent once the leader has applied it.
 pub(crate) type Reply = oneshot::Sender<Result<u64, CommitError>>;
+/// The answer to a membership command: the members once the change applied.
+pub(crate) type MemberReply = oneshot::Sender<Result<Vec<pb::RaftMember>, MemberError>>;
 
 /// What the applier hears from the Raft layer, in log order.
 pub(crate) enum Event {
@@ -52,7 +68,43 @@ pub(crate) enum Event {
 pub(crate) enum Command {
     Write(pb::Proposal, Reply),
     Truncate(pb::Truncation),
+    Member(MemberCommand, MemberReply),
 }
+
+/// An operator's membership command (#108 / B-67). Each is idempotent: repeating one that already took effect answers
+/// the current members, so a retry after a leader change settles on one membership.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MemberCommand {
+    /// Add the node at `address` (its replication address) as a learner; `write` is its write endpoint for leader hints.
+    Add { address: String, write: String },
+    /// Make learner `id` a voter, once it holds the committed log.
+    Promote(u64),
+    /// Mark voter `id` as drained, so it may be removed while reachable.
+    Drain(u64),
+    /// Remove member `id`. `force` skips the reachability and failure-domain checks, never the minimum.
+    Remove { id: u64, force: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MemberError {
+    /// This node does not lead; retry on the leader.
+    NotLeader,
+    /// A safety check refused the command; it changes nothing.
+    Refused(String),
+    /// Retry later: an earlier change is still pending, or leadership is moving.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for MemberError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotLeader => f.write_str("this write API voter is not the leader"),
+            Self::Refused(reason) => write!(f, "membership change refused: {reason}"),
+            Self::Unavailable(detail) => write!(f, "membership change unavailable: {detail}"),
+        }
+    }
+}
+impl std::error::Error for MemberError {}
 
 /// Who leads in which term, for leader hints and the writer's own leadership check. 0 is no known leader.
 #[derive(Clone, Copy, Default)]
@@ -61,30 +113,121 @@ pub(crate) struct Leadership {
     pub(crate) term: u64,
 }
 
-/// The durable Raft state machine: only log bookkeeping and the latest truncation record.
+/// The group's members by ID as of the applied position, and the next unused ID.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Membership {
+    pub(crate) members: BTreeMap<u64, pb::RaftMember>,
+    pub(crate) next_id: u64,
+}
+
+impl Membership {
+    /// The founding voters take IDs 1 to n in order.
+    fn founding(voters: &[String], writes: &[String]) -> Self {
+        let members = voters
+            .iter()
+            .enumerate()
+            .map(|(i, address)| {
+                let id = i as u64 + 1;
+                let member = pb::RaftMember {
+                    id,
+                    address: address.clone(),
+                    write: writes.get(i).cloned().unwrap_or_default(),
+                    voter: true,
+                    drained: false,
+                };
+                (id, member)
+            })
+            .collect();
+        Self {
+            members,
+            next_id: voters.len() as u64 + 1,
+        }
+    }
+
+    fn of(cut: &pb::Truncation) -> Self {
+        Self {
+            members: cut.members.iter().map(|m| (m.id, m.clone())).collect(),
+            next_id: cut.next_id,
+        }
+    }
+
+    fn conf(&self) -> ConfState {
+        let mut state = ConfState::default();
+        for member in self.members.values() {
+            if member.voter {
+                state.voters.push(member.id);
+            } else {
+                state.learners.push(member.id);
+            }
+        }
+        state
+    }
+
+    pub(crate) fn voters(&self) -> impl Iterator<Item = &pb::RaftMember> {
+        self.members.values().filter(|member| member.voter)
+    }
+
+    /// Applies a configuration change unless the membership already reflects it, which a snapshot taken after it does:
+    /// each ID only ever goes from learner to voter to removed. Returns whether it changed anything.
+    fn change(&mut self, change: &ConfChange, context: &[u8]) -> Result<bool, String> {
+        let id = change.node_id;
+        match change.get_change_type() {
+            ConfChangeType::AddLearnerNode => {
+                if id < self.next_id {
+                    return Ok(false);
+                }
+                let member = pb::RaftMember::decode(context).map_err(|e| e.to_string())?;
+                if id != self.next_id || member.id != id || member.voter || member.drained {
+                    return Err("an added member's ID is out of order".into());
+                }
+                self.members.insert(id, member);
+                self.next_id += 1;
+                Ok(true)
+            }
+            ConfChangeType::AddNode => match self.members.get_mut(&id) {
+                Some(member) if !member.voter => {
+                    member.voter = true;
+                    Ok(true)
+                }
+                Some(_) => Ok(false),
+                None if id < self.next_id => Ok(false),
+                None => Err("promotion of a member never added".into()),
+            },
+            ConfChangeType::RemoveNode => Ok(self.members.remove(&id).is_some()),
+        }
+    }
+}
+
+/// An applied entry, with the configuration change Raft must apply too, if it changed the members.
+pub(crate) struct Applied {
+    pub(crate) entry: Entry,
+    conf: Option<ConfChange>,
+}
+
+/// The durable Raft state machine: log bookkeeping, the membership, and the latest truncation record.
 #[derive(Clone, Debug)]
 pub(crate) struct Log {
-    voters: u64,
+    pub(crate) membership: Membership,
     applied: (u64, u64),
     truncated: (u64, u64),
-    /// The latest committed truncation record, which is also the Raft snapshot.
+    /// The latest committed truncation record, which is also the Raft snapshot with the membership.
     pub(crate) cut: Option<pb::Truncation>,
     /// The `(index, term)` of every entry on disk, so a persist rewrites only what changed.
     written: Vec<(u64, u64)>,
-    written_snapshot: (u64, u64),
-}
-
-fn conf(voters: u64) -> ConfState {
-    let mut state = ConfState::default();
-    state.set_voters((1..=voters).collect());
-    state
+    /// The snapshot on disk: its point and configuration.
+    written_snapshot: (u64, u64, ConfState),
 }
 
 impl Machine for Log {
-    type Applied = Entry;
+    type Applied = Applied;
 
     fn conf(&self) -> ConfState {
-        conf(self.voters)
+        self.membership.conf()
+    }
+
+    /// IDs are assigned by the log, so a vote for a member promoted after the last applied entry is plausible.
+    fn valid_vote(&self, _id: u64) -> bool {
+        true
     }
 
     fn position(&self) -> (u64, u64) {
@@ -109,7 +252,7 @@ impl Machine for Log {
         self.cut.as_ref().map(|cut| cut.index)
     }
 
-    /// A lagging follower installs the truncation record: it keeps no namespace state to restore.
+    /// A lagging member installs the truncation record and its membership: it keeps no namespace state to restore.
     fn restore(&mut self, snapshot: &Snapshot) -> Result<(), String> {
         let cut = pb::Truncation::decode(snapshot.data.as_ref()).map_err(|e| e.to_string())?;
         let meta = snapshot.get_metadata();
@@ -119,44 +262,76 @@ impl Machine for Log {
         if (meta.index, meta.term) > self.applied {
             self.applied = (meta.index, meta.term);
         }
+        self.membership = Membership::of(&cut);
         self.cut = Some(cut);
         Ok(())
     }
 
-    fn apply(&mut self, entry: &Entry, results: &mut Vec<Entry>) -> Result<(), String> {
+    fn apply(&mut self, entry: &Entry, results: &mut Vec<Applied>) -> Result<(), String> {
         if entry.index <= self.applied.0 {
             return Ok(());
         }
-        if entry.index != self.applied.0 + 1 || entry.get_entry_type() != EntryType::EntryNormal {
+        if entry.index != self.applied.0 + 1 {
             return Err("invalid committed write log entry".into());
         }
-        if !entry.data.is_empty() {
-            let decoded = pb::LogEntry::decode(entry.data.as_ref()).map_err(|e| e.to_string())?;
-            match decoded.kind {
-                Some(pb::log_entry::Kind::Write(_)) => {}
-                Some(pb::log_entry::Kind::Truncation(cut)) => {
-                    let current = self.cut.as_ref().map_or(0, |cut| cut.index);
-                    if cut.index >= entry.index {
-                        return Err("truncation record past its own entry".into());
-                    }
-                    // A stale record is ignored: a newer one already covers it.
-                    if cut.index > current {
-                        self.cut = Some(cut);
-                    }
+        let mut conf = None;
+        match entry.get_entry_type() {
+            EntryType::EntryConfChange => {
+                let change =
+                    ConfChange::parse_from_bytes(&entry.data).map_err(|e| e.to_string())?;
+                if self.membership.change(&change, &entry.context)? {
+                    conf = Some(change);
                 }
-                None => return Err("write log entry has no kind".into()),
+            }
+            EntryType::EntryNormal if entry.data.is_empty() => {}
+            EntryType::EntryNormal => {
+                let decoded =
+                    pb::LogEntry::decode(entry.data.as_ref()).map_err(|e| e.to_string())?;
+                match decoded.kind {
+                    Some(pb::log_entry::Kind::Write(_)) => {}
+                    Some(pb::log_entry::Kind::Truncation(cut)) => {
+                        let current = self.cut.as_ref().map_or(0, |cut| cut.index);
+                        if cut.index >= entry.index {
+                            return Err("truncation record past its own entry".into());
+                        }
+                        // A stale record is ignored: a newer one already covers it.
+                        if cut.index > current {
+                            self.cut = Some(cut);
+                        }
+                    }
+                    Some(pb::log_entry::Kind::Drain(id)) => {
+                        if let Some(member) = self.membership.members.get_mut(&id) {
+                            member.drained |= member.voter;
+                        }
+                    }
+                    None => return Err("write log entry has no kind".into()),
+                }
+            }
+            EntryType::EntryConfChangeV2 => {
+                return Err("joint configuration changes are not used".into());
             }
         }
-        results.push(entry.clone());
+        results.push(Applied {
+            entry: entry.clone(),
+            conf,
+        });
         self.applied = (entry.index, entry.term);
         Ok(())
     }
 
+    /// The truncation record with the current membership: a member replaying the log after it skips what it reflects.
     fn snapshot(&self) -> Result<Vec<u8>, String> {
         Ok(self
             .cut
             .as_ref()
-            .map(|cut| cut.encode_to_vec())
+            .map(|cut| {
+                pb::Truncation {
+                    members: self.membership.members.values().cloned().collect(),
+                    next_id: self.membership.next_id,
+                    ..cut.clone()
+                }
+                .encode_to_vec()
+            })
             .unwrap_or_default())
     }
 
@@ -170,7 +345,8 @@ impl Machine for Log {
         let mut batch = WriteBatch::default();
         batch.put(HARD, hard.write_to_bytes().map_err(|e| e.to_string())?);
         let meta = snapshot.get_metadata();
-        if (meta.index, meta.term) != self.written_snapshot {
+        let point = (meta.index, meta.term, meta.get_conf_state().clone());
+        if point != self.written_snapshot {
             batch.put(
                 SNAPSHOT,
                 snapshot.write_to_bytes().map_err(|e| e.to_string())?,
@@ -202,29 +378,67 @@ impl Machine for Log {
         }
         engine.write(batch).map_err(|e| e.to_string())?;
         self.written = entries.iter().map(|e| (e.index, e.term)).collect();
-        self.written_snapshot = (meta.index, meta.term);
+        self.written_snapshot = point;
         Ok(())
     }
 }
 
 /// Whether `engine` holds no log yet.
-pub(crate) fn fresh(engine: &dyn StorageEngine) -> Result<bool, String> {
+pub fn fresh(engine: &dyn StorageEngine) -> Result<bool, String> {
     Ok(engine.get(IDENTITY).map_err(|e| e.to_string())?.is_none())
 }
 
-/// Opens the local log, or creates it for `voters` on an empty engine. A log made for other voters is refused.
+fn create(
+    engine: &dyn StorageEngine,
+    voters: &[String],
+    id: u64,
+    hard: &HardState,
+    snapshot: &Snapshot,
+) -> Result<(), String> {
+    let mut batch = WriteBatch::default();
+    batch.put(IDENTITY, voters.join("\n").into_bytes());
+    batch.put(SELF, id.to_be_bytes().to_vec());
+    batch.put(HARD, hard.write_to_bytes().map_err(|e| e.to_string())?);
+    batch.put(
+        SNAPSHOT,
+        snapshot.write_to_bytes().map_err(|e| e.to_string())?,
+    );
+    engine.write(batch).map_err(|e| e.to_string())
+}
+
+/// Creates the empty log of a node joining the group founded by `voters` as member `id`, which the leader assigned when
+/// the operator added it. It holds no entries and votes in nothing until the leader sends it the log or a snapshot.
+pub(crate) fn join(engine: &dyn StorageEngine, voters: &[String], id: u64) -> Result<(), String> {
+    engine.health().map_err(|e| e.to_string())?;
+    if !fresh(engine)? {
+        return Err("the write log already exists".into());
+    }
+    if id <= voters.len() as u64 {
+        return Err("a joining node cannot take a founding voter's ID".into());
+    }
+    let mut snapshot = Snapshot::default();
+    snapshot
+        .mut_metadata()
+        .set_conf_state(Membership::founding(voters, &[]).conf());
+    create(engine, voters, id, &HardState::default(), &snapshot)
+}
+
+/// Opens the local log, or creates it as founding voter `id` (1-based) of `voters` on an empty engine. A log made for
+/// another group is refused. Returns this node's member ID with the log.
 ///
 /// A new log starts after `base`, the highest Raft position any namespace database represents: those databases came
 /// from an earlier log, and their state is the new log's starting point, as if truncated there.
 pub(crate) fn open(
     engine: &dyn StorageEngine,
     voters: &[String],
+    writes: &[String],
+    id: u64,
     base: (u64, u64),
     bootstrap: bool,
-) -> Result<Saved<Log>, String> {
+) -> Result<(u64, Saved<Log>), String> {
     engine.health().map_err(|e| e.to_string())?;
     let identity = voters.join("\n").into_bytes();
-    let count = voters.len() as u64;
+    let founding = Membership::founding(voters, writes);
     let Some(stored) = engine.get(IDENTITY).map_err(|e| e.to_string())? else {
         if engine
             .scan(&KeyRange::prefix(b"raft/".to_vec()))
@@ -234,21 +448,28 @@ pub(crate) fn open(
         {
             return Err("write log has entries without its identity record".into());
         }
+        if id == 0 || id > voters.len() as u64 {
+            return Err(
+                "this node is not a founding voter and has not joined: start it with raft.join and add it (B-67)"
+                    .into(),
+            );
+        }
         if voters.len() > 1 && !bootstrap {
             return Err(
                 "the write log is empty: a voter of a group only creates one on the group's first start \
-                 (raft.bootstrap); a replaced disk needs a membership change (B-67)"
+                 (raft.bootstrap); a replaced disk rejoins as a new member with raft.join (B-67)"
                     .into(),
             );
         }
         let mut snapshot = Snapshot::default();
-        snapshot.mut_metadata().set_conf_state(conf(count));
+        snapshot.mut_metadata().set_conf_state(founding.conf());
         let mut hard = HardState::default();
         let cut = (base.0 > 0).then(|| pb::Truncation {
             index: base.0,
             term: base.1,
-            voters: voters.to_vec(),
             checkpoints: Vec::new(),
+            members: founding.members.values().cloned().collect(),
+            next_id: founding.next_id,
         });
         if let Some(cut) = &cut {
             snapshot.mut_metadata().index = cut.index;
@@ -257,48 +478,52 @@ pub(crate) fn open(
             hard.term = cut.term;
             hard.commit = cut.index;
         }
-        let mut batch = WriteBatch::default();
-        batch.put(IDENTITY, identity);
-        batch.put(HARD, hard.write_to_bytes().map_err(|e| e.to_string())?);
-        batch.put(
-            SNAPSHOT,
-            snapshot.write_to_bytes().map_err(|e| e.to_string())?,
-        );
-        engine.write(batch).map_err(|e| e.to_string())?;
-        return Ok(Saved {
-            disk: Log {
-                voters: count,
-                applied: base,
-                truncated: base,
-                cut,
-                written: Vec::new(),
-                written_snapshot: base,
+        create(engine, voters, id, &hard, &snapshot)?;
+        let written_snapshot = (base.0, base.1, founding.conf());
+        return Ok((
+            id,
+            Saved {
+                disk: Log {
+                    membership: founding,
+                    applied: base,
+                    truncated: base,
+                    cut,
+                    written: Vec::new(),
+                    written_snapshot,
+                },
+                hard,
+                entries: Vec::new(),
+                snapshot,
             },
-            hard,
-            entries: Vec::new(),
-            snapshot,
-        });
+        ));
     };
     if stored != identity {
         return Err("write log belongs to another voter configuration".into());
     }
+    let id = match engine.get(SELF).map_err(|e| e.to_string())? {
+        Some(bytes) => u64::from_be_bytes(
+            bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| "write log member ID is corrupt")?,
+        ),
+        None => return Err("write log has its identity but no member ID".into()),
+    };
     let hard = match engine.get(HARD).map_err(|e| e.to_string())? {
         Some(bytes) => HardState::parse_from_bytes(&bytes).map_err(|e| e.to_string())?,
         None => return Err("write log has its identity but no hard state".into()),
     };
     let snapshot = match engine.get(SNAPSHOT).map_err(|e| e.to_string())? {
         Some(bytes) => Snapshot::parse_from_bytes(&bytes).map_err(|e| e.to_string())?,
-        None => {
-            let mut snapshot = Snapshot::default();
-            snapshot.mut_metadata().set_conf_state(conf(count));
-            snapshot
-        }
+        None => return Err("write log has its identity but no snapshot".into()),
     };
     let cut = if snapshot.get_metadata().index == 0 {
         None
     } else {
         Some(pb::Truncation::decode(snapshot.data.as_ref()).map_err(|e| e.to_string())?)
     };
+    // Without a record the log starts at the founding voters; a record carries the membership it was saved with.
+    let membership = cut.as_ref().map_or(founding, Membership::of);
     let point = cut.as_ref().map_or((0, 0), |cut| (cut.index, cut.term));
     let mut entries = Vec::new();
     let mut written = Vec::new();
@@ -318,14 +543,15 @@ pub(crate) fn open(
             entries.push(entry);
         }
     }
+    let meta = snapshot.get_metadata();
     let saved = Saved {
         disk: Log {
-            voters: count,
+            membership,
             // Nothing is applied after a restart: the leader rebuilds from the cutoff.
             applied: point,
             truncated: point,
             written,
-            written_snapshot: (snapshot.get_metadata().index, snapshot.get_metadata().term),
+            written_snapshot: (meta.index, meta.term, meta.get_conf_state().clone()),
             cut,
         },
         hard,
@@ -333,8 +559,20 @@ pub(crate) fn open(
         snapshot,
     };
     saved.validate_raft()?;
-    Ok(saved)
+    Ok((id, saved))
 }
+
+/// Whether the group has ever had a member besides one founding voter, so another leader may exist or have existed.
+pub(crate) fn grouped(saved: &Saved<Log>) -> bool {
+    saved.disk.membership.next_id > 2
+        || saved
+            .entries
+            .iter()
+            .any(|entry| entry.get_entry_type() == EntryType::EntryConfChange)
+}
+
+/// What the leader last heard from each peer: when it answered a packet and its failure domain.
+pub(crate) type Heard = Arc<Mutex<BTreeMap<u64, (tokio::time::Instant, String)>>>;
 
 /// The running actor: its log, its input queue and its task.
 pub(crate) type Started = (
@@ -343,11 +581,18 @@ pub(crate) type Started = (
     tokio::task::JoinHandle<()>,
 );
 
-/// Starts the Raft actor for voter `id` (1-based) of `voters`, sending what commits to `events`.
-#[allow(clippy::too_many_arguments)]
+/// What a member needs besides its log: who founded the group, where it is, and the removal minimum.
+pub(crate) struct Local {
+    pub(crate) id: u64,
+    /// The founding voters, the group's identity on every packet.
+    pub(crate) voters: Vec<String>,
+    pub(crate) domain: String,
+    pub(crate) min_voters: usize,
+}
+
+/// Starts the Raft actor for member `local.id`, sending what commits to `events`.
 pub(crate) fn start(
-    id: u64,
-    voters: Vec<String>,
+    local: Local,
     saved: Saved<Log>,
     engine: Arc<dyn StorageEngine>,
     peers: Option<Arc<Peers>>,
@@ -355,10 +600,13 @@ pub(crate) fn start(
     events: mpsc::UnboundedSender<Event>,
     status: Arc<RwLock<Leadership>>,
 ) -> Result<Started, String> {
+    let id = local.id;
     let applied = saved.disk.position().0;
+    let alone = saved.disk.conf().voters == [id];
     let store = Store(Arc::new(RwLock::new(saved)));
-    // A singleton election range removes raft-rs's unseeded random timeout choice.
-    let election = 10 + id as usize * 3;
+    // A singleton election range removes raft-rs's unseeded random timeout choice. Member IDs grow without bound, so
+    // the spread wraps.
+    let election = 13 + ((id - 1) % 8) as usize * 3;
     let config = raft::Config {
         id,
         election_tick: 10,
@@ -376,37 +624,30 @@ pub(crate) fn start(
     };
     let logger = slog::Logger::root(slog::Discard, slog::o!());
     let mut raw = RawNode::new(&config, store.clone(), &logger).map_err(|e| e.to_string())?;
-    if voters.len() == 1 {
+    if alone {
         // Alone, there is nobody to wait for.
         raw.campaign().map_err(|e| e.to_string())?;
     }
     let (input, receiver) = mpsc::channel(1024);
-    let outbound = match peers {
-        Some(peers) => {
-            let voters = voters.clone();
-            runtime::Outbound::start(
-                (1..=voters.len() as u64).filter(|to| *to != id),
-                input.clone(),
-                move |to, message| {
-                    let (peers, voters) = (peers.clone(), voters.clone());
-                    async move { send(&peers, &voters, to, message).await.is_ok() }
-                },
-            )
-        }
-        None => runtime::Outbound::default(),
-    };
     let mut actor = Actor {
         raw,
         store: store.clone(),
         engine,
-        outbound,
+        peers,
+        input: input.clone(),
+        outbound: runtime::Outbound::default(),
         pending: BTreeMap::new(),
         clock,
         stamped: 0,
         role: (false, 0),
+        led_since: None,
+        heard: Heard::default(),
+        invites: Arc::default(),
+        local,
         events,
         status,
     };
+    actor.connect();
     let task = tokio::spawn(async move {
         if let Err(error) = runtime::run(&mut actor, receiver, TICK).await {
             tracing::error!(%error, "write log stopped");
@@ -422,8 +663,13 @@ pub(crate) fn start(
     Ok((store, input, task))
 }
 
-async fn send(peers: &Peers, voters: &[String], to: u64, message: Message) -> Result<(), Status> {
-    let address = &voters[to as usize - 1];
+async fn send(
+    peers: &Peers,
+    voters: &[String],
+    address: &str,
+    message: Message,
+    invite: bool,
+) -> Result<String, Status> {
     let channel = peers
         .channel(address, Class::Control)
         .map_err(|error| Status::unavailable(error.to_string()))?;
@@ -441,6 +687,7 @@ async fn send(peers: &Peers, voters: &[String], to: u64, message: Message) -> Re
             client.step(pb::WriterPacket {
                 voters: voters.to_vec(),
                 payload,
+                invite,
             }),
         )
         .await?
@@ -450,33 +697,116 @@ async fn send(peers: &Peers, voters: &[String], to: u64, message: Message) -> Re
             "write peer has another voter configuration",
         ));
     }
-    Ok(())
+    Ok(ack.failure_domain)
+}
+
+/// What a proposal waits for.
+enum Waiter {
+    Write(Reply),
+    Member(MemberReply),
 }
 
 struct Actor {
     raw: RawNode<Store<Log>>,
     store: Store<Log>,
     engine: Arc<dyn StorageEngine>,
+    peers: Option<Arc<Peers>>,
+    input: mpsc::Sender<Input<Command>>,
     outbound: runtime::Outbound,
     /// Proposals by log index, with the term that proposed them.
-    pending: BTreeMap<u64, (u64, Reply)>,
+    pending: BTreeMap<u64, (u64, Waiter)>,
     clock: fn() -> u64,
     /// The last commit time stamped, so stamps never go backwards within a leadership.
     stamped: u64,
     role: (bool, u64),
+    /// When this node last became leader: before a reachability window has passed, it has not heard everyone.
+    led_since: Option<tokio::time::Instant>,
+    heard: Heard,
+    /// Learners the leader holds no progress for: packets to them may name a joining node's ID.
+    invites: Arc<Mutex<BTreeSet<u64>>>,
+    local: Local,
     events: mpsc::UnboundedSender<Event>,
     status: Arc<RwLock<Leadership>>,
 }
 
 impl Actor {
     fn fail_pending(&mut self, detail: &str) {
-        for (_, (_, reply)) in std::mem::take(&mut self.pending) {
-            let _ = reply.send(Err(CommitError::Unavailable(detail.into())));
+        for (_, (_, waiter)) in std::mem::take(&mut self.pending) {
+            match waiter {
+                Waiter::Write(reply) => {
+                    let _ = reply.send(Err(CommitError::Unavailable(detail.into())));
+                }
+                Waiter::Member(reply) => {
+                    let _ = reply.send(Err(MemberError::Unavailable(detail.into())));
+                }
+            }
         }
     }
 
+    fn membership(&self) -> Membership {
+        self.store.0.read().unwrap().disk.membership.clone()
+    }
+
+    /// One outbound queue per other member; rebuilt when the members change, dropping what the old queues held, which
+    /// Raft sends again.
+    fn connect(&mut self) {
+        let Some(peers) = self.peers.clone() else {
+            return;
+        };
+        let others: Vec<u64> = self
+            .membership()
+            .members
+            .into_keys()
+            .filter(|id| *id != self.local.id)
+            .collect();
+        if self
+            .outbound
+            .queues
+            .keys()
+            .copied()
+            .eq(others.iter().copied())
+        {
+            return;
+        }
+        let (store, voters, heard, invites) = (
+            self.store.clone(),
+            self.local.voters.clone(),
+            self.heard.clone(),
+            self.invites.clone(),
+        );
+        self.outbound = runtime::Outbound::start(others, self.input.clone(), move |to, message| {
+            let (peers, store, voters, heard) =
+                (peers.clone(), store.clone(), voters.clone(), heard.clone());
+            let invite = invites.lock().unwrap().contains(&to);
+            async move {
+                let address = store
+                    .0
+                    .read()
+                    .unwrap()
+                    .disk
+                    .membership
+                    .members
+                    .get(&to)
+                    .map(|member| member.address.clone());
+                let Some(address) = address else {
+                    return false;
+                };
+                match send(&peers, &voters, &address, message, invite).await {
+                    Ok(domain) => {
+                        heard
+                            .lock()
+                            .unwrap()
+                            .insert(to, (crate::monotonic_now(), domain));
+                        true
+                    }
+                    Err(_) => false,
+                }
+            }
+        });
+    }
+
     fn propose(&mut self, command: Command) {
-        let (entry, reply) = match command {
+        let (entry, waiter) = match command {
             Command::Write(mut proposal, reply) => {
                 if self.raw.raft.state != StateRole::Leader {
                     let _ = reply.send(Err(CommitError::NotLeader));
@@ -486,7 +816,10 @@ impl Actor {
                 self.stamped = (self.clock)().max(self.stamped);
                 proposal.at = self.stamped;
                 let kind = pb::log_entry::Kind::Write(proposal);
-                (pb::LogEntry { kind: Some(kind) }, Some(reply))
+                (
+                    pb::LogEntry { kind: Some(kind) },
+                    Some(Waiter::Write(reply)),
+                )
             }
             Command::Truncate(cut) => {
                 if self.raw.raft.state != StateRole::Leader {
@@ -495,23 +828,177 @@ impl Actor {
                 let kind = pb::log_entry::Kind::Truncation(cut);
                 (pb::LogEntry { kind: Some(kind) }, None)
             }
+            Command::Member(command, reply) => return self.member(command, reply),
         };
-        match self.raw.propose(Vec::new(), entry.encode_to_vec()) {
-            Ok(()) => {
-                if let Some(reply) = reply {
-                    let index = self.raw.raft.raft_log.last_index();
-                    self.pending.insert(index, (self.raw.raft.term, reply));
-                }
+        let proposed = self.raw.propose(Vec::new(), entry.encode_to_vec());
+        self.proposed(proposed, waiter);
+    }
+
+    fn proposed(&mut self, proposed: raft::Result<()>, waiter: Option<Waiter>) {
+        let Some(waiter) = waiter else {
+            return;
+        };
+        match (proposed, waiter) {
+            (Ok(()), waiter) => {
+                let index = self.raw.raft.raft_log.last_index();
+                self.pending.insert(index, (self.raw.raft.term, waiter));
             }
-            Err(error) => {
-                if let Some(reply) = reply {
-                    let _ = reply.send(Err(match error {
-                        raft::Error::ProposalDropped => CommitError::Busy,
-                        error => CommitError::Unavailable(error.to_string()),
-                    }));
-                }
+            (Err(error), Waiter::Write(reply)) => {
+                let _ = reply.send(Err(match error {
+                    raft::Error::ProposalDropped => CommitError::Busy,
+                    error => CommitError::Unavailable(error.to_string()),
+                }));
+            }
+            (Err(error), Waiter::Member(reply)) => {
+                let _ = reply.send(Err(MemberError::Unavailable(error.to_string())));
             }
         }
+    }
+
+    fn propose_change(
+        &mut self,
+        change_type: ConfChangeType,
+        id: u64,
+        context: Vec<u8>,
+        reply: MemberReply,
+    ) {
+        // raft-rs would silently turn a second pending change into an empty entry, so it is refused here.
+        if self.raw.raft.has_pending_conf() {
+            let _ = reply.send(Err(MemberError::Unavailable(
+                "an earlier membership change, or this leader's first entry, is not applied yet"
+                    .into(),
+            )));
+            return;
+        }
+        let mut change = ConfChange::default();
+        change.set_change_type(change_type);
+        change.node_id = id;
+        let proposed = self.raw.propose_conf_change(context, change);
+        self.proposed(proposed, Some(Waiter::Member(reply)));
+    }
+
+    /// The operator's membership commands with their safety checks (`raft_members.tla`).
+    fn member(&mut self, command: MemberCommand, reply: MemberReply) {
+        if self.raw.raft.state != StateRole::Leader {
+            let _ = reply.send(Err(MemberError::NotLeader));
+            return;
+        }
+        let membership = self.membership();
+        let current = || Ok(membership.members.values().cloned().collect());
+        let refuse = |reason: String| Err(MemberError::Refused(reason));
+        tracing::info!(?command, "write group membership command");
+        match command {
+            MemberCommand::Add { address, write } => {
+                if address.is_empty() {
+                    let _ = reply.send(refuse("a member needs its replication address".into()));
+                } else if membership.members.values().any(|m| m.address == address) {
+                    let _ = reply.send(current());
+                } else {
+                    let member = pb::RaftMember {
+                        id: membership.next_id,
+                        address,
+                        write,
+                        voter: false,
+                        drained: false,
+                    };
+                    let id = member.id;
+                    let context = member.encode_to_vec();
+                    self.propose_change(ConfChangeType::AddLearnerNode, id, context, reply);
+                }
+            }
+            MemberCommand::Promote(id) => match membership.members.get(&id) {
+                None => {
+                    let _ = reply.send(refuse(format!("{id} is not a member")));
+                }
+                Some(member) if member.voter => {
+                    let _ = reply.send(current());
+                }
+                Some(_) => {
+                    let committed = self.raw.raft.raft_log.committed;
+                    let matched = self.raw.raft.prs().get(id).map_or(0, |p| p.matched);
+                    if matched < committed {
+                        let _ = reply.send(refuse(format!(
+                            "learner {id} has not caught up: it holds the log through {matched} of {committed} committed"
+                        )));
+                    } else {
+                        self.propose_change(ConfChangeType::AddNode, id, Vec::new(), reply);
+                    }
+                }
+            },
+            MemberCommand::Drain(id) => match membership.members.get(&id) {
+                Some(member) if member.voter && member.drained => {
+                    let _ = reply.send(current());
+                }
+                Some(member) if member.voter => {
+                    let kind = pb::log_entry::Kind::Drain(id);
+                    let entry = pb::LogEntry { kind: Some(kind) }.encode_to_vec();
+                    let proposed = self.raw.propose(Vec::new(), entry);
+                    self.proposed(proposed, Some(Waiter::Member(reply)));
+                }
+                _ => {
+                    let _ = reply.send(refuse(format!("{id} is not a voter")));
+                }
+            },
+            MemberCommand::Remove { id, force } => match membership.members.get(&id) {
+                None => {
+                    let _ = reply.send(current());
+                }
+                Some(member) if !member.voter => {
+                    self.propose_change(ConfChangeType::RemoveNode, id, Vec::new(), reply);
+                }
+                Some(member) => {
+                    let drained = member.drained;
+                    match self.removal(&membership, id, drained, force) {
+                        Ok(()) => {
+                            self.propose_change(ConfChangeType::RemoveNode, id, Vec::new(), reply);
+                        }
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    /// Whether voter `id` may be removed now. Removing the leader first moves leadership to a caught-up voter.
+    fn removal(
+        &mut self,
+        membership: &Membership,
+        id: u64,
+        drained: bool,
+        force: bool,
+    ) -> Result<(), MemberError> {
+        let remaining: Vec<u64> = membership
+            .voters()
+            .map(|m| m.id)
+            .filter(|v| *v != id)
+            .collect();
+        minimum(&self.local, &remaining, id)?;
+        if id == self.local.id {
+            let committed = self.raw.raft.raft_log.committed;
+            let prs = self.raw.raft.prs();
+            let next = remaining
+                .iter()
+                .copied()
+                .filter(|v| prs.get(*v).is_some_and(|p| p.matched >= committed))
+                .max_by_key(|v| prs.get(*v).map_or(0, |p| p.matched));
+            return match next {
+                Some(next) => {
+                    self.raw.transfer_leader(next);
+                    Err(MemberError::Unavailable(format!(
+                        "this voter leads; leadership is moving to voter {next}: retry the removal there"
+                    )))
+                }
+                None => Err(MemberError::Refused(
+                    "this voter leads and no other voter has caught up to take over".into(),
+                )),
+            };
+        }
+        let now = crate::monotonic_now();
+        let settled = self.led_since.is_some_and(|since| now - since >= REACHABLE);
+        let heard = self.heard.lock().unwrap().clone();
+        removable(&self.local, &remaining, id, drained, force, settled, &heard)
     }
 
     fn ready(&mut self) -> Result<(), String> {
@@ -520,20 +1007,69 @@ impl Actor {
                 runtime::advance(&mut self.raw, &self.store, &*self.engine, |messages| {
                     self.outbound.send(messages)
                 })?;
-            for entry in applied {
-                let reply = match self.pending.remove(&entry.index) {
-                    Some((term, reply)) if term == entry.term => Some(reply),
-                    Some((_, reply)) => {
+            for Applied { entry, conf } in applied {
+                if let Some(conf) = conf {
+                    self.raw
+                        .apply_conf_change(&conf)
+                        .map_err(|error| error.to_string())?;
+                    if conf.node_id == self.local.id
+                        && conf.get_change_type() == ConfChangeType::RemoveNode
+                    {
+                        tracing::warn!(
+                            id = self.local.id,
+                            "this node was removed from the write API group"
+                        );
+                    }
+                }
+                let waiter = match self.pending.remove(&entry.index) {
+                    Some((term, waiter)) if term == entry.term => Some(waiter),
+                    Some((_, waiter)) => {
                         // Another leader's entry replaced this proposal.
-                        let _ = reply.send(Err(CommitError::Unavailable(
-                            "leadership changed before the write committed".into(),
-                        )));
+                        let detail = "leadership changed before the change committed";
+                        match waiter {
+                            Waiter::Write(reply) => {
+                                let _ = reply.send(Err(CommitError::Unavailable(detail.into())));
+                            }
+                            Waiter::Member(reply) => {
+                                let _ = reply.send(Err(MemberError::Unavailable(detail.into())));
+                            }
+                        }
+                        None
+                    }
+                    None => None,
+                };
+                let reply = match waiter {
+                    Some(Waiter::Write(reply)) => Some(reply),
+                    Some(Waiter::Member(reply)) => {
+                        let members = self.membership().members.into_values().collect();
+                        let _ = reply.send(Ok(members));
                         None
                     }
                     None => None,
                 };
                 let _ = self.events.send(Event::Entry(entry, reply));
             }
+            // A snapshot can change the members too.
+            self.connect();
+            let invites = match self.raw.raft.state {
+                StateRole::Leader => self
+                    .membership()
+                    .members
+                    .values()
+                    .filter(|m| {
+                        !m.voter
+                            && self
+                                .raw
+                                .raft
+                                .prs()
+                                .get(m.id)
+                                .is_some_and(|p| p.matched == 0)
+                    })
+                    .map(|m| m.id)
+                    .collect(),
+                _ => BTreeSet::new(),
+            };
+            *self.invites.lock().unwrap() = invites;
             let role = (self.raw.raft.state == StateRole::Leader, self.raw.raft.term);
             *self.status.write().unwrap() = Leadership {
                 leader: self.raw.raft.leader_id,
@@ -541,6 +1077,7 @@ impl Actor {
             };
             if role != self.role {
                 self.role = role;
+                self.led_since = role.0.then(crate::monotonic_now);
                 let _ = self.events.send(Event::Role {
                     leader: role.0,
                     term: role.1,
@@ -553,6 +1090,78 @@ impl Actor {
         }
         Ok(())
     }
+}
+
+/// A removal never leaves fewer voters than the minimum, forced or not.
+fn minimum(local: &Local, remaining: &[u64], id: u64) -> Result<(), MemberError> {
+    if remaining.len() < local.min_voters {
+        return Err(MemberError::Refused(format!(
+            "removing voter {id} would leave {} voters, below the minimum of {}",
+            remaining.len(),
+            local.min_voters
+        )));
+    }
+    Ok(())
+}
+
+/// The checks `force` overrides, for a lost node: voter `id` must be drained or unreachable, and removing it must not
+/// leave one failure domain with a majority unless one already had it. `settled` says the leader has led long enough
+/// to have heard every reachable peer; `heard` is when each last answered and its failure domain.
+fn removable(
+    local: &Local,
+    remaining: &[u64],
+    id: u64,
+    drained: bool,
+    force: bool,
+    settled: bool,
+    heard: &BTreeMap<u64, (tokio::time::Instant, String)>,
+) -> Result<(), MemberError> {
+    if force {
+        tracing::warn!(id, drained, "forced removal of a write API voter");
+        return Ok(());
+    }
+    let now = crate::monotonic_now();
+    let reachable = |v: u64| heard.get(&v).is_some_and(|(at, _)| now - *at < REACHABLE);
+    if !drained && (!settled || reachable(id)) {
+        return Err(MemberError::Refused(format!(
+            "voter {id} is reachable and not drained: drain it first, or force the removal of a lost node"
+        )));
+    }
+    let domain = |v: u64| -> Option<String> {
+        if v == local.id {
+            Some(local.domain.clone())
+        } else {
+            heard.get(&v).map(|(_, domain)| domain.clone())
+        }
+    };
+    let mut after = Vec::new();
+    for v in remaining {
+        after.push(domain(*v).ok_or_else(|| {
+            MemberError::Refused(format!(
+                "the failure domain of voter {v} is not known yet: retry once it answers, or force"
+            ))
+        })?);
+    }
+    // The removed voter's domain may be unknown: then it counts as its own.
+    let mut before: Vec<Option<String>> = after.iter().cloned().map(Some).collect();
+    before.push(domain(id));
+    if lopsided(after.iter().map(|d| Some(d.as_str())))
+        && !lopsided(before.iter().map(Option::as_deref))
+    {
+        return Err(MemberError::Refused(format!(
+            "removing voter {id} would leave one failure domain with a majority of the voters"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether one failure domain holds a majority of these voters. An unknown domain (`None`) is its own.
+fn lopsided<'a>(domains: impl Iterator<Item = Option<&'a str>>) -> bool {
+    let domains: Vec<_> = domains.collect();
+    domains
+        .iter()
+        .flatten()
+        .any(|domain| 2 * domains.iter().filter(|d| **d == Some(*domain)).count() > domains.len())
 }
 
 impl runtime::Policy for Actor {
@@ -577,11 +1186,73 @@ pub(crate) fn sent_by(caller: &Caller, voter: &str) -> bool {
     caller.has_host(crate::transport::host_of(voter))
 }
 
-/// Serves Raft traffic from the other voters on the replication listener.
+/// Whether a packet from member `from` may reach this node. A member this node knows must send from its own host; an
+/// ID past every one it knows is a member added since, whose packets bring the change. A lower ID that is no member
+/// was removed, and its packets are refused, so a removed voter that restarts cannot disturb the group.
+fn admit(membership: &Membership, from: u64, caller: Option<&Caller>) -> Result<(), Status> {
+    match membership.members.get(&from) {
+        Some(member) => {
+            if caller.is_some_and(|caller| !sent_by(caller, &member.address)) {
+                return Err(Status::permission_denied(
+                    "Raft packet sender is not the member it claims to be",
+                ));
+            }
+            Ok(())
+        }
+        None if from >= membership.next_id => Ok(()),
+        None => Err(Status::permission_denied(
+            "Raft packet from a member removed from the write API group",
+        )),
+    }
+}
+
+/// Serves Raft traffic from the other members on the replication listener.
 pub struct Service {
     pub(crate) id: u64,
     pub(crate) voters: Vec<String>,
+    pub(crate) domain: String,
+    pub(crate) store: Store<Log>,
     pub(crate) input: mpsc::Sender<Input<Command>>,
+}
+
+/// Checks a packet's identity, size and shape, and returns its message.
+fn unpack(
+    request: Request<pb::WriterPacket>,
+    voters: &[String],
+) -> Result<(Option<Caller>, Message, bool), Status> {
+    #[cfg(not(madsim))]
+    let caller = Some(
+        Caller::of(&request)
+            .cloned()
+            .ok_or_else(|| Status::unauthenticated("write Raft traffic requires mutual TLS"))?,
+    );
+    #[cfg(madsim)]
+    let caller = Caller::of(&request).cloned();
+    if let Some(caller) = &caller {
+        caller.require(&["api"], None)?;
+    }
+    let packet = request.into_inner();
+    if packet.voters != voters {
+        return Err(Status::permission_denied(
+            "write peer has another voter configuration",
+        ));
+    }
+    if packet.payload.len() > MAX_PACKET {
+        return Err(Status::invalid_argument("write Raft packet too large"));
+    }
+    let message = Message::parse_from_bytes(&packet.payload)
+        .map_err(|_| Status::invalid_argument("malformed Raft packet"))?;
+    if message.from == 0
+        || message.to == 0
+        || message.from == message.to
+        || raft::raw_node::is_local_msg(message.get_msg_type())
+        || message.get_msg_type() == MessageType::MsgPropose
+    {
+        return Err(Status::permission_denied(
+            "Raft packet is not between members",
+        ));
+    }
+    Ok((caller, message, packet.invite))
 }
 
 #[tonic::async_trait]
@@ -590,45 +1261,14 @@ impl pb::writer_raft_server::WriterRaft for Service {
         &self,
         request: Request<pb::WriterPacket>,
     ) -> Result<Response<pb::WriterAck>, Status> {
-        #[cfg(not(madsim))]
-        let caller =
-            Some(Caller::of(&request).cloned().ok_or_else(|| {
-                Status::unauthenticated("write Raft traffic requires mutual TLS")
-            })?);
-        #[cfg(madsim)]
-        let caller = Caller::of(&request).cloned();
-        if let Some(caller) = &caller {
-            caller.require(&["api"], None)?;
-        }
-        let packet = request.into_inner();
-        if packet.voters != self.voters {
+        let (caller, message, _) = unpack(request, &self.voters)?;
+        if message.to != self.id {
             return Err(Status::permission_denied(
-                "write peer has another voter configuration",
+                "Raft packet is for another member",
             ));
         }
-        if packet.payload.len() > MAX_PACKET {
-            return Err(Status::invalid_argument("write Raft packet too large"));
-        }
-        let message = Message::parse_from_bytes(&packet.payload)
-            .map_err(|_| Status::invalid_argument("malformed Raft packet"))?;
-        if message.to != self.id
-            || message.from == self.id
-            || message.from == 0
-            || message.from > self.voters.len() as u64
-            || raft::raw_node::is_local_msg(message.get_msg_type())
-            || message.get_msg_type() == MessageType::MsgPropose
-        {
-            return Err(Status::permission_denied(
-                "Raft packet is not between configured voters",
-            ));
-        }
-        if let Some(caller) = &caller
-            && !sent_by(caller, &self.voters[message.from as usize - 1])
-        {
-            return Err(Status::permission_denied(
-                "Raft packet sender is not the voter it claims to be",
-            ));
-        }
+        let membership = self.store.0.read().unwrap().disk.membership.clone();
+        admit(&membership, message.from, caller.as_ref())?;
         let (tx, rx) = oneshot::channel();
         self.input
             .send(Input::Step(message, tx))
@@ -639,7 +1279,59 @@ impl pb::writer_raft_server::WriterRaft for Service {
             .map_err(Status::unavailable)?;
         Ok(Response::new(pb::WriterAck {
             voters: self.voters.clone(),
+            failure_domain: self.domain.clone(),
         }))
+    }
+}
+
+/// A joining node's replication listener before it has a log: the first invitation from the group names the member ID
+/// the leader assigned when the operator added this node. That creates the log; the packet itself is refused, and Raft
+/// sends it again once the node runs. Only an invitation counts: the leader sends one only to a learner it holds no
+/// progress for, so a blank node at a current member's address never takes over that member's ID and votes.
+pub struct Joining {
+    pub(crate) voters: Vec<String>,
+    pub(crate) engine: Arc<dyn StorageEngine>,
+    pub(crate) joined: Mutex<Option<oneshot::Sender<u64>>>,
+}
+
+impl Joining {
+    /// Serves until the group names this node's member ID, which the receiver gets once its log exists.
+    pub fn new(
+        voters: Vec<String>,
+        engine: Arc<dyn StorageEngine>,
+    ) -> (Self, oneshot::Receiver<u64>) {
+        let (tx, rx) = oneshot::channel();
+        let joining = Self {
+            voters,
+            engine,
+            joined: Mutex::new(Some(tx)),
+        };
+        (joining, rx)
+    }
+}
+
+#[tonic::async_trait]
+impl pb::writer_raft_server::WriterRaft for Joining {
+    async fn step(
+        &self,
+        request: Request<pb::WriterPacket>,
+    ) -> Result<Response<pb::WriterAck>, Status> {
+        let (_, message, invite) = unpack(request, &self.voters)?;
+        if !invite {
+            return Err(Status::failed_precondition(
+                "not invited: this blank node joins only as a newly added learner",
+            ));
+        }
+        let mut joined = self.joined.lock().unwrap();
+        if let Some(tx) = joined.take() {
+            if let Err(error) = join(&*self.engine, &self.voters, message.to) {
+                *joined = Some(tx);
+                return Err(Status::failed_precondition(error));
+            }
+            tracing::info!(id = message.to, "joined the write API group");
+            let _ = tx.send(message.to);
+        }
+        Err(Status::unavailable("joining the write API group"))
     }
 }
 

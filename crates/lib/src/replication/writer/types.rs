@@ -105,6 +105,8 @@ pub struct Settings {
     pub flush_entries: usize,
     /// The log is truncated once this many entries follow the last cutoff.
     pub truncate_entries: u64,
+    /// A removal never leaves fewer voters than this, or than the founding voters if they were fewer (#108 / B-67).
+    pub min_voters: usize,
 }
 
 impl Default for Settings {
@@ -117,6 +119,7 @@ impl Default for Settings {
             persist_interval_ms: 100,
             flush_entries: 10_000,
             truncate_entries: 10_000,
+            min_voters: 3,
         }
     }
 }
@@ -128,6 +131,7 @@ impl Settings {
             || self.batch_bytes == 0
             || self.flush_entries == 0
             || self.truncate_entries == 0
+            || self.min_voters == 0
         {
             return Err("raft limits must be positive".into());
         }
@@ -141,17 +145,20 @@ pub struct Persistence {
     pub metrics: PersistenceMetrics,
 }
 
-/// The Raft group this writer votes in.
+/// The Raft group this writer is a member of.
 pub struct Group {
-    /// This voter's 1-based position in `voters`.
+    /// This node's 1-based position in `voters`, or 0 when it joined later (#108 / B-67): its log then holds its ID.
     pub id: u64,
-    /// Every voter's replication address, in voter-ID order. Fixed: changing it is B-67.
+    /// The founding voters' replication addresses, in voter-ID order: the group's identity. Later members are added by
+    /// operator command and recorded in the log.
     pub voters: Vec<String>,
-    /// Where each voter takes writes, for leader hints; empty when unknown.
+    /// Where each founding voter takes writes, for leader hints; empty when unknown.
     pub writes: Vec<String>,
+    /// This node's failure domain, which a removal checks.
+    pub domain: String,
     /// The local fsynced log.
     pub engine: Arc<dyn StorageEngine>,
-    /// Raft traffic to the other voters; `None` for a single voter.
+    /// Raft traffic to the other members; `None` for a writer that never has any.
     pub peers: Option<Arc<Peers>>,
     /// This is the group's first start, so an empty log may be created. A voter of a larger group refuses to create one
     /// otherwise: a replaced disk would vote again in terms it already voted in.

@@ -174,6 +174,7 @@ pub(super) async fn start_on(
             id: 1,
             voters: vec!["local".into()],
             writes: Vec::new(),
+            domain: String::new(),
             engine: log,
             peers: None,
             bootstrap: false,
@@ -807,7 +808,11 @@ async fn the_first_truncation_record_names_every_touched_namespace() {
         .collect();
     named.sort();
     assert_eq!(named, ["one", "three", "two"]);
-    assert_eq!(cut.voters, ["local"]);
+    // The snapshot carries the membership with the record.
+    let snapshot = writer.store.0.read().unwrap().snapshot.clone();
+    let record = pb::Truncation::decode(snapshot.data.as_ref()).unwrap();
+    let members: Vec<_> = record.members.iter().map(|m| m.address.as_str()).collect();
+    assert_eq!((members, record.next_id), (vec!["local"], 2));
     assert!(cut.index >= 1 && cut.term >= 1);
 }
 
