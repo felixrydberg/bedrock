@@ -209,8 +209,8 @@ impl ValueCache {
     }
 
     /// TTL starts when the source fetch began, rather than when a delayed response arrives.
-    /// Older revisions never replace newer ones; a newer revision of a cached key always replaces it. Each namespace
-    /// stays within its share of the byte budget.
+    /// Older revisions never replace newer ones. A newer revision replaces a cached key only when it fits its
+    /// namespace's share of the byte budget; otherwise, the resident revision remains.
     pub fn fill_at(
         &self,
         namespace: &str,
@@ -244,19 +244,18 @@ impl ValueCache {
         {
             return;
         }
+        if size > share {
+            self.rejected
+                .get_or_create(&Reason { reason: "share" })
+                .inc();
+            return;
+        }
         // A resident key was admitted before; its newer revision skips the frequency gate.
         let resident = state.remove(&id);
         let reads = state.sketch.estimate(&id);
         let admits =
             |state: &CacheState, victim: &Id| resident || reads > state.sketch.estimate(victim);
         let used = |state: &CacheState| state.by_namespace.get(namespace).copied().unwrap_or(0);
-        if size > share {
-            self.rejected
-                .get_or_create(&Reason { reason: "share" })
-                .inc();
-            self.bytes.set(state.total as i64);
-            return;
-        }
         // Choose every victim first and evict only once the fill is admitted, so a rejected fill removes nothing.
         // Expired entries go first; the namespace's share frees its own least recently used entries, then the process
         // budget the least recently used of all.

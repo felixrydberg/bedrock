@@ -837,8 +837,9 @@ disk tier would add an engine and health handling for little reuse. A value is H
 admitted, it is WARM while a count-min frequency sketch still remembers its reads, and COLD once decay forgets them.
 Every lookup counts as a read. While the process budget and the namespace's share have room, every fill is admitted.
 Under pressure a fill is admitted only if its key was read more often than the entry it would displace: the least
-recently used entry for the budget, the namespace's own for its share. A newer revision of a cached key always replaces
-it; older revisions never do. There is no recent-update window, because customer KV receives no push stream.
+recently used entry for the budget, the namespace's own for its share. A newer revision replaces a cached key only when
+it fits its namespace's share; otherwise, the resident revision remains. Older revisions never replace newer ones.
+There is no recent-update window, because customer KV receives no push stream.
 
 Metrics, with no namespace labels: `kv_value_cache_lookups{result}`, `kv_value_cache_admitted`,
 `kv_value_cache_rejected{reason=frequency|share}`, `kv_value_cache_evicted{reason=expired|pressure|share}`,

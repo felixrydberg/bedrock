@@ -162,11 +162,30 @@ fn a_namespace_at_its_share_replaces_its_own_colder_values() {
 }
 
 #[test]
-fn a_newer_revision_of_a_cached_key_always_replaces_it() {
-    let cache = ValueCache::new(&Admin::new(), 1 << 20);
+fn a_newer_revision_replaces_a_cached_key_only_when_it_fits_its_namespace_share() {
+    let cache = ValueCache::new(&Admin::new(), 8 * 128);
     read(&cache, "a", b"k");
-    cache.fill_at("a", b"k", b"new", 2, bedrock_lib::monotonic_now());
-    assert_eq!(cache.get("a", b"k", 2), Some((b"new".to_vec(), 2)));
+    cache.fill_at("a", b"k", &[0; 127], 2, bedrock_lib::monotonic_now());
+    assert_eq!(cache.get("a", b"k", 1), Some((vec![0; 100], 1)));
+    assert_eq!(cache.get("a", b"k", 2), None);
+    {
+        let state = cache.inner.lock().unwrap();
+        assert_eq!(state.total, 102);
+        assert_eq!(state.by_namespace["a"], 102);
+    }
+    assert_eq!(cache.bytes.get(), 102);
+    assert_eq!(cache.admitted.get(), 1);
+    assert_eq!(
+        cache
+            .rejected
+            .get_or_create(&Reason { reason: "share" })
+            .get(),
+        1
+    );
+
+    cache.fill_at("a", b"k", &[0; 126], 2, bedrock_lib::monotonic_now());
+    assert_eq!(cache.get("a", b"k", 2), Some((vec![0; 126], 2)));
+    assert_eq!(cache.inner.lock().unwrap().total, 128);
 }
 
 /// The B-39 cache (#57): LRU under the budget, refusing fills once a namespace reaches its share.
