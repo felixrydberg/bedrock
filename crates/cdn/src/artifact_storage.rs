@@ -7,7 +7,7 @@
 //! no verified read between them quarantine the whole cache; reads then bypass it to S3. Nothing rebuilds a quarantined
 //! cache yet, so it stays bypassed until restart.
 //!
-//! Foyer and native S3 I/O ([`S3`]) are compiled out of simulation builds, like RocksDB; simulation supplies its own
+//! Foyer, the filesystem cache and native S3 I/O ([`S3`]) are compiled out of simulation builds, like RocksDB; simulation supplies its own
 //! [`Origin`] and [`CacheStorage`].
 
 use std::pin::Pin;
@@ -24,6 +24,12 @@ use tokio_stream::{Stream, StreamExt};
 mod foyer;
 #[cfg(not(madsim))]
 pub use self::foyer::Foyer;
+#[cfg(not(madsim))]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+// adapter code: artifact files on disk
+mod filesystem;
+#[cfg(not(madsim))]
+pub use self::filesystem::Filesystem;
 
 use bedrock_lib::cdn::error_context;
 pub use bedrock_lib::cdn::{Hash, Origin};

@@ -46,6 +46,7 @@ fn cdn_config_takes_s3_and_the_cache_size() {
             api = "api:7002"
             s3_endpoint = "http://s3"
             cache_mb = 64
+            cache_engine = "filesystem"
             [location]
             region = "eu"
             dc = "arn1"
@@ -59,9 +60,38 @@ fn cdn_config_takes_s3_and_the_cache_size() {
         jail.set_env("BEDROCK_S3__SECRET_ACCESS_KEY", "private-s3-key");
         let config: CdnConfig = node::load().map_err(|e| e.0)?;
         assert_eq!(config.cache_mb, 64);
+        assert_eq!(config.cache_engine, CacheEngine::Filesystem);
         assert_eq!(config.s3.as_ref().unwrap().bucket, "bedrock");
         assert!(!format!("{config:?}").contains("private-s3-key"));
-        assert_eq!(CdnConfig::from(config.service).cache_mb, 10 * 1024);
+        // The selected engine opens its own layout under the data directory.
+        #[cfg(not(madsim))]
+        {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let health = StorageHealth::new(&bedrock_lib::admin::Admin::new());
+            runtime
+                .block_on(artifacts(
+                    &config.service.node,
+                    config.s3.as_ref(),
+                    config.cache_mb,
+                    config.cache_engine,
+                    health,
+                ))
+                .map_err(|e| e.0)?;
+            #[allow(clippy::disallowed_methods)] // the test inspects the adapter's layout
+            let opened = config
+                .service
+                .node
+                .data_dir
+                .join("cdn-artifacts/files")
+                .is_dir();
+            assert!(opened);
+        }
+        let defaults = CdnConfig::from(config.service);
+        assert_eq!(defaults.cache_mb, 10 * 1024);
+        assert_eq!(defaults.cache_engine, CacheEngine::Foyer);
         Ok(())
     });
 }
