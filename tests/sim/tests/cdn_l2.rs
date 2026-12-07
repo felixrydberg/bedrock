@@ -334,6 +334,13 @@ impl bedrock_cdn::artifact_transfer::pb::artifact_transfer_server::ArtifactTrans
     ) -> Result<tonic::Response<Self::FetchStream>, tonic::Status> {
         std::future::pending().await
     }
+
+    async fn held(
+        &self,
+        _: tonic::Request<bedrock_cdn::artifact_transfer::pb::Hashes>,
+    ) -> Result<tonic::Response<bedrock_cdn::artifact_transfer::pb::Hashes>, tonic::Status> {
+        Err(tonic::Status::unimplemented("held"))
+    }
 }
 
 /// The second owner prewarms from S3 when the first is down or hangs, within B-31's per-call timeout.

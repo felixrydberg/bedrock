@@ -19,7 +19,9 @@ use bedrock_lib::s3::S3Config;
 use serde::Deserialize;
 
 use crate::artifact_storage::{Artifacts, CacheStorage, Origin};
-use crate::artifact_transfer::{ArtifactTransferServer, Retrieval, RetrievalServer, Transfer};
+use crate::artifact_transfer::{
+    ArtifactTransferServer, ReadinessServer, Retrieval, RetrievalServer, Transfer,
+};
 
 pub const DATASETS: &[Dataset] = &[Dataset {
     name: datasets::capabilities::CDN,
@@ -247,6 +249,14 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
         &fallback::Metrics::new(&admin),
         &protection,
     );
+    // Callers ask whether a set of artifacts has both holders in this cell (#93 / B-45).
+    let readiness = retention::Readiness {
+        placement: placement(members.clone()),
+        me: config.node.node_id.clone(),
+        cell: config.node.location.cell.clone(),
+        artifacts: artifacts.clone(),
+        transfer: transfer.clone(),
+    };
     let reads = bedrock_lib::reads::Reads {
         node_id: config.node.node_id.clone(),
         cell: config.node.location.cell.clone(),
@@ -287,6 +297,7 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
     let router = bedrock_lib::transport::server(tls.as_ref())
         .add_service(ArtifactTransferServer::from_arc(transfer))
         .add_service(RetrievalServer::new(retrieval))
+        .add_service(ReadinessServer::new(readiness))
         .add_service(bedrock_lib::replication::pb::reads_server::ReadsServer::new(reads));
     let mut serving = bedrock_lib::transport::serve(router, config.node.listen, tls);
     let mut readiness = tokio::time::interval(Duration::from_millis(100));

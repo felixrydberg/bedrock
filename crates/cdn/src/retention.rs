@@ -16,21 +16,26 @@
 //! so a leaving owner, a drained node's included (B-21b), goes only once another owner holds the bytes. An artifact S3
 //! proves absent does not hold a range back (user decision 2026-12-04); S3 or peers being unavailable does. A repair
 //! that meets backpressure (S3's limiter lane full, a peer's `ResourceExhausted`) ends the pass ([`Error::Busy`]).
+//!
+//! Readiness (#93 / B-45): [`Readiness`] answers whether a set of artifacts has both holders in this cell, the check a
+//! publisher may wait on (`bedrock_lib::cdn::ready`, `wait_ready`) before sending traffic. Prewarming is the pass above.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use bedrock_lib::datasets::capabilities::{CDN, COMPUTE, GATEWAY};
 use bedrock_lib::placement::{self, Directory};
 use bedrock_lib::reconciliation::Reconcile;
 use bedrock_lib::relays::client::Holdings;
 use bedrock_lib::replication::pb::{Member, Span};
 use bedrock_lib::storage::{StorageEngine, StorageError, StorageResult, l2_parts, l2_span};
+use bedrock_lib::transport::Caller;
 use prometheus_client::metrics::gauge::Gauge;
-use tonic::{Code, Status};
+use tonic::{Code, Request, Response, Status};
 
 use crate::artifact_storage::{Artifacts, Hash};
-use crate::artifact_transfer::{DEADLINE, Transfer};
+use crate::artifact_transfer::{DEADLINE, Transfer, hashes_of, pb};
 use crate::paths::ref_prefix;
 
 /// Whether `engine` holds a ref key of `sha256` in any namespace. Only meaningful on a holder of the artifact's range.
@@ -312,6 +317,80 @@ impl Reconcile for Prewarm {
 
     fn backpressure(&self, error: &Error) -> bool {
         matches!(error, Error::Busy(_))
+    }
+}
+
+/// Readiness of a set of artifacts in this cell (#93 / B-45): every owner of each artifact's range in this node's
+/// directory, at least two, holds it verified. Artifacts are grouped by owner and each owner is asked once
+/// ([`Transfer::held_of`]); this node answers its own share itself. Populating and leaving owners are asked
+/// like ready ones, so a range mid-handoff is ready only once its new owner prewarmed.
+pub struct Readiness {
+    pub placement: Placement,
+    pub me: String,
+    pub cell: String,
+    pub artifacts: Arc<Artifacts>,
+    pub transfer: Arc<Transfer>,
+}
+
+/// Owners a range needs before its artifacts count as ready: both L2 holders.
+const HOLDERS: usize = 2;
+
+impl Readiness {
+    /// Whether every artifact of `hashes` is held by all its owners. Anything unknown counts as not ready.
+    pub async fn ready(&self, hashes: &BTreeSet<Hash>) -> Result<bool, String> {
+        let (members, directory) = (self.placement)()?;
+        let mut asks: BTreeMap<&str, Vec<Hash>> = BTreeMap::new();
+        for sha256 in hashes {
+            let owners = placement::owners(&directory, placement::content(&sha256.0));
+            if owners.len() < HOLDERS {
+                return Ok(false);
+            }
+            for owner in owners {
+                asks.entry(&owner.node).or_default().push(*sha256);
+            }
+        }
+        // ponytail: owners are asked one at a time; ask them concurrently if large cells make this slow.
+        for (node, wanted) in asks {
+            let held = if node == self.me {
+                self.artifacts
+                    .held_verified(&wanted)
+                    .await
+                    .map_err(|e| e.to_string())
+            } else if let Some(member) = members.get(node) {
+                self.transfer
+                    .held_of(member, &wanted)
+                    .await
+                    .map_err(|e| e.to_string())
+            } else {
+                Err(format!("owner {node} is not a member"))
+            };
+            match held {
+                Ok(held) if wanted.iter().all(|h| held.contains(h)) => {}
+                Ok(_) => return Ok(false),
+                Err(error) => {
+                    tracing::info!(node, %error, "readiness: owner unavailable");
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+#[tonic::async_trait]
+impl pb::readiness_server::Readiness for Readiness {
+    async fn ready(
+        &self,
+        request: Request<pb::Hashes>,
+    ) -> Result<Response<pb::ReadyReply>, Status> {
+        if let Some(caller) = Caller::of(&request) {
+            caller.require(&[GATEWAY, COMPUTE, CDN], Some(&self.cell))?;
+        }
+        let hashes = hashes_of(request.get_ref())?;
+        let ready = Readiness::ready(self, &hashes)
+            .await
+            .map_err(Status::unavailable)?;
+        Ok(Response::new(pb::ReadyReply { ready }))
     }
 }
 

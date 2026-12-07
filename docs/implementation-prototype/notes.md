@@ -12,7 +12,7 @@ KV Datasets:
 - Auth
     - Stores
         - API Key hashes, permissions, status
-    - Replicated on_demand
+    - Followed whole into every cell Gateway's durable storage; fail closed after 30 s without proof (feature-drafts §4 decision 15)
 
 
 Worker Execution:
