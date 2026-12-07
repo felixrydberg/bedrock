@@ -243,3 +243,31 @@ fn hit_rate_beats_the_b39_cache_on_a_skewed_workload_with_scans() {
     assert!(rate(hits) > rate(old_hits) + 0.05);
     assert!(cache.inner.lock().unwrap().total <= budget);
 }
+
+#[test]
+fn a_rejected_fill_evicts_nothing() {
+    let cache = ValueCache::new(&Admin::new(), 8 * 1024);
+    let cold = 0u32.to_be_bytes();
+    cache.fill_at("ns", &cold, &[0; 100], 1, bedrock_lib::monotonic_now());
+    for n in 1..9u32 {
+        for _ in 0..3 {
+            read(&cache, "ns", &n.to_be_bytes());
+        }
+    }
+    // Needs three victims: the cold value would go, but the next is read more often than the fill.
+    let key = 100u32.to_be_bytes();
+    assert!(cache.get("ns", &key, 0).is_none());
+    cache.fill_at("ns", &key, &[0; 300], 1, bedrock_lib::monotonic_now());
+    assert!(cache.get("ns", &key, 0).is_none());
+    assert_eq!(
+        cache
+            .evicted
+            .get_or_create(&Reason { reason: "share" })
+            .get(),
+        0
+    );
+    assert!(
+        cache.get("ns", &cold, 0).is_some(),
+        "the rejected fill evicted a value"
+    );
+}

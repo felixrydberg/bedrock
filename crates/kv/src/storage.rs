@@ -257,56 +257,64 @@ impl ValueCache {
             self.bytes.set(state.total as i64);
             return;
         }
+        // Choose every victim first and evict only once the fill is admitted, so a rejected fill removes nothing.
+        // Expired entries go first; the namespace's share frees its own least recently used entries, then the process
+        // budget the least recently used of all.
+        // ponytail: scans of the whole cache, only for a namespace at its share or a full cache; a per-namespace index
+        // if it shows.
+        let mut victims: Vec<(Id, &'static str)> = Vec::new();
+        let (mut freed, mut freed_own) = (0, 0);
+        let mut reject = None;
         if used(&state) + size > share {
-            // Expired entries leave only when read or under pressure, so reclaim this namespace's first.
-            // ponytail: scans of the whole cache, only for a namespace at its share; a per-namespace index if it shows.
-            let expired: Vec<_> = state
-                .entries
-                .iter()
-                .filter(|(key, cached)| key.0 == namespace && cached.expires <= now)
-                .map(|(key, _)| key.clone())
-                .collect();
-            for key in expired {
-                self.evict(&mut state, &key, "expired");
+            let own = |expired: bool| {
+                state.entries.iter().rev().filter(move |(key, cached)| {
+                    key.0 == namespace && (cached.expires <= now) == expired
+                })
+            };
+            for (key, cached) in own(true).chain(own(false)) {
+                if used(&state) + size <= share + freed_own {
+                    break;
+                }
+                let reason = if cached.expires <= now {
+                    "expired"
+                } else if admits(&state, key) {
+                    "share"
+                } else {
+                    reject = Some("share");
+                    break;
+                };
+                let bytes = Cached::bytes(key, &cached.value);
+                (freed, freed_own) = (freed + bytes, freed_own + bytes);
+                victims.push((key.clone(), reason));
             }
         }
-        while used(&state) + size > share {
-            let victim = state
-                .entries
-                .iter()
-                .rev()
-                .find(|(key, _)| key.0 == namespace)
-                .map(|(key, _)| key.clone())
-                .expect("a namespace over its share has entries");
-            if !admits(&state, &victim) {
-                self.rejected
-                    .get_or_create(&Reason { reason: "share" })
-                    .inc();
-                self.bytes.set(state.total as i64);
-                return;
+        if reject.is_none() {
+            for (key, cached) in state.entries.iter().rev() {
+                if state.total + size <= self.budget + freed {
+                    break;
+                }
+                if victims.iter().any(|(victim, _)| victim == key) {
+                    continue;
+                }
+                let reason = if cached.expires <= now {
+                    "expired"
+                } else if admits(&state, key) {
+                    "pressure"
+                } else {
+                    reject = Some("frequency");
+                    break;
+                };
+                freed += Cached::bytes(key, &cached.value);
+                victims.push((key.clone(), reason));
             }
-            self.evict(&mut state, &victim, "share");
         }
-        while state.total + size > self.budget {
-            let (victim, expired) = state
-                .entries
-                .peek_lru()
-                .map(|(key, cached)| (key.clone(), cached.expires <= now))
-                .expect("over budget means not empty");
-            if expired {
-                self.evict(&mut state, &victim, "expired");
-                continue;
-            }
-            if !admits(&state, &victim) {
-                self.rejected
-                    .get_or_create(&Reason {
-                        reason: "frequency",
-                    })
-                    .inc();
-                self.bytes.set(state.total as i64);
-                return;
-            }
-            self.evict(&mut state, &victim, "pressure");
+        if let Some(reason) = reject {
+            self.rejected.get_or_create(&Reason { reason }).inc();
+            self.bytes.set(state.total as i64);
+            return;
+        }
+        for (victim, reason) in victims {
+            self.evict(&mut state, &victim, reason);
         }
         state.total += size;
         *state.by_namespace.entry(namespace.to_owned()).or_default() += size;
