@@ -52,6 +52,20 @@ pub struct CdnConfig {
     /// The local artifact cache on disk, in MiB, in `data_dir/cdn-artifacts`.
     #[serde(default = "default_cache_mb")]
     pub cache_mb: u64,
+    /// Which [`CacheStorage`] holds the local artifact cache.
+    #[serde(default)]
+    pub cache_engine: CacheEngine,
+}
+
+/// The artifact cache's engine (#95 / B-47); both store under `data_dir/cdn-artifacts`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheEngine {
+    /// Foyer's memory and disk tiers.
+    #[default]
+    Foyer,
+    /// One plain file per artifact.
+    Filesystem,
 }
 
 fn default_cache_mb() -> u64 {
@@ -64,6 +78,7 @@ impl From<ServiceConfig> for CdnConfig {
             service,
             s3: None,
             cache_mb: default_cache_mb(),
+            cache_engine: CacheEngine::default(),
         }
     }
 }
@@ -80,6 +95,7 @@ impl fmt::Debug for CdnConfig {
             .field("service", &self.service)
             .field("s3", &self.s3)
             .field("cache_mb", &self.cache_mb)
+            .field("cache_engine", &self.cache_engine)
             .finish()
     }
 }
@@ -91,29 +107,37 @@ const PREWARM: Duration = Duration::from_secs(1);
 #[cfg(not(madsim))]
 const CACHE_MEMORY_MB: u64 = 256;
 
-/// Artifacts in the configured bucket through the Foyer cache, or in the shared in-memory model in simulation builds.
+/// Artifacts in the configured bucket through the configured cache, or in the shared in-memory model in simulation
+/// builds.
 async fn artifacts(
     node: &NodeConfig,
     s3: Option<&S3Config>,
     cache_mb: u64,
+    cache_engine: CacheEngine,
     health: Arc<StorageHealth>,
 ) -> Result<Artifacts, ConfigError> {
     #[cfg(not(madsim))]
     let (origin, cache): (Arc<dyn Origin>, Arc<dyn CacheStorage>) = {
         let s3 = s3.ok_or_else(|| ConfigError("bedrock-cdn needs [s3] for artifacts".into()))?;
         let store = bedrock_lib::s3::object_store(s3).map_err(|e| ConfigError(e.to_string()))?;
-        let cache = artifact_storage::Foyer::open(
-            &node.data_dir.join("cdn-artifacts"),
-            CACHE_MEMORY_MB,
-            cache_mb,
-        )
-        .await
-        .map_err(|e| ConfigError(format!("opening the artifact cache: {e}")))?;
-        (Arc::new(artifact_storage::S3(store)), Arc::new(cache))
+        let dir = node.data_dir.join("cdn-artifacts");
+        // ponytail: switching engines leaves the other engine's files in `dir`; delete them by hand.
+        let cache: Arc<dyn CacheStorage> = match cache_engine {
+            CacheEngine::Foyer => Arc::new(
+                artifact_storage::Foyer::open(&dir, CACHE_MEMORY_MB, cache_mb)
+                    .await
+                    .map_err(|e| ConfigError(format!("opening the artifact cache: {e}")))?,
+            ),
+            CacheEngine::Filesystem => Arc::new(
+                artifact_storage::Filesystem::open(&dir, cache_mb)
+                    .map_err(|e| ConfigError(format!("opening the artifact cache: {e}")))?,
+            ),
+        };
+        (Arc::new(artifact_storage::S3(store)), cache)
     };
     #[cfg(madsim)]
     let (origin, cache): (Arc<dyn Origin>, Arc<dyn CacheStorage>) = {
-        let _ = (node, s3, cache_mb);
+        let _ = (node, s3, cache_mb, cache_engine);
         (
             artifact_storage::Memory::shared(),
             Arc::new(artifact_storage::Memory::default()),
@@ -141,6 +165,7 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
         service: config,
         s3,
         cache_mb,
+        cache_engine,
     } = config.into();
     config.validate()?;
     tracing::info!(node_id = %config.node.node_id, datasets = ?config.datasets, "starting bedrock-cdn");
@@ -182,8 +207,16 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
     let members = Arc::new(members);
     let tls = bedrock_lib::transport::tls::start(&config.node, "cdn", &admin).await?;
     let peers = Arc::new(bedrock_lib::transport::Peers::new(&admin).with_tls(tls.clone()));
-    let artifacts =
-        Arc::new(artifacts(&config.node, s3.as_ref(), cache_mb, storage.clone()).await?);
+    let artifacts = Arc::new(
+        artifacts(
+            &config.node,
+            s3.as_ref(),
+            cache_mb,
+            cache_engine,
+            storage.clone(),
+        )
+        .await?,
+    );
     let session = bedrock_lib::relays::client::Session::join(
         peers.clone(),
         config.relays.clone(),

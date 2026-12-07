@@ -11,6 +11,9 @@ api = "api.core:7002"
 s3_endpoint = "https://s3.example.internal"
 # The local artifact cache on disk, in MiB.
 cache_mb = 10240
+# Its engine: "foyer" (default) or "filesystem", one plain file per artifact (B-47).
+# Switching engines leaves the other engine's files in data_dir/cdn-artifacts; delete them by hand.
+# cache_engine = "foyer"
 
 # Artifacts live under `artifacts/{sha256}` (B-30); the bucket is shared with the API.
 # Credentials come from BEDROCK_S3__ACCESS_KEY_ID and BEDROCK_S3__SECRET_ACCESS_KEY.
