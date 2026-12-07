@@ -497,3 +497,91 @@ async fn a_set_is_ready_only_when_both_owners_hold_every_artifact_verified() {
         "an empty set is ready"
     );
 }
+
+/// A held-only ask answers `NotFound` only for a miss; a cache that cannot answer is `Unavailable` (#91 / B-43), so a
+/// repair does not take it for a holder without the artifact.
+#[tokio::test]
+async fn a_held_only_miss_is_not_found_and_a_failed_cache_unavailable() {
+    use crate::artifact_storage::{Body, DATASET, LAYER};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Read {
+        Miss,
+        CacheError,
+        BodyError,
+        Quarantined,
+    }
+
+    #[async_trait]
+    impl CacheStorage for Read {
+        async fn get(&self, _: &Hash) -> StorageResult<Option<Body>> {
+            match self {
+                Self::Miss => Ok(None),
+                Self::CacheError => Err(unavailable("cache read failed".into())),
+                Self::BodyError => Ok(Some(Box::pin(tokio_stream::once(Err(unavailable(
+                    "body read failed".into(),
+                )))))),
+                Self::Quarantined => panic!("a quarantined cache must not be read"),
+            }
+        }
+        async fn put(&self, _: &Hash, _: Body) -> StorageResult<()> {
+            unreachable!()
+        }
+        async fn contains(&self, _: &Hash) -> StorageResult<bool> {
+            unreachable!()
+        }
+        async fn delete(&self, _: &Hash) -> StorageResult<()> {
+            Ok(())
+        }
+        fn inventory(&self) -> StorageResult<Vec<(Hash, u64)>> {
+            unreachable!()
+        }
+        fn usage(&self) -> StorageResult<u64> {
+            unreachable!()
+        }
+    }
+
+    let hash = Hash::of(b"artifact");
+    for read in [
+        Read::Miss,
+        Read::CacheError,
+        Read::BodyError,
+        Read::Quarantined,
+    ] {
+        let admin = Admin::new();
+        let health = StorageHealth::new(&admin);
+        if matches!(read, Read::Quarantined) {
+            health.report(
+                DATASET,
+                LAYER,
+                &StorageError::Corruption(bedrock_lib::cdn::error_context(
+                    "cache", &hash, "damaged",
+                )),
+            );
+        }
+        let origin = Gated::new(&[], true);
+        let artifacts = Arc::new(Artifacts::new(origin.clone(), Arc::new(read), health));
+        let transfer = Transfer::new(
+            artifacts,
+            Arc::new(Peers::new(&admin)),
+            &protection::Metrics::new(&admin),
+            &Metrics::new(&admin),
+        );
+        let request = Request::new(pb::FetchRequest {
+            hash: Bytes::copy_from_slice(&hash.0),
+            held_only: true,
+        });
+        let code = transfer.fetch(request).await.err().unwrap().code();
+        let expected = if matches!(read, Read::Miss) {
+            Code::NotFound
+        } else {
+            Code::Unavailable
+        };
+        assert_eq!(code, expected, "{read:?}");
+        assert_eq!(
+            origin.gets.load(Ordering::SeqCst),
+            0,
+            "held-only never reads S3"
+        );
+    }
+}

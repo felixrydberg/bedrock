@@ -186,6 +186,109 @@ fn repairs_ask_the_other_holding_owners_first() {
     assert!(!holders(&directory, &members, "d", &artifact).1);
 }
 
+/// Withdrawing absence evidence must revoke readiness before a failed, overloaded or cancelled repair (#91 / B-43).
+#[tokio::test]
+async fn repair_reports_dropped_absence_before_fetching() {
+    use crate::artifact_storage::{Memory, Origin};
+    use crate::artifact_transfer::Metrics;
+    use bedrock_lib::admin::Admin;
+    use bedrock_lib::health::{protection, storage::StorageHealth};
+    use bedrock_lib::transport::Peers;
+    use std::task::Poll;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Fetch {
+        Failed,
+        Busy,
+        Pending,
+    }
+
+    #[async_trait::async_trait]
+    impl Origin for Fetch {
+        async fn put(&self, _: &Hash, _: bytes::Bytes) -> StorageResult<()> {
+            unreachable!()
+        }
+        async fn get(&self, hash: &Hash) -> StorageResult<Option<bytes::Bytes>> {
+            let context = bedrock_lib::cdn::error_context("origin", hash, "fetch failed");
+            match self {
+                Self::Failed => Err(StorageError::IoError(context)),
+                Self::Busy => Err(StorageError::Overloaded(context)),
+                Self::Pending => std::future::pending().await,
+            }
+        }
+    }
+
+    for fetch in [Fetch::Failed, Fetch::Busy, Fetch::Pending] {
+        let admin = Admin::new();
+        let engine = Arc::new(MemoryEngine::new("cdn"));
+        let hash = Hash::of(b"artifact");
+        let key = ref_key(&hash, "d1").unwrap();
+        apply(&engine, "deployments", &key, Some(b""));
+        let refs = BTreeSet::from([l2_key(
+            hash_of("cdn", "deployments", &key),
+            "deployments",
+            &key,
+        )]);
+        let absent = Absent::default();
+        absent.lock().unwrap().insert(hash, refs.clone());
+        let artifacts = Arc::new(Artifacts::new(
+            Arc::new(fetch),
+            Arc::new(Memory::default()),
+            StorageHealth::new(&admin),
+        ));
+        let holding = Holding {
+            engine: engine.clone(),
+            artifacts: artifacts.clone(),
+            absent: absent.clone(),
+        };
+        let spans = [Span { start: 0, end: 0 }];
+        assert_eq!(holding.held("cdn", &spans, &[1]), [(spans[0], 1)]);
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let reported = reports.clone();
+        let prewarm = Prewarm {
+            engine,
+            placement: Box::new(|| unreachable!()),
+            me: "a".into(),
+            lane: "cell/warm".into(),
+            artifacts: artifacts.clone(),
+            transfer: Arc::new(Transfer::new(
+                artifacts,
+                Arc::new(Peers::new(&admin)),
+                &protection::Metrics::new(&admin),
+                &Metrics::new(&admin),
+            )),
+            replicas: Gauge::default(),
+            absent,
+            report: Box::new(move || {
+                reported
+                    .lock()
+                    .unwrap()
+                    .push(holding.held("cdn", &spans, &[1]));
+            }),
+        };
+        let sources = Sources {
+            holders: vec![],
+            unresolved: false,
+            ahead: vec![],
+            refs,
+        };
+        // Poll once, including a fetch that never completes, then drop it to cancel the repair.
+        let mut repair = Box::pin(prewarm.repair(&hash, &sources));
+        let result = std::future::poll_fn(|cx| Poll::Ready(repair.as_mut().poll(cx))).await;
+        match fetch {
+            Fetch::Failed => assert!(matches!(result, Poll::Ready(Err(Error::Failed(_))))),
+            Fetch::Busy => assert!(matches!(result, Poll::Ready(Err(Error::Busy(_))))),
+            Fetch::Pending => assert!(result.is_pending()),
+        }
+        drop(repair);
+        assert_eq!(
+            *reports.lock().unwrap(),
+            [vec![]],
+            "{fetch:?}: not ready was reported"
+        );
+    }
+}
+
 /// A range is reported held once every artifact its ref keys retain is cached or proven absent from S3 (#91 / B-43);
 /// artifacts of other ranges do not count.
 #[tokio::test]

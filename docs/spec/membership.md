@@ -200,8 +200,9 @@ cache, or S3 proved it absent (user decision 2026-12-04: an orphan ref key does 
 holds only while the artifact's ref keys are the ones it was checked for, and only when every holder asked answered: a
 new ref key, as a publish writes after its upload, or a holder that failed, leaves the span unheld until a later pass.
 A holder that fails for another reason, or one the directory lists that is not a member the node can ask, is skipped
-for the owners ahead and S3. Each repair attempt starts without the evidence, so only its own answer counts, and a
-repair that fills the cache or records absence reports at once. A holder or S3 that is
+for the owners ahead and S3, and then no absence is recorded even if every holder it could ask and S3 answer absent:
+the span stays unheld. Each repair attempt starts without the evidence, reporting at once if it dropped some, so only
+its own answer counts, and a repair that fills the cache or records absence reports at once. A holder or S3 that is
 overloaded ends the repair pass, and an S3 error leaves the artifact missing: in either case the span stays unheld until a
 later pass fetches the artifact. A copy still catching up names no artifact it lacks, so it would look held: the holding relay
 keeps a reported span only if the member had acknowledged its streams through their target when the report arrived.
@@ -219,8 +220,10 @@ report. An artifact S3 proved absent has no bytes anywhere, so nothing is owed f
 `BytesHeld` checks that every `ready` or `leaving` owner holds the bytes, so with `NoDropBeforeReady` a range keeps a
 holder of every artifact S3 has through every handoff while one of its holders remains in membership. Once the last
 holder is removed from membership (killed past the grace period), its entry may go and `BytesHeld` holds vacuously: the
-new owners repair from S3, and the checks promise no L2 holder through such a failure. The model keeps bytes on disk: the
-cache persists across restarts (#84 / B-36), and eviction is B-44's.
+new owners repair from S3, and the checks promise no L2 holder through such a failure. The model's restart guarantee
+applies only to bytes that persist on disk (#84 / B-36). Artifacts larger than Foyer's 16 MiB block remain memory-only
+and are lost when their holder restarts; the model does not guarantee a holder for those bytes after restart.
+Eviction is B-44's.
 
 | `Bug` | Breaks | What it does |
 | --- | --- | --- |

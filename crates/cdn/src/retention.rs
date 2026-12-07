@@ -306,8 +306,11 @@ impl Reconcile for Prewarm {
     }
 
     async fn repair(&self, sha256: &Hash, sources: &Sources) -> Result<(), Error> {
-        // Only this attempt's own answer counts: an S3 or holder error below leaves the artifact unheld.
-        self.absent.lock().unwrap().remove(sha256);
+        // Only this attempt's own answer counts: an S3 or holder error below leaves the artifact unheld. Dropped
+        // evidence is reported before any of that can fail or be cancelled.
+        if self.absent.lock().unwrap().remove(sha256).is_some() {
+            (self.report)();
+        }
         // Held-only asks never read S3 nor wait on another fetch, so asking holders behind this one cannot loop. They
         // share one transfer deadline, however many there are, so the rest of the repair's time is left for S3.
         let mut down = Vec::new();
