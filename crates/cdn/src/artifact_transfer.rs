@@ -329,7 +329,7 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
             .map(Hash)
             .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))?;
         let got = if request.get_ref().held_only {
-            Ok(self.artifacts.cached(&hash).await)
+            self.artifacts.lookup(&hash).await
         } else {
             self.get(&lane, &hash, &[]).await
         };

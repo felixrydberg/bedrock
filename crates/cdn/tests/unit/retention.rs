@@ -174,12 +174,16 @@ fn repairs_ask_the_other_holding_owners_first() {
         .into();
     let of = |me| {
         holders(&directory, &members, me, &artifact)
+            .0
             .into_iter()
             .map(|m| m.node_id)
             .collect::<Vec<_>>()
     };
     assert_eq!(of("a"), ["b", "c"], "d is not a member");
     assert_eq!(of("c"), ["b"]);
+    // d holds a copy no one can ask, so S3's absence proves nothing about it.
+    assert!(holders(&directory, &members, "a", &artifact).1);
+    assert!(!holders(&directory, &members, "d", &artifact).1);
 }
 
 /// A range is reported held once every artifact its ref keys retain is cached or proven absent from S3 (#91 / B-43);

@@ -82,18 +82,25 @@ pub fn sources(
 }
 
 /// The other owners of `sha256`'s range that hold their copy (`ready` or `leaving`), in directory order: those a
-/// repair asks for a verified copy first (#91 / B-43). Owners missing from `members` are skipped.
+/// repair asks for a verified copy first (#91 / B-43). Owners missing from `members` cannot be asked; the second value
+/// says whether there were any, since one may still hold the only copy.
 pub fn holders(
     directory: &Directory,
     members: &BTreeMap<String, Member>,
     me: &str,
     sha256: &Hash,
-) -> Vec<Member> {
-    placement::owners(directory, placement::content(&sha256.0))
+) -> (Vec<Member>, bool) {
+    let mut unresolved = false;
+    let holders = placement::owners(directory, placement::content(&sha256.0))
         .iter()
         .filter(|owner| owner.node != me && placement::holds(owner))
-        .filter_map(|owner| members.get(&owner.node).cloned())
-        .collect()
+        .filter_map(|owner| {
+            let member = members.get(&owner.node).cloned();
+            unresolved |= member.is_none();
+            member
+        })
+        .collect();
+    (holders, unresolved)
 }
 
 /// Retained artifacts S3 proved absent on this node's last try, each with the ref keys (physical) retaining it then:
@@ -190,6 +197,8 @@ fn failed(error: impl fmt::Display) -> Error {
 #[derive(Debug, Clone)]
 pub struct Sources {
     pub holders: Vec<Member>,
+    /// Some holder the directory lists is not a member this node can ask.
+    pub unresolved: bool,
     pub ahead: Vec<Member>,
     /// The ref keys (physical) retaining the artifact when planned, which S3's absence is recorded against.
     pub refs: BTreeSet<Vec<u8>>,
@@ -240,12 +249,14 @@ impl Reconcile for Prewarm {
             if !desired.contains_key(&sha256) && !unowned.contains(&sha256) {
                 match sources(&directory, &members, &self.me, &sha256) {
                     Some(ahead) => {
-                        let holders = holders(&directory, &members, &self.me, &sha256);
+                        let (holders, unresolved) =
+                            holders(&directory, &members, &self.me, &sha256);
                         let refs = BTreeSet::new();
                         desired.insert(
                             sha256,
                             Sources {
                                 holders,
+                                unresolved,
                                 ahead,
                                 refs,
                             },
@@ -265,7 +276,7 @@ impl Reconcile for Prewarm {
             .lock()
             .unwrap()
             .retain(|sha256, refs| desired.get(sha256).is_some_and(|s| s.refs == *refs));
-        // What the last pass fetched reaches the relays before this pass starts more.
+        // Each repair reports what it changed; this one covers ranges that need none, and evidence dropped above.
         // ponytail: one acknowledgement per pass (1 s) whether or not anything changed; report on change if that shows.
         (self.report)();
         // An unavailable (quarantined) cache serves nothing, so it holds no replicas; `actual` reports the failure.
@@ -295,6 +306,8 @@ impl Reconcile for Prewarm {
     }
 
     async fn repair(&self, sha256: &Hash, sources: &Sources) -> Result<(), Error> {
+        // Only this attempt's own answer counts: an S3 or holder error below leaves the artifact unheld.
+        self.absent.lock().unwrap().remove(sha256);
         // Held-only asks never read S3 nor wait on another fetch, so asking holders behind this one cannot loop. They
         // share one transfer deadline, however many there are, so the rest of the repair's time is left for S3.
         let mut down = Vec::new();
@@ -317,7 +330,7 @@ impl Reconcile for Prewarm {
         let timed_out = match tokio::time::timeout(DEADLINE, holders).await {
             Ok(Ok(Some(bytes))) => {
                 self.artifacts.fill(sha256, bytes).await;
-                self.absent.lock().unwrap().remove(sha256);
+                (self.report)();
                 return Ok(());
             }
             Ok(Ok(None)) => false,
@@ -333,18 +346,19 @@ impl Reconcile for Prewarm {
             .collect();
         match self.transfer.get(&self.lane, sha256, &ahead).await {
             Ok(Some(_)) => {
-                self.absent.lock().unwrap().remove(sha256);
+                (self.report)();
                 Ok(())
             }
             // Publishing uploads before it writes ref keys (B-33), so this is retried rather than trusted; meanwhile it
             // does not hold the range back. A holder that could not answer may still have it, so then it does
             // (user decision 2026-12-04: absent skips, outage blocks).
             Ok(None) => {
-                let mut absent = self.absent.lock().unwrap();
-                if down.is_empty() && !timed_out {
-                    absent.insert(*sha256, sources.refs.clone());
-                } else {
-                    absent.remove(sha256);
+                if down.is_empty() && !timed_out && !sources.unresolved {
+                    self.absent
+                        .lock()
+                        .unwrap()
+                        .insert(*sha256, sources.refs.clone());
+                    (self.report)();
                 }
                 Err(Error::Failed(format!(
                     "retained artifact {sha256} is not in S3"

@@ -682,6 +682,31 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         run,
         &placement::owners(&directory, placement::content(&sha256.0))[0].node,
     );
+    // The repair checked: an artifact of the killed node held by its range's owners alone, so the node replacing it
+    // verifiably lacked it (the reads below, and earlier retrievals, fill the caches of the nodes that serve them).
+    let mut check = None;
+    for file in &d1[1..] {
+        let candidate = Hash::of(&file.bytes);
+        let mut owned: Vec<String> =
+            placement::owners(&directory, placement::content(&candidate.0))
+                .iter()
+                .map(|o| o.node.clone())
+                .collect();
+        owned.sort();
+        let held = eu.holders(cluster, &candidate).await.map_err(|a| match a {
+            Attempt::Broke(v) | Attempt::Waiting(v) => v,
+        })?;
+        if owned.contains(&killed.name) && held == owned {
+            check = Some(candidate);
+            break;
+        }
+    }
+    let check = check.ok_or_else(|| {
+        broke(
+            "RepairedFromPeers",
+            format!("no artifact of {} is held by its owners alone", killed.name),
+        )
+    })?;
     let all = cdn_nodes(run, None);
     let s3_bytes = |nodes| {
         metric(
@@ -716,6 +741,10 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         ));
     }
     eventually(run, async || eu.two_holders(cluster, &sha256).await).await?;
+    eventually(run, async || eu.two_holders(cluster, &check).await).await?;
+    eventually(run, async || eu.ready(&d1, true).await).await?;
+    // Sampled once the cell is ready again, so no S3 read of the repair is missed, from the same processes.
+    restarted(&live, &generations_before)?;
     let repaired = s3_bytes(&live).await?;
     if repaired > before {
         return Err(broke(
@@ -726,7 +755,6 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
             ),
         ));
     }
-    eventually(run, async || eu.ready(&d1, true).await).await?;
     run.record(format!(
         "{} replaced from a peer; d1 ready again",
         killed.name

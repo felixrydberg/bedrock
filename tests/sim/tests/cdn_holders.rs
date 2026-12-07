@@ -319,22 +319,25 @@ async fn check(handle: Handle, nodes: BTreeMap<String, NodeId>) -> Vec<String> {
         started.elapsed().as_millis()
     ));
     // Drain two at once: their ranges hand off within the cell, and a range both own gets two new owners. Each new
-    // owner is ready only once it holds the bytes, so the leaving ones keep serving until then.
-    for node in ["cdn-2", "cdn-3"] {
-        order(
-            node,
-            &Drain {
-                scope: Scope::Node(node.into()),
-                datasets: vec!["cdn".into()],
-                namespace: None,
-                state: drain::State::Draining,
-                rate: 16,
-            },
-        )
-        .await;
-    }
+    // owner is ready only once it holds the bytes, so the leaving ones keep serving until then. The probe watches
+    // from before the first order until placement settles.
+    let orders = async {
+        for node in ["cdn-2", "cdn-3"] {
+            order(
+                node,
+                &Drain {
+                    scope: Scope::Node(node.into()),
+                    datasets: vec!["cdn".into()],
+                    namespace: None,
+                    state: drain::State::Draining,
+                    rate: 16,
+                },
+            )
+            .await;
+        }
+    };
     let drained = |directory: &Directory| !owns(directory, "cdn-2") && !owns(directory, "cdn-3");
-    let settled = probe.until(&live, "a holder drained", drained).await;
+    let ((), settled) = tokio::join!(orders, probe.until(&live, "a holder drained", drained));
     trace.push(format!(
         "{} drained {settled}",
         started.elapsed().as_millis()

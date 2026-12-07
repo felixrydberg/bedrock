@@ -111,13 +111,7 @@ impl Artifacts {
     /// nothing and takes no fills, so its inventory is unavailable rather than held or empty.
     pub fn inventory(&self) -> StorageResult<std::collections::BTreeSet<Hash>> {
         if !self.healthy() {
-            return Err(StorageError::Unavailable(ErrorContext {
-                engine: "cache",
-                instance: DATASET.into(),
-                file: None,
-                partition: None,
-                detail: "the artifact cache is quarantined".into(),
-            }));
+            return Err(quarantined());
         }
         Ok(self
             .cache
@@ -191,32 +185,52 @@ impl Artifacts {
     /// The cached artifact if the cache is in service and the artifact verifies. Otherwise a damaged one is evicted
     /// and reported, and the caller refetches it.
     pub(crate) async fn cached(&self, hash: &Hash) -> Option<Bytes> {
+        self.lookup(hash).await.ok().flatten()
+    }
+
+    /// The cached artifact, verified. `Ok(None)` only when the cache is in service and holds no verified copy, a damaged
+    /// one being evicted and reported; a quarantined cache or a failed read is an error, so a held-only ask does not
+    /// take it for a miss (#91 / B-43).
+    pub(crate) async fn lookup(&self, hash: &Hash) -> StorageResult<Option<Bytes>> {
         if !self.healthy() {
-            return None;
+            return Err(quarantined());
         }
-        let error = match self.cache.get(hash).await {
-            Ok(None) => return None,
+        let (error, failed) = match self.cache.get(hash).await {
+            Ok(None) => return Ok(None),
             Ok(Some(body)) => match collect(body).await {
                 Ok(bytes) if Hash::of(&bytes) == *hash => {
                     self.health.verified(DATASET, LAYER);
-                    return Some(bytes);
+                    return Ok(Some(bytes));
                 }
-                Ok(_) => StorageError::Corruption(error_context(
-                    "cache",
-                    hash,
-                    "cached artifact failed SHA-256 verification",
-                )),
-                Err(error) => error,
+                Ok(_) => (
+                    StorageError::Corruption(error_context(
+                        "cache",
+                        hash,
+                        "cached artifact failed SHA-256 verification",
+                    )),
+                    false,
+                ),
+                Err(error) => (error, true),
             },
-            Err(error) => error,
+            Err(error) => (error, true),
         };
         tracing::warn!(%hash, %error, "evicting a damaged cached artifact");
         self.health.report_contained(DATASET, LAYER, &error);
         if let Err(error) = self.cache.delete(hash).await {
             tracing::warn!(%hash, %error, "could not evict a damaged cached artifact");
         }
-        None
+        if failed { Err(error) } else { Ok(None) }
     }
+}
+
+fn quarantined() -> StorageError {
+    StorageError::Unavailable(ErrorContext {
+        engine: "cache",
+        instance: DATASET.into(),
+        file: None,
+        partition: None,
+        detail: "the artifact cache is quarantined".into(),
+    })
 }
 
 #[cfg(all(test, not(madsim)))]
