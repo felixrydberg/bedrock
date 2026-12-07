@@ -836,9 +836,10 @@ The cell value cache is memory only (user decision 2026-12-06): values expire wi
 disk tier would add an engine and health handling for little reuse. A value is HOT while cached; evicted or never
 admitted, it is WARM while a count-min frequency sketch still remembers its reads, and COLD once decay forgets them.
 Every lookup counts as a read. While the process budget and the namespace's share have room, every fill is admitted.
-Under pressure a fill is admitted only if its key was read more often than the entry it would displace: the least
-recently used entry for the budget, the namespace's own for its share. A newer revision replaces a cached key only when
-it fits its namespace's share; otherwise, the resident revision remains. Older revisions never replace newer ones.
+Under pressure a fill is admitted only if its key was read more often than every unexpired entry it must displace:
+the least recently used entries for the budget, the namespace's own for its share. A newer revision replaces a cached
+key only when it fits its namespace's share and passes the frequency check for any additional eviction victims;
+otherwise, the resident revision remains. Older revisions never replace newer ones.
 There is no recent-update window, because customer KV receives no push stream.
 
 Metrics, with no namespace labels: `kv_value_cache_lookups{result}`, `kv_value_cache_admitted`,

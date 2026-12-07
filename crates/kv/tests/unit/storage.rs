@@ -265,22 +265,44 @@ fn hit_rate_beats_the_b39_cache_on_a_skewed_workload_with_scans() {
 
 #[test]
 fn share_and_pressure_victims_commit_only_after_admission() {
-    for reject in [false, true] {
+    for (resident, rejection) in [
+        (false, None),
+        (false, Some("frequency")),
+        (true, None),
+        (true, Some("share")),
+        (true, Some("frequency")),
+    ] {
+        let reject = rejection.is_some();
         let cache = ValueCache::new(&Admin::new(), 800);
         for key in [b"0", b"1"] {
-            cache.fill_at("a", key, &[0; 38], 1, bedrock_lib::monotonic_now());
+            let value = vec![0; if resident { 28 } else { 38 }];
+            cache.fill_at("a", key, &value, 1, bedrock_lib::monotonic_now());
+        }
+        if resident {
+            cache.fill_at("a", b"2", &[0; 18], 1, bedrock_lib::monotonic_now());
         }
         for namespace in ["b", "c", "d", "e", "f", "g", "h", "i"] {
             cache.fill_at(namespace, b"0", &[0; 88], 1, bedrock_lib::monotonic_now());
-            if reject && namespace == "b" {
+            if rejection == Some("frequency") && namespace == "b" {
                 assert!(cache.get(namespace, b"0", 0).is_some());
             }
         }
-        // Fill the 100-byte namespace share by planning both 40-byte entries, then a 90-byte global victim.
+        if rejection == Some("share") {
+            assert!(cache.get("a", b"1", 0).is_some());
+        }
+        // The 100-byte fill needs both namespace victims and a 90-byte global victim, even when replacing a resident.
         assert_eq!(cache.inner.lock().unwrap().total, 800);
-        assert!(cache.get("a", b"2", 0).is_none());
-        cache.fill_at("a", b"2", &[0; 98], 1, bedrock_lib::monotonic_now());
-        assert_eq!(cache.get("a", b"2", 0).is_none(), reject);
+        let previous = resident.then(|| (vec![0; 18], 1));
+        assert_eq!(cache.get("a", b"2", 0), previous);
+        cache.fill_at("a", b"2", &[0; 98], 2, bedrock_lib::monotonic_now());
+        assert_eq!(
+            cache.get("a", b"2", 0),
+            if reject {
+                previous
+            } else {
+                Some((vec![0; 98], 2))
+            }
+        );
         for key in [b"0", b"1"] {
             assert_eq!(cache.get("a", key, 0).is_some(), reject);
         }
@@ -289,11 +311,19 @@ fn share_and_pressure_victims_commit_only_after_admission() {
             cache.inner.lock().unwrap().total,
             if reject { 800 } else { 730 }
         );
+        assert_eq!(
+            cache.inner.lock().unwrap().by_namespace["a"],
+            if reject { 80 } else { 100 }
+        );
+        assert_eq!(cache.bytes.get(), if reject { 800 } else { 730 });
         for (reason, count) in [("share", 2), ("pressure", 1)] {
             assert_eq!(
                 cache.evicted.get_or_create(&Reason { reason }).get(),
                 if reject { 0 } else { count }
             );
+        }
+        if let Some(reason) = rejection {
+            assert_eq!(cache.rejected.get_or_create(&Reason { reason }).get(), 1);
         }
     }
 }

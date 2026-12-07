@@ -210,7 +210,8 @@ impl ValueCache {
 
     /// TTL starts when the source fetch began, rather than when a delayed response arrives.
     /// Older revisions never replace newer ones. A newer revision replaces a cached key only when it fits its
-    /// namespace's share of the byte budget; otherwise, the resident revision remains.
+    /// namespace's share of the byte budget and passes frequency checks for any additional eviction victims;
+    /// otherwise, the resident revision remains.
     pub fn fill_at(
         &self,
         namespace: &str,
@@ -250,11 +251,13 @@ impl ValueCache {
                 .inc();
             return;
         }
-        // A resident key was admitted before; its newer revision skips the frequency gate.
-        let resident = state.remove(&id);
+        // Credit the resident's bytes during planning, but replace it only after admission succeeds.
+        let resident_bytes = state
+            .entries
+            .peek(&id)
+            .map_or(0, |cached| Cached::bytes(&id, &cached.value));
         let reads = state.sketch.estimate(&id);
-        let admits =
-            |state: &CacheState, victim: &Id| resident || reads > state.sketch.estimate(victim);
+        let admits = |state: &CacheState, victim: &Id| reads > state.sketch.estimate(victim);
         let used = |state: &CacheState| state.by_namespace.get(namespace).copied().unwrap_or(0);
         // Choose every victim first and evict only once the fill is admitted, so a rejected fill removes nothing.
         // Expired entries go first; the namespace's share frees its own least recently used entries, then the process
@@ -265,9 +268,9 @@ impl ValueCache {
         // Membership only; the victims vector determines eviction order.
         #[allow(clippy::disallowed_types)]
         let mut victim_ids = std::collections::HashSet::new();
-        let (mut freed, mut freed_own) = (0, 0);
+        let (mut freed, mut freed_own) = (resident_bytes, resident_bytes);
         let mut reject = None;
-        if used(&state) + size > share {
+        if used(&state) + size > share + freed_own {
             let own = |expired: bool| {
                 state.entries.iter().rev().filter(move |(key, cached)| {
                     key.0 == namespace && (cached.expires <= now) == expired
@@ -276,6 +279,9 @@ impl ValueCache {
             for (key, cached) in own(true).chain(own(false)) {
                 if used(&state) + size <= share + freed_own {
                     break;
+                }
+                if key == &id {
+                    continue;
                 }
                 let reason = if cached.expires <= now {
                     "expired"
@@ -296,7 +302,7 @@ impl ValueCache {
                 if state.total + size <= self.budget + freed {
                     break;
                 }
-                if victim_ids.contains(key) {
+                if key == &id || victim_ids.contains(key) {
                     continue;
                 }
                 let reason = if cached.expires <= now {
@@ -314,9 +320,9 @@ impl ValueCache {
         }
         if let Some(reason) = reject {
             self.rejected.get_or_create(&Reason { reason }).inc();
-            self.bytes.set(state.total as i64);
             return;
         }
+        state.remove(&id);
         for (victim, reason) in victims {
             self.evict(&mut state, &victim, reason);
         }
