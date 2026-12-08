@@ -8,8 +8,10 @@
 //! - **Repair.** A `populating` owner with no leaving owner (the last one was removed), or a `ready` or `leaving` owner
 //!   whose store started empty (it lost its disk), copies the range from the actor's other slots: one scan of each
 //!   owner of the range in every cell of the DC, keeping per actor the more advanced log and the higher promise and
-//!   reservation. Every copied actor, and every actor no slot had a record of, is then `repaired`: it takes claims and
-//!   appends but counts towards no quorum until a claim above the reservation it copied commits (#131 / S-02b).
+//!   reservation. Every copied actor is then `repaired`: it takes claims and appends but counts towards no quorum until
+//!   a claim above the reservation it copied commits (#131 / S-02b). An actor no source had a record of is repaired too,
+//!   unless the copy read two slots of every part and none was repaired: then it votes (#77 / B-58). Such a copy
+//!   starts only [`HOLD`] after the node first tried to repair the range.
 //! - **Bootstrap.** A store that started empty while the node owned no range is `fresh`: a range it is then given
 //!   `ready` (a cell's first owners, `crates/relay` placement) has nothing anywhere to copy.
 //! - **Revoke.** A range the node no longer owns, once another owner is `ready`, is deleted with its marks.
@@ -18,7 +20,8 @@
 //! back during the copy may have been written elsewhere, so it is copied again.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bedrock_lib::actors;
@@ -31,6 +34,13 @@ use tonic::Status;
 
 use crate::serve::{blocking, status};
 use crate::store::{self, Store};
+
+/// How long a repair that could lift the range mark waits after this node first tried it, which is after the data was
+/// lost: longer than a claim attempt runs at the hosts (`compute` `Writer::open`: a heartbeat call, then at most eight
+/// rounds of a reserve and a claim call of 2 s each, about 35 s). A grant the lost copy gave an attempt still in flight
+/// is then at a peer too, or that attempt never completes a quorum; without the wait, two losses let two holders claim
+/// one epoch (`volume.tla` `Held`, bug "unheld", #77 / B-58).
+pub const HOLD: Duration = Duration::from_secs(40);
 
 /// Where a copy reads from: one owner's part `[start, end)` of the range (`end` 0 meaning 2⁶⁴).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +73,9 @@ pub struct Repair {
     peers: Arc<dyn Peers>,
     node: String,
     cell: String,
+    /// When this node first tried each range's clean repair, by start and end ([`HOLD`]).
+    // ponytail: an entry stays if the range changes before its repair lands; prune on revoke if that piles up.
+    holding: Mutex<BTreeMap<(u64, u64), tokio::time::Instant>>,
 }
 
 impl Repair {
@@ -72,6 +85,7 @@ impl Repair {
             peers,
             node: node.to_owned(),
             cell: cell.to_owned(),
+            holding: Mutex::default(),
         }
     }
 
@@ -179,7 +193,7 @@ impl Repair {
                         };
                         self.copy(&[source], false, start, end).await?;
                     }
-                    None => self.repair(start, end).await?,
+                    None => self.repair(start, end, owners).await?,
                 }
             }
             _ => {
@@ -188,7 +202,7 @@ impl Repair {
                     || self.store.repaired().overlaps(start, end)
                     || self.store.held().overlaps(start, end)
                 {
-                    self.repair(start, end).await?;
+                    self.repair(start, end, owners).await?;
                 }
             }
         }
@@ -196,9 +210,50 @@ impl Repair {
     }
 
     /// Copies `[start, end)` from the actor's other slots and leaves it repaired.
-    async fn repair(&self, start: u64, end: u64) -> Result<(), Status> {
+    async fn repair(
+        &self,
+        start: u64,
+        end: u64,
+        owners: &[bedrock_lib::placement::Owner],
+    ) -> Result<(), Status> {
         let sources = self.peers.sources(start, end).await?;
-        self.copy(&sources, true, start, end).await
+        // A copy from one source leaves the range marked `repaired`, and only a later clean repair lifts that. Where this
+        // node's view lists two other owners, wait for routes that list them too: a lagging table gave one (soak seed 1,
+        // #77 / B-58).
+        let listed = owners
+            .iter()
+            .filter(|o| o.node != self.node && o.state != State::Populating)
+            .count();
+        let mut parts: BTreeMap<(u64, u64), usize> = BTreeMap::new();
+        for source in &sources {
+            *parts.entry((source.start, source.end)).or_default() += 1;
+        }
+        if listed >= 2 && (parts.is_empty() || parts.values().any(|n| *n < 2)) {
+            return Err(Status::unavailable(
+                "the routes list fewer sources than this node's view",
+            ));
+        }
+        // Only a copy that may come out clean lifts the mark, so only it waits out the claims in flight at the loss.
+        if !parts.is_empty() && parts.values().all(|n| *n >= 2) {
+            let now = bedrock_lib::monotonic_now();
+            let first = *self
+                .holding
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry((start, end))
+                .or_insert(now);
+            if now < first + HOLD {
+                return Err(Status::unavailable(
+                    "waiting out claim attempts in flight at the data loss",
+                ));
+            }
+        }
+        self.copy(&sources, true, start, end).await?;
+        self.holding
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(start, end));
+        Ok(())
     }
 
     /// Replaces what this node has of `[start, end)` with a copy of `sources`, one hash-ordered scan each.
@@ -219,6 +274,13 @@ impl Repair {
         })
         .await?
         .map_err(status)?;
+        // A repair that copies at least two slots of every part, none of them repaired, leaves no actor unseen that
+        // could hold a promise, so it lifts the range mark (`volume.tla` `Blank`, #77 / B-58).
+        let mut parts: BTreeMap<(u64, u64), usize> = BTreeMap::new();
+        for source in sources {
+            *parts.entry((source.start, source.end)).or_default() += 1;
+        }
+        let mut clean = repair && !parts.is_empty() && parts.values().all(|n| *n >= 2);
         for source in sources {
             let mut after = Vec::new();
             let mut actor: Vec<pb::Record> = Vec::new();
@@ -239,6 +301,7 @@ impl Repair {
                             .map_err(status)?;
                     }
                 }
+                clean &= reply.repaired.is_empty();
                 if let Some(last) = reply.records.last() {
                     after = last.key.clone();
                 }
@@ -260,9 +323,15 @@ impl Repair {
             self.take(source, actor, repair).await?;
         }
         let store = self.store.clone();
-        blocking(move || store.adopt(start, end))
-            .await?
-            .map_err(status)?;
+        blocking(move || {
+            store.adopt(start, end)?;
+            if clean {
+                store.unmark_repaired(start, end)?;
+            }
+            Ok::<_, store::Error>(())
+        })
+        .await?
+        .map_err(status)?;
         Ok(())
     }
 
@@ -404,6 +473,10 @@ impl Holdings for Held {
 
     fn held(&self, _dataset: &str, spans: &[Span], generations: &[u64]) -> Vec<(Span, u64)> {
         report(&self.0.holding(&kept(spans, generations)))
+    }
+
+    fn all(&self, _dataset: &str) -> Vec<Span> {
+        report(&self.0.held()).into_iter().map(|(s, _)| s).collect()
     }
 }
 

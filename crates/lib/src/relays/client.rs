@@ -66,8 +66,8 @@ struct Pushed {
 /// A member's own record of which ranges of a dataset no relay streams (`volume`) it holds a complete copy of (#114 /
 /// S-06, `docs/spec/handoff.tla` with `Reported`). The relay counts the member ready for a range only from its report.
 pub trait Holdings: Send + Sync {
-    /// Called once the member's own view has reached the pushed set `spans`, with the member's generation of each, before
-    /// the set is acknowledged. Forgets, durably, any held range outside `spans` or held for another generation, so a
+    /// Called once the member's own view has reached the pushed set `spans`, with the member's generation of each, and
+    /// confirms every held range the set drops, before the set is acknowledged. Forgets, durably, any held range outside `spans` or held for another generation, so a
     /// range revoked and assigned again is copied again. Returns the held ranges with their generations, which the
     /// acknowledgement reports.
     fn settle(
@@ -79,6 +79,19 @@ pub trait Holdings: Send + Sync {
     /// The held ranges inside the set already settled, for a report after a copy. Forgets nothing: the member's view
     /// may already be ahead of that set, and a copy it made for the newer assignment must stay held.
     fn held(&self, dataset: &str, spans: &[pb::Span], generations: &[u64]) -> Vec<(pb::Span, u64)>;
+    /// Every range held, of any generation, so a pushed set's drops can be confirmed before [`Holdings::settle`].
+    fn all(&self, dataset: &str) -> Vec<pb::Span>;
+}
+
+/// Members whose copy of `dataset` is quarantined, with the quarantined ranges ([`ranges::Unhealthy`]).
+fn unhealthy(members: &BTreeMap<String, pb::Member>, dataset: &str) -> ranges::Unhealthy {
+    members
+        .values()
+        .filter_map(|member| {
+            let ranges = crate::membership::quarantined(member, dataset)?;
+            Some((member.node_id.clone(), ranges))
+        })
+        .collect()
 }
 
 fn span(range: Option<(u64, u64)>) -> Option<pb::Span> {
@@ -1653,9 +1666,9 @@ async fn connected(
             if entry.2 {
                 state.rebuilt.insert(scope.clone(), consumer.rebuild);
             }
-            if effect.head.is_some() {
-                entry.1 = effect.head;
-            }
+            // A recovery's confirmation names the head it was made against, which a later announcement may have passed
+            // (#77 / B-58): the known head only grows.
+            entry.1 = entry.1.max(effect.head);
             if let Some(error) = effect.error {
                 state.error = Some(error);
             } else if intake.failed.is_empty() {
@@ -1762,13 +1775,7 @@ async fn settle(
             // Held ranges a refused cut leaves whole: a merge or new range over them waits for the next push.
             let mut blocked = Vec::new();
             for change in &plan.changed {
-                let unhealthy = members
-                    .values()
-                    .filter_map(|member| {
-                        let ranges = crate::membership::quarantined(member, &dataset)?;
-                        Some((member.node_id.clone(), ranges))
-                    })
-                    .collect();
+                let unhealthy = unhealthy(&members, &dataset);
                 let confirmed =
                     ranges::confirm(directories.get(&dataset), &node, change, &unhealthy);
                 let confirmed = match confirmed {
@@ -1843,8 +1850,30 @@ async fn settle(
                 .await?;
             }
         }
-        let report = holdings(pushed, &frame, true);
-        if pushed.holdings.contains_key(&dataset) {
+        // A held range the set drops is forgotten only as the view confirms, as a streamed one is deleted
+        // (`handoff.tla`, `Confirms`): a relay that lost its view pushes an empty set, and every owner forgetting at
+        // once would repair from no held copy (#77 / B-58).
+        let mut confirmed = true;
+        if let Some(holdings) = pushed.holdings.get(&dataset) {
+            let held: Vec<Range> = holdings
+                .all(&dataset)
+                .iter()
+                .filter_map(|s| range(Some(s)))
+                .collect();
+            for change in ranges::plan(&held, &[], &frame.spans)?.changed {
+                let unhealthy = unhealthy(&members, &dataset);
+                if let Err(reason) =
+                    ranges::confirm(directories.get(&dataset), &node, &change, &unhealthy)
+                {
+                    tracing::warn!(%dataset, held = ?change.held, %reason, "refused forgetting a range the directory view does not confirm");
+                    refused.extend(change.dropped.iter().filter_map(|d| span(Some(*d))));
+                    reasons.push(reason);
+                    confirmed = false;
+                }
+            }
+        }
+        let report = holdings(pushed, &frame, confirmed);
+        if confirmed && pushed.holdings.contains_key(&dataset) {
             pushed.applied.insert(dataset.clone(), frame.clone());
         }
         let ack = pb::RangesAck {

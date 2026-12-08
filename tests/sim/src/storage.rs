@@ -1287,14 +1287,12 @@ impl Disks {
         engines
             .entry(key)
             .or_insert_with(|| {
-                // Applier bugs and cache-tail loss target disposable replicas, not the cell's fsynced Raft authority.
+                // Applier bugs and cache-tail loss target disposable replicas, not the cell's fsynced Raft authority, and
+                // not volume slots, which sync every batch before they answer (#77 / B-58).
                 let bug = self.bug.filter(|_| name != "replay" && name != "control");
-                let engine = SimEngine::new(
-                    name,
-                    self.faults.clone(),
-                    bug,
-                    self.losable && name != "control",
-                );
+                let synced = name == "control" || name == "volume";
+                let engine =
+                    SimEngine::new(name, self.faults.clone(), bug, self.losable && !synced);
                 Arc::new(engine.recorded(self.fingerprint.clone()))
             })
             .clone()
@@ -1308,6 +1306,14 @@ impl Disks {
             .filter(|((dir, _), _)| dir == data_dir)
             .map(|(_, engine)| engine.clone())
             .collect()
+    }
+
+    /// Loses every disk under `data_dir`, as a replaced machine would: the next open there starts empty.
+    pub fn wipe(&self, data_dir: &Path) {
+        self.engines
+            .lock()
+            .unwrap()
+            .retain(|(dir, _), _| dir != data_dir);
     }
 
     pub fn get(&self, data_dir: &Path, name: &str) -> Option<Arc<SimEngine>> {

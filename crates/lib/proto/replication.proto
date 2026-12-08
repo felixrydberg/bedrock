@@ -66,9 +66,11 @@ message Member {
   // for placement to balance on. Not metric labels: a cell has thousands of ranges.
   repeated RangeSize sizes = 15;
 }
-// `middle` is a hash inside the span with about half of its bytes below it, or 0 when unknown.
+// `middle` is a hash inside the span with about half of its bytes below it, or 0 when unknown. `healing` (#77 / B-58):
+// the span holds a repaired slot that still waits for a claim to vote again, so placement moves no range of it to
+// another member (Rivet Depot's learner gate) until the slot votes.
 message Damaged { string dataset = 1; repeated Span spans = 2; }
-message RangeSize { Span span = 1; uint64 bytes = 2; uint64 middle = 3; }
+message RangeSize { Span span = 1; uint64 bytes = 2; uint64 middle = 3; bool healing = 4; }
 // B-16 L2 placement directory entry, under key `range/{dataset}/{start}` (16 lowercase hex digits) in the same
 // namespace as `Member`. The range ends where the dataset's next starts, or at 2^64.
 message Range {

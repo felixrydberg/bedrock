@@ -609,9 +609,43 @@ fn measure(directory: &Directory, members: &mut BTreeMap<String, pb::Member>) {
                     }),
                     bytes: bytes as u64,
                     middle: if high < end { high as u64 } else { 0 },
+                    healing: false,
                 });
         }
     }
+}
+
+/// #77 / B-58: a range an owner reports healing gives nothing to a joiner until its repaired slots vote again, as Rivet
+/// Depot's next membership change waits for its learner; the other ranges still move.
+#[test]
+fn a_healing_range_is_no_rebalance_donor() {
+    let mut members = cell(12, 4);
+    let mut directory = Directory::new();
+    converge(&mut directory, &members, &BTreeSet::new());
+    members.insert("new".into(), node("new", "d2", 4.0, 1000));
+    measure(&directory, &mut members);
+    let free = assign(&directory, &members, &BTreeSet::new(), R, usize::MAX);
+    let taken: BTreeSet<u64> = free.keys().copied().collect();
+    assert!(!taken.is_empty());
+    let healing = *taken.first().unwrap();
+    for size in members.values_mut().flat_map(|m| m.sizes.iter_mut()) {
+        size.healing = size.span.as_ref().unwrap().start == healing;
+    }
+    let gated = assign(&directory, &members, &BTreeSet::new(), R, usize::MAX);
+    assert!(
+        !gated.contains_key(&healing),
+        "a healing range moved: {gated:?}"
+    );
+    assert!(!gated.is_empty(), "other ranges still move");
+    // A holder whose reports do not cover the range yet has not shown it healed either.
+    for member in members.values_mut() {
+        member.sizes.retain_mut(|size| {
+            size.healing = false;
+            size.span.as_ref().unwrap().start != healing
+        });
+    }
+    let unreported = assign(&directory, &members, &BTreeSet::new(), R, usize::MAX);
+    assert!(!unreported.contains_key(&healing), "{unreported:?}");
 }
 
 #[test]
@@ -756,6 +790,7 @@ fn a_hot_range_one_hash_wide_is_not_moved_to_overfill_another_member() {
             }),
             bytes,
             middle: 0,
+            healing: false,
         }];
     }
     // Moving the hot hash whole would leave its taker twice over target, and the next plan would move it on.

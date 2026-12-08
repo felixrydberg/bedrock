@@ -1367,6 +1367,85 @@ async fn pushed_revokes_wait_for_the_view_are_refused_unless_it_confirms_then_dr
     }
 }
 
+/// Holds its spans until a settled set leaves them out.
+struct Holding(Mutex<Vec<pb::Span>>);
+
+impl Holdings for Holding {
+    fn settle(
+        &self,
+        _: &str,
+        spans: &[pb::Span],
+        _: &[u64],
+    ) -> Result<Vec<(pb::Span, u64)>, Status> {
+        self.0.lock().unwrap().retain(|held| spans.contains(held));
+        Ok(self.held("", spans, &[]))
+    }
+
+    fn held(&self, _: &str, spans: &[pb::Span], _: &[u64]) -> Vec<(pb::Span, u64)> {
+        let held = self.0.lock().unwrap();
+        held.iter()
+            .filter(|h| spans.contains(h))
+            .map(|h| (*h, 1))
+            .collect()
+    }
+
+    fn all(&self, _: &str) -> Vec<pb::Span> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// A relay that lost its directory view pushes an empty set. Forgetting on it sent every volume owner to repair at
+/// once, from no held copy, and lost what they acknowledged (#77 / B-58, VOPR seed 279).
+#[tokio::test]
+async fn a_held_range_is_forgotten_only_once_the_view_confirms_the_drop() {
+    use pb::range::owner::State::Ready;
+    use pb::relay_request::Kind;
+    let whole = pb::Span { start: 0, end: 0 };
+    let holding = Arc::new(Holding(Mutex::new(vec![whole])));
+    let me: Scope = ("membership".into(), "quicksilver.c1".into(), None);
+    let mut pushed = Pushed {
+        groups: Groups::new(),
+        ranged: BTreeMap::new(),
+        me: Some(("n1".into(), me.clone())),
+        pending: BTreeMap::new(),
+        retired: BTreeSet::new(),
+        merges: BTreeMap::new(),
+        holdings: BTreeMap::from([("quicksilver".into(), holding.clone() as Arc<dyn Holdings>)]),
+        applied: BTreeMap::new(),
+        reports: Default::default(),
+    };
+    let progress = Mutex::new(Progress::default());
+    let changes = Watched::new(0);
+    let (tx, mut rx) = mpsc::channel::<pb::RelayRequest>(16);
+    // The view still lists the node: refused, and still held.
+    let mut ack = async |view: Consumer, revision| {
+        let mut consumers = BTreeMap::from([(me.clone(), view)]);
+        pushed
+            .pending
+            .insert("quicksilver".into(), pushed_ranges(revision, &[]));
+        settle(&tx, &mut consumers, &mut pushed, &progress, &changes)
+            .await
+            .unwrap();
+        match rx.try_recv().map(|r| r.kind) {
+            Ok(Some(Kind::Ranges(ack))) => ack,
+            other => panic!("expected an acknowledgement, got {other:?}"),
+        }
+    };
+    let refused = ack(view(6, &[(0, &[("n1", Ready)])]), 6).await;
+    assert_eq!(refused.refused, [whole]);
+    assert!(
+        refused.reason.contains("still an owner"),
+        "{}",
+        refused.reason
+    );
+    assert_eq!(holding.all(""), [whole]);
+
+    // Once it confirms the range moved to a ready owner, the hold goes.
+    let confirmed = ack(view(7, &[(0, &[("n2", Ready)])]), 7).await;
+    assert!(confirmed.refused.is_empty());
+    assert!(holding.all("").is_empty());
+}
+
 #[tokio::test]
 async fn rebuild_counts_only_after_a_fresh_verified_bootstrap() {
     let engine = Arc::new(MemoryEngine::new("auth"));

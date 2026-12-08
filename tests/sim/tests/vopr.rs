@@ -1,6 +1,11 @@
 //! #25 / B-23 Layer 2, after TigerBeetle's VOPR: one seed drives the real `bedrock-api`, `bedrock-relay`,
-//! `bedrock-quicksilver`, `bedrock-cdn` and `bedrock-kv` run functions through storage, network and process faults while
-//! clients write, and the history checker tries to catch an invariant breaking.
+//! `bedrock-quicksilver`, `bedrock-cdn`, `bedrock-kv`, `bedrock-volume`, `bedrock-compute` and `bedrock-gateway` run
+//! functions through storage, network and process faults while clients write and read, and the history checker tries to
+//! catch an invariant breaking.
+//!
+//! The load writes Quicksilver and CDN keys through the API and reads them back through the shared client, and drives
+//! customer KV through `bedrock-kv` ([`kv`], #77 / B-58). An observer follows `quicksilver/infrastructure` event by event
+//! into the history, which so also knows the namespace records `bedrock-kv` commits there.
 //!
 //! Each run has two phases. Safety: faults run continuously. Liveness: faults stop and everything must converge within
 //! [`LIVENESS_BOUND`]. The seed picks the fault classes and rates, leaving whole classes out so rare combinations come up
@@ -13,6 +18,9 @@
 //! [`OPEN`]. `BEDROCK_VOPR_FAULTS=storage,rpc` restricts the classes a seed may pick.
 #![cfg(madsim)]
 
+#[path = "vopr/kv.rs"]
+mod kv;
+
 // B-61: allocation is a large share of a run. Memory figures from long runs are therefore mimalloc's, not glibc's.
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -20,7 +28,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -68,6 +76,33 @@ const OPEN: &[(u64, &str)] = &[];
 /// move what a seed does, so that test is the lasting proof. "Traced" seeds were followed to the bug; "grouped" ones stopped
 /// failing in the same sweep as that fix, without being traced themselves.
 const REGRESSIONS: &[(u64, &str)] = &[
+    // Seeds already listed below for earlier bugs, which the KV load (#77 / B-58) made fail again:
+    // - 279, relays/client.rs: a relay that lost its view pushed volume owners an empty set, and every owner forgot its
+    //   ranges and repaired from no held copy, losing acknowledged KV writes. Traced.
+    //   `a_held_range_is_forgotten_only_once_the_view_confirms_the_drop`.
+    // - 427, volume/serve.rs: a leaving owner sealed its whole range as its view bounded it; a view that applied half of a
+    //   split ran that range on over hashes the owner kept serving, and the never-lifted seal left a KV actor no quorum.
+    //   Traced. `a_handoff_seals_only_the_span_it_copies`.
+    // Soak seed 1 at BEDROCK_VOPR_SECONDS=3600 (#77 / B-58), traced, not listed since the check runs 60 s: two slots of
+    // one actor repaired before any claim left it one voter. The heal and the healing gate fix it:
+    // `a_repaired_actor_is_due_at_zero_until_a_newer_claim_lets_its_slot_vote`,
+    // `a_writer_stops_for_a_slot_repaired_at_or_above_its_epoch`, `a_healing_range_is_no_rebalance_donor`; and on the way,
+    // a lagging directory answered 409 (`a_lagging_directory_is_unavailable_and_other_errors_pass_through`). Traced
+    // again after these fixes: relays wrote a plan's entries in ascending order, so views in between showed the new
+    // owners over the old, wider bounds (the half-applied split of 427). A copier then sealed its leaving owner over
+    // a part that a later entry handed back to that owner as ready. Relays now write from the last start down
+    // (`a_growing_cell_writes_each_plan_from_its_last_start`). Then a repair copied one source from a lagging route
+    // table, so the range stayed marked `repaired`; handoffs and repairs spread the mark to every owner, and new KV
+    // actors there had no quorum. A repair now waits for routes listing the owners its view lists
+    // (`a_repair_waits_for_routes_that_list_every_other_owner`).
+    // relays.rs (#77 / B-58): a relay confirmed a recovery only once acknowledgements reached the live head, which KV
+    // writes kept moving, so four recoveries held relay-1's slots for good and the nodes behind it never got ready.
+    // Traced. `a_recovery_under_steady_writes_is_confirmed_at_its_target`.
+    (229, ALL),
+    // volume/repair.rs (#77 / B-58): replacement repairs left actors no slot had seen repaired on two slots, so a new KV
+    // namespace had no quorum. Traced. `a_repair_from_two_unrepaired_slots_lets_unseen_actors_vote`.
+    (92, ALL),
+    (97, ALL),
     // The convergence campaign must preserve a durable cell quorum; majority corruption needs disaster recovery.
     (198, ALL),
     // health/scrub.rs: a crash took back a quarantine record and its rebuild, and the damage returned where nothing read it.
@@ -187,6 +222,16 @@ const RELAYS: [&str; 3] = ["10.0.5.11", "10.0.5.12", "10.0.5.13"];
 const QUICKSILVERS: [&str; 4] = ["10.0.5.21", "10.0.5.22", "10.0.5.23", "10.0.5.24"];
 const CDNS: [&str; 4] = ["10.0.5.31", "10.0.5.32", "10.0.5.33", "10.0.5.34"];
 const KVS: [&str; 2] = ["10.0.5.41", "10.0.5.42"];
+/// Customer KV's holders and slots (#77 / B-58): the namespace actors run on Compute, behind a cell Gateway, with their
+/// three slots on the volume nodes of this one-cell DC, one more than a range's owners.
+const VOLUMES: [&str; 4] = ["10.0.5.71", "10.0.5.72", "10.0.5.73", "10.0.5.74"];
+const COMPUTES: [&str; 2] = ["10.0.5.81", "10.0.5.82"];
+const GATEWAY: &str = "10.0.5.91";
+/// The volume node [`Class::SlotLoss`] wipes.
+const VOLUME_LOST: &str = "volume-4";
+/// `bedrock-kv`'s management and customer REST port.
+const KV_PORT: u16 = 7003;
+const DC: &str = "eu-1";
 const SUBSCRIBER: &str = "10.0.5.50";
 const OBSERVER: &str = "10.0.5.51";
 const CLIENT: &str = "10.0.5.52";
@@ -234,9 +279,11 @@ enum Class {
     Partition,
     Pause,
     Fencing,
+    /// A volume node loses its disk and comes back empty, so its slots repair before they vote (#77 / B-58).
+    SlotLoss,
 }
 
-const CLASSES: [(&str, Class); 9] = [
+const CLASSES: [(&str, Class); 10] = [
     ("storage", Class::Storage),
     ("corruption", Class::Corruption),
     ("namespace", Class::Namespace),
@@ -246,6 +293,7 @@ const CLASSES: [(&str, Class); 9] = [
     ("partition", Class::Partition),
     ("pause", Class::Pause),
     ("fencing", Class::Fencing),
+    ("slot-loss", Class::SlotLoss),
 ];
 
 /// A deliberate bug: its invariant must fire.
@@ -259,6 +307,33 @@ enum Deliberate {
     Rogue(Rogue),
     /// A process's disks stop answering for good.
     Wedged(&'static str),
+    /// One answer of a request type is misreported to its checker, proving the checker reads it (#77 / B-58).
+    Garble(Garble),
+}
+
+/// The request type whose answer [`Deliberate::Garble`] misreports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Garble {
+    /// A KV write's revision.
+    KvWrite,
+    /// A present value of a single KV read.
+    KvValue,
+    /// An absence in a bulk KV read.
+    KvAbsence,
+    /// A KV listing page.
+    KvList,
+    /// The title a namespace create answers.
+    NamespaceCreate,
+    /// The title a namespace read answers.
+    NamespaceGet,
+    /// A namespace listing.
+    NamespaceList,
+    /// The revision a namespace delete answers.
+    NamespaceDelete,
+    /// A write refused after its namespace's deletion, reported as accepted.
+    Deleted,
+    /// A Quicksilver or CDN read's value, reported missing.
+    Get,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -432,6 +507,10 @@ impl Cell {
             Some(owners) => directory.insert(start, owners),
             None => directory.remove(&start),
         };
+        // Volume ranges are placed but never streamed: the fault budget reads them, these checks do not apply.
+        if dataset == bedrock_lib::datasets::capabilities::VOLUME {
+            return;
+        }
         let after = placement(directory);
         let sick = |member: &&pb::Member| member.unhealthy.iter().any(|d| d == dataset);
         let carries = |member: &&pb::Member| member.datasets.iter().any(|d| d == dataset);
@@ -527,10 +606,66 @@ fn store_faults(chaos: &Arc<Chaos>, bug: Option<Deliberate>) -> StoreFaults {
 /// Checks every committed membership transition through the public relay stream, in namespace order.
 /// The observer is outside the fault driver; losing history is an explicit harness failure, never a skipped check.
 async fn watch_membership(chaos: Arc<Chaos>, peers: Arc<Peers>) {
-    let mut next: BTreeMap<String, u64> = ["quicksilver", "cdn", "kv"]
+    let next = ["quicksilver", "cdn", "kv", "volume"]
         .into_iter()
         .map(|service| (format!("{service}.{CELL}"), 1))
         .collect();
+    let observe = |event| observe_membership(&chaos, event);
+    let lost = follow(
+        peers,
+        "membership",
+        next,
+        "MembershipHistory",
+        observe,
+        |_, _| false,
+    )
+    .await;
+    chaos.cell.lock().unwrap().violation.get_or_insert(lost);
+}
+
+/// Feeds every event `quicksilver/infrastructure` commits into the history, so it also knows the namespace records
+/// `bedrock-kv` writes there, which no client of the harness can name after a lost reply (#77 / B-58). Events expire
+/// after [`EVENT_RETENTION_MS`], so a follower that falls that far behind is bootstrapped, as any subscriber is.
+async fn watch_infrastructure(run: Arc<Run>, peers: Arc<Peers>) {
+    let stream: Stream = ("quicksilver".into(), "infrastructure".into());
+    let next = BTreeMap::from([(stream.1.clone(), 1)]);
+    let observe = |event: pb::Event| {
+        let changes: Vec<Change> = if event.changes.is_empty() {
+            vec![(event.key, event.value)]
+        } else {
+            event
+                .changes
+                .into_iter()
+                .map(|c| (c.key, c.value))
+                .collect()
+        };
+        let committed = run
+            .history
+            .lock()
+            .unwrap()
+            .committed(&stream, event.sequence, &changes);
+        run.check(committed);
+    };
+    let absorb = |boundary, snapshot| {
+        run.bootstrapped(boundary, snapshot);
+        true
+    };
+    let lost = follow(peers, "quicksilver", next, "HistoryKept", observe, absorb).await;
+    run.check(Err(lost));
+}
+
+/// Follows `next`'s namespaces of `dataset` from their cursors through the cell relays, handing `observe` every
+/// committed event in sequence order. A bootstrap's boundary and live keys go to `absorb`, which says whether the
+/// follower may take one. Returns only when history is lost, named `invariant`: a gap, or a bootstrap it may not take.
+async fn follow(
+    peers: Arc<Peers>,
+    dataset: &'static str,
+    mut next: BTreeMap<String, u64>,
+    invariant: &'static str,
+    observe: impl Fn(pb::Event),
+    absorb: impl Fn(u64, BTreeMap<Key, Value>) -> bool,
+) -> Violation {
+    let lost = |detail: String| Violation { invariant, detail };
     loop {
         for address in relay_addresses() {
             let attempt = async {
@@ -544,11 +679,12 @@ async fn watch_membership(chaos: Arc<Chaos>, peers: Arc<Peers>) {
                 let mut frames = client.session(tokio_stream::wrappers::ReceiverStream::new(rx)).await?.into_inner();
                 for (n, (namespace, from)) in next.iter().enumerate() {
                     tx.send(pb::RelayRequest { kind: Some(pb::relay_request::Kind::Follow(pb::Follow {
-                        dataset: "membership".into(), namespace: namespace.clone(), from: *from,
+                        dataset: dataset.into(), namespace: namespace.clone(), from: *from,
                         follow: n as u64 + 1, ..Default::default()
                     })) }).await.map_err(|_| tonic::Status::unavailable("observer requests closed"))?;
                 }
                 let mut progress = tokio::time::interval(bedrock_lib::relays::PROGRESS);
+                let mut snapshot: Option<(u64, BTreeMap<Key, Value>)> = None;
                 loop {
                     let frame = tokio::select! {
                         biased;
@@ -558,31 +694,52 @@ async fn watch_membership(chaos: Arc<Chaos>, peers: Arc<Peers>) {
                             continue;
                         }
                         frame = tokio::time::timeout(bedrock_lib::relays::IDLE, frames.message()) =>
-                            frame.map_err(|_| tonic::Status::deadline_exceeded("membership observer idle"))??,
-                    }.ok_or_else(|| tonic::Status::unavailable("membership observer closed"))?;
+                            frame.map_err(|_| tonic::Status::deadline_exceeded("observer idle"))??,
+                    }.ok_or_else(|| tonic::Status::unavailable("observer closed"))?;
                     match frame.kind {
                         Some(pb::relay_frame::Kind::Delivery(delivery)) => {
-                            let cursor = next.get_mut(&delivery.namespace).expect("followed membership namespace");
-                            assert_eq!(delivery.from, *cursor, "membership oracle coverage gap");
+                            let cursor = next.get_mut(&delivery.namespace).expect("a followed namespace");
+                            if delivery.from != *cursor {
+                                return Ok(lost(format!("{dataset}/{} delivered from {}, not {cursor}", delivery.namespace, delivery.from)));
+                            }
                             for bytes in delivery.events {
-                                let event = pb::Event::decode(bytes).expect("membership event");
-                                assert_eq!(event.dataset, "membership");
+                                let event = pb::Event::decode(bytes).expect("an event");
+                                assert_eq!(event.dataset, dataset);
                                 assert_eq!(event.namespace, delivery.namespace);
-                                assert_eq!(event.sequence, *cursor, "membership oracle event gap");
-                                observe_membership(&chaos, event);
+                                if event.sequence != *cursor {
+                                    return Ok(lost(format!("{dataset}/{} skipped to {}, not {cursor}", delivery.namespace, event.sequence)));
+                                }
+                                observe(event);
                                 *cursor += 1;
                             }
-                            assert_eq!(*cursor, delivery.through + 1, "membership oracle incomplete coverage");
+                            if *cursor != delivery.through + 1 {
+                                return Ok(lost(format!("{dataset}/{} delivered through {} without its events", delivery.namespace, delivery.through)));
+                            }
                             tx.send(pb::RelayRequest { kind: Some(pb::relay_request::Kind::Ack(pb::Ack {
                                 dataset: delivery.dataset, namespace: delivery.namespace,
                                 applied: delivery.through, span: None,
                             })) }).await.map_err(|_| tonic::Status::unavailable("observer requests closed"))?;
                         }
-                        Some(pb::relay_frame::Kind::Bootstrap(_)) => {
-                            chaos.cell.lock().unwrap().violation.get_or_insert(Violation {
-                                invariant: "MembershipHistory", detail: "observer lost committed transition history".into(),
-                            });
-                            return Ok::<(), tonic::Status>(());
+                        Some(pb::relay_frame::Kind::Bootstrap(bootstrap)) => {
+                            if bootstrap.begin {
+                                snapshot = Some((bootstrap.boundary, BTreeMap::new()));
+                            }
+                            let Some((boundary, entries)) = snapshot.as_mut() else {
+                                return Ok(lost(format!("{dataset}/{} bootstrapped without a beginning", bootstrap.namespace)));
+                            };
+                            entries.extend(bootstrap.entries.into_iter().map(|e| (e.key, e.value)));
+                            if !bootstrap.end {
+                                continue;
+                            }
+                            let boundary = *boundary;
+                            if !absorb(boundary, snapshot.take().unwrap().1) {
+                                return Ok(lost(format!("{dataset}/{} needed a bootstrap: committed history was lost", bootstrap.namespace)));
+                            }
+                            *next.get_mut(&bootstrap.namespace).expect("a followed namespace") = boundary + 1;
+                            tx.send(pb::RelayRequest { kind: Some(pb::relay_request::Kind::Ack(pb::Ack {
+                                dataset: bootstrap.dataset, namespace: bootstrap.namespace,
+                                applied: boundary, span: None,
+                            })) }).await.map_err(|_| tonic::Status::unavailable("observer requests closed"))?;
                         }
                         Some(pb::relay_frame::Kind::Error(error)) => return Err(tonic::Status::new(
                             tonic::Code::from_i32(error.code as i32), error.detail)),
@@ -590,8 +747,8 @@ async fn watch_membership(chaos: Arc<Chaos>, peers: Arc<Peers>) {
                     }
                 }
             }.await;
-            if attempt.is_ok() {
-                return;
+            if let Ok(lost) = attempt {
+                return lost;
             }
         }
         sleep(Duration::from_millis(100)).await;
@@ -713,11 +870,89 @@ struct Run {
     stale: Mutex<Option<NodeHandle>>,
     /// The latest acknowledged write, which a client can always send again.
     last_ack: Mutex<Option<Acknowledged>>,
+    /// Served answers waiting for the history to know their revision, as [`Sample`]s do.
+    pending: Mutex<Vec<Pending>>,
+    /// The customer-KV load (#77 / B-58).
+    kv: kv::Load,
+    bug: Option<Deliberate>,
+    writes: Mutex<Writes>,
 }
+
+/// Client writes not acknowledged yet, and the ones a bootstrap of `quicksilver/infrastructure` waits for: any of them may
+/// sit in the gap it skipped, and only their acknowledgements say where (#77 / B-58).
+#[derive(Default)]
+struct Writes {
+    next: u64,
+    open: BTreeSet<u64>,
+    awaited: BTreeSet<u64>,
+}
+
+/// One client write until it is acknowledged or given up.
+struct Write<'a> {
+    run: &'a Run,
+    id: u64,
+}
+
+impl Drop for Write<'_> {
+    fn drop(&mut self) {
+        let settled = {
+            let mut writes = self.run.writes.lock().unwrap();
+            writes.open.remove(&self.id);
+            writes.awaited.remove(&self.id) && writes.awaited.is_empty()
+        };
+        if settled {
+            self.run.settle();
+        }
+    }
+}
+
+/// A check of one served answer, run once the history knows `stream` through `revision`.
+struct Pending {
+    stream: Stream,
+    revision: u64,
+    check: Check,
+}
+
+type Check = Box<dyn FnOnce(&History) -> Result<(), Violation> + Send>;
 
 type Acknowledged = (Stream, String, Vec<Change>);
 
 impl Run {
+    /// Starts tracking a client write; hold it until the write is acknowledged.
+    fn write(&self) -> Write<'_> {
+        let mut writes = self.writes.lock().unwrap();
+        writes.next += 1;
+        let id = writes.next;
+        writes.open.insert(id);
+        Write { run: self, id }
+    }
+
+    /// Takes a bootstrap of `quicksilver/infrastructure` into the history; it settles once every write open now is done.
+    fn bootstrapped(&self, boundary: u64, snapshot: BTreeMap<Key, Value>) {
+        let stream = kv::infrastructure();
+        let bootstrapped = self
+            .history
+            .lock()
+            .unwrap()
+            .bootstrapped(&stream, boundary, snapshot);
+        self.record(format!("follower bootstrapped at {boundary}"));
+        self.check(bootstrapped);
+        let settled = {
+            let mut writes = self.writes.lock().unwrap();
+            let open = writes.open.clone();
+            writes.awaited.extend(open);
+            writes.awaited.is_empty()
+        };
+        if settled {
+            self.settle();
+        }
+    }
+
+    fn settle(&self) {
+        let settled = self.history.lock().unwrap().settle(&kv::infrastructure());
+        self.check(settled);
+    }
+
     fn record(&self, event: String) {
         self.trace.mix(&event);
         if !event.starts_with("ack ") {
@@ -743,6 +978,20 @@ impl Run {
     fn views(&self) -> Option<Arc<Views>> {
         self.views.lock().unwrap().clone()
     }
+
+    /// Checks an answer served from `stream` at `revision` once the history can explain it.
+    fn pend(&self, stream: &Stream, revision: u64, check: Check) {
+        self.pending.lock().unwrap().push(Pending {
+            stream: stream.clone(),
+            revision,
+            check,
+        });
+    }
+
+    /// Whether `garble` is this run's deliberate bug.
+    fn garbles(&self, garble: Garble) -> bool {
+        self.bug == Some(Deliberate::Garble(garble))
+    }
 }
 
 fn data_dir(name: &str) -> PathBuf {
@@ -754,7 +1003,7 @@ fn node(name: &str, ip: &str) -> NodeConfig {
         node_id: name.into(),
         location: Location {
             region: "eu".into(),
-            dc: "eu-1".into(),
+            dc: DC.into(),
             cell: CELL.into(),
             failure_domain: String::new(),
         },
@@ -938,12 +1187,53 @@ fn start_cluster(run: &Arc<Run>) -> Vec<Process> {
     }
     for (i, ip) in KVS.iter().enumerate() {
         let name = format!("kv-{}", i + 1);
-        let config = service(&name, ip, &[]);
+        let mut service = service(&name, ip, &[]);
+        // A 1 MiB budget gives each namespace a 64 KiB share of the value cache, which the load's values outgrow.
+        service.node.budget.memory_mb = Some(1);
+        let config = bedrock_kv::KvConfig {
+            manage_listen: Some(format!("{ip}:{KV_PORT}").parse().unwrap()),
+            write_token: Some(TOKEN.into()),
+            ..service.into()
+        };
+        let id = spawn(run, &name, ip, move || bedrock_kv::run(config.clone()));
+        add(name, ip, &[], true, id);
+    }
+    for (i, ip) in VOLUMES.iter().enumerate() {
+        let name = format!("volume-{}", i + 1);
+        let config = bedrock_volume::VolumeConfig {
+            service: service(&name, ip, &[]),
+            s3: None,
+            sibling_relays: BTreeMap::new(),
+            cache_mb: 64,
+        };
+        let id = spawn(run, &name, ip, move || bedrock_volume::run(config.clone()));
+        add(name, ip, &[], true, id);
+    }
+    for (i, ip) in COMPUTES.iter().enumerate() {
+        let name = format!("compute-{}", i + 1);
+        let config = bedrock_compute::ComputeConfig {
+            node: node(&name, ip),
+            relays: relay_addresses(),
+            sockets: Default::default(),
+            sibling_relays: BTreeMap::new(),
+        };
         let id = spawn(run, &name, ip, move || {
-            bedrock_kv::run(config.clone().into())
+            let builtin = Arc::new(bedrock_compute::runtime::RustExecutor::new([]));
+            bedrock_compute::run(config.clone(), builtin)
         });
         add(name, ip, &[], true, id);
     }
+    let config = bedrock_gateway::GatewayConfig {
+        node: node("gateway", GATEWAY),
+        relays: relay_addresses(),
+        internal_limit: bedrock_gateway::INTERNAL_LIMIT,
+        actor_cache: bedrock_gateway::actors::CACHE,
+        sockets: Default::default(),
+    };
+    let id = spawn(run, "gateway", GATEWAY, move || {
+        bedrock_gateway::run(config.clone())
+    });
+    add("gateway".into(), GATEWAY, &[], true, id);
     add("subscriber".into(), SUBSCRIBER, &[], false, subscriber(run));
     processes
 }
@@ -1004,6 +1294,7 @@ fn start_observer(run: &Arc<Run>) {
         let targets = vec![quicksilver_target, cdn_target, kv_target];
         let session = Session::start(peers.clone(), relay_addresses(), targets).unwrap();
         tokio::spawn(watch_membership(run.chaos.clone(), peers.clone()));
+        tokio::spawn(watch_infrastructure(run.clone(), peers.clone()));
         loop {
             sleep(Duration::from_millis(200)).await;
             for view in [&views.quicksilver, &views.cdn, &views.kv] {
@@ -1089,6 +1380,7 @@ async fn writer(run: Arc<Run>, id: usize) {
             })
             .collect();
         let changes: Vec<Change> = changes.into_iter().collect();
+        let _write = run.write();
         loop {
             let address = format!("{API}:7002");
             let answer = submit(&address, &stream, &operation, &changes).await;
@@ -1115,6 +1407,40 @@ async fn writer(run: Arc<Run>, id: usize) {
         }
     }
     run.writers.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// Reads the workload's keys through the shared client at the reader's floor, the head it saw acknowledged, so served
+/// reads prove MinRevisionReads, absence included, beside the sampled copies (#77 / B-58). It reads as a writer writes.
+async fn reader(run: Arc<Run>) {
+    let admin = Admin::new();
+    let peers = Arc::new(Peers::new(&admin));
+    let client = bedrock_lib::client::Client::new(&admin, peers, relay_addresses(), String::new());
+    let arrival = &run.chaos.profile.arrival;
+    let mut n = 0u64;
+    while run.writing.load(Ordering::SeqCst) && !run.failed() {
+        n += 1;
+        let stream = arrival.stream();
+        let key = arrival.key();
+        let minimum = run.history.lock().unwrap().head(&stream);
+        let (dataset, namespace) = &stream;
+        if let Ok(found) = client.get(dataset, dataset, namespace, &key, minimum).await {
+            let mut value = found.value;
+            if run.garbles(Garble::Get) {
+                value = None;
+            }
+            let (revision, checked) = (found.revision, stream.clone());
+            run.pend(
+                &stream,
+                revision,
+                Box::new(move |history| {
+                    history.check_read(&checked, minimum, revision, &key, value.as_deref())
+                }),
+            );
+        }
+        if let Some(pause) = arrival.pause(n) {
+            sleep(pause).await;
+        }
+    }
 }
 
 /// Every validated copy `process` holds now. An engine with a damaged record is skipped: it cannot pass as healthy, since
@@ -1213,6 +1539,24 @@ fn check_samples(run: &Run) {
         }
         waiting
     });
+    let pending = std::mem::take(&mut *run.pending.lock().unwrap());
+    let (ready, waiting): (Vec<_>, Vec<_>) = pending
+        .into_iter()
+        .partition(|p| p.revision <= history.known_through(&p.stream));
+    run.pending.lock().unwrap().extend(waiting);
+    for pending in ready {
+        run.check((pending.check)(&history));
+    }
+}
+
+/// Runs every pending check of `stream`, which the history must now know whole.
+fn check_pending(run: &Run, history: &History, stream: &Stream) {
+    let pending = std::mem::take(&mut *run.pending.lock().unwrap());
+    let (mine, others): (Vec<_>, Vec<_>) = pending.into_iter().partition(|p| p.stream == *stream);
+    run.pending.lock().unwrap().extend(others);
+    for pending in mine {
+        run.check((pending.check)(history));
+    }
 }
 
 /// Samples copies throughout the run.
@@ -1278,6 +1622,45 @@ fn damage(engine: &SimEngine, wide: bool) -> Option<String> {
     }
 }
 
+fn is_volume(process: &Process) -> bool {
+    process.name.starts_with("volume-")
+}
+
+/// Whether another volume node is under a fault, a volume range is still copying, or a slot is still repaired: one more
+/// volume node out past the removal grace could then leave an actor one voting slot. Rivet's Depot accepts losing two
+/// in-sync copies, and this campaign keeps to one volume loss at a time, its recovery included (#77 / B-58).
+fn volumes_unsettled(run: &Run, processes: &[Process], targets: &[&Process]) -> bool {
+    let busy = run.busy.lock().unwrap().clone();
+    let mut others = processes
+        .iter()
+        .filter(|p| is_volume(p) && !targets.iter().any(|t| t.name == p.name));
+    // A range still copying has not recovered from the last loss: losing another of its owners leaves one source.
+    let recovering = run
+        .chaos
+        .cell
+        .lock()
+        .unwrap()
+        .directories
+        .get(bedrock_lib::datasets::capabilities::VOLUME)
+        .is_some_and(|d| d.values().flatten().any(|o| o.state != State::Ready));
+    recovering
+        || others.any(|p| busy.contains(&p.name))
+        || processes.iter().filter(|p| is_volume(p)).any(|p| {
+            run.disks.of(&p.dir).iter().any(|engine| {
+                engine
+                    .frozen()
+                    .scan(&KeyRange::prefix(*b"s/"))
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|(key, _)| key.ends_with(b"\0claim"))
+                    .filter_map(|(_, value)| {
+                        bedrock_lib::volume::ClaimRecord::decode(value.as_slice()).ok()
+                    })
+                    .any(|c| c.repaired && c.deleted.is_none() && c.moved.is_none())
+            })
+        })
+}
+
 /// Kills `process`, loses what a power failure may take, and restarts it.
 async fn crash(run: &Run, process: &Process, down: Duration) {
     let handle = Handle::current();
@@ -1291,8 +1674,9 @@ async fn crash(run: &Run, process: &Process, down: Duration) {
             if lost > 0 {
                 run.chaos.count(Class::LostTail);
             }
-            // A torn write: the log truncated, and the record at its end fails verification.
-            if lost > 0 && process.probed && thread_rng().gen_bool(0.25) {
+            // A torn write: the log truncated, and the record at its end fails verification. Volume slots have no repair
+            // for a damaged store, as for the corruption fault.
+            if lost > 0 && process.probed && !is_volume(process) && thread_rng().gen_bool(0.25) {
                 damage(&engine, false);
             }
             run.record(format!("{} lost {lost} batches", process.name));
@@ -1334,6 +1718,7 @@ async fn stale_publisher(run: &Arc<Run>, primary: &Process, processes: &[Process
     let value = arrival.value(&operation);
     let address = format!("{STALE_API}:7002");
     let changes = [(key.clone(), Some(value.clone()))];
+    let _write = run.write();
     let mut answer = submit(&address, &stream, &operation, &changes).await;
     handle.kill(stale);
     handle.resume(primary.id);
@@ -1468,7 +1853,11 @@ async fn driver(run: Arc<Run>, processes: Vec<Process>, deadline: Instant) {
         if a.name == b.name || !claim(&run, a) {
             continue;
         }
-        let pick = thread_rng().gen_range(0..5);
+        if (is_volume(a) || is_volume(b)) && volumes_unsettled(&run, &processes, &[a, b]) {
+            release(&run, a);
+            continue;
+        }
+        let pick = thread_rng().gen_range(0..6);
         // Now and then long enough to outlast recovery leases, the longest breaker backoff and every idle timeout.
         let longest = if thread_rng().gen_bool(0.05) {
             90_000
@@ -1496,8 +1885,9 @@ async fn driver(run: Arc<Run>, processes: Vec<Process>, deadline: Instant) {
                 chaos.count(Class::Pause);
                 rpc::pause(a.id, time).await;
             }
-            // External subscribers own their recovery; they have no health manager to notice.
-            3 if chaos.on(Class::Corruption) && a.probed => {
+            // External subscribers own their recovery; they have no health manager to notice. Volume slots have no
+            // scrubber: a slot's lost disk is [`Class::SlotLoss`].
+            3 if chaos.on(Class::Corruption) && a.probed && !is_volume(a) => {
                 for engine in run.disks.of(&a.dir) {
                     if run
                         .disks
@@ -1527,6 +1917,16 @@ async fn driver(run: Arc<Run>, processes: Vec<Process>, deadline: Instant) {
                 run.record("stale publisher".into());
                 chaos.count(Class::Fencing);
                 stale_publisher(&run, a, &processes).await;
+            }
+            // Only one volume node ever loses its disk, so two of every actor's three slots always keep what they
+            // acknowledged: losing a second before the first repairs is a disaster, not a fault to survive.
+            5 if chaos.on(Class::SlotLoss) && a.name == VOLUME_LOST => {
+                run.record(format!("{} loses its disk", a.name));
+                chaos.count(Class::SlotLoss);
+                Handle::current().kill(a.id);
+                run.disks.wipe(&a.dir);
+                sleep(time).await;
+                Handle::current().restart(a.id);
             }
             _ => {}
         }
@@ -1590,6 +1990,11 @@ fn unconverged(run: &Run, processes: &[Process]) -> Option<Violation> {
         return waiting("Converged", "no observer yet".into());
     };
     let history = run.history.lock().unwrap();
+    // `bedrock-kv`'s namespace records reach the history only through the infrastructure follower (#77 / B-58).
+    let infrastructure: Stream = ("quicksilver".into(), "infrastructure".into());
+    if history.known_through(&infrastructure) < history.head(&infrastructure) {
+        return waiting("Converged", "the infrastructure follower is behind".into());
+    }
     for dataset in ["quicksilver", "cdn"] {
         let view = views.of(dataset);
         let (Ok(directory), Ok(members)) = (view.directory(dataset), view.members()) else {
@@ -1720,22 +2125,28 @@ async fn liveness(run: &Arc<Run>, processes: &[Process]) -> Result<(), Violation
         if bedrock_lib::monotonic_now() >= deadline {
             return Err(why);
         }
-        restart_exited(run, processes).await;
-        replace_fenced(run, processes).await;
-        let now = bedrock_lib::monotonic_now();
-        for process in processes.iter().filter(|p| p.probed && !stays_down(run, p)) {
-            if ready(&process.ip).await {
+        supervise(run, processes, &mut unready).await;
+        sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// What a supervisor does once a second: restarts what exited, replaces a fenced writer, and restarts what stayed
+/// unready past [`SUPERVISOR_PATIENCE`], tracked in `unready`.
+async fn supervise(run: &Run, processes: &[Process], unready: &mut BTreeMap<String, Instant>) {
+    restart_exited(run, processes).await;
+    replace_fenced(run, processes).await;
+    let now = bedrock_lib::monotonic_now();
+    for process in processes.iter().filter(|p| p.probed && !stays_down(run, p)) {
+        if ready(&process.ip).await {
+            unready.remove(&process.name);
+        } else {
+            let since = *unready.entry(process.name.clone()).or_insert(now);
+            if now.duration_since(since) >= SUPERVISOR_PATIENCE {
+                run.record(format!("supervisor restarts unready {}", process.name));
+                rpc::bounce(process.id).await;
                 unready.remove(&process.name);
-            } else {
-                let since = *unready.entry(process.name.clone()).or_insert(now);
-                if now.duration_since(since) >= SUPERVISOR_PATIENCE {
-                    run.record(format!("supervisor restarts unready {}", process.name));
-                    rpc::bounce(process.id).await;
-                    unready.remove(&process.name);
-                }
             }
         }
-        sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -1748,6 +2159,9 @@ fn verify(run: &Run, processes: &[Process]) -> Result<(), Violation> {
     history.gap_free()?;
     for sample in run.samples.lock().unwrap().iter() {
         sample.check(&history)?;
+    }
+    for pending in std::mem::take(&mut *run.pending.lock().unwrap()) {
+        (pending.check)(&history)?;
     }
     for process in processes {
         for sample in copies(run, process) {
@@ -1785,6 +2199,10 @@ struct Outcome {
     simulated: Duration,
     injected: BTreeMap<Class, u64>,
     arrival: String,
+    /// Customer-KV answers by request type.
+    kv: BTreeMap<&'static str, u64>,
+    /// Checks skipped because a bootstrap left their revision unknown (#77 / B-58).
+    blind: u64,
 }
 
 async fn scenario(options: Options) -> Result<Outcome, Violation> {
@@ -1841,6 +2259,10 @@ async fn scenario(options: Options) -> Result<Outcome, Violation> {
         views: Mutex::default(),
         stale: Mutex::default(),
         last_ack: Mutex::default(),
+        pending: Mutex::default(),
+        kv: kv::Load::default(),
+        bug: options.bug,
+        writes: Mutex::default(),
     });
     run.record(format!("{:?}", run.chaos.profile));
     let processes = start_cluster(&run);
@@ -1868,6 +2290,8 @@ async fn drive(
         tokio::spawn(writer(run.clone(), id));
     }
     tokio::spawn(sampler(run.clone(), processes.clone()));
+    tokio::spawn(reader(run.clone()));
+    kv::start(&run);
     let deadline = bedrock_lib::monotonic_now() + profile.safety;
     let drivers: Vec<_> = (0..profile.drivers)
         .map(|_| tokio::spawn(driver(run.clone(), processes.clone(), deadline)))
@@ -1900,6 +2324,11 @@ async fn drive(
     }
     for driver in drivers {
         driver.await.unwrap();
+    }
+    // Faults stop, and the KV load finishes before `bedrock-kv` stops serving, so every write it sent has an answer.
+    run.chaos.active.store(false, Ordering::SeqCst);
+    if let Err(violation) = kv::drain(&run, &processes).await {
+        run.check(Err(violation));
     }
     let kv = || processes.iter().filter(|p| stays_down(&run, p));
     if options.cold_damage {
@@ -1950,6 +2379,12 @@ async fn drive(
                 detail: "bedrock-kv did not rejoin".into(),
             })?;
     }
+    let converged = kv::converge(&run).await;
+    if let Err(violation) = &converged {
+        eprintln!("VOPR failed trace={:016x} {violation}", trace(&run));
+        report(&run, &processes).await;
+    }
+    converged?;
     let trace = trace(&run);
     let history = run.history.lock().unwrap();
     let acknowledged = history.streams().map(|stream| history.head(stream)).sum();
@@ -1959,6 +2394,8 @@ async fn drive(
         simulated: run.started.elapsed(),
         injected: run.chaos.injected.lock().unwrap().clone(),
         arrival: format!("{:?}", profile.arrival),
+        kv: run.kv.answered.lock().unwrap().clone(),
+        blind: history.skipped(),
     })
 }
 
@@ -1994,8 +2431,14 @@ fn run_seed(seed: u64, faults: &str) -> Outcome {
         panic!("seed {seed} broke {violation}\n{}", replay(seed, faults))
     });
     println!(
-        "VOPR seed={seed} trace={:016x} acknowledged={} injected={:?} arrival={} simulated={:?}",
-        outcome.trace, outcome.acknowledged, outcome.injected, outcome.arrival, outcome.simulated
+        "VOPR seed={seed} trace={:016x} acknowledged={} injected={:?} arrival={} kv={:?} blind={} simulated={:?}",
+        outcome.trace,
+        outcome.acknowledged,
+        outcome.injected,
+        outcome.arrival,
+        outcome.kv,
+        outcome.blind,
+        outcome.simulated
     );
     outcome
 }
@@ -2086,13 +2529,41 @@ fn deliberate_bugs_break_their_invariants() {
         (Deliberate::Rogue(Rogue::Unhealthy), "NoUnhealthyRouting"),
         (Deliberate::Wedged("subscriber"), "Converged"),
         (Deliberate::Wedged("quicksilver-1"), "RedundancyRestored"),
+        (Deliberate::Garble(Garble::KvWrite), "GapFreeApply"),
+        (Deliberate::Garble(Garble::KvValue), "MinRevisionReads"),
+        (Deliberate::Garble(Garble::KvAbsence), "MinRevisionReads"),
+        (Deliberate::Garble(Garble::KvList), "MinRevisionReads"),
+        (
+            Deliberate::Garble(Garble::NamespaceCreate),
+            "NamespaceLifecycle",
+        ),
+        (
+            Deliberate::Garble(Garble::NamespaceGet),
+            "NamespaceLifecycle",
+        ),
+        (
+            Deliberate::Garble(Garble::NamespaceList),
+            "NamespaceLifecycle",
+        ),
+        (
+            Deliberate::Garble(Garble::NamespaceDelete),
+            "NamespaceLifecycle",
+        ),
+        (Deliberate::Garble(Garble::Deleted), "DeletedRejects"),
+        (Deliberate::Garble(Garble::Get), "MinRevisionReads"),
     ] {
         let options = Options {
             bug: Some(bug),
             ..Options::default()
         };
+        // A served read can meet an engine bug before the sampled copies do, whichever the schedule gives first (#77 /
+        // B-58, user decision 2026-12-05).
+        let served = matches!(bug, Deliberate::Engine(_)).then_some("MinRevisionReads");
         match simulate(11, options) {
-            Err(violation) => assert_eq!(violation.invariant, invariant, "{bug:?}: {violation}"),
+            Err(violation) => assert!(
+                violation.invariant == invariant || Some(violation.invariant) == served,
+                "{bug:?}: {violation}"
+            ),
             Ok(_) => panic!("{bug:?} went unnoticed"),
         }
     }

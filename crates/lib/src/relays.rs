@@ -1321,6 +1321,10 @@ impl Hub {
         let mut local_renewed_through = None;
         let mut local_deadline = crate::monotonic_now();
         let mut recovery_permit = None;
+        // The head when the baseline went out: the recovery is confirmed once the subscriber acknowledged through it, and
+        // later revisions are the live tail. Waiting for the live head never ends while writes arrive faster than
+        // acknowledgements return, and the recovery keeps its slot (`relays.tla` `Confirm`, #77 / B-58, VOPR seed 229).
+        let mut target = 0;
         // One timer for the whole stream: a new sleep on every pass leaves one behind per event, for its full length (B-61).
         let mut recheck = std::pin::pin!(tokio::time::sleep(PROGRESS));
         // Only what concerns this stream wakes it: its own interest (`changes`), its namespace's head or arrivals, and the
@@ -1388,7 +1392,7 @@ impl Hub {
                     ));
                 }
             }
-            if local_recovery && h.is_some_and(|head| acked >= head) {
+            if local_recovery && acked >= target {
                 if !self
                     .send_scoped(
                         id,
@@ -1397,7 +1401,7 @@ impl Hub {
                         pb::relay_frame::Kind::Range(pb::ReplayRange {
                             dataset: key.0.0.clone(),
                             namespace: key.0.1.clone(),
-                            head: h.unwrap_or(0),
+                            head: target,
                             recovered: true,
                             span: span(key.1),
                             ..Default::default()
@@ -1420,7 +1424,7 @@ impl Hub {
                     pin.renew();
                     renewed_through = acked;
                 }
-                if acked >= h.unwrap_or(u64::MAX) {
+                if acked >= target {
                     self.send_scoped(
                         id,
                         &key,
@@ -1430,7 +1434,7 @@ impl Hub {
                             namespace: key.0.1.clone(),
                             first: 0,
                             last: 0,
-                            head: h.unwrap_or(0),
+                            head: target,
                             recovered: true,
                             span: span(key.1),
                         }),
@@ -1536,6 +1540,7 @@ impl Hub {
                             }
                             self.advance(id, &key, generation, boundary);
                             self.baseline(id, &key, generation, boundary);
+                            target = control.head(&key.0.1)?.max(boundary);
                             local_recovery = true;
                             local_renewed_through = None;
                             local_deadline = crate::monotonic_now() + IDLE;
@@ -1659,6 +1664,10 @@ impl Hub {
                             {
                                 return Ok(());
                             }
+                            target = self
+                                .source_head(&key.0)
+                                .unwrap_or(view.sequence)
+                                .max(view.sequence);
                             self.send_scoped(
                                 id,
                                 &key,
@@ -1668,7 +1677,7 @@ impl Hub {
                                     namespace: key.0.1.clone(),
                                     first: 0,
                                     last: 0,
-                                    head: self.source_head(&key.0).unwrap_or(view.sequence),
+                                    head: target,
                                     recovered: false,
                                     span: span(key.1),
                                 }),

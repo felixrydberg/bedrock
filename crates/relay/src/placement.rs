@@ -36,6 +36,8 @@ struct Report {
     end: u128,
     bytes: f64,
     middle: Option<u128>,
+    /// A repaired slot in the span still waits for a claim to vote (#77 / B-58).
+    healing: bool,
 }
 
 impl Report {
@@ -68,6 +70,7 @@ fn reports_of(member: &pb::Member) -> BTreeMap<u128, Report> {
                 end,
                 bytes: size.bytes as f64,
                 middle: (size.middle != 0).then_some(u128::from(size.middle)),
+                healing: size.healing,
             };
             Some((u128::from(span.start), report))
         })
@@ -137,6 +140,9 @@ struct Plan<'a> {
     /// Reported byte middles of ranges as reported, which splits cut around.
     middles: BTreeMap<u64, u128>,
     bytes: bool,
+    /// Ranges an owner reports still healing: a repaired slot there votes only after a claim, so moving another of
+    /// their slots first could leave an actor one voter (#77 / B-58, Rivet Depot's learner gate).
+    healing: BTreeSet<u64>,
 }
 
 impl<'a> Plan<'a> {
@@ -168,9 +174,11 @@ impl<'a> Plan<'a> {
             weights: BTreeMap::new(),
             middles: BTreeMap::new(),
             bytes: !reports.is_empty(),
+            healing: BTreeSet::new(),
         };
         // The largest estimate of any owner holding the whole range.
         let mut known = BTreeMap::new();
+        let mut healing_starts = Vec::new();
         for (&start, owners) in &plan.ranges {
             let (from, end) = (u128::from(start), plan.end(start));
             let estimates = owners
@@ -180,7 +188,26 @@ impl<'a> Plan<'a> {
             if let Some(best) = estimates.reduce(|a, b| if b.0 > a.0 { b } else { a }) {
                 known.insert(start, best);
             }
+            // A holder that reports sizes but not yet this range has not shown it healed: a repair's report follows
+            // its ready report by up to a measuring period.
+            let healing = owners
+                .iter()
+                .filter(|o| o.state != State::Populating)
+                .any(|o| {
+                    reports.get(o.node.as_str()).is_some_and(|reports| {
+                        estimate(reports, from, end).is_none()
+                            || reports
+                                .range(..end)
+                                .rev()
+                                .take_while(|(_, r)| r.end > from)
+                                .any(|(_, r)| r.healing)
+                    })
+                });
+            if healing {
+                healing_starts.push(start);
+            }
         }
+        plan.healing.extend(healing_starts);
         let (bytes, span): (f64, u128) = known.keys().fold((0.0, 0), |(b, s), start| {
             (b + known[start].0, s + plan.span(*start))
         });
@@ -443,6 +470,7 @@ impl<'a> Plan<'a> {
             let indivisible = self.bytes && self.span(start) < 2 && self.size(start) > piece;
             if self.size(start) == 0
                 || indivisible
+                || self.healing.contains(&start)
                 || owners
                     .iter()
                     .any(|o| o.state != State::Ready || o.node == u)

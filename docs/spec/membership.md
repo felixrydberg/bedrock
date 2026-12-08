@@ -14,7 +14,7 @@ require verified data and readiness; local consensus cannot make an incomplete c
 - **Handshake.** A leaf `Hello` carries a `Member`: node ID, service, region, DC, cell, roles, datasets,
   CPU/memory/disk budget, failure domain, advertised address, status (`ready`/`draining`), unhealthy
   datasets and their damaged ranges. Later `RelayRequest.member` messages may change only the status, unhealthy
-  datasets, damaged ranges and range sizes of the same `(service, node_id)`. Relay-to-relay and recovery sessions carry no member. Identities are ASCII letters,
+  datasets, damaged ranges and range sizes (with each range's `healing` flag, `volume.md`) of the same `(service, node_id)`. Relay-to-relay and recovery sessions carry no member. Identities are ASCII letters,
   digits, `-`, `_` and `.`.
 - **Storage health.** `Member.unhealthy` lists, in order, the member's own datasets whose local storage its
   process has quarantined or is rebuilding (`health::storage`). The session sends a member update when the list
@@ -46,7 +46,9 @@ require verified data and readiness; local consensus cannot make an incomplete c
 - **Grace.** Every relay keeps its own absence clock for each published member that no live list holds, and
   resets it when one does. The publisher deletes after `grace_ms` (default 20 s) of absence, or immediately
   for a live `LEFT` marker. Failover to another cell relay within the grace period therefore writes nothing:
-  the entry is unchanged. A restarted node rejoins under the same node ID.
+  the entry is unchanged. A restarted node rejoins under the same node ID. A deleted `volume` member's ranges are not
+  all reassigned at once: placement releases one lost owner at a time, once each of its ranges keeps two whole voters,
+  and keeps the others listed ([volume.md](volume.md), #77 / B-58).
 - **Freeze.** Without a durable Raft majority, no new control writes are acknowledged. Before its current-term committed
   prefix and local subscription are current, a leader cannot plan. Already committed changes may still apply or reach
   lagging subscribers after connectivity is lost. With every
@@ -96,6 +98,11 @@ all membership changes until it returns.
   owners, so a merge needs no handoff. A member holding the parts joins their consumers once each namespace's are at the
   same revision; a member holding only some parts bootstraps the merged range whole over them
   ([relays.md](relays.md#range-streams)). Merges move range boundaries, so a later split can cut a held range anywhere.
+- **Write order.** A plan's entries are separate writes, so views apply them one at a time, as `handoff.tla`'s
+  `Write` models. The publisher writes them from the last start down. Each entry is then written with its final end,
+  over a range that no earlier write of the plan changed. In ascending order, a view in between showed an entry's new
+  owners over the old range's wider bounds. A copier then sealed a leaving owner over hashes that a later entry left it
+  `ready` for (#77 / B-58).
 
 ## Range handoff
 

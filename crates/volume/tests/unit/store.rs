@@ -784,15 +784,22 @@ fn installing_a_held_alarm_tail_restores_discovery_without_registering_cleared_c
             append(&source, &holder, 1, 0, vec![set, clear.clone()], committed);
             let target = store();
             target.install(&records(&source), repair).unwrap();
+            // A repair also hints the repaired actor at 0, for its heal; only the alarm matters here.
+            let alarms = || {
+                let mut due = target.due_alarms(42).unwrap();
+                due.retain(|c| c.at_ms != 0);
+                due
+            };
             if committed == 2 {
-                assert!(target.alarms.lock().unwrap().is_empty());
+                assert_eq!(target.alarms.lock().unwrap().is_empty(), !repair);
+                assert!(alarms().is_empty());
                 continue;
             }
             if committed == 0 {
-                assert!(target.due_alarms(42).unwrap().is_empty());
+                assert!(alarms().is_empty());
                 append(&target, &holder, 1, 1, vec![clear], 1);
             }
-            let due = target.due_alarms(42).unwrap();
+            let due = alarms();
             assert_eq!(due.len(), 1, "repair={repair}, committed={committed}");
             assert_eq!(due[0].at_ms, 42);
         }
@@ -1349,6 +1356,7 @@ fn sizes_are_republished_only_for_new_ranges_or_large_changes() {
         span: Some(Span { start, end: 0 }),
         bytes,
         middle: 0,
+        healing: false,
     };
     let published = [size(0, 100 << 20)];
     assert!(!worth_publishing(&published, &[size(0, 110 << 20)]));
@@ -1357,6 +1365,12 @@ fn sizes_are_republished_only_for_new_ranges_or_large_changes() {
     assert!(worth_publishing(&published, &[]));
     // Small ranges wait for a mebibyte of change.
     assert!(!worth_publishing(&[size(0, 1000)], &[size(0, 3000)]));
+    // A range that starts or stops healing gates placement, so it is always published (#77 / B-58).
+    let healing = RangeSize {
+        healing: true,
+        ..size(0, 100 << 20)
+    };
+    assert!(worth_publishing(&published, &[healing]));
 }
 
 /// A full slot refuses new entries, but still learns the commit point for the log it holds, so a flush can truncate it
@@ -1562,7 +1576,8 @@ fn a_repair_keeps_the_more_advanced_log_and_the_higher_promise_and_reservation()
     }
     let claim = target.load(&actor()).unwrap();
     assert_eq!((claim.epoch, claim.holder.as_ref()), (1, Some(&a)));
-    assert_eq!(claim.reserved, 3);
+    // The repaired copy's claim at 5 is the floor: a claim must commit above it before the slot votes.
+    assert_eq!(claim.reserved, 5);
     assert!(claim.repaired);
     assert_eq!(end(&claim), pb::LogEnd { seq: 2, epoch: 1 });
     assert_eq!(read(&target, "k"), Some(b"v".to_vec()));
@@ -1570,6 +1585,53 @@ fn a_repair_keeps_the_more_advanced_log_and_the_higher_promise_and_reservation()
     let handed = store();
     handed.install(&records(&reserved), false).unwrap();
     assert!(!handed.load(&actor()).unwrap().repaired);
+}
+
+#[test]
+fn a_repaired_actor_is_due_at_zero_until_a_newer_claim_lets_its_slot_vote() {
+    // An idle actor would otherwise keep a non-voting slot until its next request, and a second lost slot in between
+    // leaves it one voter (#77 / B-58).
+    let a = host("a");
+    let logged = store();
+    claimed(&logged, &a, 1);
+    append(&logged, &a, 1, 0, vec![entry(1, 1, &[])], 1);
+    let target = store();
+    target.install(&records(&logged), true).unwrap();
+    let due = |store: &Store| -> Vec<u64> {
+        store
+            .due_alarms(1000)
+            .unwrap()
+            .iter()
+            .map(|c| c.at_ms)
+            .collect()
+    };
+    assert_eq!(due(&target), [0]);
+    assert!(
+        target.size(0, 0).unwrap().healing,
+        "placement holds the range"
+    );
+    let reopened = Store::new(target.engine.clone());
+    reopened.recover().unwrap();
+    assert_eq!(due(&reopened), [0], "a restart keeps the hint");
+    claimed(&reopened, &a, 2);
+    let mut commit = 1;
+    for seq in 2..=4 {
+        commit = seq - 1;
+        append(
+            &reopened,
+            &a,
+            2,
+            if seq == 2 { 1 } else { 2 },
+            vec![entry(seq, 2, &[])],
+            commit,
+        );
+    }
+    assert!(
+        !reopened.load(&actor()).unwrap().repaired,
+        "commit {commit}"
+    );
+    assert!(due(&reopened).is_empty());
+    assert!(!reopened.size(0, 0).unwrap().healing);
 }
 
 #[test]

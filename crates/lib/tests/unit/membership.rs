@@ -115,6 +115,7 @@ fn announced_entries_are_validated() {
                     span: Some(pb::Span { start, end }),
                     bytes: 1,
                     middle,
+                    healing: false,
                 })
                 .collect(),
             ..ready("kv-1")

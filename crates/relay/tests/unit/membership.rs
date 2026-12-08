@@ -381,10 +381,24 @@ fn settle(service: &str, actual: &Members, directories: &mut Directories) -> usi
                     owners,
                     ..
                 } => {
-                    directories
-                        .entry(dataset)
-                        .or_default()
-                        .insert(start, owners);
+                    let directory = directories.entry(dataset).or_default();
+                    // Each write is applied on its own, so it must be a legal step from the one before. A leaving
+                    // owner never becomes ready again (handoff.tla `Write`, soak seed 1 of #77 / B-58).
+                    let before = bedrock_lib::placement::owners(directory, start);
+                    for owner in owners.iter().filter(|o| o.state == State::Ready) {
+                        assert!(
+                            !before
+                                .iter()
+                                .any(|b| b.node == owner.node && b.state == State::Leaving),
+                            "{} leaving at {start:x} becomes ready: {before:?} -> {owners:?} in {directory:x?}",
+                            owner.node
+                        );
+                    }
+                    directory.insert(start, owners);
+                    assert!(
+                        directory.contains_key(&0),
+                        "no range starts at 0: {directory:x?}"
+                    );
                 }
                 Change::Merge { dataset, start, .. } => {
                     directories.entry(dataset).or_default().remove(&start);
@@ -478,6 +492,26 @@ fn placement_completes_handoffs_then_assigns_only_its_own_service() {
                 .iter()
                 .all(|o| o.node != "cdn-2" && o.state == State::Ready)
         );
+    }
+}
+
+#[test]
+fn a_growing_cell_writes_each_plan_from_its_last_start() {
+    let node = |id: &str| pb::Member {
+        service: "cdn".into(),
+        roles: vec!["l2".into()],
+        failure_domain: id.into(),
+        datasets: vec!["cdn".into()],
+        ..ready(id)
+    };
+    let mut actual = members(&[node("cdn-1"), node("cdn-2"), node("cdn-3")]);
+    let mut directories = Directories::new();
+    settle("cdn", &actual, &mut directories);
+    // `settle` checks each write against the one before it.
+    for n in 4..10 {
+        let id = format!("cdn-{n}");
+        actual.insert(("cdn".to_string(), id.clone()), node(&id));
+        settle("cdn", &actual, &mut directories);
     }
 }
 
@@ -774,6 +808,26 @@ fn a_cells_first_volume_owners_start_ready_and_later_ones_populate() {
     );
     // No data exists anywhere yet, so there is nothing to copy (#114 / S-06).
     assert_eq!(states(&first), [State::Ready]);
+    // VOPR seed 426: the first owners wait for `replicas` members. Owners added later would copy from one slot, and
+    // their range would stay repaired (#77 / B-58).
+    let bootstrap = |actual: &Members| {
+        place(
+            VOLUME,
+            actual,
+            &Directories::new(),
+            &Generations::new(),
+            0,
+            &siblings::Ready::new(),
+            &[],
+            3,
+            MAX_MOVING,
+        )
+    };
+    assert!(bootstrap(&members(&[node("v1"), node("v2")])).is_empty());
+    assert_eq!(
+        states(&bootstrap(&members(&[node("v1"), node("v2"), node("v3")]))),
+        [State::Ready; 3]
+    );
     // Once the directory has an entry, a new owner copies and reports before it is ready.
     let directory = Directory::from([(0, Vec::new())]);
     let later = place(
@@ -925,6 +979,79 @@ fn volume_ranges_merge_only_when_their_owners_generations_agree() {
     };
     assert_eq!(merges(3), 1);
     assert_eq!(merges(5), 0, "v1 would forget its copy of the later range");
+}
+
+// VOPR seeds 302 and 204: volume members left the relay's view together, and placement replaced owners of a range
+// together or while another healed; copies repaired from one voter, and new actors there never reached a quorum
+// (#77 / B-58).
+#[test]
+fn lost_volume_owners_are_replaced_one_at_a_time() {
+    let node = |id: &str| pb::Member {
+        service: VOLUME.into(),
+        roles: vec!["l2".into()],
+        failure_domain: id.into(),
+        datasets: vec![VOLUME.into()],
+        ..ready(id)
+    };
+    let ready_owner = |id: &str| Owner {
+        node: id.into(),
+        state: State::Ready,
+    };
+    let directories = Directories::from([(
+        VOLUME.to_owned(),
+        Directory::from([(
+            0,
+            vec![ready_owner("v1"), ready_owner("v2"), ready_owner("v3")],
+        )]),
+    )]);
+    // The owners after this pass; none when it changes nothing.
+    let owners = |actual: &Members| -> Vec<String> {
+        let changes = place(
+            VOLUME,
+            actual,
+            &directories,
+            &Generations::new(),
+            9,
+            &siblings::Ready::new(),
+            &[],
+            3,
+            MAX_MOVING,
+        );
+        let Some(Change::Range { owners, .. }) = changes.into_iter().next() else {
+            return Vec::new();
+        };
+        owners.into_iter().map(|o| o.node).collect()
+    };
+    let reporting = |id: &str, healing: bool| pb::Member {
+        sizes: vec![pb::RangeSize {
+            span: Some(pb::Span { start: 0, end: 0 }),
+            healing,
+            ..Default::default()
+        }],
+        ..node(id)
+    };
+    // v3 is gone and v1 and v2 are whole voters: v3 is replaced.
+    let placed = owners(&members(&[
+        reporting("v1", false),
+        reporting("v2", false),
+        node("v4"),
+    ]));
+    assert_eq!(placed.len(), 3);
+    assert!(!placed.contains(&"v3".to_owned()));
+    // Two of the range's owners are gone, or one while another heals or has not reported: the lost stay listed.
+    let kept = |placed: Vec<String>, lost: &[&str]| {
+        placed.is_empty() || lost.iter().all(|n| placed.contains(&(*n).to_owned()))
+    };
+    let two_lost = owners(&members(&[reporting("v1", false), node("v4"), node("v5")]));
+    assert!(kept(two_lost, &["v2", "v3"]));
+    let healing = owners(&members(&[
+        reporting("v1", false),
+        reporting("v2", true),
+        node("v4"),
+    ]));
+    assert!(kept(healing, &["v3"]));
+    let unreported = owners(&members(&[reporting("v1", false), node("v2"), node("v4")]));
+    assert!(kept(unreported, &["v3"]));
 }
 
 #[test]

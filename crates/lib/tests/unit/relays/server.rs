@@ -383,10 +383,20 @@ impl LocalControlSource for RecoveryCell {
 }
 
 fn cell_recovery(boundary: u64, advance_during_bootstrap: bool) -> (Hub, Frames, StreamKey) {
+    let (hub, frames, key, _) = cell_recovery_with_head(boundary, advance_during_bootstrap);
+    (hub, frames, key)
+}
+
+/// A cell recovery and the control group's head, which a test can move.
+fn cell_recovery_with_head(
+    boundary: u64,
+    advance_during_bootstrap: bool,
+) -> (Hub, Frames, StreamKey, Arc<Watched<u64>>) {
+    let head = Arc::new(Watched::new(boundary));
     let hub = hub()
         .with_cell("cell".into())
         .with_control(Arc::new(RecoveryCell {
-            head: Arc::new(Watched::new(boundary)),
+            head: head.clone(),
             advance_during_bootstrap,
         }));
     let (frames, _) = subscriber(&hub, 1, MAX_EVENTS);
@@ -399,7 +409,7 @@ fn cell_recovery(boundary: u64, advance_during_bootstrap: bool) -> (Hub, Frames,
             .unwrap();
         follows.insert(key.clone(), interest);
     }
-    (hub, frames, key)
+    (hub, frames, key, head)
 }
 
 #[cfg_attr(not(madsim), tokio::test(start_paused = true))]
@@ -476,6 +486,54 @@ async fn bootstrap_ack_renews_recovery(boundary: u64) {
     assert!(
         matches!(next().await, pb::relay_frame::Kind::Range(r) if r.recovered && r.head == head)
     );
+    assert_eq!(hub.0.recoveries.available_permits(), permits);
+    task.abort();
+}
+
+/// Writes that keep arriving after the baseline do not keep a recovery open: it is confirmed once the subscriber
+/// acknowledged the head it was made against, and gives up its slot (`relays.tla` `Confirm`, #77 / B-58, VOPR seed 229).
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn a_recovery_under_steady_writes_is_confirmed_at_its_target() {
+    let (hub, mut frames, key, head) = cell_recovery_with_head(5, true);
+    let permits = hub.0.recoveries.available_permits();
+    let pumping = hub.clone();
+    let task = tokio::spawn(async move { pumping.pump(1, key, 1, Vec::new(), true).await });
+    let mut next = async || {
+        tokio::time::timeout(PROGRESS, tokio_stream::StreamExt::next(&mut frames))
+            .await
+            .expect("the recovery is confirmed")
+            .unwrap()
+            .unwrap()
+            .kind
+            .unwrap()
+    };
+    loop {
+        if let pb::relay_frame::Kind::Bootstrap(chunk) = next().await
+            && chunk.end
+        {
+            break;
+        }
+    }
+    // The head moved to 6 while the baseline went out; writes 7 and 8 arrive after it.
+    head.update(|h| *h = 8);
+    hub.acknowledge(
+        1,
+        pb::Ack {
+            dataset: "membership".into(),
+            namespace: "kv.cell".into(),
+            applied: 6,
+            span: None,
+        },
+    );
+    loop {
+        if let pb::relay_frame::Kind::Range(range) = next().await
+            && range.recovered
+        {
+            assert_eq!(range.head, 6);
+            break;
+        }
+    }
     assert_eq!(hub.0.recoveries.available_permits(), permits);
     task.abort();
 }
@@ -871,6 +929,7 @@ async fn members_track_sessions_status_updates_and_graceful_leaves() {
             span: Some(pb::Span { start: 0, end: 0 }),
             bytes: 7,
             middle: 0,
+            healing: false,
         }],
         ..with(&["auth"], &["auth"])
     };

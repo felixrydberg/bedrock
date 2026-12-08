@@ -275,6 +275,12 @@ fn slot_of(answer: &pb::Answer) -> pb::Slot {
     answer.slot.clone().unwrap_or_default()
 }
 
+/// A slot repaired with a floor at or above `epoch`: no entry of `epoch` lets it vote again (`Replicate` in
+/// `volume.tla`). One a newer claim has not reserved past yet is still below the floor of that claim.
+fn repaired_above(slot: &pb::Slot, epoch: u64) -> bool {
+    !slot.voting && slot.reserved >= epoch
+}
+
 /// Accepted by a voting slot.
 fn counts(answer: &Result<pb::Answer, Status>) -> bool {
     answer
@@ -470,7 +476,7 @@ struct State {
     /// Encoded bytes of this writer's entries above the commit point, and of committed entries still kept.
     pending: usize,
     retained: usize,
-    /// Slots this writer stopped appending to (corrupt, behind what it keeps, or promised elsewhere); S-06 repairs them.
+    /// Slots whose answers no longer count (corrupt, behind what it keeps, or promised elsewhere); S-06 repairs them.
     lost: [bool; SLOTS],
     fenced: bool,
     /// Why it fenced, for [`Error::Fenced`].
@@ -643,7 +649,7 @@ impl Shared {
         self.changed.notify_waiters();
     }
 
-    /// Slot `i` takes no more appends from this writer, because of `why`.
+    /// Slot `i` counts towards no commit of this writer any more, because of `why`; it is still probed.
     fn lose(&self, i: usize, why: impl std::fmt::Display) {
         let mut state = self.lock();
         state.lost[i] = true;
@@ -749,8 +755,12 @@ async fn replicate(shared: Arc<Shared>, i: usize) {
             // A corrupt slot is dropped until it repairs, and so is a node that no longer serves the slot's range (a
             // handoff moved it, or it is not ready yet): its heartbeats would otherwise keep a writer serving that can
             // commit nothing there. A new claim reads where the range is now.
+            // It is still sent the log after a pause: once repaired it answers above this epoch, and the writer stops
+            // so a new claim lifts it (#77 / B-58). Its answers never count.
             Err(status) if matches!(status.code(), Code::DataLoss | Code::FailedPrecondition) => {
-                return shared.lose(i, status);
+                shared.lose(i, status);
+                sleep(HEARTBEAT).await;
+                continue;
             }
             Err(_) => {
                 sleep(RETRY).await;
@@ -765,6 +775,14 @@ async fn replicate(shared: Arc<Shared>, i: usize) {
                 state.ack(i, through, slot.voting, slot.committed);
                 if shared.fence_without_quorum(&mut state, &format!("slot {i} acknowledged")) {
                     return;
+                }
+                // A slot repaired at or above this epoch votes again only for a newer claim, and until then a second
+                // lost slot leaves the actor one voter: stop, so the next event claims above it (#77 / B-58).
+                if repaired_above(&slot, shared.epoch) {
+                    return shared.fence(
+                        &mut state,
+                        format!("slot {i} was repaired at reservation {}", slot.reserved),
+                    );
                 }
                 shared.changed.notify_waiters();
             }
@@ -800,7 +818,8 @@ async fn replicate(shared: Arc<Shared>, i: usize) {
                     return shared.fence(&mut state, why);
                 }
                 drop(state);
-                return shared.lose(i, "it lost this writer's promise");
+                shared.lose(i, "it lost this writer's promise");
+                sleep(HEARTBEAT).await;
             }
             _ => {
                 drop(state);

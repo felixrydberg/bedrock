@@ -73,6 +73,7 @@ relays first-key GapFreeApply
 relays unconfirmed ReadyAfterConfirmation
 relays report ReportedHolds
 relays lost ReadyNotLost
+relays untargeted ConfirmedThroughTarget
 materialized torn AtomicBuffered
 materialized partial AtomicDurable
 materialized half AtomicBuffered
@@ -201,6 +202,10 @@ volume-handoff populating NoLostAck
 volume-handoff unsealed NoLostAck
 volume-wipe self-epoch NoLostAck
 volume-wipe early NoLostAck
+volume-wipe blank-reserved NoLostAck
+volume-rewipe blank-reserved NoLostAck
+volume-rewipe unblank UntouchedVotes
+volume-rewipe unheld NoLostAck
 volume-topology new-only NoLostAck
 volume-topology new-only OneWriter
 volume-topology new-only NoStaleAppend
@@ -275,7 +280,7 @@ bug() {
     fi
 }
 
-models="websocket_transport websockets websockets-local alarms relays cells follows merge materialized kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty cell volume-base volume-handoff volume-wipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small"
+models="websocket_transport websockets websockets-local alarms relays cells follows merge materialized kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty cell volume-base volume-handoff volume-wipe volume-rewipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small"
 case "${1:-}" in
     bugs) ;;
     "") for model in $models; do pass "$model"; done ;;
