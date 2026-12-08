@@ -107,6 +107,20 @@ const REGRESSIONS: &[(u64, &str)] = &[
     // healing, and placement replaced another of its owners. Actors first written there started repaired on two slots,
     // so a KV namespace never reached a quorum. Traced. `a_range_marked_repaired_heals_only_once_the_mark_is_lifted`.
     (133, ALL),
+    // replication/quorum.rs (#169 / B-09b, fixed in #77 / B-58): an injected fault on the API's Raft log stopped the
+    // write log for good while the process kept running, so writes never converged. Traced on seed 5; 6, 8, 9 and 50
+    // failed the same way on main. `a_failed_write_log_write_stops_the_writer`.
+    (5, ALL),
+    (6, ALL),
+    (8, ALL),
+    (9, ALL),
+    (50, ALL),
+    // replication/writer.rs (#169 / B-09b, fixed in #77 / B-58): reopening a failed namespace handle fenced a persist
+    // still in flight on it, and a single voter took that for another writer and stopped leading until restarted. Traced
+    // on soak seed 2 (BEDROCK_VOPR_SECONDS=3600); 154 and 344 also failed before the fix, not traced.
+    // `a_fence_from_its_own_reopen_does_not_stop_a_single_voter`.
+    (154, ALL),
+    (344, ALL),
     // The convergence campaign must preserve a durable cell quorum; majority corruption needs disaster recovery.
     (198, ALL),
     // health/scrub.rs: a crash took back a quarantine record and its rebuild, and the damage returned where nothing read it.
@@ -1032,7 +1046,15 @@ fn api(name: &str, ip: &str) -> ApiConfig {
         write_listen: format!("{ip}:7002").parse().unwrap(),
         write_token: TOKEN.into(),
         bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
-        raft: Default::default(),
+        // A run writes a few thousand entries: the default cutoff would never truncate, so the log would replay every
+        // namespace flush and a lost one would go unseen (#77 / B-58).
+        raft: bedrock_lib::node::RaftConfig {
+            settings: bedrock_lib::replication::writer::Settings {
+                truncate_entries: 64,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
         retention: Retention {
             event_retention_ms: EVENT_RETENTION_MS,
             retry_retention_ms: RETRY_RETENTION_MS,
@@ -1138,21 +1160,27 @@ where
     F: Future<Output = Result<(), ConfigError>> + 'static,
 {
     let (run, owned) = (run.clone(), name.to_owned());
-    Handle::current()
+    let node = Arc::new(std::sync::OnceLock::new());
+    let id = node.clone();
+    let built = Handle::current()
         .create_node()
         .name(name)
         .ip(ip.parse().unwrap())
         .init(move || {
-            let (run, owned, running) = (run.clone(), owned.clone(), start());
+            let (run, owned, running, id) = (run.clone(), owned.clone(), start(), id.clone());
             async move {
                 if let Err(error) = running.await {
                     run.record(format!("{owned} exited: {error}"));
                     run.exited.lock().unwrap().insert(owned);
+                    // An exited process keeps no tasks running, such as a writer still persisting (#77 / B-58).
+                    Handle::current().kill(*id.get().expect("the node was built"));
                 }
             }
         })
         .build()
-        .id()
+        .id();
+    node.set(built).unwrap();
+    built
 }
 
 fn start_cluster(run: &Arc<Run>) -> Vec<Process> {
@@ -1238,6 +1266,8 @@ fn start_cluster(run: &Arc<Run>) -> Vec<Process> {
         node: node("gateway", GATEWAY),
         relays: relay_addresses(),
         internal_limit: bedrock_gateway::INTERNAL_LIMIT,
+        public_listen: format!("{GATEWAY}:7080").parse().unwrap(),
+        public_limit: bedrock_gateway::PUBLIC_LIMIT,
         actor_cache: bedrock_gateway::actors::CACHE,
         sockets: Default::default(),
     };
@@ -1932,6 +1962,14 @@ async fn driver(run: Arc<Run>, processes: Vec<Process>, deadline: Instant) {
             // scrubber: a slot's lost disk is [`Class::SlotLoss`].
             3 if chaos.on(Class::Corruption) && a.probed && !is_volume(a) => {
                 for engine in run.disks.of(&a.dir) {
+                    // The write API is a single Raft voter here: its log is the whole majority (#77 / B-58).
+                    if run
+                        .disks
+                        .get(&a.dir, "raft")
+                        .is_some_and(|raft| Arc::ptr_eq(&raft, &engine))
+                    {
+                        continue;
+                    }
                     if run
                         .disks
                         .get(&a.dir, "control")

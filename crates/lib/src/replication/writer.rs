@@ -533,6 +533,12 @@ impl Writer {
         }
     }
 
+    /// Resolves once the write log has stopped, after an error such as a failed fsync. It never restarts in place:
+    /// memory may be ahead of the disk, so the process exits and reopens the log.
+    pub async fn stopped(&self) {
+        self.input.closed().await
+    }
+
     /// Leads and has applied everything committed before its term, so it may answer writes and relay sessions.
     pub fn serving(&self) -> bool {
         self.current()
@@ -1161,17 +1167,21 @@ impl Namespace {
     /// cause. So a failed handle is dropped, and the next use reopens it, which fences the old handle.
     ///
     /// A fenced handle: in a group of one nothing else may write, so another writer opened the store and this one
-    /// stops. In a larger group a deposed leader that reopened fenced it, so it is dropped too, and reopening lets
+    /// stops, unless this leader's own reopen fenced it, as it does an operation still in flight on the handle it
+    /// replaced. In a larger group a deposed leader that reopened fenced it, so it is dropped too, and reopening lets
     /// [`Self::source`] decide which of the two is stale.
     async fn discard(&self, writer: &Writer, failed: &Arc<Materialized>, error: &StorageError) {
-        if matches!(error, StorageError::Fenced(_)) && writer.service.voters.len() == 1 {
+        let mut slot = self.source.lock().await;
+        let replaced = slot
+            .as_ref()
+            .is_some_and(|source| !Arc::ptr_eq(source, failed));
+        if matches!(error, StorageError::Fenced(_))
+            && writer.service.voters.len() == 1
+            && !replaced
+        {
             self.state.lock().unwrap().fenced = true;
         }
-        let mut slot = self.source.lock().await;
-        if slot
-            .as_ref()
-            .is_some_and(|source| Arc::ptr_eq(source, failed))
-        {
+        if !replaced {
             *slot = None;
         }
     }

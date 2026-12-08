@@ -118,16 +118,18 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
     let mut replication = transport::serve(router, config.node.listen, tls);
 
     admin.set_ready(true);
-    tokio::select! {
+    let result = tokio::select! {
         biased;
-        () = node::shutdown_signal() => {}
+        () = node::shutdown_signal() => Ok(()),
+        () = writer.stopped() => Err(ConfigError("write log stopped; the API must restart to reopen it".into())),
         served = &mut replication => {
-            served.map_err(|e| ConfigError(format!("listen {}: {e}", config.node.listen)))?;
+            served.map_err(|e| ConfigError(format!("listen {}: {e}", config.node.listen)))
         }
-    }
+    };
     admin.set_ready(false);
     writes.abort();
     replication.close().await;
+    result?;
     writer
         .close()
         .await

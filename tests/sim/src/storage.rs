@@ -137,6 +137,20 @@ impl MemoryFactory {
         }
         Ok(())
     }
+
+    /// Adds `lost` to checkpoint `id` of `identity`, as a store whose checkpoints claim writes it never made durable.
+    fn forge(&self, identity: &Identity, id: &str, lost: Vec<Changes>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(checkpoint) = state
+            .get_mut(identity)
+            .and_then(|durable| durable.checkpoints.get_mut(id))
+        {
+            let entries = Arc::make_mut(checkpoint);
+            for changes in lost {
+                apply(entries, changes);
+            }
+        }
+    }
 }
 
 fn apply(entries: &mut Entries, changes: Changes) {
@@ -489,7 +503,7 @@ pub enum StoreFault {
     Fenced {
         landed: bool,
     },
-    /// A deliberate bug: the flush reports success and persists nothing.
+    /// A deliberate bug: the flush reports success and persists nothing, and checkpoints claim what it lost.
     LostFlush,
     /// A deliberate bug: the write loses its retry records.
     DropRetries,
@@ -512,6 +526,8 @@ pub type StoreObserver = Arc<dyn Fn(&str, &Changes) + Send + Sync>;
 
 struct SimDatabase {
     inner: Arc<dyn NamespaceDatabase>,
+    factory: MemoryFactory,
+    identity: Identity,
     faults: StoreFaults,
     instance: String,
     fingerprint: Option<Fingerprint>,
@@ -606,6 +622,8 @@ impl NamespaceFactory for SimFactory {
         inject(&self.faults, StoreAccess::Open, "namespace").await?;
         Ok(Arc::new(SimDatabase {
             inner: self.inner.open(dataset, namespace).await?,
+            factory: self.inner.clone(),
+            identity: (dataset.to_owned(), namespace.to_owned()),
             faults: self.faults.clone(),
             instance: format!("{dataset}/{namespace}"),
             fingerprint: self.fingerprint.clone(),
@@ -759,6 +777,12 @@ impl NamespaceDatabase for SimDatabase {
     async fn checkpoint(&self) -> StorageResult<String> {
         let fault = inject(&self.faults, StoreAccess::Flush, &self.instance).await?;
         let created = self.inner.checkpoint().await;
+        // A store that loses flushes lies in its checkpoints too, or the writer's coverage check would keep the log
+        // that replays them (#77 / B-58, user decision 2026-12-08).
+        if let (Some(StoreFault::LostFlush), Ok(id)) = (fault, &created) {
+            let lost = self.unflushed.lock().unwrap().clone();
+            self.factory.forge(&self.identity, id, lost);
+        }
         finish(fault, &self.instance, created)
     }
 }
@@ -1413,10 +1437,12 @@ impl Disks {
         engines
             .entry(key)
             .or_insert_with(|| {
-                // Applier bugs and cache-tail loss target disposable replicas, not the cell's fsynced Raft authority, and
-                // not volume slots, which sync every batch before they answer (#77 / B-58).
-                let bug = self.bug.filter(|_| name != "replay" && name != "control");
-                let synced = name == "control" || name == "volume";
+                // Applier bugs and cache-tail loss target disposable replicas, not the fsynced Raft authorities (the
+                // cell's control and the write API's log), and not volume slots, which sync every batch before they
+                // answer (#77 / B-58).
+                let authority = name == "control" || name == "raft";
+                let bug = self.bug.filter(|_| name != "replay" && !authority);
+                let synced = authority || name == "volume";
                 let engine =
                     SimEngine::new(name, self.faults.clone(), bug, self.losable && !synced);
                 Arc::new(engine.recorded(self.fingerprint.clone()))

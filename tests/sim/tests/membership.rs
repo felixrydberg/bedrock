@@ -316,6 +316,9 @@ impl Holdings for NoArtifacts {
         }
         spans.iter().map(|span| (*span, 0)).collect()
     }
+    fn all(&self, _: &str) -> Vec<pb::Span> {
+        Vec::new()
+    }
 }
 
 fn spawn_member(
