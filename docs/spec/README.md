@@ -124,6 +124,8 @@ A model with several configs names each `model-variant.cfg`. `volume` has five, 
 S-06, [membership.md](membership.md#node-reported-readiness-volume-114--s-06)): `handoff-volume`, `handoff-volume-split`
 with two points, which has not finished and is left out of the default run, and `handoff-volume-faulty` with partitions
 and faulty revokes.
+`handoff-cdn` checks `cdn` ranges, whose streams carry ref keys and whose node also reports holding the artifacts' bytes
+(#91 / B-43, [membership.md](membership.md#streamed-data-and-reported-bytes-cdn-91--b-43)).
 
 On 2026-11-09, `service_isolation` passed 2,640,649 generated states / 182,408 distinct states; its six deliberate
 fault checks also detected their intended violations. The model checks independent enabling, not eventual progress.

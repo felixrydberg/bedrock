@@ -1475,6 +1475,31 @@ async fn a_member_announces_only_the_ranged_datasets_it_follows() {
     );
 }
 
+/// A ranged `cdn` member without a holdings report would never be ready (#91 / B-43).
+#[tokio::test]
+async fn a_ranged_dataset_that_reports_holdings_needs_them() {
+    let member = pb::Member {
+        node_id: "c1".into(),
+        service: "cdn".into(),
+        cell: "c1".into(),
+        status: pb::member::Status::Ready as i32,
+        datasets: vec!["cdn".into()],
+        ..Default::default()
+    };
+    let engine: Arc<dyn StorageEngine> = Arc::new(MemoryEngine::new("cdn"));
+    let (_, view) = crate::membership::View::new("cdn", "c1");
+    let refused = Session::join(
+        Arc::new(Peers::new(&crate::admin::Admin::new())),
+        vec!["10.0.0.1:7000".to_string()],
+        vec![view],
+        member,
+        BTreeMap::from([("cdn".to_string(), engine)]),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+}
+
 /// Found by the simulation (#25 / B-23): the session refused to start on a damaged record, so the process exited on every
 /// restart before the rebuild that repairs it could run.
 #[tokio::test]

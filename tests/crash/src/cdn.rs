@@ -8,7 +8,9 @@
 //!    cell, as the replica gauge counts;
 //! 2. kills a cell relay in each cell and a region relay while a second deployment publishes;
 //! 3. kills one L2 holder: the cell reports d1 not ready, reads keep being served from the other holder without S3,
-//!    and a new owner restores two verified holders and readiness;
+//!    and a new owner restores two verified holders and readiness, copied from a peer without S3 (#91 / B-43); the
+//!    holder then rejoins and takes ranges back, and at every check while placement rebalances each artifact is held,
+//!    verified, by one of its range's ready or leaving owners;
 //! 4. corrupts every copy a holder keeps on disk while it is down: asked directly, it serves each artifact verified,
 //!    and each damaged artifact is held verified again;
 //! 5. sends many concurrent requests in both regions for an artifact no node has, with S3's replies held until they
@@ -256,6 +258,28 @@ impl Side {
                     self.cell
                 ),
             ))
+        }
+    }
+
+    /// `sha256` is held, verified, by one of its range's ready or leaving owners (#91 / B-43); anything else breaks the run.
+    async fn available(&self, cluster: &Cluster, sha256: &Hash) -> Result<(), Attempt> {
+        let table = self.table().await?;
+        let held = self.holders(cluster, sha256).await?;
+        let directory = table.directories.get("cdn").cloned().unwrap_or_default();
+        let owners = placement::owners(&directory, placement::content(&sha256.0));
+        if owners
+            .iter()
+            .any(|o| placement::holds(o) && held.contains(&o.node))
+        {
+            Ok(())
+        } else {
+            Err(Attempt::Broke(broke(
+                "OneAvailableReplica",
+                format!(
+                    "{}: {sha256} owned by {owners:?}, held by {held:?}",
+                    self.cell
+                ),
+            )))
         }
     }
 
@@ -658,6 +682,31 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         run,
         &placement::owners(&directory, placement::content(&sha256.0))[0].node,
     );
+    // The repair checked: an artifact of the killed node held by its range's owners alone, so the node replacing it
+    // verifiably lacked it (the reads below, and earlier retrievals, fill the caches of the nodes that serve them).
+    let mut check = None;
+    for file in &d1[1..] {
+        let candidate = Hash::of(&file.bytes);
+        let mut owned: Vec<String> =
+            placement::owners(&directory, placement::content(&candidate.0))
+                .iter()
+                .map(|o| o.node.clone())
+                .collect();
+        owned.sort();
+        let held = eu.holders(cluster, &candidate).await.map_err(|a| match a {
+            Attempt::Broke(v) | Attempt::Waiting(v) => v,
+        })?;
+        if owned.contains(&killed.name) && held == owned {
+            check = Some(candidate);
+            break;
+        }
+    }
+    let check = check.ok_or_else(|| {
+        broke(
+            "RepairedFromPeers",
+            format!("no artifact of {} is held by its owners alone", killed.name),
+        )
+    })?;
     let all = cdn_nodes(run, None);
     let s3_bytes = |nodes| {
         metric(
@@ -692,10 +741,51 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         ));
     }
     eventually(run, async || eu.two_holders(cluster, &sha256).await).await?;
+    eventually(run, async || eu.two_holders(cluster, &check).await).await?;
     eventually(run, async || eu.ready(&d1, true).await).await?;
-    run.record(format!("{} replaced; d1 ready again", killed.name));
+    // Sampled once the cell is ready again, so no S3 read of the repair is missed, from the same processes.
+    restarted(&live, &generations_before)?;
+    let repaired = s3_bytes(&live).await?;
+    if repaired > before {
+        return Err(broke(
+            "RepairedFromPeers",
+            format!(
+                "eu read {} bytes from S3 restoring two holders",
+                repaired - before
+            ),
+        ));
+    }
+    run.record(format!(
+        "{} replaced from a peer; d1 ready again",
+        killed.name
+    ));
     cluster.start(killed);
     back(run, killed).await?;
+    // #91 / B-43: rebalancing gives the rejoined node ranges, and never leaves an artifact without an available copy.
+    let retained: Vec<Hash> = hashes(&d1).into_iter().chain(hashes(&d2)).collect();
+    eventually(run, async || {
+        for sha256 in &retained {
+            eu.available(cluster, sha256).await?;
+        }
+        let table = eu.table().await?;
+        let directory = table.directories.get("cdn").cloned().unwrap_or_default();
+        if !directory
+            .values()
+            .any(|owners| owners.iter().any(|o| o.node == killed.name))
+        {
+            return Err(waiting(
+                "Rebalanced",
+                format!("{} owns no range yet", killed.name),
+            ));
+        }
+        eu.placed().await?;
+        for sha256 in &retained {
+            eu.two_holders(cluster, sha256).await?;
+        }
+        Ok(())
+    })
+    .await?;
+    run.record(format!("{} took ranges back", killed.name));
 
     // 4. A holder's cache is damaged while it is down.
     let us = &sides[1];

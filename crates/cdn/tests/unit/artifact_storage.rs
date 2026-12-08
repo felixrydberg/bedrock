@@ -16,6 +16,8 @@ use super::*;
 struct Damaged {
     artifacts: Mutex<BTreeMap<Hash, Bytes>>,
     damaged: std::sync::atomic::AtomicBool,
+    /// Every read fails while set.
+    broken: std::sync::atomic::AtomicBool,
     reads: AtomicUsize,
 }
 
@@ -28,6 +30,13 @@ impl CacheStorage for Damaged {
     }
     async fn get(&self, hash: &Hash) -> StorageResult<Option<Body>> {
         self.reads.fetch_add(1, Ordering::Relaxed);
+        if self.broken.load(Ordering::Relaxed) {
+            return Err(StorageError::IoError(error_context(
+                "cache",
+                hash,
+                "read failed",
+            )));
+        }
         let Some(bytes) = self.artifacts.lock().unwrap().get(hash).cloned() else {
             return Ok(None);
         };
@@ -634,5 +643,59 @@ async fn inventory_file_errors_are_not_swallowed() {
     assert!(matches!(
         Foyer::open(dir.path(), 4, 16).await,
         Err(StorageError::IoError(_))
+    ));
+}
+
+/// A held-only ask (#91 / B-43) is a miss only when a cache in service holds no verified copy; a failed read or a
+/// quarantined cache is an error, where `cached` answered `None` for all three.
+#[tokio::test]
+async fn lookup_misses_only_when_the_cache_answers() {
+    let cache = Arc::new(Damaged::default());
+    let health = StorageHealth::new(&Admin::new());
+    let artifacts = Artifacts::new(
+        Arc::new(S3(Arc::new(InMemory::new()))),
+        cache.clone(),
+        health.clone(),
+    );
+    let hash = artifacts
+        .upload(body(Bytes::from_static(b"page")))
+        .await
+        .unwrap();
+    assert!(
+        matches!(artifacts.lookup(&hash).await, Ok(None)),
+        "not cached"
+    );
+    read(&artifacts, &hash).await;
+    assert_eq!(
+        artifacts.lookup(&hash).await.unwrap().as_deref(),
+        Some(&b"page"[..])
+    );
+    cache.damaged.store(true, Ordering::Relaxed);
+    assert!(
+        matches!(artifacts.lookup(&hash).await, Ok(None)),
+        "a damaged copy is evicted: no copy"
+    );
+    cache.damaged.store(false, Ordering::Relaxed);
+    read(&artifacts, &hash).await;
+    cache.broken.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        artifacts.lookup(&hash).await,
+        Err(StorageError::IoError(_))
+    ));
+    assert_eq!(
+        artifacts.cached(&hash).await,
+        None,
+        "where `cached` saw a miss"
+    );
+    cache.broken.store(false, Ordering::Relaxed);
+    read(&artifacts, &hash).await;
+    cache.damaged.store(true, Ordering::Relaxed);
+    for _ in 0..CONSECUTIVE_FAILURES {
+        read(&artifacts, &hash).await;
+    }
+    assert_eq!(health.get(DATASET, LAYER).unwrap().state, State::Unhealthy);
+    assert!(matches!(
+        artifacts.lookup(&hash).await,
+        Err(StorageError::Unavailable(_))
     ));
 }

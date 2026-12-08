@@ -9,23 +9,33 @@
 //! pass prewarms an artifact whose first ref key just arrived and repopulates a range this node was just given (B-21):
 //! both show up as retained artifacts missing locally.
 //!
+//! Repair and range migration (#91 / B-43, `cdn.md` §3): a missing artifact is asked first of the range's other holders
+//! for their verified copies only, then fetched as above, so a lost holder's replacement and a range's new owner copy
+//! from peers and read S3 only when no peer has it. [`Holding`] reports which of this node's ranges it holds every
+//! retained artifact of; its relay counts the node ready for a range only then (`docs/spec/handoff.tla` with `Bytes`),
+//! so a leaving owner, a drained node's included (B-21b), goes only once another owner holds the bytes. An artifact S3
+//! proves absent does not hold a range back (user decision 2026-12-04); S3 or peers being unavailable does. A repair
+//! that meets backpressure (S3's limiter lane full, a peer's `ResourceExhausted`) ends the pass ([`Error::Busy`]).
+//!
 //! Readiness (#93 / B-45): [`Readiness`] answers whether a set of artifacts has both holders in this cell, the check a
 //! publisher may wait on (`bedrock_lib::cdn::ready`, `wait_ready`) before sending traffic. Prewarming is the pass above.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use bedrock_lib::datasets::capabilities::{CDN, COMPUTE, GATEWAY};
 use bedrock_lib::placement::{self, Directory};
 use bedrock_lib::reconciliation::Reconcile;
-use bedrock_lib::replication::pb::Member;
-use bedrock_lib::storage::{StorageEngine, StorageResult, l2_parts, l2_span};
+use bedrock_lib::relays::client::Holdings;
+use bedrock_lib::replication::pb::{Member, Span};
+use bedrock_lib::storage::{StorageEngine, StorageError, StorageResult, l2_parts, l2_span};
 use bedrock_lib::transport::Caller;
 use prometheus_client::metrics::gauge::Gauge;
-use tonic::{Request, Response, Status};
+use tonic::{Code, Request, Response, Status};
 
 use crate::artifact_storage::{Artifacts, Hash};
-use crate::artifact_transfer::{Transfer, hashes_of, pb};
+use crate::artifact_transfer::{DEADLINE, Transfer, hashes_of, pb};
 use crate::paths::ref_prefix;
 
 /// Whether `engine` holds a ref key of `sha256` in any namespace. Only meaningful on a holder of the artifact's range.
@@ -71,6 +81,129 @@ pub fn sources(
     )
 }
 
+/// The other owners of `sha256`'s range that hold their copy (`ready` or `leaving`), in directory order: those a
+/// repair asks for a verified copy first (#91 / B-43). Owners missing from `members` cannot be asked; the second value
+/// says whether there were any, since one may still hold the only copy.
+pub fn holders(
+    directory: &Directory,
+    members: &BTreeMap<String, Member>,
+    me: &str,
+    sha256: &Hash,
+) -> (Vec<Member>, bool) {
+    let mut unresolved = false;
+    let holders = placement::owners(directory, placement::content(&sha256.0))
+        .iter()
+        .filter(|owner| owner.node != me && placement::holds(owner))
+        .filter_map(|owner| {
+            let member = members.get(&owner.node).cloned();
+            unresolved |= member.is_none();
+            member
+        })
+        .collect();
+    (holders, unresolved)
+}
+
+/// Retained artifacts S3 proved absent on this node's last try, each with the ref keys (physical) retaining it then:
+/// they do not hold its ranges back while those ref keys are unchanged (#91 / B-43). A new ref key, as a publish writes
+/// after its upload, makes the evidence stale until the next try.
+pub type Absent = Arc<Mutex<BTreeMap<Hash, BTreeSet<Vec<u8>>>>>;
+
+/// What this node holds of the `cdn` ranges pushed to it (#91 / B-43), for its relay session's acknowledgements: a range
+/// counts once every artifact a ref key in it retains is held, or proven absent from S3. The session counts only ranges
+/// whose streams are validated (`Session::join_holding`). Nothing is stored: each report is read afresh.
+pub struct Holding {
+    pub engine: Arc<dyn StorageEngine>,
+    pub artifacts: Arc<Artifacts>,
+    pub absent: Absent,
+}
+
+impl Holding {
+    /// Whether every artifact retained in `[start, end)` is held, or absent with the ref keys it has now; `false` when
+    /// either is unreadable.
+    fn holds(
+        &self,
+        held: &BTreeSet<Hash>,
+        absent: &BTreeMap<Hash, BTreeSet<Vec<u8>>>,
+        span: &Span,
+    ) -> bool {
+        let Ok(entries) = self.engine.scan(&l2_span(span.start, span.end)) else {
+            return false;
+        };
+        let mut missing: BTreeMap<Hash, BTreeSet<Vec<u8>>> = BTreeMap::new();
+        for entry in entries {
+            let Ok((physical, _)) = entry else {
+                return false;
+            };
+            if let Some(sha256) = l2_parts(&physical).and_then(|(_, key)| ref_hash(key))
+                && !held.contains(&sha256)
+            {
+                missing.entry(sha256).or_default().insert(physical.to_vec());
+            }
+        }
+        missing
+            .iter()
+            .all(|(sha256, refs)| absent.get(sha256) == Some(refs))
+    }
+}
+
+impl Holdings for Holding {
+    fn settle(
+        &self,
+        dataset: &str,
+        spans: &[Span],
+        generations: &[u64],
+    ) -> Result<Vec<(Span, u64)>, Status> {
+        Ok(self.held(dataset, spans, generations))
+    }
+
+    // ponytail: scans the reported ranges and lists the cache on every report (each prewarm pass); keep a per-range count
+    // of missing artifacts if that shows.
+    fn held(&self, _: &str, spans: &[Span], generations: &[u64]) -> Vec<(Span, u64)> {
+        let Ok(held) = self.artifacts.inventory() else {
+            return Vec::new();
+        };
+        let absent = self.absent.lock().unwrap().clone();
+        spans
+            .iter()
+            .enumerate()
+            .filter(|(_, span)| self.holds(&held, &absent, span))
+            .map(|(i, span)| (*span, generations.get(i).copied().unwrap_or(0)))
+            .collect()
+    }
+}
+
+/// Why a prewarm pass or repair failed.
+#[derive(Debug)]
+pub enum Error {
+    /// Backpressure: S3's limiter lane is full or a peer is overloaded. The pass stops; the reconciler backs off.
+    Busy(String),
+    Failed(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Busy(detail) => write!(f, "busy: {detail}"),
+            Error::Failed(detail) => f.write_str(detail),
+        }
+    }
+}
+
+fn failed(error: impl fmt::Display) -> Error {
+    Error::Failed(error.to_string())
+}
+
+/// A repair's sources: the holders asked for their copies, then the owners ahead of this one, then S3.
+#[derive(Debug, Clone)]
+pub struct Sources {
+    pub holders: Vec<Member>,
+    /// Some holder the directory lists is not a member this node can ask.
+    pub unresolved: bool,
+    pub ahead: Vec<Member>,
+    /// The ref keys (physical) retaining the artifact when planned, which S3's absence is recorded against.
+    pub refs: BTreeSet<Vec<u8>>,
+}
+
 /// This cell's members and the `cdn` placement directory, as the node's membership view has them.
 pub type Placement =
     Box<dyn Fn() -> Result<(BTreeMap<String, Member>, Directory), String> + Send + Sync>;
@@ -88,37 +221,64 @@ pub struct Prewarm {
     pub transfer: Arc<Transfer>,
     /// Set each pass to how many of the desired artifacts this node holds (#84 / B-36).
     pub replicas: Gauge,
+    /// Shared with this node's [`Holding`].
+    pub absent: Absent,
+    /// Asks the relay session to acknowledge again with a fresh [`Holding`] report (`Session::reporter`).
+    pub report: Box<dyn Fn() + Send + Sync>,
 }
 
 #[async_trait::async_trait]
 impl Reconcile for Prewarm {
     type Key = Hash;
-    /// The owners ahead of this one.
-    type Desired = Vec<Member>;
+    type Desired = Sources;
     type Actual = ();
-    type Repair = Vec<Member>;
-    type Error = String;
+    type Repair = Sources;
+    type Error = Error;
 
     // ponytail: scans every key this node holds each pass, and keeps every retained artifact until B-44 (#92) adds the
     // idle window and its read times. Track ref keys as they apply if scans grow slow.
-    async fn desired(&self) -> Result<BTreeMap<Hash, Vec<Member>>, String> {
-        let (members, directory) = (self.placement)()?;
-        let mut desired = BTreeMap::new();
-        for entry in self
-            .engine
-            .scan(&l2_span(0, 0))
-            .map_err(|e| e.to_string())?
-        {
-            let (physical, _) = entry.map_err(|e| e.to_string())?;
+    async fn desired(&self) -> Result<BTreeMap<Hash, Sources>, Error> {
+        let (members, directory) = (self.placement)().map_err(Error::Failed)?;
+        let mut desired: BTreeMap<Hash, Sources> = BTreeMap::new();
+        let mut unowned = BTreeSet::new();
+        for entry in self.engine.scan(&l2_span(0, 0)).map_err(failed)? {
+            let (physical, _) = entry.map_err(failed)?;
             let Some(sha256) = l2_parts(&physical).and_then(|(_, key)| ref_hash(key)) else {
                 continue;
             };
-            if !desired.contains_key(&sha256)
-                && let Some(sources) = sources(&directory, &members, &self.me, &sha256)
-            {
-                desired.insert(sha256, sources);
+            if !desired.contains_key(&sha256) && !unowned.contains(&sha256) {
+                match sources(&directory, &members, &self.me, &sha256) {
+                    Some(ahead) => {
+                        let (holders, unresolved) =
+                            holders(&directory, &members, &self.me, &sha256);
+                        let refs = BTreeSet::new();
+                        desired.insert(
+                            sha256,
+                            Sources {
+                                holders,
+                                unresolved,
+                                ahead,
+                                refs,
+                            },
+                        );
+                    }
+                    None => {
+                        unowned.insert(sha256);
+                    }
+                }
+            }
+            if let Some(sources) = desired.get_mut(&sha256) {
+                sources.refs.insert(physical.to_vec());
             }
         }
+        // Evidence of an artifact no longer desired, or retained by other ref keys since, is dropped.
+        self.absent
+            .lock()
+            .unwrap()
+            .retain(|sha256, refs| desired.get(sha256).is_some_and(|s| s.refs == *refs));
+        // Each repair reports what it changed; this one covers ranges that need none, and evidence dropped above.
+        // ponytail: one acknowledgement per pass (1 s) whether or not anything changed; report on change if that shows.
+        (self.report)();
         // An unavailable (quarantined) cache serves nothing, so it holds no replicas; `actual` reports the failure.
         let replicas = self.artifacts.inventory().map_or(0, |held| {
             desired.keys().filter(|hash| held.contains(hash)).count()
@@ -127,8 +287,8 @@ impl Reconcile for Prewarm {
         Ok(desired)
     }
 
-    async fn actual(&self) -> Result<BTreeMap<Hash, ()>, String> {
-        let held: BTreeSet<Hash> = self.artifacts.inventory().map_err(|e| e.to_string())?;
+    async fn actual(&self) -> Result<BTreeMap<Hash, ()>, Error> {
+        let held: BTreeSet<Hash> = self.artifacts.inventory().map_err(failed)?;
         Ok(held.into_iter().map(|hash| (hash, ())).collect())
     }
 
@@ -136,22 +296,84 @@ impl Reconcile for Prewarm {
     fn plan(
         &self,
         _: &Hash,
-        desired: Option<&Vec<Member>>,
+        desired: Option<&Sources>,
         actual: Option<&()>,
-    ) -> Option<(u8, Vec<Member>)> {
+    ) -> Option<(u8, Sources)> {
         match (desired, actual) {
             (Some(sources), None) => Some((0, sources.clone())),
             _ => None,
         }
     }
 
-    async fn repair(&self, sha256: &Hash, sources: &Vec<Member>) -> Result<(), String> {
-        match self.transfer.get(&self.lane, sha256, sources).await {
-            Ok(Some(_)) => Ok(()),
-            // Publishing uploads before it writes ref keys (B-33), so this is retried rather than trusted.
-            Ok(None) => Err(format!("retained artifact {sha256} is not in S3")),
-            Err(error) => Err(error.to_string()),
+    async fn repair(&self, sha256: &Hash, sources: &Sources) -> Result<(), Error> {
+        // Only this attempt's own answer counts: an S3 or holder error below leaves the artifact unheld. Dropped
+        // evidence is reported before any of that can fail or be cancelled.
+        if self.absent.lock().unwrap().remove(sha256).is_some() {
+            (self.report)();
         }
+        // Held-only asks never read S3 nor wait on another fetch, so asking holders behind this one cannot loop. They
+        // share one transfer deadline, however many there are, so the rest of the repair's time is left for S3.
+        let mut down = Vec::new();
+        let holders = async {
+            for holder in &sources.holders {
+                match self.transfer.held(holder, sha256).await {
+                    Ok(Some(bytes)) => return Ok(Some(bytes)),
+                    Ok(None) => {}
+                    Err(status) if status.code() == Code::ResourceExhausted => {
+                        return Err(Error::Busy(format!("{}: {status}", holder.node_id)));
+                    }
+                    Err(status) => {
+                        tracing::warn!(peer = %holder.node_id, %sha256, %status, "held copy unavailable");
+                        down.push(&holder.node_id);
+                    }
+                }
+            }
+            Ok(None)
+        };
+        let timed_out = match tokio::time::timeout(DEADLINE, holders).await {
+            Ok(Ok(Some(bytes))) => {
+                self.artifacts.fill(sha256, bytes).await;
+                (self.report)();
+                return Ok(());
+            }
+            Ok(Ok(None)) => false,
+            Ok(Err(busy)) => return Err(busy),
+            Err(_) => true,
+        };
+        // A peer that just failed is not waited on again, and after holders used up their deadline S3 is read at once.
+        let ahead: Vec<Member> = sources
+            .ahead
+            .iter()
+            .filter(|peer| !timed_out && !down.contains(&&peer.node_id))
+            .cloned()
+            .collect();
+        match self.transfer.get(&self.lane, sha256, &ahead).await {
+            Ok(Some(_)) => {
+                (self.report)();
+                Ok(())
+            }
+            // Publishing uploads before it writes ref keys (B-33), so this is retried rather than trusted; meanwhile it
+            // does not hold the range back. A holder that could not answer may still have it, so then it does
+            // (user decision 2026-12-04: absent skips, outage blocks).
+            Ok(None) => {
+                if down.is_empty() && !timed_out && !sources.unresolved {
+                    self.absent
+                        .lock()
+                        .unwrap()
+                        .insert(*sha256, sources.refs.clone());
+                    (self.report)();
+                }
+                Err(Error::Failed(format!(
+                    "retained artifact {sha256} is not in S3"
+                )))
+            }
+            Err(error @ StorageError::Overloaded(_)) => Err(Error::Busy(error.to_string())),
+            Err(error) => Err(failed(error)),
+        }
+    }
+
+    fn backpressure(&self, error: &Error) -> bool {
+        matches!(error, Error::Busy(_))
     }
 }
 

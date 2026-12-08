@@ -117,6 +117,8 @@ fn holder(me: &str, owners: &[(&str, String)], origin: Arc<Counted>) -> Holder {
         artifacts,
         transfer: transfer.clone(),
         replicas: Default::default(),
+        absent: Default::default(),
+        report: Box::new(|| ()),
     };
     let config = reconciliation::Config {
         burst: 100,
@@ -267,6 +269,50 @@ async fn cold_holders_read_s3_once_whoever_starts() {
                 ];
                 pair(together, &owners, Arc::new(Counted::default())).await;
             }
+        })
+        .await
+        .unwrap();
+}
+
+/// #91 / B-43: an owner placed first, which names no peer ahead of it, still repairs from the range's other holder
+/// before S3: a lost holder's replacement or a range's new owner copies from peers.
+async fn peer_first(owners: &[(&str, String)]) {
+    let mut second = holder("b", owners, Arc::new(Counted::default()));
+    assert_eq!(second.prewarm.pass().await.unwrap().repaired, 1);
+    #[allow(clippy::let_unit_value)] // A task handle to keep outside simulation.
+    let _server = serve(owners[1].1.clone(), second.transfer.clone());
+    sleep(Duration::from_millis(10)).await;
+    let origin = Arc::new(Counted::default());
+    let mut first = holder("a", owners, origin.clone());
+    assert_eq!(first.prewarm.pass().await.unwrap().repaired, 1);
+    assert!(holds(&first));
+    assert_eq!(
+        origin.gets.load(Ordering::SeqCst),
+        0,
+        "copied from the holder"
+    );
+}
+
+#[cfg(not(madsim))]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_repairs_from_the_other_holder_before_s3() {
+    peer_first(&[("a", local().await), ("b", local().await)]).await;
+}
+
+#[cfg(madsim)]
+#[madsim::test]
+async fn an_owner_repairs_from_the_other_holder_before_s3() {
+    madsim::runtime::Handle::current()
+        .create_node()
+        .name("test")
+        .ip("10.0.0.9".parse().unwrap())
+        .build()
+        .spawn(async move {
+            let owners = [
+                ("a", "10.0.4.1:7000".to_owned()),
+                ("b", "10.0.4.2:7000".to_owned()),
+            ];
+            peer_first(&owners).await
         })
         .await
         .unwrap();

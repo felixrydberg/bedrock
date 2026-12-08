@@ -19,7 +19,7 @@ use bedrock_lib::node::{
 use bedrock_lib::placement::hash_of;
 use bedrock_lib::placement::{Directory, State};
 use bedrock_lib::reconciliation::drain::{self, Drain, Scope};
-use bedrock_lib::relays::client::Session;
+use bedrock_lib::relays::client::{Holdings, Session};
 use bedrock_lib::replication::pb;
 use bedrock_lib::s3::S3Config;
 use bedrock_lib::sim::{Hooks, install};
@@ -220,6 +220,8 @@ struct Leaf {
     storage: Mutex<Option<Storage>>,
     /// The `cdn` ranges a holder keeps; it survives restarts.
     data: Option<Arc<MemoryEngine>>,
+    /// A `cdn` holder reports holding nothing, as if its artifacts were still fetching (#91 / B-43).
+    fetching: AtomicBool,
 }
 
 impl Leaf {
@@ -284,14 +286,36 @@ fn spawn_leaf(
     spawn_member(name, ip, service, cell, relays, Leaf::default())
 }
 
-/// A `bedrock-cdn` member carrying the `cdn` dataset. It runs the same session as the binary (`Session::join` with
-/// the dataset's engine) over an engine the test can read.
+/// A `bedrock-cdn` member carrying the `cdn` dataset. It runs the same session as the binary (`Session::join_holding`
+/// with the dataset's engine) over an engine the test can read. It retains no artifacts, so it holds every range whose
+/// streams are done ([`NoArtifacts`]).
 fn spawn_holder(name: &'static str, ip: &str, relays: Vec<String>) -> (NodeHandle, Arc<Leaf>) {
     let leaf = Leaf {
         data: Some(Arc::new(MemoryEngine::new("cdn"))),
         ..Leaf::default()
     };
     spawn_member(name, ip, "cdn", "eu-1a", relays, leaf)
+}
+
+/// A `cdn` member's report when no artifact is retained: each pushed span is held, unless the leaf is still
+/// [`Leaf::fetching`] (#91 / B-43).
+struct NoArtifacts(Arc<Leaf>);
+
+impl Holdings for NoArtifacts {
+    fn settle(
+        &self,
+        dataset: &str,
+        spans: &[pb::Span],
+        generations: &[u64],
+    ) -> Result<Vec<(pb::Span, u64)>, tonic::Status> {
+        Ok(self.held(dataset, spans, generations))
+    }
+    fn held(&self, _: &str, spans: &[pb::Span], _: &[u64]) -> Vec<(pb::Span, u64)> {
+        if self.0.fetching.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        spans.iter().map(|span| (*span, 0)).collect()
+    }
 }
 
 fn spawn_member(
@@ -341,8 +365,19 @@ fn spawn_member(
                     address,
                     ..Default::default()
                 };
-                let session =
-                    Session::join(peers.clone(), relays, vec![target], member, ranged).unwrap();
+                let mut holdings: BTreeMap<String, Arc<dyn Holdings>> = BTreeMap::new();
+                if service == "cdn" {
+                    holdings.insert(service.into(), Arc::new(NoArtifacts(state.clone())));
+                }
+                let session = Session::join_holding(
+                    peers.clone(),
+                    relays,
+                    vec![target],
+                    member,
+                    ranged,
+                    holdings,
+                )
+                .unwrap();
                 let namespace = membership::namespace(service, cell);
                 loop {
                     tokio::select! {
@@ -354,6 +389,10 @@ fn spawn_member(
                             }
                             view.refresh(&session, &peers).unwrap();
                             session.set_unhealthy(&storage.unhealthy(), &storage.damaged());
+                            // As `bedrock-cdn` after each prewarm pass: a range whose streams just caught up is held.
+                            if service == "cdn" {
+                                session.report();
+                            }
                         },
                     }
                 }
@@ -644,6 +683,55 @@ async fn placement() -> Vec<String> {
     .await;
     trace.push(format!("{} recovered", started.elapsed().as_millis()));
     assert!(placed(&leaves[0].1.directory(), &names[..3]));
+
+    // #91 / B-43: a joining holder still fetching its artifacts takes ranges but stays populating, and every range it
+    // was given keeps two holding owners, the one it replaces leaving; once it holds them, the handoffs complete.
+    let joiner = Leaf {
+        data: Some(Arc::new(MemoryEngine::new("cdn"))),
+        fetching: AtomicBool::new(true),
+        ..Leaf::default()
+    };
+    let (_, joiner) = spawn_member("cdn-5", "10.0.2.36", "cdn", "eu-1a", relays, joiner);
+    let given = |directory: &Directory| {
+        directory
+            .values()
+            .filter(|owners| owners.iter().any(|o| o.node == "cdn-5"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    until("cdn-5 given ranges", Duration::from_secs(30), || {
+        !given(&leaves[0].1.directory()).is_empty()
+    })
+    .await;
+    for _ in 0..50 {
+        for owners in given(&leaves[0].1.directory()) {
+            let holding = owners
+                .iter()
+                .filter(|o| bedrock_lib::placement::holds(o))
+                .count();
+            assert!(
+                owners
+                    .iter()
+                    .all(|o| o.node != "cdn-5" || o.state == State::Populating)
+                    && holding == 2,
+                "a range given to a fetching holder: {owners:?}"
+            );
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    trace.push(format!("{} held back", started.elapsed().as_millis()));
+    joiner.fetching.store(false, Ordering::SeqCst);
+    let four = ["cdn-1", "cdn-2", "cdn-3", "cdn-5"];
+    until("cdn-5 ready", Duration::from_secs(60), || {
+        placed(&leaves[0].1.directory(), &four)
+            && leaves[0]
+                .1
+                .directory()
+                .values()
+                .any(|owners| owners.iter().any(|o| o.node == "cdn-5"))
+    })
+    .await;
+    trace.push(format!("{} joined", started.elapsed().as_millis()));
     trace
 }
 
