@@ -3,7 +3,8 @@
 //! reread, so both survive a restart.
 //!
 //! Foyer may drop an entry at any time (eviction, a full flush queue, a crash before its write) and reports no disk
-//! evictions; a miss, or listing the inventory, then drops the artifact's record too. An entry Foyer kept whose inventory file was lost is still served, just not listed.
+//! evictions; a miss, or listing the inventory, then drops the artifact's record too. Only listed artifacts are served:
+//! Foyer may still return an entry whose deletion it has only queued, or one whose inventory file was lost.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -151,6 +152,9 @@ impl CacheStorage for Foyer {
     }
 
     async fn get(&self, hash: &Hash) -> StorageResult<Option<Body>> {
+        if !self.inventory.lock().unwrap().contains_key(hash) {
+            return Ok(None);
+        }
         match self.cache.get(&hash.0[..]).await {
             Ok(Some(entry)) => Ok(Some(body(entry.value().clone()))),
             Ok(None) => {
@@ -161,8 +165,10 @@ impl CacheStorage for Foyer {
         }
     }
 
+    /// Listed and still in Foyer, as `get` serves.
     async fn contains(&self, hash: &Hash) -> StorageResult<bool> {
-        Ok(self.cache.contains(&hash.0[..]))
+        let inventory = self.inventory.lock().unwrap();
+        Ok(inventory.contains_key(hash) && self.cache.contains(&hash.0[..]))
     }
 
     async fn delete(&self, hash: &Hash) -> StorageResult<()> {

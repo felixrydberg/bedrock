@@ -17,6 +17,7 @@ use bedrock_lib::kv::{
 use bedrock_lib::membership;
 use bedrock_lib::replication::pb;
 use bedrock_lib::transport::{Caller, Peers};
+use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prost::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -38,6 +39,7 @@ pub struct Values {
     cache: Arc<ValueCache>,
     misses: Arc<Coalescer<(String, Vec<u8>), Landed>>,
     limiter: Arc<Limiter>,
+    latency: Histogram,
 }
 
 impl Values {
@@ -51,6 +53,12 @@ impl Values {
         budget_bytes: u64,
     ) -> Self {
         let metrics = protection::Metrics::new(admin);
+        let latency = Histogram::new(exponential_buckets(0.000_1, 2.0, 18));
+        admin.register(
+            "kv_read_seconds",
+            "Customer-KV single-key read latency through the cell value cache",
+            latency.clone(),
+        );
         Self {
             client: directory.client.clone(),
             directory,
@@ -65,6 +73,7 @@ impl Values {
                 protection::RECENT_STATE,
                 &metrics,
             )),
+            latency,
         }
     }
 
@@ -174,6 +183,19 @@ impl Values {
     }
 
     async fn read(
+        &self,
+        record: &Record,
+        key: &[u8],
+        minimum: u64,
+    ) -> Result<pb::GetReply, Status> {
+        let started = bedrock_lib::monotonic_now();
+        let result = self.read_through(record, key, minimum).await;
+        self.latency
+            .observe((bedrock_lib::monotonic_now() - started).as_secs_f64());
+        result
+    }
+
+    async fn read_through(
         &self,
         record: &Record,
         key: &[u8],
