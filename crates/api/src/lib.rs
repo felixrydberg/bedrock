@@ -16,6 +16,8 @@
 //! Every write requires `Authorization: Bearer <write_token>`; the configured token grants access to all writes.
 //! With `tls` configured, both listeners use TLS (B-55): relays need a node certificate, while write callers may
 //! present one but still authenticate with the token.
+//! Writes are rate-limited per `{dataset}/{namespace}` under the `api` entries of `rate_limits` (#102 / B-56): over
+//! its limit a write answers 429 with `Retry-After`, while a writer too busy to take it answers 429 without one.
 
 use std::sync::Arc;
 
@@ -25,6 +27,7 @@ use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::routing::{post, put};
 use bedrock_lib::node::{self, ApiConfig, ConfigError};
+use bedrock_lib::ratelimit::{self, Limiter};
 use bedrock_lib::replication::writer::{
     CommitError, Group, MAX_BULK_BYTES, Persistence, PersistenceMetrics, Write, Writer,
 };
@@ -35,6 +38,8 @@ use tokio::net::TcpListener;
 
 /// On a follower's 503: the leader's write endpoint, from `raft.writes`.
 pub const LEADER: &str = "bedrock-leader";
+/// The service name of this binary's `rate_limits`.
+pub const SERVICE: &str = "api";
 
 /// Runs the node until Ctrl-C or SIGTERM. `main` and the simulation both start here.
 pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
@@ -50,6 +55,12 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
             "bulk_max_bytes must be between 1 and {MAX_BULK_BYTES}"
         )));
     }
+    ratelimit::validate(&config.rate_limits, &[SERVICE]).map_err(ConfigError)?;
+    let limits = Arc::new(Limiter::new(
+        &ratelimit::Metrics::new(&admin),
+        SERVICE,
+        &config.rate_limits,
+    ));
     let (id, voters) = config.raft.group(&config.node.advertised())?;
     // Voters accept Raft traffic only over mutual TLS.
     #[cfg(not(madsim))]
@@ -88,11 +99,20 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
     .await
     .map_err(|e| ConfigError(format!("opening durable state: {e}")))?;
     let introspected = Arc::downgrade(&writer);
-    admin.introspect(move |view, _| {
-        let writer = introspected.upgrade().filter(|_| view == "writer")?;
-        Some(introspection(&writer))
+    let limited = Arc::downgrade(&limits);
+    admin.introspect(move |view, _| -> Option<String> {
+        match view {
+            "writer" => Some(introspection(&*introspected.upgrade()?)),
+            "rate_limits" => Some(limited.upgrade()?.introspect().to_string()),
+            _ => None,
+        }
     });
-    let app = app(writer.clone(), config.write_token, config.bulk_max_bytes)?;
+    let app = app(
+        writer.clone(),
+        config.write_token,
+        config.bulk_max_bytes,
+        limits,
+    )?;
     let writes = TcpListener::bind(config.write_listen)
         .await
         .map_err(|e| ConfigError(format!("write_listen {}: {e}", config.write_listen)))?;
@@ -137,11 +157,13 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// The write routes over `writer`, restricted to holders of `write_token`, taking bulks of up to `bulk_max_bytes`.
+/// The write routes over `writer`, restricted to holders of `write_token`, taking bulks of up to `bulk_max_bytes`
+/// within `limits`.
 pub fn app(
     writer: Arc<Writer>,
     write_token: String,
     bulk_max_bytes: usize,
+    limits: Arc<Limiter>,
 ) -> Result<Router, ConfigError> {
     let routes = Router::new()
         .route("/v1/{dataset}/{namespace}/{*key}", put(write).delete(write))
@@ -149,8 +171,13 @@ pub fn app(
             "/v1/{dataset}/{namespace}",
             post(bulk).layer(DefaultBodyLimit::max(bulk_max_bytes)),
         )
-        .with_state(writer);
+        .with_state(Arc::new(Api { writer, limits }));
     bedrock_lib::http::bearer(routes, &write_token)
+}
+
+struct Api {
+    writer: Arc<Writer>,
+    limits: Arc<Limiter>,
 }
 
 type Answer = (StatusCode, HeaderMap, String);
@@ -160,7 +187,7 @@ fn answer(status: StatusCode, body: String) -> Answer {
 }
 
 async fn write(
-    State(writer): State<Arc<Writer>>,
+    State(api): State<Arc<Api>>,
     Path((dataset, namespace, key)): Path<(String, String, String)>,
     method: Method,
     headers: HeaderMap,
@@ -171,7 +198,7 @@ async fn write(
         _ => Operation::Set(value.to_vec()),
     };
     commit(
-        writer,
+        &api,
         dataset,
         namespace,
         key.into_bytes(),
@@ -182,7 +209,7 @@ async fn write(
 }
 
 async fn bulk(
-    State(writer): State<Arc<Writer>>,
+    State(api): State<Arc<Api>>,
     Path((dataset, namespace)): Path<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
@@ -192,7 +219,7 @@ async fn bulk(
     };
     let changes = bulk.changes.into_iter().map(|c| (c.key, c.value)).collect();
     commit(
-        writer,
+        &api,
         dataset,
         namespace,
         Vec::new(),
@@ -203,7 +230,7 @@ async fn bulk(
 }
 
 async fn commit(
-    writer: Arc<Writer>,
+    api: &Api,
     dataset: String,
     namespace: String,
     key: Vec<u8>,
@@ -216,6 +243,10 @@ async fn commit(
             "customer KV writes go through the KV actor API".into(),
         );
     }
+    if let Err(limited) = api.limits.check(&format!("{dataset}/{namespace}")) {
+        return limited.http();
+    }
+    let writer = &api.writer;
     let idempotency_key = match headers.get("idempotency-key").map(|k| k.to_str()) {
         None => None,
         Some(Ok(key)) if !key.is_empty() => Some(key.to_owned()),

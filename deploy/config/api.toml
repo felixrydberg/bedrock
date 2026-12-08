@@ -10,6 +10,12 @@ write_listen = "0.0.0.0:7002"
 data_dir = "/data"
 # The largest bulk write (POST /v1/{dataset}/{namespace}) body, at most 2 MiB. Callers split larger writes.
 bulk_max_bytes = 1048576
+# Write rate limits per {dataset}/{namespace}, counted on this node only: `rate` writes a second, `burst` back to back.
+# An exact key beats "*"; a namespace with no policy is unlimited. Over the limit a write answers 429 with Retry-After.
+# rate_limits = [
+#   { service = "api", key = "*", rate = 100, burst = 200 },
+#   { service = "api", key = "quicksilver/hot", rate = 1000, burst = 2000 },
+# ]
 
 # Credentials come from BEDROCK_S3__ACCESS_KEY_ID and BEDROCK_S3__SECRET_ACCESS_KEY.
 # SlateDB requires get, list, conditional put and delete permissions.

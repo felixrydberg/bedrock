@@ -1241,6 +1241,7 @@ fn start_cluster(run: &Arc<Run>) -> Vec<Process> {
         internal_limit: bedrock_gateway::INTERNAL_LIMIT,
         public_listen: format!("{GATEWAY}:7080").parse().unwrap(),
         public_limit: bedrock_gateway::PUBLIC_LIMIT,
+        rate_limits: Vec::new(),
         actor_cache: bedrock_gateway::actors::CACHE,
         sockets: Default::default(),
     };

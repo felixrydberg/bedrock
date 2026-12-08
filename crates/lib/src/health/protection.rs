@@ -9,7 +9,7 @@
 //!   bound fails at once with a retryable [`StorageError::Overloaded`], and the caller backs off.
 //!
 //! [`crate::health::fallback::SourceChain`] coalesces reads and [`crate::health::fallback::Limited`] puts a limiter in
-//! front of one tier. Customer request-rate policy is separate (B-56).
+//! front of one tier. Customer request-rate policy is separate ([`crate::ratelimit`], #102 / B-56).
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;

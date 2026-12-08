@@ -73,6 +73,7 @@ pub fn api(ip: &str, token: &str, s3_endpoint: &str) -> ApiConfig {
         write_token: token.into(),
         retention: Default::default(),
         bulk_max_bytes: DEFAULT_BULK_MAX_BYTES,
+        rate_limits: Vec::new(),
         raft: Default::default(),
         s3: s3(s3_endpoint),
     }

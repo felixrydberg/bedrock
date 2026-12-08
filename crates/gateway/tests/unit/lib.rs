@@ -42,3 +42,50 @@ fn an_unreadable_keys_copy_is_replaced_and_other_join_errors_are_returned() {
     );
     assert!(join_keys(&keys, || -> Result<(), Status> { Err(damaged()) }).is_err());
 }
+
+fn limited_gateway(admin: &Arc<bedrock_lib::admin::Admin>) -> Gateway {
+    use bedrock_lib::ratelimit::{Limiter, Metrics, contract};
+    let client = Arc::new(Client::new(
+        admin,
+        Arc::new(bedrock_lib::transport::Peers::new(admin)),
+        Vec::new(),
+        String::new(),
+    ));
+    Gateway::new(admin, Role::Cell("c1".into()), client, 4).with_rate_limits(Limiter::new(
+        &Metrics::new(admin),
+        SERVICE,
+        &contract::policies(SERVICE),
+    ))
+}
+
+/// #102 / B-56: tenants are limited with `retry-after-ms`, and only keys that pass the check reach the limiter.
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn tenants_meet_the_rate_limit_contract_after_the_key_check() {
+    let admin = bedrock_lib::admin::Admin::new();
+    let gateway = limited_gateway(&admin);
+    bedrock_lib::ratelimit::contract::check(|tenant| {
+        let decided = gateway.limit(tenant).err().map(|status| {
+            assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+            let ms = status
+                .metadata()
+                .get(bedrock_lib::ratelimit::RETRY_AFTER_MS)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            Duration::from_millis(ms)
+        });
+        async move { decided }
+    })
+    .await;
+
+    let fresh = limited_gateway(&admin);
+    let peer = "192.0.2.1".parse().unwrap();
+    for key in ["bdrk_short".to_owned(), bedrock_lib::auth::generate()] {
+        assert!(fresh.admit(&key, peer, "kv:read").is_err());
+    }
+    let view = fresh.limits.as_ref().unwrap().introspect();
+    assert_eq!(view["scopes"], 0, "rejected keys created no scope");
+}
