@@ -677,12 +677,27 @@ impl Store {
     /// Forgets held spans outside `kept` (a pushed range set, each span with this node's generation of it) or held for
     /// another generation, and returns what stays held. A store that forgets one is
     /// no longer fresh: a range it is given `ready` again needs a repair, not trust. It reads and writes the marks
-    /// under their lock, so a copy held meanwhile is judged against this set too.
-    pub fn keep(&self, kept: &[(u64, u64, u64)]) -> Result<Spans, Error> {
+    /// under their lock, so a copy held meanwhile is judged against this set too. `confirmed` is what the caller saw held
+    /// and confirmed may go: a held span outside it (a copy that finished since) is not forgotten unconfirmed, and the
+    /// call changes nothing and fails.
+    pub fn keep(
+        &self,
+        kept: &[(u64, u64, u64)],
+        confirmed: &[(u64, u64, u64)],
+    ) -> Result<Spans, Error> {
         let inside = spans_of(kept);
+        let confirmed = spans_of(confirmed);
         let mut stays = Spans::default();
+        let mut unconfirmed = false;
         self.remark(|m| {
             stays = kept_of(&m.held, &inside);
+            unconfirmed =
+                m.held.entries().iter().any(|(s, e, g)| {
+                    stays.generation(*s, *e) != Some(*g) && !confirmed.covers(*s, *e)
+                });
+            if unconfirmed {
+                return;
+            }
             if m.copying
                 .entries()
                 .iter()
@@ -696,6 +711,11 @@ impl Store {
                 m.forgotten += 1;
             }
         })?;
+        if unconfirmed {
+            return Err(Error::Invalid(
+                "a held range was not confirmed for forgetting".into(),
+            ));
+        }
         Ok(stays)
     }
 
@@ -1333,7 +1353,7 @@ impl Store {
             let alarm = self.committed_alarm(&actor, &claim)?;
             if end(&claim).seq <= claim.committed
                 && (claim.released || alarm.is_none())
-                && !claim.repaired
+                && (!claim.repaired || claim.deleted.is_some() || claim.moved.is_some())
             {
                 self.alarms
                     .lock()

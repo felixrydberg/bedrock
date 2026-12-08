@@ -356,6 +356,8 @@ pub enum Garble {
     NamespaceDelete,
     /// A write refused after its namespace's deletion, reported as accepted.
     Deleted,
+    /// A read refused after its namespace's deletion, reported as answered.
+    DeletedRead,
     /// A Quicksilver or CDN read's value, reported missing.
     Get,
 }
@@ -1704,16 +1706,16 @@ fn volumes_unsettled(run: &Run, processes: &[Process], targets: &[&Process]) -> 
         || others.any(|p| busy.contains(&p.name))
         || processes.iter().filter(|p| is_volume(p)).any(|p| {
             run.disks.of(&p.dir).iter().any(|engine| {
+                // One view for both scans, so a write between them is seen by neither or both.
+                let frozen = engine.frozen();
                 // A range marked repaired gives every actor first written there a repaired slot.
-                let marked = engine
-                    .frozen()
+                let marked = frozen
                     .scan(&KeyRange::prefix(*b"m/repaired"))
                     .unwrap()
                     .filter_map(Result::ok)
                     .any(|(_, spans)| !spans.is_empty());
                 marked
-                    || engine
-                        .frozen()
+                    || frozen
                         .scan(&KeyRange::prefix(*b"s/"))
                         .unwrap()
                         .filter_map(Result::ok)
@@ -2382,7 +2384,7 @@ async fn drive(
         tokio::spawn(writer(run.clone(), id));
     }
     tokio::spawn(sampler(run.clone(), processes.clone()));
-    tokio::spawn(reader(run.clone()));
+    let reader = tokio::spawn(reader(run.clone()));
     kv::start(&run);
     let deadline = bedrock_lib::monotonic_now() + profile.safety;
     let drivers: Vec<_> = (0..profile.drivers)
@@ -2440,6 +2442,9 @@ async fn drive(
         }
     }
     let converged = liveness(&run, &processes).await;
+    // A read still on its way would pend its check after `verify` drained them; a read not answered yet proves nothing.
+    reader.abort();
+    let _ = reader.await;
     let failure = run.failure.lock().unwrap().clone();
     let checked = match failure {
         Some(violation) => Err(violation),
@@ -2645,6 +2650,7 @@ fn deliberate_bugs_break_their_invariants() {
             "NamespaceLifecycle",
         ),
         (Deliberate::Garble(Garble::Deleted), "DeletedRejects"),
+        (Deliberate::Garble(Garble::DeletedRead), "DeletedRejects"),
         (Deliberate::Garble(Garble::Get), "MinRevisionReads"),
     ] {
         let options = Options {

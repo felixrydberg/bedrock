@@ -269,22 +269,13 @@ fn keep_lost(
         .filter(|o| !members.contains_key(&o.node) && o.state != State::Populating)
         .map(|o| o.node.clone())
         .collect();
-    // A whole voter: a present ready owner whose size reports cover the range and show none of it healing.
+    // A whole voter: a present, healthy ready owner whose size reports cover the range and show none of it healing.
     let whole = |owner: &Owner, start: u64, end: u64| {
-        let Some(member) = members.get(&owner.node) else {
-            return false;
-        };
-        let overlapping: Vec<_> = member
-            .sizes
-            .iter()
-            .filter_map(|size| Some((size.span.as_ref()?, size.healing)))
-            .filter(|(span, _)| {
-                (end == 0 || span.start < end) && (span.end == 0 || span.end > start)
-            })
-            .collect();
-        owner.state == State::Ready
-            && !overlapping.is_empty()
-            && overlapping.iter().all(|(_, healing)| !healing)
+        members.get(&owner.node).is_some_and(|member| {
+            owner.state == State::Ready
+                && !member.unhealthy.iter().any(|d| d == dataset)
+                && crate::placement::healed(&member.sizes, start.into(), crate::placement::top(end))
+        })
     };
     let copying = owners().any(|o| o.state != State::Ready && members.contains_key(&o.node));
     // Replacing `node` repairs each of its ranges from the others, which needs two whole voters there.

@@ -490,8 +490,12 @@ impl Holdings for Held {
         _dataset: &str,
         spans: &[Span],
         generations: &[u64],
+        confirmed: &[Span],
     ) -> Result<Vec<(Span, u64)>, Status> {
-        let held = self.0.keep(&kept(spans, generations)).map_err(status)?;
+        let held = self
+            .0
+            .keep(&kept(spans, generations), &kept(confirmed, &[]))
+            .map_err(status)?;
         Ok(report(&held))
     }
 

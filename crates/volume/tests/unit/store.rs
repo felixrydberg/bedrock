@@ -1674,6 +1674,23 @@ fn a_repaired_actor_is_due_at_zero_until_a_newer_claim_lets_its_slot_vote() {
     assert!(!reopened.size(0, 0).unwrap().healing);
 }
 
+/// A deleted actor never takes the claim that would lift its repaired mark, so it leaves the alarm index (#77 / B-58).
+#[test]
+fn a_repaired_deleted_actor_is_not_due() {
+    let a = host("a");
+    let logged = store();
+    claimed(&logged, &a, 1);
+    let mut delete = entry(2, 1, &[]);
+    delete.kind = EntryKind::Delete as i32;
+    append(&logged, &a, 1, 0, vec![entry(1, 1, &[]), delete], 2);
+    let target = store();
+    target.install(&records(&logged), true).unwrap();
+    let claim = target.load(&actor()).unwrap();
+    assert!(claim.repaired && claim.deleted.is_some());
+    assert!(target.due_alarms(1000).unwrap().is_empty());
+    assert!(target.alarms.lock().unwrap().is_empty());
+}
+
 /// Sweep seed 133 (#77 / B-58): a range a repair left marked held no actor yet, so it reported nothing healing, and
 /// placement replaced another of its owners. Actors first written there later started repaired on two slots.
 #[test]
@@ -1685,6 +1702,21 @@ fn a_range_marked_repaired_heals_only_once_the_mark_is_lifted() {
     assert!(!store.size(0, 0).unwrap().healing);
 }
 
+/// A copy that finished after the caller confirmed the drops is not forgotten unconfirmed (#77 / B-58).
+#[test]
+fn a_held_range_the_caller_did_not_confirm_is_not_forgotten() {
+    let store = store();
+    store.initialize(true).unwrap();
+    store.hold(0, 1 << 63, 0).unwrap();
+    assert!(store.keep(&[], &[]).is_err());
+    assert_eq!(store.held().list(), [(0, 1 << 63)]);
+    assert_eq!(store.fresh(), Some(true));
+    assert_eq!(
+        store.keep(&[], &[(0, 1 << 63, 0)]).unwrap(),
+        Spans::default()
+    );
+}
+
 #[test]
 fn a_pushed_set_without_a_held_range_forgets_it_and_clearing_drops_its_records() {
     let store = store();
@@ -1692,17 +1724,20 @@ fn a_pushed_set_without_a_held_range_forgets_it_and_clearing_drops_its_records()
     claimed(&store, &a, 1);
     store.initialize(true).unwrap();
     store.hold(0, 0, 0).unwrap();
-    let held = store.keep(&[(0, 1 << 63, 0)]).unwrap();
+    let held = store.keep(&[(0, 1 << 63, 0)], &[(0, 0, 0)]).unwrap();
     assert_eq!(held.list(), [(0, 1 << 63)]);
     assert_eq!(store.fresh(), Some(false));
     assert_eq!(store.forgotten(), 1);
     assert_eq!(
-        store.keep(&[(0, 0, 0)]).unwrap(),
+        store.keep(&[(0, 0, 0)], &[(0, 0, 0)]).unwrap(),
         held,
         "nothing new is held"
     );
     // A pushed set that gives the range anew, at another generation, forgets the copy.
-    assert_eq!(store.keep(&[(0, 0, 7)]).unwrap(), Spans::default());
+    assert_eq!(
+        store.keep(&[(0, 0, 7)], &[(0, 0, 0)]).unwrap(),
+        Spans::default()
+    );
     store.hold(0, 0, 7).unwrap();
     store.seal(0, 0).unwrap();
     store.clear(0, 0).unwrap();
@@ -1767,14 +1802,14 @@ fn a_copy_finished_after_a_set_forgot_it_is_not_held_and_reports_forget_nothing(
     let store = store();
     store.initialize(true).unwrap();
     let forgotten = store.start_copy(0, 0, 3);
-    store.keep(&[(0, 0, 4)]).unwrap();
+    store.keep(&[(0, 0, 4)], &[(0, 0, 0)]).unwrap();
     assert!(!store.finish_copy(0, 0, 3, forgotten, true).unwrap());
     assert!(store.held().list().is_empty());
     // A copy that failed is no longer being made, so a set without it forgets nothing.
     let forgotten = store.start_copy(0, 0, 4);
     assert!(!store.finish_copy(0, 0, 4, forgotten, false).unwrap());
     let before = store.forgotten();
-    store.keep(&[]).unwrap();
+    store.keep(&[], &[(0, 0, 0)]).unwrap();
     assert_eq!(store.forgotten(), before);
     let forgotten = store.start_copy(0, 0, 4);
     assert!(store.finish_copy(0, 0, 4, forgotten, true).unwrap());

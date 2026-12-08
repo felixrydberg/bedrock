@@ -1376,6 +1376,7 @@ impl Holdings for Holding {
         _: &str,
         spans: &[pb::Span],
         _: &[u64],
+        _: &[pb::Span],
     ) -> Result<Vec<(pb::Span, u64)>, Status> {
         self.0.lock().unwrap().retain(|held| spans.contains(held));
         Ok(self.held("", spans, &[]))

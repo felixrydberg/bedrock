@@ -114,9 +114,13 @@ fn reports_of(member: &pb::Member, by: By) -> BTreeMap<u128, Report> {
         .collect()
 }
 
+/// A span's end, 0 meaning 2⁶⁴.
+pub(crate) fn top(end: u64) -> u128 {
+    if end == 0 { SPACE } else { u128::from(end) }
+}
+
 /// Whether `sizes` cover `[from, end)` and show none of it healing.
-fn healed(sizes: &[pb::RangeSize], from: u128, end: u128) -> bool {
-    let top = |e: u64| if e == 0 { SPACE } else { u128::from(e) };
+pub(crate) fn healed(sizes: &[pb::RangeSize], from: u128, end: u128) -> bool {
     let mut spans: Vec<(u128, u128, bool)> = sizes
         .iter()
         .filter_map(|s| {
@@ -709,6 +713,10 @@ impl<'a> Plan<'a> {
         };
         self.weights.insert(start, head);
         self.weights.insert(at, size - head);
+        // The tail heals no sooner than the range it came from.
+        if self.healing.contains(&start) {
+            self.healing.insert(at);
+        }
         let owners = self.ranges[&start].clone();
         for owner in owners.iter().filter(|o| holds(o)) {
             let node = self.members.get_key_value(&owner.node).unwrap().0.as_str();

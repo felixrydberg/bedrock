@@ -334,7 +334,7 @@ async fn a_range_is_held_once_its_retained_artifacts_are_cached_or_absent() {
     );
     let held = |spans: &[Span]| {
         holding
-            .settle("cdn", spans, &[7, 8])
+            .settle("cdn", spans, &[7, 8], &[])
             .unwrap()
             .into_iter()
             .collect::<Vec<_>>()

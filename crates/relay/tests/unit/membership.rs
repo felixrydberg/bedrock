@@ -1074,6 +1074,31 @@ fn lost_volume_owners_are_replaced_one_at_a_time() {
     assert!(kept(healing, &["v3"]));
     let unreported = owners(&members(&[reporting("v1", false), node("v2"), node("v4")]));
     assert!(kept(unreported, &["v3"]));
+    // A report covering only part of the range, or a quarantined copy, is no whole voter.
+    let partial = owners(&members(&[
+        reporting("v1", false),
+        pb::Member {
+            sizes: vec![pb::RangeSize {
+                span: Some(pb::Span {
+                    start: 0,
+                    end: 1 << 63,
+                }),
+                ..Default::default()
+            }],
+            ..node("v2")
+        },
+        node("v4"),
+    ]));
+    assert!(kept(partial, &["v3"]));
+    let quarantined = owners(&members(&[
+        reporting("v1", false),
+        pb::Member {
+            unhealthy: vec![VOLUME.into()],
+            ..reporting("v2", false)
+        },
+        node("v4"),
+    ]));
+    assert!(kept(quarantined, &["v3"]));
 }
 
 #[test]

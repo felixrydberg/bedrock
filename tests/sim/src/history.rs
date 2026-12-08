@@ -271,15 +271,17 @@ impl History {
     }
 
     /// Whether `revision` of `stream` falls inside a bootstrap's gap where the state is not known: a sequence of the gap at
-    /// or below it is still unknown. Counts the check it skips.
+    /// or below it is still unknown, or already forgotten, so it may have been. Counts the check it skips.
     pub fn blind(&self, stream: &Stream, revision: u64) -> bool {
         let operations = self.streams.get(stream);
+        let forgotten = self.forgotten.get(stream).copied().unwrap_or(0);
         let blind = self.gaps.get(stream).is_some_and(|gaps| {
             gaps.iter().any(|g| {
                 g.from <= revision
                     && revision < g.through
-                    && operations
-                        .is_some_and(|o| o.range(g.from..=revision).any(|(_, o)| o.unknown))
+                    && (g.from <= forgotten
+                        || operations
+                            .is_some_and(|o| o.range(g.from..=revision).any(|(_, o)| o.unknown)))
             })
         });
         self.skipped.set(self.skipped.get() + u64::from(blind));

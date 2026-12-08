@@ -152,6 +152,7 @@ impl Holdings for Holding {
         dataset: &str,
         spans: &[Span],
         generations: &[u64],
+        _: &[Span],
     ) -> Result<Vec<(Span, u64)>, Status> {
         Ok(self.held(dataset, spans, generations))
     }

@@ -67,7 +67,7 @@ impl Peers for Leaving {
         };
         if page == 2 {
             if self.revoke {
-                self.target.keep(&[]).unwrap();
+                self.target.keep(&[], &[(0, 0, 0)]).unwrap();
             } else {
                 let actor = store::Actor::new(&actor()).unwrap();
                 self.source.truncate(&actor, 2).unwrap();

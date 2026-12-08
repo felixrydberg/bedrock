@@ -404,6 +404,7 @@ async fn read_namespace(run: &Run, namespace: &Namespace) {
             answered(run, "namespace-get");
             let result = &json_of(&answer)["result"];
             let revision = result["revision"].as_u64().unwrap();
+            let answered_id = result["id"].as_str().unwrap_or_default().to_owned();
             let mut seen = result["title"].as_str().unwrap().to_owned();
             if run.garbles(Garble::NamespaceGet) {
                 seen.push('!');
@@ -418,6 +419,11 @@ async fn read_namespace(run: &Run, namespace: &Namespace) {
                 &infrastructure(),
                 revision,
                 Box::new(move |history| {
+                    if revision < minimum || answered_id != id {
+                        return Err(lifecycle(format!(
+                            "a read of {id} answered {answered_id} at {revision} (minimum {minimum})"
+                        )));
+                    }
                     if history.blind(&infrastructure(), revision) {
                         return Ok(());
                     }
@@ -426,8 +432,7 @@ async fn read_namespace(run: &Run, namespace: &Namespace) {
                         .map(Record::decode);
                     match record {
                         Some(Ok(r))
-                            if revision >= minimum
-                                && r.title == seen
+                            if r.title == seen
                                 && seen == title
                                 && r.state() == Lifecycle::Active =>
                         {
@@ -595,7 +600,15 @@ async fn refused(run: &Run, namespace: &Namespace, deleted: u64) {
             }
             let answer = http(run, method, &path, &headers, body.to_string().into_bytes()).await;
             let status = match answer {
-                Some((404, ..)) if run.garbles(Garble::Deleted) => 200,
+                Some((404, ..))
+                    if run.garbles(if method == "PUT" {
+                        Garble::Deleted
+                    } else {
+                        Garble::DeletedRead
+                    }) =>
+                {
+                    200
+                }
                 Some((status, ..)) => status,
                 None => 503,
             };
@@ -843,6 +856,10 @@ async fn read(run: &Run, namespace: &Namespace, key: &[u8], minimum: u64) {
                     })
                 }));
         }
+        Some((200, None, _)) => run.check(Err(Violation {
+            invariant: "MinRevisionReads",
+            detail: format!("{stream:?} read of {} named no revision", text(&key)),
+        })),
         Some((404, _, _)) => not_found(namespace, "a read"),
         _ => {}
     }
@@ -864,6 +881,30 @@ async fn bulk_read(run: &Run, namespace: &Namespace, keys: &[Key], minimum: u64)
     answered(run, "bulk-get");
     let result = &json_of(&answer)["result"];
     let revision = result["revision"].as_u64().unwrap();
+    // Exactly the keys asked, each a string or null.
+    let values = result["values"].as_object();
+    let shaped = values.is_some_and(|values| {
+        values.len()
+            == names
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+            && names.iter().all(|name| {
+                values
+                    .get(*name)
+                    .is_some_and(|v| v.is_string() || v.is_null())
+            })
+    });
+    if !shaped {
+        run.check(Err(Violation {
+            invariant: "MinRevisionReads",
+            detail: format!(
+                "{} bulk read at {revision} answered values {:?} for {names:?}",
+                namespace.id, result["values"]
+            ),
+        }));
+        return true;
+    }
     let mut observed: Vec<(Key, Option<Value>)> = keys
         .iter()
         .map(|key| {
