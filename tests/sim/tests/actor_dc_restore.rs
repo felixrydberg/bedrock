@@ -23,7 +23,6 @@ use bedrock_volume::cold::readers::Readers;
 use bedrock_volume::cold::{self, Cold, Meta, Placement, restore};
 use bedrock_volume::store::{Actor, Store};
 use madsim::rand::{Rng, thread_rng};
-use madsim::runtime::Runtime;
 use tokio::time::sleep;
 use tonic::Status;
 
@@ -315,9 +314,7 @@ async fn scenario() -> (u64, u64) {
 
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run(seed: u64) -> (u64, u64) {
-    std::thread::spawn(move || {
-        Runtime::with_seed_and_config(seed, madsim::Config::default()).block_on(scenario())
-    })
+    std::thread::spawn(move || bedrock_sim::harness::run(seed, scenario()))
     .join()
     .unwrap_or_else(|failure| {
         eprintln!(

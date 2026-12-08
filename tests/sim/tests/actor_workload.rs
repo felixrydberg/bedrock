@@ -35,14 +35,10 @@ use bedrock_lib::actors::{self, ActorId, Dc, Kind, Regions, Topology, topology_k
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::VOLUME;
-use bedrock_lib::node::{
-    ApiConfig, Budget, Location, MembershipSettings, NodeConfig, RelayConfig, Role, ServiceConfig,
-    Tier,
-};
+use bedrock_lib::node::{ApiConfig, NodeConfig, RelayConfig, ServiceConfig};
 use bedrock_lib::placement::{Directory, State};
 use bedrock_lib::reconciliation::drain::{self, Drain, Scope};
 use bedrock_lib::replication::pb as rpb;
-use bedrock_lib::s3::S3Config;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::namespace::NamespaceFactory;
@@ -50,11 +46,10 @@ use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
 use bedrock_lib::transport::Peers;
 use bedrock_lib::volume as pb;
 use bedrock_sim::actors::{Answer, Call, History, Op, Violation};
+use bedrock_sim::harness;
 use bedrock_volume::VolumeConfig;
 use bedrock_volume::cold::db::Memory;
 use bedrock_volume::store;
-use http_body_util::Full;
-use hyper::body::Bytes;
 use madsim::net::NetSim;
 use madsim::rand::{Rng, thread_rng};
 use madsim::runtime::{Handle, NodeHandle, Runtime};
@@ -142,93 +137,34 @@ enum Bug {
 }
 
 fn node(name: &str, ip: &str, data_dir: &str) -> NodeConfig {
-    NodeConfig {
-        node_id: name.into(),
-        location: Location {
-            region: "eu".into(),
-            dc: DC.into(),
-            cell: CELL.into(),
-            failure_domain: String::new(),
-        },
-        listen: format!("{ip}:7000").parse().unwrap(),
-        advertise: None,
-        admin_listen: format!("{ip}:7001").parse().unwrap(),
-        data_dir: data_dir.into(),
-        budget: Budget::default(),
-        tls: None,
-    }
+    let mut cfg = harness::node(name, ip, CELL);
+    cfg.data_dir = data_dir.into();
+    cfg
 }
 
 fn addresses(ips: &[&str]) -> Vec<String> {
-    ips.iter().map(|ip| format!("{ip}:7000")).collect()
+    harness::addresses(ips, 7000)
 }
 
 fn api() -> ApiConfig {
-    ApiConfig {
-        node: node("api", API, "/data/api"),
-        write_listen: format!("{API}:7002").parse().unwrap(),
-        write_token: TOKEN.into(),
-        retention: Default::default(),
-        bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
-        raft: Default::default(),
-        s3: S3Config {
-            endpoint: "http://10.0.9.99:9000".into(),
-            bucket: "bedrock".into(),
-            region: "us-east-1".into(),
-            access_key_id: "sim".into(),
-            secret_access_key: "sim".into(),
-            max_attempts: 3,
-            attempt_timeout_ms: 30_000,
-        },
-    }
+    harness::api(API, TOKEN, "http://10.0.9.99:9000")
 }
 
 fn relay(ip: &str) -> RelayConfig {
-    RelayConfig {
-        node: node(ip, ip, &format!("/data/{ip}")),
-        tier: Tier::Cell,
-        upstreams: addresses(&[API]),
-        replay_peers: addresses(&RELAYS.into_iter().filter(|p| *p != ip).collect::<Vec<_>>()),
-        replay: Default::default(),
-        membership: Some(MembershipSettings {
-            voter_ids: RELAYS
-                .iter()
-                .map(|peer| (format!("{peer}:7000"), (*peer).into()))
-                .collect(),
-            bootstrap: true,
-            grace_ms: 20_000,
-            replicas: Default::default(),
-            max_moving: Default::default(),
-        }),
-        write_token: Some(TOKEN.into()),
-    }
+    harness::cell_relay(ip, CELL, &[API], &RELAYS, TOKEN, Duration::from_secs(20))
 }
 
 fn service(name: &str, ip: &str, data_dir: &str, datasets: &[&str]) -> ServiceConfig {
-    ServiceConfig {
-        node: node(name, ip, data_dir),
-        roles: vec![Role::L2],
-        datasets: datasets.iter().map(|d| (*d).into()).collect(),
-        relays: addresses(&RELAYS),
-        api: vec![format!("{API}:7002")],
-        s3_endpoint: "http://10.0.9.99:9000".into(),
-    }
+    let mut cfg = harness::service(name, ip, CELL, &RELAYS, API, datasets);
+    cfg.node.data_dir = data_dir.into();
+    cfg
 }
 
 fn spawn<F>(name: &str, ip: &str, start: impl Fn() -> F + Send + Sync + 'static) -> NodeHandle
 where
     F: Future<Output = Result<(), bedrock_lib::node::ConfigError>> + 'static,
 {
-    Handle::current()
-        .create_node()
-        .name(name)
-        .ip(ip.parse().unwrap())
-        .init(move || {
-            // Boxed: the binaries' `run` futures are too large for a debug build's stack.
-            let run = Box::pin(start());
-            async move { run.await.unwrap() }
-        })
-        .build()
+    harness::spawn(name, ip, start)
 }
 
 /// Runs `node`'s clock at a seeded rate within [`DRIFT`], or at `rate`.
@@ -273,12 +209,8 @@ struct Counter {
     bug: Option<Bug>,
 }
 
-#[allow(clippy::disallowed_types, clippy::disallowed_methods)] // Alarm times are wall time, as the actor host's.
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
+    bedrock_lib::wall_ms()
 }
 
 impl Counter {
@@ -438,21 +370,18 @@ fn volume(name: &'static str, ip: &'static str, disk: Arc<AtomicU64>) -> NodeHan
 /// Writes `value` at `key` of `quicksilver/infrastructure`, returning the committed revision.
 async fn put(key: &[u8], value: Vec<u8>) -> Option<u64> {
     let key = std::str::from_utf8(key).unwrap();
-    let request = hyper::Request::put(format!("/v1/quicksilver/infrastructure/{key}"))
-        .header("host", "api")
-        .header("authorization", format!("Bearer {TOKEN}"))
-        .header("idempotency-key", key)
-        .body(Full::new(Bytes::from(value)))
-        .unwrap();
-    match bedrock_lib::http::send(
+    match harness::http_send(
         &format!("{API}:7002"),
-        None,
-        request,
+        "PUT",
+        &format!("/v1/quicksilver/infrastructure/{key}"),
+        Some(TOKEN),
+        Some(key),
+        value,
         Duration::from_secs(30),
     )
     .await
     {
-        Ok((status, body)) if status.is_success() => {
+        Ok((status, body)) if (200..300).contains(&status) => {
             std::str::from_utf8(&body).ok()?.trim().parse().ok()
         }
         _ => None,
@@ -532,17 +461,7 @@ async fn until<T, F: Future<Output = Option<T>>>(
     within: Duration,
     attempt: impl Fn() -> F,
 ) -> T {
-    let deadline = bedrock_lib::monotonic_now() + within;
-    loop {
-        if let Some(done) = attempt().await {
-            return done;
-        }
-        assert!(
-            bedrock_lib::monotonic_now() < deadline,
-            "{what} within {within:?}"
-        );
-        sleep(Duration::from_millis(500)).await;
-    }
+    harness::until_some(what, within, Duration::from_millis(500), attempt).await
 }
 
 fn topology() -> Topology {
@@ -855,12 +774,16 @@ async fn cut_off(cluster: &Cluster, recorder: &Recorder, target: &pb::Actor) -> 
 
 /// Each volume node's heartbeats taken since it last started, from its metrics.
 async fn heartbeats(ip: &str) -> u64 {
-    let request = hyper::Request::get("/metrics")
-        .header("host", "admin")
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let Ok((_, body)) =
-        bedrock_lib::http::send(&format!("{ip}:7001"), None, request, Duration::from_secs(5)).await
+    let Ok((_, body)) = harness::http_send(
+        &format!("{ip}:7001"),
+        "GET",
+        "/metrics",
+        None,
+        None,
+        Vec::new(),
+        Duration::from_secs(5),
+    )
+    .await
     else {
         return 0;
     };

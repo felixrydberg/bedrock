@@ -20,7 +20,8 @@ use bedrock_lib::storage::memory::MemoryEngine;
 use bedrock_lib::storage::sim::MemoryFactory;
 use bedrock_lib::storage::{StorageEngine, l2_key};
 use bedrock_lib::transport::Peers;
-use madsim::runtime::{Handle, NodeHandle, Runtime};
+use bedrock_sim::harness;
+use madsim::runtime::{Handle, NodeHandle};
 use madsim::task::NodeId;
 use tokio::time::sleep;
 
@@ -104,16 +105,6 @@ fn requests(hub: &Hub) -> [(u64, u64); 2] {
     ["auth", "cdn"].map(|dataset| hub.requests(dataset))
 }
 
-async fn until(what: &str, within: Duration, done: impl Fn() -> bool) {
-    tokio::time::timeout(within, async {
-        while !done() {
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
-}
-
 /// A `cdn` key inside the leaf's range.
 fn inside(revision: u64) -> Vec<u8> {
     (0u64..)
@@ -149,9 +140,12 @@ async fn caught_up(session: &Session, engine: &MemoryEngine, revision: u64) {
         .unwrap_or_else(|_| panic!("revision {revision} stalled: {:?}", session.error()));
     let key = inside(revision);
     let stored = l2_key(hash_of("cdn", "deployments", &key), "deployments", &key);
-    until("the range's latest key", DEADLINE, || {
-        engine.get(&stored).unwrap().is_some()
-    })
+    harness::until_ok(
+        "the range's latest key",
+        DEADLINE,
+        Duration::from_millis(50),
+        || engine.get(&stored).unwrap().is_some(),
+    )
     .await;
 }
 
@@ -223,9 +217,12 @@ async fn scenario(tier: u32) -> Vec<String> {
         .unwrap();
 
         // Subscribers sit on one relay, and its idle siblings follow the same streams.
-        until("every sibling to follow", DEADLINE, || {
-            requests(&parent).iter().all(|(follows, _)| *follows >= 3)
-        })
+        harness::until_ok(
+            "every sibling to follow",
+            DEADLINE,
+            Duration::from_millis(50),
+            || requests(&parent).iter().all(|(follows, _)| *follows >= 3),
+        )
         .await;
         let serving = |relay: &&Relay| !relay.hub.interests().is_empty();
         let first = relays
@@ -236,9 +233,12 @@ async fn scenario(tier: u32) -> Vec<String> {
         assert_eq!(relays.iter().filter(serving).count(), 1);
         commit(&writer, 1, 10).await;
         caught_up(&session, &engine, 10).await;
-        until("every replay log to hold the same ranges", DEADLINE, || {
-            relays.iter().all(|r| r.ranges() == vec![vec![(1, 10)]; 2])
-        })
+        harness::until_ok(
+            "every replay log to hold the same ranges",
+            DEADLINE,
+            Duration::from_millis(50),
+            || relays.iter().all(|r| r.ranges() == vec![vec![(1, 10)]; 2]),
+        )
         .await;
 
         // Its subscribers move with no new upstream follow and no recovery request.
@@ -282,9 +282,10 @@ async fn scenario(tier: u32) -> Vec<String> {
         session.stop().await;
         sleep(GRACE - Duration::from_secs(1)).await;
         assert!(!other.hub.desired().0.is_empty(), "dropped within grace");
-        until(
+        harness::until_ok(
             "the crashed sibling's interests to expire",
             IDLE + Duration::from_secs(3),
+            Duration::from_millis(50),
             || {
                 let (namespaces, datasets) = other.hub.desired();
                 namespaces.is_empty() && datasets.is_empty()
@@ -303,9 +304,7 @@ async fn scenario(tier: u32) -> Vec<String> {
 
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run(seed: u64, tier: u32) -> Vec<String> {
-    std::thread::spawn(move || {
-        Runtime::with_seed_and_config(seed, madsim::Config::default()).block_on(scenario(tier))
-    })
+    std::thread::spawn(move || harness::run(seed, scenario(tier)))
     .join()
     .unwrap_or_else(|failure| {
         eprintln!(

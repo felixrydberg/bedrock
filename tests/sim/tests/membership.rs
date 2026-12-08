@@ -12,31 +12,26 @@ use std::time::Duration;
 use bedrock_lib::admin::Admin;
 use bedrock_lib::health::storage::StorageHealth;
 use bedrock_lib::membership::{self, View};
-use bedrock_lib::node::{
-    ApiConfig, Budget, Location, MembershipSettings, NodeConfig, RelayConfig, Tier,
-    default_replicas,
-};
+use bedrock_lib::node::{ApiConfig, RelayConfig, default_replicas};
 use bedrock_lib::placement::hash_of;
 use bedrock_lib::placement::{Directory, State};
 use bedrock_lib::reconciliation::drain::{self, Drain, Scope};
 use bedrock_lib::relays::client::{Holdings, Session};
 use bedrock_lib::replication::pb;
-use bedrock_lib::s3::S3Config;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::memory::MemoryEngine;
 use bedrock_lib::storage::namespace::NamespaceFactory;
 use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
 use bedrock_lib::storage::{KeyRange, StorageEngine, l2_parts};
 use bedrock_lib::transport::Peers;
+use bedrock_sim::harness::{self, spawn};
 use bedrock_sim::history::{OwnerState, Placement, check_coverage, check_handoff};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Bytes;
-use hyper_util::rt::TokioIo;
-use madsim::runtime::{Handle, NodeHandle, Runtime};
+use madsim::runtime::{Handle, NodeHandle};
 use tokio::sync::Notify;
 use tokio::time::sleep;
 
 const API: &str = "10.0.2.1";
+const S3: &str = "http://10.0.2.99:9000";
 const CELL_RELAYS: [&str; 3] = ["10.0.2.11", "10.0.2.12", "10.0.2.13"];
 const OTHER_RELAY: &str = "10.0.2.14";
 const OTHER_RELAYS: [&str; 3] = [OTHER_RELAY, "10.0.2.15", "10.0.2.16"];
@@ -138,70 +133,15 @@ async fn drain_state(service: &str, id: &str) -> Option<drain::State> {
     Some(Drain::decode(&entry.value).unwrap().state)
 }
 
-fn node(name: &str, ip: &str, cell: &str) -> NodeConfig {
-    NodeConfig {
-        node_id: name.into(),
-        location: Location {
-            region: "eu".into(),
-            dc: "eu-1".into(),
-            cell: cell.into(),
-            failure_domain: String::new(),
-        },
-        listen: format!("{ip}:7000").parse().unwrap(),
-        advertise: None,
-        admin_listen: format!("{ip}:7001").parse().unwrap(),
-        data_dir: format!("/data/{name}").into(),
-        budget: Budget::default(),
-        tls: None,
-    }
-}
-
 fn api() -> ApiConfig {
-    ApiConfig {
-        node: node("api", API, "eu-1a"),
-        write_listen: format!("{API}:7002").parse().unwrap(),
-        write_token: TOKEN.into(),
-        retention: Default::default(),
-        bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
-        raft: Default::default(),
-        s3: S3Config {
-            endpoint: "http://10.0.2.99:9000".into(),
-            bucket: "bedrock".into(),
-            region: "us-east-1".into(),
-            access_key_id: "sim".into(),
-            secret_access_key: "sim".into(),
-            max_attempts: 3,
-            attempt_timeout_ms: 30_000,
-        },
-    }
+    harness::api(API, TOKEN, S3)
 }
 
 fn relay(name: &str, ip: &str, cell: &str, relays: &[&str]) -> RelayConfig {
-    let mut relay_node = node(name, ip, cell);
-    // Stable process identities even when scenarios give runtime nodes different display names.
-    relay_node.node_id = ip.into();
-    RelayConfig {
-        node: relay_node,
-        tier: Tier::Cell,
-        upstreams: vec![format!("{API}:7000")],
-        replay_peers: relays
-            .iter()
-            .filter(|peer| **peer != ip)
-            .map(|peer| format!("{peer}:7000"))
-            .collect(),
-        replay: Default::default(),
-        membership: Some(MembershipSettings {
-            voter_ids: relays
-                .iter()
-                .map(|peer| (format!("{peer}:7000"), (*peer).into()))
-                .collect(),
-            bootstrap: true,
-            grace_ms: GRACE.as_millis() as u64,
-            replicas: Default::default(),
-            max_moving: Default::default(),
-        }),
-        write_token: Some(TOKEN.into()),
-    }
+    let mut config = harness::cell_relay(ip, cell, &[API], relays, TOKEN, GRACE);
+    // Keep per-node data_dir distinct when scenarios give runtime nodes different display names.
+    config.node.data_dir = format!("/data/{name}").into();
+    config
 }
 
 /// A leaf's storage-health manager and its one dataset's engine, raw and wrapped.
@@ -407,30 +347,8 @@ fn spawn_member(
     (node, leaf)
 }
 
-fn spawn<F>(name: &str, ip: &str, start: impl Fn() -> F + Send + Sync + 'static) -> NodeHandle
-where
-    F: Future<Output = Result<(), bedrock_lib::node::ConfigError>> + 'static,
-{
-    Handle::current()
-        .create_node()
-        .name(name)
-        .ip(ip.parse().unwrap())
-        .init(move || {
-            let run = start();
-            async move { run.await.unwrap() }
-        })
-        .build()
-}
-
 async fn until(what: &str, within: Duration, ready: impl Fn() -> bool) {
-    let deadline = bedrock_lib::monotonic_now() + within;
-    while !ready() {
-        assert!(
-            bedrock_lib::monotonic_now() < deadline,
-            "{what} within {within:?}"
-        );
-        sleep(Duration::from_millis(100)).await;
-    }
+    harness::until_ok(what, within, Duration::from_millis(100), ready).await;
 }
 
 /// The view must not change at all for `period`.
@@ -763,42 +681,22 @@ async fn write(
     value: Option<&[u8]>,
     idempotency: &str,
 ) -> Result<(), String> {
-    let attempt = async {
-        let stream = tokio::net::TcpStream::connect(format!("{API}:7002"))
-            .await
-            .map_err(|error| format!("connect: {error}"))?;
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|error| format!("handshake: {error}"))?;
-        tokio::spawn(connection);
-        let key = String::from_utf8(key.to_vec()).unwrap();
-        let request = hyper::Request::builder()
-            .method(if value.is_some() { "PUT" } else { "DELETE" })
-            .uri(format!("/v1/{dataset}/{namespace}/{key}"))
-            .header("host", "api")
-            .header("authorization", format!("Bearer {TOKEN}"))
-            .header("idempotency-key", format!("handoff-{idempotency}"))
-            .body(Full::new(Bytes::from(value.unwrap_or_default().to_vec())))
-            .unwrap();
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|error| format!("request: {error}"))?;
-        let status = response.status();
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .map_err(|error| format!("response body: {error}"))?;
-        if status.is_success() {
-            Ok(())
-        } else {
-            Err(format!("HTTP {status}: {:?}", body.to_bytes()))
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), attempt)
-        .await
-        .map_err(|_| "write timed out after 5 s".to_string())?
+    let key = String::from_utf8(key.to_vec()).unwrap();
+    let (status, body) = harness::http_send(
+        &format!("{API}:7002"),
+        if value.is_some() { "PUT" } else { "DELETE" },
+        &format!("/v1/{dataset}/{namespace}/{key}"),
+        Some(TOKEN),
+        Some(&format!("handoff-{idempotency}")),
+        value.unwrap_or_default().to_vec(),
+        Duration::from_secs(5),
+    )
+    .await?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(format!("HTTP {status}: {body:?}"))
+    }
 }
 
 /// Writes throughout: every 100 ms one key is set, or every fifth time deleted. A failed write is
@@ -1873,9 +1771,7 @@ async fn operations() -> Vec<String> {
 
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run<F: Future<Output = Vec<String>> + 'static>(seed: u64, scenario: fn() -> F) -> Vec<String> {
-    std::thread::spawn(move || {
-        Runtime::with_seed_and_config(seed, madsim::Config::default()).block_on(scenario())
-    })
+    std::thread::spawn(move || harness::run(seed, scenario()))
     .join()
     .unwrap_or_else(|failure| {
         eprintln!(

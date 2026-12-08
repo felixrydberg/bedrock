@@ -13,24 +13,20 @@ use bedrock_kv::KvConfig;
 use bedrock_kv::namespaces::{
     CACHE_TTL_SECONDS, FORMAT_VERSION, Lifecycle, PURGE_GRACE, Record, storage as storage_of,
 };
-use bedrock_lib::node::{
-    ApiConfig, Budget, Location, MembershipSettings, NodeConfig, RelayConfig, Role, ServiceConfig,
-    Tier,
-};
-use bedrock_lib::s3::S3Config;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::namespace::NamespaceFactory;
 use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
-use http_body_util::Full;
-use hyper::body::Bytes;
-use madsim::runtime::{Handle, NodeHandle, Runtime};
+use bedrock_sim::harness;
+use madsim::runtime::Handle;
 use prost::Message;
 use serde_json::Value;
 use tokio::time::sleep;
 
 const API: &str = "10.0.3.1";
+const S3: &str = "http://10.0.3.99:9000";
 const TOKEN: &str = "simulation-writer-token";
+const GRACE: Duration = Duration::from_secs(20);
 /// Per cell: relays, Quicksilver owners and one kv node serving management on port 7003.
 const CELLS: [(&str, [&str; 3], [&str; 2], &str); 2] = [
     (
@@ -47,115 +43,9 @@ const CELLS: [(&str, [&str; 3], [&str; 2], &str); 2] = [
     ),
 ];
 
-fn node(name: &str, ip: &str, cell: &str) -> NodeConfig {
-    NodeConfig {
-        node_id: name.into(),
-        location: Location {
-            region: "eu".into(),
-            dc: "arn1".into(),
-            cell: cell.into(),
-            failure_domain: String::new(),
-        },
-        listen: format!("{ip}:7000").parse().unwrap(),
-        advertise: None,
-        admin_listen: format!("{ip}:7001").parse().unwrap(),
-        data_dir: format!("/data/{name}").into(),
-        budget: Budget::default(),
-        tls: None,
-    }
-}
-
-fn api() -> ApiConfig {
-    ApiConfig {
-        node: node("api", API, "eu-1a"),
-        write_listen: format!("{API}:7002").parse().unwrap(),
-        write_token: TOKEN.into(),
-        retention: Default::default(),
-        bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
-        raft: Default::default(),
-        s3: S3Config {
-            endpoint: "http://10.0.3.99:9000".into(),
-            bucket: "bedrock".into(),
-            region: "us-east-1".into(),
-            access_key_id: "sim".into(),
-            secret_access_key: "sim".into(),
-            max_attempts: 3,
-            attempt_timeout_ms: 30_000,
-        },
-    }
-}
-
-fn relay(ip: &str, cell: &str, relays: &[&str]) -> RelayConfig {
-    let mut relay_node = node(ip, ip, cell);
-    relay_node.node_id = ip.into();
-    RelayConfig {
-        node: relay_node,
-        tier: Tier::Cell,
-        upstreams: vec![format!("{API}:7000")],
-        replay_peers: relays
-            .iter()
-            .filter(|peer| **peer != ip)
-            .map(|peer| format!("{peer}:7000"))
-            .collect(),
-        replay: Default::default(),
-        membership: Some(MembershipSettings {
-            voter_ids: relays
-                .iter()
-                .map(|peer| (format!("{peer}:7000"), (*peer).into()))
-                .collect(),
-            bootstrap: true,
-            grace_ms: 20_000,
-            replicas: Default::default(),
-            max_moving: Default::default(),
-        }),
-        write_token: Some(TOKEN.into()),
-    }
-}
-
-fn service(name: &str, ip: &str, cell: &str, relays: &[&str], datasets: &[&str]) -> ServiceConfig {
-    ServiceConfig {
-        node: node(name, ip, cell),
-        roles: vec![Role::L2],
-        datasets: datasets.iter().map(|d| (*d).into()).collect(),
-        relays: relays.iter().map(|ip| format!("{ip}:7000")).collect(),
-        api: vec![format!("{API}:7002")],
-        s3_endpoint: "http://10.0.3.99:9000".into(),
-    }
-}
-
-fn spawn<F>(name: &str, ip: &str, start: impl Fn() -> F + Send + Sync + 'static) -> NodeHandle
-where
-    F: Future<Output = Result<(), bedrock_lib::node::ConfigError>> + 'static,
-{
-    Handle::current()
-        .create_node()
-        .name(name)
-        .ip(ip.parse().unwrap())
-        .init(move || {
-            let run = start();
-            async move { run.await.unwrap() }
-        })
-        .build()
-}
-
 /// One management request to the kv node at `ip`, from a client process.
 async fn call(ip: &str, method: &str, path: &str, body: &str) -> (u16, Value) {
-    let request = hyper::Request::builder()
-        .method(method)
-        .uri(path)
-        .header("host", "kv")
-        .header("authorization", format!("Bearer {TOKEN}"))
-        .body(Full::new(Bytes::from(body.to_owned())))
-        .unwrap();
-    let address = format!("{ip}:7003");
-    match bedrock_lib::http::send(&address, None, request, Duration::from_secs(30)).await {
-        Ok((status, body)) => (
-            status.as_u16(),
-            serde_json::from_slice(&body)
-                .unwrap_or(Value::String(String::from_utf8_lossy(&body).into())),
-        ),
-        Err(error) => (0, Value::String(error)),
-    }
+    harness::http_json(&format!("{ip}:7003"), method, path, Some(TOKEN), body).await
 }
 
 /// Retries `request` until it answers `status`, as an operator would while the cluster settles.
@@ -212,28 +102,37 @@ async fn scenario() -> Vec<String> {
         namespaces: Box::new(move || factory.clone() as Arc<dyn NamespaceFactory>),
         rpc: Box::new(|_| Box::pin(async { Ok(None) })),
     });
-    spawn("api", API, || bedrock_api::run(api()));
+    harness::spawn("api", API, || {
+        bedrock_api::run(harness::api(API, TOKEN, S3))
+    });
     let mut holders = Vec::new();
     for (cell, relays, quicksilvers, kv) in CELLS {
         for ip in relays {
-            let config = relay(ip, cell, &relays);
-            spawn(&format!("relay-{ip}"), ip, move || {
+            let config = harness::cell_relay(ip, cell, &[API], &relays, TOKEN, GRACE);
+            harness::spawn(&format!("relay-{ip}"), ip, move || {
                 bedrock_relay::run(config.clone())
             });
         }
         for (i, ip) in quicksilvers.iter().enumerate() {
             let name = format!("qs-{cell}-{i}");
-            let config = service(&name, ip, cell, &relays, &["quicksilver"]);
-            holders.push(spawn(&name, ip, move || {
+            let config = harness::service(&name, ip, cell, &relays, API, &["quicksilver"]);
+            holders.push(harness::spawn(&name, ip, move || {
                 bedrock_quicksilver::run(config.clone())
             }));
         }
         let config = KvConfig {
             manage_listen: Some(format!("{kv}:7003").parse().unwrap()),
             write_token: Some(TOKEN.into()),
-            ..KvConfig::from(service(&format!("kv-{cell}"), kv, cell, &relays, &[]))
+            ..KvConfig::from(harness::service(
+                &format!("kv-{cell}"),
+                kv,
+                cell,
+                &relays,
+                API,
+                &[],
+            ))
         };
-        spawn(&format!("kv-{cell}"), kv, move || {
+        harness::spawn(&format!("kv-{cell}"), kv, move || {
             bedrock_kv::run(config.clone())
         });
     }
@@ -402,7 +301,6 @@ async fn scenario() -> Vec<String> {
                 title: "store-legacy".into(),
                 home_region: "eu".into(),
                 storage: storage_of(&legacy),
-                storage_format: bedrock_lib::replication::materialized::FORMAT_VERSION,
                 storage_bytes: Some(1_000_000),
                 permissions: Vec::new(),
                 cache_ttl_seconds: CACHE_TTL_SECONDS,
@@ -411,23 +309,18 @@ async fn scenario() -> Vec<String> {
                 deleting_at: 0,
                 ..Default::default()
             };
-            let request = hyper::Request::put(format!(
-                "/v1/quicksilver/infrastructure/kv/namespaces/{legacy}"
-            ))
-            .header("host", "api")
-            .header("authorization", format!("Bearer {TOKEN}"))
-            .header("idempotency-key", format!("delete:{legacy}"))
-            .body(Full::new(Bytes::from(unstamped.encode_to_vec())))
-            .unwrap();
-            let (status, _) = bedrock_lib::http::send(
+            let (status, _) = harness::http_send(
                 &format!("{API}:7002"),
-                None,
-                request,
+                "PUT",
+                &format!("/v1/quicksilver/infrastructure/kv/namespaces/{legacy}"),
+                Some(TOKEN),
+                Some(&format!("delete:{legacy}")),
+                unstamped.encode_to_vec(),
                 Duration::from_secs(30),
             )
             .await
             .unwrap();
-            assert_eq!(status.as_u16(), 200);
+            assert_eq!(status, 200);
             let legacy_path = format!("{mine}/{legacy}");
             let stamped = until("legacy delete", Duration::from_secs(60), 200, || {
                 call(kv_a, "DELETE", &legacy_path, "")
@@ -452,11 +345,7 @@ async fn scenario() -> Vec<String> {
             let directory = bedrock_lib::client::Client::new(
                 &admin,
                 Arc::new(bedrock_lib::transport::Peers::new(&admin)),
-                CELLS[0]
-                    .1
-                    .iter()
-                    .map(|relay| format!("{relay}:7000"))
-                    .collect(),
+                harness::addresses(&CELLS[0].1, 7000),
                 String::new(),
             );
             let found = directory
@@ -493,20 +382,18 @@ async fn scenario() -> Vec<String> {
             let unknown = call(kv_a, "GET", &format!("{mine}/{}", "0".repeat(32)), "").await;
             assert_eq!(unknown.0, 404);
             // A wrong token never reaches the directory.
-            let request = hyper::Request::get(mine.as_str())
-                .header("host", "kv")
-                .header("authorization", "Bearer wrong")
-                .body(Full::new(Bytes::new()))
-                .unwrap();
-            let (status, _) = bedrock_lib::http::send(
+            let (status, _) = harness::http_send(
                 &format!("{kv_a}:7003"),
+                "GET",
+                mine.as_str(),
+                Some("wrong"),
                 None,
-                request,
+                Vec::new(),
                 Duration::from_secs(5),
             )
             .await
             .unwrap();
-            assert_eq!(status.as_u16(), 401);
+            assert_eq!(status, 401);
             let title = listed["result"][0]["title"].as_str().unwrap().to_owned();
             (trace, format!("{theirs}/{}", ids[0]), title)
         })
@@ -541,7 +428,7 @@ async fn scenario() -> Vec<String> {
 
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run(seed: u64) -> Vec<String> {
-    std::thread::spawn(move || Runtime::with_seed_and_config(seed, madsim::Config::default()).block_on(scenario()))
+    std::thread::spawn(move || harness::run(seed, scenario()))
         .join()
         .unwrap_or_else(|failure| {
             eprintln!(

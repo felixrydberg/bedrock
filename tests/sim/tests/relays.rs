@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bedrock_lib::admin::Admin;
 use bedrock_lib::health::State;
-use bedrock_lib::node::{Budget, Location, NodeConfig, Role, ServiceConfig};
+use bedrock_lib::node::{Role, ServiceConfig};
 use bedrock_lib::relays::Hub;
 use bedrock_lib::relays::client::{Selection, Session, Target};
 use bedrock_lib::relays::replay::{Replay, ReplayConfig};
@@ -21,8 +21,9 @@ use bedrock_lib::storage::{
     KeyRange, Scan, Snapshot, StorageEngine, StorageResult, StorageStats, WriteBatch,
 };
 use bedrock_lib::transport::Peers;
+use bedrock_sim::harness;
 use madsim::rand::{Rng, thread_rng};
-use madsim::runtime::{Handle, NodeHandle, Runtime};
+use madsim::runtime::{Handle, NodeHandle};
 use tokio::time::{sleep, timeout};
 
 const WRITER: &str = "10.0.0.1:7000";
@@ -200,27 +201,16 @@ async fn scenario() -> u64 {
         true,
     );
     let quicksilver = cell.spawn(async {
+        let mut node = harness::node("quicksilver-neighbor", "10.0.0.4", "eu-1a");
+        node.location.dc = "eu-1".into();
+        node.listen = "10.0.0.4:7100".parse().unwrap();
+        node.admin_listen = "10.0.0.4:7101".parse().unwrap();
         bedrock_quicksilver::run(ServiceConfig {
-            node: NodeConfig {
-                node_id: "quicksilver-neighbor".into(),
-                location: Location {
-                    region: "eu".into(),
-                    dc: "eu-1".into(),
-                    cell: "eu-1a".into(),
-                    failure_domain: String::new(),
-                },
-                listen: "10.0.0.4:7100".parse().unwrap(),
-                advertise: None,
-                admin_listen: "10.0.0.4:7101".parse().unwrap(),
-                data_dir: "/data/quicksilver-neighbor".into(),
-                budget: Budget::default(),
-                tls: None,
-            },
+            node,
             roles: vec![Role::L1],
             datasets: vec!["quicksilver".into()],
             relays: vec![CELL.into()],
             api: vec![WRITER.into()],
-            s3_endpoint: "http://10.0.0.99:9000".into(),
         })
         .await
         .unwrap();
@@ -353,7 +343,7 @@ async fn scenario() -> u64 {
 
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run(seed: u64) -> u64 {
-    std::thread::spawn(move || Runtime::with_seed_and_config(seed, madsim::Config::default()).block_on(scenario()))
+    std::thread::spawn(move || harness::run(seed, scenario()))
         .join().unwrap_or_else(|failure| {
             eprintln!("Replay: BEDROCK_RELAY_SEED={seed} RUSTFLAGS=\"--cfg madsim\" cargo test -p bedrock-sim --test relays -- --nocapture");
             std::panic::resume_unwind(failure)

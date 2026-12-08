@@ -17,10 +17,11 @@ use bedrock_lib::storage::sim::{Fingerprint, SimEngine};
 use bedrock_lib::volume::volume_client::VolumeClient;
 use bedrock_lib::volume::volume_server::VolumeServer;
 use bedrock_lib::volume::{self as pb, Refusal};
+use bedrock_sim::harness;
 use bedrock_volume::serve::{LEASE, Service};
 use bedrock_volume::store::Store;
 use madsim::rand::{Rng, thread_rng};
-use madsim::runtime::{Handle, NodeHandle, Runtime};
+use madsim::runtime::{Handle, NodeHandle};
 use tokio::time::{sleep, timeout};
 
 const SLOTS: [&str; 3] = ["10.0.1.1", "10.0.1.2", "10.0.1.3"];
@@ -330,9 +331,7 @@ async fn scenario() -> u64 {
 
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run(seed: u64) -> u64 {
-    std::thread::spawn(move || {
-        Runtime::with_seed_and_config(seed, madsim::Config::default()).block_on(scenario())
-    })
+    std::thread::spawn(move || harness::run(seed, scenario()))
     .join()
     .unwrap_or_else(|failure| {
         eprintln!("Replay: seed {seed}, RUSTFLAGS=\"--cfg madsim\" cargo test -p bedrock-sim --test volume");

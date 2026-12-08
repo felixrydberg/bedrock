@@ -5,14 +5,14 @@
 
 use std::time::{Duration, SystemTime};
 
-use madsim::runtime::{Handle, Runtime};
+use bedrock_sim::harness;
+use madsim::runtime::Handle;
 use madsim::time::TimeHandle;
 
 #[test]
 #[allow(clippy::disallowed_methods)] // The simulator's own clocks are what this checks.
 fn a_slow_nodes_timers_follow_its_clock_and_wall_time_does_not() {
-    let runtime = Runtime::with_seed_and_config(1, madsim::Config::default());
-    runtime.block_on(async {
+    harness::run(1, async {
         let node = Handle::current().create_node().name("slow").build();
         TimeHandle::current().set_clock_rate(node.id(), 0.8);
         let start = tokio::time::Instant::now();

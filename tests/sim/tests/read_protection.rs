@@ -11,8 +11,8 @@ use bedrock_lib::admin::Admin;
 use bedrock_lib::health::fallback::{self, Found, Limited, Read, ReadKey, SourceChain, Tier};
 use bedrock_lib::health::protection::{self, Limiter, S3_FETCHES};
 use bedrock_lib::storage::{StorageError, StorageResult};
+use bedrock_sim::harness;
 use madsim::rand::{Rng, thread_rng};
-use madsim::runtime::Runtime;
 use tokio::time::sleep;
 
 const SEEDS: &[u64] = &[1, 2, 3, 11, 24, 42];
@@ -131,7 +131,7 @@ async fn scenario() -> u64 {
 
 #[allow(clippy::disallowed_methods)] // A fresh OS thread resets madsim's seeded std map hashing.
 fn run(seed: u64) -> u64 {
-    std::thread::spawn(move || Runtime::with_seed_and_config(seed, madsim::Config::default()).block_on(scenario()))
+    std::thread::spawn(move || harness::run(seed, scenario()))
         .join()
         .unwrap_or_else(|failure| {
             eprintln!("Replay: BEDROCK_READ_PROTECTION_SEED={seed} RUSTFLAGS=\"--cfg madsim\" cargo test -p bedrock-sim --test read_protection -- --nocapture");

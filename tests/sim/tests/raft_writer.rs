@@ -11,17 +11,17 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bedrock_lib::node::{ApiConfig, Budget, Location, NodeConfig, RaftConfig};
+use bedrock_lib::node::{ApiConfig, RaftConfig};
 use bedrock_lib::replication::writer::{Ack, Settings};
-use bedrock_lib::s3::S3Config;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::namespace::NamespaceFactory;
 use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
+use bedrock_sim::harness;
 use http_body_util::Full;
 use hyper::body::Bytes;
 use madsim::net::NetSim;
-use madsim::runtime::{Handle, NodeHandle, Runtime};
+use madsim::runtime::{Handle, NodeHandle};
 use tokio::time::sleep;
 
 const VOTERS: [&str; 3] = ["10.0.7.1", "10.0.7.2", "10.0.7.3"];
@@ -31,61 +31,29 @@ const WRITES: usize = 30;
 const FAILOVER: Duration = Duration::from_secs(10);
 
 fn config(ip: &str, ack: Ack) -> ApiConfig {
-    ApiConfig {
-        node: NodeConfig {
-            node_id: format!("api-{ip}"),
-            location: Location {
-                region: "core".into(),
-                dc: "arn1".into(),
-                cell: "core-1a".into(),
-                failure_domain: String::new(),
-            },
-            listen: format!("{ip}:7000").parse().unwrap(),
-            advertise: None,
-            admin_listen: format!("{ip}:7001").parse().unwrap(),
-            data_dir: format!("/data/api-{ip}").into(),
-            budget: Budget::default(),
-            tls: None,
+    let mut cfg = harness::api(ip, TOKEN, "http://10.0.7.99:9000");
+    cfg.node = harness::node(&format!("api-{ip}"), ip, "core-1a");
+    cfg.node.location.region = "core".into();
+    cfg.raft = RaftConfig {
+        voters: harness::addresses(&VOTERS, 7000),
+        writes: harness::addresses(&VOTERS, 7002),
+        bootstrap: true,
+        settings: Settings {
+            ack,
+            // Long enough that the isolated leader holds unpublished writes.
+            persist_interval_ms: 2_000,
+            truncate_entries: 8,
+            ..Settings::default()
         },
-        write_listen: format!("{ip}:7002").parse().unwrap(),
-        write_token: TOKEN.into(),
-        retention: Default::default(),
-        bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
-        raft: RaftConfig {
-            voters: VOTERS.iter().map(|ip| format!("{ip}:7000")).collect(),
-            writes: VOTERS.iter().map(|ip| format!("{ip}:7002")).collect(),
-            bootstrap: true,
-            settings: Settings {
-                ack,
-                // Long enough that the isolated leader holds unpublished writes.
-                persist_interval_ms: 2_000,
-                truncate_entries: 8,
-                ..Settings::default()
-            },
-        },
-        s3: S3Config {
-            endpoint: "http://10.0.7.99:9000".into(),
-            bucket: "bedrock".into(),
-            region: "us-east-1".into(),
-            access_key_id: "sim".into(),
-            secret_access_key: "sim".into(),
-            max_attempts: 3,
-            attempt_timeout_ms: 30_000,
-        },
-    }
+    };
+    cfg
 }
 
 fn spawn(ip: &str, ack: Ack) -> NodeHandle {
     let config = config(ip, ack);
-    Handle::current()
-        .create_node()
-        .name(format!("api-{ip}"))
-        .ip(ip.parse().unwrap())
-        .init(move || {
-            let config = config.clone();
-            async move { bedrock_api::run(config).await.unwrap() }
-        })
-        .build()
+    harness::spawn(&format!("api-{ip}"), ip, move || {
+        bedrock_api::run(config.clone())
+    })
 }
 
 /// One write to `addresses`, first answer that is not a follower's 503.
@@ -131,14 +99,16 @@ async fn commit(addresses: &[String], key: &str, value: &str) -> u64 {
 /// Which voter serves, from its introspection.
 async fn leader() -> Option<usize> {
     for (i, ip) in VOTERS.iter().enumerate() {
-        let request = hyper::Request::builder()
-            .uri("/introspect/writer")
-            .header("host", *ip)
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-        if let Ok((_, body)) =
-            bedrock_lib::http::send(&format!("{ip}:7001"), None, request, Duration::from_secs(1))
-                .await
+        if let Ok((_, body)) = harness::http_send(
+            &format!("{ip}:7001"),
+            "GET",
+            "/introspect/writer",
+            None,
+            None,
+            Bytes::new(),
+            Duration::from_secs(1),
+        )
+        .await
             && String::from_utf8_lossy(&body).contains(r#""serving":true"#)
         {
             return Some(i);
@@ -148,19 +118,13 @@ async fn leader() -> Option<usize> {
 }
 
 async fn wait_for_leader(not: Option<usize>) -> usize {
-    let deadline = bedrock_lib::monotonic_now() + FAILOVER;
-    loop {
-        if let Some(i) = leader().await
-            && Some(i) != not
-        {
-            return i;
-        }
-        assert!(
-            bedrock_lib::monotonic_now() < deadline,
-            "no leader within {FAILOVER:?}"
-        );
-        sleep(Duration::from_millis(100)).await;
-    }
+    harness::until_some(
+        "no leader",
+        FAILOVER,
+        Duration::from_millis(100),
+        || async { leader().await.filter(|&i| Some(i) != not) },
+    )
+    .await
 }
 
 async fn scenario(ack: Ack) -> Vec<String> {
@@ -184,7 +148,7 @@ async fn scenario(ack: Ack) -> Vec<String> {
         .name("client")
         .ip("10.0.7.90".parse().unwrap())
         .build();
-    let all: Vec<String> = VOTERS.iter().map(|ip| format!("{ip}:7002")).collect();
+    let all = harness::addresses(&VOTERS, 7002);
     client
         .spawn(async move {
             let mut trace = Vec::new();
@@ -260,9 +224,7 @@ async fn scenario(ack: Ack) -> Vec<String> {
 
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run(seed: u64, ack: Ack) -> Vec<String> {
-    std::thread::spawn(move || {
-        Runtime::with_seed_and_config(seed, madsim::Config::default()).block_on(scenario(ack))
-    })
+    std::thread::spawn(move || harness::run(seed, scenario(ack)))
     .join()
     .unwrap_or_else(|failure| {
         eprintln!(

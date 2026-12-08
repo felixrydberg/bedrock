@@ -24,11 +24,12 @@ use bedrock_lib::transport::{Peers, tls};
 use bedrock_lib::volume::volume_client::VolumeClient;
 use bedrock_lib::volume::volume_server::VolumeServer;
 use bedrock_lib::volume::{self as pb};
+use bedrock_sim::harness;
 use bedrock_volume::serve::Service;
 use bedrock_volume::store::{self, Store};
 use madsim::net::NetSim;
 use madsim::rand::{Rng, thread_rng};
-use madsim::runtime::{Handle, NodeHandle, Runtime};
+use madsim::runtime::{Handle, NodeHandle};
 use prost::Message;
 use tokio::sync::oneshot;
 use tokio::time::sleep;
@@ -619,9 +620,7 @@ async fn scenario() -> u64 {
 
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run(seed: u64) -> u64 {
-    std::thread::spawn(move || {
-        Runtime::with_seed_and_config(seed, madsim::Config::default()).block_on(scenario())
-    })
+    std::thread::spawn(move || harness::run(seed, scenario()))
     .join()
     .unwrap_or_else(|failure| {
         eprintln!(

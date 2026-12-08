@@ -7,127 +7,32 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bedrock_lib::node::{
-    ApiConfig, Budget, Location, MembershipSettings, NodeConfig, RelayConfig, Role, ServiceConfig,
-    Tier,
-};
-use bedrock_lib::s3::S3Config;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::namespace::NamespaceFactory;
 use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
-use http_body_util::Full;
-use hyper::body::Bytes;
-use madsim::runtime::{Handle, NodeHandle, Runtime};
+use bedrock_sim::harness;
+use madsim::runtime::{Handle, NodeHandle};
 use tokio::time::sleep;
 
 const API: &str = "10.0.5.1";
+const S3: &str = "http://10.0.5.99:9000";
 const RELAYS: [&str; 3] = ["10.0.5.11", "10.0.5.12", "10.0.5.13"];
 const OWNERS: [&str; 4] = ["10.0.5.21", "10.0.5.22", "10.0.5.23", "10.0.5.24"];
 const TOKEN: &str = "simulation-writer-token";
 const CELL: &str = "eu-1a";
 const GRACE: Duration = Duration::from_secs(20);
 
-fn node(name: &str, ip: &str) -> NodeConfig {
-    NodeConfig {
-        node_id: name.into(),
-        location: Location {
-            region: "eu".into(),
-            dc: "eu-1".into(),
-            cell: CELL.into(),
-            failure_domain: String::new(),
-        },
-        listen: format!("{ip}:7000").parse().unwrap(),
-        advertise: None,
-        admin_listen: format!("{ip}:7001").parse().unwrap(),
-        data_dir: format!("/data/{name}").into(),
-        budget: Budget::default(),
-        tls: None,
-    }
-}
-
-fn api() -> ApiConfig {
-    ApiConfig {
-        node: node("api", API),
-        write_listen: format!("{API}:7002").parse().unwrap(),
-        write_token: TOKEN.into(),
-        retention: Default::default(),
-        bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
-        raft: Default::default(),
-        s3: S3Config {
-            endpoint: "http://10.0.5.99:9000".into(),
-            bucket: "bedrock".into(),
-            region: "us-east-1".into(),
-            access_key_id: "sim".into(),
-            secret_access_key: "sim".into(),
-            max_attempts: 3,
-            attempt_timeout_ms: 30_000,
-        },
-    }
-}
-
-fn relay(ip: &str) -> RelayConfig {
-    RelayConfig {
-        node: node(ip, ip),
-        tier: Tier::Cell,
-        upstreams: vec![format!("{API}:7000")],
-        replay_peers: RELAYS
-            .iter()
-            .filter(|peer| **peer != ip)
-            .map(|peer| format!("{peer}:7000"))
-            .collect(),
-        replay: Default::default(),
-        membership: Some(MembershipSettings {
-            voter_ids: RELAYS
-                .iter()
-                .map(|peer| (format!("{peer}:7000"), (*peer).into()))
-                .collect(),
-            bootstrap: true,
-            grace_ms: GRACE.as_millis() as u64,
-            replicas: Default::default(),
-            max_moving: Default::default(),
-        }),
-        write_token: Some(TOKEN.into()),
-    }
-}
-
-fn owner(name: &str, ip: &str) -> ServiceConfig {
-    ServiceConfig {
-        node: node(name, ip),
-        roles: vec![Role::L2],
-        datasets: vec!["quicksilver".into()],
-        relays: RELAYS.iter().map(|ip| format!("{ip}:7000")).collect(),
-        api: vec![format!("{API}:7002")],
-        s3_endpoint: "http://10.0.5.99:9000".into(),
-    }
-}
-
-fn spawn<F>(name: &str, ip: &str, start: impl Fn() -> F + Send + Sync + 'static) -> NodeHandle
-where
-    F: Future<Output = Result<(), bedrock_lib::node::ConfigError>> + 'static,
-{
-    Handle::current()
-        .create_node()
-        .name(name)
-        .ip(ip.parse().unwrap())
-        .init(move || {
-            let run = start();
-            async move { run.await.unwrap() }
-        })
-        .build()
-}
-
 /// The `quicksilver` completeness gauges a relay reports: `(complete, redundant, degraded)`, `None` before its first
 /// report or while it cannot be reached.
 async fn report(relay: &str) -> Option<(f64, f64, bool)> {
-    let request = hyper::Request::get("/metrics")
-        .header("host", "admin")
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let (_, body) = bedrock_lib::http::send(
+    let (_, body) = harness::http_send(
         &format!("{relay}:7001"),
+        "GET",
+        "/metrics",
         None,
-        request,
+        None,
+        Vec::new(),
         Duration::from_secs(5),
     )
     .await
@@ -165,22 +70,20 @@ async fn write(key: &str) {
     let within = Duration::from_secs(60);
     let deadline = bedrock_lib::monotonic_now() + within;
     let idempotency = format!("full-replica-{key}");
+    let path = format!("/v1/quicksilver/infrastructure/{key}");
     loop {
-        let request = hyper::Request::put(format!("/v1/quicksilver/infrastructure/{key}"))
-            .header("host", "api")
-            .header("authorization", format!("Bearer {TOKEN}"))
-            .header("idempotency-key", &idempotency)
-            .body(Full::new(Bytes::from(key.as_bytes().to_vec())))
-            .unwrap();
-        let last = match bedrock_lib::http::send(
+        let last = match harness::http_send(
             &format!("{API}:7002"),
-            None,
-            request,
+            "PUT",
+            &path,
+            Some(TOKEN),
+            Some(&idempotency),
+            key.as_bytes().to_vec(),
             Duration::from_secs(5),
         )
         .await
         {
-            Ok((status, _)) if status.is_success() => return,
+            Ok((status, _)) if (200..300).contains(&status) => return,
             Ok((status, _)) => format!("HTTP {status}"),
             Err(error) => error,
         };
@@ -206,18 +109,21 @@ async fn scenario() -> Vec<String> {
         rpc: Box::new(|_| Box::pin(async { Ok(None) })),
     });
     let handle = Handle::current();
-    spawn("api", API, || bedrock_api::run(api()));
+    harness::spawn("api", API, || {
+        bedrock_api::run(harness::api(API, TOKEN, S3))
+    });
     for ip in RELAYS {
-        spawn(ip, ip, move || bedrock_relay::run(relay(ip)));
+        harness::spawn(ip, ip, move || {
+            bedrock_relay::run(harness::cell_relay(ip, CELL, &[API], &RELAYS, TOKEN, GRACE))
+        });
     }
     let owners: Vec<NodeHandle> = OWNERS
         .iter()
         .enumerate()
         .map(|(i, ip)| {
-            let config = owner(&format!("quicksilver-{}", i + 1), ip);
-            spawn(&config.node.node_id.clone(), ip, move || {
-                bedrock_quicksilver::run(config.clone())
-            })
+            let name = format!("quicksilver-{}", i + 1);
+            let config = harness::service(&name, ip, CELL, &RELAYS, API, &["quicksilver"]);
+            harness::spawn(&name, ip, move || bedrock_quicksilver::run(config.clone()))
         })
         .collect();
     let victim = owners[3].id();
@@ -286,9 +192,7 @@ async fn check(handle: Handle, victim: madsim::task::NodeId) -> Vec<String> {
 
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run(seed: u64) -> Vec<String> {
-    std::thread::spawn(move || {
-        Runtime::with_seed_and_config(seed, madsim::Config::default()).block_on(scenario())
-    })
+    std::thread::spawn(move || harness::run(seed, scenario()))
     .join()
     .unwrap_or_else(|failure| {
         eprintln!(

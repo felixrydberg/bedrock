@@ -26,26 +26,23 @@ use bedrock_gateway::GatewayConfig;
 use bedrock_lib::admin::Admin;
 use bedrock_lib::auth;
 use bedrock_lib::client::{Client, Location as Target, gateways_key};
-use bedrock_lib::node::{
-    ApiConfig, Budget, Location, MembershipSettings, NodeConfig, RelayConfig, Role, ServiceConfig,
-    Tier,
-};
+use bedrock_lib::node::{ApiConfig, RelayConfig, ServiceConfig, Tier};
 use bedrock_lib::replication::pb;
-use bedrock_lib::s3::S3Config;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::namespace::NamespaceFactory;
 use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
 use bedrock_lib::transport::Peers;
-use http_body_util::Full;
-use hyper::body::Bytes;
+use bedrock_sim::harness::{self, spawn};
 use madsim::net::NetSim;
-use madsim::runtime::{Handle, NodeHandle, Runtime};
+use madsim::runtime::Handle;
 use prost::Message;
 use tokio::time::sleep;
 
 const API: &str = "10.0.7.1";
+const S3: &str = "http://10.0.7.99:9000";
 const TOKEN: &str = "simulation-writer-token";
+const GRACE: Duration = Duration::from_secs(20);
 const REGION_RELAY: &str = "10.0.7.3";
 const DC_RELAYS: [&str; 2] = ["10.0.7.5", "10.0.7.6"];
 const DC_GATEWAY: &str = "10.0.7.71";
@@ -69,118 +66,33 @@ const CELLS: [(&str, [&str; 3], [&str; 2], &str); 2] = [
 /// Cell b's `bedrock-cdn` nodes, for a readiness ask forwarded between cells (#93 / B-45).
 const FAR_CDN: [&str; 2] = ["10.0.7.53", "10.0.7.54"];
 
-fn node(name: &str, ip: &str, cell: &str) -> NodeConfig {
-    NodeConfig {
-        node_id: name.into(),
-        location: Location {
-            region: "eu".into(),
-            dc: "arn1".into(),
-            cell: cell.into(),
-            failure_domain: String::new(),
-        },
-        listen: format!("{ip}:7000").parse().unwrap(),
-        advertise: None,
-        admin_listen: format!("{ip}:7001").parse().unwrap(),
-        data_dir: format!("/data/{name}").into(),
-        budget: Budget::default(),
-        tls: None,
-    }
-}
-
 fn addresses(ips: &[&str]) -> Vec<String> {
-    ips.iter().map(|ip| format!("{ip}:7000")).collect()
+    harness::addresses(ips, 7000)
 }
 
 fn api() -> ApiConfig {
-    ApiConfig {
-        node: node("api", API, "eu-1a"),
-        write_listen: format!("{API}:7002").parse().unwrap(),
-        write_token: TOKEN.into(),
-        retention: Default::default(),
-        bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
-        raft: Default::default(),
-        s3: S3Config {
-            endpoint: "http://10.0.7.99:9000".into(),
-            bucket: "bedrock".into(),
-            region: "us-east-1".into(),
-            access_key_id: "sim".into(),
-            secret_access_key: "sim".into(),
-            max_attempts: 3,
-            attempt_timeout_ms: 30_000,
-        },
-    }
+    harness::api(API, TOKEN, S3)
 }
 
 fn region_relay() -> RelayConfig {
-    RelayConfig {
-        node: node(REGION_RELAY, REGION_RELAY, ""),
-        tier: Tier::Region,
-        upstreams: addresses(&[API]),
-        replay_peers: Vec::new(),
-        replay: Default::default(),
-        membership: None,
-        write_token: None,
-    }
+    harness::upper_relay(REGION_RELAY, Tier::Region, &[API], &[])
 }
 
 fn dc_relay(ip: &str) -> RelayConfig {
-    RelayConfig {
-        node: node(ip, ip, ""),
-        tier: Tier::Dc,
-        upstreams: addresses(&[REGION_RELAY]),
-        replay_peers: addresses(
-            &DC_RELAYS
-                .into_iter()
-                .filter(|peer| *peer != ip)
-                .collect::<Vec<_>>(),
-        ),
-        replay: Default::default(),
-        membership: None,
-        write_token: None,
-    }
+    harness::upper_relay(ip, Tier::Dc, &[REGION_RELAY], &DC_RELAYS)
 }
 
 fn cell_relay(ip: &str, cell: &str, relays: &[&str]) -> RelayConfig {
-    RelayConfig {
-        node: node(ip, ip, cell),
-        tier: Tier::Cell,
-        upstreams: addresses(&DC_RELAYS),
-        replay_peers: addresses(
-            &relays
-                .iter()
-                .copied()
-                .filter(|peer| *peer != ip)
-                .collect::<Vec<_>>(),
-        ),
-        replay: Default::default(),
-        membership: Some(MembershipSettings {
-            voter_ids: relays
-                .iter()
-                .map(|peer| (format!("{peer}:7000"), (*peer).into()))
-                .collect(),
-            bootstrap: true,
-            grace_ms: 20_000,
-            replicas: Default::default(),
-            max_moving: Default::default(),
-        }),
-        write_token: Some(TOKEN.into()),
-    }
+    harness::cell_relay(ip, cell, &DC_RELAYS, relays, TOKEN, GRACE)
 }
 
 fn quicksilver(name: &str, ip: &str, cell: &str, relays: &[&str]) -> ServiceConfig {
-    ServiceConfig {
-        node: node(name, ip, cell),
-        roles: vec![Role::L2],
-        datasets: vec!["quicksilver".into()],
-        relays: addresses(relays),
-        api: vec![format!("{API}:7002")],
-        s3_endpoint: "http://10.0.7.99:9000".into(),
-    }
+    harness::service(name, ip, cell, relays, API, &["quicksilver"])
 }
 
 fn gateway(name: &str, ip: &str, cell: &str, relays: &[&str]) -> GatewayConfig {
     GatewayConfig {
-        node: node(name, ip, cell),
+        node: harness::node(name, ip, cell),
         relays: addresses(relays),
         internal_limit: bedrock_gateway::INTERNAL_LIMIT,
         public_listen: format!("{ip}:7080").parse().unwrap(),
@@ -188,22 +100,6 @@ fn gateway(name: &str, ip: &str, cell: &str, relays: &[&str]) -> GatewayConfig {
         actor_cache: bedrock_gateway::actors::CACHE,
         sockets: Default::default(),
     }
-}
-
-fn spawn<F>(name: &str, ip: &str, start: impl Fn() -> F + Send + Sync + 'static) -> NodeHandle
-where
-    F: Future<Output = Result<(), bedrock_lib::node::ConfigError>> + 'static,
-{
-    Handle::current()
-        .create_node()
-        .name(name)
-        .ip(ip.parse().unwrap())
-        .init(move || {
-            // Boxed: the binaries' `run` futures are too large for a debug build's stack.
-            let run = Box::pin(start());
-            async move { run.await.unwrap() }
-        })
-        .build()
 }
 
 /// Writes `value` at `key` of `quicksilver/infrastructure`, returning the committed revision.
@@ -219,21 +115,18 @@ async fn put_in(scope: &str, key: &[u8], value: Vec<u8>) -> Option<u64> {
 
 /// [`put_in`] under its own idempotency key, for a second write to the same key.
 async fn put_as(scope: &str, key: &str, value: Vec<u8>, idempotency: &str) -> Option<u64> {
-    let request = hyper::Request::put(format!("/v1/{scope}/{key}"))
-        .header("host", "api")
-        .header("authorization", format!("Bearer {TOKEN}"))
-        .header("idempotency-key", idempotency)
-        .body(Full::new(Bytes::from(value)))
-        .unwrap();
-    match bedrock_lib::http::send(
+    match harness::http_send(
         &format!("{API}:7002"),
-        None,
-        request,
+        "PUT",
+        &format!("/v1/{scope}/{key}"),
+        Some(TOKEN),
+        Some(idempotency),
+        value,
         Duration::from_secs(30),
     )
     .await
     {
-        Ok((status, body)) if status.is_success() => {
+        Ok((status, body)) if (200..300).contains(&status) => {
             std::str::from_utf8(&body).ok()?.trim().parse().ok()
         }
         _ => None,
@@ -242,14 +135,17 @@ async fn put_as(scope: &str, key: &str, value: Vec<u8>, idempotency: &str) -> Op
 
 /// The `/metrics` page of the process at `ip`.
 async fn metrics(ip: &str) -> String {
-    let request = hyper::Request::get("/metrics")
-        .header("host", "admin")
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let (_, body) =
-        bedrock_lib::http::send(&format!("{ip}:7001"), None, request, Duration::from_secs(5))
-            .await
-            .unwrap();
+    let (_, body) = harness::http_send(
+        &format!("{ip}:7001"),
+        "GET",
+        "/metrics",
+        None,
+        None,
+        Vec::new(),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
     String::from_utf8(body.to_vec()).unwrap()
 }
 
@@ -702,16 +598,20 @@ async fn fresh_scenario() -> Vec<String> {
             trace.push("internal listener served while the public one was full".into());
             drop(held);
             let (status, _) = until("a public answer", Duration::from_secs(10), || async {
-                let request = hyper::Request::get("/")
-                    .header("host", "public")
-                    .body(Full::new(Bytes::new()))
-                    .unwrap();
-                bedrock_lib::http::send(&public, None, request, Duration::from_secs(5))
-                    .await
-                    .ok()
+                harness::http_send(
+                    &public,
+                    "GET",
+                    "/",
+                    None,
+                    None,
+                    Vec::new(),
+                    Duration::from_secs(5),
+                )
+                .await
+                .ok()
             })
             .await;
-            assert_eq!(status, hyper::StatusCode::NOT_FOUND);
+            assert_eq!(status, 404);
             trace.push("public listener answers 404".into());
             trace
         })
@@ -722,18 +622,21 @@ async fn fresh_scenario() -> Vec<String> {
 /// Whether the cell Gateway `name` at `ip` would admit `key`, as [`bedrock_gateway::Gateway::check`] decides: fresh,
 /// and the key's record in its own `auth` copy admits it. A Gateway that does not answer admits nothing.
 async fn admits(disks: &Disks, name: &str, ip: &str, key: &str) -> bool {
-    let request = hyper::Request::get("/metrics")
-        .header("host", "admin")
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let fresh =
-        bedrock_lib::http::send(&format!("{ip}:7001"), None, request, Duration::from_secs(5))
-            .await
-            .is_ok_and(|(_, body)| {
-                String::from_utf8_lossy(&body)
-                    .lines()
-                    .any(|line| line == "bedrock_gateway_fresh 1")
-            });
+    let fresh = harness::http_send(
+        &format!("{ip}:7001"),
+        "GET",
+        "/metrics",
+        None,
+        None,
+        Vec::new(),
+        Duration::from_secs(5),
+    )
+    .await
+    .is_ok_and(|(_, body)| {
+        String::from_utf8_lossy(&body)
+            .lines()
+            .any(|line| line == "bedrock_gateway_fresh 1")
+    });
     fresh && held(disks, name, key)
 }
 
@@ -913,7 +816,7 @@ fn run<F: Future<Output = Vec<String>> + 'static>(
     variable: &'static str,
     test: &'static str,
 ) -> Vec<String> {
-    std::thread::spawn(move || Runtime::with_seed_and_config(seed, madsim::Config::default()).block_on(Box::pin(scenario())))
+    std::thread::spawn(move || harness::run(seed, Box::pin(scenario())))
         .join()
         .unwrap_or_else(|failure| {
             eprintln!(

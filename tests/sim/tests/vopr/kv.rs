@@ -12,6 +12,8 @@ use super::*;
 
 use bedrock_compute::actors::host::IDLE;
 use bedrock_lib::kv::{Lifecycle, Record};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
 use serde_json::{Value as Json, json};
 
 pub const TENANT: &str = "vopr";

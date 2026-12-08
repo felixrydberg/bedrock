@@ -23,11 +23,12 @@ use bedrock_lib::storage::sim::Fingerprint;
 use bedrock_lib::volume::volume_client::VolumeClient;
 use bedrock_lib::volume::volume_server::VolumeServer;
 use bedrock_lib::volume::{self as pb, Refusal};
+use bedrock_sim::harness;
 use bedrock_volume::repair::{self, Peers, Repair, Source};
 use bedrock_volume::serve::{LEASE, Service};
 use bedrock_volume::store::Store;
 use madsim::rand::{Rng, thread_rng};
-use madsim::runtime::{Handle, NodeHandle, Runtime};
+use madsim::runtime::{Handle, NodeHandle};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 use tonic::Status;
@@ -453,7 +454,7 @@ fn run_as<F: Future<Output = u64> + Send + 'static>(
     scenario: fn(Cluster) -> F,
 ) -> u64 {
     std::thread::spawn(move || {
-        Runtime::with_seed_and_config(seed, madsim::Config::default()).block_on(async move {
+        harness::run(seed, async move {
             let cluster = Cluster::new();
             let holder = Handle::current()
                 .create_node()

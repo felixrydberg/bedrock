@@ -21,152 +21,58 @@ use bedrock_lib::client::Client;
 use bedrock_lib::health::protection;
 use bedrock_lib::health::storage::StorageHealth;
 use bedrock_lib::membership::View;
-use bedrock_lib::node::{
-    ApiConfig, Budget, Location, MembershipSettings, NodeConfig, RelayConfig, Role, ServiceConfig,
-    Tier,
-};
 use bedrock_lib::placement::{self, Directory, State};
 use bedrock_lib::reconciliation::drain::{self, Drain, Scope};
 use bedrock_lib::relays::client::Session;
 use bedrock_lib::replication::pb;
-use bedrock_lib::s3::S3Config;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::namespace::NamespaceFactory;
 use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
 use bedrock_lib::transport::Peers;
-use http_body_util::Full;
+use bedrock_sim::harness;
 use hyper::body::Bytes;
-use madsim::runtime::{Handle, NodeHandle, Runtime};
+use madsim::runtime::{Handle, NodeHandle};
 use madsim::task::NodeId;
 use tokio::time::sleep;
 
 const API: &str = "10.0.6.1";
+const S3: &str = "http://10.0.6.99:9000";
 const RELAYS: [&str; 3] = ["10.0.6.11", "10.0.6.12", "10.0.6.13"];
 const HOLDERS: [&str; 4] = ["10.0.6.21", "10.0.6.22", "10.0.6.23", "10.0.6.24"];
 /// The holder that joins after the kill (#91 / B-43).
 const JOINER: &str = "10.0.6.25";
 const TOKEN: &str = "simulation-writer-token";
 const CELL: &str = "eu-1a";
+const GRACE: Duration = Duration::from_secs(20);
 const ARTIFACTS: usize = 8;
-
-fn node(name: &str, ip: &str) -> NodeConfig {
-    NodeConfig {
-        node_id: name.into(),
-        location: Location {
-            region: "eu".into(),
-            dc: "eu-1".into(),
-            cell: CELL.into(),
-            failure_domain: String::new(),
-        },
-        listen: format!("{ip}:7000").parse().unwrap(),
-        advertise: None,
-        admin_listen: format!("{ip}:7001").parse().unwrap(),
-        data_dir: format!("/data/{name}").into(),
-        budget: Budget::default(),
-        tls: None,
-    }
-}
-
-fn api() -> ApiConfig {
-    ApiConfig {
-        node: node("api", API),
-        write_listen: format!("{API}:7002").parse().unwrap(),
-        write_token: TOKEN.into(),
-        retention: Default::default(),
-        bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
-        raft: Default::default(),
-        s3: S3Config {
-            endpoint: "http://10.0.6.99:9000".into(),
-            bucket: "bedrock".into(),
-            region: "us-east-1".into(),
-            access_key_id: "sim".into(),
-            secret_access_key: "sim".into(),
-            max_attempts: 3,
-            attempt_timeout_ms: 30_000,
-        },
-    }
-}
-
-fn relay(ip: &str) -> RelayConfig {
-    RelayConfig {
-        node: node(ip, ip),
-        tier: Tier::Cell,
-        upstreams: vec![format!("{API}:7000")],
-        replay_peers: RELAYS
-            .iter()
-            .filter(|peer| **peer != ip)
-            .map(|peer| format!("{peer}:7000"))
-            .collect(),
-        replay: Default::default(),
-        // `cdn` places two owners per range by default.
-        membership: Some(MembershipSettings {
-            voter_ids: RELAYS
-                .iter()
-                .map(|peer| (format!("{peer}:7000"), (*peer).into()))
-                .collect(),
-            bootstrap: true,
-            grace_ms: 20_000,
-            replicas: Default::default(),
-            max_moving: Default::default(),
-        }),
-        write_token: Some(TOKEN.into()),
-    }
-}
-
-fn holder(name: &str, ip: &str) -> ServiceConfig {
-    ServiceConfig {
-        node: node(name, ip),
-        roles: vec![Role::L2],
-        datasets: vec!["cdn".into()],
-        relays: RELAYS.iter().map(|ip| format!("{ip}:7000")).collect(),
-        api: vec![format!("{API}:7002")],
-        s3_endpoint: "http://10.0.6.99:9000".into(),
-    }
-}
-
-fn spawn<F>(name: &str, ip: &str, start: impl Fn() -> F + Send + Sync + 'static) -> NodeHandle
-where
-    F: Future<Output = Result<(), bedrock_lib::node::ConfigError>> + 'static,
-{
-    Handle::current()
-        .create_node()
-        .name(name)
-        .ip(ip.parse().unwrap())
-        .init(move || {
-            let run = start();
-            async move { run.await.unwrap() }
-        })
-        .build()
-}
 
 /// One ref key written through the API, retried with the same idempotency key until it commits.
 async fn retain(sha256: &Hash) {
     let key = String::from_utf8(ref_key(sha256, "d1").unwrap()).unwrap();
-    let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(60);
-    loop {
-        let request = hyper::Request::put(format!("/v1/cdn/deployments/{key}"))
-            .header("host", "api")
-            .header("authorization", format!("Bearer {TOKEN}"))
-            .header("idempotency-key", format!("cdn-holders-{key}"))
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-        let sent = bedrock_lib::http::send(
-            &format!("{API}:7002"),
-            None,
-            request,
-            Duration::from_secs(5),
-        )
-        .await;
-        if sent.is_ok_and(|(status, _)| status.is_success()) {
-            return;
-        }
-        assert!(
-            bedrock_lib::monotonic_now() < deadline,
-            "retain {key} within 60 s"
-        );
-        sleep(Duration::from_millis(200)).await;
-    }
+    let path = format!("/v1/cdn/deployments/{key}");
+    let idempotency = format!("cdn-holders-{key}");
+    harness::until_some(
+        &format!("retain {key}"),
+        Duration::from_secs(60),
+        Duration::from_millis(200),
+        || async {
+            harness::http_send(
+                &format!("{API}:7002"),
+                "PUT",
+                &path,
+                Some(TOKEN),
+                Some(&idempotency),
+                Vec::new(),
+                Duration::from_secs(5),
+            )
+            .await
+            .ok()
+            .filter(|(status, _)| (200..300).contains(status))
+            .map(|_| ())
+        },
+    )
+    .await;
 }
 
 /// The CDN node at `ip`; simulation runs without TLS, so its identity is not checked.
@@ -196,9 +102,13 @@ async fn scenario() -> Vec<String> {
         rpc: Box::new(|_| Box::pin(async { Ok(None) })),
     });
     let handle = Handle::current();
-    spawn("api", API, || bedrock_api::run(api()));
+    harness::spawn("api", API, || {
+        bedrock_api::run(harness::api(API, TOKEN, S3))
+    });
     for ip in RELAYS {
-        spawn(ip, ip, move || bedrock_relay::run(relay(ip)));
+        harness::spawn(ip, ip, move || {
+            bedrock_relay::run(harness::cell_relay(ip, CELL, &[API], &RELAYS, TOKEN, GRACE))
+        });
     }
     let mut nodes = BTreeMap::new();
     for (i, ip) in HOLDERS.iter().enumerate() {
@@ -215,10 +125,9 @@ async fn scenario() -> Vec<String> {
 }
 
 fn start_holder(n: usize, ip: &'static str) -> NodeHandle {
-    let config = holder(&format!("cdn-{n}"), ip);
-    spawn(&config.node.node_id.clone(), ip, move || {
-        bedrock_cdn::run(config.clone())
-    })
+    let name = format!("cdn-{n}");
+    let config = harness::service(&name, ip, CELL, &RELAYS, API, &["cdn"]);
+    harness::spawn(&name, ip, move || bedrock_cdn::run(config.clone()))
 }
 
 async fn check(handle: Handle, nodes: BTreeMap<String, NodeId>) -> Vec<String> {
@@ -229,7 +138,7 @@ async fn check(handle: Handle, nodes: BTreeMap<String, NodeId>) -> Vec<String> {
     // The cell's placement as members see it, read without joining.
     let peers = Arc::new(Peers::new(&admin));
     let (view, target) = View::new("cdn", CELL);
-    let relays = RELAYS.iter().map(|ip| format!("{ip}:7000")).collect();
+    let relays = harness::addresses(&RELAYS, 7000);
     let session = Session::start(peers.clone(), relays, vec![target]).unwrap();
     let asker = Transfer::new(
         Arc::new(Artifacts::new(
@@ -469,7 +378,7 @@ async fn ready_becomes(client: &Client, hashes: &[Hash], want: bool, what: &str)
 async fn readiness(hashes: &[Hash], nodes: &BTreeMap<String, NodeId>, trace: &mut Vec<String>) {
     let started = bedrock_lib::monotonic_now();
     let admin = Admin::new();
-    let relays = RELAYS.iter().map(|ip| format!("{ip}:7000")).collect();
+    let relays = harness::addresses(&RELAYS, 7000);
     let client = Client::new(&admin, Arc::new(Peers::new(&admin)), relays, String::new());
     ready_becomes(&client, hashes, true, "the published set is ready").await;
     trace.push(format!("{} ready", started.elapsed().as_millis()));
@@ -503,9 +412,7 @@ async fn readiness(hashes: &[Hash], nodes: &BTreeMap<String, NodeId>, trace: &mu
 
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run(seed: u64) -> Vec<String> {
-    std::thread::spawn(move || {
-        Runtime::with_seed_and_config(seed, madsim::Config::default()).block_on(scenario())
-    })
+    std::thread::spawn(move || harness::run(seed, scenario()))
     .join()
     .unwrap_or_else(|failure| {
         eprintln!(

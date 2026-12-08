@@ -19,7 +19,8 @@ use bedrock_lib::replication::Operation;
 use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::memory::MemoryEngine;
 use bedrock_lib::transport::Peers;
-use madsim::runtime::{Handle, Runtime};
+use bedrock_sim::harness;
+use madsim::runtime::Handle;
 use tokio::time::{sleep, timeout};
 
 const PRIMARY: &str = "10.0.0.1:7000";
@@ -122,5 +123,5 @@ async fn scenario() {
 
 #[test]
 fn one_way_idle_partition_expires_source_and_resumes_at_backup() {
-    Runtime::with_seed_and_config(1, madsim::Config::default()).block_on(scenario());
+    harness::run(1, scenario());
 }

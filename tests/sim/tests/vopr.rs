@@ -36,15 +36,14 @@ use bedrock_lib::admin::Admin;
 use bedrock_lib::health::storage::listed;
 use bedrock_lib::membership::{self, View};
 use bedrock_lib::node::{
-    ApiConfig, Budget, ConfigError, Location, MembershipSettings, NodeConfig, RelayConfig,
-    ReplaySettings, Role, ServiceConfig, Tier,
+    ApiConfig, ConfigError, MembershipSettings, NodeConfig, RelayConfig, ReplaySettings,
+    ServiceConfig, Tier,
 };
 use bedrock_lib::placement::{Directory, Owner, State, hash_of};
 use bedrock_lib::relays::client::{Selection, Session, Target, applied_at, applied_ranges};
 use bedrock_lib::relays::ranges::overlaps;
 use bedrock_lib::replication::materialized::Retention;
 use bedrock_lib::replication::pb;
-use bedrock_lib::s3::S3Config;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::namespace::NamespaceFactory;
 use bedrock_lib::storage::sim::{
@@ -53,14 +52,13 @@ use bedrock_lib::storage::sim::{
 };
 use bedrock_lib::storage::{KeyRange, Snapshot, StorageEngine, l2_parts, l2_span};
 use bedrock_lib::transport::Peers;
+use bedrock_sim::harness;
 use bedrock_sim::history::{
     Change, History, Key, OwnerState, Placement, Range, Stream, Value, Violation, check_coverage,
     check_handoff_by, check_held, check_routing, within,
 };
 use bedrock_sim::rpc;
-use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
-use hyper_util::rt::TokioIo;
 use madsim::rand::{Rng, thread_rng};
 use madsim::runtime::{Handle, NodeHandle, Runtime};
 use madsim::task::NodeId;
@@ -1025,52 +1023,29 @@ fn data_dir(name: &str) -> PathBuf {
 }
 
 fn node(name: &str, ip: &str) -> NodeConfig {
-    NodeConfig {
-        node_id: name.into(),
-        location: Location {
-            region: "eu".into(),
-            dc: DC.into(),
-            cell: CELL.into(),
-            failure_domain: String::new(),
-        },
-        listen: format!("{ip}:7000").parse().unwrap(),
-        advertise: None,
-        admin_listen: format!("{ip}:7001").parse().unwrap(),
-        data_dir: data_dir(name),
-        budget: Budget::default(),
-        tls: None,
-    }
+    let mut cfg = harness::node(name, ip, CELL);
+    cfg.location.dc = DC.into();
+    cfg.data_dir = data_dir(name);
+    cfg
 }
 
 fn api(name: &str, ip: &str) -> ApiConfig {
-    ApiConfig {
-        node: node(name, ip),
-        write_listen: format!("{ip}:7002").parse().unwrap(),
-        write_token: TOKEN.into(),
-        bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
-        // A run writes a few thousand entries: the default cutoff would never truncate, so the log would replay every
-        // namespace flush and a lost one would go unseen (#77 / B-58).
-        raft: bedrock_lib::node::RaftConfig {
-            settings: bedrock_lib::replication::writer::Settings {
-                truncate_entries: 64,
-                ..Default::default()
-            },
+    let mut cfg = harness::api(ip, TOKEN, "http://10.0.5.99:9000");
+    cfg.node = node(name, ip);
+    // A run writes a few thousand entries: the default cutoff would never truncate, so the log would replay every
+    // namespace flush and a lost one would go unseen (#77 / B-58).
+    cfg.raft = bedrock_lib::node::RaftConfig {
+        settings: bedrock_lib::replication::writer::Settings {
+            truncate_entries: 64,
             ..Default::default()
         },
-        retention: Retention {
-            event_retention_ms: EVENT_RETENTION_MS,
-            retry_retention_ms: RETRY_RETENTION_MS,
-        },
-        s3: S3Config {
-            endpoint: "http://10.0.5.99:9000".into(),
-            bucket: "bedrock".into(),
-            region: "us-east-1".into(),
-            access_key_id: "sim".into(),
-            secret_access_key: "sim".into(),
-            max_attempts: 3,
-            attempt_timeout_ms: 30_000,
-        },
-    }
+        ..Default::default()
+    };
+    cfg.retention = Retention {
+        event_retention_ms: EVENT_RETENTION_MS,
+        retry_retention_ms: RETRY_RETENTION_MS,
+    };
+    cfg
 }
 
 fn relay(name: &str, ip: &str, replay_max_bytes: Option<u64>) -> RelayConfig {
@@ -1124,18 +1099,14 @@ fn region_relay(name: &str, ip: &str, replay_max_bytes: Option<u64>) -> RelayCon
 }
 
 fn relay_addresses() -> Vec<String> {
-    RELAYS.iter().map(|ip| format!("{ip}:7000")).collect()
+    harness::addresses(&RELAYS, 7000)
 }
 
 fn service(name: &str, ip: &str, datasets: &[&str]) -> ServiceConfig {
-    ServiceConfig {
-        node: node(name, ip),
-        roles: vec![Role::L2],
-        datasets: datasets.iter().map(|d| (*d).to_owned()).collect(),
-        relays: relay_addresses(),
-        api: vec![format!("{API}:7002")],
-        s3_endpoint: "http://10.0.5.99:9000".into(),
-    }
+    let mut cfg = harness::service(name, ip, CELL, &RELAYS, API, datasets);
+    cfg.node.location.dc = DC.into();
+    cfg.node.data_dir = data_dir(name);
+    cfg
 }
 
 /// A process the fault drivers may hit.
@@ -1350,54 +1321,44 @@ fn start_observer(run: &Arc<Run>) {
 /// One write through `address`, returning its sequence: a PUT or DELETE for one change, a bulk for more. `None` means
 /// the outcome is unknown.
 async fn submit(address: &str, stream: &Stream, id: &str, changes: &[Change]) -> Option<u64> {
-    let attempt = async {
-        let tcp = tokio::net::TcpStream::connect(address).await.ok()?;
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
-            .await
-            .ok()?;
-        tokio::spawn(connection);
-        let (dataset, namespace) = stream;
-        let (method, uri, body) = match changes {
-            [(key, value)] => (
-                if value.is_some() { "PUT" } else { "DELETE" },
-                format!(
-                    "/v1/{dataset}/{namespace}/{}",
-                    std::str::from_utf8(key).unwrap()
-                ),
-                value.clone().unwrap_or_default(),
+    let (dataset, namespace) = stream;
+    let (method, uri, body) = match changes {
+        [(key, value)] => (
+            if value.is_some() { "PUT" } else { "DELETE" },
+            format!(
+                "/v1/{dataset}/{namespace}/{}",
+                std::str::from_utf8(key).unwrap()
             ),
-            _ => {
-                let changes = changes.iter().cloned();
-                let changes = changes
-                    .map(|(key, value)| pb::Change { key, value })
-                    .collect();
-                let body = pb::Bulk { changes }.encode_to_vec();
-                ("POST", format!("/v1/{dataset}/{namespace}"), body)
-            }
-        };
-        let request = hyper::Request::builder()
-            .method(method)
-            .uri(uri)
-            .header("host", "api")
-            .header("authorization", format!("Bearer {TOKEN}"))
-            .header("idempotency-key", id)
-            .body(Full::new(Bytes::from(body)))
-            .unwrap();
-        let response = sender.send_request(request).await.ok()?;
-        let status = response.status();
-        let body = response.into_body().collect().await.ok()?.to_bytes();
-        assert_ne!(status.as_u16(), 400, "the workload sent an invalid write");
-        status.is_success().then(|| {
-            std::str::from_utf8(&body)
-                .unwrap()
-                .parse()
-                .expect("the response body is the sequence")
-        })
+            value.clone().unwrap_or_default(),
+        ),
+        _ => {
+            let changes = changes
+                .iter()
+                .cloned()
+                .map(|(key, value)| pb::Change { key, value })
+                .collect();
+            let body = pb::Bulk { changes }.encode_to_vec();
+            ("POST", format!("/v1/{dataset}/{namespace}"), body)
+        }
     };
-    tokio::time::timeout(Duration::from_secs(5), attempt)
-        .await
-        .ok()
-        .flatten()
+    let (status, body) = harness::http_send(
+        address,
+        method,
+        &uri,
+        Some(TOKEN),
+        Some(id),
+        body,
+        Duration::from_secs(5),
+    )
+    .await
+    .ok()?;
+    assert_ne!(status, 400, "the workload sent an invalid write");
+    (200..300).contains(&status).then(|| {
+        std::str::from_utf8(&body)
+            .unwrap()
+            .parse()
+            .expect("the response body is the sequence")
+    })
 }
 
 /// Writes until told to stop. A write with an unknown outcome is retried with the same idempotency key until it is
@@ -2043,27 +2004,19 @@ async fn restart_exited(run: &Run, processes: &[Process]) {
 
 /// Whether the process's admin endpoint answers ready.
 async fn ready(ip: &str) -> bool {
-    let attempt = async {
-        let tcp = tokio::net::TcpStream::connect(format!("{ip}:7001"))
-            .await
-            .ok()?;
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
-            .await
-            .ok()?;
-        tokio::spawn(connection);
-        let request = hyper::Request::builder()
-            .uri("/ready")
-            .header("host", "admin")
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-        let response = sender.send_request(request).await.ok()?;
-        Some(response.status().is_success())
-    };
-    tokio::time::timeout(Duration::from_secs(2), attempt)
-        .await
-        .ok()
-        .flatten()
-        == Some(true)
+    matches!(
+        harness::http_send(
+            &format!("{ip}:7001"),
+            "GET",
+            "/ready",
+            None,
+            None,
+            Bytes::new(),
+            Duration::from_secs(2),
+        )
+        .await,
+        Ok((200..300, _))
+    )
 }
 
 /// Why the cluster has not converged, naming the invariant it would break if this lasts past the bound.

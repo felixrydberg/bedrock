@@ -33,21 +33,16 @@ use bedrock_lib::admin::Admin;
 use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::{COMPUTE, GATEWAY as GATEWAY_SERVICE, VOLUME};
 use bedrock_lib::kv;
-use bedrock_lib::node::{
-    ApiConfig, Budget, Location, MembershipSettings, NodeConfig, RelayConfig, Role, ServiceConfig,
-    Tier,
-};
+use bedrock_lib::node::{ApiConfig, NodeConfig, RelayConfig, ServiceConfig};
 use bedrock_lib::replication::pb as rpb;
-use bedrock_lib::s3::S3Config;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::namespace::NamespaceFactory;
 use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
 use bedrock_lib::transport::Peers;
 use bedrock_lib::volume as pb;
+use bedrock_sim::harness;
 use bedrock_volume::VolumeConfig;
-use http_body_util::Full;
-use hyper::body::Bytes;
 use madsim::runtime::{Handle, NodeHandle, Runtime};
 use prost::Message;
 use tokio::time::sleep;
@@ -71,93 +66,30 @@ const COMPUTES: [&str; 2] = ["10.0.9.51", "10.0.9.52"];
 const AVAILABLE: Duration = Duration::from_secs(15);
 
 fn node(name: &str, ip: &str) -> NodeConfig {
-    NodeConfig {
-        node_id: name.into(),
-        location: Location {
-            region: "eu".into(),
-            dc: DC.into(),
-            cell: CELL.into(),
-            failure_domain: String::new(),
-        },
-        listen: format!("{ip}:7000").parse().unwrap(),
-        advertise: None,
-        admin_listen: format!("{ip}:7001").parse().unwrap(),
-        data_dir: format!("/data/{name}").into(),
-        budget: Budget::default(),
-        tls: None,
-    }
+    harness::node(name, ip, CELL)
 }
 
 fn addresses(ips: &[&str]) -> Vec<String> {
-    ips.iter().map(|ip| format!("{ip}:7000")).collect()
+    harness::addresses(ips, 7000)
 }
 
 fn api() -> ApiConfig {
-    ApiConfig {
-        node: node("api", API),
-        write_listen: format!("{API}:7002").parse().unwrap(),
-        write_token: TOKEN.into(),
-        retention: Default::default(),
-        bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
-        raft: Default::default(),
-        s3: S3Config {
-            endpoint: "http://10.0.9.99:9000".into(),
-            bucket: "bedrock".into(),
-            region: "us-east-1".into(),
-            access_key_id: "sim".into(),
-            secret_access_key: "sim".into(),
-            max_attempts: 3,
-            attempt_timeout_ms: 30_000,
-        },
-    }
+    harness::api(API, TOKEN, "http://10.0.9.99:9000")
 }
 
 fn relay(ip: &str) -> RelayConfig {
-    RelayConfig {
-        node: node(ip, ip),
-        tier: Tier::Cell,
-        upstreams: addresses(&[API]),
-        replay_peers: addresses(&RELAYS.into_iter().filter(|p| *p != ip).collect::<Vec<_>>()),
-        replay: Default::default(),
-        membership: Some(MembershipSettings {
-            voter_ids: RELAYS
-                .iter()
-                .map(|peer| (format!("{peer}:7000"), (*peer).into()))
-                .collect(),
-            bootstrap: true,
-            grace_ms: 20_000,
-            replicas: Default::default(),
-            max_moving: Default::default(),
-        }),
-        write_token: Some(TOKEN.into()),
-    }
+    harness::cell_relay(ip, CELL, &[API], &RELAYS, TOKEN, Duration::from_secs(20))
 }
 
 fn service(name: &str, ip: &str, datasets: &[&str]) -> ServiceConfig {
-    ServiceConfig {
-        node: node(name, ip),
-        roles: vec![Role::L2],
-        datasets: datasets.iter().map(|d| (*d).into()).collect(),
-        relays: addresses(&RELAYS),
-        api: vec![format!("{API}:7002")],
-        s3_endpoint: "http://10.0.9.99:9000".into(),
-    }
+    harness::service(name, ip, CELL, &RELAYS, API, datasets)
 }
 
 fn spawn<F>(name: &str, ip: &str, start: impl Fn() -> F + Send + Sync + 'static) -> NodeHandle
 where
     F: Future<Output = Result<(), bedrock_lib::node::ConfigError>> + 'static,
 {
-    Handle::current()
-        .create_node()
-        .name(name)
-        .ip(ip.parse().unwrap())
-        .init(move || {
-            // Boxed: the binaries' `run` futures are too large for a debug build's stack.
-            let run = Box::pin(start());
-            async move { run.await.unwrap() }
-        })
-        .build()
+    harness::spawn(name, ip, start)
 }
 
 /// A test D1 handler: each event commits the counter plus one and answers "{host}#{instance} {counter}", where `instance`
@@ -222,21 +154,18 @@ fn compute(ip: &'static str, multicell: bool) -> NodeHandle {
 /// Writes `value` at `key` of `quicksilver/infrastructure`, returning the committed revision.
 async fn put(key: &[u8], value: Vec<u8>) -> Option<u64> {
     let key = std::str::from_utf8(key).unwrap();
-    let request = hyper::Request::put(format!("/v1/quicksilver/infrastructure/{key}"))
-        .header("host", "api")
-        .header("authorization", format!("Bearer {TOKEN}"))
-        .header("idempotency-key", key)
-        .body(Full::new(Bytes::from(value)))
-        .unwrap();
-    match bedrock_lib::http::send(
+    match harness::http_send(
         &format!("{API}:7002"),
-        None,
-        request,
+        "PUT",
+        &format!("/v1/quicksilver/infrastructure/{key}"),
+        Some(TOKEN),
+        Some(key),
+        value,
         Duration::from_secs(30),
     )
     .await
     {
-        Ok((status, body)) if status.is_success() => {
+        Ok((status, body)) if (200..300).contains(&status) => {
             std::str::from_utf8(&body).ok()?.trim().parse().ok()
         }
         _ => None,
@@ -266,14 +195,17 @@ async fn compute_members() -> Option<Vec<String>> {
 
 /// The host at `ip`'s (wakes, awake actors it dropped because its lease lapsed or its storage failed).
 async fn wakes_and_expiries(ip: &str) -> (u64, u64) {
-    let request = hyper::Request::get("/metrics")
-        .header("host", "admin")
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let (_, body) =
-        bedrock_lib::http::send(&format!("{ip}:7001"), None, request, Duration::from_secs(5))
-            .await
-            .unwrap();
+    let (_, body) = harness::http_send(
+        &format!("{ip}:7001"),
+        "GET",
+        "/metrics",
+        None,
+        None,
+        Vec::new(),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
     let body = String::from_utf8(body.to_vec()).unwrap();
     let sum = |series: &str| {
         body.lines()
@@ -292,17 +224,7 @@ async fn until<T, F: Future<Output = Option<T>>>(
     within: Duration,
     attempt: impl Fn() -> F,
 ) -> T {
-    let deadline = bedrock_lib::monotonic_now() + within;
-    loop {
-        if let Some(done) = attempt().await {
-            return done;
-        }
-        assert!(
-            bedrock_lib::monotonic_now() < deadline,
-            "{what} within {within:?}"
-        );
-        sleep(Duration::from_millis(500)).await;
-    }
+    harness::until_some(what, within, Duration::from_millis(500), attempt).await
 }
 
 fn topology() -> Topology {
@@ -490,7 +412,6 @@ async fn scenario(multicell: bool) -> Vec<String> {
         title: kv_namespace.clone(),
         home_region: "eu".into(),
         storage: format!("kv/{kv_namespace}"),
-        storage_format: 1,
         cache_ttl_seconds: 60,
         state: kv::Lifecycle::Active as i32,
         created_at: 1,
