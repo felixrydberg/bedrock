@@ -1032,6 +1032,7 @@ fn api(name: &str, ip: &str) -> ApiConfig {
         write_listen: format!("{ip}:7002").parse().unwrap(),
         write_token: TOKEN.into(),
         bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
+        raft: Default::default(),
         retention: Retention {
             event_retention_ms: EVENT_RETENTION_MS,
             retry_retention_ms: RETRY_RETENTION_MS,
@@ -1108,7 +1109,7 @@ fn service(name: &str, ip: &str, datasets: &[&str]) -> ServiceConfig {
         roles: vec![Role::L2],
         datasets: datasets.iter().map(|d| (*d).to_owned()).collect(),
         relays: relay_addresses(),
-        api: format!("{API}:7002"),
+        api: vec![format!("{API}:7002")],
         s3_endpoint: "http://10.0.5.99:9000".into(),
     }
 }
@@ -1682,15 +1683,15 @@ fn volumes_unsettled(run: &Run, processes: &[Process], targets: &[&Process]) -> 
                     .any(|(_, spans)| !spans.is_empty());
                 marked
                     || engine
-                    .frozen()
-                    .scan(&KeyRange::prefix(*b"s/"))
-                    .unwrap()
-                    .filter_map(Result::ok)
-                    .filter(|(key, _)| key.ends_with(b"\0claim"))
-                    .filter_map(|(_, value)| {
-                        bedrock_lib::volume::ClaimRecord::decode(value.as_slice()).ok()
-                    })
-                    .any(|c| c.repaired && c.deleted.is_none() && c.moved.is_none())
+                        .frozen()
+                        .scan(&KeyRange::prefix(*b"s/"))
+                        .unwrap()
+                        .filter_map(Result::ok)
+                        .filter(|(key, _)| key.ends_with(b"\0claim"))
+                        .filter_map(|(_, value)| {
+                            bedrock_lib::volume::ClaimRecord::decode(value.as_slice()).ok()
+                        })
+                        .any(|c| c.repaired && c.deleted.is_none() && c.moved.is_none())
             })
         })
 }

@@ -1,4 +1,5 @@
-//! `bedrock-gateway` (#89 / B-57 part 1, §4 decision 15): routing between cells on an internal mTLS listener.
+//! `bedrock-gateway` (#89 / B-57 and #140 / B-57b, §4 decision 15): routing between cells on an internal mTLS listener,
+//! and the public entry point on a listener of its own.
 //!
 //! The Gateway subscribes to a relay like any other process, and its role follows the tier in that relay's `Welcome`:
 //! - **Cell tier:** a member of its cell (`gateway.{cell}`). It serves forwarded reads for its own cell only, from the
@@ -7,8 +8,21 @@
 //!   resolves the cell's Gateways with `Relay.Routes("gateway")` at that cell's relays and forwards to one of them.
 //!
 //! Reads inside a cell never pass a Gateway: the shared client reads holders directly, and sends a read of another
-//! cell to the target DC's or region's Gateways ([`bedrock_lib::client::Client::get_in`]). The public listener and API
-//! keys are B-57 part 2.
+//! cell to the target DC's or region's Gateways ([`bedrock_lib::client::Client::get_in`]).
+//!
+//! The public listener (`public_listen`, plain HTTP) has its own connection limit, so a public flood cannot starve the
+//! internal listener. Public deployment traffic needs no API key; until B-51 serves assets and forwards to Workers
+//! (decision 17), every path answers 404.
+//!
+//! **Freshness.** A cell Gateway follows `auth/keys` and asks its relays every 5 seconds how current the writer's head
+//! is ([`bedrock_lib::relays::fresh`], `docs/spec/freshness.tla`). Without a proof younger than 30 seconds whose head
+//! it has applied, it reports itself not fresh (`gateway_fresh` 0), and [`Gateway::fresh`] fails closed for callers that
+//! need it, such as [`Gateway::check`].
+//!
+//! **API keys** (#90 / B-42). The cell Gateway keeps `auth/keys` in local durable storage (`data_dir/auth`) and is not
+//! ready until it has caught up. [`Gateway::check`] rejects a malformed key without a lookup, fails closed while not
+//! fresh, and evaluates the key's record ([`bedrock_lib::auth`]) locally: status, expiry, allowed addresses and
+//! permission. A restart keeps the copy but not the proof, so a restarted Gateway rejects keys until a new proof arrives.
 //!
 //! Actor requests (`Actors.Invoke`, #116 / S-08) are routed by [`actors::Router`] at the cell Gateway they enter and
 //! forwarded through the upper tiers like reads.
@@ -17,23 +31,50 @@ pub mod actors;
 pub mod cells;
 pub mod sockets;
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bedrock_lib::client::{CELL_HEADER, Client, Location, target_of, targeted};
-use bedrock_lib::datasets::capabilities::{COMPUTE, GATEWAY, SERVICES};
+use bedrock_lib::datasets::capabilities::{AUTH, CDN, COMPUTE, GATEWAY, SERVICES};
+use bedrock_lib::datasets::{CachePolicy, Dataset, Policy, ReplicationPolicy};
 use bedrock_lib::membership;
-use bedrock_lib::node::{self, ConfigError, NodeConfig};
+use bedrock_lib::node::{self, Budget, ConfigError, NodeConfig};
 use bedrock_lib::replication::pb;
+use bedrock_lib::storage::StorageEngine;
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
 
 /// Requests the internal listener serves at once by default.
 pub const INTERNAL_LIMIT: usize = 1024;
+/// Connections the public listener holds open at once by default.
+pub const PUBLIC_LIMIT: usize = 4096;
+/// How long a public connection may stay open, so idle ones cannot hold the listener's limit.
+pub const PUBLIC_LIFETIME: Duration = Duration::from_secs(60);
+/// The namespace a cell Gateway proves fresh: the API keys it checks (decision 15).
+pub const KEYS: &str = "keys";
+/// `auth`, complete in every cell Gateway and never evicted: a revocation must not wait for a TTL (decision 15).
+pub const DATASET: Dataset = Dataset {
+    name: AUTH,
+    defaults: Policy {
+        replication: ReplicationPolicy::FullReplica,
+        cache: CachePolicy {
+            l1_recent_window_seconds: 0,
+            l2_eviction: false,
+            pinned_prefixes: Vec::new(),
+        },
+        budget: Budget {
+            cpus: None,
+            memory_mb: None,
+            disk_mb: None,
+        },
+    },
+};
 const RETRY: Duration = Duration::from_secs(1);
 const WELCOME: Duration = Duration::from_secs(5);
 
@@ -45,9 +86,15 @@ pub struct GatewayConfig {
     /// Relays of this Gateway's tier, tried in order: cell relays for a cell Gateway, DC or region relays above.
     pub relays: Vec<String>,
     /// Requests the internal listener serves at once; more are refused with `RESOURCE_EXHAUSTED`. Its own limit, so the
-    /// public listener (part 2) cannot starve internal reads.
+    /// public listener cannot starve internal reads.
     #[serde(default = "internal_limit")]
     pub internal_limit: usize,
+    /// The public listener, plain HTTP.
+    pub public_listen: SocketAddr,
+    /// Connections the public listener holds open at once; more are closed on accept. Each closes after
+    /// [`PUBLIC_LIFETIME`].
+    #[serde(default = "public_limit")]
+    pub public_limit: usize,
     /// Actor locations a cell Gateway caches.
     #[serde(default = "actor_cache")]
     pub actor_cache: usize,
@@ -58,6 +105,10 @@ pub struct GatewayConfig {
 
 fn internal_limit() -> usize {
     INTERNAL_LIMIT
+}
+
+fn public_limit() -> usize {
+    PUBLIC_LIMIT
 }
 
 fn actor_cache() -> usize {
@@ -105,6 +156,8 @@ pub struct Gateway {
     /// A cell Gateway's actor routing.
     router: Option<Arc<actors::Router>>,
     sockets: Option<Arc<sockets::Sockets>>,
+    /// A cell Gateway's proofs of `auth/keys`, and its copy.
+    keys: Option<(bedrock_lib::relays::client::Proven, Arc<dyn StorageEngine>)>,
 }
 
 impl Gateway {
@@ -127,7 +180,58 @@ impl Gateway {
             requests,
             router: None,
             sockets: None,
+            keys: None,
         }
+    }
+
+    /// Checks keys against `keys`, the copy of `auth/keys` the relay session follows, while `proven` shows it current.
+    pub fn with_keys(
+        mut self,
+        proven: bedrock_lib::relays::client::Proven,
+        keys: Arc<dyn StorageEngine>,
+    ) -> Self {
+        self.keys = Some((proven, keys));
+        self
+    }
+
+    /// Fails closed unless this is a cell Gateway whose `auth/keys` is proven current within 30 seconds (decision 15).
+    pub fn fresh(&self) -> Result<(), Status> {
+        if self.keys.as_ref().is_some_and(|(p, _)| p.fresh(AUTH, KEYS)) {
+            Ok(())
+        } else {
+            Err(Status::unavailable(
+                "gateway has no proof of currency from the last 30 seconds",
+            ))
+        }
+    }
+
+    /// Admits `key` for `permission` from `peer`, returning its record, whose tenant goes on with the request. A revoked
+    /// key is rejected once the revocation is applied, and every key once the copy has gone 30 seconds unproven.
+    pub fn check(
+        &self,
+        key: &str,
+        peer: IpAddr,
+        permission: &str,
+    ) -> Result<bedrock_lib::auth::ApiKey, Status> {
+        use bedrock_lib::auth::{self, Rejected};
+        if !auth::well_formed(key) {
+            return Err(Status::unauthenticated("malformed API key"));
+        }
+        self.fresh()?;
+        let (_, keys) = self.keys.as_ref().expect("fresh only with keys");
+        auth::check(&**keys, key, peer, permission, bedrock_lib::wall_ms()).map_err(|rejected| {
+            match rejected {
+                Rejected::Malformed | Rejected::Unknown | Rejected::Revoked | Rejected::Expired => {
+                    Status::unauthenticated("invalid API key")
+                }
+                Rejected::Address | Rejected::Permission => {
+                    Status::permission_denied("API key not allowed")
+                }
+                Rejected::Storage(error) => {
+                    Status::unavailable(format!("auth/keys unreadable: {error}"))
+                }
+            }
+        })
     }
 
     /// Routes actor requests that enter or reach this cell Gateway.
@@ -270,6 +374,36 @@ impl pb::reads_server::Reads for Gateway {
     }
 }
 
+/// A cell's readiness for a set of CDN artifacts (#93 / B-45), forwarded like a read.
+#[tonic::async_trait]
+impl bedrock_lib::cdn::pb::readiness_server::Readiness for Gateway {
+    async fn ready(
+        &self,
+        request: Request<bedrock_lib::cdn::pb::Hashes>,
+    ) -> Result<Response<bedrock_lib::cdn::pb::ReadyReply>, Status> {
+        use bedrock_lib::cdn::pb::readiness_client::ReadinessClient;
+        let client = self.client.clone();
+        self.serve(
+            request,
+            |service, r: bedrock_lib::cdn::pb::Hashes| async move {
+                if service != CDN {
+                    return Err(Status::invalid_argument("readiness requests are for cdn"));
+                }
+                let hashes = r
+                    .hashes
+                    .iter()
+                    .map(|h| <[u8; 32]>::try_from(&h[..]).map(bedrock_lib::cdn::Hash))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))?;
+                let ready = bedrock_lib::cdn::ready(&client, &hashes).await?;
+                Ok(bedrock_lib::cdn::pb::ReadyReply { ready })
+            },
+            |channel, request| async move { ReadinessClient::new(channel).ready(request).await },
+        )
+        .await
+    }
+}
+
 #[tonic::async_trait]
 impl bedrock_lib::volume::actors_server::Actors for Gateway {
     /// Without a target cell the request enters here and is routed; with one it was forwarded, and is delivered in that
@@ -374,6 +508,50 @@ pub async fn tier_of(client: &Client, relays: &[String]) -> Result<u32, Status> 
     Err(last)
 }
 
+/// `auth/keys`, followed into `engine`.
+fn keys(engine: Arc<dyn StorageEngine>) -> bedrock_lib::relays::client::Target {
+    bedrock_lib::relays::client::Target {
+        selection: bedrock_lib::relays::client::Selection {
+            dataset: AUTH.into(),
+            namespace: KEYS.into(),
+        },
+        engine,
+        prefix: Vec::new(),
+        span: None,
+    }
+}
+
+/// The cell Gateway's durable `auth/keys` copy in `data_dir/auth`; an instance too damaged to open starts empty and
+/// quarantined, so the Gateway is neither ready nor fresh until it has caught up again.
+fn auth_engine(node: &NodeConfig) -> Result<Arc<dyn StorageEngine>, ConfigError> {
+    bedrock_lib::datasets::open_engine(&node.data_dir, &DATASET)
+        .map_err(|e| ConfigError(format!("opening auth/keys: {e}")))
+}
+
+/// Runs `join` over the durable `auth/keys` copy. A copy too damaged to read is replaced by an empty one, which the
+/// session fills from the relays: the Gateway stays unready and fails closed until it has caught up, instead of exiting
+/// on every start. Any other error is returned.
+fn join_keys<S>(
+    keys: &dyn StorageEngine,
+    join: impl Fn() -> Result<S, Status>,
+) -> Result<S, ConfigError> {
+    let joined = match join() {
+        // The marker the relay session puts on local storage errors.
+        Err(status) if status.metadata().get("bedrock-local-error").is_some() => {
+            tracing::error!(%status, "auth/keys copy unreadable; replacing it to rebuild from the relays");
+            // `restore` replaces the whole instance, so a damaged file leaves with it.
+            let empty = bedrock_lib::storage::memory::MemoryEngine::new(AUTH);
+            empty
+                .snapshot()
+                .and_then(|snapshot| keys.restore(&*snapshot))
+                .map_err(|e| ConfigError(format!("replacing auth/keys: {e}")))?;
+            join()
+        }
+        joined => joined,
+    };
+    joined.map_err(|e| ConfigError(e.to_string()))
+}
+
 /// This Gateway as a member of its cell.
 fn member(node: &NodeConfig) -> pb::Member {
     pb::Member {
@@ -394,8 +572,15 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
     if config.relays.is_empty() {
         return Err(ConfigError("relays must not be empty".into()));
     }
-    if config.internal_limit == 0 {
-        return Err(ConfigError("internal_limit must be positive".into()));
+    if config.internal_limit == 0 || config.public_limit == 0 {
+        return Err(ConfigError(
+            "internal_limit and public_limit must be positive".into(),
+        ));
+    }
+    if config.public_listen == config.node.listen {
+        return Err(ConfigError(
+            "public_listen must differ from the internal listen".into(),
+        ));
     }
     config
         .sockets
@@ -425,19 +610,25 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
             },
         }
     };
-    let (role, session, members) = match tier {
+    let (role, session, members, keys_engine) = match tier {
         1 => {
+            let engine = auth_engine(&config.node)?;
             let cell = config.node.location.cell.clone();
-            let (members, target) = membership::View::new(GATEWAY, &cell);
-            let session = bedrock_lib::relays::client::Session::join(
-                peers.clone(),
-                config.relays.clone(),
-                vec![target],
-                member(&config.node),
-                Default::default(),
-            )
-            .map_err(|e| ConfigError(e.to_string()))?;
-            (Role::Cell(cell), Some(session), Some(members))
+            let (session, members) = join_keys(&*engine, || {
+                let (members, target) = membership::View::new(GATEWAY, &cell);
+                bedrock_lib::relays::client::Session::join(
+                    peers.clone(),
+                    config.relays.clone(),
+                    vec![target, keys(engine.clone())],
+                    member(&config.node),
+                    Default::default(),
+                )
+                .map(|session| (session, members))
+            })?;
+            session
+                .prove(AUTH, KEYS)
+                .map_err(|e| ConfigError(e.to_string()))?;
+            (Role::Cell(cell), Some(session), Some(members), Some(engine))
         }
         2 | 3 => (
             Role::Upper(cells::Cells::new(
@@ -445,6 +636,7 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
                 config.relays.clone(),
                 tier,
             )),
+            None,
             None,
             None,
         ),
@@ -473,9 +665,40 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
             .map_err(|e| ConfigError(e.to_string()))?,
         ));
     }
+    if let (Some(session), Some(engine)) = (&session, keys_engine) {
+        gateway = gateway.with_keys(session.proven(), engine);
+    }
     let gateway = Arc::new(gateway);
+    let fresh = Gauge::<i64>::default();
+    admin.register(
+        "gateway_fresh",
+        "1 while a cell Gateway holds auth/keys proven current within 30 seconds",
+        fresh.clone(),
+    );
+    let refused = Counter::default();
+    admin.register(
+        "gateway_public_refused",
+        "Public connections closed on accept at the public listener's limit",
+        refused.clone(),
+    );
+    let public = tokio::net::TcpListener::bind(config.public_listen)
+        .await
+        .map_err(|e| ConfigError(format!("public_listen {}: {e}", config.public_listen)))?;
+    let public = tokio::spawn(bedrock_lib::http::serve(
+        public,
+        axum::Router::new().fallback(|| async { axum::http::StatusCode::NOT_FOUND }),
+        None,
+        Some(bedrock_lib::http::Limit {
+            permits: Arc::new(Semaphore::new(config.public_limit)),
+            lifetime: PUBLIC_LIFETIME,
+            refused,
+        }),
+    ));
     let router = bedrock_lib::transport::server(tls.as_ref())
         .add_service(pb::reads_server::ReadsServer::from_arc(gateway.clone()))
+        .add_service(
+            bedrock_lib::cdn::pb::readiness_server::ReadinessServer::from_arc(gateway.clone()),
+        )
         .add_service(
             bedrock_lib::volume::actors_server::ActorsServer::from_arc(gateway.clone())
                 .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
@@ -488,12 +711,23 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
     }));
     let mut server = bedrock_lib::transport::serve(router, config.node.listen, tls);
     let mut readiness = tokio::time::interval(Duration::from_millis(100));
+    let mut was_fresh = false;
     let result = loop {
         tokio::select! {biased;
             () = &mut shutdown => break Ok(()),
             result = &mut server => break result.map_err(|e| ConfigError(format!("listen: {e}"))),
             _ = readiness.tick() => {
                 admin.set_ready(session.as_ref().is_none_or(|s| s.ready()));
+                let now = gateway.fresh().is_ok();
+                if now != was_fresh {
+                    was_fresh = now;
+                    if now {
+                        tracing::info!("auth/keys proven current");
+                    } else {
+                        tracing::warn!("no proof of currency for auth/keys within 30 s; failing closed");
+                    }
+                }
+                fresh.set(i64::from(now));
                 if let (Some(session), Some(members)) = (&session, &members)
                     && let Err(error) = members.refresh(session, &peers)
                 {
@@ -507,6 +741,11 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         session.drain().await;
     }
     server.close().await;
+    public.abort();
     tracing::info!("shutting down");
     result
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/lib.rs"]
+mod tests;

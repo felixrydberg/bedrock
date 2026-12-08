@@ -65,6 +65,9 @@ struct DurableNamespace {
     entries: Entries,
     // Identity is used only for equality, never message ordering or output.
     generation: Arc<()>,
+    /// Native checkpoints (#75 / B-09b): frozen copies of durable state, by ID.
+    checkpoints: BTreeMap<String, Arc<Entries>>,
+    next_checkpoint: u64,
 }
 
 /// Deterministic namespace storage with separate buffered and durable state (#11 / B-11). Opening a new writer or
@@ -248,11 +251,90 @@ impl NamespaceFactory for MemoryFactory {
         })))
     }
 
+    async fn open_checkpoint(
+        &self,
+        dataset: &str,
+        namespace: &str,
+        id: &str,
+    ) -> StorageResult<Arc<dyn NamespaceReader>> {
+        let instance = format!("{dataset}/{namespace}");
+        let entries = self
+            .state
+            .lock()
+            .map_err(|_| unavailable("namespace", "state lock poisoned"))?
+            .get(&(dataset.to_owned(), namespace.to_owned()))
+            .and_then(|durable| durable.checkpoints.get(id).cloned())
+            .ok_or_else(|| unavailable(&instance, "checkpoint is missing"))?;
+        Ok(Arc::new(CheckpointReader {
+            entries,
+            instance,
+            closed: AtomicBool::new(false),
+        }))
+    }
+
+    async fn delete_checkpoint(
+        &self,
+        dataset: &str,
+        namespace: &str,
+        id: &str,
+    ) -> StorageResult<()> {
+        if let Some(durable) = self
+            .state
+            .lock()
+            .map_err(|_| unavailable("namespace", "state lock poisoned"))?
+            .get_mut(&(dataset.to_owned(), namespace.to_owned()))
+        {
+            durable.checkpoints.remove(id);
+        }
+        Ok(())
+    }
+
     async fn destroy(&self, dataset: &str, namespace: &str) -> StorageResult<()> {
         self.state
             .lock()
             .map_err(|_| unavailable("namespace", "state lock poisoned"))?
             .remove(&(dataset.to_owned(), namespace.to_owned()));
+        Ok(())
+    }
+}
+
+/// A reader pinned to a checkpoint's frozen state.
+struct CheckpointReader {
+    entries: Arc<Entries>,
+    instance: String,
+    closed: AtomicBool,
+}
+
+#[async_trait]
+impl NamespaceReader for CheckpointReader {
+    async fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(unavailable(&self.instance, "reader closed"));
+        }
+        Ok(self.entries.get(key).cloned())
+    }
+
+    async fn scan(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> StorageResult<Vec<Entry>> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(unavailable(&self.instance, "reader closed"));
+        }
+        let range = KeyRange::prefix(prefix);
+        Ok(range.bounds_after(after).map_or_else(Vec::new, |bounds| {
+            self.entries
+                .range::<[u8], _>(bounds)
+                .take(limit)
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        }))
+    }
+
+    async fn close(&self) -> StorageResult<()> {
+        self.closed.store(true, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -369,6 +451,17 @@ impl NamespaceDatabase for MemoryDatabase {
             apply(&mut namespace.entries, std::mem::take(&mut view.unflushed));
             view.closed = true;
             Ok(())
+        })
+    }
+
+    /// Freezes the durable state only: a buffered batch is not part of a checkpoint.
+    async fn checkpoint(&self) -> StorageResult<String> {
+        self.with_active(|namespace, _| {
+            namespace.next_checkpoint += 1;
+            let id = format!("checkpoint-{}", namespace.next_checkpoint);
+            let frozen = Arc::new(namespace.entries.clone());
+            namespace.checkpoints.insert(id.clone(), frozen);
+            Ok(id)
         })
     }
 }
@@ -537,6 +630,33 @@ impl NamespaceFactory for SimFactory {
         })))
     }
 
+    async fn open_checkpoint(
+        &self,
+        dataset: &str,
+        namespace: &str,
+        id: &str,
+    ) -> StorageResult<Arc<dyn NamespaceReader>> {
+        let instance = format!("{dataset}/{namespace}");
+        inject(&self.faults, StoreAccess::Open, &instance).await?;
+        Ok(Arc::new(SimReader {
+            inner: self.inner.open_checkpoint(dataset, namespace, id).await?,
+            faults: self.faults.clone(),
+            instance,
+        }))
+    }
+
+    async fn delete_checkpoint(
+        &self,
+        dataset: &str,
+        namespace: &str,
+        id: &str,
+    ) -> StorageResult<()> {
+        let instance = format!("{dataset}/{namespace}");
+        let fault = inject(&self.faults, StoreAccess::Write, &instance).await?;
+        let deleted = self.inner.delete_checkpoint(dataset, namespace, id).await;
+        finish(fault, &instance, deleted)
+    }
+
     async fn destroy(&self, dataset: &str, namespace: &str) -> StorageResult<()> {
         let instance = format!("{dataset}/{namespace}");
         let fault = inject(&self.faults, StoreAccess::Write, &instance).await?;
@@ -634,6 +754,12 @@ impl NamespaceDatabase for SimDatabase {
             self.durable();
         }
         finish(fault, &self.instance, closed)
+    }
+
+    async fn checkpoint(&self) -> StorageResult<String> {
+        let fault = inject(&self.faults, StoreAccess::Flush, &self.instance).await?;
+        let created = self.inner.checkpoint().await;
+        finish(fault, &self.instance, created)
     }
 }
 

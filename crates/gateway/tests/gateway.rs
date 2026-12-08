@@ -65,3 +65,14 @@ async fn the_internal_listener_refuses_reads_over_its_limit() {
     let refused = gateway.get(get("quicksilver", "c1")).await.unwrap_err();
     assert_eq!(refused.code(), Code::ResourceExhausted);
 }
+
+/// #90 / B-42: a malformed key is refused without a lookup, and a well-formed one fails closed without a proven copy.
+#[tokio::test]
+async fn key_checks_refuse_malformed_keys_and_fail_closed_without_a_proven_copy() {
+    let admin = Admin::new();
+    let gateway = gateway(&admin, 4);
+    let peer = "192.0.2.1".parse().unwrap();
+    let check = |key: &str| gateway.check(key, peer, "kv:read").unwrap_err().code();
+    assert_eq!(check("bdrk_short"), Code::Unauthenticated);
+    assert_eq!(check(&bedrock_lib::auth::generate()), Code::Unavailable);
+}

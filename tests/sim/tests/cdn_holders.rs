@@ -1,9 +1,15 @@
 //! #82 / B-34 acceptance over the real entry points: after a publish writes ref keys through the API, each artifact is
 //! held, verified, by exactly two of the cell's four `bedrock-cdn` nodes, the owners of its range, and a held-only ask
-//! of any other node finds nothing. Runs the real relay, API and CDN entry points. Replay one seed with
+//! of any other node finds nothing. #93 / B-45 acceptance follows ([`readiness`]). Runs the real relay, API and CDN
+//! entry points. Replay one seed with
 //! `BEDROCK_CDN_HOLDERS_SEED=42` and the documented simulation flags.
+//!
+//! #91 / B-43 acceptance, with S3 emptied so every copy must come from a peer: a killed holder is replaced and two
+//! verified holders return; a node joining takes ranges and a node drained hands its ranges off; and at every check
+//! through all three, each artifact has a verified copy at one of its range's ready or leaving owners.
 #![cfg(madsim)]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,6 +17,7 @@ use bedrock_cdn::artifact_storage::{Artifacts, Hash, Memory, Origin};
 use bedrock_cdn::artifact_transfer::Transfer;
 use bedrock_cdn::paths::ref_key;
 use bedrock_lib::admin::Admin;
+use bedrock_lib::client::Client;
 use bedrock_lib::health::protection;
 use bedrock_lib::health::storage::StorageHealth;
 use bedrock_lib::membership::View;
@@ -18,8 +25,10 @@ use bedrock_lib::node::{
     ApiConfig, Budget, Location, MembershipSettings, NodeConfig, RelayConfig, Role, ServiceConfig,
     Tier,
 };
-use bedrock_lib::placement::{self, State};
+use bedrock_lib::placement::{self, Directory, State};
+use bedrock_lib::reconciliation::drain::{self, Drain, Scope};
 use bedrock_lib::relays::client::Session;
+use bedrock_lib::replication::pb;
 use bedrock_lib::s3::S3Config;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
@@ -29,11 +38,14 @@ use bedrock_lib::transport::Peers;
 use http_body_util::Full;
 use hyper::body::Bytes;
 use madsim::runtime::{Handle, NodeHandle, Runtime};
+use madsim::task::NodeId;
 use tokio::time::sleep;
 
 const API: &str = "10.0.6.1";
 const RELAYS: [&str; 3] = ["10.0.6.11", "10.0.6.12", "10.0.6.13"];
 const HOLDERS: [&str; 4] = ["10.0.6.21", "10.0.6.22", "10.0.6.23", "10.0.6.24"];
+/// The holder that joins after the kill (#91 / B-43).
+const JOINER: &str = "10.0.6.25";
 const TOKEN: &str = "simulation-writer-token";
 const CELL: &str = "eu-1a";
 const ARTIFACTS: usize = 8;
@@ -63,6 +75,7 @@ fn api() -> ApiConfig {
         write_token: TOKEN.into(),
         retention: Default::default(),
         bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
+        raft: Default::default(),
         s3: S3Config {
             endpoint: "http://10.0.6.99:9000".into(),
             bucket: "bedrock".into(),
@@ -107,7 +120,7 @@ fn holder(name: &str, ip: &str) -> ServiceConfig {
         roles: vec![Role::L2],
         datasets: vec!["cdn".into()],
         relays: RELAYS.iter().map(|ip| format!("{ip}:7000")).collect(),
-        api: format!("{API}:7002"),
+        api: vec![format!("{API}:7002")],
         s3_endpoint: "http://10.0.6.99:9000".into(),
     }
 }
@@ -187,23 +200,28 @@ async fn scenario() -> Vec<String> {
     for ip in RELAYS {
         spawn(ip, ip, move || bedrock_relay::run(relay(ip)));
     }
+    let mut nodes = BTreeMap::new();
     for (i, ip) in HOLDERS.iter().enumerate() {
-        let config = holder(&format!("cdn-{}", i + 1), ip);
-        spawn(&config.node.node_id.clone(), ip, move || {
-            bedrock_cdn::run(config.clone())
-        });
+        nodes.insert(format!("cdn-{}", i + 1), start_holder(i + 1, ip).id());
     }
     handle
         .create_node()
         .name("client")
         .ip("10.0.6.90".parse().unwrap())
         .build()
-        .spawn(check())
+        .spawn(check(handle.clone(), nodes))
         .await
         .unwrap()
 }
 
-async fn check() -> Vec<String> {
+fn start_holder(n: usize, ip: &'static str) -> NodeHandle {
+    let config = holder(&format!("cdn-{n}"), ip);
+    spawn(&config.node.node_id.clone(), ip, move || {
+        bedrock_cdn::run(config.clone())
+    })
+}
+
+async fn check(handle: Handle, nodes: BTreeMap<String, NodeId>) -> Vec<String> {
     let started = bedrock_lib::monotonic_now();
     let mut trace = Vec::new();
     // A client that only asks holders for their copies; its own S3 is empty.
@@ -272,7 +290,215 @@ async fn check() -> Vec<String> {
             sleep(Duration::from_millis(500)).await;
         }
     }
+    readiness(&hashes, &nodes, &mut trace).await;
+
+    // #91 / B-43: from here on no node can read S3, so every repair and migration copies from a peer.
+    s3.0.lock().unwrap().clear();
+    let probe = Probe {
+        asker,
+        view,
+        session,
+        peers,
+        hashes,
+    };
+    // Kill one holder: after the grace period its ranges get new owners, which copy from the surviving holders.
+    handle.kill(nodes["cdn-1"]);
+    let live = &HOLDERS[1..];
+    let settled = probe.until(live, "a holder killed", |_| true).await;
+    trace.push(format!(
+        "{} repaired {settled}",
+        started.elapsed().as_millis()
+    ));
+    // A holder joins: rebalancing moves ranges to it.
+    let _joiner = start_holder(5, JOINER);
+    let live = [&HOLDERS[1..], &[JOINER]].concat();
+    let joined = |directory: &Directory| owns(directory, "cdn-5");
+    let settled = probe.until(&live, "a holder joined", joined).await;
+    trace.push(format!(
+        "{} rebalanced {settled}",
+        started.elapsed().as_millis()
+    ));
+    // Drain two at once: their ranges hand off within the cell, and a range both own gets two new owners. Each new
+    // owner is ready only once it holds the bytes, so the leaving ones keep serving until then. The probe watches
+    // from before the first order until placement settles.
+    let orders = async {
+        for node in ["cdn-2", "cdn-3"] {
+            order(
+                node,
+                &Drain {
+                    scope: Scope::Node(node.into()),
+                    datasets: vec!["cdn".into()],
+                    namespace: None,
+                    state: drain::State::Draining,
+                    rate: 16,
+                },
+            )
+            .await;
+        }
+    };
+    let drained = |directory: &Directory| !owns(directory, "cdn-2") && !owns(directory, "cdn-3");
+    let ((), settled) = tokio::join!(orders, probe.until(&live, "a holder drained", drained));
+    trace.push(format!(
+        "{} drained {settled}",
+        started.elapsed().as_millis()
+    ));
     trace
+}
+
+fn owns(directory: &Directory, node: &str) -> bool {
+    directory
+        .values()
+        .any(|owners| owners.iter().any(|o| o.node == node))
+}
+
+/// Watches the cell's placement and the holders' copies after S3 was emptied.
+struct Probe {
+    asker: Transfer,
+    view: View,
+    session: Session,
+    peers: Arc<Peers>,
+    hashes: Vec<Hash>,
+}
+
+impl Probe {
+    /// Waits until `done` holds of the directory, every range has two ready owners and each owner holds its artifacts,
+    /// verified. Until then, every check finds each artifact held, verified, by one of its range's ready or leaving
+    /// owners among the `live` nodes. Returns how many checks it took.
+    async fn until(&self, live: &[&str], what: &str, done: impl Fn(&Directory) -> bool) -> usize {
+        let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(300);
+        for checks in 1.. {
+            self.view.refresh(&self.session, &self.peers).unwrap();
+            let (members, directory) = (
+                self.view.members().unwrap(),
+                self.view.directory("cdn").unwrap(),
+            );
+            let mut settled = done(&directory);
+            for sha256 in &self.hashes {
+                let mut held = Vec::new();
+                for ip in live {
+                    if let Ok(Some(bytes)) = self.asker.held(&peer(ip), sha256).await {
+                        assert_eq!(Hash::of(&bytes), *sha256);
+                        held.push(format!("{ip}:7000"));
+                    }
+                }
+                let owners = placement::owners(&directory, placement::content(&sha256.0));
+                let address = |node: &str| members.get(node).map(|m| m.address.clone());
+                let available = owners.iter().any(|o| {
+                    placement::holds(o) && address(&o.node).is_some_and(|a| held.contains(&a))
+                });
+                assert!(
+                    available,
+                    "{what}: {sha256} lost its last available replica: owners {owners:?}, held at {held:?}"
+                );
+                settled &= owners.len() == 2
+                    && owners.iter().all(|o| {
+                        o.state == State::Ready
+                            && address(&o.node).is_some_and(|a| held.contains(&a))
+                    });
+            }
+            if settled {
+                return checks;
+            }
+            assert!(
+                bedrock_lib::monotonic_now() < deadline,
+                "{what}: settled within 300 s; directory {directory:?}"
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
+        unreachable!()
+    }
+}
+
+/// Writes drain record `id` to the cell's `cdn` membership namespace through any relay, retried.
+async fn order(id: &str, record: &Drain) {
+    let request = pb::ControlWrite {
+        namespace: format!("cdn.{CELL}"),
+        key: Drain::key(id).into_bytes(),
+        expected: None,
+        expected_term: 0,
+        idempotency_key: format!("{}:cdn-holders-drain-{id}", now()),
+        value: Some(record.encode()),
+    };
+    let peers = Peers::new(&Admin::new());
+    let mut failed = None;
+    for attempt in 0..15 {
+        let channel = peers
+            .channel(
+                &format!("{}:7000", RELAYS[attempt % 3]),
+                bedrock_lib::transport::Class::Control,
+            )
+            .unwrap();
+        let mut call = tonic::Request::new(request.clone());
+        call.metadata_mut()
+            .insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
+        let mut control = pb::cell_control_client::CellControlClient::new(channel);
+        match tokio::time::timeout(Duration::from_secs(12), control.write(call)).await {
+            Ok(Ok(_)) => return,
+            Ok(Err(status)) => failed = Some(status),
+            Err(_) => {}
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    panic!("the drain write failed after 15 attempts: {failed:?}");
+}
+
+/// The operator's clock in milliseconds, as an idempotency key starts with; simulated under madsim.
+#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// Polls the cell's readiness (#93 / B-45) of `hashes` until it is `want`, within 180 s.
+async fn ready_becomes(client: &Client, hashes: &[Hash], want: bool, what: &str) {
+    let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(180);
+    while bedrock_lib::cdn::ready(client, hashes).await.ok() != Some(want) {
+        assert!(
+            bedrock_lib::monotonic_now() < deadline,
+            "{what} within 180 s"
+        );
+        sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// #93 / B-45 acceptance: the published set reports ready; then every first request is an L2 hit, proven by retrieving
+/// it with S3 emptied; losing a holder makes the set not ready, and its restart (an empty cache, refilled by prewarm
+/// repair) makes it ready again.
+async fn readiness(hashes: &[Hash], nodes: &BTreeMap<String, NodeId>, trace: &mut Vec<String>) {
+    let started = bedrock_lib::monotonic_now();
+    let admin = Admin::new();
+    let relays = RELAYS.iter().map(|ip| format!("{ip}:7000")).collect();
+    let client = Client::new(&admin, Arc::new(Peers::new(&admin)), relays, String::new());
+    ready_becomes(&client, hashes, true, "the published set is ready").await;
+    trace.push(format!("{} ready", started.elapsed().as_millis()));
+
+    // With S3 empty, any request that missed L2 would fail or find nothing.
+    let s3 = Memory::shared();
+    let saved = std::mem::take(&mut *s3.0.lock().unwrap());
+    for (i, sha256) in hashes.iter().enumerate() {
+        let got = bedrock_lib::cdn::get_artifact(&client, sha256).await;
+        assert_eq!(got.ok().flatten(), Some(artifact(i)), "{i} is an L2 hit");
+    }
+    *s3.0.lock().unwrap() = saved;
+    trace.push(format!("{} all l2 hits", started.elapsed().as_millis()));
+
+    // Lose a holder of the first artifact.
+    let table = client.routes("cdn", None).await.unwrap();
+    let directory = table.directories.get("cdn").cloned().unwrap_or_default();
+    let lost = placement::owners(&directory, placement::content(&hashes[0].0))[0]
+        .node
+        .clone();
+    Handle::current().kill(nodes[&lost]);
+    ready_becomes(&client, hashes, false, "losing a holder unreadies the set").await;
+    trace.push(format!(
+        "{} {lost} lost, not ready",
+        started.elapsed().as_millis()
+    ));
+    Handle::current().restart(nodes[&lost]);
+    ready_becomes(&client, hashes, true, "the set is ready again after repair").await;
+    trace.push(format!("{} ready again", started.elapsed().as_millis()));
 }
 
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.

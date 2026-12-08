@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
@@ -137,6 +137,10 @@ impl ArtifactTransfer for Counting {
 
     async fn fetch(&self, request: Request<pb::FetchRequest>) -> Result<Response<Chunks>, Status> {
         joining(self.0.fetch(request), &self.1).await
+    }
+
+    async fn held(&self, _: Request<pb::Hashes>) -> Result<Response<pb::Hashes>, Status> {
+        Err(Status::unimplemented("held"))
     }
 }
 
@@ -288,6 +292,10 @@ impl ArtifactTransfer for Truncating {
         };
         Ok(Response::new(Box::pin(tokio_stream::iter([Ok(half)]))))
     }
+
+    async fn held(&self, _: Request<pb::Hashes>) -> Result<Response<pb::Hashes>, Status> {
+        Err(Status::unimplemented("held"))
+    }
 }
 
 /// #79 acceptance: a truncated transfer is rejected, neither cached nor served, and the artifact comes from S3.
@@ -309,8 +317,8 @@ async fn a_truncated_transfer_is_rejected() {
 /// A port nothing listens on: a holder that is down.
 const DOWN: &str = "127.0.0.1:1";
 
-/// `reader`'s retrieval, with `holders` (node ID and address) owning the whole ring in that order.
-fn retrieval(reader: &Node, holders: &[(&str, &str)]) -> Retrieval {
+/// `holders` (node ID and address) as members owning the whole ring in that order.
+fn placed(holders: &[(&str, &str)]) -> Placement {
     use bedrock_lib::placement::{Owner, State};
     use bedrock_lib::replication::pb::{Member, member};
     let members: BTreeMap<String, Member> = holders
@@ -334,11 +342,16 @@ fn retrieval(reader: &Node, holders: &[(&str, &str)]) -> Retrieval {
         })
         .collect();
     let directory: bedrock_lib::placement::Directory = [(0, owners)].into_iter().collect();
+    Box::new(move || Ok((members.clone(), directory.clone())))
+}
+
+/// `reader`'s retrieval, with `holders` (node ID and address) owning the whole ring in that order.
+fn retrieval(reader: &Node, holders: &[(&str, &str)]) -> Retrieval {
     // Its own registry: the reader's already holds the protection metrics.
     let admin = Admin::new();
     Retrieval::new(
         reader.transfer.clone(),
-        Box::new(move || Ok((members.clone(), directory.clone()))),
+        placed(holders),
         "reader".into(),
         String::new(),
         "cell-a".into(),
@@ -423,4 +436,152 @@ async fn a_cold_artifact_warms_its_holder_and_a_missing_one_is_not_found() {
         retrieval.get_artifact("cell-a", &missing).await.unwrap(),
         None
     );
+}
+
+/// `me`'s readiness check (#93 / B-45), as node `"me"` among `holders`.
+fn readiness(me: &Node, holders: &[(&str, &str)]) -> crate::retention::Readiness {
+    crate::retention::Readiness {
+        placement: placed(holders),
+        me: "me".into(),
+        cell: "cell-a".into(),
+        artifacts: me.transfer.artifacts.clone(),
+        transfer: me.transfer.clone(),
+    }
+}
+
+/// #93 acceptance: a set is ready only when every owner of each artifact, at least two, holds it verified. A missing
+/// copy, a damaged one (which the ask evicts), a single owner or an owner that is down each make it not ready.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_is_ready_only_when_both_owners_hold_every_artifact_verified() {
+    let (a, b) = (artifact(5), artifact(6));
+    let set: BTreeSet<Hash> = [Hash::of(&a), Hash::of(&b)].into();
+    let me = node(Gated::new(&[&a, &b], true));
+    let peer = node(Gated::new(&[&a, &b], true));
+    for hash in &set {
+        me.transfer.get("warm", hash, &[]).await.unwrap();
+    }
+    peer.transfer.get("warm", &Hash::of(&a), &[]).await.unwrap();
+    let addr = serve(peer.transfer.clone()).await;
+    let both = readiness(&me, &[("me", DOWN), ("peer", &addr)]);
+    assert!(!both.ready(&set).await.unwrap(), "the peer lacks b");
+
+    peer.transfer.get("warm", &Hash::of(&b), &[]).await.unwrap();
+    assert!(both.ready(&set).await.unwrap());
+
+    peer.cache
+        .0
+        .lock()
+        .unwrap()
+        .insert(Hash::of(&b), Bytes::from_static(b"damaged"));
+    assert!(
+        !both.ready(&set).await.unwrap(),
+        "a damaged copy is not held"
+    );
+    assert!(
+        !peer.cache.contains(&Hash::of(&b)).await.unwrap(),
+        "and is evicted"
+    );
+
+    let alone = readiness(&me, &[("me", DOWN)]);
+    assert!(
+        !alone.ready(&set).await.unwrap(),
+        "one owner is not two holders"
+    );
+    let down = readiness(&me, &[("me", DOWN), ("peer", DOWN)]);
+    assert!(
+        !down.ready(&set).await.unwrap(),
+        "an owner that is down holds nothing"
+    );
+    assert!(
+        down.ready(&BTreeSet::new()).await.unwrap(),
+        "an empty set is ready"
+    );
+}
+
+/// A held-only ask answers `NotFound` only for a miss; a cache that cannot answer is `Unavailable` (#91 / B-43), so a
+/// repair does not take it for a holder without the artifact.
+#[tokio::test]
+async fn a_held_only_miss_is_not_found_and_a_failed_cache_unavailable() {
+    use crate::artifact_storage::{Body, DATASET, LAYER};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Read {
+        Miss,
+        CacheError,
+        BodyError,
+        Quarantined,
+    }
+
+    #[async_trait]
+    impl CacheStorage for Read {
+        async fn get(&self, _: &Hash) -> StorageResult<Option<Body>> {
+            match self {
+                Self::Miss => Ok(None),
+                Self::CacheError => Err(unavailable("cache read failed".into())),
+                Self::BodyError => Ok(Some(Box::pin(tokio_stream::once(Err(unavailable(
+                    "body read failed".into(),
+                )))))),
+                Self::Quarantined => panic!("a quarantined cache must not be read"),
+            }
+        }
+        async fn put(&self, _: &Hash, _: Body) -> StorageResult<()> {
+            unreachable!()
+        }
+        async fn contains(&self, _: &Hash) -> StorageResult<bool> {
+            unreachable!()
+        }
+        async fn delete(&self, _: &Hash) -> StorageResult<()> {
+            Ok(())
+        }
+        fn inventory(&self) -> StorageResult<Vec<(Hash, u64)>> {
+            unreachable!()
+        }
+        fn usage(&self) -> StorageResult<u64> {
+            unreachable!()
+        }
+    }
+
+    let hash = Hash::of(b"artifact");
+    for read in [
+        Read::Miss,
+        Read::CacheError,
+        Read::BodyError,
+        Read::Quarantined,
+    ] {
+        let admin = Admin::new();
+        let health = StorageHealth::new(&admin);
+        if matches!(read, Read::Quarantined) {
+            health.report(
+                DATASET,
+                LAYER,
+                &StorageError::Corruption(bedrock_lib::cdn::error_context(
+                    "cache", &hash, "damaged",
+                )),
+            );
+        }
+        let origin = Gated::new(&[], true);
+        let artifacts = Arc::new(Artifacts::new(origin.clone(), Arc::new(read), health));
+        let transfer = Transfer::new(
+            artifacts,
+            Arc::new(Peers::new(&admin)),
+            &protection::Metrics::new(&admin),
+            &Metrics::new(&admin),
+        );
+        let request = Request::new(pb::FetchRequest {
+            hash: Bytes::copy_from_slice(&hash.0),
+            held_only: true,
+        });
+        let code = transfer.fetch(request).await.err().unwrap().code();
+        let expected = if matches!(read, Read::Miss) {
+            Code::NotFound
+        } else {
+            Code::Unavailable
+        };
+        assert_eq!(code, expected, "{read:?}");
+        assert_eq!(
+            origin.gets.load(Ordering::SeqCst),
+            0,
+            "held-only never reads S3"
+        );
+    }
 }

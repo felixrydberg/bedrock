@@ -19,7 +19,9 @@ use bedrock_lib::s3::S3Config;
 use serde::Deserialize;
 
 use crate::artifact_storage::{Artifacts, CacheStorage, Origin};
-use crate::artifact_transfer::{ArtifactTransferServer, Retrieval, RetrievalServer, Transfer};
+use crate::artifact_transfer::{
+    ArtifactTransferServer, ReadinessServer, Retrieval, RetrievalServer, Transfer,
+};
 
 pub const DATASETS: &[Dataset] = &[Dataset {
     name: datasets::capabilities::CDN,
@@ -50,6 +52,20 @@ pub struct CdnConfig {
     /// The local artifact cache on disk, in MiB, in `data_dir/cdn-artifacts`.
     #[serde(default = "default_cache_mb")]
     pub cache_mb: u64,
+    /// Which [`CacheStorage`] holds the local artifact cache.
+    #[serde(default)]
+    pub cache_engine: CacheEngine,
+}
+
+/// The artifact cache's engine (#95 / B-47); both store under `data_dir/cdn-artifacts`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheEngine {
+    /// Foyer's memory and disk tiers.
+    #[default]
+    Foyer,
+    /// One plain file per artifact.
+    Filesystem,
 }
 
 fn default_cache_mb() -> u64 {
@@ -62,6 +78,7 @@ impl From<ServiceConfig> for CdnConfig {
             service,
             s3: None,
             cache_mb: default_cache_mb(),
+            cache_engine: CacheEngine::default(),
         }
     }
 }
@@ -78,6 +95,7 @@ impl fmt::Debug for CdnConfig {
             .field("service", &self.service)
             .field("s3", &self.s3)
             .field("cache_mb", &self.cache_mb)
+            .field("cache_engine", &self.cache_engine)
             .finish()
     }
 }
@@ -89,29 +107,37 @@ const PREWARM: Duration = Duration::from_secs(1);
 #[cfg(not(madsim))]
 const CACHE_MEMORY_MB: u64 = 256;
 
-/// Artifacts in the configured bucket through the Foyer cache, or in the shared in-memory model in simulation builds.
+/// Artifacts in the configured bucket through the configured cache, or in the shared in-memory model in simulation
+/// builds.
 async fn artifacts(
     node: &NodeConfig,
     s3: Option<&S3Config>,
     cache_mb: u64,
+    cache_engine: CacheEngine,
     health: Arc<StorageHealth>,
 ) -> Result<Artifacts, ConfigError> {
     #[cfg(not(madsim))]
     let (origin, cache): (Arc<dyn Origin>, Arc<dyn CacheStorage>) = {
         let s3 = s3.ok_or_else(|| ConfigError("bedrock-cdn needs [s3] for artifacts".into()))?;
         let store = bedrock_lib::s3::object_store(s3).map_err(|e| ConfigError(e.to_string()))?;
-        let cache = artifact_storage::Foyer::open(
-            &node.data_dir.join("cdn-artifacts"),
-            CACHE_MEMORY_MB,
-            cache_mb,
-        )
-        .await
-        .map_err(|e| ConfigError(format!("opening the artifact cache: {e}")))?;
-        (Arc::new(artifact_storage::S3(store)), Arc::new(cache))
+        let dir = node.data_dir.join("cdn-artifacts");
+        // ponytail: switching engines leaves the other engine's files in `dir`; delete them by hand.
+        let cache: Arc<dyn CacheStorage> = match cache_engine {
+            CacheEngine::Foyer => Arc::new(
+                artifact_storage::Foyer::open(&dir, CACHE_MEMORY_MB, cache_mb)
+                    .await
+                    .map_err(|e| ConfigError(format!("opening the artifact cache: {e}")))?,
+            ),
+            CacheEngine::Filesystem => Arc::new(
+                artifact_storage::Filesystem::open(&dir, cache_mb)
+                    .map_err(|e| ConfigError(format!("opening the artifact cache: {e}")))?,
+            ),
+        };
+        (Arc::new(artifact_storage::S3(store)), cache)
     };
     #[cfg(madsim)]
     let (origin, cache): (Arc<dyn Origin>, Arc<dyn CacheStorage>) = {
-        let _ = (node, s3, cache_mb);
+        let _ = (node, s3, cache_mb, cache_engine);
         (
             artifact_storage::Memory::shared(),
             Arc::new(artifact_storage::Memory::default()),
@@ -139,6 +165,7 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
         service: config,
         s3,
         cache_mb,
+        cache_engine,
     } = config.into();
     config.validate()?;
     tracing::info!(node_id = %config.node.node_id, datasets = ?config.datasets, "starting bedrock-cdn");
@@ -180,14 +207,42 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
     let members = Arc::new(members);
     let tls = bedrock_lib::transport::tls::start(&config.node, "cdn", &admin).await?;
     let peers = Arc::new(bedrock_lib::transport::Peers::new(&admin).with_tls(tls.clone()));
-    let artifacts =
-        Arc::new(artifacts(&config.node, s3.as_ref(), cache_mb, storage.clone()).await?);
-    let session = bedrock_lib::relays::client::Session::join(
+    let artifacts = Arc::new(
+        artifacts(
+            &config.node,
+            s3.as_ref(),
+            cache_mb,
+            cache_engine,
+            storage.clone(),
+        )
+        .await?,
+    );
+    // The relays count this node ready for a `cdn` range only once it holds the range's artifacts (#91 / B-43).
+    let absent = retention::Absent::default();
+    let cdn_engine = datasets
+        .get(datasets::capabilities::CDN)
+        .and_then(|instance| instance.engine.clone().ok());
+    let mut holdings = std::collections::BTreeMap::new();
+    if let Some(engine) = &cdn_engine
+        && ranged.contains_key(datasets::capabilities::CDN)
+    {
+        let holding = retention::Holding {
+            engine: engine.clone(),
+            artifacts: artifacts.clone(),
+            absent: absent.clone(),
+        };
+        holdings.insert(
+            datasets::capabilities::CDN.to_owned(),
+            Arc::new(holding) as Arc<dyn bedrock_lib::relays::client::Holdings>,
+        );
+    }
+    let session = bedrock_lib::relays::client::Session::join_holding(
         peers.clone(),
         config.relays.clone(),
         vec![target],
         membership::member(&config, "cdn"),
         ranged,
+        holdings,
     )
     .map_err(|e| ConfigError(e.to_string()))?;
     let metrics = reconciliation::Metrics::new(&admin);
@@ -227,6 +282,14 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
         &fallback::Metrics::new(&admin),
         &protection,
     );
+    // Callers ask whether a set of artifacts has both holders in this cell (#93 / B-45).
+    let readiness = retention::Readiness {
+        placement: placement(members.clone()),
+        me: config.node.node_id.clone(),
+        cell: config.node.location.cell.clone(),
+        artifacts: artifacts.clone(),
+        transfer: transfer.clone(),
+    };
     let reads = bedrock_lib::reads::Reads {
         node_id: config.node.node_id.clone(),
         cell: config.node.location.cell.clone(),
@@ -239,35 +302,35 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
             })
             .collect(),
     };
-    let prewarming = datasets
-        .get(datasets::capabilities::CDN)
-        .and_then(|instance| instance.engine.clone().ok())
-        .map(|engine| {
-            let prewarm = retention::Prewarm {
-                engine,
-                placement: placement(members.clone()),
-                me: config.node.node_id.clone(),
-                lane: format!("{}/warm", config.node.location.cell),
-                artifacts: artifacts.clone(),
-                transfer: transfer.clone(),
-                replicas: cdn_metrics.replicas.clone(),
-            };
-            let settings = reconciliation::Config {
-                burst: 64,
-                refill: Duration::from_millis(10),
-                // Above B-31's whole-transfer deadline, so a slow peer falls back to S3 within one repair.
-                repair_timeout: artifact_transfer::DEADLINE * 2,
-                base_backoff: Duration::from_secs(1),
-                max_backoff: Duration::from_secs(60),
-                seed: bedrock_lib::placement::hash_of("prewarm", &config.node.node_id, b""),
-            };
-            tokio::spawn(
-                Reconciler::new("prewarm", Arc::new(prewarm), settings, &metrics).run(PREWARM),
-            )
-        });
+    let prewarming = cdn_engine.map(|engine| {
+        let prewarm = retention::Prewarm {
+            engine,
+            placement: placement(members.clone()),
+            me: config.node.node_id.clone(),
+            lane: format!("{}/warm", config.node.location.cell),
+            artifacts: artifacts.clone(),
+            transfer: transfer.clone(),
+            replicas: cdn_metrics.replicas.clone(),
+            absent,
+            report: Box::new(session.reporter()),
+        };
+        let settings = reconciliation::Config {
+            burst: 64,
+            refill: Duration::from_millis(10),
+            // Two of B-31's whole-transfer deadlines: the held copies of the range's other holders share the first, and a
+            // repair whose holders used it up reads S3 at once, so a slow or hung holder falls back to S3 within one
+            // repair. Otherwise an owner ahead and then S3 have the rest.
+            repair_timeout: artifact_transfer::DEADLINE * 2,
+            base_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(60),
+            seed: bedrock_lib::placement::hash_of("prewarm", &config.node.node_id, b""),
+        };
+        tokio::spawn(Reconciler::new("prewarm", Arc::new(prewarm), settings, &metrics).run(PREWARM))
+    });
     let router = bedrock_lib::transport::server(tls.as_ref())
         .add_service(ArtifactTransferServer::from_arc(transfer))
         .add_service(RetrievalServer::new(retrieval))
+        .add_service(ReadinessServer::new(readiness))
         .add_service(bedrock_lib::replication::pb::reads_server::ReadsServer::new(reads));
     let mut serving = bedrock_lib::transport::serve(router, config.node.listen, tls);
     let mut readiness = tokio::time::interval(Duration::from_millis(100));

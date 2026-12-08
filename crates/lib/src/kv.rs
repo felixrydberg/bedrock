@@ -446,7 +446,7 @@ pub struct Record {
     /// Customer key and encoded-value bytes, excluding internal retention and replicas; unset means no limit.
     #[prost(uint64, optional, tag = "8")]
     pub storage_bytes: Option<u64>,
-    // ponytail: opaque grants until Auth defines their shape (B-42).
+    // ponytail: opaque grants, matched exactly like `auth::ApiKey::permissions` (B-42).
     #[prost(string, repeated, tag = "9")]
     pub permissions: Vec<String>,
     #[prost(uint32, tag = "10")]

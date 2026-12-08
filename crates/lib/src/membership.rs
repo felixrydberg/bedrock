@@ -141,7 +141,8 @@ fn spans_valid(spans: &[pb::Span]) -> bool {
         })
 }
 
-/// Range sizes are disjoint, non-empty spans in order, each with its middle inside or 0.
+/// Range sizes are disjoint, non-empty spans in order, each with its middle inside or 0 and at most
+/// [`LOAD_BUCKETS`](crate::placement::LOAD_BUCKETS) loads.
 fn sizes_valid(sizes: &[pb::RangeSize]) -> bool {
     let mut from = 0u128;
     sizes.iter().all(|size| {
@@ -153,7 +154,10 @@ fn sizes_valid(sizes: &[pb::RangeSize]) -> bool {
         };
         let start = u128::from(span.start);
         let middle = u128::from(size.middle);
-        let ok = start >= from && end > start && (middle == 0 || (start < middle && middle < end));
+        let ok = start >= from
+            && end > start
+            && (middle == 0 || (start < middle && middle < end))
+            && size.load.len() <= crate::placement::LOAD_BUCKETS;
         from = end;
         ok
     })

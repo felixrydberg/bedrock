@@ -6,7 +6,7 @@ pub const CDN: &str = "cdn";
 pub const KV: &str = "kv";
 pub const MEMBERSHIP: &str = "membership";
 pub const VOLUME: &str = "volume";
-/// `bedrock-gateway`: cell Gateways are members of their cell (#89 / B-57), with no datasets.
+/// `bedrock-gateway`: cell Gateways are members of their cell (#89 / B-57) and follow all of `auth/keys` (#90 / B-42).
 pub const GATEWAY: &str = "gateway";
 /// `bedrock-compute`: actor hosts are members of their cell (#116 / S-08), with no datasets.
 pub const COMPUTE: &str = "compute";
@@ -23,7 +23,6 @@ struct Capability {
     ranged_service: Option<&'static str>,
 }
 
-// Auth's generic relay and writer contracts remain available; no service places it until Gateway.
 const CAPABILITIES: &[Capability] = &[
     Capability {
         dataset: QUICKSILVER,
@@ -75,6 +74,13 @@ pub fn pushed(dataset: &str) -> bool {
     CAPABILITIES
         .iter()
         .any(|capability| capability.dataset == dataset && capability.pushed)
+}
+
+/// Pushed datasets whose members also report holding what the streamed data names: a `cdn` range's artifact bytes
+/// (#91 / B-43, `docs/spec/handoff.tla` with `Bytes`). Their relays count a member ready for a range only once its
+/// streams are done and its latest acknowledgement reports the range held.
+pub fn reports_holdings(dataset: &str) -> bool {
+    dataset == CDN
 }
 
 /// `full_replica` datasets: the Quicksilver binary's policy (`bedrock_quicksilver::DATASETS`), visible to relays.

@@ -15,7 +15,7 @@ async fn customer_kv_writes_never_create_a_dev_api_database() {
     .await
     .unwrap();
     for method in [Method::PUT, Method::DELETE] {
-        let (status, _) = write(
+        let (status, _, _) = write(
             State(writer.clone()),
             Path(("kv".into(), "customer".into(), "key".into())),
             method,

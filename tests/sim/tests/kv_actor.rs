@@ -87,6 +87,7 @@ fn api() -> ApiConfig {
         write_token: TOKEN.into(),
         retention: Default::default(),
         bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
+        raft: Default::default(),
         s3: S3Config {
             endpoint: "http://10.0.18.99:9000".into(),
             bucket: "bedrock".into(),
@@ -126,7 +127,7 @@ fn service(name: &str, ip: &str) -> ServiceConfig {
         roles: vec![Role::L2],
         datasets: vec!["quicksilver".into()],
         relays: addresses(&RELAYS),
-        api: format!("{API}:7002"),
+        api: vec![format!("{API}:7002")],
         s3_endpoint: "http://10.0.18.99:9000".into(),
     }
 }
@@ -734,6 +735,8 @@ async fn scenario() -> Vec<String> {
             node: node("gateway", GATEWAY),
             relays: addresses(&RELAYS),
             internal_limit: bedrock_gateway::INTERNAL_LIMIT,
+            public_listen: format!("{GATEWAY}:7080").parse().unwrap(),
+            public_limit: bedrock_gateway::PUBLIC_LIMIT,
             actor_cache: bedrock_gateway::actors::CACHE,
             sockets: Default::default(),
         })
@@ -1322,7 +1325,7 @@ async fn scenario() -> Vec<String> {
                 &admin,
                 client.clone(),
                 bedrock_kv::namespaces::Api {
-                    address: format!("{API}:7002"),
+                    addresses: vec![format!("{API}:7002")],
                     token: TOKEN.into(),
                     tls: None,
                 },

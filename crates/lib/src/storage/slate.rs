@@ -14,7 +14,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
-use slatedb::config::DbReaderOptions;
+use slatedb::admin::Admin;
+use slatedb::config::{CheckpointOptions, DbReaderOptions, FlushOptions, FlushType};
 use slatedb::db_cache::DbCache;
 use slatedb::db_cache::moka::{MokaCache, MokaCacheOptions};
 use slatedb::{CloseReason, Db, DbReader, DbReaderMode, ErrorKind, Settings, WriteBatch};
@@ -90,6 +91,17 @@ struct SlateDatabase {
     db: Db,
     instance: String,
     snapshot_lifetime: Duration,
+    store: Arc<dyn ObjectStore>,
+}
+
+fn state_path(instance: &str) -> String {
+    format!("{instance}/state")
+}
+
+fn checkpoint_id(instance: &str, id: &str) -> StorageResult<uuid::Uuid> {
+    uuid::Uuid::parse_str(id).map_err(|_| {
+        StorageError::Unsupported(context(instance, "checkpoint IDs are UUIDs".into()))
+    })
 }
 
 struct SlateScan {
@@ -221,7 +233,7 @@ impl NamespaceFactory for SlateFactory {
             .compactor_options
             .as_ref()
             .map_or(Duration::MAX, |options| options.checkpoint_lifetime);
-        let db = Db::builder(format!("{instance}/state"), self.store.clone())
+        let db = Db::builder(state_path(&instance), self.store.clone())
             .with_settings(settings)
             .build()
             .await
@@ -230,6 +242,7 @@ impl NamespaceFactory for SlateFactory {
             db,
             instance,
             snapshot_lifetime,
+            store: self.store.clone(),
         }))
     }
 
@@ -281,6 +294,48 @@ impl NamespaceFactory for SlateFactory {
                 )))
             }
         }
+    }
+
+    async fn open_checkpoint(
+        &self,
+        dataset: &str,
+        namespace: &str,
+        id: &str,
+    ) -> StorageResult<Arc<dyn NamespaceReader>> {
+        if !valid_identity(dataset) || !valid_identity(namespace) {
+            return Err(invalid_scope());
+        }
+        let instance = format!("{dataset}/{namespace}");
+        let id = checkpoint_id(&instance, id)?;
+        let options = DbReaderOptions {
+            object_store_max_retries: Some(0),
+            ..DbReaderOptions::default()
+        };
+        let reader = DbReader::builder(state_path(&instance), self.store.clone())
+            .with_reader_mode(DbReaderMode::Checkpoint(id))
+            .with_options(options)
+            .build()
+            .await
+            .map_err(|error| engine_error(&instance, "open checkpoint", error))?;
+        Ok(Arc::new(SlateReader { reader, instance }))
+    }
+
+    async fn delete_checkpoint(
+        &self,
+        dataset: &str,
+        namespace: &str,
+        id: &str,
+    ) -> StorageResult<()> {
+        if !valid_identity(dataset) || !valid_identity(namespace) {
+            return Err(invalid_scope());
+        }
+        let instance = format!("{dataset}/{namespace}");
+        let id = checkpoint_id(&instance, id)?;
+        Admin::builder(state_path(&instance), self.store.clone())
+            .build()
+            .delete_checkpoint(id)
+            .await
+            .map_err(|error| engine_error(&instance, "delete checkpoint", error))
     }
 
     async fn destroy(&self, dataset: &str, namespace: &str) -> StorageResult<()> {
@@ -449,6 +504,26 @@ impl NamespaceDatabase for SlateDatabase {
             .close()
             .await
             .map_err(|error| engine_error(&self.instance, "close", error))
+    }
+
+    async fn checkpoint(&self) -> StorageResult<String> {
+        // A checkpoint references a manifest, and the WAL past it is not part of it: flushing the memtable to L0 first
+        // records everything flushed so far in the manifest.
+        self.db
+            .flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await
+            .map_err(|error| engine_error(&self.instance, "checkpoint flush", error))?;
+        let created = Admin::builder(state_path(&self.instance), self.store.clone())
+            .build()
+            .create_detached_checkpoint(&CheckpointOptions {
+                name: Some("bedrock-raft-truncation".into()),
+                ..CheckpointOptions::default()
+            })
+            .await
+            .map_err(|error| engine_error(&self.instance, "checkpoint", error))?;
+        Ok(created.id.to_string())
     }
 }
 

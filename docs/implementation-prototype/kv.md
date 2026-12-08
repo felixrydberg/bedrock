@@ -614,11 +614,12 @@ CDN artifact CacheStorage retain their existing contracts.
 - Track O's volume ranges read their S3 database through it (S-02). B-39's
   customer-KV namespace readers and purge are superseded by S-18.
 
-### Future Raft Integration
+### Raft Integration (#75 / B-09b)
 
-B-09b is not implemented by B-11. It may acknowledge after majority-fsynced commit
-before SlateDB persistence, then batch committed entries through the same atomic
-operation with represented index/term. Keep its committed not-yet-durable tail for
+B-09b runs the writer as a fixed-voter Raft group (`docs/spec/raft_writer.md`). In
+`quorum` mode it acknowledges after majority-fsynced commit before SlateDB
+persistence; in `durable` mode, after persistence too. It batches committed entries
+through the same atomic operation with represented index/term. Keep its committed not-yet-durable tail for
 retry lookup and recovery; never renew retry expiry during replay. Fence stale
 publishers as well as stale proposals.
 
@@ -626,7 +627,7 @@ A native recoverable checkpoint is separate from namespace progress. Truncate a
 Raft prefix only when that checkpoint covers every namespace affected by the prefix,
 including closed namespaces, and recovery metadata records cutoff index, term and
 membership. Track committed, buffered, remote-durable and reader-visible positions
-separately. Extend the TLA+ model before implementing this quorum/truncation protocol.
+separately (`Writer::positions` in `lib/replication/writer.rs`).
 
 ## 15. Storage-Agnostic Fault Tolerance
 
@@ -828,6 +829,26 @@ Eviction considers:
 Unhealthy data is excluded from routing until verified recovery succeeds.
 
 `global` permits ordinary eviction, while `full_replica` requires complete regional coverage.
+
+### Customer-KV value cache (#86 / B-38)
+
+The cell value cache is memory only (user decision 2026-12-06): values expire within the 60-second cache TTL, so a
+disk tier would add an engine and health handling for little reuse. A value is HOT while cached; evicted or never
+admitted, it is WARM while a count-min frequency sketch still remembers its reads, and COLD once decay forgets them.
+Every lookup counts as a read. While the process budget and the namespace's share have room, every fill is admitted.
+Under pressure a fill is admitted only if its key was read more often than every unexpired entry it must displace:
+the least recently used entries for the budget, the namespace's own for its share. A newer revision replaces a cached
+key only when it fits its namespace's share and passes the frequency check for any additional eviction victims;
+otherwise, the resident revision remains. Older revisions never replace newer ones.
+There is no recent-update window, because customer KV receives no push stream.
+
+Metrics, with no namespace labels: `kv_value_cache_lookups{result}`, `kv_value_cache_admitted`,
+`kv_value_cache_rejected{reason=frequency|share}`, `kv_value_cache_evicted{reason=expired|pressure|share}`,
+`kv_value_cache_bytes` and the `kv_read_seconds` histogram.
+
+The L1 recent-update window (`l1_recent_window_seconds`) is for pushed datasets and belongs in `quicksilver/storage`.
+Nothing evicts pushed data yet (Quicksilver is `full_replica`), so the window takes effect when pushed-data eviction
+exists.
 
 ## 17. Consistency and Failure Handling
 

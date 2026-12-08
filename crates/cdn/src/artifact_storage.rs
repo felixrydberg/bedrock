@@ -7,7 +7,7 @@
 //! no verified read between them quarantine the whole cache; reads then bypass it to S3. Nothing rebuilds a quarantined
 //! cache yet, so it stays bypassed until restart.
 //!
-//! Foyer and native S3 I/O ([`S3`]) are compiled out of simulation builds, like RocksDB; simulation supplies its own
+//! Foyer, the filesystem cache and native S3 I/O ([`S3`]) are compiled out of simulation builds, like RocksDB; simulation supplies its own
 //! [`Origin`] and [`CacheStorage`].
 
 use std::pin::Pin;
@@ -24,6 +24,12 @@ use tokio_stream::{Stream, StreamExt};
 mod foyer;
 #[cfg(not(madsim))]
 pub use self::foyer::Foyer;
+#[cfg(not(madsim))]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+// adapter code: artifact files on disk
+mod filesystem;
+#[cfg(not(madsim))]
+pub use self::filesystem::Filesystem;
 
 use bedrock_lib::cdn::error_context;
 pub use bedrock_lib::cdn::{Hash, Origin};
@@ -111,13 +117,7 @@ impl Artifacts {
     /// nothing and takes no fills, so its inventory is unavailable rather than held or empty.
     pub fn inventory(&self) -> StorageResult<std::collections::BTreeSet<Hash>> {
         if !self.healthy() {
-            return Err(StorageError::Unavailable(ErrorContext {
-                engine: "cache",
-                instance: DATASET.into(),
-                file: None,
-                partition: None,
-                detail: "the artifact cache is quarantined".into(),
-            }));
+            return Err(quarantined());
         }
         Ok(self
             .cache
@@ -170,35 +170,73 @@ impl Artifacts {
             .is_none_or(|report| report.state == State::Healthy)
     }
 
+    /// Which of `hashes` this node holds verified (#93 / B-45): listed in the inventory and matching its SHA-256 when
+    /// read. A damaged copy is evicted as [`Artifacts::cached`] does, so prewarming fetches it again.
+    // ponytail: reads every listed copy per ask; readiness callers poll only until ready. Track verification times if
+    // repeated asks for large sets show up in disk reads.
+    pub async fn held_verified(
+        &self,
+        hashes: impl IntoIterator<Item = &Hash>,
+    ) -> StorageResult<std::collections::BTreeSet<Hash>> {
+        let listed = self.inventory()?;
+        let mut held = std::collections::BTreeSet::new();
+        for hash in hashes {
+            if listed.contains(hash) && self.cached(hash).await.is_some() {
+                held.insert(*hash);
+            }
+        }
+        Ok(held)
+    }
+
     /// The cached artifact if the cache is in service and the artifact verifies. Otherwise a damaged one is evicted
     /// and reported, and the caller refetches it.
     pub(crate) async fn cached(&self, hash: &Hash) -> Option<Bytes> {
+        self.lookup(hash).await.ok().flatten()
+    }
+
+    /// The cached artifact, verified. `Ok(None)` only when the cache is in service and holds no verified copy, a damaged
+    /// one being evicted and reported; a quarantined cache or a failed read is an error, so a held-only ask does not
+    /// take it for a miss (#91 / B-43).
+    pub(crate) async fn lookup(&self, hash: &Hash) -> StorageResult<Option<Bytes>> {
         if !self.healthy() {
-            return None;
+            return Err(quarantined());
         }
-        let error = match self.cache.get(hash).await {
-            Ok(None) => return None,
+        let (error, failed) = match self.cache.get(hash).await {
+            Ok(None) => return Ok(None),
             Ok(Some(body)) => match collect(body).await {
                 Ok(bytes) if Hash::of(&bytes) == *hash => {
                     self.health.verified(DATASET, LAYER);
-                    return Some(bytes);
+                    return Ok(Some(bytes));
                 }
-                Ok(_) => StorageError::Corruption(error_context(
-                    "cache",
-                    hash,
-                    "cached artifact failed SHA-256 verification",
-                )),
-                Err(error) => error,
+                Ok(_) => (
+                    StorageError::Corruption(error_context(
+                        "cache",
+                        hash,
+                        "cached artifact failed SHA-256 verification",
+                    )),
+                    false,
+                ),
+                Err(error) => (error, true),
             },
-            Err(error) => error,
+            Err(error) => (error, true),
         };
         tracing::warn!(%hash, %error, "evicting a damaged cached artifact");
         self.health.report_contained(DATASET, LAYER, &error);
         if let Err(error) = self.cache.delete(hash).await {
             tracing::warn!(%hash, %error, "could not evict a damaged cached artifact");
         }
-        None
+        if failed { Err(error) } else { Ok(None) }
     }
+}
+
+fn quarantined() -> StorageError {
+    StorageError::Unavailable(ErrorContext {
+        engine: "cache",
+        instance: DATASET.into(),
+        file: None,
+        partition: None,
+        detail: "the artifact cache is quarantined".into(),
+    })
 }
 
 #[cfg(all(test, not(madsim)))]

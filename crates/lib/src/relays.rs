@@ -1,5 +1,6 @@
 //! Pushed-data relay sessions, bounded fan-out and disposable replay (#14/B-17, #16/B-18).
 pub mod client;
+pub mod fresh;
 pub mod introspection;
 pub mod ranges;
 pub mod replay;
@@ -19,6 +20,7 @@ use tokio::sync::mpsc;
 use tokio_stream::{Stream, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::datasets::capabilities::reports_holdings;
 use crate::placement::{hash_of, in_span, valid_span};
 use crate::replication::log::Watched;
 use crate::replication::pb;
@@ -138,6 +140,54 @@ pub fn pushed(dataset: &str) -> bool {
     crate::datasets::capabilities::pushed(dataset)
 }
 
+/// Whether a member's stream of range `span` in every one of `namespaces` (with their source heads) finished any
+/// bootstrap and was acknowledged through the head seen once that held (#22 / B-21, `docs/spec/handoff.tla`, `ReadyFor`).
+/// A namespace whose head is unknown has nothing to catch up to yet, but fixes no target: one learned later must still
+/// be reached (#91 / B-43). A bootstrap awaiting confirmation fixes none either. Fixing a target discards the member's
+/// holdings report of the span, as one read before may rest on a copy behind that target.
+fn streamed(
+    follows: &mut BTreeMap<StreamKey, Interest>,
+    reported: &mut BTreeMap<String, (u64, Vec<Held>)>,
+    dataset: &str,
+    namespaces: &[(String, Option<u64>)],
+    span: (u64, u64),
+) -> bool {
+    namespaces.iter().all(|(namespace, head)| {
+        follows
+            .get_mut(&((dataset.to_owned(), namespace.clone()), Some(span)))
+            .is_some_and(|interest| {
+                if interest.confirming {
+                    return false;
+                }
+                let target = match (interest.target, head) {
+                    (Some(target), _) => target,
+                    (None, Some(head)) => {
+                        forget_report(reported, dataset, Some(span));
+                        *interest.target.insert(*head)
+                    }
+                    (None, None) => 0,
+                };
+                interest.acked >= target
+            })
+    })
+}
+
+/// Drops `dataset`'s holdings report of the spans overlapping `span` (all of them for `None`), so they wait for a
+/// report read after their streams caught up again (#91 / B-43).
+fn forget_report(
+    reported: &mut BTreeMap<String, (u64, Vec<Held>)>,
+    dataset: &str,
+    span: Option<(u64, u64)>,
+) {
+    if reports_holdings(dataset)
+        && let Some((_, held)) = reported.get_mut(dataset)
+    {
+        held.retain(|&(start, end, _)| {
+            span.is_some_and(|span| !ranges::overlaps((start, end), span))
+        });
+    }
+}
+
 /// Whether a follow, or a sibling's interest, selects a pushed namespace or hash range.
 fn selectable(follow: &pb::Follow) -> bool {
     pushed(&follow.dataset)
@@ -202,6 +252,9 @@ struct Inner {
     /// What each sibling shares, by address (#41 / B-12b).
     shared: Mutex<BTreeMap<String, siblings::Shared>>,
     stats: introspection::Stats,
+    /// Freshness asks from subscribers and upward (#140 / B-57b); `fresh_wanted` wakes the upstream session to send.
+    fresh: Mutex<fresh::Asks>,
+    fresh_wanted: Arc<Watched<u64>>,
 }
 
 /// `(service, node_id)`.
@@ -234,6 +287,7 @@ struct Subscriber {
     ranges_acked: BTreeMap<String, u64>,
     /// For a dataset no relay streams (`volume`), the spans the member reported holding with its latest
     /// acknowledgement, each with the generation it was copied for, and that acknowledgement's revision (#114 / S-06).
+    /// For a pushed dataset that [`reports_holdings`] (`cdn`), the spans whose artifact bytes it holds (#91 / B-43).
     reported: BTreeMap<String, (u64, Vec<Held>)>,
     /// When a session that replaced one on another relay opened (#41 / B-12b).
     moved: Option<tokio::time::Instant>,
@@ -355,6 +409,8 @@ impl Hub {
             members_changed: Arc::new(Watched::new(0)),
             shared: Mutex::default(),
             stats: Default::default(),
+            fresh: Mutex::default(),
+            fresh_wanted: Arc::new(Watched::new(0)),
         }))
     }
     pub fn with_clock(self, clock: fn() -> u64) -> Self {
@@ -505,11 +561,29 @@ impl Hub {
         self.send(id, pb::relay_frame::Kind::Ranges(frame));
     }
 
-    fn ranges_acked(&self, id: u64, ack: pb::RangesAck) {
+    fn ranges_acked(&self, id: u64, mut ack: pb::RangesAck) {
+        let heads = reports_holdings(&ack.dataset).then(|| self.heads(&ack.dataset));
         let mut subscribers = self.0.subscribers.lock().unwrap();
         let Some(sub) = subscribers.get_mut(&id) else {
             return;
         };
+        // A streamed dataset's report counts only for spans whose streams the member had acknowledged through their
+        // target before it: acknowledgements and reports share this ordered stream, so the report was read after the
+        // member's copy caught up, and a copy still catching up, which names nothing it lacks, never counts (#91 / B-43,
+        // `docs/spec/handoff.tla` with `Bytes`, bug `vacuous`).
+        if let Some(heads) = &heads {
+            let (dataset, follows, reported) = (&ack.dataset, &mut sub.follows, &mut sub.reported);
+            let (ready, generations) = ack
+                .ready
+                .iter()
+                .zip(ack.generations.iter().chain(std::iter::repeat(&0)))
+                .filter(|(span, _)| {
+                    streamed(follows, reported, dataset, heads, (span.start, span.end))
+                })
+                .map(|(span, generation)| (*span, *generation))
+                .unzip();
+            (ack.ready, ack.generations) = (ready, generations);
+        }
         if !ack.refused.is_empty() {
             tracing::warn!(
                 member = ?sub.member.as_ref().map(crate::membership::key),
@@ -527,7 +601,7 @@ impl Hub {
                 sub.pushed.remove(&ack.dataset);
             }
         }
-        if !pushed(&ack.dataset) {
+        if !pushed(&ack.dataset) || reports_holdings(&ack.dataset) {
             let reported = sub.reported.entry(ack.dataset.clone()).or_default();
             if ack.revision >= reported.0 {
                 *reported = (
@@ -553,7 +627,9 @@ impl Hub {
     /// never count. A pushed dataset whose namespaces the relay has not learned yet is not ready. A dataset no relay
     /// streams (`volume`) has no stream to finish: its range is ready, for a generation, once the member's latest
     /// acknowledgement, of the latest set, reports holding a copy for that generation (#114 / S-06,
-    /// `docs/spec/handoff.tla` with `Reported`). The publisher counts it only for the owner's current generation.
+    /// `docs/spec/handoff.tla` with `Reported`). The publisher counts it only for the owner's current generation. A pushed
+    /// dataset that [`reports_holdings`] (`cdn`) needs both: its streams done and the latest acknowledgement, of the
+    /// latest set, reporting the span held (#91 / B-43, `docs/spec/handoff.tla` with `Bytes`).
     pub fn ready(&self) -> siblings::Ready {
         let datasets: BTreeSet<String> = self
             .0
@@ -564,17 +640,10 @@ impl Hub {
             .flat_map(|sub| sub.pushed.keys().cloned())
             .filter(|dataset| pushed(dataset))
             .collect();
-        let heads: BTreeMap<String, Vec<(String, u64)>> = datasets
+        let heads: BTreeMap<String, Vec<(String, Option<u64>)>> = datasets
             .into_iter()
             .map(|dataset| {
-                let heads = self
-                    .namespaces(&dataset)
-                    .into_iter()
-                    .map(|namespace| {
-                        let head = self.source_head(&(dataset.clone(), namespace.clone()));
-                        (namespace, head.unwrap_or(0))
-                    })
-                    .collect();
+                let heads = self.heads(&dataset);
                 (dataset, heads)
             })
             .collect();
@@ -630,18 +699,16 @@ impl Hub {
                     .spans
                     .iter()
                     .map(|s| (s.start, s.end, 0))
+                    // Streams first: fixing a target there discards a report read before it.
                     .filter(|&(start, end, _)| {
-                        namespaces.iter().all(|(namespace, head)| {
-                            follows
-                                .get_mut(&(
-                                    (dataset.clone(), namespace.clone()),
-                                    Some((start, end)),
-                                ))
-                                .is_some_and(|interest| {
-                                    !interest.confirming
-                                        && interest.acked >= *interest.target.get_or_insert(*head)
-                                })
-                        })
+                        streamed(follows, reported, dataset, namespaces, (start, end))
+                            && (!reports_holdings(dataset)
+                                || reported.get(dataset).is_some_and(|(revision, held)| {
+                                    *revision >= frame.revision
+                                        && held
+                                            .iter()
+                                            .any(|(s, e, _)| ranges::within((start, end), (*s, *e)))
+                                }))
                     })
                     .collect();
                 if !spans.is_empty() {
@@ -650,6 +717,16 @@ impl Hub {
             }
         }
         ready
+    }
+    /// Each namespace of pushed `dataset` this relay knows, with its source head when known.
+    fn heads(&self, dataset: &str) -> Vec<(String, Option<u64>)> {
+        self.namespaces(dataset)
+            .into_iter()
+            .map(|namespace| {
+                let head = self.source_head(&(dataset.to_owned(), namespace.clone()));
+                (namespace, head)
+            })
+            .collect()
     }
     fn head(&self, key: &Key) -> Arc<Watched<Option<u64>>> {
         let mut heads = self.0.heads.lock().unwrap();
@@ -665,7 +742,9 @@ impl Hub {
             Ok(None) => {}
         }
         if let Some(writer) = &self.0.writer {
-            return Some(writer.log().head(&key.0, &key.1).get());
+            return writer
+                .serving()
+                .then(|| writer.log().head(&key.0, &key.1).get());
         }
         let head = self.head(key);
         if head.get().is_none()
@@ -747,6 +826,7 @@ impl Hub {
         next
     }
     fn remove(&self, id: u64) {
+        self.0.fresh.lock().unwrap().remove(id);
         let removed = self.0.subscribers.lock().unwrap().remove(&id);
         if let Some(sub) = removed {
             sub.closed.update(|v| *v = true);
@@ -767,6 +847,40 @@ impl Hub {
             }
         }
         self.changed();
+    }
+    /// A subscriber's freshness ask (#140 / B-57b). The writer answers from its live head; a relay from an answer to
+    /// its own upward ask. An ask about anything else, or an answer that finds a full queue, is dropped: the asker's
+    /// proofs only age.
+    async fn fresh(&self, id: u64, ask: pb::Fresh) {
+        if !fresh::askable(&ask.dataset, &ask.namespace) {
+            return;
+        }
+        let answer = if let Some(writer) = &self.0.writer {
+            writer
+                .fresh_head(&ask.dataset, &ask.namespace)
+                .await
+                .map(|head| pb::Fresh {
+                    head,
+                    age_ms: 0,
+                    ..ask
+                })
+        } else {
+            let mut asks = self.0.fresh.lock().unwrap();
+            let answer = asks.ask(id, &ask, crate::monotonic_now());
+            if asks.wanted() {
+                self.0.fresh_wanted.update(|v| *v = v.wrapping_add(1));
+            }
+            answer
+        };
+        if let Some(answer) = answer {
+            let _ = self.enqueue(
+                id,
+                pb::RelayFrame {
+                    kind: Some(pb::relay_frame::Kind::Fresh(answer)),
+                },
+                None,
+            );
+        }
     }
     /// The first member must arrive on a leaf Hello; later ones may change only its status, unhealthy datasets and range
     /// sizes.
@@ -905,6 +1019,9 @@ impl Hub {
                         interest.confirming = confirming;
                         if confirming {
                             interest.target = None;
+                            // A report read before this bootstrap may miss what it brings.
+                            let ((dataset, _), span) = key;
+                            forget_report(&mut sub.reported, dataset, *span);
                         }
                     }
                 }
@@ -1140,6 +1257,9 @@ impl Hub {
             });
         }
         if let Some(writer) = &self.0.writer {
+            if !writer.serving() {
+                return Err(not_leader());
+            }
             return writer
                 .log()
                 .read(&key.0, &key.1, from, 256)
@@ -1704,6 +1824,9 @@ impl Hub {
                     _=recheck.as_mut(), if local_recovery=>recheck.as_mut().reset(crate::monotonic_now()+PROGRESS),
                 }
             } else if let Some(writer) = &self.0.writer {
+                if !writer.serving() {
+                    return Err(not_leader());
+                }
                 let head = writer.log().head(&key.0.0, &key.0.1);
                 tokio::select! {biased;
                     _=changes.wait_until(|v|*v!=local_version)=>{},
@@ -2188,6 +2311,7 @@ impl Hub {
         }
         self.0.stats.connected(Some(peer));
         *last = Some(peer.to_owned());
+        self.0.fresh.lock().unwrap().reconnect();
         // Next expected revision per namespace, from namespace follows and whole-dataset follows alike.
         let mut sent = BTreeMap::<Key, u64>::new();
         let mut sent_datasets = BTreeSet::<String>::new();
@@ -2203,6 +2327,15 @@ impl Hub {
         // left it alone needs no new plan: planning walks every subscriber's follows (#66 / B-61).
         let mut planned = None;
         loop {
+            let fresh_version = self.0.fresh_wanted.get();
+            let asks = self.0.fresh.lock().unwrap().send(crate::monotonic_now());
+            for ask in asks {
+                tx.send(pb::RelayRequest {
+                    kind: Some(pb::relay_request::Kind::Fresh(ask)),
+                })
+                .await
+                .map_err(|_| Status::unavailable("upstream request queue closed"))?;
+            }
             let version = self.0.changed.get();
             if planned != Some(version) {
                 planned = Some(version);
@@ -2290,6 +2423,7 @@ impl Hub {
             }
             let message = tokio::select! {biased;
                 _=self.0.changed.wait_until(|v|*v!=version)=>continue,
+                _=self.0.fresh_wanted.wait_until(|v|*v!=fresh_version)=>continue,
                 _=idle.as_mut()=>{
                     if received+IDLE>crate::monotonic_now() {
                         idle.as_mut().reset(received+IDLE);
@@ -2372,6 +2506,23 @@ impl Hub {
                     })
                     .await
                     .map_err(|_| Status::unavailable("upstream request queue closed"))?;
+                }
+                Some(pb::relay_frame::Kind::Fresh(answer)) => {
+                    let answers = self
+                        .0
+                        .fresh
+                        .lock()
+                        .unwrap()
+                        .answered(&answer, crate::monotonic_now());
+                    for (id, answer) in answers {
+                        let _ = self.enqueue(
+                            id,
+                            pb::RelayFrame {
+                                kind: Some(pb::relay_frame::Kind::Fresh(answer)),
+                            },
+                            None,
+                        );
+                    }
                 }
                 Some(pb::relay_frame::Kind::Error(e)) => {
                     return Err(Status::new(tonic::Code::from_i32(e.code as i32), e.detail));
@@ -2457,6 +2608,10 @@ pub fn authorize(
         }
         _ => Ok(()),
     }
+}
+
+fn not_leader() -> Status {
+    Status::unavailable("this write API voter is not the leader")
 }
 
 #[tonic::async_trait]
@@ -2558,6 +2713,15 @@ impl pb::relay_server::Relay for Hub {
             authorize(caller, self.0.tier, self.cell(), tier, member.as_ref())
                 .inspect_err(|status| tracing::warn!(?caller, %status, "relay session rejected"))?;
         }
+        // A follower of the write API's Raft group has nothing to stream: relays try their next upstream.
+        if self
+            .0
+            .writer
+            .as_ref()
+            .is_some_and(|writer| !writer.serving())
+        {
+            return Err(not_leader());
+        }
         let (tx, rx) = mpsc::channel(MAX_EVENTS);
         let bytes = Arc::new(AtomicUsize::new(0));
         let events = Arc::new(AtomicUsize::new(0));
@@ -2627,6 +2791,7 @@ impl pb::relay_server::Relay for Hub {
                             Some(pb::relay_request::Kind::Progress(true))=>{},
                             Some(pb::relay_request::Kind::Member(m))=>if !hub.member(id,m){break},
                             Some(pb::relay_request::Kind::Ranges(a))=>hub.ranges_acked(id,a),
+                            Some(pb::relay_request::Kind::Fresh(f))=>hub.fresh(id,f).await,
                             _=>break,
                         }},
                         _=>break,

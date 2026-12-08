@@ -122,6 +122,8 @@ pub struct Service {
     cold: Option<Arc<Cold>>,
     /// Serve only ranges the store holds a complete copy of (S-06).
     gated: bool,
+    /// Appends, reads and scans served, by range, for placement (#127 / S-19).
+    pub load: Arc<crate::load::Load>,
 }
 
 /// When each holder host was last seen, by (cell, host).
@@ -209,6 +211,7 @@ impl Service {
             cell: cell.to_owned(),
             cold: None,
             gated: false,
+            load: Arc::default(),
         })
     }
 
@@ -390,6 +393,11 @@ impl pb::volume_server::Volume for Service {
         )?;
         let request = Arc::new(request.into_inner());
         let outcome = self.append_once(&request).await?;
+        if let Ok(actor) = self.actor(request.actor.as_ref()) {
+            let bytes: usize = request.entries.iter().map(Message::encoded_len).sum();
+            self.load
+                .record(actor.hash(), 1 + bytes as u64 / crate::load::APPEND_BYTES);
+        }
         // A slot whose log ends below what S3 holds skips to it, so a holder that recovered from a slot that truncated
         // can append here (S-06, `Skip` in volume.tla). The answer then names the new end, from which the holder
         // resends.
@@ -511,6 +519,7 @@ impl pb::volume_server::Volume for Service {
         let cell = self.cell_of(&request);
         let request = request.into_inner();
         let actor = self.actor(request.actor.as_ref())?;
+        self.load.record(actor.hash(), 1);
         let store = self.store.clone();
         let keys = request.keys.clone();
         let (answer, mut values, missing) =
@@ -549,6 +558,7 @@ impl pb::volume_server::Volume for Service {
         let parsed = request.actor.as_ref();
         let limit = request.limit.clamp(1, store::MAX_LIMIT);
         let mut start = request.start;
+        self.load.record(self.actor(parsed)?.hash(), 1);
         // A page of overlay deletes can hide every S3 key up to where it ends; scan on past it.
         loop {
             let actor = self.actor(parsed)?;

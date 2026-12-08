@@ -195,6 +195,55 @@ with 2,580,868,106 generated and 192,578,110 distinct states, 41 million left on
 bugs were not run. It is therefore not among `scripts/tlc.sh`'s default models; `scripts/tlc.sh handoff-volume-split`
 runs it and its bugs alone.
 
+### Streamed data and reported bytes (`cdn`, #91 / B-43)
+
+A `cdn` range's relay streams carry its ref keys, and those name artifacts whose bytes the node fetches itself
+(`cdn.md` §3), from the range's other holders first, then the owners ahead of it and S3. Step 3 alone would make a new owner `ready` once its
+ref keys arrive, before it holds the bytes, and step 4 would then drop the leaving owner: after two moves of one range,
+back to back or together (a drain of both owners), no owner holds the artifacts. So a `cdn` owner needs both: its
+streams done as in step 3, and its latest `RangesAck`, of the latest set, reporting the span held
+(`capabilities::reports_holdings`). The node reports a span held once every artifact a ref key in it retains is in its
+cache, or S3 proved it absent (user decision 2026-12-04: an orphan ref key does not hold a handoff back). That proof
+holds only while the artifact's ref keys are the ones it was checked for, and only when every holder asked answered: a
+new ref key, as a publish writes after its upload, or a holder that failed, leaves the span unheld until a later pass.
+A holder that fails for another reason, or one the directory lists that is not a member the node can ask, is skipped
+for the owners ahead and S3, and then no absence is recorded even if every holder it could ask and S3 answer absent:
+the span stays unheld. Each repair attempt starts without the evidence, reporting at once if it dropped some, so only
+its own answer counts, and a repair that fills the cache or records absence reports at once. A holder or S3 that is
+overloaded ends the repair pass, and an S3 error leaves the artifact missing: in either case the span stays unheld until a
+later pass fetches the artifact. A copy still catching up names no artifact it lacks, so it would look held: the holding relay
+keeps a reported span only if the member had acknowledged its streams through their target when the report arrived.
+Acknowledgements and reports share the member's ordered stream, so such a report was read after the copy caught up. The
+node acknowledges again after each prewarm pass (`Session::reporter`). Nothing is stored and there are no generations:
+each report is read afresh from the ref keys and the cache, and a revoked span has no stream, so it never counts. A
+bootstrap of a span's stream discards the member's report of it, so only a report read after the bootstrap caught up
+counts again. A namespace whose source head the relay does not know yet, or whose bootstrap awaits confirmation, fixes no
+catch-up target; when one is fixed, the member's report of the span is discarded as well, since it may rest on a copy
+behind that target. A report read while the head was unknown counts only until the head becomes known.
+
+`handoff.tla` models this with `Bytes = TRUE` (`handoff-cdn.cfg`). `copy` is the streamed data as in step 3, `bytes`
+whether the node holds every artifact its copy names that S3 has (`Fetch`, which needs the copy), and `rep` its latest
+report. An artifact S3 proved absent has no bytes anywhere, so nothing is owed for it and the model leaves it out.
+`BytesHeld` checks that every `ready` or `leaving` owner holds the bytes, so with `NoDropBeforeReady` a range keeps a
+holder of every artifact S3 has through every handoff while one of its holders remains in membership. Once the last
+holder is removed from membership (killed past the grace period), its entry may go and `BytesHeld` holds vacuously: the
+new owners repair from S3, and the checks promise no L2 holder through such a failure. The model's restart guarantee
+applies only to bytes that persist on disk (#84 / B-36). Artifacts larger than Foyer's 16 MiB block remain memory-only
+and are lost when their holder restarts; the model does not guarantee a holder for those bytes after restart.
+The model has no cache capacity either. Foyer evicts on its own under memory or disk pressure, independent of B-44's
+coordinated eviction, and a `ready` holder that loses an artifact so is not modeled: `BytesHeld` promises no L2 holder
+after such a loss, and the artifact is fetched again from another holder or S3.
+
+| `Bug` | Breaks | What it does |
+| --- | --- | --- |
+| `streams-only` | `BytesHeld` | Readiness checks only the streams, as before #91 / B-43 |
+| `vacuous` | `BytesHeld` | The node reports a range whose copy is incomplete, which names nothing missing, as held |
+
+`handoff-cdn` (two nodes, both carriers, one point, `MaxRev = 4`, one cut, no flips) generated 8,153,348 and
+found 682,071 distinct states, depth 35, no violation (32 s, 4 workers, 4 GB heap, 2026-12-04). Both bugs break
+`BytesHeld`. The other `handoff` configs set `Bytes = FALSE`, which disables `Fetch` and the bytes report and leaves
+their behaviour unchanged.
+
 ## Drain records
 
 #68 / B-21b. An operator drains a node or a cell by writing the entry `drain/{id}` into the cell's membership namespace

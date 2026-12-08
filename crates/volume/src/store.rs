@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bedrock_lib::actors::ActorId;
+use bedrock_lib::placement::FLUSH_LAG_MS;
 use bedrock_lib::replication::pb::{RangeSize, Span};
 use bedrock_lib::storage::{
     ErrorContext, KeyRange, StorageEngine, StorageError, StorageResult, WriteBatch, WriteOp,
@@ -2455,6 +2456,7 @@ impl Store {
             bytes,
             middle: if inside { high as u64 } else { 0 },
             healing: self.healing(start, end)?,
+            ..Default::default()
         })
     }
 
@@ -2597,17 +2599,28 @@ impl Store {
     }
 }
 
-/// Whether `new` sizes are worth a membership write over the `published` ones: the ranges differ, or one range's bytes
-/// moved by more than an eighth and 1 MiB. Placement's own band absorbs smaller drift.
+/// Whether `new` sizes are worth a membership write over the `published` ones: the ranges differ, one range's bytes
+/// moved by more than an eighth and 1 MiB, its total load by more than an eighth and [`LOAD_STEP`], it now publishes its
+/// sub-buckets, or its flush lag crossed [`FLUSH_LAG_MS`]. Placement's own band absorbs smaller drift.
+// ponytail: only a range's total load is compared; republish on sub-bucket shifts if splits cut at stale edges.
 pub fn worth_publishing(published: &[RangeSize], new: &[RangeSize]) -> bool {
+    let lagging = |size: &RangeSize| size.lag_ms >= FLUSH_LAG_MS;
     published.len() != new.len()
         || published.iter().zip(new).any(|(old, new)| {
             let moved = old.bytes.abs_diff(new.bytes);
+            let (was, is) = (old.load.iter().sum::<u64>(), new.load.iter().sum::<u64>());
+            let shifted = was.abs_diff(is);
             old.span != new.span
                 || old.healing != new.healing
                 || (moved > old.bytes / 8 && moved > 1 << 20)
+                || (shifted > was / 8 && shifted > LOAD_STEP)
+                || old.load.len() != new.load.len()
+                || lagging(old) != lagging(new)
         })
 }
+
+/// Load changes below this, in served cost per measure, are not worth a membership write.
+const LOAD_STEP: u64 = 64;
 
 #[cfg(test)]
 #[path = "../tests/unit/store.rs"]

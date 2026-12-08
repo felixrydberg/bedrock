@@ -229,12 +229,16 @@ relay checks it, is `handoff.tla` with `Reported` ([membership.md](membership.md
   lease ended, is woken through the Gateway: its host claims it, which lifts the slot, finds nothing due and releases
   it when idle. A holder whose slot answers as repaired at or above its own epoch stops, so its next event claims
   above the floor. The heal is an ordinary claim, so `volume.tla` needs no new action.
-- **Healing gate.** While a range holds a repaired actor, its owner reports the range `healing` with its size, and
-  the relay takes no rebalance donor from it (`StartHandoff` waits in `volume.tla`). Rivet's Depot does the same: a
-  membership change waits until the learner is in sync for every volume. Without the gate a planned handoff moved
-  another slot of the range before the heal, and the next loss of the receiving node left an actor one voter
-  (#77 / B-58, soak seed 1). Replacing a removed member is not gated. Losing two voting copies before a heal still
-  leaves the actor without a quorum, as Depot's lost in-sync histories do.
+- **Healing gate.** While a range holds a repaired actor, or is still marked repaired (an actor first written there
+  would start repaired), its owner reports the range `healing` with its size. An owner that has not reported the
+  range whole counts as healing too. The relay then starts no handoff of the range: no rebalance donor, drain,
+  failure-domain move, excess-owner removal or lag relief (`StartHandoff` waits in `volume.tla`). Adding a missing
+  owner is not gated, and a lost owner is released for replacement only while two other owners of each of its
+  ranges are whole voters. Rivet's Depot does the same: a membership change waits until the learner is in sync for
+  every volume. Without the gate a planned handoff moved another slot of the range before the heal, and the next loss
+  of the receiving node left an actor one voter (#77 / B-58, soak seed 1); a marked range that held no actor yet
+  reported nothing healing, so placement replaced another of its owners (sweep seed 133). Losing two voting copies
+  before a heal still leaves the actor without a quorum, as Depot's lost in-sync histories do.
 - **Readiness.** The node holds a range only once the copy is complete, and only for the assignment generation it
   copied for. It reports what it holds. A pushed set that no longer lists the range, or lists it for another
   generation, makes the node forget the copy, and a copy that saw such a set while it ran is not held. This makes the

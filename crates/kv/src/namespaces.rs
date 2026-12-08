@@ -196,7 +196,8 @@ struct OperationLabels {
 
 /// `bedrock-api`'s write endpoint.
 pub struct Api {
-    pub address: String,
+    /// Every write API voter's endpoint, tried in order until the leader answers.
+    pub addresses: Vec<String>,
     pub token: String,
     pub tls: Option<Arc<Tls>>,
 }
@@ -232,19 +233,26 @@ impl Api {
             Some(_) => hyper::Method::PUT,
             None => hyper::Method::DELETE,
         };
-        let request = hyper::Request::builder()
-            .method(method)
-            .uri(path)
-            .header("host", bedrock_lib::transport::host_of(&self.address))
-            .header("authorization", format!("Bearer {}", self.token))
-            .header("if-match", expected.to_string())
-            .header("idempotency-key", idempotency)
-            .body(Full::new(Bytes::from(body.unwrap_or_default())))
-            .map_err(|e| Error::Invalid(e.to_string()))?;
-        let (status, body) =
-            bedrock_lib::http::send(&self.address, self.tls.as_deref(), request, API_TIMEOUT)
-                .await
-                .map_err(Error::Unavailable)?;
+        let body = Bytes::from(body.unwrap_or_default());
+        let request = |address: &str| {
+            hyper::Request::builder()
+                .method(method.clone())
+                .uri(path.as_str())
+                .header("host", bedrock_lib::transport::host_of(address))
+                .header("authorization", format!("Bearer {}", self.token))
+                .header("if-match", expected.to_string())
+                .header("idempotency-key", idempotency)
+                .body(Full::new(body.clone()))
+                .map_err(|e| e.to_string())
+        };
+        let (status, body) = bedrock_lib::http::send_first(
+            &self.addresses,
+            self.tls.as_deref(),
+            request,
+            API_TIMEOUT,
+        )
+        .await
+        .map_err(Error::Unavailable)?;
         let body = String::from_utf8_lossy(&body);
         match status {
             StatusCode::OK => body

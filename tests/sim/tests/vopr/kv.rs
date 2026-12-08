@@ -935,7 +935,10 @@ async fn list(run: &Run, namespace: &Namespace, minimum: u64) -> bool {
         if next == cursor {
             run.check(Err(Violation {
                 invariant: "MinRevisionReads",
-                detail: format!("{} listing at {revision} repeated cursor {next:?}", namespace.id),
+                detail: format!(
+                    "{} listing at {revision} repeated cursor {next:?}",
+                    namespace.id
+                ),
             }));
             return true;
         }
