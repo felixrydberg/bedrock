@@ -53,6 +53,11 @@ async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) 
     next.run(request).await
 }
 
+/// The address of the connection a request arrived on, as an `axum::Extension`. axum's `ConnectInfo` needs its `tokio`
+/// feature, which simulation builds leave out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peer(pub std::net::SocketAddr);
+
 /// At most `permits` open connections, each closed after `lifetime` so idle ones cannot hold them; one more is closed
 /// at once and counted in `refused`.
 pub struct Limit {
@@ -61,7 +66,8 @@ pub struct Limit {
     pub refused: prometheus_client::metrics::counter::Counter,
 }
 
-/// Serves `app` over HTTP/1 through hyper, over TLS when `tls` is set, within `limit` when set.
+/// Serves `app` over HTTP/1 through hyper, over TLS when `tls` is set, within `limit` when set. Each request carries
+/// its connection's [`Peer`].
 pub async fn serve(
     listener: TcpListener,
     app: Router,
@@ -70,7 +76,7 @@ pub async fn serve(
 ) {
     loop {
         match listener.accept().await {
-            Ok((stream, _)) => {
+            Ok((stream, peer)) => {
                 let permit = match &limit {
                     None => None,
                     Some(limit) => match limit.permits.clone().try_acquire_owned() {
@@ -81,7 +87,8 @@ pub async fn serve(
                         }
                     },
                 };
-                let service = TowerToHyperService::new(app.clone());
+                let service =
+                    TowerToHyperService::new(app.clone().layer(axum::Extension(Peer(peer))));
                 let tls = tls.clone();
                 let connection = async move {
                     let Some(tls) = tls else {

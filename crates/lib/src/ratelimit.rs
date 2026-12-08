@@ -34,6 +34,8 @@ use crate::monotonic_now;
 
 /// Scopes one limiter tracks at most.
 pub const MAX_SCOPES: usize = 100_000;
+/// How often a full scope table is swept for idle buckets at most.
+const SWEEP: Duration = Duration::from_secs(1);
 /// Metadata naming how long a gRPC caller should wait, in whole milliseconds.
 pub const RETRY_AFTER_MS: &str = "retry-after-ms";
 /// Scopes [`Limiter::introspect`] lists.
@@ -209,8 +211,16 @@ pub struct Limiter {
     exact: BTreeMap<String, Rule>,
     any: Option<Rule>,
     max_scopes: usize,
-    scopes: Mutex<BTreeMap<String, Scope>>,
+    table: Mutex<Table>,
     metrics: Metrics,
+}
+
+#[derive(Default)]
+struct Table {
+    scopes: BTreeMap<String, Scope>,
+    /// After a sweep of a full table freed nothing, the next waits until then, so a flood of new keys costs one sweep
+    /// a [`SWEEP`] rather than one each.
+    no_sweep_before: Option<Instant>,
 }
 
 impl Limiter {
@@ -243,25 +253,29 @@ impl Limiter {
             exact,
             any,
             max_scopes,
-            scopes: Mutex::default(),
+            table: Mutex::default(),
             metrics: metrics.clone(),
         }
     }
 
-    /// Admits one request in scope `key`, or says how long to wait. Call it only after authenticating the caller, so
-    /// strangers can neither create scopes nor drain a tenant's bucket.
+    /// Admits one request in scope `key`, or says how long to wait. Scope by something a caller cannot choose freely:
+    /// an authenticated identity, or a source address.
     pub fn check(&self, key: &str) -> Result<(), Limited> {
         let Some(rule) = self.exact.get(key).or(self.any.as_ref()).copied() else {
             return Ok(());
         };
         let now = monotonic_now();
-        let mut scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
-        if !scopes.contains_key(key) && scopes.len() >= self.max_scopes {
-            // ponytail: an O(scopes) sweep per new key while full; keys come from authenticated callers, so a flood of
-            // fresh keys is not a stranger's to send. Rate-limit the sweep if that changes.
-            scopes.retain(|_, s| !s.bucket.idle(now, s.rule.burst, s.rule.refill));
-            if scopes.len() >= self.max_scopes {
-                drop(scopes);
+        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        if !table.scopes.contains_key(key) && table.scopes.len() >= self.max_scopes {
+            if table.no_sweep_before.is_none_or(|at| now >= at) {
+                table
+                    .scopes
+                    .retain(|_, s| !s.bucket.idle(now, s.rule.burst, s.rule.refill));
+                table.no_sweep_before =
+                    (table.scopes.len() >= self.max_scopes).then_some(now + SWEEP);
+            }
+            if table.scopes.len() >= self.max_scopes {
+                drop(table);
                 self.metrics
                     .failures
                     .get_or_create(&ServiceLabels {
@@ -272,7 +286,7 @@ impl Limiter {
                 return Ok(());
             }
         }
-        let scope = match scopes.entry(key.to_owned()) {
+        let scope = match table.scopes.entry(key.to_owned()) {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => e.insert(Scope {
                 rule,
@@ -286,7 +300,7 @@ impl Limiter {
             Ok(()) => scope.allowed += 1,
             Err(_) => scope.limited += 1,
         }
-        drop(scopes);
+        drop(table);
         self.count(if result.is_ok() { "allowed" } else { "limited" });
         result.map_err(|retry_after| Limited { retry_after })
     }
@@ -304,7 +318,8 @@ impl Limiter {
     /// `/introspect/rate_limits`: the [`TOP`] scopes with the most limited requests, ties by key, and the scope count.
     /// Counts reset when an idle scope is forgotten.
     pub fn introspect(&self) -> serde_json::Value {
-        let scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        let table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        let scopes = &table.scopes;
         let mut ranked: Vec<_> = scopes.iter().collect();
         ranked.sort_by(|a, b| b.1.limited.cmp(&a.1.limited).then(a.0.cmp(b.0)));
         let top: Vec<_> = ranked
