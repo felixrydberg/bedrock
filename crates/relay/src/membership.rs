@@ -404,11 +404,16 @@ pub fn place(
         if entries.is_empty() {
             // A drain's members are `draining`, and its rate bounds the handoffs (#68 / B-21b).
             let drained = drain::apply(&members, drains, dataset);
-            let moving = drain::moving(drains, max_moving);
-            entries = placement::assign(directory, &drained, &unhealthy, replicas, moving);
             // A cell's first owners of a dataset no relay streams (`volume`) have nothing anywhere to copy, so they start
-            // `ready` (#114 / S-06). Every later owner copies and reports.
-            if directory.is_empty() && !pushed(dataset) {
+            // `ready` (#114 / S-06), and the handoff limit does not bound that plan. Every later owner copies and reports.
+            let bootstrap = directory.is_empty() && !pushed(dataset);
+            let moving = if bootstrap {
+                usize::MAX
+            } else {
+                drain::moving(drains, max_moving)
+            };
+            entries = placement::assign(directory, &drained, &unhealthy, replicas, moving);
+            if bootstrap {
                 // An ownerless initial write would consume this bootstrap before any node joins (#148 / S-20b).
                 // Like handoff.tla's Write guard, keep the initial empty view until the plan has an owner. It waits for
                 // `replicas` of them: an owner added later copies from fewer than a quorum of slots, which leaves the range

@@ -1516,6 +1516,21 @@ fn a_sealed_range_refuses_reservations_claims_and_appends() {
     assert!(matches!(reopened.reserve(&actor, 2, 0), Err(Error::Sealed)));
 }
 
+/// An import keeps a repaired span's slot repaired, so it is woken at 0 until a claim lifts it, also after a restart,
+/// though it has no alarm of its own.
+#[test]
+fn an_import_into_a_repaired_range_stays_due_until_a_claim_lifts_it() {
+    let engine = Arc::new(MemoryEngine::new("volume"));
+    let store = Store::new(engine.clone());
+    let actor = actor();
+    store.mark_repaired(0, 0).unwrap();
+    store.import(&actor, 3, 5, None, 0).unwrap();
+    assert_eq!(store.due_alarms(100).unwrap()[0].at_ms, 0);
+    let reopened = Store::new(engine);
+    reopened.recover().unwrap();
+    assert_eq!(reopened.due_alarms(100).unwrap()[0].at_ms, 0);
+}
+
 #[test]
 fn an_actor_with_no_record_in_a_repaired_range_starts_repaired() {
     let store = store();
@@ -1632,6 +1647,17 @@ fn a_repaired_actor_is_due_at_zero_until_a_newer_claim_lets_its_slot_vote() {
     );
     assert!(due(&reopened).is_empty());
     assert!(!reopened.size(0, 0).unwrap().healing);
+}
+
+/// Sweep seed 133 (#77 / B-58): a range a repair left marked held no actor yet, so it reported nothing healing, and
+/// placement replaced another of its owners. Actors first written there later started repaired on two slots.
+#[test]
+fn a_range_marked_repaired_heals_only_once_the_mark_is_lifted() {
+    let store = store();
+    store.mark_repaired(0, 0).unwrap();
+    assert!(store.size(0, 0).unwrap().healing);
+    store.unmark_repaired(0, 0).unwrap();
+    assert!(!store.size(0, 0).unwrap().healing);
 }
 
 #[test]

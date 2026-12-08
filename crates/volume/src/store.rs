@@ -893,7 +893,6 @@ impl Store {
             let mut batch = WriteBatch::default();
             self.save(&mut batch, &actor, &old, &seen)?;
             self.commit(batch)?;
-            self.heal(&actor);
             return Ok(());
         }
         let here = self
@@ -966,9 +965,6 @@ impl Store {
         let old = here.unwrap_or_default();
         self.save(&mut batch, &actor, &old, &new)?;
         self.commit(batch)?;
-        if new.repaired {
-            self.heal(&actor);
-        }
         // A copied log may replace an earlier summary at the same sequence boundaries.
         self.alarm_summaries
             .lock()
@@ -1531,6 +1527,11 @@ impl Store {
         }
         if let Some(is) = is {
             batch.put(is, Vec::new());
+        }
+        // Every write of a repaired claim (a copy, a claim, an import) keeps it hinted until a claim lifts it. A hint
+        // before the commit lands is only a spare scan.
+        if new.repaired {
+            self.heal(actor);
         }
         Self::index(batch, gone_key(actor, old), gone_key(actor, new));
         batch.put(claim_key(actor), new.encode_to_vec());
@@ -2457,10 +2458,15 @@ impl Store {
         })
     }
 
-    /// Whether `[start, end)` holds a repaired actor that still waits for a claim to vote here. Every one is among the
-    /// alarm hints until then (`heal`), so only those are read.
+    /// Whether `[start, end)` holds a repaired actor that still waits for a claim to vote here, or is still marked
+    /// repaired: an actor first written there later starts repaired, so the span heals only once a clean repair lifts
+    /// the mark (sweep seed 133, #77 / B-58). Every repaired actor is among the alarm hints until then (`heal`), so
+    /// only those are read.
     // ponytail: one claim read per hinted actor in the span; an in-memory count per span if hints grow large.
     fn healing(&self, start: u64, end: u64) -> StorageResult<bool> {
+        if self.marks().repaired.overlaps(start, end) {
+            return Ok(true);
+        }
         let range = span(start, end);
         let prefixes: Vec<_> = self
             .alarms
@@ -2532,6 +2538,13 @@ impl Store {
                     pb::ClaimRecord::decode(value.as_slice()).map_err(|e| corrupt("a claim", e))?;
                 kind = claim.kind;
                 let pending = end(&claim).seq > claim.committed;
+                // A repaired actor stays hinted until a claim lifts it, alarm or not.
+                if claim.repaired && claim.deleted.is_none() && claim.moved.is_none() {
+                    self.alarms
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(key[..at].to_vec());
+                }
                 if (pending || claim.alarm_ms.is_some())
                     && let Some(parsed) = Actor::parse(&key[..at], kind)
                 {

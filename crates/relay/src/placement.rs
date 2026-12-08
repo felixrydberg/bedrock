@@ -188,21 +188,22 @@ impl<'a> Plan<'a> {
             if let Some(best) = estimates.reduce(|a, b| if b.0 > a.0 { b } else { a }) {
                 known.insert(start, best);
             }
-            // A holder that reports sizes but not yet this range has not shown it healed: a repair's report follows
-            // its ready report by up to a measuring period.
-            let healing = owners
-                .iter()
-                .filter(|o| o.state != State::Populating)
-                .any(|o| {
-                    reports.get(o.node.as_str()).is_some_and(|reports| {
-                        estimate(reports, from, end).is_none()
-                            || reports
-                                .range(..end)
-                                .rev()
-                                .take_while(|(_, r)| r.end > from)
-                                .any(|(_, r)| r.healing)
-                    })
-                });
+            // A holder that has not reported this range has not shown it healed: a repair's report follows its ready
+            // report by up to a measuring period. Without any reports (a dataset that publishes no sizes) nothing heals.
+            let healing = !reports.is_empty()
+                && owners
+                    .iter()
+                    .filter(|o| o.state != State::Populating)
+                    .any(|o| {
+                        reports.get(o.node.as_str()).is_none_or(|reports| {
+                            estimate(reports, from, end).is_none()
+                                || reports
+                                    .range(..end)
+                                    .rev()
+                                    .take_while(|(_, r)| r.end > from)
+                                    .any(|(_, r)| r.healing)
+                        })
+                    });
             if healing {
                 healing_starts.push(start);
             }
@@ -335,7 +336,8 @@ impl<'a> Plan<'a> {
                 break;
             }
             let owners = &self.ranges[&start];
-            if owners.iter().any(|o| o.state != State::Ready) {
+            // A move hands off one of a healing range's voting slots, as a rebalance does ([`Plan::donor_range`]).
+            if self.healing.contains(&start) || owners.iter().any(|o| o.state != State::Ready) {
                 continue;
             }
             let held: Vec<_> = owners.iter().filter(|o| holds(o)).collect();

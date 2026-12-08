@@ -798,6 +798,13 @@ async fn replicate(shared: Arc<Shared>, i: usize) {
                 return;
             }
             Some(Refusal::LogGap) => {
+                // A repaired slot lacks the log it lost; dropping it would leave it unheard until another claim.
+                if repaired_above(&slot, shared.epoch) {
+                    return shared.fence(
+                        &mut state,
+                        format!("slot {i} was repaired at reservation {}", slot.reserved),
+                    );
+                }
                 if from <= state.base + 1 {
                     drop(state);
                     return shared.lose(

@@ -270,12 +270,17 @@ impl History {
         Ok(())
     }
 
-    /// Whether `revision` of `stream` falls inside a bootstrap's gap, where the state is not known. Counts the check it
-    /// skips.
+    /// Whether `revision` of `stream` falls inside a bootstrap's gap where the state is not known: a sequence of the gap at
+    /// or below it is still unknown. Counts the check it skips.
     pub fn blind(&self, stream: &Stream, revision: u64) -> bool {
+        let operations = self.streams.get(stream);
         let blind = self.gaps.get(stream).is_some_and(|gaps| {
-            gaps.iter()
-                .any(|g| g.from <= revision && revision < g.through)
+            gaps.iter().any(|g| {
+                g.from <= revision
+                    && revision < g.through
+                    && operations
+                        .is_some_and(|o| o.range(g.from..=revision).any(|(_, o)| o.unknown))
+            })
         });
         self.skipped.set(self.skipped.get() + u64::from(blind));
         blind
@@ -471,23 +476,24 @@ impl History {
         versions.range(..=revision).next_back()?.1.as_deref()
     }
 
-    /// Whether `key` held `observed` after `from` or after any later revision the history knows: what an answer that
-    /// names no revision of its own, at least `from`, can be checked against.
-    pub fn held_since(
+    /// Whether `key` held `observed` after some revision from `from` through `through`: what an answer that names no
+    /// revision of its own, at least `from` and served before any write past `through` could commit, is checked against.
+    pub fn held_between(
         &self,
         stream: &Stream,
         from: u64,
+        through: u64,
         key: &[u8],
         observed: Option<&[u8]>,
     ) -> bool {
         if self.blind(stream, from) {
             return true;
         }
-        let known = self.known_through(stream);
-        let later = known > from
+        let last = self.known_through(stream).min(through);
+        let later = last > from
             && self.versions(stream, key).is_some_and(|versions| {
                 versions
-                    .range(from + 1..=known)
+                    .range(from + 1..=last)
                     .any(|(_, value)| value.as_deref() == observed)
             });
         self.value_at(stream, from, key) == observed || later

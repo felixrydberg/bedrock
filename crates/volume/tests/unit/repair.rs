@@ -5,6 +5,22 @@ use bedrock_lib::storage::memory::MemoryEngine;
 
 use super::*;
 
+/// Sources of other cells may split a range differently; a copy counts how many cover each hash.
+#[test]
+fn coverage_counts_sources_per_hash() {
+    let s = |start, end| Source {
+        cell: "c".into(),
+        node: "n".into(),
+        start,
+        end,
+    };
+    assert_eq!(coverage(&[s(0, 10), s(0, 5), s(5, 10)], 0, 10), 2);
+    assert_eq!(coverage(&[s(0, 0), s(0, 10), s(10, 0)], 0, 0), 2);
+    // Two of the first half and none of the second.
+    assert_eq!(coverage(&[s(0, 5), s(0, 5)], 0, 10), 0);
+    assert_eq!(coverage(&[], 0, 10), 0);
+}
+
 fn actor() -> pb::Actor {
     pb::Actor {
         namespace: "ns".into(),

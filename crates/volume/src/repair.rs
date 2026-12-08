@@ -74,7 +74,7 @@ pub struct Repair {
     node: String,
     cell: String,
     /// When this node first tried each range's clean repair, by start and end ([`HOLD`]).
-    // ponytail: an entry stays if the range changes before its repair lands; prune on revoke if that piles up.
+    // ponytail: an entry of a range that split before its repair landed stays until the range is revoked.
     holding: Mutex<BTreeMap<(u64, u64), tokio::time::Instant>>,
 }
 
@@ -135,6 +135,11 @@ impl Repair {
                 if !owners.iter().any(|o| o.state == State::Ready) {
                     return Ok(false);
                 }
+                // A later loss of the range starts its own hold.
+                self.holding
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .retain(|(s, e), _| !overlaps((*s, *e), (start, end)));
                 // Records left without a mark (a pushed set forgot the hold first, or a copy was cut short) go too.
                 // ponytail: one seek per unowned range per pass; keep a cleanup mark if cells grow many ranges.
                 let store = self.store.clone();
@@ -224,17 +229,14 @@ impl Repair {
             .iter()
             .filter(|o| o.node != self.node && o.state != State::Populating)
             .count();
-        let mut parts: BTreeMap<(u64, u64), usize> = BTreeMap::new();
-        for source in &sources {
-            *parts.entry((source.start, source.end)).or_default() += 1;
-        }
-        if listed >= 2 && (parts.is_empty() || parts.values().any(|n| *n < 2)) {
+        let covered = coverage(&sources, start, end);
+        if listed >= 2 && covered < 2 {
             return Err(Status::unavailable(
                 "the routes list fewer sources than this node's view",
             ));
         }
         // Only a copy that may come out clean lifts the mark, so only it waits out the claims in flight at the loss.
-        if !parts.is_empty() && parts.values().all(|n| *n >= 2) {
+        if covered >= 2 {
             let now = bedrock_lib::monotonic_now();
             let first = *self
                 .holding
@@ -276,11 +278,7 @@ impl Repair {
         .map_err(status)?;
         // A repair that copies at least two slots of every part, none of them repaired, leaves no actor unseen that
         // could hold a promise, so it lifts the range mark (`volume.tla` `Blank`, #77 / B-58).
-        let mut parts: BTreeMap<(u64, u64), usize> = BTreeMap::new();
-        for source in sources {
-            *parts.entry((source.start, source.end)).or_default() += 1;
-        }
-        let mut clean = repair && !parts.is_empty() && parts.values().all(|n| *n >= 2);
+        let mut clean = repair && coverage(sources, start, end) >= 2;
         for source in sources {
             let mut after = Vec::new();
             let mut actor: Vec<pb::Record> = Vec::new();
@@ -413,6 +411,32 @@ impl Repair {
             .await?
             .map_err(status)
     }
+}
+
+/// Whether `[a.0, a.1)` and `[b.0, b.1)` share a hash, `end` 0 meaning 2⁶⁴.
+fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
+    (a.1 == 0 || b.0 < a.1) && (b.1 == 0 || a.0 < b.1)
+}
+
+/// The fewest sources covering any hash of `[start, end)`: sources of different cells may split it differently.
+fn coverage(sources: &[Source], start: u64, end: u64) -> usize {
+    let top = |e: u64| if e == 0 { 1u128 << 64 } else { u128::from(e) };
+    let (from, to) = (u128::from(start), top(end));
+    let mut cuts: Vec<u128> = sources
+        .iter()
+        .flat_map(|s| [u128::from(s.start), top(s.end)])
+        .filter(|c| from < *c && *c < to)
+        .chain([from])
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts.iter()
+        .map(|&at| {
+            let covers = |s: &&Source| u128::from(s.start) <= at && at < top(s.end);
+            sources.iter().filter(covers).count()
+        })
+        .min()
+        .unwrap_or(0)
 }
 
 /// Whether one actor's records agree with its claim: its log holds exactly the entries after the flushed point through

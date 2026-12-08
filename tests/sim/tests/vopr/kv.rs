@@ -34,6 +34,8 @@ pub struct Load {
     pub running: AtomicBool,
     /// Tasks still sending; each finishes what it started.
     pub tasks: AtomicUsize,
+    /// Creates whose namespace is not known yet: a listing may show it.
+    creating: AtomicUsize,
     state: Mutex<State>,
     /// Answers by request type, so a seed shows what it exercised.
     pub answered: Mutex<BTreeMap<&'static str, u64>>,
@@ -57,6 +59,9 @@ struct Namespace {
     created: u64,
     /// The highest revision a client saw acknowledged: the next read's minimum.
     acked: AtomicU64,
+    /// Writes sent so far. Each commits at most one revision, so an answer served before the `n`th write was sent
+    /// reflects a revision of at most `n - 1`.
+    started: AtomicU64,
     deleting: AtomicBool,
     /// Checks of answers that name no revision, run once the namespace's history is complete.
     deferred: Mutex<Vec<Check>>,
@@ -245,7 +250,10 @@ async fn lifecycle_of(run: Arc<Run>, n: usize) {
     while running(&run) {
         generation += 1;
         let title = format!("vopr-{n}-{generation}");
-        let Some(namespace) = create(&run, &title).await else {
+        run.kv.creating.fetch_add(1, Ordering::SeqCst);
+        let created = create(&run, &title).await;
+        run.kv.creating.fetch_sub(1, Ordering::SeqCst);
+        let Some(namespace) = created else {
             return;
         };
         let active = Arc::new(AtomicUsize::new(CLIENTS));
@@ -340,8 +348,9 @@ async fn create(run: &Arc<Run>, title: &str) -> Option<Arc<Namespace>> {
     }
 }
 
-/// The namespace an earlier, unanswered create of `title` made.
+/// The namespace an earlier, unanswered create of `title` made. A listing from a lagging copy may not show it yet.
 async fn found(run: &Arc<Run>, title: &str) -> Option<Arc<Namespace>> {
+    let deadline = bedrock_lib::monotonic_now() + LIVENESS_BOUND;
     loop {
         if run.failed() {
             return None;
@@ -354,8 +363,12 @@ async fn found(run: &Arc<Run>, title: &str) -> Option<Arc<Namespace>> {
                 .find(|n| n["title"] == title)
                 .map(|n| n["id"].as_str().unwrap().to_owned())
             else {
-                run.check(Err(lifecycle(format!("{title:?} is taken but not listed"))));
-                return None;
+                if bedrock_lib::monotonic_now() >= deadline {
+                    run.check(Err(lifecycle(format!("{title:?} is taken but not listed"))));
+                    return None;
+                }
+                pause().await;
+                continue;
             };
             // A read of the record itself names a revision that holds it; a listing's is only its lowest range's.
             let path = format!("{}/{id}", namespaces());
@@ -374,6 +387,7 @@ fn adopt(run: &Run, id: String, title: &str, created: u64) -> Arc<Namespace> {
         title: title.to_owned(),
         created,
         acked: AtomicU64::new(0),
+        started: AtomicU64::new(0),
         deleting: AtomicBool::new(false),
         deferred: Mutex::default(),
     });
@@ -458,12 +472,33 @@ async fn list_namespaces(run: &Run) {
     };
     answered(run, "namespace-list");
     let present: BTreeSet<String> = before.intersection(&undeleted()).cloned().collect();
-    let mut listed: BTreeSet<String> = json_of(&answer)["result"]
+    let answer = json_of(&answer);
+    let ids: Vec<String> = answer["result"]
         .as_array()
         .unwrap()
         .iter()
         .map(|n| n["id"].as_str().unwrap().to_owned())
         .collect();
+    let mut listed: BTreeSet<String> = ids.iter().cloned().collect();
+    // The lowest revision of the ranges read, each at least the minimum.
+    let revision = answer["result_info"]["revision"].as_u64().unwrap();
+    // A namespace the load never made, unless a create is still finding out what it made.
+    let unexpected: Vec<String> = {
+        let state = run.kv.state.lock().unwrap();
+        let known = |id: &String| state.live.contains_key(id) || state.deleted.contains_key(id);
+        let creating = run.kv.creating.load(Ordering::SeqCst) > 0;
+        listed
+            .iter()
+            .filter(|id| !known(id) && !creating)
+            .cloned()
+            .collect()
+    };
+    if ids.len() != listed.len() || !unexpected.is_empty() || revision < minimum {
+        run.check(Err(lifecycle(format!(
+            "a listing at {revision} (minimum {minimum}) showed {ids:?}, unknown {unexpected:?}"
+        ))));
+        return;
+    }
     if run.garbles(Garble::NamespaceList)
         && let Some(first) = present.first()
     {
@@ -627,20 +662,21 @@ async fn client(run: &Arc<Run>, namespace: &Namespace, c: usize) {
         }
         let operation = format!("{}-{c}-{n}", &namespace.id[..8]);
         let minimum = namespace.acked.load(Ordering::SeqCst);
-        match thread_rng().gen_range(0..100) {
-            0..40 => {
+        // The same mix every seed: of each 20 requests, 8 puts, 3 deletes, 3 reads, 3 bulk reads and 3 listings.
+        match (n + 7 * c as u64) % 20 {
+            0..8 => {
                 let changes = keys(arrival)
                     .into_iter()
                     .map(|key| (key, Some(value(&operation))))
                     .collect();
                 write(run, namespace, &operation, changes).await;
             }
-            40..55 => {
+            8..11 => {
                 let changes = keys(arrival).into_iter().map(|key| (key, None)).collect();
                 write(run, namespace, &operation, changes).await;
             }
-            55..70 => read(run, namespace, &arrival.kv_key(), minimum).await,
-            70..85 => {
+            11..14 => read(run, namespace, &arrival.kv_key(), minimum).await,
+            14..17 => {
                 bulk_read(run, namespace, &keys(arrival), minimum).await;
             }
             _ => {
@@ -703,12 +739,32 @@ async fn write(run: &Run, namespace: &Namespace, operation: &str, changes: Vec<C
         ),
     ];
     let stream = namespace.stream();
+    namespace.started.fetch_add(1, Ordering::SeqCst);
     loop {
         match http(run, method, &path, &headers, body.to_string().into_bytes()).await {
             Some((200, _, answer)) => {
-                let mut revision = json_of(&answer)["result"]["revision"].as_u64().unwrap();
-                if run.garbles(Garble::KvWrite) {
+                let result = &json_of(&answer)["result"];
+                let mut revision = result["revision"].as_u64().unwrap();
+                if run.garbles(if deletes {
+                    Garble::KvDelete
+                } else {
+                    Garble::KvPut
+                }) {
                     revision += 1;
+                }
+                let mut count = result["successful_key_count"].as_u64();
+                if run.garbles(Garble::KvCount) {
+                    count = count.map(|c| c + 1);
+                }
+                if count != Some(changes.len() as u64) || result["unsuccessful_keys"] != json!([]) {
+                    run.check(Err(Violation {
+                        invariant: "NoLostAck",
+                        detail: format!(
+                            "{operation} wrote {} keys, answered {result}",
+                            changes.len()
+                        ),
+                    }));
+                    return;
                 }
                 let mut history = run.history.lock().unwrap();
                 let acknowledged =
@@ -767,12 +823,15 @@ async fn read(run: &Run, namespace: &Namespace, key: &[u8], minimum: u64) {
         }
         Some((404, _, answer)) if message(&answer) == "key not found" => {
             answered(run, "get-absent");
+            // No write sent after the answer can explain it.
+            let through = namespace.started.load(Ordering::SeqCst);
+            let observed = run.garbles(Garble::KvNotFound).then(|| b"garbled".to_vec());
             namespace
                 .deferred
                 .lock()
                 .unwrap()
                 .push(Box::new(move |history| {
-                    if history.held_since(&stream, minimum, &key, None) {
+                    if history.held_between(&stream, minimum, through, &key, observed.as_deref()) {
                         return Ok(());
                     }
                     Err(Violation {
@@ -872,7 +931,15 @@ async fn list(run: &Run, namespace: &Namespace, minimum: u64) -> bool {
             return true;
         }
         after = listed.last().cloned();
-        cursor = info["cursor"].as_str().unwrap().to_owned();
+        let next = info["cursor"].as_str().unwrap().to_owned();
+        if next == cursor {
+            run.check(Err(Violation {
+                invariant: "MinRevisionReads",
+                detail: format!("{} listing at {revision} repeated cursor {next:?}", namespace.id),
+            }));
+            return true;
+        }
+        cursor = next;
     }
 }
 

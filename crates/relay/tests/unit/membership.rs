@@ -828,6 +828,28 @@ fn a_cells_first_volume_owners_start_ready_and_later_ones_populate() {
         states(&bootstrap(&members(&[node("v1"), node("v2"), node("v3")]))),
         [State::Ready; 3]
     );
+    // The handoff limit does not cut a first plan short: one that splits gives every piece `replicas` owners.
+    let four = members(&[node("v1"), node("v2"), node("v3"), node("v4")]);
+    let split = place(
+        VOLUME,
+        &four,
+        &Directories::new(),
+        &Generations::new(),
+        0,
+        &siblings::Ready::new(),
+        &[],
+        3,
+        1,
+    );
+    let ranges: Vec<_> = split
+        .iter()
+        .filter_map(|change| match change {
+            Change::Range { owners, .. } => Some(owners.len()),
+            _ => None,
+        })
+        .collect();
+    assert!(ranges.len() > 1, "{split:?}");
+    assert!(ranges.iter().all(|owners| *owners == 3), "{split:?}");
     // Once the directory has an entry, a new owner copies and reports before it is ready.
     let directory = Directory::from([(0, Vec::new())]);
     let later = place(

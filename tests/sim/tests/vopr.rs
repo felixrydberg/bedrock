@@ -103,6 +103,10 @@ const REGRESSIONS: &[(u64, &str)] = &[
     // namespace had no quorum. Traced. `a_repair_from_two_unrepaired_slots_lets_unseen_actors_vote`.
     (92, ALL),
     (97, ALL),
+    // volume/store.rs (#77 / B-58): a range a repair left marked `repaired` held no actor yet, so it reported nothing
+    // healing, and placement replaced another of its owners. Actors first written there started repaired on two slots,
+    // so a KV namespace never reached a quorum. Traced. `a_range_marked_repaired_heals_only_once_the_mark_is_lifted`.
+    (133, ALL),
     // The convergence campaign must preserve a durable cell quorum; majority corruption needs disaster recovery.
     (198, ALL),
     // health/scrub.rs: a crash took back a quarantine record and its rebuild, and the damage returned where nothing read it.
@@ -314,10 +318,16 @@ enum Deliberate {
 /// The request type whose answer [`Deliberate::Garble`] misreports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Garble {
-    /// A KV write's revision.
-    KvWrite,
+    /// A bulk KV put's revision.
+    KvPut,
+    /// A bulk KV delete's revision.
+    KvDelete,
+    /// The key count a bulk KV write answers.
+    KvCount,
     /// A present value of a single KV read.
     KvValue,
+    /// A single KV read's key not found, reported as a value.
+    KvNotFound,
     /// An absence in a bulk KV read.
     KvAbsence,
     /// A KV listing page.
@@ -1555,8 +1565,24 @@ fn check_pending(run: &Run, history: &History, stream: &Stream) {
     let (mine, others): (Vec<_>, Vec<_>) = pending.into_iter().partition(|p| p.stream == *stream);
     run.pending.lock().unwrap().extend(others);
     for pending in mine {
-        run.check((pending.check)(history));
+        run.check(explained(history, pending));
     }
+}
+
+/// Runs a pending check, which the history must be able to explain: an answer at a revision past everything the stream
+/// holds named a state no write made.
+fn explained(history: &History, pending: Pending) -> Result<(), Violation> {
+    let known = history.known_through(&pending.stream);
+    if pending.revision > known {
+        return Err(Violation {
+            invariant: "NoLostAck",
+            detail: format!(
+                "{:?} answered at {}, past everything it holds ({known})",
+                pending.stream, pending.revision
+            ),
+        });
+    }
+    (pending.check)(history)
 }
 
 /// Samples copies throughout the run.
@@ -1626,7 +1652,7 @@ fn is_volume(process: &Process) -> bool {
     process.name.starts_with("volume-")
 }
 
-/// Whether another volume node is under a fault, a volume range is still copying, or a slot is still repaired: one more
+/// Whether another volume node is under a fault, a volume range is still copying, or a slot or range is still repaired: one more
 /// volume node out past the removal grace could then leave an actor one voting slot. Rivet's Depot accepts losing two
 /// in-sync copies, and this campaign keeps to one volume loss at a time, its recovery included (#77 / B-58).
 fn volumes_unsettled(run: &Run, processes: &[Process], targets: &[&Process]) -> bool {
@@ -1647,7 +1673,15 @@ fn volumes_unsettled(run: &Run, processes: &[Process], targets: &[&Process]) -> 
         || others.any(|p| busy.contains(&p.name))
         || processes.iter().filter(|p| is_volume(p)).any(|p| {
             run.disks.of(&p.dir).iter().any(|engine| {
-                engine
+                // A range marked repaired gives every actor first written there a repaired slot.
+                let marked = engine
+                    .frozen()
+                    .scan(&KeyRange::prefix(*b"m/repaired"))
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .any(|(_, spans)| !spans.is_empty());
+                marked
+                    || engine
                     .frozen()
                     .scan(&KeyRange::prefix(*b"s/"))
                     .unwrap()
@@ -1850,14 +1884,22 @@ async fn driver(run: Arc<Run>, processes: Vec<Process>, deadline: Instant) {
         }
         let a = &processes[thread_rng().gen_range(0..processes.len())];
         let b = &processes[thread_rng().gen_range(0..processes.len())];
+        let pick = thread_rng().gen_range(0..6);
+        // A partition takes out both ends; every other fault only `a`.
+        let targets: &[&Process] = if pick == 1 { &[a, b] } else { &[a] };
         if a.name == b.name || !claim(&run, a) {
             continue;
         }
-        if (is_volume(a) || is_volume(b)) && volumes_unsettled(&run, &processes, &[a, b]) {
+        if pick == 1 && !claim(&run, b) {
             release(&run, a);
             continue;
         }
-        let pick = thread_rng().gen_range(0..6);
+        let unsettled =
+            targets.iter().any(|t| is_volume(t)) && volumes_unsettled(&run, &processes, targets);
+        if unsettled {
+            targets.iter().for_each(|t| release(&run, t));
+            continue;
+        }
         // Now and then long enough to outlast recovery leases, the longest breaker backoff and every idle timeout.
         let longest = if thread_rng().gen_bool(0.05) {
             90_000
@@ -1927,10 +1969,13 @@ async fn driver(run: Arc<Run>, processes: Vec<Process>, deadline: Instant) {
                 run.disks.wipe(&a.dir);
                 sleep(time).await;
                 Handle::current().restart(a.id);
+                // The node stays out until its repair copied: it waits out claim attempts first, and until then nothing
+                // on disk shows the loss to the other faults' check.
+                sleep(bedrock_volume::repair::HOLD + Duration::from_secs(30)).await;
             }
             _ => {}
         }
-        release(&run, a);
+        targets.iter().for_each(|t| release(&run, t));
         restart_exited(&run, &processes).await;
         replace_fenced(&run, &processes).await;
     }
@@ -1992,7 +2037,15 @@ fn unconverged(run: &Run, processes: &[Process]) -> Option<Violation> {
     let history = run.history.lock().unwrap();
     // `bedrock-kv`'s namespace records reach the history only through the infrastructure follower (#77 / B-58).
     let infrastructure: Stream = ("quicksilver".into(), "infrastructure".into());
-    if history.known_through(&infrastructure) < history.head(&infrastructure) {
+    let known = history.known_through(&infrastructure);
+    // Management answers name directory revisions that no client acknowledgement may reach.
+    let answered = run
+        .pending
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| p.stream == infrastructure && p.revision > known);
+    if known < history.head(&infrastructure) || answered {
         return waiting("Converged", "the infrastructure follower is behind".into());
     }
     for dataset in ["quicksilver", "cdn"] {
@@ -2161,7 +2214,7 @@ fn verify(run: &Run, processes: &[Process]) -> Result<(), Violation> {
         sample.check(&history)?;
     }
     for pending in std::mem::take(&mut *run.pending.lock().unwrap()) {
-        (pending.check)(&history)?;
+        explained(&history, pending)?;
     }
     for process in processes {
         for sample in copies(run, process) {
@@ -2529,8 +2582,11 @@ fn deliberate_bugs_break_their_invariants() {
         (Deliberate::Rogue(Rogue::Unhealthy), "NoUnhealthyRouting"),
         (Deliberate::Wedged("subscriber"), "Converged"),
         (Deliberate::Wedged("quicksilver-1"), "RedundancyRestored"),
-        (Deliberate::Garble(Garble::KvWrite), "GapFreeApply"),
+        (Deliberate::Garble(Garble::KvPut), "GapFreeApply"),
+        (Deliberate::Garble(Garble::KvDelete), "GapFreeApply"),
+        (Deliberate::Garble(Garble::KvCount), "NoLostAck"),
         (Deliberate::Garble(Garble::KvValue), "MinRevisionReads"),
+        (Deliberate::Garble(Garble::KvNotFound), "MinRevisionReads"),
         (Deliberate::Garble(Garble::KvAbsence), "MinRevisionReads"),
         (Deliberate::Garble(Garble::KvList), "MinRevisionReads"),
         (
@@ -2558,7 +2614,12 @@ fn deliberate_bugs_break_their_invariants() {
         };
         // A served read can meet an engine bug before the sampled copies do, whichever the schedule gives first (#77 /
         // B-58, user decision 2026-12-05).
-        let served = matches!(bug, Deliberate::Engine(_)).then_some("MinRevisionReads");
+        let served = match bug {
+            Deliberate::Engine(_) => Some("MinRevisionReads"),
+            // A shifted revision lands on another write's sequence, or on none.
+            Deliberate::Garble(Garble::KvPut | Garble::KvDelete) => Some("NoLostAck"),
+            _ => None,
+        };
         match simulate(11, options) {
             Err(violation) => assert!(
                 violation.invariant == invariant || Some(violation.invariant) == served,
