@@ -55,7 +55,8 @@ impl DirectoryView {
                     format!("kv/namespaces/{id}").as_bytes(),
                     minimum.max(self.minimum()),
                 )
-                .await?;
+                .await
+                .map_err(lagging)?;
             if found.revision < minimum.max(self.minimum()) {
                 continue;
             }
@@ -71,6 +72,17 @@ impl DirectoryView {
         Err(tonic::Status::unavailable(
             "namespace directory advanced during lookup",
         ))
+    }
+}
+
+/// A directory replica behind the minimum (`ABORTED`) or not serving the range (`FAILED_PRECONDITION`) is a lagging
+/// directory, so the caller retries; it is no conflict for the customer (#77 / B-58).
+fn lagging(error: tonic::Status) -> tonic::Status {
+    match error.code() {
+        tonic::Code::Aborted | tonic::Code::FailedPrecondition => {
+            tonic::Status::unavailable(error.message())
+        }
+        _ => error,
     }
 }
 

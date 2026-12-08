@@ -11,3 +11,17 @@ fn namespace_actor_identity_uses_only_the_first_128_sha256_bits() {
     assert_eq!(writer.namespace, id);
     assert_eq!(writer.kind, Kind::Kv as i32);
 }
+
+#[test]
+fn a_lagging_directory_is_unavailable_and_other_errors_pass_through() {
+    for status in [
+        tonic::Status::aborted("range is behind the requested revision"),
+        tonic::Status::failed_precondition("not an owner of the range"),
+    ] {
+        assert_eq!(lagging(status).code(), tonic::Code::Unavailable);
+    }
+    assert_eq!(
+        lagging(tonic::Status::not_found("x")).code(),
+        tonic::Code::NotFound
+    );
+}

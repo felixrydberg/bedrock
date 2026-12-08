@@ -1,7 +1,11 @@
 //! The oracle for #25 / B-23: what the writer acknowledged, and whether what nodes hold could have come from it.
 //!
 //! Clients retry every write with its idempotency key until it is acknowledged, so a finished run knows the operation at
-//! every sequence. Copies sampled during the run are checked once the history can explain their revision. The core check
+//! every sequence. A stream that services also write, as `bedrock-kv` writes namespace records, is learned from its own
+//! events instead ([`History::committed`]), and every acknowledgement must agree with them. A follower that fell behind
+//! the writer's retained events gets a snapshot instead ([`History::bootstrapped`]): the sequences it skipped stay
+//! unknown until acknowledgements name them, and checks at revisions inside the gap are skipped and counted. Copies
+//! sampled during the run are checked once the history can explain their revision. The core check
 //! is that a copy at revision R holds exactly the stream's state at R, because data and progress commit atomically. Each
 //! mismatch is named for the invariant it breaks, using the names in the issue.
 //!
@@ -42,10 +46,23 @@ fn text(bytes: &[u8]) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Operation {
-    /// The client's identity for this operation, its idempotency key.
-    id: String,
+    /// The client's identity for this operation, its idempotency key. `None` until a client's acknowledgement names an
+    /// operation the stream's own events delivered first, and for ones no workload client wrote (#77 / B-58).
+    id: Option<String>,
     /// Every key it changed: one, or a bulk's many (#76 / B-09c).
     changes: Vec<Change>,
+    /// Skipped by a bootstrap and named by no acknowledgement yet: what it changed is unknown.
+    unknown: bool,
+}
+
+/// Sequences a bootstrap skipped, `from..=through`, `through` being its boundary (#77 / B-58).
+struct Gap {
+    from: u64,
+    through: u64,
+    /// The stream's live keys at `through`, until the gap settles.
+    snapshot: Option<BTreeMap<Key, Value>>,
+    /// Keys whose value at `through` came from the snapshot.
+    adopted: Vec<Key>,
 }
 
 /// A key and its new value, `None` deleting.
@@ -61,6 +78,11 @@ pub struct History {
     known: BTreeMap<Stream, u64>,
     /// The sequence up to which a stream has been forgotten.
     forgotten: BTreeMap<Stream, u64>,
+    /// Keys a client acknowledged a write of.
+    written: BTreeMap<Stream, BTreeSet<Key>>,
+    gaps: BTreeMap<Stream, Vec<Gap>>,
+    /// Checks skipped because their revision fell inside a gap.
+    skipped: std::cell::Cell<u64>,
 }
 
 impl History {
@@ -95,34 +117,180 @@ impl History {
                 format!("{stream:?} applied {id} at both {known} and {sequence}"),
             );
         }
-        let operation = Operation {
-            id: id.to_owned(),
-            changes: changes.to_vec(),
-        };
+        let written = self.written.entry(stream.clone()).or_default();
+        written.extend(changes.iter().map(|(key, _)| key.clone()));
+        self.record(stream, sequence, Some(id), changes)
+    }
+
+    /// Records the event the stream itself committed at `sequence`, as an exact-cursor follower delivers it (#77 / B-58).
+    /// It names no client, so it also learns writes no workload client made, and it must agree with any acknowledgement.
+    pub fn committed(
+        &mut self,
+        stream: &Stream,
+        sequence: u64,
+        changes: &[Change],
+    ) -> Result<(), Violation> {
+        self.kept(stream, sequence.saturating_sub(1))?;
+        self.record(stream, sequence, None, changes)
+    }
+
+    fn record(
+        &mut self,
+        stream: &Stream,
+        sequence: u64,
+        id: Option<&str>,
+        changes: &[Change],
+    ) -> Result<(), Violation> {
         let operations = self.streams.entry(stream.clone()).or_default();
-        match operations.get(&sequence) {
-            Some(other) if *other != operation => violation(
-                "NoLostAck",
-                format!(
-                    "{stream:?} acknowledged {} and {id} at the same sequence {sequence}",
-                    other.id
-                ),
-            ),
-            _ => {
-                operations.insert(sequence, operation);
-                let known = self.known.entry(stream.clone()).or_default();
-                while operations.contains_key(&(*known + 1)) {
-                    *known += 1;
-                }
-                let versions = self.versions.entry(stream.clone()).or_default();
-                for (key, value) in changes {
-                    let key = versions.entry(key.clone()).or_default();
-                    key.insert(sequence, value.clone());
-                }
-                self.forget(stream);
-                Ok(())
+        if operations.get(&sequence).is_some_and(|other| other.unknown) {
+            // A bootstrap skipped it; this names it.
+            operations.remove(&sequence);
+        } else if let Some(other) = operations.get_mut(&sequence) {
+            let named = |id: Option<&str>| id.unwrap_or("a committed event").to_owned();
+            let renamed = other.id.is_some() && id.is_some() && other.id.as_deref() != id;
+            if other.changes != changes || renamed {
+                return violation(
+                    "NoLostAck",
+                    format!(
+                        "{stream:?} has both {} and {} at the same sequence {sequence}",
+                        named(other.id.as_deref()),
+                        named(id)
+                    ),
+                );
+            }
+            if other.id.is_none() {
+                other.id = id.map(str::to_owned);
+            }
+            return Ok(());
+        }
+        operations.insert(
+            sequence,
+            Operation {
+                id: id.map(str::to_owned),
+                changes: changes.to_vec(),
+                unknown: false,
+            },
+        );
+        let known = self.known.entry(stream.clone()).or_default();
+        while operations.contains_key(&(*known + 1)) {
+            *known += 1;
+        }
+        let versions = self.versions.entry(stream.clone()).or_default();
+        for (key, value) in changes {
+            let key = versions.entry(key.clone()).or_default();
+            key.insert(sequence, value.clone());
+        }
+        self.forget(stream);
+        Ok(())
+    }
+
+    /// Records a bootstrap at `boundary` that left the stream's live keys `snapshot`, for an exact-cursor follower that fell
+    /// behind the writer's retained events (#77 / B-58). The sequences it skipped stay unknown until acknowledgements name
+    /// them. Call [`History::settle`] once every client write in flight when it arrived has been acknowledged.
+    pub fn bootstrapped(
+        &mut self,
+        stream: &Stream,
+        boundary: u64,
+        snapshot: BTreeMap<Key, Value>,
+    ) -> Result<(), Violation> {
+        let from = self.known.get(stream).copied().unwrap_or(0) + 1;
+        self.kept(stream, from.saturating_sub(1))?;
+        let operations = self.streams.entry(stream.clone()).or_default();
+        for sequence in from..=boundary {
+            operations.entry(sequence).or_insert(Operation {
+                id: None,
+                changes: Vec::new(),
+                unknown: true,
+            });
+        }
+        let known = self.known.entry(stream.clone()).or_default();
+        while operations.contains_key(&(*known + 1)) {
+            *known += 1;
+        }
+        self.gaps.entry(stream.clone()).or_default().push(Gap {
+            from,
+            through: boundary,
+            snapshot: Some(snapshot),
+            adopted: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Settles `stream`'s gaps: every client write that could fall inside one has been acknowledged, so what is still
+    /// unknown no client wrote. A key a client wrote must hold at the boundary what the snapshot says, or an
+    /// acknowledgement was lost; any other key takes the snapshot's value there.
+    pub fn settle(&mut self, stream: &Stream) -> Result<(), Violation> {
+        let Some(gaps) = self.gaps.get_mut(stream) else {
+            return Ok(());
+        };
+        let mut unsettled = Vec::new();
+        for (n, gap) in gaps.iter_mut().enumerate() {
+            if let Some(snapshot) = gap.snapshot.take() {
+                unsettled.push((n, gap.through, snapshot));
             }
         }
+        for (n, through, snapshot) in unsettled {
+            let empty = BTreeSet::new();
+            let written = self.written.get(stream).unwrap_or(&empty);
+            let mut keys: BTreeSet<Key> = snapshot.keys().cloned().collect();
+            keys.extend(
+                self.versions
+                    .get(stream)
+                    .into_iter()
+                    .flat_map(|v| v.keys().cloned()),
+            );
+            let mut adopted = Vec::new();
+            for key in keys {
+                let held = snapshot.get(&key).map(Vec::as_slice);
+                if self.value_at(stream, through, &key) == held {
+                    continue;
+                }
+                if written.contains(&key) {
+                    return violation(
+                        "NoLostAck",
+                        format!(
+                            "{stream:?} key {} bootstrapped at {through} as {:?}, not as acknowledged",
+                            text(&key),
+                            held.map(text)
+                        ),
+                    );
+                }
+                adopted.push((key, held.map(<[u8]>::to_vec)));
+            }
+            let versions = self.versions.entry(stream.clone()).or_default();
+            for (key, value) in &adopted {
+                versions
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(through, value.clone());
+            }
+            self.gaps.get_mut(stream).unwrap()[n].adopted =
+                adopted.into_iter().map(|(key, _)| key).collect();
+        }
+        Ok(())
+    }
+
+    /// Whether `revision` of `stream` falls inside a bootstrap's gap where the state is not known: a sequence of the gap at
+    /// or below it is still unknown, or already forgotten, so it may have been. Counts the check it skips.
+    pub fn blind(&self, stream: &Stream, revision: u64) -> bool {
+        let operations = self.streams.get(stream);
+        let forgotten = self.forgotten.get(stream).copied().unwrap_or(0);
+        let blind = self.gaps.get(stream).is_some_and(|gaps| {
+            gaps.iter().any(|g| {
+                g.from <= revision
+                    && revision < g.through
+                    && (g.from <= forgotten
+                        || operations
+                            .is_some_and(|o| o.range(g.from..=revision).any(|(_, o)| o.unknown)))
+            })
+        });
+        self.skipped.set(self.skipped.get() + u64::from(blind));
+        blind
+    }
+
+    /// How many checks fell inside a gap.
+    pub fn skipped(&self) -> u64 {
+        self.skipped.get()
     }
 
     /// Forgets what lies more than [`KEPT`] behind what `stream` knows. An unacknowledged sequence stops `known`, so nothing
@@ -135,9 +303,24 @@ impl History {
             let sequence = *forgotten;
             let operations = self.streams.get_mut(stream).expect("it was just written");
             let operation = operations.remove(&sequence).expect("it is below known");
-            self.sequences.remove(&(stream.clone(), operation.id));
+            if let Some(id) = operation.id {
+                self.sequences.remove(&(stream.clone(), id));
+            }
             let versions = self.versions.get_mut(stream).expect("it was just written");
-            for (key, _) in &operation.changes {
+            let mut changed: Vec<&Key> = operation.changes.iter().map(|(key, _)| key).collect();
+            let gaps = self.gaps.get_mut(stream);
+            let passed: Vec<Gap> = match gaps {
+                Some(gaps) => {
+                    let (passed, kept) = std::mem::take(gaps)
+                        .into_iter()
+                        .partition(|gap| gap.through == sequence);
+                    *gaps = kept;
+                    passed
+                }
+                None => Vec::new(),
+            };
+            changed.extend(passed.iter().flat_map(|gap| &gap.adopted));
+            for key in changed {
                 let versions = versions.get_mut(key).expect("it was written");
                 *versions = versions.split_off(&sequence);
             }
@@ -164,9 +347,15 @@ impl History {
             .unwrap_or(0)
     }
 
-    /// The sequence up to which every operation of `stream` is known: a copy at or below it can be checked.
+    /// The sequence up to which every operation of `stream` is known: a copy at or below it can be checked. An unsettled
+    /// gap may still hide client writes, so it stops there.
     pub fn known_through(&self, stream: &Stream) -> u64 {
-        self.known.get(stream).copied().unwrap_or(0)
+        let known = self.known.get(stream).copied().unwrap_or(0);
+        let unsettled = self.gaps.get(stream).into_iter().flatten();
+        unsettled
+            .filter(|gap| gap.snapshot.is_some())
+            .map(|gap| gap.from - 1)
+            .fold(known, u64::min)
     }
 
     pub fn streams(&self) -> impl Iterator<Item = &Stream> {
@@ -230,6 +419,9 @@ impl History {
         held: &BTreeMap<Key, Value>,
     ) -> Result<(), Violation> {
         self.kept(stream, revision)?;
+        if self.blind(stream, revision) {
+            return Ok(());
+        }
         let head = self.head(stream);
         if revision > head {
             return violation(
@@ -262,9 +454,10 @@ impl History {
             );
         }
         self.kept(stream, revision)?;
-        let versions = self.versions(stream, key);
-        let latest = versions.and_then(|versions| versions.range(..=revision).next_back());
-        let expected = latest.and_then(|(_, value)| value.as_deref());
+        if self.blind(stream, revision) {
+            return Ok(());
+        }
+        let expected = self.value_at(stream, revision, key);
         if observed != expected {
             return violation(
                 "MinRevisionReads",
@@ -277,6 +470,90 @@ impl History {
             );
         }
         Ok(())
+    }
+
+    /// What `key` of `stream` held after `revision`.
+    pub fn value_at(&self, stream: &Stream, revision: u64, key: &[u8]) -> Option<&[u8]> {
+        let versions = self.versions(stream, key)?;
+        versions.range(..=revision).next_back()?.1.as_deref()
+    }
+
+    /// Whether `key` held `observed` after some revision from `from` through `through`: what an answer that names no
+    /// revision of its own, at least `from` and served before any write past `through` could commit, is checked against.
+    pub fn held_between(
+        &self,
+        stream: &Stream,
+        from: u64,
+        through: u64,
+        key: &[u8],
+        observed: Option<&[u8]>,
+    ) -> bool {
+        if self.blind(stream, from) {
+            return true;
+        }
+        let last = self.known_through(stream).min(through);
+        let later = last > from
+            && self.versions(stream, key).is_some_and(|versions| {
+                versions
+                    .range(from + 1..=last)
+                    .any(|(_, value)| value.as_deref() == observed)
+            });
+        self.value_at(stream, from, key) == observed || later
+    }
+
+    /// One page of a listing served from a single snapshot at `revision`: the keys after `after` that start with
+    /// `prefix`, at most `limit` of them in order, and `complete` exactly when no key follows the page.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_page(
+        &self,
+        stream: &Stream,
+        min_revision: u64,
+        revision: u64,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+        listed: &[Key],
+        complete: bool,
+    ) -> Result<(), Violation> {
+        if revision < min_revision {
+            return violation(
+                "MinRevisionReads",
+                format!("{stream:?} listed at {revision}, below the minimum {min_revision}"),
+            );
+        }
+        self.kept(stream, revision)?;
+        if self.blind(stream, revision) {
+            return Ok(());
+        }
+        let state = self.state_at(stream, revision, |key| {
+            key.starts_with(prefix) && after.is_none_or(|after| key > after)
+        });
+        let expected: Vec<&Key> = state.keys().take(limit).collect();
+        let shown: Vec<&Key> = listed.iter().collect();
+        if shown != expected || complete != (state.len() <= limit) {
+            let names = |keys: &[&Key]| keys.iter().map(|k| text(k)).collect::<Vec<_>>();
+            return violation(
+                "MinRevisionReads",
+                format!(
+                    "{stream:?} listed {:?} (complete {complete}) at {revision}, expected {:?} of {}",
+                    names(&shown),
+                    names(&expected),
+                    state.len()
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// Forgets `stream` whole, once nothing can read it again: a deleted customer-KV namespace (#77 / B-58).
+    pub fn retire(&mut self, stream: &Stream) {
+        self.streams.remove(stream);
+        self.sequences.retain(|(s, _), _| s != stream);
+        self.versions.remove(stream);
+        self.known.remove(stream);
+        self.forgotten.remove(stream);
+        self.written.remove(stream);
+        self.gaps.remove(stream);
     }
 
     fn check_key(

@@ -213,3 +213,30 @@ async fn the_log_is_read_only_by_the_promised_holder_and_repair_only_by_a_volume
             .is_ok()
     );
 }
+
+/// A handoff copy seals only the span it asks for. A view that applied half of a split still shows the leaving range
+/// running past it, over hashes this node keeps serving, and a seal is never lifted (#77 / B-58, VOPR seed 427).
+#[tokio::test]
+async fn a_handoff_seals_only_the_span_it_copies() {
+    let leaving = service(State::Leaving);
+    let mut request = Request::new(pb::RepairRequest {
+        start: 0,
+        end: 1 << 63,
+        after: Vec::new(),
+        limit: 10,
+        seal: true,
+    });
+    request.extensions_mut().insert(Caller {
+        service: "volume".into(),
+        cell: "cell-1".into(),
+        node_id: "volume-2".into(),
+        hosts: Vec::new(),
+    });
+    leaving.repair(request).await.unwrap();
+    let sealed = leaving.store.sealed();
+    assert!(sealed.covers(0, 1 << 63));
+    assert!(
+        !sealed.overlaps(1 << 63, 0),
+        "the rest of the range still serves"
+    );
+}

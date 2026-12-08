@@ -38,7 +38,7 @@ use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
 use bedrock_lib::transport::Peers;
 use bedrock_lib::volume as pb;
 use bedrock_volume::VolumeConfig;
-use bedrock_volume::store;
+use bedrock_volume::{repair, store};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
@@ -566,7 +566,8 @@ async fn scenario(follow: bool) -> Vec<String> {
         );
         sleep(Duration::from_millis(500)).await;
     }
-    sleep(Duration::from_secs(30)).await;
+    // A repair that may lift its range mark first waits out claims in flight at the loss (#77 / B-58).
+    sleep(repair::HOLD + Duration::from_secs(30)).await;
     // v1 repaired: its new disk holds the actor again.
     let key = store::claim_key(&store::Actor::new(&actor()).unwrap());
     let repaired = disks

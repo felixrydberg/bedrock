@@ -715,8 +715,10 @@ impl pb::volume_server::Volume for Service {
                     self.node, request.start
                 )));
             }
+            // Only the span asked for: a view that applied half of a range split still has the leaving range running on
+            // past it, over hashes this node keeps serving, and a seal is never lifted (#77 / B-58).
             let store = self.store.clone();
-            blocking(move || store.seal(start, placement::end_of(&directory, start)))
+            blocking(move || store.seal(request.start, request.end))
                 .await?
                 .map_err(status)?;
         }

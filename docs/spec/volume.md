@@ -195,25 +195,58 @@ A claim that starts after the repair need not have a higher epoch. With rule 1, 
 relay checks it, is `handoff.tla` with `Reported` ([membership.md](membership.md#node-reported-readiness-volume-114--s-06)).
 
 - **Seal.** A new owner copies its range from the `leaving` owner with `Repair` requests that carry `seal`. The first
-  one seals the span durably on the leaving owner, which then refuses `Reserve`, `Claim` and `Append`. Each write checks
-  the seal under its actor's lock, and sealing takes every lock once, so no write is in flight when the copy starts.
-  The leaving owner thus has given every promise it will give (`Copy` in a handoff requires `st[m] = "seal"`).
+  one seals the span it asks for durably on the leaving owner, which then refuses `Reserve`, `Claim` and `Append`. Only
+  that span: a view that applied half of a range split shows the leaving range running on over hashes the owner keeps
+  serving, and a seal is never lifted (#77 / B-58). Each write checks the seal under its actor's lock, and sealing
+  takes every lock once, so no write is in flight when the copy starts. The leaving owner thus has given every promise
+  it will give (`Copy` in a handoff requires `st[m] = "seal"`).
 - **Which path.** A `populating` owner copies from the range's `leaving` owner when there is one. Otherwise the last
   owner was removed, and it repairs as after a wipe. A `ready` or `leaving` owner whose store started empty while it
   owned ranges lost its disk, and it also repairs. A store that started empty while its node owned nothing is `fresh`:
-  a range it is first given `ready` (a cell's first owners) has nothing to copy.
+  a range it is first given `ready` (a cell's first owners) has nothing to copy. The relays write those first owners
+  only once `replicas` volume members can take them: an owner added later would repair from one slot, and the range
+  would stay `repaired` (#77 / B-58, seed 426). Likewise the relays replace owners that left membership one at a time:
+  the others stay listed, taking nothing new, until no range copies or heals, so a relay partition that expires two
+  owners together repairs neither from one source, and an owner that comes back keeps its copy (seed 302).
 - **Repair** copies from every `ready` or `leaving` owner of the range in every cell of the DC, keeping only actors
   with a slot both there and here. Per actor it keeps the more advanced log with its overlay, and the higher promise
   and reservation, which is `Copy`'s rule. It then marks the actor `repaired`. A source copy that is itself repaired
-  is skipped, since it is no voting peer.
-- **Unknown actors.** The range is also marked repaired, so an actor that neither peer had a record of when the copy
-  ran starts `repaired` with floor 0. A reservation still in flight to a peer can reach it after the copy, which is the
-  `early` trace. The mark stays until the range leaves the node.
+  is no voting peer: its log is not taken, but the actor is recorded here as `repaired`, with that copy's reservation
+  and promise epoch as its floor (`Copy` in `rewipe`).
+- **Unknown actors.** The range is marked repaired while the copy runs, so an actor that no source had a record of
+  starts `repaired` with floor 0. A repair that copied at least two slots of every part of the range, none of which
+  reported its range repaired, lifts the mark, and such an actor votes (`Blank` in `volume.tla`, #77 / B-58). Where
+  the node's own view lists two other owners, a repair whose routes list fewer sources for some part waits and tries
+  again, so a lagging route table does not leave the mark behind (soak seed 1). Such a repair also copies only
+  `HOLD` (40 s) after the node first tried it, longer than a host's claim attempt runs: a grant the lost copy gave an
+  attempt in flight at the loss is then at a peer too, or the attempt never completes a quorum. Copying at once let a
+  slot judge itself blank before a peer saw the attempt; after two such losses two holders claimed one epoch (`Held`,
+  bug `unheld` in `rewipe`). Otherwise the mark stays until the range leaves the node.
+  Without the lift, each removed owner's replacement added a repaired slot for every actor never claimed since, and two
+  of them left a new actor no quorum (`UntouchedVotes` in `rewipe`).
+- **Heal.** An actor with a record waits for a claim above its floor. The node therefore hints every repaired actor
+  to its alarm scanner as due at 0, a time no alarm matches, also after a restart. A released actor, or one whose
+  lease ended, is woken through the Gateway: its host claims it, which lifts the slot, finds nothing due and releases
+  it when idle. A holder whose slot answers as repaired at or above its own epoch stops, so its next event claims
+  above the floor. The heal is an ordinary claim, so `volume.tla` needs no new action.
+- **Healing gate.** While a range holds a repaired actor, or is still marked repaired (an actor first written there
+  would start repaired), its owner reports the range `healing` with its size. An owner that has not reported the
+  range whole counts as healing too. The relay then starts no handoff of the range: no rebalance donor, drain,
+  failure-domain move, excess-owner removal or lag relief (`StartHandoff` waits in `volume.tla`). Adding a missing
+  owner is not gated, and a lost owner is released for replacement only while two other owners of each of its
+  ranges are whole voters. Rivet's Depot does the same: a membership change waits until the learner is in sync for
+  every volume. Without the gate a planned handoff moved another slot of the range before the heal, and the next loss
+  of the receiving node left an actor one voter (#77 / B-58, soak seed 1); a marked range that held no actor yet
+  reported nothing healing, so placement replaced another of its owners (sweep seed 133). Losing two voting copies
+  before a heal still leaves the actor without a quorum, as Depot's lost in-sync histories do.
 - **Readiness.** The node holds a range only once the copy is complete, and only for the assignment generation it
   copied for. It reports what it holds. A pushed set that no longer lists the range, or lists it for another
   generation, makes the node forget the copy, and a copy that saw such a set while it ran is not held. This makes the
-  copy atomic in the sense of `handoff.tla`'s `Copy` and `Receive`. Until it holds a range, the node refuses every call
-  for it.
+  copy atomic in the sense of `handoff.tla`'s `Copy` and `Receive`. A set that drops a held range is applied only once
+  the node's own directory view confirms the drop (`Confirms`): the view no longer lists the node there, and another
+  owner is ready. Otherwise the set is refused and nothing is forgotten, so a relay that lost its view and pushes an
+  empty set cannot send every owner to repair at once from no held copy (#77 / B-58). Until it holds a range, the node
+  refuses every call for it.
 - **A slot left behind.** A new writer keeps the log only from the flushed point of the slot it recovered from, so it
   cannot resend what S3 already holds. A voting slot whose log ends below that, such as one that copied a sealed
   owner's log while the holder kept committing on the other two, finds the gap when it applies the append. Before it

@@ -16,8 +16,9 @@
 //!
 //! Range marks (#114 / S-06, `crate::repair`) sit outside the actor keys, each one record of hash spans: `m/held` (spans
 //! this node holds a complete copy of), `m/sealed` (spans a range handoff sealed: no reservation, claim or append),
-//! `m/repaired` (spans where an actor with no claim record here starts `repaired`, with floor 0) and `m/fresh` (the
-//! store started empty while this node owned no range, so a range it is first given `ready` has nothing to copy).
+//! `m/repaired` (spans where an actor with no claim record here starts `repaired`, with floor 0, until a clean repair
+//! lifts it) and `m/fresh` (the store started empty while this node owned no range, so a range it is first given
+//! `ready` has nothing to copy).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -676,12 +677,27 @@ impl Store {
     /// Forgets held spans outside `kept` (a pushed range set, each span with this node's generation of it) or held for
     /// another generation, and returns what stays held. A store that forgets one is
     /// no longer fresh: a range it is given `ready` again needs a repair, not trust. It reads and writes the marks
-    /// under their lock, so a copy held meanwhile is judged against this set too.
-    pub fn keep(&self, kept: &[(u64, u64, u64)]) -> Result<Spans, Error> {
+    /// under their lock, so a copy held meanwhile is judged against this set too. `confirmed` is what the caller saw held
+    /// and confirmed may go: a held span outside it (a copy that finished since) is not forgotten unconfirmed, and the
+    /// call changes nothing and fails.
+    pub fn keep(
+        &self,
+        kept: &[(u64, u64, u64)],
+        confirmed: &[(u64, u64, u64)],
+    ) -> Result<Spans, Error> {
         let inside = spans_of(kept);
+        let confirmed = spans_of(confirmed);
         let mut stays = Spans::default();
+        let mut unconfirmed = false;
         self.remark(|m| {
             stays = kept_of(&m.held, &inside);
+            unconfirmed =
+                m.held.entries().iter().any(|(s, e, g)| {
+                    stays.generation(*s, *e) != Some(*g) && !confirmed.covers(*s, *e)
+                });
+            if unconfirmed {
+                return;
+            }
             if m.copying
                 .entries()
                 .iter()
@@ -695,6 +711,11 @@ impl Store {
                 m.forgotten += 1;
             }
         })?;
+        if unconfirmed {
+            return Err(Error::Invalid(
+                "a held range was not confirmed for forgetting".into(),
+            ));
+        }
         Ok(stays)
     }
 
@@ -722,6 +743,12 @@ impl Store {
 
     pub fn mark_repaired(&self, start: u64, end: u64) -> Result<(), Error> {
         self.remark(|m| m.repaired.add(start, end))
+    }
+
+    /// Lifts the range mark once a repair copied every other slot and none was repaired: an actor none of them had a
+    /// record of then votes (`volume.tla` `Blank`, #77 / B-58).
+    pub fn unmark_repaired(&self, start: u64, end: u64) -> Result<(), Error> {
+        self.remark(|m| m.repaired.remove(start, end))
     }
 
     fn check_sealed(&self, actor: &Actor) -> Result<(), Error> {
@@ -860,14 +887,35 @@ impl Store {
         }
         let copied =
             pb::ClaimRecord::decode(claim.value.as_slice()).map_err(|e| corrupt("a claim", e))?;
-        // A tombstone is a committed fact, so it is copied even from a repaired slot.
-        if repair && copied.repaired && copied.deleted.is_none() {
-            return Ok(());
-        }
         let parsed = Actor::parse(prefix, copied.kind)
             .ok_or_else(|| Error::Invalid("a copied actor prefix does not parse".into()))?;
         let actor = Actor::new(&parsed)?;
         let _lock = self.lock(&actor);
+        // A tombstone is a committed fact, so it is copied even from a repaired slot. Otherwise a repaired copy is no
+        // voting peer and its log is not taken, but it saw the actor: the actor stays repaired here, above what that copy
+        // reserved, rather than voting as an actor no slot saw (#77 / B-58).
+        if repair && copied.repaired && copied.deleted.is_none() {
+            let stored = self
+                .engine
+                .get(&claim_key(&actor))?
+                .map(|bytes| {
+                    pb::ClaimRecord::decode(bytes.as_slice()).map_err(|e| corrupt("a claim", e))
+                })
+                .transpose()?;
+            let old = stored.clone().unwrap_or_default();
+            let mut seen = stored.unwrap_or_else(|| pb::ClaimRecord {
+                version: copied.version,
+                kind: copied.kind,
+                imported: copied.imported,
+                ..Default::default()
+            });
+            seen.repaired = true;
+            seen.reserved = seen.reserved.max(copied.reserved).max(copied.epoch);
+            let mut batch = WriteBatch::default();
+            self.save(&mut batch, &actor, &old, &seen)?;
+            self.commit(batch)?;
+            return Ok(());
+        }
         let here = self
             .engine
             .get(&claim_key(&actor))?
@@ -1238,13 +1286,21 @@ impl Store {
         Ok(alarm)
     }
 
+    /// Hints a repaired actor to the alarm scanner, which wakes it until a claim makes this slot vote again.
+    fn heal(&self, actor: &Actor) {
+        self.alarms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(actor.prefix.clone());
+    }
+
     /// Released alarms use the durable time index. Held alarms are also scanned so a crashed holder's alarm can be
     /// delivered after its host lease expires; the caller checks that lease. These are hints, and never consume an
     /// alarm. Compute validates against recovered committed state under its input gate.
     ///
     /// Only an actor whose `DELETE` committed, or that moved to another DC, is skipped. An uncommitted `DELETE` is an
     /// old epoch's tail: a wake may make the next claim truncate it, exactly as any other request would, so the actor
-    /// still serves and its committed alarm still fires.
+    /// still serves and its committed alarm still fires. A repaired actor is due at 0 until a claim lifts its slot.
     pub fn due_alarms(&self, now_ms: u64) -> Result<Vec<AlarmCandidate>, Error> {
         let mut due = Vec::new();
         let mut indexed = BTreeSet::new();
@@ -1295,7 +1351,10 @@ impl Store {
             let claim = self.load(&actor)?;
             // A pending clear or reschedule above the commit point leaves the committed alarm wakeable.
             let alarm = self.committed_alarm(&actor, &claim)?;
-            if end(&claim).seq <= claim.committed && (claim.released || alarm.is_none()) {
+            if end(&claim).seq <= claim.committed
+                && (claim.released || alarm.is_none())
+                && (!claim.repaired || claim.deleted.is_some() || claim.moved.is_some())
+            {
                 self.alarms
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1313,13 +1372,14 @@ impl Store {
             // that tail by quorum and crash before this slot learns it, so with no committed alarm the tail's is the
             // hint; the caller sends it only once the lease lapsed, and the next claim's recovery decides.
             let alarm = alarm.or(claim.alarm_ms.filter(|_| end(&claim).seq > claim.committed));
-            if alarm.is_none() || indexed.contains(&prefix) {
+            if indexed.contains(&prefix) || claim.deleted.is_some() || claim.moved.is_some() {
                 continue;
             }
-            if claim.deleted.is_some() || claim.moved.is_some() {
-                continue;
-            }
-            if let Some(at_ms) = alarm.filter(|at| *at <= now_ms) {
+            // A repaired slot votes again once a claim above its floor commits: an idle actor is woken at 0, a time
+            // no alarm matches, so its host claims and releases it (#77 / B-58). Until then a second lost slot would
+            // leave it one voter.
+            let ripe = alarm.filter(|at| *at <= now_ms);
+            if let Some(at_ms) = ripe.or(claim.repaired.then_some(0)) {
                 due.push(AlarmCandidate {
                     actor: pb::Actor {
                         kind: claim.kind,
@@ -1488,6 +1548,11 @@ impl Store {
         }
         if let Some(is) = is {
             batch.put(is, Vec::new());
+        }
+        // Every write of a repaired claim (a copy, a claim, an import) keeps it hinted until a claim lifts it. A hint
+        // before the commit lands is only a spare scan.
+        if new.repaired {
+            self.heal(actor);
         }
         Self::index(batch, gone_key(actor, old), gone_key(actor, new));
         batch.put(claim_key(actor), new.encode_to_vec());
@@ -2410,8 +2475,41 @@ impl Store {
             span: Some(Span { start, end }),
             bytes,
             middle: if inside { high as u64 } else { 0 },
+            healing: self.healing(start, end)?,
             ..Default::default()
         })
+    }
+
+    /// Whether `[start, end)` holds a repaired actor that still waits for a claim to vote here, or is still marked
+    /// repaired: an actor first written there later starts repaired, so the span heals only once a clean repair lifts
+    /// the mark (sweep seed 133, #77 / B-58). Every repaired actor is among the alarm hints until then (`heal`), so
+    /// only those are read.
+    // ponytail: one claim read per hinted actor in the span; an in-memory count per span if hints grow large.
+    fn healing(&self, start: u64, end: u64) -> StorageResult<bool> {
+        if self.marks().repaired.overlaps(start, end) {
+            return Ok(true);
+        }
+        let range = span(start, end);
+        let prefixes: Vec<_> = self
+            .alarms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .range(range.start.clone()..)
+            .take_while(|p| range.end.as_ref().is_none_or(|end| *p < end))
+            .cloned()
+            .collect();
+        for prefix in prefixes {
+            let Some(bytes) = self.engine.get(&[prefix.as_slice(), b"claim"].concat())? else {
+                continue;
+            };
+            let Ok(claim) = pb::ClaimRecord::decode(bytes.as_slice()) else {
+                return Ok(true);
+            };
+            if claim.repaired && claim.deleted.is_none() && claim.moved.is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Rebuilds the in-memory flush state and alarm hints, repairs the released-alarm index, and returns overlay bytes
@@ -2462,6 +2560,13 @@ impl Store {
                     pb::ClaimRecord::decode(value.as_slice()).map_err(|e| corrupt("a claim", e))?;
                 kind = claim.kind;
                 let pending = end(&claim).seq > claim.committed;
+                // A repaired actor stays hinted until a claim lifts it, alarm or not.
+                if claim.repaired && claim.deleted.is_none() && claim.moved.is_none() {
+                    self.alarms
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(key[..at].to_vec());
+                }
                 if (pending || claim.alarm_ms.is_some())
                     && let Some(parsed) = Actor::parse(&key[..at], kind)
                 {
@@ -2478,6 +2583,12 @@ impl Store {
                     {
                         alarm_repairs.put(key, Vec::new());
                     }
+                }
+                if claim.repaired {
+                    self.alarms
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(key[..at].to_vec());
                 }
                 self.mark(&key[..at], &claim);
             } else if name.starts_with(b"data/") {
@@ -2520,6 +2631,7 @@ pub fn worth_publishing(published: &[RangeSize], new: &[RangeSize]) -> bool {
             let (was, is) = (old.load.iter().sum::<u64>(), new.load.iter().sum::<u64>());
             let shifted = was.abs_diff(is);
             old.span != new.span
+                || old.healing != new.healing
                 || (moved > old.bytes / 8 && moved > 1 << 20)
                 || (shifted > was / 8 && shifted > LOAD_STEP)
                 || old.load.len() != new.load.len()

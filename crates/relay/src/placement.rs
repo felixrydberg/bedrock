@@ -114,6 +114,32 @@ fn reports_of(member: &pb::Member, by: By) -> BTreeMap<u128, Report> {
         .collect()
 }
 
+/// A span's end, 0 meaning 2⁶⁴.
+pub(crate) fn top(end: u64) -> u128 {
+    if end == 0 { SPACE } else { u128::from(end) }
+}
+
+/// Whether `sizes` cover `[from, end)` and show none of it healing.
+pub(crate) fn healed(sizes: &[pb::RangeSize], from: u128, end: u128) -> bool {
+    let mut spans: Vec<(u128, u128, bool)> = sizes
+        .iter()
+        .filter_map(|s| {
+            let span = s.span.as_ref()?;
+            Some((u128::from(span.start), top(span.end), s.healing))
+        })
+        .filter(|(start, stop, _)| *start < end && *stop > from)
+        .collect();
+    spans.sort_unstable();
+    let mut at = from;
+    for (start, stop, healing) in spans {
+        if healing || start > at {
+            return false;
+        }
+        at = at.max(stop);
+    }
+    at >= end
+}
+
 /// Cumulative points `(hash, weight below it)`, as in [`Report`].
 type Points = [(u128, f64)];
 
@@ -184,6 +210,9 @@ struct Plan<'a> {
     by: By,
     /// Ready ranges whose maintainer reports its flush lag over the bound, with that maintainer.
     lagging: Vec<(u64, String)>,
+    /// Ranges an owner has not shown healed: a repaired slot there votes only after a claim, so moving another of
+    /// their slots first could leave an actor one voter (#77 / B-58, Rivet Depot's learner gate).
+    healing: BTreeSet<u64>,
 }
 
 impl<'a> Plan<'a> {
@@ -226,7 +255,21 @@ impl<'a> Plan<'a> {
             points: BTreeMap::new(),
             by,
             lagging: Vec::new(),
+            healing: BTreeSet::new(),
         };
+        // An owner that has not reported a range whole and unhealing has not shown it healed: a repair's report follows
+        // its ready report by up to a measuring period. Where no member reports sizes, nothing heals.
+        let sized = members.values().any(|m| !m.sizes.is_empty());
+        for (&start, owners) in &plan.ranges {
+            let (from, end) = (u128::from(start), plan.end(start));
+            let healing = owners
+                .iter()
+                .filter(|o| o.state != State::Populating)
+                .any(|o| !healed(&members[&o.node].sizes, from, end));
+            if sized && healing {
+                plan.healing.insert(start);
+            }
+        }
         // The largest estimate of any owner holding the whole range.
         let mut known = BTreeMap::new();
         for (&start, owners) in &plan.ranges {
@@ -397,7 +440,8 @@ impl<'a> Plan<'a> {
                 break;
             }
             let owners = &self.ranges[&start];
-            if owners.iter().any(|o| o.state != State::Ready) {
+            // A move hands off one of a healing range's voting slots, as a rebalance does ([`Plan::donor_range`]).
+            if self.healing.contains(&start) || owners.iter().any(|o| o.state != State::Ready) {
                 continue;
             }
             let held: Vec<_> = owners.iter().filter(|o| holds(o)).collect();
@@ -532,6 +576,7 @@ impl<'a> Plan<'a> {
             let indivisible = self.cut(start, piece).is_none();
             if self.size(start) == 0
                 || indivisible
+                || self.healing.contains(&start)
                 || owners
                     .iter()
                     .any(|o| o.state != State::Ready || o.node == u)
@@ -668,6 +713,10 @@ impl<'a> Plan<'a> {
         };
         self.weights.insert(start, head);
         self.weights.insert(at, size - head);
+        // The tail heals no sooner than the range it came from.
+        if self.healing.contains(&start) {
+            self.healing.insert(at);
+        }
         let owners = self.ranges[&start].clone();
         for owner in owners.iter().filter(|o| holds(o)) {
             let node = self.members.get_key_value(&owner.node).unwrap().0.as_str();
@@ -688,7 +737,8 @@ impl<'a> Plan<'a> {
             }
             // `repair` may have handed the range off already, a draining maintainer's included.
             let owners = &self.ranges[&start];
-            if !owners.iter().all(|o| o.state == State::Ready)
+            if self.healing.contains(&start)
+                || !owners.iter().all(|o| o.state == State::Ready)
                 || !owners.iter().any(|o| o.node == maintainer)
             {
                 continue;

@@ -418,3 +418,59 @@ fn no_unhealthy_routing_checks_every_part_of_a_merge() {
         );
     }
 }
+
+/// An exact-cursor follower bootstrapped past sequences 2 and 3 (#77 / B-58): they stay unknown until acknowledgements name
+/// them, the gap holds checks back until every client write that could sit in it is acknowledged, and checks at its
+/// revisions are skipped and counted. A key no client wrote takes the snapshot's value at the boundary.
+#[test]
+fn a_bootstrap_leaves_its_gap_unknown_until_it_settles() {
+    let s = stream();
+    let mut history = History::default();
+    history.acknowledged(&s, 1, "w1", b"a", Some(b"1")).unwrap();
+    // 2 is a client write still in flight, 3 a service's write, 4 a client write acknowledged before the bootstrap.
+    history.acknowledged(&s, 4, "w4", b"b", Some(b"4")).unwrap();
+    history
+        .bootstrapped(&s, 4, copy(&[("a", "2"), ("b", "4"), ("ns", "x")]))
+        .unwrap();
+    assert_eq!(history.known_through(&s), 1);
+    history.acknowledged(&s, 2, "w2", b"a", Some(b"2")).unwrap();
+    history.settle(&s).unwrap();
+    assert_eq!(history.known_through(&s), 4);
+    history.gap_free().unwrap();
+    // 2 is known again, so a read at it is checked; 3 is still unknown.
+    history.check_read(&s, 0, 2, b"a", Some(b"2")).unwrap();
+    assert_eq!(
+        invariant(history.check_read(&s, 0, 2, b"a", Some(b"1"))),
+        "MinRevisionReads"
+    );
+    history.check_read(&s, 0, 3, b"ns", None).unwrap();
+    assert_eq!(history.skipped(), 1);
+    assert_eq!(
+        invariant(history.check_read(&s, 0, 4, b"ns", None)),
+        "MinRevisionReads"
+    );
+    history.check_read(&s, 0, 4, b"ns", Some(b"x")).unwrap();
+}
+
+/// A snapshot that disagrees with an acknowledged write lost that write: it is not adopted.
+#[test]
+fn a_bootstrap_cannot_overrule_an_acknowledged_write() {
+    let s = stream();
+    let mut history = History::default();
+    history.acknowledged(&s, 1, "w1", b"a", Some(b"1")).unwrap();
+    history.bootstrapped(&s, 2, copy(&[])).unwrap();
+    assert_eq!(invariant(history.settle(&s)), "NoLostAck");
+}
+
+/// An answer with no revision of its own is explained only by the revisions it could have seen: a delete sent after it
+/// cannot explain a key not found (#77 / B-58).
+#[test]
+fn an_answer_without_a_revision_is_bounded_by_the_writes_sent_before_it() {
+    let s = stream();
+    let mut history = History::default();
+    history.acknowledged(&s, 1, "w1", b"a", Some(b"1")).unwrap();
+    history.acknowledged(&s, 2, "w2", b"a", None).unwrap();
+    assert!(!history.held_between(&s, 1, 1, b"a", None));
+    assert!(history.held_between(&s, 1, 2, b"a", None));
+    assert!(history.held_between(&s, 0, 1, b"a", None));
+}

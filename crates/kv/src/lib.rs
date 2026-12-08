@@ -3,6 +3,9 @@
 //! namespace management and values. Cache misses route through the Gateway to the namespace actor; this service
 //! never reads a namespace database from S3 or subscribes to its data.
 
+// The madsim build's tonic and axum handler types nest past the default limit (`operations::routes`).
+#![recursion_limit = "256"]
+
 pub mod namespaces;
 pub mod operations;
 pub mod storage;

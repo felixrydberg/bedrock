@@ -251,6 +251,69 @@ pub fn completeness(
     })
 }
 
+/// Keeps the owners of a dataset no relay streams (`volume`) that left `members` listed, as unhealthy members that get
+/// nothing new, and releases at most one for replacement. A replacement repairs each range from its other owners and
+/// stays `repaired` until a claim heals it, so it needs two whole voters there: present `ready` owners whose size reports
+/// cover the range and show none of it healing. Nothing is released while a range copies. Replacing two owners of a
+/// range together, or one while another heals, would leave its actors one voter (#77 / B-58, Rivet Depot's one
+/// membership change at a time). A member that comes back keeps its ranges and copies nothing; two owners of a range
+/// that never come back need an operator, as in Depot. Returns the members it kept.
+fn keep_lost(
+    directory: &Directory,
+    members: &mut BTreeMap<String, pb::Member>,
+    dataset: &str,
+) -> BTreeSet<String> {
+    let owners = || directory.values().flatten();
+    // Only an owner with a whole copy (ready, or leaving and still the source) is worth waiting for.
+    let lost: BTreeSet<String> = owners()
+        .filter(|o| !members.contains_key(&o.node) && o.state != State::Populating)
+        .map(|o| o.node.clone())
+        .collect();
+    // A whole voter: a present, healthy ready owner whose size reports cover the range and show none of it healing.
+    let whole = |owner: &Owner, start: u64, end: u64| {
+        members.get(&owner.node).is_some_and(|member| {
+            owner.state == State::Ready
+                && !member.unhealthy.iter().any(|d| d == dataset)
+                && crate::placement::healed(&member.sizes, start.into(), crate::placement::top(end))
+        })
+    };
+    let copying = owners().any(|o| o.state != State::Ready && members.contains_key(&o.node));
+    // Replacing `node` repairs each of its ranges from the others, which needs two whole voters there.
+    let replaceable = |node: &String| {
+        let mut entries = directory.iter().peekable();
+        while let Some((&start, owners)) = entries.next() {
+            let end = entries.peek().map_or(0, |(next, _)| **next);
+            if owners.iter().any(|o| &o.node == node)
+                && owners.iter().filter(|o| whole(o, start, end)).count() < 2
+            {
+                return false;
+            }
+        }
+        true
+    };
+    let released = if copying {
+        None
+    } else {
+        lost.iter().find(|n| replaceable(n)).cloned()
+    };
+    let kept: BTreeSet<String> = lost
+        .into_iter()
+        .filter(|n| Some(n) != released.as_ref())
+        .collect();
+    for node in &kept {
+        members.insert(
+            node.clone(),
+            pb::Member {
+                node_id: node.clone(),
+                datasets: vec![dataset.into()],
+                unhealthy: vec![dataset.into()],
+                ..Default::default()
+            },
+        );
+    }
+    kept
+}
+
 fn validated_revision(snapshot: Option<u64>, applied: Option<u64>, empty: bool) -> Option<u64> {
     match (snapshot, applied) {
         (Some(snapshot), Some(applied)) if snapshot <= applied => Some(snapshot),
@@ -285,13 +348,18 @@ pub fn place(
 ) -> Vec<Change> {
     let mut changes = Vec::new();
     for dataset in ranged_datasets(service) {
-        let members: BTreeMap<_, _> = actual
+        let mut members: BTreeMap<_, _> = actual
             .iter()
             .filter(|((s, _), member)| s == service && member.datasets.iter().any(|d| d == dataset))
             .map(|((_, id), member)| (id.clone(), member.clone()))
             .collect();
         let empty = Directory::new();
         let directory = directories.get(dataset).unwrap_or(&empty);
+        let kept = if pushed(dataset) {
+            BTreeSet::new()
+        } else {
+            keep_lost(directory, &mut members, dataset)
+        };
         let owned = generations.get(dataset);
         let generation = |start: u64, node: &str| {
             owned
@@ -316,6 +384,7 @@ pub fn place(
             .iter()
             .filter(|(_, m)| m.unhealthy.iter().any(|d| d == dataset))
             .map(|(id, _)| id.clone())
+            .chain(kept)
             .collect();
         let healthy = members
             .iter()
@@ -326,14 +395,21 @@ pub fn place(
         if entries.is_empty() {
             // A drain's members are `draining`, and its rate bounds the handoffs (#68 / B-21b).
             let drained = drain::apply(&members, drains, dataset);
-            let moving = drain::moving(drains, max_moving);
-            entries = placement::assign(directory, &drained, &unhealthy, replicas, moving);
             // A cell's first owners of a dataset no relay streams (`volume`) have nothing anywhere to copy, so they start
-            // `ready` (#114 / S-06). Every later owner copies and reports.
-            if directory.is_empty() && !pushed(dataset) {
+            // `ready` (#114 / S-06), and the handoff limit does not bound that plan. Every later owner copies and reports.
+            let bootstrap = directory.is_empty() && !pushed(dataset);
+            let moving = if bootstrap {
+                usize::MAX
+            } else {
+                drain::moving(drains, max_moving)
+            };
+            entries = placement::assign(directory, &drained, &unhealthy, replicas, moving);
+            if bootstrap {
                 // An ownerless initial write would consume this bootstrap before any node joins (#148 / S-20b).
-                // Like handoff.tla's Write guard, keep the initial empty view until the plan has an owner.
-                if entries.values().all(Vec::is_empty) {
+                // Like handoff.tla's Write guard, keep the initial empty view until the plan has an owner. It waits for
+                // `replicas` of them: an owner added later copies from fewer than a quorum of slots, which leaves the range
+                // `repaired` and new actors there one voter (#77 / B-58).
+                if entries.values().any(|owners| owners.len() < replicas) {
                     continue;
                 }
                 for owner in entries.values_mut().flatten() {
@@ -377,6 +453,15 @@ pub fn place(
                 .filter(|(_, g)| *g != 0)
                 .collect()
         };
+        // Each entry is its own write, and handoff.tla's `Write` checks each against the entry before it. Written from the
+        // last start down, each one already has its final end, and the plan was made against the range it splits, which
+        // has not been written yet. In ascending order, a view in between would show an entry's new owners over the
+        // range's old, wider bounds. Its leaving owner would then seal the part a later entry hands back to it as ready
+        // (soak seed 1, #77 / B-58). A first plan has no range to split and must start at 0, so it goes in order.
+        let mut entries: Vec<_> = entries.into_iter().collect();
+        if !directory.is_empty() {
+            entries.reverse();
+        }
         changes.extend(entries.into_iter().map(|(start, owners)| Change::Range {
             service: service.into(),
             dataset: dataset.into(),

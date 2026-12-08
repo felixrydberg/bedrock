@@ -436,6 +436,20 @@ fn a_writer_left_with_one_voting_slot_stops_serving() {
     });
 }
 
+/// #77 / B-58: a slot repaired while this writer held the actor keeps a floor at or above its epoch, so the writer stops
+/// and the next claim lifts it; a claim above the floor waits for its own commit instead.
+#[test]
+fn a_writer_stops_for_a_slot_repaired_at_or_above_its_epoch() {
+    let slot = |voting, reserved| pb::Slot {
+        voting,
+        reserved,
+        ..Default::default()
+    };
+    assert!(repaired_above(&slot(false, 4), 4));
+    assert!(!repaired_above(&slot(false, 3), 4), "this claim lifts it");
+    assert!(!repaired_above(&slot(true, 9), 4));
+}
+
 #[test]
 fn a_lost_slots_stale_acknowledgement_commits_nothing() {
     let mut state = state(10, 0);

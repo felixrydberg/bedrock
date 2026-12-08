@@ -220,7 +220,12 @@ installation; deletes after the boundary are ordinary ordered events. Capture an
 lease registration share the writer namespace gate; GC cannot prune the protected
 tail. Bootstrap End permits atomic installation and acknowledgement, but readiness
 also requires a recovered Range confirmation from the source after the installed
-boundary and catch-up were acknowledged under a valid lease. A proxy preserves that
+boundary and catch-up were acknowledged under a valid lease. Catch-up runs through the
+target, the head when the baseline went out, which the confirmation names. Later revisions
+are the live tail. Waiting for the live head never ended while writes arrived faster than
+acknowledgements returned, and each such recovery kept its slot (#77 / B-58, VOPR seed 229;
+`Confirm` and `ConfirmedThroughTarget` in `relays.tla`). A subscriber's known head only
+grows, so a confirmation naming an older target does not lower it. A proxy preserves that
 confirmation; it cannot invent one. Leases expire after 60 seconds without progress;
 sent bootstrap chunks and advancing acknowledgements renew them, never beyond
 10 minutes from acquisition. They are scoped

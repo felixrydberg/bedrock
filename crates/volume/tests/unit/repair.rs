@@ -5,6 +5,22 @@ use bedrock_lib::storage::memory::MemoryEngine;
 
 use super::*;
 
+/// Sources of other cells may split a range differently; a copy counts how many cover each hash.
+#[test]
+fn coverage_counts_sources_per_hash() {
+    let s = |start, end| Source {
+        cell: "c".into(),
+        node: "n".into(),
+        start,
+        end,
+    };
+    assert_eq!(coverage(&[s(0, 10), s(0, 5), s(5, 10)], 0, 10), 2);
+    assert_eq!(coverage(&[s(0, 0), s(0, 10), s(10, 0)], 0, 0), 2);
+    // Two of the first half and none of the second.
+    assert_eq!(coverage(&[s(0, 5), s(0, 5)], 0, 10), 0);
+    assert_eq!(coverage(&[], 0, 10), 0);
+}
+
 fn actor() -> pb::Actor {
     pb::Actor {
         namespace: "ns".into(),
@@ -51,7 +67,7 @@ impl Peers for Leaving {
         };
         if page == 2 {
             if self.revoke {
-                self.target.keep(&[]).unwrap();
+                self.target.keep(&[], &[(0, 0, 0)]).unwrap();
             } else {
                 let actor = store::Actor::new(&actor()).unwrap();
                 self.source.truncate(&actor, 2).unwrap();
@@ -315,5 +331,199 @@ fn a_log_record_whose_key_names_another_entry_is_corruption() {
     assert_eq!(
         consistent(&records).unwrap_err().code(),
         tonic::Code::DataLoss
+    );
+}
+
+/// Two other slots of the range, read in one page each; the first reports its range repaired when `repaired` is set.
+struct Two {
+    stores: [Arc<Store>; 2],
+    repaired: bool,
+}
+
+#[async_trait]
+impl Peers for Two {
+    async fn sources(&self, start: u64, end: u64) -> Result<Vec<Source>, Status> {
+        Ok((0..2)
+            .map(|i| Source {
+                cell: "cell-c".into(),
+                node: format!("n{i}"),
+                start,
+                end,
+            })
+            .collect())
+    }
+
+    async fn slots(&self, _: &pb::Actor) -> Result<[String; actors::SLOTS], Status> {
+        Ok(std::array::from_fn(|_| "cell-c".to_owned()))
+    }
+
+    async fn page(
+        &self,
+        source: &Source,
+        request: pb::RepairRequest,
+    ) -> Result<pb::RepairReply, Status> {
+        let first = source.node == "n0";
+        let store = &self.stores[usize::from(!first)];
+        let (records, more) = store
+            .records(request.start, request.end, &request.after, request.limit)
+            .unwrap();
+        let repaired = if first && self.repaired {
+            vec![pb::HashSpan { start: 0, end: 0 }]
+        } else {
+            Vec::new()
+        };
+        Ok(pb::RepairReply {
+            records,
+            more,
+            repaired,
+        })
+    }
+}
+
+/// A store that lost its disk while owning the range repairs it from `peers`.
+async fn repaired_from(peers: Two) -> Arc<Store> {
+    let ready = Directory::from([(
+        0,
+        vec![Owner {
+            node: "d".into(),
+            state: State::Ready,
+        }],
+    )]);
+    let target = Arc::new(Store::new(Arc::new(MemoryEngine::new("volume"))));
+    decide(&target, &ready, "d").unwrap();
+    let generations = BTreeMap::from([(0, BTreeMap::from([("d".to_owned(), 1)]))]);
+    assert!(
+        held_after_hold(
+            &Repair::new(target.clone(), Arc::new(peers), "d", "cell-c"),
+            &ready,
+            &generations
+        )
+        .await
+    );
+    target
+}
+
+/// A repair that could lift the range mark copies only [`HOLD`] after its first try, so a claim attempt in flight at the
+/// loss has finished or given up and any grant the lost copy gave it is at a peer too (`volume.tla` `Held`, bug
+/// "unheld", #77 / B-58). Needs a paused clock.
+async fn held_after_hold(
+    repair: &Repair,
+    view: &Directory,
+    generations: &BTreeMap<u64, BTreeMap<String, u64>>,
+) -> bool {
+    assert!(
+        !repair.tick(view, generations).await.unwrap(),
+        "copied before the hold"
+    );
+    tokio::time::advance(HOLD - Duration::from_millis(1)).await;
+    assert!(
+        !repair.tick(view, generations).await.unwrap(),
+        "copied before the hold"
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    repair.tick(view, generations).await.unwrap()
+}
+
+fn voting(store: &Store, actor: &pb::Actor) -> pb::Slot {
+    let actor = store::Actor::new(actor).unwrap();
+    store.reserve(&actor, 9, 0).unwrap().slot.unwrap()
+}
+
+/// An actor neither other slot had a record of votes after a repair that copied both, none repaired: two repairs of
+/// one range no longer leave it without a quorum (#77 / B-58, `volume.tla` `Blank` and `UntouchedVotes`). A repaired
+/// source keeps the mark, and its actors stay repaired above what it reserved.
+#[tokio::test(start_paused = true)]
+async fn a_repair_from_two_unrepaired_slots_lets_unseen_actors_vote() {
+    let empty = || Arc::new(Store::new(Arc::new(MemoryEngine::new("volume"))));
+    let unseen = pb::Actor {
+        id: format!("eu_{}a", "d".repeat(25)),
+        ..actor()
+    };
+
+    let clean = repaired_from(Two {
+        stores: [empty(), empty()],
+        repaired: false,
+    })
+    .await;
+    assert!(!clean.repaired().overlaps(0, 0));
+    assert!(voting(&clean, &unseen).voting);
+
+    let marked = repaired_from(Two {
+        stores: [empty(), empty()],
+        repaired: true,
+    })
+    .await;
+    assert!(marked.repaired().overlaps(0, 0));
+    assert!(!voting(&marked, &unseen).voting);
+
+    // The first source repaired the actor from a slot that held it; the copy here keeps it repaired.
+    let held = source();
+    let (records, _) = held.records(0, 0, &[], store::MAX_LIMIT).unwrap();
+    let repaired = empty();
+    repaired.install(&records, true).unwrap();
+    let copy = repaired_from(Two {
+        stores: [repaired, empty()],
+        repaired: false,
+    })
+    .await;
+    let slot = voting(&copy, &actor());
+    assert!(!slot.voting);
+    assert!(
+        slot.reserved >= 1,
+        "the floor is what the repaired copy reserved"
+    );
+}
+
+/// Routes that lag the view: only the first of the two other owners is listed.
+struct Lagging(Two);
+
+#[async_trait]
+impl Peers for Lagging {
+    async fn sources(&self, start: u64, end: u64) -> Result<Vec<Source>, Status> {
+        let mut sources = self.0.sources(start, end).await?;
+        sources.truncate(1);
+        Ok(sources)
+    }
+
+    async fn slots(&self, actor: &pb::Actor) -> Result<[String; actors::SLOTS], Status> {
+        self.0.slots(actor).await
+    }
+
+    async fn page(
+        &self,
+        source: &Source,
+        request: pb::RepairRequest,
+    ) -> Result<pb::RepairReply, Status> {
+        self.0.page(source, request).await
+    }
+}
+
+/// A repair whose routes list one source while this node's view lists two waits for the routes, rather than copying one
+/// slot and leaving the range marked `repaired` with nothing to lift it (soak seed 1, #77 / B-58).
+#[tokio::test(start_paused = true)]
+async fn a_repair_waits_for_routes_that_list_every_other_owner() {
+    let empty = || Arc::new(Store::new(Arc::new(MemoryEngine::new("volume"))));
+    let owner = |node: &str| Owner {
+        node: node.into(),
+        state: State::Ready,
+    };
+    let view = Directory::from([(0, vec![owner("d"), owner("n0"), owner("n1")])]);
+    let target = empty();
+    decide(&target, &view, "d").unwrap();
+    let generations = BTreeMap::from([(0, BTreeMap::from([("d".to_owned(), 1)]))]);
+    let two = || Two {
+        stores: [empty(), empty()],
+        repaired: false,
+    };
+    let held = Repair::new(target.clone(), Arc::new(Lagging(two())), "d", "cell-c")
+        .tick(&view, &generations)
+        .await
+        .unwrap();
+    assert!(!held, "one listed source is not enough");
+    let repair = Repair::new(target.clone(), Arc::new(two()), "d", "cell-c");
+    assert!(held_after_hold(&repair, &view, &generations).await);
+    assert!(
+        !target.repaired().overlaps(0, 0),
+        "both copied, so the mark is lifted"
     );
 }

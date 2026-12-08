@@ -307,6 +307,7 @@ impl Holdings for NoArtifacts {
         dataset: &str,
         spans: &[pb::Span],
         generations: &[u64],
+        _: &[pb::Span],
     ) -> Result<Vec<(pb::Span, u64)>, tonic::Status> {
         Ok(self.held(dataset, spans, generations))
     }
@@ -315,6 +316,9 @@ impl Holdings for NoArtifacts {
             return Vec::new();
         }
         spans.iter().map(|span| (*span, 0)).collect()
+    }
+    fn all(&self, _: &str) -> Vec<pb::Span> {
+        Vec::new()
     }
 }
 

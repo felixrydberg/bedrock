@@ -152,6 +152,7 @@ impl Holdings for Holding {
         dataset: &str,
         spans: &[Span],
         generations: &[u64],
+        _: &[Span],
     ) -> Result<Vec<(Span, u64)>, Status> {
         Ok(self.held(dataset, spans, generations))
     }
@@ -169,6 +170,12 @@ impl Holdings for Holding {
             .filter(|(_, span)| self.holds(&held, &absent, span))
             .map(|(i, span)| (*span, generations.get(i).copied().unwrap_or(0)))
             .collect()
+    }
+
+    /// `settle` forgets nothing here (artifacts stay cached and are checked again on each report), so no drop needs
+    /// confirming.
+    fn all(&self, _: &str) -> Vec<Span> {
+        Vec::new()
     }
 }
 

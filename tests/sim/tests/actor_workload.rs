@@ -685,7 +685,12 @@ async fn delete(actor: &pb::Actor, holder: &str) -> Result<(), String> {
                             host = as_host(&name);
                         }
                     }
-                    Err(error @ volume::Error::Unavailable(_)) => last = error.to_string(),
+                    // This `Host` is a second one under the holder's name. The real one may claim the actor meanwhile, for
+                    // a heal of a repaired range (#77 / B-58), which a slot grants to that name. The real host would have
+                    // run the deletion after its claim; trying again does the same.
+                    Err(error @ (volume::Error::Unavailable(_) | volume::Error::Fenced(_))) => {
+                        last = error.to_string()
+                    }
                     Err(error) => panic!("deleting {} failed: {error}", actor.id),
                 }
             }

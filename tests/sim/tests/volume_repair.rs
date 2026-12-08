@@ -159,6 +159,16 @@ impl Cluster {
     }
 }
 
+/// Ticks a wiped node's `repair` until it holds its range: a repair that could lift the range mark first waits out
+/// [`repair::HOLD`] (#77 / B-58).
+async fn held(repair: &Repair, view: &Directory) -> Result<bool, Status> {
+    if repair.tick(view, &BTreeMap::new()).await? {
+        return Ok(true);
+    }
+    sleep(repair::HOLD).await;
+    repair.tick(view, &BTreeMap::new()).await
+}
+
 /// Holds a repair's copy from `node` until released: `reached` fires when the copy gets there.
 #[derive(Clone)]
 struct Gate {
@@ -559,7 +569,7 @@ async fn early(cluster: Cluster) -> u64 {
     let gate = Gate::at(A);
     let c = cluster.repair(C, Some(gate.clone()));
     let directory = cluster.view(C);
-    let mut repairing = tokio::spawn(async move { c.tick(&directory, &BTreeMap::new()).await });
+    let mut repairing = tokio::spawn(async move { held(&c, &directory).await });
     // c has copied b and waits before a; a repair that fails first is reported, not waited on.
     tokio::select! {
         biased;
@@ -611,7 +621,7 @@ async fn self_epoch(cluster: Cluster) -> u64 {
     cluster.wipe(C).await;
     let c = cluster.repair(C, None);
     let view = cluster.view(C);
-    assert!(c.tick(&view, &BTreeMap::new()).await.unwrap());
+    assert!(held(&c, &view).await.unwrap());
     h2.claim(A).await;
     assert!(h2.recover().await);
     // h1 has released, but its last appends still arrive.
@@ -665,9 +675,7 @@ async fn wipe_then_handoff(cluster: Cluster) -> u64 {
             cluster.wipe(C).await;
             let c = cluster.repair(C, None);
             let directory = cluster.view(C);
-            repairing = Some(tokio::spawn(async move {
-                c.tick(&directory, &BTreeMap::new()).await
-            }));
+            repairing = Some(tokio::spawn(async move { held(&c, &directory).await }));
         }
         if n == handoff_at {
             before_handoff = committed.len();
@@ -797,9 +805,7 @@ async fn delete_amid_wipe_and_handoff(cluster: Cluster) -> u64 {
             cluster.wipe(C).await;
             let c = cluster.repair(C, None);
             let directory = cluster.view(C);
-            repairing = Some(tokio::spawn(async move {
-                c.tick(&directory, &BTreeMap::new()).await
-            }));
+            repairing = Some(tokio::spawn(async move { held(&c, &directory).await }));
         }
         if n == handoff_at {
             let repaired = repairing.take().unwrap().await.unwrap().unwrap();

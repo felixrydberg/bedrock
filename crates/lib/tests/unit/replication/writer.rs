@@ -882,3 +882,79 @@ async fn a_rebuilt_leader_decides_a_retry_as_the_live_one_did() {
     rebuilt.apply(&restarted, &late, None).await;
     assert_eq!(sequences(&events(&restarted, "a").await), [1, 2]);
 }
+
+/// A memory log whose writes fail while `failing` is set, as after a failed fsync.
+struct FailingLog {
+    inner: crate::storage::memory::MemoryEngine,
+    failing: AtomicBool,
+}
+
+impl StorageEngine for FailingLog {
+    fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+        self.inner.get(key)
+    }
+    fn scan(&self, range: &crate::storage::KeyRange) -> StorageResult<crate::storage::Scan<'_>> {
+        self.inner.scan(range)
+    }
+    fn write(&self, batch: crate::storage::WriteBatch) -> StorageResult<()> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(failed());
+        }
+        self.inner.write(batch)
+    }
+    fn revision(&self, name: &str) -> StorageResult<Option<u64>> {
+        self.inner.revision(name)
+    }
+    fn snapshot(&self) -> StorageResult<Box<dyn crate::storage::Snapshot + '_>> {
+        self.inner.snapshot()
+    }
+    fn restore(&self, from: &dyn crate::storage::Snapshot) -> StorageResult<()> {
+        self.inner.restore(from)
+    }
+    fn stats(&self) -> StorageResult<crate::storage::StorageStats> {
+        self.inner.stats()
+    }
+    fn disk_usage(&self) -> StorageResult<u64> {
+        self.inner.disk_usage()
+    }
+    fn health(&self) -> StorageResult<()> {
+        self.inner.health()
+    }
+}
+
+// The API exits on `stopped` so its supervisor reopens the log; a log that stays stopped never leads again.
+#[tokio::test]
+async fn a_failed_write_log_write_stops_the_writer() {
+    let log = Arc::new(FailingLog {
+        inner: crate::storage::memory::MemoryEngine::new("raft"),
+        failing: AtomicBool::new(false),
+    });
+    let writer = start_on(Factory::default(), Settings::default(), log.clone()).await;
+    assert_eq!(writer.commit(set("a", "x", "1", None)).await, Ok(1));
+    log.failing.store(true, Ordering::SeqCst);
+    assert!(writer.commit(set("a", "x", "2", None)).await.is_err());
+    tokio::time::timeout(Duration::from_secs(5), writer.stopped())
+        .await
+        .expect("the writer reports its stopped log");
+    assert!(!writer.serving());
+}
+
+// Reopening a failed handle fences an operation still in flight on it. That fence is this leader's own doing, not
+// another writer's, so a single voter keeps leading; a fence on its current handle still stops it.
+#[tokio::test]
+async fn a_fence_from_its_own_reopen_does_not_stop_a_single_voter() {
+    let writer = open(Factory::default()).await;
+    assert_eq!(writer.commit(set("a", "x", "1", None)).await, Ok(1));
+    let leader = writer.current().unwrap();
+    let ns = leader.namespaces.lock().unwrap()[&("kv".to_owned(), "a".to_owned())].clone();
+    let old = ns.source(&writer, &leader).await.unwrap();
+    ns.discard(&writer, &old, &failed()).await;
+    let new = ns.source(&writer, &leader).await.unwrap();
+    let late = fenced("kv", "a", "newer writer or crash".into());
+    ns.discard(&writer, &old, &late).await;
+    assert!(!ns.state.lock().unwrap().fenced);
+    assert_eq!(writer.commit(set("a", "x", "2", None)).await, Ok(2));
+
+    ns.discard(&writer, &new, &late).await;
+    assert!(ns.state.lock().unwrap().fenced);
+}
