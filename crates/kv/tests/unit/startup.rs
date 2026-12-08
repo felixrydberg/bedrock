@@ -12,7 +12,6 @@ fn config(extra: &str) -> ServiceConfig {
             roles = ["l1"]
             relays = ["relay-1:7300"]
             api = "api:7000"
-            s3_endpoint = "http://s3:8333"
             {extra}
 
             [location]

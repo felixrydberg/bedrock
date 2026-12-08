@@ -82,7 +82,7 @@ pub async fn run(config: RelayConfig) -> Result<(), ConfigError> {
                 me: config.node.advertised(),
                 voters,
                 voter_ids: settings.voter_ids.clone(),
-                clock: now,
+                clock: bedrock_lib::wall_ms,
                 operator_token: config.write_token.clone(),
                 bootstrap: settings.bootstrap,
             },
@@ -101,7 +101,7 @@ pub async fn run(config: RelayConfig) -> Result<(), ConfigError> {
         config.replay_peers.clone(),
         replay,
     )
-    .with_clock(now)
+    .with_clock(bedrock_lib::wall_ms)
     .with_cell(config.node.location.cell.clone())
     .with_address(config.node.advertised());
     if let Some(control) = &control {
@@ -200,13 +200,4 @@ fn storage(
     {
         Ok(bedrock_lib::sim::engine(&config.data_dir, name))
     }
-}
-
-// Adapter boundary: shared relay code receives its time source explicitly.
-#[allow(clippy::disallowed_types, clippy::disallowed_methods)]
-fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }

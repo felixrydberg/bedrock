@@ -93,11 +93,6 @@ services:
       BEDROCK_ROLES: "[l1, l2]"
       BEDROCK_RELAYS: "[relay-eu-1:7300, relay-eu-2:7300]"
       BEDROCK_API: api:7002
-      BEDROCK_S3_ENDPOINT: http://s3:8333
-      BEDROCK_S3__ENDPOINT: http://s3:8333
-      BEDROCK_S3__BUCKET: bedrock
-      BEDROCK_S3__ACCESS_KEY_ID: local
-      BEDROCK_S3__SECRET_ACCESS_KEY: local
 
   cdn-eu-1:
     <<: *cdn
@@ -114,7 +109,6 @@ services:
       BEDROCK_DATASETS: "[cdn]"
       BEDROCK_RELAYS: "[relay-eu-1:7300, relay-eu-2:7300]"
       BEDROCK_API: api:7002
-      BEDROCK_S3_ENDPOINT: http://s3:8333
       BEDROCK_S3__ENDPOINT: http://s3:8333
       BEDROCK_S3__BUCKET: bedrock
       BEDROCK_S3__ACCESS_KEY_ID: local
@@ -133,11 +127,6 @@ services:
       BEDROCK_ROLES: "[l1, l2]"
       BEDROCK_RELAYS: "[relay-eu-1:7300, relay-eu-2:7300]"
       BEDROCK_API: api:7002
-      BEDROCK_S3_ENDPOINT: http://s3:8333
-      BEDROCK_S3__ENDPOINT: http://s3:8333
-      BEDROCK_S3__BUCKET: bedrock
-      BEDROCK_S3__ACCESS_KEY_ID: local
-      BEDROCK_S3__SECRET_ACCESS_KEY: local
 
   cdn-eu-2:
     <<: *cdn
@@ -153,7 +142,6 @@ services:
       BEDROCK_DATASETS: "[cdn]"
       BEDROCK_RELAYS: "[relay-eu-1:7300, relay-eu-2:7300]"
       BEDROCK_API: api:7002
-      BEDROCK_S3_ENDPOINT: http://s3:8333
       BEDROCK_S3__ENDPOINT: http://s3:8333
       BEDROCK_S3__BUCKET: bedrock
       BEDROCK_S3__ACCESS_KEY_ID: local
@@ -172,11 +160,6 @@ services:
       BEDROCK_ROLES: "[l1, l2]"
       BEDROCK_RELAYS: "[relay-eu-1:7300, relay-eu-2:7300]"
       BEDROCK_API: api:7002
-      BEDROCK_S3_ENDPOINT: http://s3:8333
-      BEDROCK_S3__ENDPOINT: http://s3:8333
-      BEDROCK_S3__BUCKET: bedrock
-      BEDROCK_S3__ACCESS_KEY_ID: local
-      BEDROCK_S3__SECRET_ACCESS_KEY: local
 
   cdn-eu-3:
     <<: *cdn
@@ -192,7 +175,6 @@ services:
       BEDROCK_DATASETS: "[cdn]"
       BEDROCK_RELAYS: "[relay-eu-1:7300, relay-eu-2:7300]"
       BEDROCK_API: api:7002
-      BEDROCK_S3_ENDPOINT: http://s3:8333
       BEDROCK_S3__ENDPOINT: http://s3:8333
       BEDROCK_S3__BUCKET: bedrock
       BEDROCK_S3__ACCESS_KEY_ID: local
@@ -237,11 +219,6 @@ services:
       BEDROCK_ROLES: "[l1, l2]"
       BEDROCK_RELAYS: "[relay-us-1:7300, relay-us-2:7300]"
       BEDROCK_API: api:7002
-      BEDROCK_S3_ENDPOINT: http://s3:8333
-      BEDROCK_S3__ENDPOINT: http://s3:8333
-      BEDROCK_S3__BUCKET: bedrock
-      BEDROCK_S3__ACCESS_KEY_ID: local
-      BEDROCK_S3__SECRET_ACCESS_KEY: local
 
   cdn-us-1:
     <<: *cdn
@@ -257,7 +234,6 @@ services:
       BEDROCK_DATASETS: "[cdn]"
       BEDROCK_RELAYS: "[relay-us-1:7300, relay-us-2:7300]"
       BEDROCK_API: api:7002
-      BEDROCK_S3_ENDPOINT: http://s3:8333
       BEDROCK_S3__ENDPOINT: http://s3:8333
       BEDROCK_S3__BUCKET: bedrock
       BEDROCK_S3__ACCESS_KEY_ID: local
@@ -276,11 +252,6 @@ services:
       BEDROCK_ROLES: "[l1, l2]"
       BEDROCK_RELAYS: "[relay-us-1:7300, relay-us-2:7300]"
       BEDROCK_API: api:7002
-      BEDROCK_S3_ENDPOINT: http://s3:8333
-      BEDROCK_S3__ENDPOINT: http://s3:8333
-      BEDROCK_S3__BUCKET: bedrock
-      BEDROCK_S3__ACCESS_KEY_ID: local
-      BEDROCK_S3__SECRET_ACCESS_KEY: local
 
   cdn-us-2:
     <<: *cdn
@@ -296,7 +267,6 @@ services:
       BEDROCK_DATASETS: "[cdn]"
       BEDROCK_RELAYS: "[relay-us-1:7300, relay-us-2:7300]"
       BEDROCK_API: api:7002
-      BEDROCK_S3_ENDPOINT: http://s3:8333
       BEDROCK_S3__ENDPOINT: http://s3:8333
       BEDROCK_S3__BUCKET: bedrock
       BEDROCK_S3__ACCESS_KEY_ID: local
@@ -315,11 +285,6 @@ services:
       BEDROCK_ROLES: "[l1, l2]"
       BEDROCK_RELAYS: "[relay-us-1:7300, relay-us-2:7300]"
       BEDROCK_API: api:7002
-      BEDROCK_S3_ENDPOINT: http://s3:8333
-      BEDROCK_S3__ENDPOINT: http://s3:8333
-      BEDROCK_S3__BUCKET: bedrock
-      BEDROCK_S3__ACCESS_KEY_ID: local
-      BEDROCK_S3__SECRET_ACCESS_KEY: local
 
   cdn-us-3:
     <<: *cdn
@@ -335,7 +300,6 @@ services:
       BEDROCK_DATASETS: "[cdn]"
       BEDROCK_RELAYS: "[relay-us-1:7300, relay-us-2:7300]"
       BEDROCK_API: api:7002
-      BEDROCK_S3_ENDPOINT: http://s3:8333
       BEDROCK_S3__ENDPOINT: http://s3:8333
       BEDROCK_S3__BUCKET: bedrock
       BEDROCK_S3__ACCESS_KEY_ID: local
@@ -353,10 +317,9 @@ services:
       BEDROCK_LOCATION__DC: arn1
       BEDROCK_LOCATION__CELL: eu-1a
       BEDROCK_ROLES: "[l1, l2]"
-      BEDROCK_DATASETS: "[quicksilver, auth]"
+      BEDROCK_DATASETS: "[quicksilver]"
       BEDROCK_RELAYS: "[relay-eu-1:7300, relay-eu-2:7300]"
       BEDROCK_API: api:7002
-      BEDROCK_S3_ENDPOINT: http://s3:8333
 
   quicksilver-eu-2:
     <<: *quicksilver
@@ -369,10 +332,9 @@ services:
       BEDROCK_LOCATION__DC: arn1
       BEDROCK_LOCATION__CELL: eu-1a
       BEDROCK_ROLES: "[l1, l2]"
-      BEDROCK_DATASETS: "[quicksilver, auth]"
+      BEDROCK_DATASETS: "[quicksilver]"
       BEDROCK_RELAYS: "[relay-eu-1:7300, relay-eu-2:7300]"
       BEDROCK_API: api:7002
-      BEDROCK_S3_ENDPOINT: http://s3:8333
 
   quicksilver-eu-3:
     <<: *quicksilver
@@ -385,10 +347,9 @@ services:
       BEDROCK_LOCATION__DC: arn1
       BEDROCK_LOCATION__CELL: eu-1a
       BEDROCK_ROLES: "[l1, l2]"
-      BEDROCK_DATASETS: "[quicksilver, auth]"
+      BEDROCK_DATASETS: "[quicksilver]"
       BEDROCK_RELAYS: "[relay-eu-1:7300, relay-eu-2:7300]"
       BEDROCK_API: api:7002
-      BEDROCK_S3_ENDPOINT: http://s3:8333
 
   quicksilver-us-1:
     <<: *quicksilver
@@ -401,10 +362,9 @@ services:
       BEDROCK_LOCATION__DC: arn2
       BEDROCK_LOCATION__CELL: us-1a
       BEDROCK_ROLES: "[l1, l2]"
-      BEDROCK_DATASETS: "[quicksilver, auth]"
+      BEDROCK_DATASETS: "[quicksilver]"
       BEDROCK_RELAYS: "[relay-us-1:7300, relay-us-2:7300]"
       BEDROCK_API: api:7002
-      BEDROCK_S3_ENDPOINT: http://s3:8333
 
   quicksilver-us-2:
     <<: *quicksilver
@@ -417,10 +377,9 @@ services:
       BEDROCK_LOCATION__DC: arn2
       BEDROCK_LOCATION__CELL: us-1a
       BEDROCK_ROLES: "[l1, l2]"
-      BEDROCK_DATASETS: "[quicksilver, auth]"
+      BEDROCK_DATASETS: "[quicksilver]"
       BEDROCK_RELAYS: "[relay-us-1:7300, relay-us-2:7300]"
       BEDROCK_API: api:7002
-      BEDROCK_S3_ENDPOINT: http://s3:8333
 
   quicksilver-us-3:
     <<: *quicksilver
@@ -433,7 +392,6 @@ services:
       BEDROCK_LOCATION__DC: arn2
       BEDROCK_LOCATION__CELL: us-1a
       BEDROCK_ROLES: "[l1, l2]"
-      BEDROCK_DATASETS: "[quicksilver, auth]"
+      BEDROCK_DATASETS: "[quicksilver]"
       BEDROCK_RELAYS: "[relay-us-1:7300, relay-us-2:7300]"
       BEDROCK_API: api:7002
-      BEDROCK_S3_ENDPOINT: http://s3:8333

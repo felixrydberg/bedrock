@@ -1,0 +1,91 @@
+"""Linux regressions for scripts/crash.sh temp-dir cleanup."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+
+
+@unittest.skipUnless(os.name == "posix", "requires Bash and Linux command utilities")
+class CrashCleanupTests(unittest.TestCase):
+    def run_crash(self, root, args, extra_env=None):
+        commands = root / "bin"
+        commands.mkdir(exist_ok=True)
+        tmpdir = root / "tmp"
+        tmpdir.mkdir(exist_ok=True)
+        fixtures = {
+            "cargo": '#!/bin/bash\necho "Executable crash ($TEST_BIN)"\n',
+            "docker": '#!/bin/bash\necho true\n',
+            "curl": '#!/bin/bash\nexit 0\n',
+            "crash": (
+                '#!/bin/bash\n'
+                'dir="${BEDROCK_CRASH_DIR:-${TMPDIR:-/tmp}/bedrock-crash-$BEDROCK_CRASH_SEED}"\n'
+                'mkdir -p "$dir"\n'
+                'echo "faults" > "$dir/faults.log"\n'
+                'if [ "$BEDROCK_CRASH_SEED" = "${FAIL_SEED:-}" ]; then\n'
+                '  echo "seed $BEDROCK_CRASH_SEED broke invariant"\n'
+                '  exit 1\n'
+                'fi\n'
+                'echo "CRASH seed=$BEDROCK_CRASH_SEED ok"\n'
+            ),
+        }
+        for name, contents in fixtures.items():
+            path = commands / name
+            path.write_text(contents)
+            path.chmod(0o755)
+        env = dict(
+            os.environ,
+            PATH=f"{commands}:{os.environ['PATH']}",
+            TEST_BIN=str(commands / "crash"),
+            TMPDIR=str(tmpdir),
+        )
+        env.pop("KEEP_CRASH_DIRS", None)
+        env.pop("BEDROCK_CRASH_DIR", None)
+        env.pop("BEDROCK_CRASH_SEED", None)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["bash", str(SCRIPTS / "crash.sh"), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    def test_passing_sweep_removes_crash_dirs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = self.run_crash(root, ["sweep", "2", "100"])
+            self.assertEqual(output.returncode, 0, output.stdout + output.stderr)
+            self.assertFalse((root / "tmp/bedrock-crash-100").exists())
+            self.assertFalse((root / "tmp/bedrock-crash-101").exists())
+
+    def test_keep_crash_dirs_preserves_passing_dir(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = self.run_crash(
+                root,
+                ["run"],
+                extra_env={"BEDROCK_CRASH_SEED": "105", "KEEP_CRASH_DIRS": "1"},
+            )
+            self.assertEqual(output.returncode, 0, output.stdout + output.stderr)
+            self.assertTrue((root / "tmp/bedrock-crash-105/faults.log").is_file())
+
+    def test_failing_seed_preserves_crash_dir_while_passing_seed_is_cleaned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = self.run_crash(
+                root,
+                ["sweep", "2", "200"],
+                extra_env={"FAIL_SEED": "201"},
+            )
+            self.assertEqual(output.returncode, 1, output.stdout + output.stderr)
+            self.assertFalse((root / "tmp/bedrock-crash-200").exists())
+            self.assertTrue((root / "tmp/bedrock-crash-201/faults.log").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

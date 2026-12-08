@@ -25,14 +25,6 @@ fn relay_capabilities_keep_delivery_placement_and_fixed_namespaces_distinct() {
     assert!(!full_replica(CDN) && !full_replica(KV));
 }
 
-#[test]
-fn namespace_ids_are_nul_free() {
-    let ns = Namespace::new("customer-123/store-A", "eu").unwrap();
-    assert_eq!(ns.id(), "customer-123/store-A");
-    assert_eq!(ns.home_region, "eu");
-    assert!(Namespace::new("customer-123\0store-A", "eu").is_err());
-}
-
 fn dataset(name: &'static str) -> Dataset {
     Dataset {
         name,
@@ -65,13 +57,13 @@ fn dataset_defaults_apply_without_overrides() {
 fn namespace_overrides_replace_defaults() {
     let d = dataset("kv");
     let overrides = PolicyOverrides {
-        replication: Some(ReplicationPolicy::HomeOnly),
+        replication: Some(ReplicationPolicy::FullReplica),
         l1_recent_window_seconds: Some(0),
         l2_eviction: Some(false),
         pinned_prefixes: Some(vec![]),
     };
     let p = resolve(&d.defaults, &overrides, &Budget::default());
-    assert_eq!(p.replication, ReplicationPolicy::HomeOnly);
+    assert_eq!(p.replication, ReplicationPolicy::FullReplica);
     assert_eq!(
         p.cache,
         CachePolicy {

@@ -105,7 +105,6 @@ pub struct ServiceConfig {
     /// of one.
     #[serde(deserialize_with = "one_or_many")]
     pub api: Vec<String>,
-    pub s3_endpoint: String,
 }
 
 impl ServiceConfig {

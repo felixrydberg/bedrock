@@ -8,7 +8,6 @@ fn record(id: &str) -> Record {
         title: "store-A".into(),
         home_region: "eu".into(),
         storage: storage(id),
-        storage_format: 2,
         storage_bytes: Some(100),
         permissions: vec!["read".into()],
         cache_ttl_seconds: CACHE_TTL_SECONDS,

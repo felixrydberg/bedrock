@@ -9,9 +9,8 @@ fn infrastructure_pins_prefixes_and_never_evicts_l2() {
         .iter()
         .find(|d| d.name == bedrock_lib::datasets::capabilities::QUICKSILVER)
         .unwrap();
-    let ns = infrastructure("eu");
-    assert_eq!(ns.id(), "infrastructure");
-    let p = resolve(&qs.defaults, &ns.overrides, &Budget::default());
+    assert_eq!(INFRASTRUCTURE, "infrastructure");
+    let p = resolve(&qs.defaults, &infrastructure(), &Budget::default());
     assert!(!p.cache.l2_eviction);
     assert_eq!(
         p.cache.pinned_prefixes,

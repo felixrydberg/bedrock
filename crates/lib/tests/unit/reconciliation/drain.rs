@@ -101,15 +101,18 @@ fn an_unreadable_directory_is_an_error_not_zero_units() {
 
 #[test]
 fn left_counts_selected_datasets_and_refuses_unsupported_ones() {
-    let hooks: Vec<Arc<dyn Hook>> = vec![Arc::new(ranged(&[&["a"]])), Arc::new(Everywhere("kv"))];
+    let hooks: Vec<Arc<dyn Hook>> = vec![
+        Arc::new(ranged(&[&["a"]])),
+        Arc::new(Ranged::new("auth", || Ok(Directory::new()))),
+    ];
     let mut d = drain(Scope::Node("a".into()));
     let units = left(&hooks, &d).unwrap();
     assert_eq!(
         units,
-        BTreeMap::from([("kv".into(), 0), ("quicksilver".into(), 1)])
+        BTreeMap::from([("auth".into(), 0), ("quicksilver".into(), 1)])
     );
     assert!(!complete(&units));
-    d.datasets = vec!["kv".into()];
+    d.datasets = vec!["auth".into()];
     assert!(complete(&left(&hooks, &d).unwrap()));
     // A dataset with no hook is never skipped, and a namespace drain reaches the datasets that cannot do it.
     d.datasets = vec!["cdn".into()];

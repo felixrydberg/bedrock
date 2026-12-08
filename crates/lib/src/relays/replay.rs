@@ -51,8 +51,8 @@ struct State {
     bytes: u64,
     failure: Option<StorageError>,
     /// Latest arrival lost to capacity eviction or a rebuild, per `(dataset, namespace)`; age pruning is not a loss
-    /// (B-18b). In memory only: losses before a restart are not known afterwards.
-    // ponytail: never pruned, bounded by namespaces the cache has held, like the relay's head map.
+    /// (B-18b). Entries outside `window_ms` are pruned on commit. In memory only: losses before a restart are not known
+    /// afterwards.
     evicted: BTreeMap<(String, String), u64>,
 }
 
@@ -359,6 +359,11 @@ impl Replay {
         for (scope, at) in lost {
             State::lose(&mut state.evicted, scope, at);
         }
+        if let Some(now_ms) = now_ms {
+            state
+                .evicted
+                .retain(|_, at| now_ms.saturating_sub(*at) <= self.config.window_ms);
+        }
         self.check_disk()
     }
 
@@ -511,3 +516,97 @@ fn corruption(detail: &str) -> StorageError {
 #[cfg(test)]
 #[path = "../../tests/unit/relays/replay.rs"]
 mod tests;
+
+#[cfg(test)]
+mod evicted_tests {
+    use super::*;
+    use crate::replication::Operation;
+    use crate::storage::memory::MemoryEngine;
+
+    fn sample_event(dataset: &str, namespace: &str, sequence: u64) -> Event {
+        Event {
+            dataset: dataset.into(),
+            namespace: namespace.into(),
+            stream: format!("{dataset}-0"),
+            sequence,
+            epoch: 1,
+            committed_at: sequence,
+            key: b"k".to_vec(),
+            operation: Operation::Set(b"v".to_vec()),
+        }
+    }
+
+    #[test]
+    fn evicted_entries_are_pruned_once_outside_window_while_preserving_covers_window() {
+        let one = sample_event("lo", "a", 1);
+        let size = (key(&identity(&one)).len() + encode(&one, 0).len()) as u64;
+        let replay = Replay::open(
+            Arc::new(MemoryEngine::new("replay")),
+            ReplayConfig {
+                max_bytes: size,
+                window_ms: 10,
+                ..ReplayConfig::default()
+            },
+        )
+        .unwrap();
+
+        // Capacity eviction of ("lo", "a") at t = 20.
+        replay.append(&one, 20).unwrap();
+        replay.append(&sample_event("lo", "b", 1), 25).unwrap();
+        assert_eq!(
+            replay
+                .lock()
+                .unwrap()
+                .evicted
+                .get(&("lo".into(), "a".into())),
+            Some(&20)
+        );
+        assert!(!replay.covers_window("lo", "a", 25));
+        assert!(!replay.covers_window("lo", "a", 30));
+
+        // At the exact window edge (now_ms - at == window_ms), the entry must stay.
+        replay.prune(30).unwrap();
+        assert_eq!(
+            replay
+                .lock()
+                .unwrap()
+                .evicted
+                .get(&("lo".into(), "a".into())),
+            Some(&20)
+        );
+        assert!(!replay.covers_window("lo", "a", 30));
+
+        // Once strictly outside window_ms (31 - 20 > 10), prune drops the entry and covers_window is true.
+        replay.prune(31).unwrap();
+        assert!(
+            !replay
+                .lock()
+                .unwrap()
+                .evicted
+                .contains_key(&("lo".into(), "a".into()))
+        );
+        assert!(replay.covers_window("lo", "a", 31));
+
+        // Rebuild losses also expire cleanly via append once past window_ms.
+        replay.append(&sample_event("lo", "c", 1), 40).unwrap();
+        replay.rebuild().unwrap();
+        assert_eq!(
+            replay
+                .lock()
+                .unwrap()
+                .evicted
+                .get(&("lo".into(), "c".into())),
+            Some(&40)
+        );
+        assert!(!replay.covers_window("lo", "c", 50));
+        replay.append(&sample_event("lo", "d", 1), 51).unwrap();
+        assert!(
+            !replay
+                .lock()
+                .unwrap()
+                .evicted
+                .contains_key(&("lo".into(), "c".into()))
+        );
+        assert!(replay.covers_window("lo", "c", 51));
+    }
+}

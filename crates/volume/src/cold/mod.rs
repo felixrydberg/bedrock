@@ -286,15 +286,6 @@ pub struct Cold {
     grace: Duration,
 }
 
-/// Wall time, which the grace period of a deletion is measured in: the `DELETE`'s `committed_at` is the writer's wall
-/// clock, and a tombstone outlives restarts. madsim simulates it.
-#[allow(clippy::disallowed_methods)]
-fn wall_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
 fn status(error: Error) -> Status {
     crate::serve::status(error)
 }
@@ -701,7 +692,7 @@ impl Cold {
         let mut backlog = false;
         // Deleted actors whose grace period ended (S-05b): point deletes of their keys join this batch, so deletion
         // adds no commit of its own. Once they are durable the tombstone leaves the expiry index; it stays itself.
-        let before = wall_ms().saturating_sub(self.grace.as_millis() as u64);
+        let before = bedrock_lib::wall_ms().saturating_sub(self.grace.as_millis() as u64);
         let store = self.store.clone();
         let expired = crate::serve::blocking(move || store.expired(start, end, before))
             .await?

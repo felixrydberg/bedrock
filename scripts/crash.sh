@@ -12,8 +12,8 @@
 #
 # BEDROCK_CRASH_SEED picks the workload and faults; a run is not deterministic, so a failing seed may not repeat.
 # BEDROCK_CRASH_FAULTS=none runs without faults; BEDROCK_CRASH_LOG sets the processes' RUST_LOG (default info). Each
-# run's configs, data and logs stay in BEDROCK_CRASH_DIR, by default /tmp/bedrock-crash-<seed>, with faults.log for
-# run and sweep. Needs Docker for SeaweedFS (container bedrock-crash-s3).
+# run's configs, data and logs stay in BEDROCK_CRASH_DIR, by default /tmp/bedrock-crash-<seed> (removed on pass unless
+# KEEP_CRASH_DIRS=1), with faults.log for run and sweep. Needs Docker for SeaweedFS (container bedrock-crash-s3).
 # Builds go to CARGO_TARGET_DIR, by default ~/bedrock-crash-target-<checkout folder>, never shared between checkouts.
 set -euo pipefail
 
@@ -41,7 +41,13 @@ s3() {
 }
 
 run() {
-    "$1" --ignored --exact real_binaries_hold_every_invariant --nocapture 2>&1 | grep -E '^CRASH |broke|Faults and logs|Rerun|panicked'
+    local seed="${BEDROCK_CRASH_SEED:-$(date +%s)}" status=0
+    BEDROCK_CRASH_SEED="$seed" "$1" --ignored --exact real_binaries_hold_every_invariant --nocapture 2>&1 |
+        grep -E '^CRASH |broke|Faults and logs|Rerun|panicked' || status=$?
+    if [ "$status" -eq 0 ] && [ "${KEEP_CRASH_DIRS:-0}" != "1" ] && [ -z "${BEDROCK_CRASH_DIR:-}" ]; then
+        rm -rf "${TMPDIR:-/tmp}/bedrock-crash-$seed"
+    fi
+    return "$status"
 }
 
 case "${1:-}" in

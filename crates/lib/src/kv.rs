@@ -440,9 +440,7 @@ pub struct Record {
     /// The stable logical storage identity, `kv/{id}`; actor bytes live in volume range databases.
     #[prost(string, tag = "6")]
     pub storage: String,
-    /// Legacy directory compatibility field. Actor metadata and value envelopes carry their own format versions.
-    #[prost(uint32, tag = "7")]
-    pub storage_format: u32,
+    // Tag 7 was `storage_format` (removed; actor metadata and value envelopes carry their own format versions).
     /// Customer key and encoded-value bytes, excluding internal retention and replicas; unset means no limit.
     #[prost(uint64, optional, tag = "8")]
     pub storage_bytes: Option<u64>,

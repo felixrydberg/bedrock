@@ -18,7 +18,6 @@
 //! present one but still authenticate with the token.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -78,7 +77,7 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
         settings: config.raft.settings.clone(),
     };
     let writer = Writer::start(
-        now,
+        bedrock_lib::wall_ms,
         Persistence {
             factory,
             retention: config.retention,
@@ -308,15 +307,6 @@ fn raft_log(
     {
         Ok(bedrock_lib::sim::engine(&node.data_dir, "raft"))
     }
-}
-
-/// Milliseconds since the Unix epoch, for `committed_at`. Wall time is the point here; madsim simulates it.
-#[allow(clippy::disallowed_methods)]
-fn now() -> u64 {
-    let since_epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    since_epoch.as_millis() as u64
 }
 
 #[cfg(test)]

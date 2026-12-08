@@ -240,31 +240,6 @@ pub(crate) fn validate_ranged_selection(service: &str, drain: &Drain) -> Result<
     Ok(())
 }
 
-/// A dataset every node or cell holds whole and independently: nothing to move for a node or a cell, and one namespace
-/// cannot be removed from it.
-pub struct Everywhere(pub &'static str);
-
-impl Hook for Everywhere {
-    fn dataset(&self) -> &str {
-        self.0
-    }
-
-    fn validate(&self, scope: &Scope, namespace: Option<&str>) -> Result<(), Error> {
-        if namespace.is_some() {
-            return Err(unsupported(self.0, scope, namespace));
-        }
-        Ok(())
-    }
-
-    fn drain(&self, scope: &Scope, namespace: Option<&str>) -> Result<Outcome, Error> {
-        self.validate(scope, namespace)?;
-        match namespace {
-            None => Ok(Outcome::NothingToMove),
-            Some(_) => unreachable!("validated above"),
-        }
-    }
-}
-
 /// `members` with those `drains` cover marked `draining`, so placement treats them as it does a node shutting down.
 /// Every committed drain, including `Drained`, excludes its target from new placement. Only `Draining` records pace
 /// handoffs, and a dataset applies a record only when it selects that dataset.

@@ -427,7 +427,6 @@ impl Directory {
                         tenant: request.tenant.clone(),
                         title: request.title.clone(),
                         home_region: request.home_region.clone(),
-                        storage_format: bedrock_lib::replication::materialized::FORMAT_VERSION,
                         storage_bytes: request.storage_bytes,
                         permissions: request.permissions.clone(),
                         cache_ttl_seconds: CACHE_TTL_SECONDS,

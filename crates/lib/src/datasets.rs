@@ -17,10 +17,6 @@ use crate::storage::{StorageEngine, StorageResult};
 pub enum ReplicationPolicy {
     /// Every eligible datacenter receives updates; L2 holds the working set and may evict.
     Global,
-    /// Only regions with active subscribers receive updates.
-    OnDemand,
-    /// Stays in the home region; remote reads are forwarded there.
-    HomeOnly,
     /// Every eligible datacenter retains the complete namespace.
     FullReplica,
 }
@@ -92,45 +88,6 @@ fn cap<T: PartialOrd>(a: Option<T>, b: Option<T>) -> Option<T> {
 pub struct Dataset {
     pub name: &'static str,
     pub defaults: Policy,
-}
-
-/// An isolated store inside a dataset. Namespaces share their dataset's engine instance.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Namespace {
-    id: String,
-    pub home_region: String,
-    pub quotas: Quotas,
-    // ponytail: opaque grants until Auth (B-37) defines their shape.
-    pub permissions: Vec<String>,
-    pub overrides: PolicyOverrides,
-}
-
-impl Namespace {
-    /// Creates a namespace whose ID cannot contain the keyspace separator, NUL.
-    pub fn new(id: impl Into<String>, home_region: impl Into<String>) -> Result<Self, ConfigError> {
-        let id = id.into();
-        if id.contains('\0') {
-            return Err(ConfigError("namespace ID contains NUL".into()));
-        }
-        Ok(Self {
-            id,
-            home_region: home_region.into(),
-            quotas: Quotas::default(),
-            permissions: Vec::new(),
-            overrides: PolicyOverrides::default(),
-        })
-    }
-
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-}
-
-/// Unset means no limit.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Quotas {
-    pub storage_bytes: Option<u64>,
-    pub api_requests_per_second: Option<u64>,
 }
 
 /// One engine instance per enabled dataset hosted by this process. The relay's replay instance is not in here.

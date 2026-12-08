@@ -135,7 +135,7 @@ impl Health {
     /// `candidates` in order, without peers whose breaker is open and backing off; one past its backoff stays, so the
     /// next call is its probe. May be empty: for a caller that has somewhere else to go.
     pub fn usable<'a, T: AsRef<str>>(&self, candidates: &'a [T]) -> Vec<&'a T> {
-        let now = now();
+        let now = crate::monotonic_now();
         let breakers = self.breakers.lock().unwrap();
         candidates
             .iter()
@@ -157,7 +157,7 @@ impl Health {
     /// Opens `peer`'s breaker now, e.g. when a persistent stream to it ends. A half-open breaker backs off longer;
     /// an open one is left alone.
     pub fn trip(&self, peer: &str) {
-        let now = now();
+        let now = crate::monotonic_now();
         self.update(peer, |b| match *b {
             Breaker::Closed { .. } => Some(Breaker::Open {
                 until: now + BASE_BACKOFF,
@@ -182,7 +182,7 @@ impl Health {
 
     /// A call to `peer` that gives up after `timeout` is starting. Returns its identity if it owns the probe.
     pub(crate) fn begin(&self, peer: &str, timeout: Duration) -> Option<Arc<()>> {
-        let now = now();
+        let now = crate::monotonic_now();
         let mut probe = None;
         self.update(peer, |b| match *b {
             Breaker::Open {
@@ -210,7 +210,7 @@ impl Health {
     /// The call owning `probe` was cancelled and has no outcome: the next call probes at once. Waiting for the probe to expire
     /// would leave a peer out of routing while another wait on its stream claims the probe the same way.
     pub(crate) fn abandon(&self, peer: &str, probe: &Arc<()>) {
-        let now = now();
+        let now = crate::monotonic_now();
         self.update(peer, |b| match b {
             Breaker::HalfOpen {
                 probe: active,
@@ -227,7 +227,7 @@ impl Health {
     /// The outcome of a call to `peer`. Outcomes while open come from calls started before it opened, or from fail-open
     /// routing, and are ignored. Only the call owning the active probe may resolve a half-open breaker.
     pub(crate) fn record(&self, peer: &str, probe: Option<Arc<()>>, ok: bool) {
-        let now = now();
+        let now = crate::monotonic_now();
         self.update(peer, |b| match b {
             Breaker::Closed {
                 consecutive,
@@ -272,7 +272,7 @@ impl Health {
         let mut breakers = self.breakers.lock().unwrap();
         let breaker = breakers
             .entry(peer.to_owned())
-            .or_insert_with(|| Breaker::closed(now()));
+            .or_insert_with(|| Breaker::closed(crate::monotonic_now()));
         let Some(next) = f(breaker) else { return };
         if next.state() != breaker.state() {
             self.transitions
@@ -281,12 +281,6 @@ impl Health {
         }
         *breaker = next;
     }
-}
-
-// madsim's `Instant` is std's, and madsim simulates its `now`; the lints guard normal builds.
-#[cfg_attr(madsim, allow(clippy::disallowed_methods))]
-fn now() -> Instant {
-    Instant::now()
 }
 
 #[cfg(test)]

@@ -736,7 +736,7 @@ fn seek<V>(map: &BTreeMap<Key, V>, query: &Query, limit: usize) -> Vec<Key> {
             _ if key.1 < query.prefix => Included((key.0.clone(), query.prefix.clone())),
             // The smallest dataset after `key.0`: nothing sorts between a string and itself plus NUL.
             _ if !key.1.starts_with(&query.prefix) => {
-                Included((format!("{} ", key.0), String::new()))
+                Included((format!("{}\0", key.0), String::new()))
             }
             _ => {
                 out.push(key.clone());

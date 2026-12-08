@@ -9,8 +9,6 @@ const NODE_TOML: &str = r#"
         roles = ["l1"]
         datasets = ["quicksilver", "auth"]
         relays = ["relay-1:7300"]
-        api = "api:7000"
-        s3_endpoint = "http://s3:8333"
 
         [location]
         region = "eu"
@@ -32,6 +30,7 @@ fn file_then_env_overrides() {
         assert_eq!(c.roles, [Role::L1, Role::L2]);
         assert_eq!(c.node.location.cell, "eu-1b");
         assert_eq!(c.node.budget.memory_mb, Some(512));
+        assert!(c.api.is_empty());
         assert!(c.node.data_dir.is_dir());
         c.validate().map_err(|e| e.0)?;
         Ok(())

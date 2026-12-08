@@ -70,19 +70,17 @@ writer acknowledged. Every seed sends the same load; the seed decides only how i
 | Suite | Command | Runs | For |
 | --- | --- | --- | --- |
 | Quick | `scripts/vopr.sh quick` | Retained seeds and deliberate bugs | Every change |
-| Sweep | `scripts/vopr.sh sweep 500` | Many 60-second runs | Before merging |
+| Sweep | `scripts/vopr.sh sweep 500` | Many 60-second runs (default `min(nproc, 4)` jobs) | Before merging |
 | Soak | `scripts/vopr.sh soak 3600 8` | 8 seeds for a simulated hour each | What only appears over time |
 | Watch | `scripts/vopr.sh watch main` | Sweeps and soaks of the branch's latest commit, forever, from a dedicated clone | Always-on testing of latest builds |
-| Profile | `BEDROCK_VOPR_SECONDS=3600 scripts/vopr.sh profile 42` | One seed sampled by the kernel, listing its busiest functions and writing stacks for speedscope.app | Where a slow seed spends its CPU time |
 
 Everything except the code under test is deterministic: faults, event order, keys, values and time all come from the seed.
 A seed and commit reproduce the exact run, including a failure, in another process, with logging on, and in a debug or
 release build. `scripts/vopr.sh replay 42` proves that by running a seed in two processes and comparing a fingerprint of
 every fault decision and write with its simulated time. Each failure is rerun with logs and a stack trace and written to a
-report with its seed and commit in `VOPR_REPORTS`, by default `~/bedrock-vopr/reports`. Runs long enough to report progress
-also leave a `.metrics` file there, one line a minute per seed with real seconds, seed, simulated seconds and memory in MB.
-The script prints from it whether real time per simulated hour and memory climbed. Real time also falls as other seeds finish,
-so memory is the cleaner signal of anything accumulating. A panic or assertion names the failing line; an
+report with its seed and commit in `VOPR_REPORTS`, by default `~/bedrock-vopr/reports` (written only on failure and bounded
+to `VOPR_MAX_REPORTS`, default 20). Temporary per-seed sweep logs are removed when the sweep exits, and default parallelism
+is capped at `min(nproc, 4)` (overridable via `VOPR_JOBS` or an explicit `[jobs]` argument). A panic or assertion names the failing line; an
 invariant violation names what broke, and the replay with `RUST_LOG=bedrock_lib=debug` shows how it got there. A failing
 seed goes in `OPEN` in `vopr.rs`, which lists what is left to fix, then moves to `REGRESSIONS` with its fix. If the mistake was
 the harness's, the harness is fixed and the seed leaves the list. A seed reproduces only at the commit and length that found it, so each bug also gets a directed

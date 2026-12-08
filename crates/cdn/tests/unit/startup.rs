@@ -46,8 +46,6 @@ fn cdn_config_takes_s3_and_the_cache_size() {
             roles = ["l2"]
             datasets = ["cdn"]
             relays = ["relay-1:7300"]
-            api = "api:7002"
-            s3_endpoint = "http://s3"
             cache_mb = 64
             cache_engine = "filesystem"
             [location]

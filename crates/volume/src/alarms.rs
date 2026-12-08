@@ -144,7 +144,7 @@ impl Scanner {
     }
 
     pub async fn tick(&mut self, directory: &Directory) {
-        self.tick_at(directory, wall_ms()).await;
+        self.tick_at(directory, bedrock_lib::wall_ms()).await;
     }
 
     async fn tick_at(&mut self, directory: &Directory, now_ms: u64) {
@@ -301,14 +301,6 @@ impl Drop for Scanner {
     fn drop(&mut self) {
         self.pause();
     }
-}
-
-/// Persisted alarm timestamps use wall time; madsim supplies the simulated wall clock.
-#[allow(clippy::disallowed_methods)]
-fn wall_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 #[cfg(test)]
