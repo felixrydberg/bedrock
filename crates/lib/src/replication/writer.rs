@@ -1175,9 +1175,7 @@ impl Namespace {
         let replaced = slot
             .as_ref()
             .is_some_and(|source| !Arc::ptr_eq(source, failed));
-        if matches!(error, StorageError::Fenced(_))
-            && writer.service.voters.len() == 1
-            && !replaced
+        if matches!(error, StorageError::Fenced(_)) && writer.service.voters.len() == 1 && !replaced
         {
             self.state.lock().unwrap().fenced = true;
         }
