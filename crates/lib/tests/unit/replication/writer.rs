@@ -185,6 +185,38 @@ pub(super) async fn start_on(
     .unwrap()
 }
 
+/// A learner of a one-voter group never leads, so its start returns at once instead of waiting to lead.
+#[tokio::test]
+async fn a_learner_of_a_one_voter_group_starts_without_leading() {
+    let voters = vec!["local".to_owned()];
+    let log: Arc<dyn StorageEngine> = Arc::new(crate::storage::memory::MemoryEngine::new("raft"));
+    super::quorum::join(&*log, &voters, 2).unwrap();
+    let start = Writer::start(
+        clock,
+        Persistence {
+            factory: Arc::new(Factory::default()),
+            retention: Retention::default(),
+            metrics: PersistenceMetrics::default(),
+        },
+        Group {
+            id: 0,
+            voters,
+            writes: Vec::new(),
+            domain: String::new(),
+            engine: log,
+            peers: None,
+            bootstrap: false,
+            settings: Settings::default(),
+        },
+    );
+    let writer = tokio::time::timeout(Duration::from_secs(10), start)
+        .await
+        .expect("a learner waited to lead")
+        .unwrap();
+    assert!(!writer.serving());
+    writer.close().await.unwrap();
+}
+
 /// Stops `writer` as a crash would: its tasks end and nothing it buffered is flushed. The storage stays as it is.
 pub(super) fn crash(writer: Arc<Writer>) {
     writer.closed.store(true, Ordering::SeqCst);

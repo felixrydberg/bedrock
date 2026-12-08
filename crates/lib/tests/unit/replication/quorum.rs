@@ -206,6 +206,8 @@ fn a_domain_majority_is_lopsided() {
     ));
     assert!(!lopsided([Some("a"), None, Some("b")].into_iter()));
     assert!(!lopsided([None, None, None].into_iter()));
+    // An empty domain means none, so voters without one are not one domain.
+    assert!(!lopsided([Some(""), Some(""), Some("a")].into_iter()));
 }
 
 fn packet(to: u64, invite: bool) -> Request<pb::WriterPacket> {

@@ -11,6 +11,9 @@
 //! The local log is one engine: the identity (the founding voters), this node's member ID, the hard state, the latest
 //! truncation record with the membership (as the Raft snapshot) and one key per entry. Only changed entries are
 //! rewritten.
+//!
+//! A log written before #108 / B-67 has no member ID and no membership in its truncation record. That layout is not
+//! supported: `open` refuses it, and the node's write log and namespace databases are reset before it starts again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -507,7 +510,12 @@ pub(crate) fn open(
                 .try_into()
                 .map_err(|_| "write log member ID is corrupt")?,
         ),
-        None => return Err("write log has its identity but no member ID".into()),
+        None => {
+            return Err(
+                "write log has its identity but no member ID: a log from before B-67 is unsupported; reset the node"
+                    .into(),
+            );
+        }
     };
     let hard = match engine.get(HARD).map_err(|e| e.to_string())? {
         Some(bytes) => HardState::parse_from_bytes(&bytes).map_err(|e| e.to_string())?,
@@ -893,6 +901,17 @@ impl Actor {
                     let _ = reply.send(refuse("a member needs its replication address".into()));
                 } else if membership.members.values().any(|m| m.address == address) {
                     let _ = reply.send(current());
+                } else if membership
+                    .members
+                    .values()
+                    .map(|m| m.encoded_len())
+                    .sum::<usize>()
+                    + address.len()
+                    + write.len()
+                    > MAX_PACKET / 4
+                {
+                    // The membership travels in every snapshot beside a truncation record of up to half a packet.
+                    let _ = reply.send(refuse("the members would not fit a Raft snapshot".into()));
                 } else {
                     let member = pb::RaftMember {
                         id: membership.next_id,
@@ -928,6 +947,13 @@ impl Actor {
             MemberCommand::Drain(id) => match membership.members.get(&id) {
                 Some(member) if member.voter && member.drained => {
                     let _ = reply.send(current());
+                }
+                // A drain waits like a membership change, so it never lands behind a pending removal of its voter.
+                Some(member) if member.voter && self.raw.raft.has_pending_conf() => {
+                    let _ = reply.send(Err(MemberError::Unavailable(
+                        "an earlier membership change, or this leader's first entry, is not applied yet"
+                            .into(),
+                    )));
                 }
                 Some(member) if member.voter => {
                     let kind = pb::log_entry::Kind::Drain(id);
@@ -978,11 +1004,16 @@ impl Actor {
         if id == self.local.id {
             let committed = self.raw.raft.raft_log.committed;
             let prs = self.raw.raft.prs();
+            let now = crate::monotonic_now();
+            let heard = self.heard.lock().unwrap();
+            // Only a voter that answers recently can take over; an offline one may still show enough progress.
             let next = remaining
                 .iter()
                 .copied()
                 .filter(|v| prs.get(*v).is_some_and(|p| p.matched >= committed))
+                .filter(|v| heard.get(v).is_some_and(|(at, _)| now - *at < REACHABLE))
                 .max_by_key(|v| prs.get(*v).map_or(0, |p| p.matched));
+            drop(heard);
             return match next {
                 Some(next) => {
                     self.raw.transfer_leader(next);
@@ -991,7 +1022,8 @@ impl Actor {
                     )))
                 }
                 None => Err(MemberError::Refused(
-                    "this voter leads and no other voter has caught up to take over".into(),
+                    "this voter leads and no other reachable voter has caught up to take over"
+                        .into(),
                 )),
             };
         }
@@ -1155,12 +1187,13 @@ fn removable(
     Ok(())
 }
 
-/// Whether one failure domain holds a majority of these voters. An unknown domain (`None`) is its own.
+/// Whether one failure domain holds a majority of these voters. An unknown (`None`) or empty domain is its own.
 fn lopsided<'a>(domains: impl Iterator<Item = Option<&'a str>>) -> bool {
     let domains: Vec<_> = domains.collect();
     domains
         .iter()
         .flatten()
+        .filter(|domain| !domain.is_empty())
         .any(|domain| 2 * domains.iter().filter(|d| **d == Some(*domain)).count() > domains.len())
 }
 

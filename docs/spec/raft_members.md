@@ -19,7 +19,8 @@ unsafe. Namespace databases are left to `raft_writer.tla`.
   checks itself, since raft-rs would otherwise turn the second change into an empty entry). Draining is a plain entry
   that only marks a voter.
 - **Promotion.** Only a learner whose log holds the leader's committed log is promoted.
-- **Removal.** At least `MinVoters` voters stay, even when forced. The leader is never removed while it leads: the code
+- **Removal.** At least `MinVoters` voters stay, even when forced. A group founded with fewer may grow, and then
+  never shrinks below `MinVoters`. The leader is never removed while it leads: the code
   first hands leadership to a caught-up voter, and the operator retries on it. Unless forced, the target must be drained
   or unreachable, and the removal must not leave one failure domain holding a majority of the voters unless one already
   did. A forced removal is recorded (logged in the code).
@@ -74,8 +75,12 @@ three-node configs crash and restart every node.
 ## Limits
 
 - raft-rs decides with the configuration it has applied, and checks the pending-configuration index before a change;
-  the model uses the latest configuration in the log (Raft's single-server rule). With one change at a time and a
-  leader that waits for its own term's first entry, both admit the same quorums.
+  the model uses the latest configuration in the log (Raft's single-server rule). They differ for the change entry
+  itself: promoting a fourth voter needs three of four acknowledgements in the model, while raft-rs can commit it with
+  two of the three old voters before `apply_conf_change`. Entries after it are decided by the new configuration in
+  both. With one change at a time and a leader that waits for its own term's first entry, either rule keeps every two
+  quorums of consecutive configurations overlapping, but the model does not check raft-rs's applied-configuration rule
+  itself.
 - In the code the snapshot carries the membership as of the last applied entry, which may be past the snapshot's
   index, and a replay skips changes the membership already reflects (each ID only goes learner, voter, removed). The
   model has no snapshots.

@@ -56,6 +56,8 @@ pub struct Writer {
     failed: Mutex<Option<StorageError>>,
     started: Watched<u64>,
     service: quorum::Service,
+    /// The configured write endpoints of the founding voters, newer than any the log recorded for them.
+    writes: Vec<String>,
     closed: AtomicBool,
     slots: tokio::sync::Semaphore,
     /// One permit per write from admission to its answer, so committed writes still queued for the applier count too.
@@ -123,12 +125,13 @@ impl Writer {
         let admitted = group.settings.max_tail_entries;
         let (events, receiver) = mpsc::unbounded_channel();
         let status = Arc::new(RwLock::new(quorum::Leadership::default()));
-        let single = !quorum::grouped(&saved);
+        // Only the sole voter can lead on its own; a learner of a one-voter group never does.
+        let single = saved.disk.conf().voters == [id];
         let local = quorum::Local {
             id,
             voters: group.voters.clone(),
             domain: group.domain.clone(),
-            min_voters: group.settings.min_voters.min(group.voters.len()),
+            min_voters: group.settings.min_voters,
         };
         let (store, input, raft) = quorum::start(
             local,
@@ -155,6 +158,7 @@ impl Writer {
                 store: store.clone(),
                 input: input.clone(),
             },
+            writes: group.writes,
             input,
             store,
             status,
@@ -212,7 +216,12 @@ impl Writer {
     pub fn leader(&self) -> Option<String> {
         let leader = self.status.read().unwrap().leader;
         let saved = self.store.0.read().unwrap();
-        let write = &saved.disk.membership.members.get(&leader)?.write;
+        let member = saved.disk.membership.members.get(&leader)?;
+        // A founding voter's configured endpoint wins over the one the log recorded; later members only have that one.
+        let write = self
+            .writes
+            .get(leader as usize - 1)
+            .unwrap_or(&member.write);
         (!write.is_empty()).then(|| write.clone())
     }
 

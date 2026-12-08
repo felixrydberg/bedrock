@@ -327,11 +327,18 @@ async fn scenario() -> Vec<String> {
             assert_eq!(status, 409, "{body}");
             assert!(body.contains("caught up"), "{body}");
             isolate(&nodes, 3, false);
+            let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(120);
             loop {
                 let (status, body) = control("POST", "/control/raft/members/4/promote", "").await;
                 match status {
                     200 => break,
-                    409 if body.contains("caught up") => sleep(Duration::from_millis(500)).await,
+                    409 if body.contains("caught up") => {
+                        assert!(
+                            bedrock_lib::monotonic_now() < deadline,
+                            "the learner never caught up: {body}"
+                        );
+                        sleep(Duration::from_millis(500)).await;
+                    }
                     _ => panic!("promotion answered {status}: {body}"),
                 }
             }

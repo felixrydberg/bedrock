@@ -105,7 +105,7 @@ pub struct Settings {
     pub flush_entries: usize,
     /// The log is truncated once this many entries follow the last cutoff.
     pub truncate_entries: u64,
-    /// A removal never leaves fewer voters than this, or than the founding voters if they were fewer (#108 / B-67).
+    /// A removal never leaves fewer voters than this, forced or not (#108 / B-67). A group may start with fewer and grow.
     pub min_voters: usize,
 }
 
