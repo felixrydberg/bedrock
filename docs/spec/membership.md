@@ -223,7 +223,9 @@ holder is removed from membership (killed past the grace period), its entry may 
 new owners repair from S3, and the checks promise no L2 holder through such a failure. The model's restart guarantee
 applies only to bytes that persist on disk (#84 / B-36). Artifacts larger than Foyer's 16 MiB block remain memory-only
 and are lost when their holder restarts; the model does not guarantee a holder for those bytes after restart.
-Eviction is B-44's.
+The model has no cache capacity either. Foyer evicts on its own under memory or disk pressure, independent of B-44's
+coordinated eviction, and a `ready` holder that loses an artifact so is not modeled: `BytesHeld` promises no L2 holder
+after such a loss, and the artifact is fetched again from another holder or S3.
 
 | `Bug` | Breaks | What it does |
 | --- | --- | --- |
