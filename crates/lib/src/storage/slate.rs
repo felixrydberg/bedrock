@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use object_store::ObjectStore;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
 use slatedb::admin::Admin;
 use slatedb::config::{CheckpointOptions, DbReaderOptions, FlushOptions, FlushType};
 use slatedb::db_cache::DbCache;
@@ -51,12 +51,6 @@ impl SlateFactory {
             store,
             reader_cache: reader_cache(DEFAULT_READER_CACHE_BYTES),
         }
-    }
-
-    /// Bounds the block cache that all of this factory's readers share.
-    pub fn with_reader_cache_bytes(mut self, bytes: u64) -> Self {
-        self.reader_cache = reader_cache(bytes);
-        self
     }
 }
 
@@ -336,27 +330,6 @@ impl NamespaceFactory for SlateFactory {
             .delete_checkpoint(id)
             .await
             .map_err(|error| engine_error(&instance, "delete checkpoint", error))
-    }
-
-    async fn destroy(&self, dataset: &str, namespace: &str) -> StorageResult<()> {
-        if !valid_identity(dataset) || !valid_identity(namespace) {
-            return Err(invalid_scope());
-        }
-        let instance = format!("{dataset}/{namespace}");
-        let failed = |operation: &str| {
-            StorageError::Unavailable(context(&instance, format!("destroy: {operation} failed")))
-        };
-        // A `Path` prefix matches whole segments, so `kv/ab` never lists `kv/abc/...`.
-        let prefix = Path::from(dataset).join(namespace);
-        let mut listing = self.store.list(Some(&prefix));
-        while let Some(object) = listing.next().await {
-            let object = object.map_err(|_| failed("listing"))?;
-            match self.store.delete(&object.location).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(_) => return Err(failed("delete")),
-            }
-        }
-        Ok(())
     }
 }
 

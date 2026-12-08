@@ -40,10 +40,11 @@ s3() {
     return 1
 }
 
-run() {
+run_test() {
+    local test_bin="$1" test_name="$2" pattern="$3"
     local seed="${BEDROCK_CRASH_SEED:-$(date +%s)}" status=0
-    BEDROCK_CRASH_SEED="$seed" "$1" --ignored --exact real_binaries_hold_every_invariant --nocapture 2>&1 |
-        grep -E '^CRASH |broke|Faults and logs|Rerun|panicked' || status=$?
+    BEDROCK_CRASH_SEED="$seed" "$test_bin" --ignored --exact "$test_name" --nocapture 2>&1 |
+        grep -E "$pattern" || status=$?
     if [ "$status" -eq 0 ] && [ "${KEEP_CRASH_DIRS:-0}" != "1" ] && [ -z "${BEDROCK_CRASH_DIR:-}" ]; then
         rm -rf "${TMPDIR:-/tmp}/bedrock-crash-$seed"
     fi
@@ -54,31 +55,27 @@ case "${1:-}" in
     volume)
         test="$(build | tail -1)"
         s3
-        "$test" --ignored --exact volume_slots_keep_every_acknowledged_commit_across_kills --nocapture 2>&1 |
-            grep -E '^CRASH |broke|Logs|Rerun|panicked'
+        run_test "$test" volume_slots_keep_every_acknowledged_commit_across_kills '^CRASH |broke|Logs|Rerun|panicked'
         ;;
     operations)
         test="$(build | tail -1)"
         s3
-        "$test" --ignored --exact operations_keep_every_invariant --nocapture 2>&1 |
-            grep -E '^CRASH |broke|Logs|Rerun|panicked'
+        run_test "$test" operations_keep_every_invariant '^CRASH |broke|Logs|Rerun|panicked'
         ;;
     cdn)
         test="$(build | tail -1)"
         s3
-        "$test" --ignored --exact cdn_scenarios_pass_in_two_regions --nocapture 2>&1 |
-            grep -E '^CRASH |broke|Logs|Rerun|panicked'
+        run_test "$test" cdn_scenarios_pass_in_two_regions '^CRASH |broke|Logs|Rerun|panicked'
         ;;
     kv)
         test="$(build | tail -1)"
         s3
-        "$test" --ignored --exact kv_serves_every_acknowledged_write_across_kills --nocapture 2>&1 |
-            grep -E '^CRASH |broke|Logs|Rerun|panicked'
+        run_test "$test" kv_serves_every_acknowledged_write_across_kills '^CRASH |broke|Logs|Rerun|panicked'
         ;;
     run)
         test="$(build | tail -1)"
         s3
-        run "$test"
+        run_test "$test" real_binaries_hold_every_invariant '^CRASH |broke|Faults and logs|Rerun|panicked'
         ;;
     sweep)
         test="$(build | tail -1)"
@@ -86,7 +83,7 @@ case "${1:-}" in
         first="${3:-$(date +%s)}"
         failed=0
         for seed in $(seq "$first" "$((first + $2 - 1))"); do
-            BEDROCK_CRASH_SEED="$seed" run "$test" || failed=$((failed + 1))
+            BEDROCK_CRASH_SEED="$seed" run_test "$test" real_binaries_hold_every_invariant '^CRASH |broke|Faults and logs|Rerun|panicked' || failed=$((failed + 1))
         done
         echo "$2 runs, $failed failed"
         [ "$failed" -eq 0 ]

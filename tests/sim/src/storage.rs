@@ -302,14 +302,6 @@ impl NamespaceFactory for MemoryFactory {
         }
         Ok(())
     }
-
-    async fn destroy(&self, dataset: &str, namespace: &str) -> StorageResult<()> {
-        self.state
-            .lock()
-            .map_err(|_| unavailable("namespace", "state lock poisoned"))?
-            .remove(&(dataset.to_owned(), namespace.to_owned()));
-        Ok(())
-    }
 }
 
 /// A reader pinned to a checkpoint's frozen state.
@@ -673,13 +665,6 @@ impl NamespaceFactory for SimFactory {
         let fault = inject(&self.faults, StoreAccess::Write, &instance).await?;
         let deleted = self.inner.delete_checkpoint(dataset, namespace, id).await;
         finish(fault, &instance, deleted)
-    }
-
-    async fn destroy(&self, dataset: &str, namespace: &str) -> StorageResult<()> {
-        let instance = format!("{dataset}/{namespace}");
-        let fault = inject(&self.faults, StoreAccess::Write, &instance).await?;
-        let destroyed = self.inner.destroy(dataset, namespace).await;
-        finish(fault, &instance, destroyed)
     }
 }
 

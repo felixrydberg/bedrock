@@ -86,6 +86,36 @@ class CrashCleanupTests(unittest.TestCase):
             self.assertFalse((root / "tmp/bedrock-crash-200").exists())
             self.assertTrue((root / "tmp/bedrock-crash-201/faults.log").is_file())
 
+    def test_scenario_subcommands_clean_on_pass_and_preserve_on_keep_or_fail(self):
+        for idx, subcommand in enumerate(["volume", "operations", "cdn", "kv"], start=300):
+            with self.subTest(subcommand=subcommand), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                seed = str(idx)
+                passed = self.run_crash(
+                    root, [subcommand], extra_env={"BEDROCK_CRASH_SEED": seed}
+                )
+                self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
+                self.assertFalse((root / f"tmp/bedrock-crash-{seed}").exists())
+
+                kept = self.run_crash(
+                    root,
+                    [subcommand],
+                    extra_env={"BEDROCK_CRASH_SEED": seed, "KEEP_CRASH_DIRS": "1"},
+                )
+                self.assertEqual(kept.returncode, 0, kept.stdout + kept.stderr)
+                self.assertTrue((root / f"tmp/bedrock-crash-{seed}/faults.log").is_file())
+
+                fail_seed = str(idx + 100)
+                failed = self.run_crash(
+                    root,
+                    [subcommand],
+                    extra_env={"BEDROCK_CRASH_SEED": fail_seed, "FAIL_SEED": fail_seed},
+                )
+                self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+                self.assertTrue(
+                    (root / f"tmp/bedrock-crash-{fail_seed}/faults.log").is_file()
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

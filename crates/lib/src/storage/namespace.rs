@@ -104,13 +104,6 @@ pub trait NamespaceFactory: Send + Sync {
         let _ = (dataset, namespace, id);
         Err(unsupported("native checkpoints"))
     }
-
-    /// Deletes every object of the database, and nothing outside `{dataset}/{namespace}/`. Open handles fail afterwards;
-    /// the caller retires them first. Deleting an absent database succeeds.
-    async fn destroy(&self, dataset: &str, namespace: &str) -> StorageResult<()> {
-        let _ = (dataset, namespace);
-        Err(unsupported("namespace destruction"))
-    }
 }
 
 fn unsupported(what: &str) -> super::StorageError {

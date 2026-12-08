@@ -103,7 +103,7 @@ pub struct ServiceConfig {
     pub relays: Vec<String>,
     /// `bedrock-api` write endpoints, each voter's `write_listen`, tried in order (#75 / B-09b). One string is a list
     /// of one.
-    #[serde(deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_many")]
     pub api: Vec<String>,
 }
 

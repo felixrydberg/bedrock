@@ -803,21 +803,3 @@ async fn a_crash_never_shows_a_reader_an_unpublished_batch() {
     let (value, position) = reader.get(b"a", 0, Duration::ZERO).await.unwrap();
     assert_eq!((value, position.sequence), (Some(b"1".to_vec()), 1));
 }
-
-#[tokio::test]
-async fn a_destroyed_namespace_fails_its_open_reader_rather_than_reading_empty() {
-    let factory = MemoryFactory::default();
-    let writer = Materialized::open(&factory, "kv", "one").await.unwrap();
-    writer
-        .apply(&[committed(1, 100, b"a", Some(b"1"), None)])
-        .await
-        .unwrap();
-    writer.persist(&[], None).await.unwrap();
-    let reader = Reader::open(&factory, "kv", "one").await.unwrap().unwrap();
-    factory.destroy("kv", "one").await.unwrap();
-    assert!(matches!(
-        reader.get(b"a", 0, Duration::ZERO).await,
-        Err(StorageError::Unavailable(_))
-    ));
-    assert!(Reader::open(&factory, "kv", "one").await.unwrap().is_none());
-}

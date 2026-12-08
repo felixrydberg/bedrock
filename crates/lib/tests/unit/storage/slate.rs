@@ -451,25 +451,8 @@ async fn a_cold_point_read_fetches_bounded_blocks_not_the_namespace() {
 }
 
 #[tokio::test]
-async fn a_reader_of_an_absent_database_is_none_and_destroy_stays_inside_its_prefix() {
+async fn a_reader_of_an_absent_database_is_none() {
     let store = Arc::new(InMemory::new());
-    let factory = SlateFactory::new(store.clone());
+    let factory = SlateFactory::new(store);
     assert!(factory.open_reader("kv", "ab").await.unwrap().is_none());
-    for namespace in ["ab", "abc"] {
-        let db = factory.open("kv", namespace).await.unwrap();
-        db.write(vec![(b"key".to_vec(), Some(b"value".to_vec()))])
-            .await
-            .unwrap();
-        db.flush().await.unwrap();
-        db.close().await.unwrap();
-    }
-    factory.destroy("kv", "ab").await.unwrap();
-    factory.destroy("kv", "ab").await.unwrap();
-    assert!(factory.open_reader("kv", "ab").await.unwrap().is_none());
-    let neighbour = factory.open_reader("kv", "abc").await.unwrap().unwrap();
-    assert_eq!(
-        neighbour.get(b"key").await.unwrap(),
-        Some(b"value".to_vec())
-    );
-    neighbour.close().await.unwrap();
 }

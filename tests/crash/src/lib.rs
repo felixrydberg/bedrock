@@ -542,11 +542,10 @@ impl Cluster {
                     .map(|d| (*d).to_owned())
                     .collect();
                 top += &format!(
-                    "roles = [\"l2\"]\ndatasets = {}\nrelays = {}\napi = {:?}\ns3_endpoint = {:?}\n",
+                    "roles = [\"l2\"]\ndatasets = {}\nrelays = {}\napi = {:?}\n",
                     list(datasets),
                     list(local(Kind::Relay)),
                     self.write_address(),
-                    self.options.s3,
                 );
                 match node.kind {
                     Kind::Volume => top += "cache_mb = 16\n",
