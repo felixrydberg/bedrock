@@ -18,20 +18,30 @@
 //! present one but still authenticate with the token.
 //! Writes are rate-limited per `{dataset}/{namespace}` under the `api` entries of `rate_limits` (#102 / B-56): over
 //! its limit a write answers 429 with `Retry-After`, while a writer too busy to take it answers 429 without one.
+//!
+//! The group's voters change only by operator command (#108 / B-67), on `write_listen` under `control_token`:
+//! `GET /control/raft` lists the members; `POST /control/raft/members` with a JSON body `{"address", "write"}` adds a
+//! node as a learner; `POST /control/raft/members/{id}/promote` makes a caught-up learner a voter;
+//! `POST /control/raft/members/{id}/drain` marks a voter drained; `DELETE /control/raft/members/{id}` removes a member,
+//! and `?force=true` skips the reachability and failure-domain checks for a lost node. Each answers the members as JSON
+//! once the change applied, 409 when a safety check refuses it, and 503 (with `bedrock-leader`) to retry elsewhere or
+//! later. A node not among the founding voters starts with `raft.join`: it serves only Raft traffic until the leader
+//! names its member ID.
 
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
-use axum::routing::{post, put};
+use axum::routing::{delete, get, post, put};
 use bedrock_lib::node::{self, ApiConfig, ConfigError};
 use bedrock_lib::ratelimit::{self, Limiter};
 use bedrock_lib::replication::writer::{
-    CommitError, Group, MAX_BULK_BYTES, Persistence, PersistenceMetrics, Write, Writer,
+    CommitError, Group, MAX_BULK_BYTES, MemberCommand, MemberError, Persistence,
+    PersistenceMetrics, Write, Writer,
 };
-use bedrock_lib::replication::{Operation, pb};
+use bedrock_lib::replication::{Operation, pb, quorum};
 use bedrock_lib::transport;
 use prost::Message;
 use tokio::net::TcpListener;
@@ -62,11 +72,13 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
         &config.rate_limits,
     ));
     let (id, voters) = config.raft.group(&config.node.advertised())?;
-    // Voters accept Raft traffic only over mutual TLS.
+    // Members accept Raft traffic only over mutual TLS.
     #[cfg(not(madsim))]
-    if voters.len() > 1 && config.node.tls.is_none() {
+    if (voters.len() > 1 || config.raft.join || config.control_token.is_some())
+        && config.node.tls.is_none()
+    {
         return Err(ConfigError(
-            "a write API group of more than one voter requires tls".into(),
+            "a write API group of more than one member, or one that may grow, requires tls".into(),
         ));
     }
     #[cfg(not(madsim))]
@@ -77,14 +89,22 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
     #[cfg(madsim)]
     let factory = bedrock_lib::sim::namespaces();
     let peers = Arc::new(transport::Peers::new(&admin).with_tls(tls.clone()));
+    let engine =
+        raft_log(&config.node).map_err(|e| ConfigError(format!("opening the Raft log: {e}")))?;
+    if config.raft.join
+        && quorum::fresh(&*engine).map_err(|e| ConfigError(format!("reading the Raft log: {e}")))?
+        && !join(&config, voters.clone(), engine.clone(), tls.clone()).await?
+    {
+        return Ok(());
+    }
     let group = Group {
         id,
-        peers: (voters.len() > 1).then(|| peers.clone()),
+        peers: Some(peers.clone()),
         voters,
         writes: config.raft.writes.clone(),
+        domain: config.node.location.failure_domain.clone(),
         bootstrap: config.raft.bootstrap,
-        engine: raft_log(&config.node)
-            .map_err(|e| ConfigError(format!("opening the Raft log: {e}")))?,
+        engine,
         settings: config.raft.settings.clone(),
     };
     let writer = Writer::start(
@@ -107,12 +127,15 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
             _ => None,
         }
     });
-    let app = app(
+    let mut app = app(
         writer.clone(),
         config.write_token,
         config.bulk_max_bytes,
         limits,
     )?;
+    if let Some(token) = &config.control_token {
+        app = app.merge(control(writer.clone(), token)?);
+    }
     let writes = TcpListener::bind(config.write_listen)
         .await
         .map_err(|e| ConfigError(format!("write_listen {}: {e}", config.write_listen)))?;
@@ -131,8 +154,8 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
             bedrock_lib::replication::pb::writer_raft_server::WriterRaftServer::new(
                 writer.raft_service(),
             )
-            .max_decoding_message_size(bedrock_lib::replication::quorum::MAX_PACKET)
-            .max_encoding_message_size(bedrock_lib::replication::quorum::MAX_PACKET),
+            .max_decoding_message_size(quorum::MAX_PACKET)
+            .max_encoding_message_size(quorum::MAX_PACKET),
         );
     let mut replication = transport::serve(router, config.node.listen, tls);
 
@@ -292,6 +315,127 @@ async fn commit(
             answer(status, error.to_string())
         }
     }
+}
+
+/// Serves only Raft traffic until the leader names this node's member ID, which creates its log. False on shutdown.
+async fn join(
+    config: &ApiConfig,
+    voters: Vec<String>,
+    engine: Arc<dyn bedrock_lib::storage::StorageEngine>,
+    tls: Option<Arc<transport::tls::Tls>>,
+) -> Result<bool, ConfigError> {
+    let (joining, joined) = quorum::Joining::new(voters, engine);
+    let router = transport::server(tls.as_ref()).add_service(
+        pb::writer_raft_server::WriterRaftServer::new(joining)
+            .max_decoding_message_size(quorum::MAX_PACKET)
+            .max_encoding_message_size(quorum::MAX_PACKET),
+    );
+    let mut listener = transport::serve(router, config.node.listen, tls);
+    tracing::info!("waiting to be added to the write API group");
+    let id = tokio::select! {
+        biased;
+        () = node::shutdown_signal() => None,
+        id = joined => id.ok(),
+        served = &mut listener => {
+            served.map_err(|e| ConfigError(format!("listen {}: {e}", config.node.listen)))?;
+            None
+        }
+    };
+    listener.close().await;
+    Ok(id.is_some())
+}
+
+/// The membership routes over `writer`, restricted to holders of `token`.
+pub fn control(writer: Arc<Writer>, token: &str) -> Result<Router, ConfigError> {
+    let routes = Router::new()
+        .route("/control/raft", get(members))
+        .route("/control/raft/members", post(add))
+        .route("/control/raft/members/{id}", delete(remove))
+        .route("/control/raft/members/{id}/{action}", post(change))
+        .with_state(writer);
+    bedrock_lib::http::bearer(routes, token)
+}
+
+async fn members(State(writer): State<Arc<Writer>>) -> Answer {
+    let leader = writer.leader();
+    let body = serde_json::json!({
+        "leader": leader,
+        "members": listed(&writer.members()),
+    });
+    answer(StatusCode::OK, body.to_string())
+}
+
+async fn add(State(writer): State<Arc<Writer>>, body: Bytes) -> Answer {
+    let added = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+    let field = |name: &str| added.get(name).and_then(|v| v.as_str()).map(str::to_owned);
+    let (Some(address), write) = (field("address"), field("write").unwrap_or_default()) else {
+        return answer(
+            StatusCode::BAD_REQUEST,
+            "expected {\"address\": ..., \"write\": ...}".into(),
+        );
+    };
+    let command = MemberCommand::Add { address, write };
+    membership(&writer, command).await
+}
+
+async fn change(
+    State(writer): State<Arc<Writer>>,
+    Path((id, action)): Path<(u64, String)>,
+) -> Answer {
+    let command = match action.as_str() {
+        "promote" => MemberCommand::Promote(id),
+        "drain" => MemberCommand::Drain(id),
+        _ => return answer(StatusCode::NOT_FOUND, "unknown membership action".into()),
+    };
+    membership(&writer, command).await
+}
+
+async fn remove(
+    State(writer): State<Arc<Writer>>,
+    Path(id): Path<u64>,
+    RawQuery(query): RawQuery,
+) -> Answer {
+    let force = match query.as_deref() {
+        None | Some("") => false,
+        Some("force=true") => true,
+        Some(_) => {
+            return answer(
+                StatusCode::BAD_REQUEST,
+                "the only option is force=true".into(),
+            );
+        }
+    };
+    let command = MemberCommand::Remove { id, force };
+    membership(&writer, command).await
+}
+
+async fn membership(writer: &Writer, command: MemberCommand) -> Answer {
+    match writer.member(command).await {
+        Ok(members) => answer(StatusCode::OK, listed(&members).to_string()),
+        Err(MemberError::Refused(reason)) => answer(StatusCode::CONFLICT, reason),
+        Err(error) => {
+            let mut headers = HeaderMap::new();
+            if let Some(leader) = writer.leader().and_then(|l| l.parse().ok()) {
+                headers.insert(LEADER, leader);
+            }
+            (StatusCode::SERVICE_UNAVAILABLE, headers, error.to_string())
+        }
+    }
+}
+
+fn listed(members: &[pb::RaftMember]) -> serde_json::Value {
+    members
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "id": m.id,
+                "address": m.address,
+                "write": m.write,
+                "voter": m.voter,
+                "drained": m.drained,
+            })
+        })
+        .collect()
 }
 
 /// `/introspect/writer`: the Raft positions and every namespace's retained tail.

@@ -1,6 +1,7 @@
 ---------------------------- MODULE raft_writer ----------------------------
 EXTENDS Naturals, Sequences, FiniteSets, TLC
-\* #75 / B-09b: the write API as a fixed-voter Raft group over B-11 namespace databases.
+\* #75 / B-09b: the write API as a Raft group over B-11 namespace databases. Voters are fixed here; changing them
+\* by operator command (#108 / B-67) is checked in raft_members.tla.
 \* Like cell.tla this abstracts Raft's voting and log matching (the embedded library) into one
 \* chosen log with leader completeness, and checks Bedrock's side of the boundary:
 \* - a write commits once a majority has fsynced it; Mode "quorum" acknowledges after the leader
