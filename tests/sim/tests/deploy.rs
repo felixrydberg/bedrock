@@ -1,0 +1,378 @@
+//! #97 / B-50 acceptance over the real relay, API, Quicksilver and CDN entry points, with the deploy control plane
+//! ([`Deployer`]) in a caller node writing through the write API.
+//!
+//! - A deploy killed after each of its commits, rerun, ends with the same record and active pointer, and at every
+//!   kill point each deployment record Quicksilver holds has its path rows and ref keys in the CDN.
+//! - A delete killed between removing the record and releasing converges on a rerun; deleting the active deployment
+//!   is refused.
+//! - A rollback to a deployment whose artifacts its holders verified needs no S3: S3 is emptied first.
+//!
+//! Replay one seed with `BEDROCK_DEPLOY_SEED=42` and the documented simulation flags.
+#![cfg(madsim)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bedrock_cdn::artifact_storage::Memory;
+use bedrock_lib::admin::Admin;
+use bedrock_lib::cdn::{self, Bulks, Changes, Error, File, Hash, Publisher, WriteApi};
+use bedrock_lib::client::{Client, Location};
+use bedrock_lib::datasets::capabilities::CDN;
+use bedrock_lib::deploy::{self, ASSETS, Deploy, Deployer, Deployment, Missing, Wait};
+use bedrock_lib::sim::{Hooks, install};
+use bedrock_lib::storage::StorageEngine;
+use bedrock_lib::storage::namespace::NamespaceFactory;
+use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
+use bedrock_lib::transport::Peers;
+use bedrock_sim::harness::{self, spawn};
+use hyper::body::Bytes;
+use madsim::runtime::Handle;
+
+const API: &str = "10.0.8.1";
+const S3: &str = "http://10.0.8.99:9000";
+const RELAYS: [&str; 3] = ["10.0.8.11", "10.0.8.12", "10.0.8.13"];
+const QUICKSILVER: [&str; 2] = ["10.0.8.21", "10.0.8.22"];
+const CDN_NODES: [&str; 2] = ["10.0.8.31", "10.0.8.32"];
+const TOKEN: &str = "simulation-writer-token";
+const CELL: &str = "eu-1a";
+const GRACE: Duration = Duration::from_secs(20);
+const WORKER: &str = "w1";
+/// Small enough that a publish takes several bulks, so kills land between them.
+const BULK_MAX_BYTES: usize = 400;
+
+/// The write API until its budget of commits is spent; then the control plane is dead and every commit fails for good.
+/// With `lost`, the last commit of the budget lands but its acknowledgment is lost.
+struct Killed {
+    api: WriteApi,
+    budget: AtomicUsize,
+    lost: bool,
+}
+
+#[async_trait::async_trait]
+impl Bulks for Killed {
+    async fn commit(
+        &self,
+        dataset: &str,
+        namespace: &str,
+        changes: Changes,
+        expected: Option<u64>,
+    ) -> Result<u64, Error> {
+        let left = self.budget.load(Ordering::SeqCst);
+        if left == 0 {
+            return Err(Error::Invalid("killed".into()));
+        }
+        let revision = self
+            .api
+            .commit(dataset, namespace, changes, expected)
+            .await?;
+        self.budget.store(left - 1, Ordering::SeqCst);
+        if self.lost && left == 1 {
+            return Err(Error::Invalid("killed".into()));
+        }
+        Ok(revision)
+    }
+}
+
+/// A control plane that dies after `budget` commits, and its write API.
+fn deployer(budget: usize, lost: bool) -> (Deployer, Arc<Killed>) {
+    let killed = Arc::new(Killed {
+        api: WriteApi {
+            addresses: vec![format!("{API}:7002")],
+            token: TOKEN.into(),
+            tls: None,
+        },
+        budget: AtomicUsize::new(budget),
+        lost,
+    });
+    let deployer = Deployer {
+        client: client(),
+        publisher: Publisher {
+            origin: Memory::shared(),
+            bulks: killed.clone(),
+            bulk_max_bytes: BULK_MAX_BYTES,
+        },
+    };
+    (deployer, killed)
+}
+
+fn client() -> Client {
+    let admin = Admin::new();
+    Client::new(
+        &admin,
+        Arc::new(Peers::new(&admin)),
+        harness::addresses(&RELAYS, 7000),
+        String::new(),
+    )
+    .with_home(home())
+}
+
+fn home() -> Location {
+    Location {
+        region: "eu".into(),
+        dc: "arn1".into(),
+        cell: CELL.into(),
+    }
+}
+
+/// A deployment's files: a Worker bundle and assets, distinct per `version`.
+fn files(version: &str) -> Vec<File> {
+    let asset = |path: &str, content_type: &str| File {
+        path: Some(path.into()),
+        content_type: content_type.into(),
+        bytes: Bytes::from(format!("{version} {path} ").repeat(200)),
+    };
+    vec![
+        File {
+            path: None,
+            content_type: "application/javascript".into(),
+            bytes: Bytes::from(format!("export default {{}} // {version}").repeat(50)),
+        },
+        asset("index.html", "text/html"),
+        asset("app.js", "text/javascript"),
+        asset("style.css", "text/css"),
+        asset("img/logo.svg", "image/svg+xml"),
+    ]
+}
+
+fn record() -> Deployment {
+    Deployment {
+        worker_id: WORKER.into(),
+        worker_first: vec!["/api/*".into()],
+        missing: Missing::Fallback as i32,
+        fallback: "index.html".into(),
+        ..Default::default()
+    }
+}
+
+fn request<'a>(id: &'a str, files: &'a [File], wait: bool) -> Deploy<'a> {
+    Deploy {
+        deployment_id: id,
+        record: record(),
+        files,
+        wait: wait.then(|| Wait {
+            cells: vec![home()],
+            threshold: 1,
+            timeout: Duration::from_secs(120),
+        }),
+        activate: true,
+    }
+}
+
+/// Every file of `id`'s record, if Quicksilver holds one, has its path row and ref key at the record's CDN revision.
+async fn retained(client: &Client, id: &str, files: &[File]) -> Option<Deployment> {
+    let record = ok(|| deploy::get(client, id, 0)).await?;
+    for file in files {
+        let sha256 = Hash::of(&file.bytes);
+        let key = cdn::ref_key(&sha256, id).unwrap();
+        let found = ok(|| client.get(CDN, CDN, ASSETS, &key, record.cdn_revision)).await;
+        assert!(
+            found.value.is_some(),
+            "{id} names {sha256}, which nothing retains"
+        );
+        if let Some(path) = &file.path {
+            let row = ok(|| cdn::get_path(client, ASSETS, id, path, record.cdn_revision))
+                .await
+                .unwrap_or_else(|| panic!("{id} names {path}, which has no row"));
+            assert_eq!(row.sha256, sha256);
+        }
+    }
+    Some(record)
+}
+
+/// `f`'s answer once a read succeeds: a range can briefly have no ready holder while placement settles.
+async fn ok<T, F: Future<Output = Result<T, tonic::Status>>>(f: impl Fn() -> F) -> T {
+    harness::until_some(
+        "a read",
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        || async { f().await.ok() },
+    )
+    .await
+}
+
+/// Retries `f` while Quicksilver or the CDN are still starting.
+async fn eventually<T, F: Future<Output = Result<T, Error>>>(what: &str, f: impl Fn() -> F) -> T {
+    harness::until_some(
+        what,
+        Duration::from_secs(120),
+        Duration::from_secs(1),
+        || async { f().await.ok() },
+    )
+    .await
+}
+
+async fn scenario() -> Vec<String> {
+    let disks = Arc::new(Disks::new(
+        Arc::new(|_| None),
+        None,
+        false,
+        Fingerprint::new(),
+    ));
+    let databases = Arc::new(MemoryFactory::default());
+    install(Hooks {
+        engine: Box::new(move |dir, name| disks.open(dir, name) as Arc<dyn StorageEngine>),
+        namespaces: Box::new(move || databases.clone() as Arc<dyn NamespaceFactory>),
+        rpc: Box::new(|_| Box::pin(async { Ok(None) })),
+    });
+    spawn("api", API, || {
+        bedrock_api::run(harness::api(API, TOKEN, S3))
+    });
+    for ip in RELAYS {
+        spawn(ip, ip, move || {
+            bedrock_relay::run(harness::cell_relay(ip, CELL, &[API], &RELAYS, TOKEN, GRACE))
+        });
+    }
+    for (i, ip) in QUICKSILVER.iter().enumerate() {
+        let config = harness::service(&format!("qs-{i}"), ip, CELL, &RELAYS, API, &["quicksilver"]);
+        spawn(&format!("qs-{i}"), ip, move || {
+            bedrock_quicksilver::run(config.clone())
+        });
+    }
+    for (i, ip) in CDN_NODES.iter().enumerate() {
+        let config = harness::service(&format!("cdn-{i}"), ip, CELL, &RELAYS, API, &["cdn"]);
+        spawn(&format!("cdn-{i}"), ip, move || {
+            bedrock_cdn::run(config.clone())
+        });
+    }
+    Handle::current()
+        .create_node()
+        .name("caller")
+        .ip("10.0.8.90".parse().unwrap())
+        .build()
+        .spawn(Box::pin(check()))
+        .await
+        .unwrap()
+}
+
+async fn check() -> Vec<String> {
+    let mut trace = Vec::new();
+    let client = client();
+
+    // The first deploy, waited for and active, counts the commits a whole deploy takes.
+    let a = files("a");
+    let (full, writes) = deployer(usize::MAX, false);
+    let revision = eventually("first deploy", || full.deploy(request("a", &a, true))).await;
+    let commits = usize::MAX - writes.budget.load(Ordering::SeqCst);
+    assert_eq!(
+        ok(|| deploy::active(&client, WORKER, revision))
+            .await
+            .as_deref(),
+        Some("a")
+    );
+    let expected = retained(&client, "a", &a).await.unwrap();
+    trace.push(format!("a active at {revision} after {commits} commits"));
+
+    // Killed after each commit, with the last acknowledgment delivered or lost, then rerun.
+    for kill in 0..commits {
+        for lost in [false, true] {
+            if lost && kill == 0 {
+                continue;
+            }
+            let id = format!("k{kill}{}", if lost { "l" } else { "" });
+            let site = files(&id);
+            let (killed, _) = deployer(kill, lost);
+            assert!(killed.deploy(request(&id, &site, false)).await.is_err());
+            retained(&client, &id, &site).await;
+            let active = ok(|| deploy::active(&client, WORKER, 0)).await.unwrap();
+            assert!(ok(|| deploy::get(&client, &active, 0)).await.is_some());
+
+            let revision = full.deploy(request(&id, &site, false)).await.unwrap();
+            assert_eq!(
+                ok(|| deploy::active(&client, WORKER, revision)).await,
+                Some(id.clone())
+            );
+            let stored = retained(&client, &id, &site).await.unwrap();
+            assert_eq!(stored.worker_first, expected.worker_first);
+            assert_eq!(stored.bundle(), Some(Hash::of(&site[0].bytes)));
+            trace.push(format!("{id} converged at {revision}"));
+        }
+    }
+
+    // Rollback to a, whose holders verified its artifacts, with S3 empty.
+    let revision = full.activate(WORKER, "a").await.unwrap();
+    assert_eq!(
+        ok(|| deploy::active(&client, WORKER, revision))
+            .await
+            .as_deref(),
+        Some("a")
+    );
+    let s3 = std::mem::take(&mut *Memory::shared().0.lock().unwrap());
+    let record = ok(|| deploy::get(&client, "a", revision)).await.unwrap();
+    for file in &a {
+        let sha256 = match &file.path {
+            Some(path) => {
+                ok(|| cdn::get_path(&client, ASSETS, "a", path, record.cdn_revision))
+                    .await
+                    .unwrap()
+                    .sha256
+            }
+            None => record.bundle().unwrap(),
+        };
+        let bytes = ok(|| cdn::get_artifact(&client, &sha256)).await;
+        assert_eq!(bytes.as_ref(), Some(&file.bytes), "{sha256} without S3");
+    }
+    *Memory::shared().0.lock().unwrap() = s3;
+    trace.push(format!("rolled back to a at {revision} without S3"));
+
+    // The active deployment cannot be deleted; the others can, also when killed between the record and the release.
+    assert!(matches!(full.delete("a", &a).await, Err(Error::Invalid(_))));
+    assert!(retained(&client, "a", &a).await.is_some());
+    let id = "k0";
+    let site = files(id);
+    let (killed, _) = deployer(1, false);
+    assert!(killed.delete(id, &site).await.is_err());
+    let released = full.delete(id, &site).await.unwrap();
+    harness::until_some(
+        "the record's removal reaches Quicksilver",
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        || async {
+            ok(|| deploy::get(&client, id, 0))
+                .await
+                .is_none()
+                .then_some(())
+        },
+    )
+    .await;
+    for file in &site {
+        let key = cdn::ref_key(&Hash::of(&file.bytes), id).unwrap();
+        let found = ok(|| client.get(CDN, CDN, ASSETS, &key, released)).await;
+        assert!(found.value.is_none(), "{id} still retains its files");
+        if let Some(path) = &file.path {
+            let row = ok(|| cdn::get_path(&client, ASSETS, id, path, released)).await;
+            assert!(row.is_none());
+        }
+    }
+    // A delete rerun after it finished changes nothing.
+    full.delete(id, &site).await.unwrap();
+    trace.push(format!("{id} deleted at {released}"));
+    trace
+}
+
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // A fresh test thread, with room for the scenario's futures, resets the simulator's seeded std map hashing.
+fn run(seed: u64) -> Vec<String> {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || harness::run(seed, Box::pin(scenario())))
+        .unwrap()
+        .join()
+        .unwrap_or_else(|failure| {
+            eprintln!(
+                "Replay: BEDROCK_DEPLOY_SEED={seed} RUSTFLAGS=\"--cfg madsim\" cargo test -p bedrock-sim --test deploy -- --nocapture"
+            );
+            std::panic::resume_unwind(failure)
+        })
+}
+
+#[test]
+fn killed_deploys_converge_and_rollbacks_need_no_s3_per_seed() {
+    let seeds = std::env::var("BEDROCK_DEPLOY_SEED")
+        .map(|value| vec![value.parse::<u64>().unwrap()])
+        .unwrap_or_else(|_| vec![1, 2, 42]);
+    for seed in seeds {
+        let first = run(seed);
+        assert_eq!(first, run(seed), "seed {seed} changed its trace");
+        println!("deploy seed {seed}: {first:?}");
+    }
+}

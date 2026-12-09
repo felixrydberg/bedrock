@@ -287,7 +287,9 @@ fn the_cap_keeps_range_follows_and_leaves_the_excess_cold() {
     assert_eq!(followed.len(), MAX_INTERESTS);
     assert_eq!(cold.len(), 11);
     assert_eq!(followed[0].dataset, "quicksilver", "range follows go first");
-    assert_eq!(hub.desired().0.len(), MAX_INTERESTS);
+    // The range follow wants each of the dataset's namespaces.
+    let quicksilver = crate::placement::namespaces("quicksilver").len();
+    assert_eq!(hub.desired().0.len(), MAX_INTERESTS - 1 + quicksilver);
 
     // The cap binds only sibling interests: an own subscriber follows a cold namespace, and frees a place.
     let excess = cold[0].namespace.clone();

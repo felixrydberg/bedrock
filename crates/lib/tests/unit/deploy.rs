@@ -1,0 +1,36 @@
+use super::*;
+
+#[test]
+fn keys_have_one_parse() {
+    assert_eq!(deployment_key("d1").unwrap(), b"deployment/d1");
+    assert_eq!(active_key("w1").unwrap(), b"worker/w1/active");
+    for bad in ["", "a/b"] {
+        assert!(matches!(deployment_key(bad), Err(Error::Invalid(_))));
+        assert!(matches!(active_key(bad), Err(Error::Invalid(_))));
+    }
+}
+
+#[test]
+fn a_record_round_trips_and_names_its_bundle() {
+    let bundle = Hash::of(b"worker");
+    let record = Deployment {
+        worker_id: "w1".into(),
+        bundle: bundle.0.to_vec(),
+        cdn_revision: 9,
+        worker_first: vec!["/api/*".into()],
+        missing: Missing::Fallback as i32,
+        fallback: "index.html".into(),
+        settings: b"opaque".to_vec(),
+    };
+    let decoded = decode(Some(record.encode_to_vec())).unwrap().unwrap();
+    assert_eq!(decoded, record);
+    assert_eq!(decoded.bundle(), Some(bundle));
+    assert_eq!(Deployment::default().bundle(), None);
+    // A rerun's publish answers a newer revision; the request is the same.
+    let rerun = Deployment {
+        cdn_revision: 12,
+        ..record.clone()
+    };
+    assert_eq!(rerun.requested(), record.requested());
+    assert!(decode(Some(vec![0xff])).is_err());
+}
