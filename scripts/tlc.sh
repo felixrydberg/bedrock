@@ -91,6 +91,15 @@ raft_writer unfenced NoRegression
 raft_writer progress CommittedRecoverable
 raft_writer closed CommittedRecoverable
 raft_writer-durable early DurableAck
+raft_members-small reach NeverRemoved
+raft_members-small reach NeverPromoted
+raft_members-small stray NoStrayLeader
+raft_members-small auto OnlyCommanded
+raft_members-small min MinKept
+raft_members-small early CaughtUp
+raft_members-two two Agree
+raft_members-four term Chosen
+raft_members-four domain DomainsKept
 kv_actor bulk AtomicBuffered
 kv_actor torn AtomicCommitted
 kv_actor ack NoLostAck
@@ -310,7 +319,7 @@ bug() {
     fi
 }
 
-models="websocket_transport websockets websockets-local alarms relays cells freshness follows merge materialized raft_writer raft_writer-durable raft_writer-small kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty handoff-cdn cdn_gc cell volume-base volume-handoff volume-wipe volume-rewipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small placement placement-single"
+models="websocket_transport websockets websockets-local alarms relays cells freshness follows merge materialized raft_writer raft_writer-durable raft_writer-small raft_members raft_members-small raft_members-two raft_members-four kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty handoff-cdn cdn_gc cell volume-base volume-handoff volume-wipe volume-rewipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small placement placement-single"
 case "${1:-}" in
     bugs) ;;
     "") for model in $models; do pass "$model"; done ;;

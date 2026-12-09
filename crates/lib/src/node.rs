@@ -326,17 +326,24 @@ pub struct ApiConfig {
     /// The write API's Raft group (#75 / B-09b). Without voters, this node is a group of one.
     #[serde(default)]
     pub raft: RaftConfig,
+    /// Bearer credential for the membership control routes on `write_listen` (#108 / B-67). Without it, they are off
+    /// and the members never change.
+    #[serde(default)]
+    pub control_token: Option<String>,
 }
 
 /// `[raft]` in `bedrock-api`'s config.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct RaftConfig {
-    /// Every voter's advertised replication address, this node's included, in voter-ID order. The voters are fixed:
-    /// changing them is B-67.
+    /// The founding voters' advertised replication addresses, in voter-ID order: the group's identity, the same on every
+    /// member. Later members are added by operator command (#108 / B-67); this list does not change.
     pub voters: Vec<String>,
-    /// Each voter's write endpoint, in the same order, sent as the leader hint when a follower refuses a write.
+    /// Each founding voter's write endpoint, in the same order, sent as the leader hint when a follower refuses a write.
     pub writes: Vec<String>,
+    /// This node is not a founding voter, or replaces one's lost disk: it waits, without a log, until the operator
+    /// adds it and the leader names its member ID.
+    pub join: bool,
     /// Set on every voter for the group's first start only, then back to false: a voter of a larger group creates an
     /// empty log only while it is set, so with it off a replaced disk refuses to start.
     pub bootstrap: bool,
@@ -345,7 +352,7 @@ pub struct RaftConfig {
 }
 
 impl RaftConfig {
-    /// This node's 1-based voter ID and the voter list, defaulting to a group of one.
+    /// This node's 1-based founding voter ID (0 when joining) and the founding voters, defaulting to a group of one.
     pub fn group(&self, advertised: &str) -> Result<(u64, Vec<String>), ConfigError> {
         let voters = if self.voters.is_empty() {
             vec![advertised.to_owned()]
@@ -365,15 +372,18 @@ impl RaftConfig {
             ));
         }
         self.settings.validate().map_err(ConfigError)?;
-        let id = voters
-            .iter()
-            .position(|voter| voter == advertised)
-            .ok_or_else(|| {
-                ConfigError(format!(
-                    "raft.voters does not list this node's {advertised}"
-                ))
-            })?;
-        Ok((id as u64 + 1, voters))
+        if self.join && self.voters.is_empty() {
+            return Err(ConfigError(
+                "raft.join needs raft.voters, the group's founding voters".into(),
+            ));
+        }
+        match voters.iter().position(|voter| voter == advertised) {
+            Some(id) => Ok((id as u64 + 1, voters)),
+            None if self.join => Ok((0, voters)),
+            None => Err(ConfigError(format!(
+                "raft.voters does not list this node's {advertised}; set raft.join to join the group"
+            ))),
+        }
     }
 }
 
@@ -405,6 +415,10 @@ impl fmt::Debug for ApiConfig {
             .field("node", &self.node)
             .field("write_listen", &self.write_listen)
             .field("write_token", &"<redacted>")
+            .field(
+                "control_token",
+                &self.control_token.as_ref().map(|_| "<redacted>"),
+            )
             .field("s3", &self.s3)
             .field("retention", &self.retention)
             .field("bulk_max_bytes", &self.bulk_max_bytes)
