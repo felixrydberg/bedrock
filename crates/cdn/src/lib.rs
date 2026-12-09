@@ -137,11 +137,16 @@ async fn artifacts(
     };
     #[cfg(madsim)]
     let (origin, cache): (Arc<dyn Origin>, Arc<dyn CacheStorage>) = {
-        let _ = (node, s3, cache_mb, cache_engine);
-        (
-            artifact_storage::Memory::shared(),
-            Arc::new(artifact_storage::Memory::default()),
-        )
+        let _ = (s3, cache_mb, cache_engine);
+        // A harness's faulty S3 and cache (#85 / B-59), or a fault-free shared bucket and a fresh cache.
+        use bedrock_lib::sim::artifacts as sim;
+        match (sim(None), sim(Some(&node.data_dir))) {
+            (Some(origin), Some(cache)) => (origin, cache),
+            _ => (
+                artifact_storage::Memory::shared(),
+                Arc::new(artifact_storage::Memory::default()),
+            ),
+        }
     };
     Ok(Artifacts::new(origin, cache, health))
 }

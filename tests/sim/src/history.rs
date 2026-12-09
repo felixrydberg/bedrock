@@ -556,6 +556,34 @@ impl History {
         self.gaps.remove(stream);
     }
 
+    /// A CDN path row served at `revision` (#85 / B-59): its artifact's ref key `reference` exists there too. Ref keys
+    /// commit before rows and are deleted after them, so a visible row's artifact is always retained.
+    pub fn check_row_retained(
+        &self,
+        stream: &Stream,
+        revision: u64,
+        path: &[u8],
+        reference: &[u8],
+    ) -> Result<(), Violation> {
+        self.kept(stream, revision)?;
+        if self.blind(stream, revision) {
+            return Ok(());
+        }
+        if self.value_at(stream, revision, path).is_some()
+            && self.value_at(stream, revision, reference).is_none()
+        {
+            return violation(
+                "RetainedWhileVisible",
+                format!(
+                    "{stream:?} row {} at {revision} has no ref key {}",
+                    text(path),
+                    text(reference)
+                ),
+            );
+        }
+        Ok(())
+    }
+
     fn check_key(
         &self,
         stream: &Stream,
@@ -594,6 +622,52 @@ impl History {
             ),
         }
     }
+}
+
+/// An artifact retrieved by SHA-256, or held by an owner of its range once faults stop, while a live deployment references
+/// it (#85 / B-59): exactly the bytes published under `name`, never missing.
+pub fn check_artifact(
+    name: &str,
+    published: &[u8],
+    observed: Option<&[u8]>,
+) -> Result<(), Violation> {
+    match observed {
+        None => violation("Retained", format!("referenced artifact {name} is missing")),
+        Some(observed) if observed != published => violation(
+            "ArtifactIntact",
+            format!(
+                "artifact {name} came back as {} bytes, not the {} published",
+                observed.len(),
+                published.len()
+            ),
+        ),
+        Some(_) => Ok(()),
+    }
+}
+
+/// A CDN path row read at or after its deployment's publish (`expected` its row) or release (`None`) (#85 / B-59).
+pub fn check_served(
+    key: &[u8],
+    expected: Option<&[u8]>,
+    observed: Option<&[u8]>,
+) -> Result<(), Violation> {
+    if expected == observed {
+        return Ok(());
+    }
+    let invariant = if expected.is_some() {
+        "Published"
+    } else {
+        "Released"
+    };
+    violation(
+        invariant,
+        format!(
+            "row {} read {:?}, expected {:?}",
+            text(key),
+            observed.map(text),
+            expected.map(text)
+        ),
+    )
 }
 
 /// `(start, end)`, `end` 0 meaning 2⁶⁴.

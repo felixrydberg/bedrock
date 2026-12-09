@@ -1461,6 +1461,137 @@ impl Disks {
     }
 }
 
+/// Which way an artifact call goes (#85 / B-59).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArtifactAccess {
+    Read,
+    Write,
+}
+
+/// What happens to one artifact call: what real S3 or a local artifact cache can do, and a deliberate bug.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArtifactFault {
+    /// The call fails and changes nothing.
+    Unavailable,
+    Delay(Duration),
+    /// The stored copy has a flipped byte from now on, which a reader's SHA-256 check finds.
+    Damaged,
+    /// This read returns a flipped byte; the stored copy stays whole.
+    Garbled,
+    /// A cache drops the artifact, as it may at any time, and the read misses.
+    Dropped,
+    /// Deliberate bug: a write answers success and stores nothing.
+    Lost,
+}
+
+pub type ArtifactFaults = Arc<dyn Fn(ArtifactAccess) -> Option<ArtifactFault> + Send + Sync>;
+
+/// Artifacts by SHA-256 in memory with faults: the simulation's S3, or one CDN node's artifact cache (#85 / B-59).
+/// `bedrock-cdn` adapts it to its `CacheStorage`, which this crate cannot name.
+pub struct SimArtifacts {
+    objects: Mutex<BTreeMap<crate::cdn::Hash, axum::body::Bytes>>,
+    faults: ArtifactFaults,
+}
+
+impl SimArtifacts {
+    pub fn new(faults: ArtifactFaults) -> Self {
+        SimArtifacts {
+            objects: Mutex::default(),
+            faults,
+        }
+    }
+
+    fn unavailable(hash: &crate::cdn::Hash) -> StorageError {
+        StorageError::Unavailable(crate::cdn::error_context(
+            "artifact-memory",
+            hash,
+            "injected fault",
+        ))
+    }
+
+    pub async fn put(
+        &self,
+        hash: &crate::cdn::Hash,
+        bytes: axum::body::Bytes,
+    ) -> StorageResult<()> {
+        match (self.faults)(ArtifactAccess::Write) {
+            Some(ArtifactFault::Unavailable) => return Err(Self::unavailable(hash)),
+            Some(ArtifactFault::Lost) => return Ok(()),
+            Some(ArtifactFault::Delay(delay)) => tokio::time::sleep(delay).await,
+            _ => {}
+        }
+        self.objects.lock().unwrap().insert(*hash, bytes);
+        Ok(())
+    }
+
+    pub async fn get(&self, hash: &crate::cdn::Hash) -> StorageResult<Option<axum::body::Bytes>> {
+        let fault = (self.faults)(ArtifactAccess::Read);
+        match fault {
+            Some(ArtifactFault::Unavailable) => return Err(Self::unavailable(hash)),
+            Some(ArtifactFault::Delay(delay)) => tokio::time::sleep(delay).await,
+            _ => {}
+        }
+        let mut objects = self.objects.lock().unwrap();
+        match fault {
+            Some(ArtifactFault::Dropped) => {
+                objects.remove(hash);
+            }
+            Some(ArtifactFault::Damaged) => {
+                if let Some(bytes) = objects.get_mut(hash) {
+                    *bytes = flipped(bytes);
+                }
+            }
+            _ => {}
+        }
+        let found = objects.get(hash).cloned();
+        if fault == Some(ArtifactFault::Garbled) {
+            return Ok(found.map(|bytes| flipped(&bytes)));
+        }
+        Ok(found)
+    }
+
+    /// Whether it holds `hash` with exactly `bytes`, decided without faults.
+    pub fn holds(&self, hash: &crate::cdn::Hash, bytes: &[u8]) -> bool {
+        self.objects
+            .lock()
+            .unwrap()
+            .get(hash)
+            .is_some_and(|held| held[..] == *bytes)
+    }
+
+    pub fn contains(&self, hash: &crate::cdn::Hash) -> bool {
+        self.objects.lock().unwrap().contains_key(hash)
+    }
+
+    pub fn delete(&self, hash: &crate::cdn::Hash) {
+        self.objects.lock().unwrap().remove(hash);
+    }
+
+    /// Every artifact with its size, in hash order.
+    pub fn inventory(&self) -> Vec<(crate::cdn::Hash, u64)> {
+        let objects = self.objects.lock().unwrap();
+        objects.iter().map(|(h, b)| (*h, b.len() as u64)).collect()
+    }
+}
+
+fn flipped(bytes: &[u8]) -> axum::body::Bytes {
+    let mut flipped = bytes.to_vec();
+    if let Some(first) = flipped.first_mut() {
+        *first ^= 1;
+    }
+    flipped.into()
+}
+
+#[async_trait]
+impl crate::cdn::Origin for SimArtifacts {
+    async fn put(&self, hash: &crate::cdn::Hash, bytes: axum::body::Bytes) -> StorageResult<()> {
+        SimArtifacts::put(self, hash, bytes).await
+    }
+    async fn get(&self, hash: &crate::cdn::Hash) -> StorageResult<Option<axum::body::Bytes>> {
+        SimArtifacts::get(self, hash).await
+    }
+}
+
 #[cfg(test)]
 #[path = "../../../crates/lib/tests/unit/storage/namespace_memory.rs"]
 mod tests;
