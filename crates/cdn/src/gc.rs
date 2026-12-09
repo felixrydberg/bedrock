@@ -173,6 +173,11 @@ impl Collector {
     /// One pass: records new releases, deletes those past their grace, and sweeps orphans once per grace.
     pub async fn pass(&self) -> Result<(), String> {
         let (_, directory) = (self.placement)()?;
+        // Before membership bootstrap the directory is empty and this node owns nothing in it: a pass would drop every
+        // pending release it restored. Nothing is collectable then anyway.
+        if directory.is_empty() {
+            return Ok(());
+        }
         let mut retained = BTreeSet::new();
         for entry in self
             .engine
@@ -307,6 +312,10 @@ impl Collector {
                     continue;
                 }
             };
+            // A ref key applied while the head was in flight keeps it.
+            if !self.releasable(directory, &hash) {
+                continue;
+            }
             let Some(id) = version.id else {
                 tracing::warn!(%hash, "the artifact bucket is not versioned; nothing is collected");
                 continue;
@@ -330,3 +339,7 @@ impl Collector {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/gc.rs"]
+mod tests;

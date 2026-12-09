@@ -1,0 +1,53 @@
+use super::*;
+use crate::artifact_storage::Memory;
+use bedrock_lib::placement::Owner;
+use bedrock_lib::storage::memory::MemoryEngine;
+
+/// #92 / B-44: a pending release restored after a restart survives passes made before membership bootstrap, while the
+/// directory is still empty, and is dropped only once the directory shows this node no longer owns the range.
+#[tokio::test]
+async fn a_restored_release_survives_passes_before_bootstrap() {
+    let hash = Hash([7; 32]);
+    let store = Arc::new(MemoryEngine::new("cdn-gc"));
+    store.put(&store_key(RELEASE, &hash), b"v1").unwrap();
+    let directory = Arc::new(Mutex::new(Directory::new()));
+    let view = directory.clone();
+    let collector = Collector::open(
+        Arc::new(MemoryEngine::new("cdn")),
+        store,
+        Box::new(move || Ok((BTreeMap::new(), view.lock().unwrap().clone()))),
+        "a".into(),
+        Arc::new(Memory::default()),
+        Proven::default(),
+        &GcConfig {
+            grace_s: 60,
+            orphan_grace_s: 600,
+        },
+    )
+    .unwrap();
+    let stored = || {
+        collector
+            .store
+            .get(&store_key(RELEASE, &hash))
+            .unwrap()
+            .is_some()
+    };
+    let owned = |node: &str| {
+        Directory::from([(
+            0,
+            vec![Owner {
+                node: node.into(),
+                state: State::Ready,
+            }],
+        )])
+    };
+
+    collector.pass().await.unwrap();
+    assert!(stored(), "kept before bootstrap");
+    *directory.lock().unwrap() = owned("a");
+    collector.pass().await.unwrap();
+    assert!(stored(), "kept while this node owns the range");
+    *directory.lock().unwrap() = owned("b");
+    collector.pass().await.unwrap();
+    assert!(!stored(), "dropped once the range moved");
+}

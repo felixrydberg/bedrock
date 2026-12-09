@@ -199,7 +199,9 @@ impl Check {
         while self.s3.versions(sha256) != want {
             assert!(
                 bedrock_lib::monotonic_now() < deadline,
-                "{what} by its deadline"
+                "{what} by its deadline ({:?} late; {} versions)",
+                bedrock_lib::monotonic_now() - deadline,
+                self.s3.versions(sha256)
             );
             sleep(Duration::from_millis(500)).await;
         }
@@ -367,10 +369,14 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
     // their stores still name it retained, so it is collected within the grace, long before the orphan grace.
     let restarted = ("restarted", Hash::of(&artifact("restarted")));
     s3.put(&restarted.1, artifact("restarted")).await.unwrap();
+    let uploaded = bedrock_lib::monotonic_now();
     reference(&restarted.1, "d1", true).await;
     check
         .held_by(&restarted.1, 2, "restarted held by both owners")
         .await;
+    // A collector records a retention on its next pass; one retained and released between two passes is the orphan
+    // sweep's.
+    sleep(2 * gc::PASS).await;
     for node in &holders {
         Handle::current().kill(*node);
     }
@@ -379,12 +385,13 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
     for node in &holders {
         Handle::current().restart(*node);
     }
-    let up = bedrock_lib::monotonic_now();
     check
         .versions_become(
             &restarted.1,
             0,
-            up + RECLAIMED * 2,
+            // Recorded once membership bootstrap gives the restarted nodes their directory: within the grace of that,
+            // and well before the orphan sweep could take it.
+            uploaded + ORPHAN_GRACE / 2,
             "restarted: released while down, reclaimed after the restart",
         )
         .await;

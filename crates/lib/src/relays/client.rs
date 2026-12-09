@@ -155,8 +155,8 @@ struct Progress {
     fresh: super::fresh::Proofs,
 }
 
-/// Whether a session's proven namespaces are current, evaluated when asked (#140 / B-57b).
-#[derive(Clone)]
+/// Whether a session's proven namespaces are current, evaluated when asked (#140 / B-57b). The default proves nothing.
+#[derive(Clone, Default)]
 pub struct Proven(Arc<Mutex<Progress>>);
 
 impl Proven {
