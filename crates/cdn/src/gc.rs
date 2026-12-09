@@ -157,11 +157,14 @@ impl Collector {
             released
         };
         for hash in released {
-            match self.origin.head(&hash).await {
+            let head = self.origin.head(&hash).await;
+            // Sampled after the head, so the grace never starts before the upload it saw.
+            let at = bedrock_lib::monotonic_now();
+            match head {
                 Ok(Some(version)) => match version.id {
                     Some(version) => {
                         tracing::info!(%hash, %version, "artifact released");
-                        let release = Release { version, at: now };
+                        let release = Release { version, at };
                         self.state.lock().unwrap().releases.insert(hash, release);
                     }
                     None => {
@@ -169,8 +172,11 @@ impl Collector {
                     }
                 },
                 Ok(None) => {}
-                // The orphan sweep takes it later.
-                Err(error) => tracing::warn!(%hash, %error, "released artifact unreadable"),
+                // Counted as retained again, so the next pass sees the release anew and retries.
+                Err(error) => {
+                    tracing::warn!(%hash, %error, "released artifact unreadable");
+                    self.state.lock().unwrap().retained.insert(hash);
+                }
             }
         }
         let due: Vec<(Hash, String)> = self

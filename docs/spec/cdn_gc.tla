@@ -77,6 +77,10 @@ TypeOK == /\ phase \in [Deploys -> {"none", "uploaded", "retained", "failed", "r
           /\ seen \subseteq Deploys /\ memo \in 0..MaxVersion /\ pending \subseteq Deploys
 \* S3 keeps the artifact while a ref key retains it or a publish has uploaded it and not yet written its ref key.
 Kept == (\E d \in Deploys : phase[d] \in {"uploaded", "retained"}) => versions # {}
-\* Reachability (scripts/tlc.sh expects it violated): the GC does reclaim a released artifact.
-Reclaims == ~(versions = {} /\ next > 1)
+\* Reachability (scripts/tlc.sh expects each violated). Reclaims: the GC reclaims an artifact a deployment released, with
+\* no publish that failed, so the orphan sweep cannot be what reclaimed it. Sweeps: it reclaims an orphan nothing ever
+\* retained.
+Reclaims == ~(versions = {} /\ (\E d \in Deploys : phase[d] = "released")
+                            /\ \A e \in Deploys : phase[e] # "failed")
+Sweeps == ~(versions = {} /\ next > 1 /\ \A d \in Deploys : phase[d] \in {"none", "failed"})
 =============================================================================

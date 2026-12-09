@@ -144,6 +144,15 @@ impl Usage {
         *last = (*last).max(at);
     }
 
+    /// Whether this node used `hash` after `at`.
+    fn since(&self, hash: &Hash, at: Instant) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .get(hash)
+            .is_some_and(|last| *last > at)
+    }
+
     /// How long ago this node last used `hash`, or `None` when it has no record.
     pub fn age(&self, hash: &Hash) -> Option<Duration> {
         let at = *self.0.lock().unwrap().get(hash)?;
@@ -317,14 +326,22 @@ pub struct Prewarm {
 pub struct PrewarmState {
     /// The ref keys (physical) retaining each artifact of this node's ranges on the last pass.
     refs: BTreeMap<Hash, BTreeSet<Vec<u8>>>,
-    /// When the other holders were last asked, and the candidates every asked holder found idle then.
-    asked: Option<(Instant, BTreeSet<Hash>)>,
+    /// When the other holders were last asked, and the candidates every asked holder found idle then, each with the
+    /// holders asked.
+    asked: Option<(Instant, BTreeMap<Hash, Vec<String>>)>,
+    /// Artifacts evicted under storage pressure, and when: they stay out until a use after that.
+    pressed: BTreeMap<Hash, Instant>,
+}
+
+fn holder_ids(sources: &Sources) -> Vec<String> {
+    sources.holders.iter().map(|m| m.node_id.clone()).collect()
 }
 
 impl Prewarm {
     /// The artifacts of `desired` no owner of their range used within the window (#92 / B-44). Those this node has no
     /// recent use of are candidates; every other holder that can be asked must agree, at most every [`ASK_EVERY`] (in
-    /// between, the last answer stands). A holder that cannot answer keeps its candidates in use.
+    /// between, the last answer stands for candidates whose holders are unchanged). A holder that cannot answer keeps its
+    /// candidates in use.
     async fn idle(&self, desired: &BTreeMap<Hash, Sources>) -> BTreeSet<Hash> {
         let usage = &self.transfer.usage;
         let candidates: BTreeSet<Hash> = desired
@@ -337,7 +354,13 @@ impl Prewarm {
         if let Some((at, agreed)) = asked
             && now.saturating_duration_since(at) < ASK_EVERY.min(self.window / 4)
         {
-            return candidates.intersection(&agreed).copied().collect();
+            return candidates
+                .into_iter()
+                .filter(|hash| {
+                    let sources = &desired[hash];
+                    !sources.unresolved && agreed.get(hash) == Some(&holder_ids(sources))
+                })
+                .collect();
         }
         let mut asks: BTreeMap<&str, (&Member, Vec<Hash>)> = BTreeMap::new();
         let mut agreed = BTreeSet::new();
@@ -374,7 +397,13 @@ impl Prewarm {
                 }
             }
         }
-        self.state.lock().unwrap().asked = Some((now, agreed.clone()));
+        // A read here while the holders were asked keeps it in use.
+        agreed.retain(|hash| usage.age(hash).is_none_or(|age| age >= self.window));
+        let asked = agreed
+            .iter()
+            .map(|hash| (*hash, holder_ids(&desired[hash])))
+            .collect();
+        self.state.lock().unwrap().asked = Some((now, asked));
         agreed
     }
 
@@ -484,8 +513,28 @@ impl Reconcile for Prewarm {
         }
         usage.keep(|sha256| desired.contains_key(sha256));
         let mut idle = self.idle(&desired).await;
-        let pressed = self.pressed(desired.keys().filter(|h| !idle.contains(h)).copied());
+        // A pressure eviction holds until a read or a new ref key after it, or until nothing retains the artifact.
+        let earlier: BTreeSet<Hash> = {
+            let mut state = self.state.lock().unwrap();
+            state
+                .pressed
+                .retain(|sha256, at| desired.contains_key(sha256) && !usage.since(sha256, *at));
+            state.pressed.keys().copied().collect()
+        };
+        let pressed = self.pressed(
+            desired
+                .keys()
+                .filter(|h| !idle.contains(h) && !earlier.contains(h))
+                .copied(),
+        );
+        let now = bedrock_lib::monotonic_now();
+        self.state
+            .lock()
+            .unwrap()
+            .pressed
+            .extend(pressed.iter().map(|sha256| (*sha256, now)));
         idle.extend(pressed);
+        idle.extend(earlier);
         *self.idle.lock().unwrap() = idle
             .iter()
             .map(|sha256| (*sha256, desired[sha256].refs.clone()))

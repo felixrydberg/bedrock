@@ -35,7 +35,7 @@ use bedrock_sim::harness;
 use hyper::body::Bytes;
 use madsim::runtime::Handle;
 use madsim::task::NodeId;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 
 const API: &str = "10.0.7.1";
 const S3: &str = "http://10.0.7.99:9000";
@@ -154,16 +154,29 @@ struct Check {
 }
 
 impl Check {
-    /// The holders with a verified copy of `sha256`; a held-only ask reads no S3.
+    /// The holders with a verified copy of `sha256`; a held-only ask reads no S3. Only a poll every holder answered
+    /// counts: one that fails is retried, so an unreachable holder never counts as having evicted.
     async fn holders(&self, sha256: &Hash) -> usize {
-        let mut held = 0;
-        for ip in HOLDERS {
-            if let Ok(Some(bytes)) = self.asker.held(&peer(ip), sha256, false).await {
-                assert_eq!(Hash::of(&bytes), *sha256);
-                held += 1;
-            }
-        }
-        held
+        harness::until_some(
+            "every holder answers",
+            Duration::from_secs(60),
+            Duration::from_millis(200),
+            || async {
+                let mut held = 0;
+                for ip in HOLDERS {
+                    match self.asker.held(&peer(ip), sha256, false).await {
+                        Ok(Some(bytes)) => {
+                            assert_eq!(Hash::of(&bytes), *sha256);
+                            held += 1;
+                        }
+                        Ok(None) => {}
+                        Err(_) => return None,
+                    }
+                }
+                Some(held)
+            },
+        )
+        .await
     }
 
     async fn held_by(&self, sha256: &Hash, want: usize, what: &str) {
@@ -178,12 +191,11 @@ impl Check {
         self.note(what);
     }
 
-    async fn versions_become(&self, sha256: &Hash, want: usize, within: Duration, what: &str) {
-        let deadline = bedrock_lib::monotonic_now() + within;
+    async fn versions_become(&self, sha256: &Hash, want: usize, deadline: Instant, what: &str) {
         while self.s3.versions(sha256) != want {
             assert!(
                 bedrock_lib::monotonic_now() < deadline,
-                "{what} within {within:?}"
+                "{what} by its deadline"
             );
             sleep(Duration::from_millis(500)).await;
         }
@@ -274,7 +286,7 @@ async fn check(relays: Vec<NodeId>) -> Vec<String> {
         let at = bedrock_lib::monotonic_now();
         check.held_by(&released.1, 0, "released evicted").await;
         check
-            .versions_become(&released.1, 0, RECLAIMED, "released reclaimed")
+            .versions_become(&released.1, 0, at + RECLAIMED, "released reclaimed")
             .await;
         assert!(at.elapsed() >= GRACE, "released reclaimed before its grace");
 
@@ -284,18 +296,25 @@ async fn check(relays: Vec<NodeId>) -> Vec<String> {
         reference(&shared.1, "d2", true).await;
         // Released, then a publish that uploads after the release and writes its ref key only once the old version went.
         reference(&raced.1, "d1", false).await;
+        let at = bedrock_lib::monotonic_now();
         check.held_by(&raced.1, 0, "raced evicted").await;
         sleep(2 * gc::PASS).await;
         s3.put(&raced.1, artifact("raced")).await.unwrap();
         assert_eq!(s3.versions(&raced.1), 2);
+        let newer = s3.head(&raced.1).await.unwrap().unwrap().id;
         check
             .versions_become(
                 &raced.1,
                 1,
-                RECLAIMED,
+                at + RECLAIMED,
                 "raced: the released version alone is deleted",
             )
             .await;
+        assert_eq!(
+            s3.head(&raced.1).await.unwrap().unwrap().id,
+            newer,
+            "raced lost the version uploaded after its release"
+        );
         reference(&raced.1, "d2", true).await;
         check.held_by(&raced.1, 2, "raced retained again").await;
         assert_eq!(
@@ -331,7 +350,12 @@ async fn check(relays: Vec<NodeId>) -> Vec<String> {
         .await;
     Handle::current().restart(relays[0]);
     check
-        .versions_become(&outage.1, 0, RECLAIMED * 2, "outage reclaimed")
+        .versions_become(
+            &outage.1,
+            0,
+            bedrock_lib::monotonic_now() + RECLAIMED * 2,
+            "outage reclaimed",
+        )
         .await;
     check.mark("converged after a relay failure");
 
@@ -342,7 +366,12 @@ async fn check(relays: Vec<NodeId>) -> Vec<String> {
         assert_eq!(s3.versions(&orphan.1), 1, "orphan deleted before its grace");
     }
     check
-        .versions_become(&orphan.1, 0, Duration::from_secs(120), "orphan swept")
+        .versions_become(
+            &orphan.1,
+            0,
+            bedrock_lib::monotonic_now() + Duration::from_secs(120),
+            "orphan swept",
+        )
         .await;
     check.mark("orphan swept");
 

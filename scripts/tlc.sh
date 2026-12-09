@@ -216,6 +216,7 @@ cdn_gc unversioned Kept
 cdn_gc no-grace Kept
 cdn_gc stale Kept
 cdn_gc none Reclaims
+cdn_gc none Sweeps
 follows untagged NoFalseGap
 follows ahead HeldBeforeNext
 merge lower GapFreeApply

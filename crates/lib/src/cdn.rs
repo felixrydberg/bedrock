@@ -199,7 +199,15 @@ mod s3 {
                         age,
                     }))
                 }
-                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                // S3 maps missing buckets and keys to the same error: a successful LIST confirms the bucket, as in
+                // `get_checked`.
+                Err(object_store::Error::NotFound { .. }) => {
+                    let path = object_path(hash).into();
+                    match self.store.list(Some(&path)).next().await {
+                        Some(Err(_)) => Err(unavailable(hash, "artifact bucket unavailable")),
+                        _ => Ok(None),
+                    }
+                }
                 Err(_) => Err(unavailable(hash, "artifact head failed")),
             }
         }
@@ -219,8 +227,8 @@ mod s3 {
                 .signed_url_opts(Method::DELETE, &object_path(hash).into(), SIGNED, &options)
                 .await
                 .map_err(|_| unavailable(hash, "signing a version delete failed"))?;
-            match self.http.delete(url).send().await {
-                Ok(reply) if reply.status().is_success() => Ok(()),
+            match tokio::time::timeout(SIGNED, self.http.delete(url).send()).await {
+                Ok(Ok(reply)) if reply.status().is_success() => Ok(()),
                 _ => Err(unavailable(hash, "artifact version delete failed")),
             }
         }

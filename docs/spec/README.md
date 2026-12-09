@@ -132,7 +132,8 @@ release, and upload again, while the designated cell's collector, following the 
 current when it sees none and deletes that version alone after the grace, with its copy proven fresh. `Kept` holds that
 an artifact a ref key retains, or a publish has uploaded and not yet retained, keeps a version in S3. Its bugs upload
 without a new version (`create`), delete every version (`unversioned`), skip the grace (`no-grace`) or the freshness
-proof (`stale`); `Reclaims` is a reachability check that a released artifact is deleted. It passed on 2026-12-09 with
+proof (`stale`). Two reachability checks show the collector does reclaim: `Reclaims` a released artifact, with no failed
+publish so the orphan sweep cannot satisfy it, and `Sweeps` an orphan nothing ever retained. It passed on 2026-12-09 with
 34,891 distinct states in about a second.
 
 On 2026-11-09, `service_isolation` passed 2,640,649 generated states / 182,408 distinct states; its six deliberate

@@ -465,3 +465,73 @@ async fn eviction_takes_the_undesired_and_under_pressure_the_least_recently_used
     ));
     assert!(plan.plan(&hashes[0], None, None).is_none());
 }
+
+/// #92 / B-44: an artifact evicted under storage pressure stays undesired on later passes, so it is not fetched straight
+/// back, until a read after the eviction makes it in use again.
+#[tokio::test]
+async fn a_pressure_eviction_holds_until_the_next_use() {
+    use crate::artifact_storage::Memory;
+    use crate::artifact_transfer::Metrics;
+    use bedrock_lib::admin::Admin;
+    use bedrock_lib::health::{protection, storage::StorageHealth};
+    use bedrock_lib::placement::Owner;
+    use bedrock_lib::transport::Peers;
+
+    let admin = Admin::new();
+    let engine = Arc::new(MemoryEngine::new("cdn"));
+    let cache = Arc::new(Memory::default());
+    let artifacts = Arc::new(Artifacts::new(
+        Arc::new(Memory::default()),
+        cache.clone(),
+        StorageHealth::new(&admin),
+    ));
+    let transfer = Arc::new(Transfer::new(
+        artifacts.clone(),
+        Arc::new(Peers::new(&admin)),
+        &protection::Metrics::new(&admin),
+        &Metrics::new(&admin),
+    ));
+    for i in 0..4u8 {
+        let bytes = bytes::Bytes::from(vec![i; 100]);
+        let hash = Hash::of(&bytes);
+        cache.0.lock().unwrap().insert(hash, bytes);
+        apply(
+            &engine,
+            "deployments",
+            &ref_key(&hash, "d1").unwrap(),
+            Some(b"".as_slice()),
+        );
+    }
+    let prewarm = Prewarm {
+        engine,
+        placement: Box::new(|| {
+            let owner = Owner {
+                node: "a".into(),
+                state: State::Ready,
+            };
+            Ok((BTreeMap::new(), Directory::from([(0, vec![owner])])))
+        }),
+        me: "a".into(),
+        lane: "cell/warm".into(),
+        artifacts,
+        transfer: transfer.clone(),
+        replicas: Gauge::default(),
+        absent: Absent::default(),
+        idle: Absent::default(),
+        window: Duration::from_secs(3600),
+        // 400 bytes cached: high water 270, low water 240, so two go.
+        capacity: 300,
+        report: Box::new(|| ()),
+        state: Default::default(),
+    };
+    let first: BTreeSet<Hash> = prewarm.desired().await.unwrap().into_keys().collect();
+    assert_eq!(first.len(), 2, "pressure evicts down to the low water mark");
+    let second: BTreeSet<Hash> = prewarm.desired().await.unwrap().into_keys().collect();
+    assert_eq!(first, second, "a pressure eviction is not fetched back");
+    let evicted = *prewarm.idle.lock().unwrap().keys().next().unwrap();
+    assert!(!second.contains(&evicted));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    transfer.usage.used(&evicted);
+    let third = prewarm.desired().await.unwrap();
+    assert!(third.contains_key(&evicted), "a read makes it in use again");
+}
