@@ -74,10 +74,6 @@ pub async fn run(config: KvConfig) -> Result<(), ConfigError> {
         return Err(ConfigError("manage_listen requires write_token".into()));
     }
     tracing::info!(node_id = %config.node.node_id, "starting bedrock-kv");
-    // Every role uses the cell value cache; a process-local L1 is optional.
-    for role in &config.roles {
-        tracing::info!(?role, "role enabled");
-    }
     let memory_mb = config.node.budget.memory_mb.unwrap_or(1024);
     let admin = node::start_admin(&config.node).await?;
     let (members, target) = membership::View::new("kv", &config.node.location.cell);

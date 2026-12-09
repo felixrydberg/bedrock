@@ -8,6 +8,7 @@ use prost::Message;
 use super::{Error, bad_alarm_key, invalid};
 
 /// An actor's key prefix, hash and metrics kind.
+#[derive(Clone)]
 pub struct Actor {
     pub(super) hash: u64,
     pub(super) prefix: Vec<u8>,
@@ -59,6 +60,21 @@ impl Actor {
             id,
             kind,
         })
+    }
+
+    /// Parses a range-database key `{hash}{namespace}\0{id}\0...` into its actor and prefix length.
+    pub fn parse_name(key: &[u8], kind: i32) -> Option<(pb::Actor, usize)> {
+        let mut parts = key.get(8..)?.splitn(3, |b| *b == 0);
+        let namespace = std::str::from_utf8(parts.next()?).ok()?;
+        let id = std::str::from_utf8(parts.next()?).ok()?;
+        parts.next()?;
+        let actor = pb::Actor {
+            namespace: namespace.into(),
+            id: id.into(),
+            kind,
+        };
+        let parsed = Actor::new(&actor).ok()?;
+        (parsed.hash.to_be_bytes() == key[..8]).then_some((actor, parsed.name().len()))
     }
 
     fn key(&self, suffix: &[u8]) -> Vec<u8> {

@@ -184,9 +184,12 @@ impl ActorHost {
                         let woken = host.0.wake(&actor).await;
                         if let Ok(woken) = &woken {
                             let cleanup = woken.storage().expect("a newly woken actor has storage");
+                            let (writer_changed, storage_fenced) = cleanup.notifiers();
                             let timer = AlarmTimer(tokio::spawn(alarms(
                                 Arc::downgrade(&host.0),
                                 woken.clone(),
+                                writer_changed,
+                                storage_fenced,
                             )));
                             // Register before publishing: an expired Acquire can stop a hung alarm under the wake lock.
                             assert!(woken.timer.set(timer.0.abort_handle()).is_ok());
@@ -233,7 +236,7 @@ impl ActorHost {
                     actor.clone(),
                     slots,
                     version,
-                    super::storage::now_ms(),
+                    bedrock_lib::wall_ms(),
                 )
                 .await
                 .map_err(|error| {
@@ -339,7 +342,7 @@ impl Inner {
 /// Appends `Release` once no other clone of `storage` is left; a fenced writer has nothing to release.
 async fn release(storage: Storage) {
     if let Some(writer) = storage.into_writer()
-        && let Err(error) = writer.release(super::storage::now_ms()).await
+        && let Err(error) = writer.release(bedrock_lib::wall_ms()).await
     {
         tracing::debug!(%error, "releasing an actor failed");
     }
@@ -399,6 +402,13 @@ async fn watch(
 
 struct AlarmTimer(tokio::task::JoinHandle<()>);
 
+impl AlarmTimer {
+    async fn stop(mut self) {
+        self.0.abort();
+        let _ = (&mut self.0).await;
+    }
+}
+
 impl Drop for AlarmTimer {
     fn drop(&mut self) {
         self.0.abort();
@@ -406,39 +416,91 @@ impl Drop for AlarmTimer {
 }
 
 async fn cleanup(awake: &Awake, storage: Storage, timer: AlarmTimer) {
-    drop(timer);
+    timer.stop().await;
     drop(awake.stop().await);
     // A healthy writer releases even after a local handler failed. A fenced writer refuses.
     release(storage).await;
 }
 
-/// A per-instance timer; the lifecycle watcher survives a handler panic and releases its pending alarm.
-async fn alarms(host: Weak<Inner>, awake: Arc<Awake>) {
-    const POLL: Duration = Duration::from_millis(100);
+/// A per-instance event-driven alarm timer; parks on `Notify` when no alarm is set and wakes at the alarm deadline
+/// (or on any alarm/stop change). Holds only `Notify` handles (never a `Storage` clone) so `release()` can unwrap the
+/// writer immediately on hibernation or deletion.
+async fn alarms(
+    host: Weak<Inner>,
+    awake: Arc<Awake>,
+    writer_changed: Arc<tokio::sync::Notify>,
+    storage_fenced: Arc<tokio::sync::Notify>,
+) {
+    const RETRY: Duration = Duration::from_millis(100);
+    const MAX_SLEEP: Duration = Duration::from_secs(5);
     let mut previous = None;
-    let mut backoff = POLL;
+    let mut backoff = RETRY;
     let mut retry = bedrock_lib::monotonic_now();
     loop {
-        sleep(POLL).await;
         if host.upgrade().is_none() || !awake.serving() {
             return;
         }
         let at = awake.alarm_ms();
         if at != previous {
             previous = at;
-            backoff = POLL;
+            backoff = RETRY;
             retry = bedrock_lib::monotonic_now();
         }
-        let Some(at) = at else { continue };
-        if at > super::storage::now_ms() || bedrock_lib::monotonic_now() < retry {
-            continue;
+        let Some(at) = at else {
+            let stopped = awake.stopped.notified();
+            let changed = writer_changed.notified();
+            let fenced = storage_fenced.notified();
+            tokio::pin!(stopped, changed, fenced);
+            stopped.as_mut().enable();
+            changed.as_mut().enable();
+            fenced.as_mut().enable();
+            if !awake.serving() {
+                return;
+            }
+            if awake.alarm_ms().is_some() {
+                continue;
+            }
+            tokio::select! {
+                biased;
+                () = stopped => return,
+                () = fenced => return,
+                () = changed => continue,
+            }
+        };
+        let now_wall = bedrock_lib::wall_ms();
+        let now_mono = bedrock_lib::monotonic_now();
+        let wait_wall = Duration::from_millis(at.saturating_sub(now_wall));
+        let wait_retry = retry.saturating_duration_since(now_mono);
+        let delay = wait_wall.max(wait_retry);
+        if !delay.is_zero() {
+            let wake_at = now_mono + delay.min(MAX_SLEEP);
+            let stopped = awake.stopped.notified();
+            let changed = writer_changed.notified();
+            let fenced = storage_fenced.notified();
+            tokio::pin!(stopped, changed, fenced);
+            stopped.as_mut().enable();
+            changed.as_mut().enable();
+            fenced.as_mut().enable();
+            if !awake.serving() {
+                return;
+            }
+            if awake.alarm_ms() != Some(at) {
+                continue;
+            }
+            tokio::select! {
+                biased;
+                () = stopped => return,
+                () = fenced => return,
+                () = changed => continue,
+                () = tokio::time::sleep_until(wake_at) => continue,
+            }
         }
         if let Err(error) = awake.alarm(at).await {
             tracing::debug!(%error, "actor alarm attempt failed");
         }
         // Even an Ok handler that forgot its clear must not hot-loop.
         retry = bedrock_lib::monotonic_now() + backoff;
-        backoff = (backoff * 2).min(Duration::from_secs(5));
+        backoff = (backoff * 2).min(MAX_SLEEP);
     }
 }
 
@@ -557,7 +619,7 @@ impl Awake {
                         // Only once the event runs: a caller cancelled while queued at the gate leaves the actor alone.
                         match event {
                             Event::Alarm(at)
-                                if at > super::storage::now_ms() || self.alarm_ms() != Some(at) =>
+                                if at > bedrock_lib::wall_ms() || self.alarm_ms() != Some(at) =>
                             {
                                 Ok(Vec::new())
                             }
@@ -565,8 +627,7 @@ impl Awake {
                                 busy.armed = true;
                                 if let Event::Alarm(at) = &event {
                                     self.lateness.observe(
-                                        super::storage::now_ms().saturating_sub(*at) as f64
-                                            / 1000.0,
+                                        bedrock_lib::wall_ms().saturating_sub(*at) as f64 / 1000.0,
                                     );
                                 }
                                 // Ordinary requests drain across administrative stop, as before S-15.

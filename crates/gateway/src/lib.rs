@@ -37,9 +37,8 @@ use std::time::Duration;
 
 use bedrock_lib::client::{CELL_HEADER, Client, Location, target_of, targeted};
 use bedrock_lib::datasets::capabilities::{AUTH, CDN, COMPUTE, GATEWAY, SERVICES};
-use bedrock_lib::datasets::{CachePolicy, Dataset, Policy, ReplicationPolicy};
 use bedrock_lib::membership;
-use bedrock_lib::node::{self, Budget, ConfigError, NodeConfig};
+use bedrock_lib::node::{self, ConfigError, NodeConfig};
 use bedrock_lib::replication::pb;
 use bedrock_lib::storage::StorageEngine;
 use prometheus_client::encoding::EncodeLabelSet;
@@ -58,23 +57,6 @@ pub const PUBLIC_LIMIT: usize = 4096;
 pub const PUBLIC_LIFETIME: Duration = Duration::from_secs(60);
 /// The namespace a cell Gateway proves fresh: the API keys it checks (decision 15).
 pub const KEYS: &str = "keys";
-/// `auth`, complete in every cell Gateway and never evicted: a revocation must not wait for a TTL (decision 15).
-pub const DATASET: Dataset = Dataset {
-    name: AUTH,
-    defaults: Policy {
-        replication: ReplicationPolicy::FullReplica,
-        cache: CachePolicy {
-            l1_recent_window_seconds: 0,
-            l2_eviction: false,
-            pinned_prefixes: Vec::new(),
-        },
-        budget: Budget {
-            cpus: None,
-            memory_mb: None,
-            disk_mb: None,
-        },
-    },
-};
 const RETRY: Duration = Duration::from_secs(1);
 const WELCOME: Duration = Duration::from_secs(5);
 
@@ -488,7 +470,7 @@ pub async fn tier_of(client: &Client, relays: &[String]) -> Result<u32, Status> 
             let mut frames = client
                 .call_relay(relay, |channel| async move {
                     pb::relay_client::RelayClient::new(channel)
-                        .session(tokio_stream::iter([hello]))
+                        .session(futures_util::stream::once(async move { hello }))
                         .await
                 })
                 .await?;
@@ -524,7 +506,7 @@ fn keys(engine: Arc<dyn StorageEngine>) -> bedrock_lib::relays::client::Target {
 /// The cell Gateway's durable `auth/keys` copy in `data_dir/auth`; an instance too damaged to open starts empty and
 /// quarantined, so the Gateway is neither ready nor fresh until it has caught up again.
 fn auth_engine(node: &NodeConfig) -> Result<Arc<dyn StorageEngine>, ConfigError> {
-    bedrock_lib::datasets::open_engine(&node.data_dir, &DATASET)
+    bedrock_lib::datasets::open_engine(&node.data_dir, AUTH)
         .map_err(|e| ConfigError(format!("opening auth/keys: {e}")))
 }
 

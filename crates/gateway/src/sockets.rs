@@ -259,29 +259,22 @@ impl Sockets {
         let reader = async move {
             while let Some(message) = stream.next().await {
                 match message {
-                    Ok(Message::Text(text)) => {
-                        let frame = pb::SocketFrame {
-                            data: text.as_bytes().to_vec(),
-                            text: true,
+                    Ok(message @ (Message::Text(_) | Message::Binary(_))) => {
+                        let frame = match message {
+                            Message::Text(text) => pb::SocketFrame {
+                                data: text.as_bytes().to_vec(),
+                                text: true,
+                            },
+                            Message::Binary(data) => pb::SocketFrame {
+                                data: data.to_vec(),
+                                text: false,
+                            },
+                            _ => unreachable!(),
                         };
-                        if !self.reserve(id, frame.data.len()) {
-                            break;
-                        }
                         let bytes = frame.data.len();
-                        if inputs.try_send(frame).is_err() {
-                            self.consumed(id, bytes);
+                        if !self.reserve(id, bytes) {
                             break;
                         }
-                    }
-                    Ok(Message::Binary(data)) => {
-                        let frame = pb::SocketFrame {
-                            data: data.to_vec(),
-                            text: false,
-                        };
-                        if !self.reserve(id, frame.data.len()) {
-                            break;
-                        }
-                        let bytes = frame.data.len();
                         if inputs.try_send(frame).is_err() {
                             self.consumed(id, bytes);
                             break;

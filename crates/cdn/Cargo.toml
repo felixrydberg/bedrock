@@ -10,7 +10,6 @@ bedrock-lib.workspace = true
 bytes = "1"
 prometheus-client.workspace = true
 serde.workspace = true
-sha2.workspace = true
 tokio.workspace = true
 tokio-stream = "0.1"
 tonic.workspace = true
@@ -20,7 +19,6 @@ tracing.workspace = true
 [target.'cfg(not(madsim))'.dependencies]
 # The version `bedrock-volume` already builds.
 foyer = "0.22.6"
-object_store.workspace = true
 
 [features]
 # The in-memory `artifact_storage::Memory` for tests outside this crate; production builds leave it out.
@@ -30,6 +28,9 @@ test-support = []
 figment = { workspace = true, features = ["test"] }
 tempfile.workspace = true
 tokio-stream = { version = "0.1", features = ["net"] }
+
+[target.'cfg(not(madsim))'.dev-dependencies]
+object_store.workspace = true
 
 [lints]
 workspace = true

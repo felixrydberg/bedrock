@@ -5,6 +5,7 @@ use bedrock_lib::health::protection::Metrics;
 use bedrock_lib::placement::{Owner, State};
 use bedrock_lib::storage::StorageResult;
 use bedrock_lib::storage::memory::MemoryEngine;
+use prost::Message;
 
 use super::db::Memory;
 use super::*;
@@ -1477,13 +1478,13 @@ mod slate {
     use std::pin::Pin;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use futures_util::Stream;
     use object_store::memory::InMemory;
     use object_store::path::Path;
     use object_store::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
         PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
     };
-    use tokio_stream::Stream;
 
     use bedrock_lib::storage::namespace::Changes;
 

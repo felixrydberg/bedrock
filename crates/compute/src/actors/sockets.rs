@@ -1,7 +1,7 @@
 //! S-15: recoverable references and event-scoped outputs; transport/attachments remain at the Gateway.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bedrock_lib::admin::Admin;
@@ -369,7 +369,7 @@ impl<'a> Context<'a> {
                                 && s.attachment.len() <= max_attachment
                                 && (!presence_only || s.attachment.is_empty()) =>
                         {
-                            let mut bytes = retained.lock().unwrap();
+                            let mut bytes = retained.lock().unwrap_or_else(PoisonError::into_inner);
                             if s.attachment.len() <= websockets::SNAPSHOT_BYTES - *bytes {
                                 *bytes += s.attachment.len();
                                 (pb::SocketOutcome::Accepted, s.attachment)

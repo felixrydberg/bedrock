@@ -12,9 +12,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bedrock_cdn::artifact_storage::{Artifacts, Hash, Memory, Origin};
 use bedrock_cdn::artifact_transfer::{ArtifactTransferServer, Transfer};
-use bedrock_cdn::paths::ref_key;
 use bedrock_cdn::retention::Prewarm;
 use bedrock_lib::admin::Admin;
+use bedrock_lib::cdn::ref_key;
 use bedrock_lib::health::Health;
 use bedrock_lib::health::protection;
 use bedrock_lib::health::storage::StorageHealth;
@@ -109,17 +109,17 @@ fn holder(me: &str, owners: &[(&str, String)], origin: Arc<Counted>) -> Holder {
     );
     engine.write(batch).unwrap();
     let (members, directory) = view(owners);
-    let prewarm = Prewarm {
-        engine: engine as Arc<dyn StorageEngine>,
-        placement: Box::new(move || Ok((members.clone(), directory.clone()))),
-        me: me.into(),
-        lane: "cell-a/warm".into(),
+    let prewarm = Prewarm::new(
+        engine as Arc<dyn StorageEngine>,
+        Box::new(move || Ok((members.clone(), directory.clone()))),
+        me.into(),
+        "cell-a/warm".into(),
         artifacts,
-        transfer: transfer.clone(),
-        replicas: Default::default(),
-        absent: Default::default(),
-        report: Box::new(|| ()),
-    };
+        transfer.clone(),
+        Default::default(),
+        Default::default(),
+        Box::new(|| ()),
+    );
     let config = reconciliation::Config {
         burst: 100,
         refill: Duration::from_millis(1),

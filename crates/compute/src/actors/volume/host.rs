@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use bedrock_lib::actors::SLOTS;
 use bedrock_lib::transport::Peers;
@@ -7,6 +8,9 @@ use bedrock_lib::volume as pb;
 use tokio::time::{Instant, sleep};
 
 use super::slot::{ENDED_PER_BEAT, FENCE, HEARTBEAT, Slot, call, gather};
+
+/// Longer than Volume's 5 s `LEASE`: an unreachable node with no users left has already expired every claim of ours.
+const DEAD_NODE: Duration = Duration::from_secs(6);
 
 /// A Compute host's heartbeats: one per [`HEARTBEAT`] to every volume node holding a slot of an actor it holds.
 pub struct Host {
@@ -20,8 +24,10 @@ pub(super) struct Node {
     pub(super) users: usize,
     /// When the newest acknowledged heartbeat was sent.
     pub(super) acked: Option<Instant>,
+    /// When this node entry was added, used to bound eviction when it has never answered a heartbeat.
+    since: Instant,
     /// Claims this host stopped running, sent with each heartbeat until one is acknowledged. The node stays in the
-    /// heartbeat set while any are left.
+    /// heartbeat set while any are left, until the node is unreachable past [`DEAD_NODE`].
     pub(super) ended: Vec<pb::Ended>,
 }
 
@@ -49,7 +55,14 @@ impl Host {
             loop {
                 sleep(HEARTBEAT).await;
                 let Some(host) = weak.upgrade() else { break };
-                let slots: Vec<Slot> = host.lock().values().map(|n| n.slot.clone()).collect();
+                let now = bedrock_lib::monotonic_now();
+                let slots: Vec<Slot> = {
+                    let mut nodes = host.lock();
+                    nodes.retain(|_, n| {
+                        n.users > 0 || now.duration_since(n.acked.unwrap_or(n.since)) < DEAD_NODE
+                    });
+                    nodes.values().map(|n| n.slot.clone()).collect()
+                };
                 for slot in slots {
                     let host = host.clone();
                     tokio::spawn(async move { host.beat(slot).await });
@@ -108,6 +121,7 @@ impl Host {
             slot: slot.clone(),
             users: 0,
             acked: None,
+            since: bedrock_lib::monotonic_now(),
             ended: Vec::new(),
         })
     }

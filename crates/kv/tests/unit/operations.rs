@@ -26,12 +26,18 @@ fn cloudflare_key_metadata_and_expiration_limits_are_validated_before_routing() 
 
 #[tokio::test]
 async fn multipart_keeps_binary_value_and_json_metadata_and_rejects_duplicate_fields() {
-    let headers = HeaderMap::from_iter([(
-        header::CONTENT_TYPE,
-        "multipart/form-data; boundary=bedrock".parse().unwrap(),
-    )]);
+    let req = |content_type: &str, body: Bytes| {
+        let mut request = Request::builder()
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap();
+        // Mirrors `.layer(DefaultBodyLimit::max(kv::MAX_REQUEST))` on `routes()`.
+        DefaultBodyLimit::max(kv::MAX_REQUEST).apply(&mut request);
+        request
+    };
+    let ct = "multipart/form-data; boundary=bedrock";
     let body = Bytes::from_static(b"--bedrock\r\nContent-Disposition: form-data; name=\"value\"\r\n\r\n\x00\xff\r\n--bedrock\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{\"n\":1}\r\n--bedrock--\r\n");
-    let (value, metadata) = value_and_metadata(&headers, body).await.unwrap();
+    let (value, metadata) = value_and_metadata(req(ct, body)).await.unwrap();
     assert_eq!(value, [0, 255]);
     assert_eq!(metadata.as_deref(), Some("{\"n\":1}"));
     for media in [
@@ -39,12 +45,10 @@ async fn multipart_keeps_binary_value_and_json_metadata_and_rejects_duplicate_fi
         "MULTIPART/FORM-DATA",
         "multipart/form-data-extra",
     ] {
-        let headers = HeaderMap::from_iter([(
-            header::CONTENT_TYPE,
-            format!("{media}; boundary=bedrock").parse().unwrap(),
-        )]);
         let body = Bytes::from_static(b"--bedrock\r\nContent-Disposition: form-data; name=\"value\"\r\n\r\nbinary\r\n--bedrock--\r\n");
-        let parsed = value_and_metadata(&headers, body.clone()).await.unwrap();
+        let parsed = value_and_metadata(req(&format!("{media}; boundary=bedrock"), body.clone()))
+            .await
+            .unwrap();
         assert_eq!(
             parsed.0,
             if media.ends_with("extra") {
@@ -54,12 +58,12 @@ async fn multipart_keeps_binary_value_and_json_metadata_and_rejects_duplicate_fi
             }
         );
     }
-    // The reconstructed multipart request must keep the REST body's 100 MiB limit, not axum's 2 MiB default.
+    // Multipart extraction must honor the 100 MiB body limit, not axum's 2 MiB default.
     let mut large = b"--bedrock\r\nContent-Disposition: form-data; name=\"value\"\r\n\r\n".to_vec();
     large.extend(vec![0xff; (2 << 20) + 1]);
     large.extend_from_slice(b"\r\n--bedrock--\r\n");
     assert_eq!(
-        value_and_metadata(&headers, Bytes::from(large))
+        value_and_metadata(req(ct, Bytes::from(large)))
             .await
             .unwrap()
             .0
@@ -68,7 +72,7 @@ async fn multipart_keeps_binary_value_and_json_metadata_and_rejects_duplicate_fi
     );
     let duplicate = Bytes::from_static(b"--bedrock\r\nContent-Disposition: form-data; name=\"value\"\r\n\r\na\r\n--bedrock\r\nContent-Disposition: form-data; name=\"value\"\r\n\r\nb\r\n--bedrock--\r\n");
     assert_eq!(
-        value_and_metadata(&headers, duplicate)
+        value_and_metadata(req(ct, duplicate))
             .await
             .unwrap_err()
             .code(),

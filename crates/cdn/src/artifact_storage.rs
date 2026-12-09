@@ -10,14 +10,12 @@
 //! Foyer, the filesystem cache and native S3 I/O ([`S3`]) are compiled out of simulation builds, like RocksDB; simulation supplies its own
 //! [`Origin`] and [`CacheStorage`].
 
-use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use bedrock_lib::health::storage::{State, StorageHealth};
 use bedrock_lib::storage::{ErrorContext, StorageError, StorageResult};
 use bytes::Bytes;
-use tokio_stream::{Stream, StreamExt};
 
 #[cfg(not(madsim))]
 #[allow(clippy::disallowed_methods)] // adapter code: the inventory's files on disk
@@ -34,32 +32,13 @@ pub use self::filesystem::Filesystem;
 use bedrock_lib::cdn::error_context;
 pub use bedrock_lib::cdn::{Hash, Origin};
 
-/// An artifact's bytes as a stream of chunks.
-pub type Body = Pin<Box<dyn Stream<Item = StorageResult<Bytes>> + Send>>;
-
-/// A body of one chunk.
-pub fn body(bytes: Bytes) -> Body {
-    Box::pin(tokio_stream::once(Ok(bytes)))
-}
-
-/// Reads a whole body.
-// ponytail: whole artifacts are buffered, because a hash is only known at the end and S3's checked reads and Foyer hold
-// whole values. That bounds artifacts by memory (and Foyer's block size); verify per chunk with a manifest if they grow.
-pub async fn collect(mut body: Body) -> StorageResult<Bytes> {
-    let mut all = Vec::new();
-    while let Some(chunk) = body.next().await {
-        all.extend_from_slice(&chunk?);
-    }
-    Ok(all.into())
-}
-
 /// A local artifact cache, independent of KV's `StorageEngine` (`cdn.md` Core Principle 7). It may drop artifacts at
 /// any time; S3 still has them. It stores what it is given: [`Artifacts`] verifies hashes on both sides.
 #[async_trait]
 pub trait CacheStorage: Send + Sync {
-    async fn put(&self, hash: &Hash, body: Body) -> StorageResult<()>;
+    async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()>;
     /// The artifact, or `Ok(None)` when it is not cached.
-    async fn get(&self, hash: &Hash) -> StorageResult<Option<Body>>;
+    async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>>;
     async fn contains(&self, hash: &Hash) -> StorageResult<bool>;
     /// Removes the artifact; removing an absent one succeeds.
     async fn delete(&self, hash: &Hash) -> StorageResult<()>;
@@ -104,11 +83,10 @@ impl Artifacts {
         }
     }
 
-    /// Stores `body` in the origin under its SHA-256, which it returns. Uploading an artifact that exists succeeds.
-    pub async fn upload(&self, body: Body) -> StorageResult<Hash> {
-        let body = collect(body).await?;
-        let hash = Hash::of(&body);
-        self.origin.put(&hash, body).await?;
+    /// Stores `bytes` in the origin under its SHA-256, which it returns. Uploading an artifact that exists succeeds.
+    pub async fn upload(&self, bytes: Bytes) -> StorageResult<Hash> {
+        let hash = Hash::of(&bytes);
+        self.origin.put(&hash, bytes).await?;
         Ok(hash)
     }
 
@@ -128,11 +106,11 @@ impl Artifacts {
     }
 
     /// The verified artifact, or `Ok(None)` when the origin has no artifact by that hash.
-    pub async fn fetch(&self, hash: &Hash) -> StorageResult<Option<Body>> {
+    pub async fn fetch(&self, hash: &Hash) -> StorageResult<Option<Bytes>> {
         if let Some(bytes) = self.cached(hash).await {
-            return Ok(Some(body(bytes)));
+            return Ok(Some(bytes));
         }
-        Ok(self.fetch_origin(hash).await?.map(body))
+        self.fetch_origin(hash).await
     }
 
     /// The verified artifact from the origin, which then fills the cache.
@@ -157,7 +135,7 @@ impl Artifacts {
     pub(crate) async fn fill(&self, hash: &Hash, bytes: Bytes) {
         // Rechecked: other fetches may have quarantined the cache meanwhile.
         if self.healthy()
-            && let Err(error) = self.cache.put(hash, body(bytes)).await
+            && let Err(error) = self.cache.put(hash, bytes).await
         {
             self.health.report_contained(DATASET, LAYER, &error);
         }
@@ -166,8 +144,8 @@ impl Artifacts {
     /// Whether the cache is in service; a quarantined one is bypassed.
     fn healthy(&self) -> bool {
         self.health
-            .get(DATASET, LAYER)
-            .is_none_or(|report| report.state == State::Healthy)
+            .state(DATASET, LAYER)
+            .is_none_or(|state| state == State::Healthy)
     }
 
     /// Which of `hashes` this node holds verified (#93 / B-45): listed in the inventory and matching its SHA-256 when
@@ -203,21 +181,18 @@ impl Artifacts {
         }
         let (error, failed) = match self.cache.get(hash).await {
             Ok(None) => return Ok(None),
-            Ok(Some(body)) => match collect(body).await {
-                Ok(bytes) if Hash::of(&bytes) == *hash => {
-                    self.health.verified(DATASET, LAYER);
-                    return Ok(Some(bytes));
-                }
-                Ok(_) => (
-                    StorageError::Corruption(error_context(
-                        "cache",
-                        hash,
-                        "cached artifact failed SHA-256 verification",
-                    )),
-                    false,
-                ),
-                Err(error) => (error, true),
-            },
+            Ok(Some(bytes)) if Hash::of(&bytes) == *hash => {
+                self.health.verified(DATASET, LAYER);
+                return Ok(Some(bytes));
+            }
+            Ok(Some(_)) => (
+                StorageError::Corruption(error_context(
+                    "cache",
+                    hash,
+                    "cached artifact failed SHA-256 verification",
+                )),
+                false,
+            ),
             Err(error) => (error, true),
         };
         tracing::warn!(%hash, %error, "evicting a damaged cached artifact");

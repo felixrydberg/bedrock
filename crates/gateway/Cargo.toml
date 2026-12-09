@@ -11,17 +11,20 @@ futures-util.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+lru.workspace = true
 tokio-tungstenite.workspace = true
 prometheus-client.workspace = true
 serde.workspace = true
 tokio.workspace = true
-tokio-stream = "0.1"
 tonic.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 bedrock-lib = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(not(madsim))'.dev-dependencies]
+tokio-stream = { version = "0.1", features = ["net"] }
 
 [lints]
 workspace = true

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use bedrock_gateway::actors::{Lru, Router};
+use bedrock_gateway::actors::Router;
 use bedrock_gateway::{Gateway, Role};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::{Client, Location, targeted};
@@ -12,24 +12,6 @@ use bedrock_lib::transport::Peers;
 use bedrock_lib::volume::InvokeRequest;
 use bedrock_lib::volume::actors_server::Actors;
 use tonic::{Code, Request};
-
-#[test]
-fn the_location_cache_evicts_the_least_recently_used_actor() {
-    let mut cache = Lru::new(2);
-    cache.insert("a", 1);
-    cache.insert("b", 2);
-    assert_eq!(cache.get(&"a"), Some(1));
-    cache.insert("c", 3);
-    assert_eq!(cache.get(&"b"), None, "b was used least recently");
-    assert_eq!((cache.get(&"a"), cache.get(&"c")), (Some(1), Some(3)));
-    cache.insert("a", 4);
-    assert_eq!((cache.len(), cache.get(&"a")), (2, Some(4)));
-    cache.remove(&"a");
-    assert_eq!(cache.get(&"a"), None);
-    let mut none = Lru::new(0);
-    none.insert("a", 1);
-    assert!(none.is_empty());
-}
 
 fn gateway(admin: &Arc<Admin>, limit: usize) -> Gateway {
     // No relays: nothing in these tests may reach a host.

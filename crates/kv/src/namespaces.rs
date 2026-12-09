@@ -17,7 +17,6 @@
 //!   same paths, bodies, envelope and namespace object, so its clients work against a `bedrock-kv` host. Its additions
 //!   are each answer's directory `revision`, `?min_revision=` on reads and lists, and quota fields on create.
 
-pub(crate) use bedrock_lib::wall_ms;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -140,7 +139,7 @@ pub fn admit_open(record: &Record) -> Result<(), Rejected> {
 
 /// Directory propagation grace before actor deletion. Volume's tombstone then fences every old holder before the
 /// directory record is removed; its separate grace governs physical reclamation of range-database keys.
-pub const PURGE_GRACE: Duration = Duration::from_secs(20 * 60);
+pub use bedrock_lib::kv::PURGE_GRACE;
 
 /// Whether `record`'s storage may be purged at wall-clock `now_ms`. A deletion with no recorded time never is: deleting
 /// it again records one.
@@ -431,7 +430,7 @@ impl Directory {
                         permissions: request.permissions.clone(),
                         cache_ttl_seconds: CACHE_TTL_SECONDS,
                         state: Lifecycle::Active as i32,
-                        created_at: wall_ms(),
+                        created_at: bedrock_lib::wall_ms(),
                         deleting_at: 0,
                         purge_grant_hash: String::new(),
                     })
@@ -490,7 +489,7 @@ impl Directory {
                 return Ok((record, revision));
             }
             record.set_state(Lifecycle::Deleting);
-            record.deleting_at = wall_ms();
+            record.deleting_at = bedrock_lib::wall_ms();
             // Keyed by the revision planned from, so a retained result of an earlier delete, such as an older binary's
             // `delete:{id}` that recorded no time, never stands in for this write.
             match self
@@ -523,7 +522,7 @@ impl Directory {
             let mut record = record
                 .filter(|r| r.tenant == tenant)
                 .ok_or(Error::NotFound)?;
-            if !purgeable(&record, wall_ms()) {
+            if !purgeable(&record, bedrock_lib::wall_ms()) {
                 return Err(Error::Invalid(
                     "only a namespace deleted at least PURGE_GRACE ago can be purged".into(),
                 ));
@@ -773,16 +772,27 @@ fn namespace(record: &Record, revision: u64) -> Value {
 }
 
 /// Cloudflare's response envelope. ponytail: every error has code 10000; distinct codes when a client needs them.
+pub(crate) fn ok_envelope(result: Value, result_info: Option<Value>) -> Response {
+    let mut body = json!({ "success": true, "errors": [], "messages": [], "result": result });
+    if let Some(info) = result_info {
+        body["result_info"] = info;
+    }
+    Json(body).into_response()
+}
+
+pub(crate) fn err_envelope(status: StatusCode, message: impl AsRef<str>) -> Response {
+    let body = json!({
+        "success": false,
+        "errors": [{ "code": 10000, "message": message.as_ref() }],
+        "messages": [],
+        "result": null,
+    });
+    (status, Json(body)).into_response()
+}
+
 fn reply(result: Result<Value, Error>, result_info: Option<Value>) -> Response {
     match result {
-        Ok(result) => {
-            let mut body =
-                json!({ "success": true, "errors": [], "messages": [], "result": result });
-            if let Some(info) = result_info {
-                body["result_info"] = info;
-            }
-            Json(body).into_response()
-        }
+        Ok(result) => ok_envelope(result, result_info),
         Err(error) => {
             let status = match error {
                 Error::NotFound => StatusCode::NOT_FOUND,
@@ -791,13 +801,7 @@ fn reply(result: Result<Value, Error>, result_info: Option<Value>) -> Response {
                 Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
                 Error::Corrupt(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
-            let body = json!({
-                "success": false,
-                "errors": [{ "code": 10000, "message": error.to_string() }],
-                "messages": [],
-                "result": null,
-            });
-            (status, Json(body)).into_response()
+            err_envelope(status, error.to_string())
         }
     }
 }

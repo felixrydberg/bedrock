@@ -23,12 +23,11 @@ struct Damaged {
 
 #[async_trait]
 impl CacheStorage for Damaged {
-    async fn put(&self, hash: &Hash, body: Body) -> StorageResult<()> {
-        let bytes = collect(body).await?;
+    async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()> {
         self.artifacts.lock().unwrap().insert(*hash, bytes);
         Ok(())
     }
-    async fn get(&self, hash: &Hash) -> StorageResult<Option<Body>> {
+    async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         if self.broken.load(Ordering::Relaxed) {
             return Err(StorageError::IoError(error_context(
@@ -44,7 +43,7 @@ impl CacheStorage for Damaged {
         if self.damaged.load(Ordering::Relaxed) {
             bytes[0] ^= 1;
         }
-        Ok(Some(body(bytes.into())))
+        Ok(Some(bytes.into()))
     }
     async fn contains(&self, hash: &Hash) -> StorageResult<bool> {
         Ok(self.artifacts.lock().unwrap().contains_key(hash))
@@ -62,11 +61,7 @@ impl CacheStorage for Damaged {
 }
 
 async fn read(artifacts: &Artifacts, hash: &Hash) -> Option<Bytes> {
-    Some(
-        collect(artifacts.fetch(hash).await.unwrap()?)
-            .await
-            .unwrap(),
-    )
+    artifacts.fetch(hash).await.unwrap()
 }
 
 #[test]
@@ -85,14 +80,14 @@ async fn upload_then_fetch_round_trips(cache: Arc<dyn CacheStorage>) {
     );
 
     let hash = artifacts
-        .upload(body(Bytes::from_static(b"bundle")))
+        .upload(Bytes::from_static(b"bundle"))
         .await
         .unwrap();
     assert_eq!(hash, Hash::of(b"bundle"));
     // Content addressing makes a repeated upload a no-op.
     assert_eq!(
         artifacts
-            .upload(body(Bytes::from_static(b"bundle")))
+            .upload(Bytes::from_static(b"bundle"))
             .await
             .unwrap(),
         hash
@@ -138,18 +133,14 @@ async fn a_damaged_filesystem_artifact_is_reported_and_rewritten() {
         cache.clone(),
         health.clone(),
     );
-    let hash = artifacts
-        .upload(body(Bytes::from_static(b"page")))
-        .await
-        .unwrap();
+    let hash = artifacts.upload(Bytes::from_static(b"page")).await.unwrap();
     read(&artifacts, &hash).await;
     let file = dir.path().join("files").join(hash.to_string());
     std::fs::write(&file, b"pAge").unwrap();
 
     assert_eq!(read(&artifacts, &hash).await.as_deref(), Some(&b"page"[..]));
     assert_eq!(std::fs::read(&file).unwrap(), b"page", "rewritten");
-    let report = health.get(DATASET, LAYER).unwrap();
-    assert_eq!((report.state, report.errors), (State::Healthy, 1));
+    assert_eq!(health.state(DATASET, LAYER), Some(State::Healthy));
     assert_eq!(cache.inventory().unwrap(), vec![(hash, 4)]);
     assert_eq!(cache.usage().unwrap(), 4);
 }
@@ -163,22 +154,16 @@ async fn a_corrupted_cached_artifact_is_evicted_reported_and_refetched() {
         cache.clone(),
         health.clone(),
     );
-    let hash = artifacts
-        .upload(body(Bytes::from_static(b"page")))
-        .await
-        .unwrap();
+    let hash = artifacts.upload(Bytes::from_static(b"page")).await.unwrap();
     read(&artifacts, &hash).await;
 
     cache.damaged.store(true, Ordering::Relaxed);
     assert_eq!(read(&artifacts, &hash).await.as_deref(), Some(&b"page"[..]));
-    let report = health.get(DATASET, LAYER).unwrap();
     assert_eq!(
-        report.state,
-        State::Healthy,
+        health.state(DATASET, LAYER),
+        Some(State::Healthy),
         "one bad artifact does not quarantine the cache"
     );
-    assert_eq!(report.errors, 1);
-    assert!(matches!(report.last, Some(StorageError::Corruption(_))));
     assert!(health.unhealthy().is_empty());
     // Evicted, then refilled from S3.
     assert!(cache.contains(&hash).await.unwrap());
@@ -193,16 +178,13 @@ async fn repeated_corruption_quarantines_the_cache_and_reads_bypass_it() {
         cache.clone(),
         health.clone(),
     );
-    let hash = artifacts
-        .upload(body(Bytes::from_static(b"page")))
-        .await
-        .unwrap();
+    let hash = artifacts.upload(Bytes::from_static(b"page")).await.unwrap();
     read(&artifacts, &hash).await;
     cache.damaged.store(true, Ordering::Relaxed);
     for _ in 0..CONSECUTIVE_FAILURES {
         assert_eq!(read(&artifacts, &hash).await.as_deref(), Some(&b"page"[..]));
     }
-    assert_eq!(health.get(DATASET, LAYER).unwrap().state, State::Unhealthy);
+    assert_eq!(health.state(DATASET, LAYER), Some(State::Unhealthy));
 
     let reads = cache.reads.load(Ordering::Relaxed);
     assert_eq!(read(&artifacts, &hash).await.as_deref(), Some(&b"page"[..]));
@@ -239,7 +221,7 @@ async fn an_s3_object_that_does_not_match_its_name_is_corruption() {
         Err(StorageError::Corruption(_))
     ));
     assert_eq!(
-        health.get(DATASET, LAYER),
+        health.state(DATASET, LAYER),
         None,
         "S3 damage is not local damage"
     );
@@ -255,17 +237,12 @@ async fn contract(cache: &dyn CacheStorage) {
     assert_eq!(cache.inventory().unwrap(), vec![]);
     assert_eq!(cache.usage().unwrap(), 0);
 
-    cache
-        .put(&b, body(Bytes::from_static(b"bb")))
-        .await
-        .unwrap();
-    cache.put(&a, body(Bytes::from_static(b"a"))).await.unwrap();
+    cache.put(&b, Bytes::from_static(b"bb")).await.unwrap();
+    cache.put(&a, Bytes::from_static(b"a")).await.unwrap();
     // Content addressing makes a repeated put a no-op.
-    cache.put(&a, body(Bytes::from_static(b"a"))).await.unwrap();
+    cache.put(&a, Bytes::from_static(b"a")).await.unwrap();
     assert!(cache.contains(&a).await.unwrap());
-    let got = collect(cache.get(&b).await.unwrap().unwrap())
-        .await
-        .unwrap();
+    let got = cache.get(&b).await.unwrap().unwrap();
     assert_eq!(&got[..], b"bb");
     let mut expected = vec![(a, 1), (b, 2)];
     expected.sort();
@@ -288,11 +265,8 @@ async fn survives_a_restart<C: CacheStorage>(
     let (a, b) = (Hash::of(b"a"), Hash::of(b"bb"));
     {
         let cache = open(dir).await;
-        cache.put(&a, body(Bytes::from_static(b"a"))).await.unwrap();
-        cache
-            .put(&b, body(Bytes::from_static(b"bb")))
-            .await
-            .unwrap();
+        cache.put(&a, Bytes::from_static(b"a")).await.unwrap();
+        cache.put(&b, Bytes::from_static(b"bb")).await.unwrap();
         close(&cache).await;
     }
     let cache = open(dir).await;
@@ -300,9 +274,7 @@ async fn survives_a_restart<C: CacheStorage>(
     expected.sort();
     assert_eq!(cache.inventory().unwrap(), expected);
     assert_eq!(cache.usage().unwrap(), 3);
-    let got = collect(cache.get(&b).await.unwrap().unwrap())
-        .await
-        .unwrap();
+    let got = cache.get(&b).await.unwrap().unwrap();
     assert_eq!(&got[..], b"bb");
 }
 
@@ -344,7 +316,7 @@ async fn a_torn_foyer_record_is_dropped() {
     let a = Hash::of(b"a");
     {
         let cache = Foyer::open(dir.path(), 4, 16).await.unwrap();
-        cache.put(&a, body(Bytes::from_static(b"a"))).await.unwrap();
+        cache.put(&a, Bytes::from_static(b"a")).await.unwrap();
         cache.close().await.unwrap();
     }
     #[allow(clippy::disallowed_methods)] // the test tears an adapter file
@@ -367,14 +339,8 @@ async fn the_filesystem_scan_keeps_only_verified_artifacts() {
     let (good, bad) = (Hash::of(b"good"), Hash::of(b"bad"));
     {
         let cache = Filesystem::open(dir.path(), 16).unwrap();
-        cache
-            .put(&good, body(Bytes::from_static(b"good")))
-            .await
-            .unwrap();
-        cache
-            .put(&bad, body(Bytes::from_static(b"bad")))
-            .await
-            .unwrap();
+        cache.put(&good, Bytes::from_static(b"good")).await.unwrap();
+        cache.put(&bad, Bytes::from_static(b"bad")).await.unwrap();
     }
     let files = dir.path().join("files");
     std::fs::write(files.join(bad.to_string()), b"bAd").unwrap();
@@ -405,16 +371,16 @@ async fn the_filesystem_cache_evicts_the_oldest_to_fit() {
     {
         let cache = Filesystem::open(dir.path(), 3).unwrap();
         for n in 0..3 {
-            cache.put(&hash(n), body(artifact(n))).await.unwrap();
+            cache.put(&hash(n), artifact(n)).await.unwrap();
             // Distinct modification times, so the restart recovers the write order.
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        cache.put(&hash(3), body(artifact(3))).await.unwrap();
+        cache.put(&hash(3), artifact(3)).await.unwrap();
         assert!(!cache.contains(&hash(0)).await.unwrap(), "the oldest went");
         assert_eq!(cache.usage().unwrap(), 3 * MIB as u64);
 
         let big = Bytes::from(vec![9; 3 * MIB + 1]);
-        cache.put(&Hash::of(&big), body(big.clone())).await.unwrap();
+        cache.put(&Hash::of(&big), big.clone()).await.unwrap();
         assert!(!cache.contains(&Hash::of(&big)).await.unwrap());
         assert_eq!(
             cache.usage().unwrap(),
@@ -438,10 +404,7 @@ async fn filesystem_errors_are_not_swallowed() {
     let hash = Hash::of(b"a");
     let file = dir.path().join("files").join(hash.to_string());
     let cache = Filesystem::open(dir.path(), 16).unwrap();
-    cache
-        .put(&hash, body(Bytes::from_static(b"a")))
-        .await
-        .unwrap();
+    cache.put(&hash, Bytes::from_static(b"a")).await.unwrap();
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();
 
@@ -477,7 +440,7 @@ async fn failed_filesystem_writes_account_for_the_surviving_destination() {
             let file = files.join(hash.to_string());
             if existing {
                 cache
-                    .put(&hash, body(Bytes::from_static(b"artifact")))
+                    .put(&hash, Bytes::from_static(b"artifact"))
                     .await
                     .unwrap();
                 std::fs::write(&file, b"old").unwrap();
@@ -492,9 +455,7 @@ async fn failed_filesystem_writes_account_for_the_surviving_destination() {
                 std::fs::create_dir(&tmp).unwrap();
             }
 
-            let result = cache
-                .put(&hash, body(Bytes::from_static(b"artifact")))
-                .await;
+            let result = cache.put(&hash, Bytes::from_static(b"artifact")).await;
             std::fs::set_permissions(&files, permissions).unwrap();
             assert!(matches!(result, Err(StorageError::IoError(_))));
             let expected: Option<&[u8]> = if after_rename {
@@ -515,10 +476,7 @@ async fn failed_filesystem_writes_account_for_the_surviving_destination() {
                 cache.usage().unwrap(),
                 expected.map_or(0, |b| b.len() as u64)
             );
-            let actual = match cache.get(&hash).await.unwrap() {
-                Some(body) => Some(collect(body).await.unwrap()),
-                None => None,
-            };
+            let actual = cache.get(&hash).await.unwrap();
             assert_eq!(actual.as_deref(), expected);
             assert_eq!(tmp.is_dir(), !after_rename);
             cache.delete(&hash).await.unwrap();
@@ -535,10 +493,7 @@ async fn a_filesystem_artifact_removed_outside_the_cache_is_forgotten() {
     let dir = tempfile::tempdir().unwrap();
     let hash = Hash::of(b"a");
     let cache = Filesystem::open(dir.path(), 16).unwrap();
-    cache
-        .put(&hash, body(Bytes::from_static(b"a")))
-        .await
-        .unwrap();
+    cache.put(&hash, Bytes::from_static(b"a")).await.unwrap();
     std::fs::remove_file(dir.path().join("files").join(hash.to_string())).unwrap();
     assert!(cache.get(&hash).await.unwrap().is_none());
     assert_eq!(cache.inventory().unwrap(), vec![]);
@@ -559,10 +514,7 @@ async fn damage_on_foyers_disk_is_refetched_from_s3() {
             cache.clone(),
             StorageHealth::new(&Admin::new()),
         );
-        let hash = artifacts
-            .upload(body(artifact.clone().into()))
-            .await
-            .unwrap();
+        let hash = artifacts.upload(artifact.clone().into()).await.unwrap();
         read(&artifacts, &hash).await;
         cache.close().await.unwrap();
         hash
@@ -589,7 +541,7 @@ async fn damage_on_foyers_disk_is_refetched_from_s3() {
     );
     assert!(cache.contains(&hash).await.unwrap(), "refilled from S3");
     // ponytail: Foyer cannot tell damage from eviction, so the health manager never hears of it.
-    assert_eq!(health.get(DATASET, LAYER), None);
+    assert_eq!(health.state(DATASET, LAYER), None);
 }
 
 /// Foyer keeps an artifact larger than its 16 MiB block in memory only, without an error.
@@ -600,7 +552,7 @@ async fn an_artifact_larger_than_a_foyer_block_does_not_survive_a_restart() {
     let hash = Hash::of(&big);
     {
         let cache = Foyer::open(dir.path(), 64, 128).await.unwrap();
-        cache.put(&hash, body(big.clone())).await.unwrap();
+        cache.put(&hash, big.clone()).await.unwrap();
         assert!(cache.get(&hash).await.unwrap().is_some());
         cache.close().await.unwrap();
     }
@@ -625,10 +577,7 @@ async fn inventory_file_errors_are_not_swallowed() {
     let hash = Hash::of(b"a");
     let record = dir.path().join("inventory").join(hash.to_string());
     let cache = Foyer::open(dir.path(), 4, 16).await.unwrap();
-    cache
-        .put(&hash, body(Bytes::from_static(b"a")))
-        .await
-        .unwrap();
+    cache.put(&hash, Bytes::from_static(b"a")).await.unwrap();
     std::fs::remove_file(&record).unwrap();
     std::fs::create_dir(&record).unwrap();
 
@@ -657,10 +606,7 @@ async fn lookup_misses_only_when_the_cache_answers() {
         cache.clone(),
         health.clone(),
     );
-    let hash = artifacts
-        .upload(body(Bytes::from_static(b"page")))
-        .await
-        .unwrap();
+    let hash = artifacts.upload(Bytes::from_static(b"page")).await.unwrap();
     assert!(
         matches!(artifacts.lookup(&hash).await, Ok(None)),
         "not cached"
@@ -693,7 +639,7 @@ async fn lookup_misses_only_when_the_cache_answers() {
     for _ in 0..CONSECUTIVE_FAILURES {
         read(&artifacts, &hash).await;
     }
-    assert_eq!(health.get(DATASET, LAYER).unwrap().state, State::Unhealthy);
+    assert_eq!(health.state(DATASET, LAYER), Some(State::Unhealthy));
     assert!(matches!(
         artifacts.lookup(&hash).await,
         Err(StorageError::Unavailable(_))

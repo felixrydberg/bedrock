@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bedrock_lib::client::Client;
@@ -126,7 +126,7 @@ impl Cells {
             return known;
         }
         let walked = self.walk().await;
-        let mut known = self.known.lock().unwrap();
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         let listed = known.at.is_some() && known.error.is_none();
         // Timed from the walk's end, so a slow failed walk is still reused for a whole `MIN_REFRESH`.
         known.at = Some(bedrock_lib::monotonic_now());
@@ -147,7 +147,7 @@ impl Cells {
     /// The last walk's outcome, unless it is at least [`MIN_REFRESH`] old and `refresh` asks for a new one or it
     /// failed.
     fn known(&self, refresh: bool) -> Option<Result<Arc<Listing>, Status>> {
-        let known = self.known.lock().unwrap();
+        let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         let at = known.at?;
         let expired = bedrock_lib::monotonic_now().duration_since(at) >= MIN_REFRESH;
         if expired && (refresh || known.error.is_some()) {

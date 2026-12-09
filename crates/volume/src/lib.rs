@@ -122,7 +122,7 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
     // Whether an empty store is a new node's or a lost disk is decided before joining, while no range can be given to
     // this node yet (S-06).
     while store.fresh().is_none() {
-        match newest_directory(&peers, &config.relays, &node.location.failure_domain).await {
+        match newest_directory(&peers, &config.relays).await {
             Some(current) => repair::decide(&store, &current, &node.node_id)
                 .map_err(|e| ConfigError(format!("recording the store's start: {e:?}")))?,
             None => {
@@ -250,18 +250,11 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
 async fn newest_directory(
     peers: &Arc<bedrock_lib::transport::Peers>,
     relays: &[String],
-    failure_domain: &str,
 ) -> Option<Directory> {
     let mut answers = 0;
     let mut newest: Option<Arc<bedrock_lib::client::Table>> = None;
     for relay in relays {
-        // Its own registry: these one-off clients' refresh counts are not the node's.
-        let client = bedrock_lib::client::Client::new(
-            &bedrock_lib::admin::Admin::new(),
-            peers.clone(),
-            vec![relay.clone()],
-            failure_domain.to_owned(),
-        );
+        let client = bedrock_lib::client::Client::ephemeral(peers.clone(), vec![relay.clone()]);
         if let Ok(table) = client.routes(VOLUME, None).await {
             answers += 1;
             if newest.as_ref().is_none_or(|n| table.revision > n.revision) {
@@ -410,18 +403,6 @@ fn sizes(
 /// The slot store: RocksDB in `data_dir/volume`, or in memory in simulation builds (B-23a). Unlike a relay-fed dataset,
 /// a store that cannot open is not deleted: a slot that lost its data repairs before it votes ([`repair`]).
 fn open(node: &NodeConfig) -> Result<Arc<dyn StorageEngine>, ConfigError> {
-    #[cfg(not(madsim))]
-    {
-        bedrock_lib::storage::rocksdb::RocksDbAdapter::open(
-            &node.data_dir.join(VOLUME),
-            VOLUME,
-            &Default::default(),
-        )
-        .map(|engine| Arc::new(engine) as Arc<dyn StorageEngine>)
+    bedrock_lib::storage::open_local(&node.data_dir, VOLUME)
         .map_err(|e| ConfigError(format!("opening the volume store: {e}")))
-    }
-    #[cfg(madsim)]
-    {
-        Ok(bedrock_lib::sim::engine(&node.data_dir, VOLUME))
-    }
 }

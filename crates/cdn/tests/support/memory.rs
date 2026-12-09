@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use bedrock_lib::storage::StorageResult;
 use bytes::Bytes;
 
-use super::{Body, CacheStorage, Hash, Origin, body, collect};
+use super::{CacheStorage, Hash, Origin};
 
 #[derive(Default)]
 pub struct Memory(pub Mutex<BTreeMap<Hash, Bytes>>);
@@ -44,13 +44,12 @@ impl Origin for Memory {
 
 #[async_trait]
 impl CacheStorage for Memory {
-    async fn put(&self, hash: &Hash, body: Body) -> StorageResult<()> {
-        let bytes = collect(body).await?;
+    async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()> {
         self.0.lock().unwrap().insert(*hash, bytes);
         Ok(())
     }
-    async fn get(&self, hash: &Hash) -> StorageResult<Option<Body>> {
-        Ok(self.0.lock().unwrap().get(hash).cloned().map(body))
+    async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>> {
+        Ok(self.0.lock().unwrap().get(hash).cloned())
     }
     async fn contains(&self, hash: &Hash) -> StorageResult<bool> {
         Ok(self.0.lock().unwrap().contains_key(hash))

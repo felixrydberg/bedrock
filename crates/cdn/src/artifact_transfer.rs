@@ -209,7 +209,7 @@ impl Transfer {
     pub async fn held_of(&self, peer: &Member, hashes: &[Hash]) -> Result<BTreeSet<Hash>, Status> {
         let channel = self
             .peers
-            .pinned(&peer.address, Class::Control, identity(peer))
+            .pinned(&peer.address, Class::Control, Identity::from_member(peer))
             .map_err(|e| Status::unavailable(e.to_string()))?;
         let request = pb::Hashes {
             hashes: hashes
@@ -234,7 +234,7 @@ impl Transfer {
     ) -> Result<Option<Bytes>, Status> {
         let channel = self
             .peers
-            .pinned(&peer.address, Class::Bulk, identity(peer))
+            .pinned(&peer.address, Class::Bulk, Identity::from_member(peer))
             .map_err(|e| Status::unavailable(e.to_string()))?;
         let peer = peer.address.as_str();
         let request = pb::FetchRequest {
@@ -248,7 +248,7 @@ impl Transfer {
             Err(status) if status.code() == Code::NotFound => return Ok(None),
             Err(status) => return Err(status),
         };
-        // ponytail: whole artifacts are buffered, as in `artifact_storage::collect`.
+        // ponytail: whole artifacts are buffered, as in `artifact_storage`.
         let read = async {
             let mut body = BytesMut::new();
             while let Some(chunk) = self
@@ -271,16 +271,6 @@ impl Transfer {
         }
         self.metrics.moved("from_peer", &body);
         Ok(Some(body))
-    }
-}
-
-/// Under mutual TLS an unpinned channel accepts only relays and the API: a peer must be the member it names.
-fn identity(peer: &Member) -> Identity {
-    Identity {
-        service: peer.service.clone(),
-        cell: peer.cell.clone(),
-        node_id: peer.node_id.clone(),
-        host: bedrock_lib::transport::host_of(&peer.address).into(),
     }
 }
 
