@@ -244,3 +244,19 @@ async fn a_blank_node_joins_only_by_invitation() {
     let (id, saved) = open(&*engine, &founding_voters(), &[], 0, (0, 0), false).unwrap();
     assert_eq!((id, saved.disk.conf().voters), (4, vec![1, 2, 3]));
 }
+
+/// A founder is alone only if no change in its log, applied or not, added another member.
+#[test]
+fn a_founder_with_later_changes_in_its_log_is_not_alone() {
+    let voters = vec!["10.0.0.1:7000".to_owned()];
+    let engine = crate::storage::memory::MemoryEngine::new("raft");
+    let (id, mut saved) = open(&engine, &voters, &[], 1, (0, 0), false).unwrap();
+    assert!(alone(&saved, id));
+    let mut entry = Entry::default();
+    entry.set_entry_type(EntryType::EntryConfChange);
+    entry.index = 1;
+    entry.term = 1;
+    saved.entries.push(entry);
+    assert!(!alone(&saved, id));
+    assert!(!alone(&saved, 2));
+}

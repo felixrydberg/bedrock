@@ -125,8 +125,9 @@ impl Writer {
         let admitted = group.settings.max_tail_entries;
         let (events, receiver) = mpsc::unbounded_channel();
         let status = Arc::new(RwLock::new(quorum::Leadership::default()));
-        // Only the sole voter can lead on its own; a learner of a one-voter group never does.
-        let single = saved.disk.conf().voters == [id];
+        // Only the sole voter can lead on its own; a learner of a one-voter group never does, and a founder whose log
+        // holds later changes needs its peers, which reach it only once this returns.
+        let single = quorum::alone(&saved, id);
         let local = quorum::Local {
             id,
             voters: group.voters.clone(),

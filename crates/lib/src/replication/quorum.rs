@@ -579,6 +579,16 @@ pub(crate) fn grouped(saved: &Saved<Log>) -> bool {
             .any(|entry| entry.get_entry_type() == EntryType::EntryConfChange)
 }
 
+/// Whether member `id` is the only voter by the latest configuration in its log. The applied one can be older: a
+/// restarted founder replays later changes only after it starts, and must not lead alone meanwhile.
+pub(crate) fn alone(saved: &Saved<Log>, id: u64) -> bool {
+    saved.disk.conf().voters == [id]
+        && !saved
+            .entries
+            .iter()
+            .any(|entry| entry.get_entry_type() == EntryType::EntryConfChange)
+}
+
 /// What the leader last heard from each peer: when it answered a packet and its failure domain.
 pub(crate) type Heard = Arc<Mutex<BTreeMap<u64, (tokio::time::Instant, String)>>>;
 
@@ -610,7 +620,7 @@ pub(crate) fn start(
 ) -> Result<Started, String> {
     let id = local.id;
     let applied = saved.disk.position().0;
-    let alone = saved.disk.conf().voters == [id];
+    let alone = alone(&saved, id);
     let store = Store(Arc::new(RwLock::new(saved)));
     // A singleton election range removes raft-rs's unseeded random timeout choice. Member IDs grow without bound, so
     // the spread wraps.
