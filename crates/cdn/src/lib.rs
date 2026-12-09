@@ -2,6 +2,7 @@
 
 pub mod artifact_storage;
 pub mod artifact_transfer;
+pub mod gc;
 pub mod paths;
 pub mod retention;
 
@@ -26,7 +27,7 @@ use crate::artifact_transfer::{
 pub const DATASETS: &[Dataset] = &[Dataset {
     name: datasets::capabilities::CDN,
     // Path rows and ref keys (#80 / B-32) in the global `deployments` retention namespace (decision 17). A range's L2
-    // owners never evict its records; idle artifact bytes are evicted through `CacheStorage` (B-44).
+    // owners never evict its records; idle artifact bytes are evicted through `CacheStorage` (#92 / B-44).
     defaults: Policy {
         replication: ReplicationPolicy::Global,
         cache: CachePolicy {
@@ -55,6 +56,12 @@ pub struct CdnConfig {
     /// Which [`CacheStorage`] holds the local artifact cache.
     #[serde(default)]
     pub cache_engine: CacheEngine,
+    /// How long a retained artifact stays in L2 after its last use (#92 / B-44).
+    #[serde(default = "default_idle_window_s")]
+    pub idle_window_s: u64,
+    /// S3 garbage collection, set only on the designated cell's nodes (#92 / B-44).
+    #[serde(default)]
+    pub gc: Option<gc::GcConfig>,
 }
 
 /// The artifact cache's engine (#95 / B-47); both store under `data_dir/cdn-artifacts`.
@@ -72,6 +79,10 @@ fn default_cache_mb() -> u64 {
     10 * 1024
 }
 
+fn default_idle_window_s() -> u64 {
+    24 * 3600
+}
+
 impl From<ServiceConfig> for CdnConfig {
     fn from(service: ServiceConfig) -> Self {
         CdnConfig {
@@ -79,6 +90,8 @@ impl From<ServiceConfig> for CdnConfig {
             s3: None,
             cache_mb: default_cache_mb(),
             cache_engine: CacheEngine::default(),
+            idle_window_s: default_idle_window_s(),
+            gc: None,
         }
     }
 }
@@ -96,6 +109,8 @@ impl fmt::Debug for CdnConfig {
             .field("s3", &self.s3)
             .field("cache_mb", &self.cache_mb)
             .field("cache_engine", &self.cache_engine)
+            .field("idle_window_s", &self.idle_window_s)
+            .field("gc", &self.gc)
             .finish()
     }
 }
@@ -119,7 +134,7 @@ async fn artifacts(
     #[cfg(not(madsim))]
     let (origin, cache): (Arc<dyn Origin>, Arc<dyn CacheStorage>) = {
         let s3 = s3.ok_or_else(|| ConfigError("bedrock-cdn needs [s3] for artifacts".into()))?;
-        let store = bedrock_lib::s3::object_store(s3).map_err(|e| ConfigError(e.to_string()))?;
+        let store = bedrock_lib::s3::amazon_s3(s3).map_err(|e| ConfigError(e.to_string()))?;
         let dir = node.data_dir.join("cdn-artifacts");
         // ponytail: switching engines leaves the other engine's files in `dir`; delete them by hand.
         let cache: Arc<dyn CacheStorage> = match cache_engine {
@@ -133,7 +148,10 @@ async fn artifacts(
                     .map_err(|e| ConfigError(format!("opening the artifact cache: {e}")))?,
             ),
         };
-        (Arc::new(artifact_storage::S3(store)), cache)
+        (
+            Arc::new(artifact_storage::S3::new(store.clone(), Some(store))),
+            cache,
+        )
     };
     #[cfg(madsim)]
     let (origin, cache): (Arc<dyn Origin>, Arc<dyn CacheStorage>) = {
@@ -166,8 +184,17 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
         s3,
         cache_mb,
         cache_engine,
+        idle_window_s,
+        gc,
     } = config.into();
     config.validate()?;
+    if let Some(gc) = &gc
+        && gc.orphan_grace_s <= gc.grace_s
+    {
+        return Err(ConfigError(
+            "gc.orphan_grace_s must exceed gc.grace_s".into(),
+        ));
+    }
     tracing::info!(node_id = %config.node.node_id, datasets = ?config.datasets, "starting bedrock-cdn");
     let admin = node::start_admin(&config.node).await?;
     let storage = StorageHealth::new(&admin);
@@ -219,6 +246,7 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
     );
     // The relays count this node ready for a `cdn` range only once it holds the range's artifacts (#91 / B-43).
     let absent = retention::Absent::default();
+    let idle = retention::Absent::default();
     let cdn_engine = datasets
         .get(datasets::capabilities::CDN)
         .and_then(|instance| instance.engine.clone().ok());
@@ -230,6 +258,7 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
             engine: engine.clone(),
             artifacts: artifacts.clone(),
             absent: absent.clone(),
+            idle: idle.clone(),
         };
         holdings.insert(
             datasets::capabilities::CDN.to_owned(),
@@ -245,6 +274,12 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
         holdings,
     )
     .map_err(|e| ConfigError(e.to_string()))?;
+    // The collector deletes only while its copy of a range is proven current (#92 / B-44).
+    if gc.is_some() {
+        session
+            .prove(datasets::capabilities::CDN, "deployments")
+            .map_err(|e| ConfigError(e.to_string()))?;
+    }
     let metrics = reconciliation::Metrics::new(&admin);
     let rebuilding = bedrock_lib::reconciliation::rebuild::start(
         &metrics,
@@ -302,6 +337,20 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
             })
             .collect(),
     };
+    let collecting = match (&gc, &cdn_engine) {
+        (Some(gc), Some(engine)) => Some(tokio::spawn(
+            gc::Collector::new(
+                engine.clone(),
+                placement(members.clone()),
+                config.node.node_id.clone(),
+                artifacts.origin().clone(),
+                session.proven(),
+                gc,
+            )
+            .run(),
+        )),
+        _ => None,
+    };
     let prewarming = cdn_engine.map(|engine| {
         let prewarm = retention::Prewarm {
             engine,
@@ -312,7 +361,11 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
             transfer: transfer.clone(),
             replicas: cdn_metrics.replicas.clone(),
             absent,
+            idle,
+            window: Duration::from_secs(idle_window_s),
+            capacity: cache_mb << 20,
             report: Box::new(session.reporter()),
+            state: Default::default(),
         };
         let settings = reconciliation::Config {
             burst: 64,
@@ -357,8 +410,8 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
     admin.set_ready(false);
     rebuilding.abort();
     scrubbing.abort();
-    if let Some(prewarming) = prewarming {
-        prewarming.abort();
+    for task in prewarming.into_iter().chain(collecting) {
+        task.abort();
     }
     session.drain().await;
     serving.close().await;

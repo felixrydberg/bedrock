@@ -126,6 +126,13 @@ with two points, which has not finished and is left out of the default run, and 
 and faulty revokes.
 `handoff-cdn` checks `cdn` ranges, whose streams carry ref keys and whose node also reports holding the artifacts' bytes
 (#91 / B-43, [membership.md](membership.md#streamed-data-and-reported-bytes-cdn-91--b-43)).
+`cdn_gc` checks S3 garbage collection of one artifact (#92 / B-44): deployments upload and then retain or give up,
+release, and upload again, while the designated cell's collector, following the ref keys with lag, records the version
+current when it sees none and deletes that version alone after the grace, with its copy proven fresh. `Kept` holds that
+an artifact a ref key retains, or a publish has uploaded and not yet retained, keeps a version in S3. Its bugs upload
+without a new version (`create`), delete every version (`unversioned`), skip the grace (`no-grace`) or the freshness
+proof (`stale`); `Reclaims` is a reachability check that a released artifact is deleted. It passed on 2026-12-09 with
+34,891 distinct states in about a second.
 
 On 2026-11-09, `service_isolation` passed 2,640,649 generated states / 182,408 distinct states; its six deliberate
 fault checks also detected their intended violations. The model checks independent enabling, not eventual progress.

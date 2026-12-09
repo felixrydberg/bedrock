@@ -118,7 +118,11 @@ fn holder(me: &str, owners: &[(&str, String)], origin: Arc<Counted>) -> Holder {
         transfer: transfer.clone(),
         replicas: Default::default(),
         absent: Default::default(),
+        idle: Default::default(),
+        window: Duration::from_secs(3600),
+        capacity: 0,
         report: Box::new(|| ()),
+        state: Default::default(),
     };
     let config = reconciliation::Config {
         burst: 100,
@@ -182,7 +186,11 @@ async fn pair(together: bool, owners: &[(&str, String)], origin: Arc<Counted>) {
 
     let first_member = &members[owners[0].0];
     assert_eq!(
-        second.transfer.held(first_member, &sha256).await.unwrap(),
+        second
+            .transfer
+            .held(first_member, &sha256, false)
+            .await
+            .unwrap(),
         None,
         "cold"
     );
@@ -207,7 +215,11 @@ async fn pair(together: bool, owners: &[(&str, String)], origin: Arc<Counted>) {
 
     sleep(RECHECK).await;
     assert_eq!(lookup(), ["a", "b"]);
-    let held = second.transfer.held(first_member, &sha256).await.unwrap();
+    let held = second
+        .transfer
+        .held(first_member, &sha256, false)
+        .await
+        .unwrap();
     assert_eq!(held, Some(artifact()));
     assert_eq!(origin.gets.load(Ordering::SeqCst), 1);
 }
@@ -340,6 +352,12 @@ impl bedrock_cdn::artifact_transfer::pb::artifact_transfer_server::ArtifactTrans
         _: tonic::Request<bedrock_cdn::artifact_transfer::pb::Hashes>,
     ) -> Result<tonic::Response<bedrock_cdn::artifact_transfer::pb::Hashes>, tonic::Status> {
         Err(tonic::Status::unimplemented("held"))
+    }
+    async fn used(
+        &self,
+        _: tonic::Request<bedrock_cdn::artifact_transfer::pb::Hashes>,
+    ) -> Result<tonic::Response<bedrock_cdn::artifact_transfer::pb::Ages>, tonic::Status> {
+        Err(tonic::Status::unimplemented("used"))
     }
 }
 

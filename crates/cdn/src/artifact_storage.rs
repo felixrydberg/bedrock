@@ -127,6 +127,24 @@ impl Artifacts {
             .collect())
     }
 
+    /// The cached artifacts with their sizes, as [`Artifacts::inventory`] has them (#92 / B-44's storage pressure).
+    pub fn sizes(&self) -> StorageResult<std::collections::BTreeMap<Hash, u64>> {
+        if !self.healthy() {
+            return Err(quarantined());
+        }
+        Ok(self.cache.inventory()?.into_iter().collect())
+    }
+
+    /// Removes the cached copy (#92 / B-44); S3 keeps the artifact.
+    pub async fn evict(&self, hash: &Hash) -> StorageResult<()> {
+        self.cache.delete(hash).await
+    }
+
+    /// The origin, for garbage collection (#92 / B-44).
+    pub fn origin(&self) -> &Arc<dyn Origin> {
+        &self.origin
+    }
+
     /// The verified artifact, or `Ok(None)` when the origin has no artifact by that hash.
     pub async fn fetch(&self, hash: &Hash) -> StorageResult<Option<Body>> {
         if let Some(bytes) = self.cached(hash).await {

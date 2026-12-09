@@ -170,7 +170,7 @@ async fn check(handle: Handle, nodes: BTreeMap<String, NodeId>) -> Vec<String> {
             let mut held = Vec::new();
             for ip in HOLDERS {
                 // Held-only: a node without a verified copy answers nothing and reads no S3.
-                if let Ok(Some(bytes)) = asker.held(&peer(ip), sha256).await {
+                if let Ok(Some(bytes)) = asker.held(&peer(ip), sha256, false).await {
                     assert_eq!(bytes, artifact(i));
                     held.push(format!("{ip}:7000"));
                 }
@@ -285,7 +285,7 @@ impl Probe {
             for sha256 in &self.hashes {
                 let mut held = Vec::new();
                 for ip in live {
-                    if let Ok(Some(bytes)) = self.asker.held(&peer(ip), sha256).await {
+                    if let Ok(Some(bytes)) = self.asker.held(&peer(ip), sha256, false).await {
                         assert_eq!(Hash::of(&bytes), *sha256);
                         held.push(format!("{ip}:7000"));
                     }

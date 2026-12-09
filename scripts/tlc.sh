@@ -201,6 +201,12 @@ handoff-volume-faulty early-report ReadyCopied
 handoff-volume-faulty no-gen ReadyCopied
 handoff-cdn streams-only BytesHeld
 handoff-cdn vacuous BytesHeld
+handoff-cdn evict-in-use BytesHeld
+cdn_gc create Kept
+cdn_gc unversioned Kept
+cdn_gc no-grace Kept
+cdn_gc stale Kept
+cdn_gc none Reclaims
 follows untagged NoFalseGap
 follows ahead HeldBeforeNext
 merge lower GapFreeApply
@@ -304,7 +310,7 @@ bug() {
     fi
 }
 
-models="websocket_transport websockets websockets-local alarms relays cells freshness follows merge materialized raft_writer raft_writer-durable raft_writer-small kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty handoff-cdn cell volume-base volume-handoff volume-wipe volume-rewipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small placement placement-single"
+models="websocket_transport websockets websockets-local alarms relays cells freshness follows merge materialized raft_writer raft_writer-durable raft_writer-small kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty handoff-cdn cdn_gc cell volume-base volume-handoff volume-wipe volume-rewipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small placement placement-single"
 case "${1:-}" in
     bugs) ;;
     "") for model in $models; do pass "$model"; done ;;

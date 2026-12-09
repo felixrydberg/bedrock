@@ -1,0 +1,381 @@
+//! #92 / B-44 acceptance over the real relay, API and CDN entry points, in one designated cell whose four `bedrock-cdn`
+//! nodes collect garbage:
+//!
+//! - a released artifact leaves both its holders and, within the grace, S3;
+//! - one released by a deployment and retained by another during the grace is kept;
+//! - a publish that uploads after a release keeps its version when the old one is collected, and retains it after;
+//! - an artifact uploaded by a publish that has not written its ref keys yet is kept until it does;
+//! - an orphan nothing ever retained leaves S3 only after the orphan grace;
+//! - an idle retained artifact leaves both holders after the idle window and is served from S3 on the next request;
+//! - with a relay down, a release and a new retention still converge;
+//! - and every artifact still retained at the end is still in S3.
+//!
+//! Replay one seed with `BEDROCK_CDN_GC_SEED=42` and the documented simulation flags.
+#![cfg(madsim)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bedrock_cdn::CdnConfig;
+use bedrock_cdn::artifact_storage::{Artifacts, Hash, Memory, Origin};
+use bedrock_cdn::artifact_transfer::Transfer;
+use bedrock_cdn::gc::{self, GcConfig};
+use bedrock_cdn::paths::ref_key;
+use bedrock_lib::admin::Admin;
+use bedrock_lib::client::Client;
+use bedrock_lib::health::protection;
+use bedrock_lib::health::storage::StorageHealth;
+use bedrock_lib::relays::fresh::BOUND;
+use bedrock_lib::sim::{Hooks, install};
+use bedrock_lib::storage::StorageEngine;
+use bedrock_lib::storage::namespace::NamespaceFactory;
+use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
+use bedrock_lib::transport::Peers;
+use bedrock_sim::harness;
+use hyper::body::Bytes;
+use madsim::runtime::Handle;
+use madsim::task::NodeId;
+use tokio::time::sleep;
+
+const API: &str = "10.0.7.1";
+const S3: &str = "http://10.0.7.99:9000";
+const RELAYS: [&str; 3] = ["10.0.7.11", "10.0.7.12", "10.0.7.13"];
+const HOLDERS: [&str; 4] = ["10.0.7.21", "10.0.7.22", "10.0.7.23", "10.0.7.24"];
+const TOKEN: &str = "simulation-writer-token";
+const CELL: &str = "eu-1a";
+const MEMBER_GRACE: Duration = Duration::from_secs(20);
+const GRACE: Duration = Duration::from_secs(20);
+const ORPHAN_GRACE: Duration = Duration::from_secs(400);
+const IDLE: Duration = Duration::from_secs(60);
+/// How long after a release its version must be gone: the grace, the freshness bound and a few passes.
+const RECLAIMED: Duration =
+    Duration::from_secs(GRACE.as_secs() + BOUND.as_secs() + 4 * gc::PASS.as_secs());
+
+fn artifact(name: &str) -> Bytes {
+    format!("artifact {name}").repeat(1000).into()
+}
+
+/// Writes (`PUT`) or deletes the ref key of `sha256` for `deployment` through the API, retried until it commits.
+async fn reference(sha256: &Hash, deployment: &str, retain: bool) {
+    let key = String::from_utf8(ref_key(sha256, deployment).unwrap()).unwrap();
+    let path = format!("/v1/cdn/deployments/{key}");
+    let method = if retain { "PUT" } else { "DELETE" };
+    let idempotency = format!("cdn-gc-{method}-{key}");
+    harness::until_some(
+        &format!("{method} {key}"),
+        Duration::from_secs(60),
+        Duration::from_millis(200),
+        || async {
+            harness::http_send(
+                &format!("{API}:7002"),
+                method,
+                &path,
+                Some(TOKEN),
+                Some(&idempotency),
+                Vec::new(),
+                Duration::from_secs(5),
+            )
+            .await
+            .ok()
+            .filter(|(status, _)| (200..300).contains(status))
+            .map(|_| ())
+        },
+    )
+    .await;
+}
+
+fn peer(ip: &str) -> bedrock_lib::replication::pb::Member {
+    bedrock_lib::replication::pb::Member {
+        node_id: ip.into(),
+        address: format!("{ip}:7000"),
+        ..Default::default()
+    }
+}
+
+async fn scenario() -> Vec<String> {
+    let disks = Arc::new(Disks::new(
+        Arc::new(|_| None),
+        None,
+        false,
+        Fingerprint::new(),
+    ));
+    let namespaces = Arc::new(MemoryFactory::default());
+    install(Hooks {
+        engine: Box::new(move |dir, name| disks.open(dir, name) as Arc<dyn StorageEngine>),
+        namespaces: Box::new(move || namespaces.clone() as Arc<dyn NamespaceFactory>),
+        rpc: Box::new(|_| Box::pin(async { Ok(None) })),
+    });
+    let handle = Handle::current();
+    harness::spawn("api", API, || {
+        bedrock_api::run(harness::api(API, TOKEN, S3))
+    });
+    let mut relays = Vec::new();
+    for ip in RELAYS {
+        let relay = harness::spawn(ip, ip, move || {
+            bedrock_relay::run(harness::cell_relay(
+                ip,
+                CELL,
+                &[API],
+                &RELAYS,
+                TOKEN,
+                MEMBER_GRACE,
+            ))
+        });
+        relays.push(relay.id());
+    }
+    for (i, ip) in HOLDERS.iter().enumerate() {
+        let name = format!("cdn-{}", i + 1);
+        let config = CdnConfig {
+            idle_window_s: IDLE.as_secs(),
+            gc: Some(GcConfig {
+                grace_s: GRACE.as_secs(),
+                orphan_grace_s: ORPHAN_GRACE.as_secs(),
+            }),
+            ..CdnConfig::from(harness::service(&name, ip, CELL, &RELAYS, API, &["cdn"]))
+        };
+        harness::spawn(&name, ip, move || bedrock_cdn::run(config.clone()));
+    }
+    handle
+        .create_node()
+        .name("client")
+        .ip("10.0.7.90".parse().unwrap())
+        .build()
+        .spawn(check(relays))
+        .await
+        .unwrap()
+}
+
+struct Check {
+    started: tokio::time::Instant,
+    asker: Transfer,
+    client: Client,
+    s3: Arc<Memory>,
+    trace: Vec<String>,
+}
+
+impl Check {
+    /// The holders with a verified copy of `sha256`; a held-only ask reads no S3.
+    async fn holders(&self, sha256: &Hash) -> usize {
+        let mut held = 0;
+        for ip in HOLDERS {
+            if let Ok(Some(bytes)) = self.asker.held(&peer(ip), sha256, false).await {
+                assert_eq!(Hash::of(&bytes), *sha256);
+                held += 1;
+            }
+        }
+        held
+    }
+
+    async fn held_by(&self, sha256: &Hash, want: usize, what: &str) {
+        let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(180);
+        while self.holders(sha256).await != want {
+            assert!(
+                bedrock_lib::monotonic_now() < deadline,
+                "{what} within 180 s"
+            );
+            sleep(Duration::from_millis(500)).await;
+        }
+        self.note(what);
+    }
+
+    async fn versions_become(&self, sha256: &Hash, want: usize, within: Duration, what: &str) {
+        let deadline = bedrock_lib::monotonic_now() + within;
+        while self.s3.versions(sha256) != want {
+            assert!(
+                bedrock_lib::monotonic_now() < deadline,
+                "{what} within {within:?}"
+            );
+            sleep(Duration::from_millis(500)).await;
+        }
+        self.note(what);
+    }
+
+    fn note(&self, what: &str) {
+        let at = self.started.elapsed().as_secs();
+        println!("{at} s: {what}");
+    }
+
+    fn mark(&mut self, what: &str) {
+        let at = self.started.elapsed().as_secs();
+        self.trace.push(format!("{at} {what}"));
+    }
+
+    async fn read(&self, sha256: &Hash) -> Option<Bytes> {
+        bedrock_lib::cdn::get_artifact(&self.client, sha256)
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+async fn check(relays: Vec<NodeId>) -> Vec<String> {
+    let admin = Admin::new();
+    let peers = Arc::new(Peers::new(&admin));
+    let mut check = Check {
+        started: bedrock_lib::monotonic_now(),
+        asker: Transfer::new(
+            Arc::new(Artifacts::new(
+                Arc::new(Memory::default()),
+                Arc::new(Memory::default()),
+                StorageHealth::new(&admin),
+            )),
+            peers.clone(),
+            &protection::Metrics::new(&admin),
+            &Default::default(),
+        ),
+        client: Client::new(
+            &admin,
+            peers,
+            harness::addresses(&RELAYS, 7000),
+            String::new(),
+        ),
+        s3: Memory::shared(),
+        trace: Vec::new(),
+    };
+    let s3 = check.s3.clone();
+    let [released, shared, raced, pending, orphan, idle, outage, late] = [
+        "released", "shared", "raced", "pending", "orphan", "idle", "outage", "late",
+    ]
+    .map(|name| (name, Hash::of(&artifact(name))));
+    // Publishes upload first (B-33). `pending` and `orphan` are uploaded and not retained yet.
+    for (name, sha256) in [released, shared, raced, pending, orphan, idle, outage] {
+        s3.put(&sha256, artifact(name)).await.unwrap();
+    }
+    for (_, sha256) in [released, shared, raced, idle, outage] {
+        reference(&sha256, "d1", true).await;
+    }
+    for (name, sha256) in [released, shared, raced, idle, outage] {
+        check
+            .held_by(&sha256, 2, &format!("{name} held by both owners"))
+            .await;
+    }
+    check.mark("retained");
+
+    // The idle artifact, alongside the releases: read once, it stays while in use, then leaves both holders; the next
+    // request reads S3, and that read makes it in use again on both.
+    let idling = async {
+        assert_eq!(check.read(&idle.1).await, Some(artifact("idle")));
+        let read = bedrock_lib::monotonic_now();
+        sleep(IDLE - Duration::from_secs(5)).await;
+        assert_eq!(
+            check.holders(&idle.1).await,
+            2,
+            "idle left before its window"
+        );
+        check.held_by(&idle.1, 0, "idle evicted").await;
+        assert!(read.elapsed() >= IDLE, "idle evicted within its window");
+        assert_eq!(s3.versions(&idle.1), 1, "an idle artifact stays in S3");
+        assert_eq!(check.read(&idle.1).await, Some(artifact("idle")));
+        check.held_by(&idle.1, 2, "idle in use again").await;
+    };
+    let releasing = async {
+        // A release: both holders evict, and S3 drops it within the grace.
+        reference(&released.1, "d1", false).await;
+        let at = bedrock_lib::monotonic_now();
+        check.held_by(&released.1, 0, "released evicted").await;
+        check
+            .versions_become(&released.1, 0, RECLAIMED, "released reclaimed")
+            .await;
+        assert!(at.elapsed() >= GRACE, "released reclaimed before its grace");
+
+        // Released by d1 and retained by d2 within the grace (a publish uploads, then writes its ref key): kept.
+        reference(&shared.1, "d1", false).await;
+        s3.put(&shared.1, artifact("shared")).await.unwrap();
+        reference(&shared.1, "d2", true).await;
+        // Released, then a publish that uploads after the release and writes its ref key only once the old version went.
+        reference(&raced.1, "d1", false).await;
+        check.held_by(&raced.1, 0, "raced evicted").await;
+        sleep(2 * gc::PASS).await;
+        s3.put(&raced.1, artifact("raced")).await.unwrap();
+        assert_eq!(s3.versions(&raced.1), 2);
+        check
+            .versions_become(
+                &raced.1,
+                1,
+                RECLAIMED,
+                "raced: the released version alone is deleted",
+            )
+            .await;
+        reference(&raced.1, "d2", true).await;
+        check.held_by(&raced.1, 2, "raced retained again").await;
+        assert_eq!(
+            s3.versions(&shared.1),
+            2,
+            "shared lost a version it still needs"
+        );
+        check.held_by(&shared.1, 2, "shared still held").await;
+    };
+    tokio::join!(idling, releasing);
+    check.mark("released reclaimed, re-retained kept, idle evicted and read from s3");
+
+    // The in-progress publish writes its ref keys at last: its upload is still there.
+    assert_eq!(
+        s3.versions(&pending.1),
+        1,
+        "an in-progress publish lost its upload"
+    );
+    reference(&pending.1, "d3", true).await;
+    check.held_by(&pending.1, 2, "pending retained").await;
+    check.mark("pending kept");
+
+    // A relay goes down; a release and a new retention still converge, before and after it returns.
+    Handle::current().kill(relays[0]);
+    reference(&outage.1, "d1", false).await;
+    s3.put(&late.1, artifact("late")).await.unwrap();
+    reference(&late.1, "d4", true).await;
+    check
+        .held_by(&outage.1, 0, "outage evicted with a relay down")
+        .await;
+    check
+        .held_by(&late.1, 2, "late held with a relay down")
+        .await;
+    Handle::current().restart(relays[0]);
+    check
+        .versions_become(&outage.1, 0, RECLAIMED * 2, "outage reclaimed")
+        .await;
+    check.mark("converged after a relay failure");
+
+    // The orphan, never retained, goes once it is older than the orphan grace.
+    let remaining = ORPHAN_GRACE.saturating_sub(check.started.elapsed());
+    if remaining > Duration::from_secs(5) {
+        sleep(remaining - Duration::from_secs(5)).await;
+        assert_eq!(s3.versions(&orphan.1), 1, "orphan deleted before its grace");
+    }
+    check
+        .versions_become(&orphan.1, 0, Duration::from_secs(120), "orphan swept")
+        .await;
+    check.mark("orphan swept");
+
+    // Nothing still retained left S3.
+    for (name, sha256) in [shared, raced, pending, idle, late] {
+        assert!(
+            s3.versions(&sha256) >= 1,
+            "{name} is retained and gone from S3"
+        );
+    }
+    check.trace
+}
+
+#[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
+fn run(seed: u64) -> Vec<String> {
+    std::thread::spawn(move || harness::run(seed, scenario()))
+        .join()
+        .unwrap_or_else(|failure| {
+            eprintln!(
+                "Replay: BEDROCK_CDN_GC_SEED={seed} RUSTFLAGS=\"--cfg madsim\" cargo test -p bedrock-sim --test cdn_gc -- --nocapture"
+            );
+            std::panic::resume_unwind(failure)
+        })
+}
+
+#[test]
+fn released_artifacts_are_collected_and_retained_ones_kept_per_seed() {
+    let seeds = std::env::var("BEDROCK_CDN_GC_SEED")
+        .map(|value| vec![value.parse::<u64>().unwrap()])
+        .unwrap_or_else(|_| vec![1, 42]);
+    for seed in seeds {
+        let first = run(seed);
+        assert_eq!(first, run(seed), "seed {seed} changed its trace");
+        println!("cdn_gc seed {seed}: {first:?}");
+    }
+}
