@@ -8,6 +8,8 @@
 //! - an orphan nothing ever retained leaves S3 only after the orphan grace;
 //! - an idle retained artifact leaves both holders after the idle window and is served from S3 on the next request;
 //! - with a relay down, a release and a new retention still converge;
+//! - a release while every collector is down is still collected within the grace of their restart, not the orphan
+//!   grace;
 //! - and every artifact still retained at the end is still in S3.
 //!
 //! Replay one seed with `BEDROCK_CDN_GC_SEED=42` and the documented simulation flags.
@@ -123,6 +125,7 @@ async fn scenario() -> Vec<String> {
         });
         relays.push(relay.id());
     }
+    let mut holders = Vec::new();
     for (i, ip) in HOLDERS.iter().enumerate() {
         let name = format!("cdn-{}", i + 1);
         let config = CdnConfig {
@@ -133,14 +136,15 @@ async fn scenario() -> Vec<String> {
             }),
             ..CdnConfig::from(harness::service(&name, ip, CELL, &RELAYS, API, &["cdn"]))
         };
-        harness::spawn(&name, ip, move || bedrock_cdn::run(config.clone()));
+        let holder = harness::spawn(&name, ip, move || bedrock_cdn::run(config.clone()));
+        holders.push(holder.id());
     }
     handle
         .create_node()
         .name("client")
         .ip("10.0.7.90".parse().unwrap())
         .build()
-        .spawn(check(relays))
+        .spawn(check(relays, holders))
         .await
         .unwrap()
 }
@@ -220,7 +224,7 @@ impl Check {
     }
 }
 
-async fn check(relays: Vec<NodeId>) -> Vec<String> {
+async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
     let admin = Admin::new();
     let peers = Arc::new(Peers::new(&admin));
     let mut check = Check {
@@ -358,6 +362,33 @@ async fn check(relays: Vec<NodeId>) -> Vec<String> {
         )
         .await;
     check.mark("converged after a relay failure");
+
+    // Every collector goes down, the artifact is released meanwhile, and they restart well within the membership grace:
+    // their stores still name it retained, so it is collected within the grace, long before the orphan grace.
+    let restarted = ("restarted", Hash::of(&artifact("restarted")));
+    s3.put(&restarted.1, artifact("restarted")).await.unwrap();
+    reference(&restarted.1, "d1", true).await;
+    check
+        .held_by(&restarted.1, 2, "restarted held by both owners")
+        .await;
+    for node in &holders {
+        Handle::current().kill(*node);
+    }
+    reference(&restarted.1, "d1", false).await;
+    sleep(Duration::from_secs(5)).await;
+    for node in &holders {
+        Handle::current().restart(*node);
+    }
+    let up = bedrock_lib::monotonic_now();
+    check
+        .versions_become(
+            &restarted.1,
+            0,
+            up + RECLAIMED * 2,
+            "restarted: released while down, reclaimed after the restart",
+        )
+        .await;
+    check.mark("released while down, reclaimed within the grace");
 
     // The orphan, never retained, goes once it is older than the orphan grace.
     let remaining = ORPHAN_GRACE.saturating_sub(check.started.elapsed());

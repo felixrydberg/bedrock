@@ -338,17 +338,23 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
             .collect(),
     };
     let collecting = match (&gc, &cdn_engine) {
-        (Some(gc), Some(engine)) => Some(tokio::spawn(
-            gc::Collector::new(
-                engine.clone(),
-                placement(members.clone()),
-                config.node.node_id.clone(),
-                artifacts.origin().clone(),
-                session.proven(),
-                gc,
-            )
-            .run(),
-        )),
+        (Some(gc), Some(engine)) => {
+            let collector = gc_store(&config.node)
+                .map_err(|e| e.to_string())
+                .and_then(|store| {
+                    gc::Collector::open(
+                        engine.clone(),
+                        store,
+                        placement(members.clone()),
+                        config.node.node_id.clone(),
+                        artifacts.origin().clone(),
+                        session.proven(),
+                        gc,
+                    )
+                })
+                .map_err(|e| ConfigError(format!("opening the gc store: {e}")))?;
+            Some(tokio::spawn(collector.run()))
+        }
         _ => None,
     };
     let prewarming = cdn_engine.map(|engine| {
@@ -417,6 +423,25 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
     serving.close().await;
     tracing::info!("shutting down");
     result
+}
+
+/// The garbage collector's local store (#92 / B-44), beside this node's other state.
+fn gc_store(
+    node: &NodeConfig,
+) -> bedrock_lib::storage::StorageResult<Arc<dyn bedrock_lib::storage::StorageEngine>> {
+    #[cfg(not(madsim))]
+    {
+        bedrock_lib::storage::rocksdb::RocksDbAdapter::open(
+            &node.data_dir.join("cdn-gc"),
+            "cdn-gc",
+            &Default::default(),
+        )
+        .map(|engine| Arc::new(engine) as Arc<dyn bedrock_lib::storage::StorageEngine>)
+    }
+    #[cfg(madsim)]
+    {
+        Ok(bedrock_lib::sim::engine(&node.data_dir, "cdn-gc"))
+    }
 }
 
 #[cfg(test)]

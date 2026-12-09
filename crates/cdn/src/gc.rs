@@ -9,8 +9,11 @@
 //!   proven fresh (#140 / B-57b) and still holds no ref key, it deletes that version alone. A publish uploads before
 //!   it writes its ref keys and every upload makes a new version (`bedrock_lib::cdn::Origin`), so a publish that started
 //!   after the release keeps its own version, and one that started before has written its ref keys within the grace.
-//!   A ref key that reappears cancels the deletion. Records are kept in memory: a restart forgets them.
-//! - **Orphans.** Uploads no ref key ever retained (a failed publish), and releases a restart forgot, are swept once
+//!   A ref key that reappears cancels the deletion. The retained artifacts and pending releases are kept in a local
+//!   store ([`Collector::open`]) and written with each pass, so a restart keeps them, and a release while the node was
+//!   down shows as a retained artifact gone. A restart starts a pending release's grace again: it waits longer, never
+//!   less.
+//! - **Orphans.** Uploads no ref key ever retained (a failed publish), and releases the collector missed, are swept once
 //!   per grace: an artifact with no ref key whose current version is older than [`GcConfig::orphan_grace_s`], which is
 //!   far longer than any publish takes, loses that version.
 //!
@@ -24,7 +27,7 @@ use bedrock_lib::datasets::capabilities::CDN;
 use bedrock_lib::placement::{self, Directory, State};
 use bedrock_lib::relays::client::Proven;
 use bedrock_lib::relays::fresh::BOUND;
-use bedrock_lib::storage::{StorageEngine, l2_parts, l2_span};
+use bedrock_lib::storage::{KeyRange, StorageEngine, WriteBatch, l2_parts, l2_span};
 use serde::Deserialize;
 use tokio::time::Instant;
 
@@ -58,6 +61,16 @@ fn default_orphan_grace_s() -> u64 {
     7 * 24 * 3600
 }
 
+/// Local store keys: an artifact retained on the last pass, and a pending release with its version as the value.
+const RETAINED: u8 = b'r';
+const RELEASE: u8 = b'm';
+
+fn store_key(kind: u8, hash: &Hash) -> Vec<u8> {
+    let mut key = vec![kind];
+    key.extend_from_slice(&hash.0);
+    key
+}
+
 /// A release waiting out its grace: the version current when it was seen.
 struct Release {
     version: String,
@@ -74,6 +87,8 @@ struct Seen {
 
 pub struct Collector {
     pub engine: Arc<dyn StorageEngine>,
+    /// This node's own record of retained artifacts and pending releases, outside the replicated `cdn` data.
+    store: Arc<dyn StorageEngine>,
     pub placement: Placement,
     pub me: String,
     pub origin: Arc<dyn Origin>,
@@ -85,24 +100,48 @@ pub struct Collector {
 }
 
 impl Collector {
-    pub fn new(
+    /// Loads what `store` kept from before a restart. Its pending releases wait a whole grace from now.
+    pub fn open(
         engine: Arc<dyn StorageEngine>,
+        store: Arc<dyn StorageEngine>,
         placement: Placement,
         me: String,
         origin: Arc<dyn Origin>,
         proven: Proven,
         config: &GcConfig,
-    ) -> Self {
-        Collector {
+    ) -> Result<Self, String> {
+        let mut seen = Seen::default();
+        let now = bedrock_lib::monotonic_now();
+        for entry in store.scan(&KeyRange::all()).map_err(|e| e.to_string())? {
+            let (key, value) = entry.map_err(|e| e.to_string())?;
+            let hash = key
+                .get(1..)
+                .and_then(|hash| hash.try_into().ok())
+                .map(Hash)
+                .ok_or("malformed gc store key")?;
+            match key[0] {
+                RETAINED => {
+                    seen.retained.insert(hash);
+                }
+                RELEASE => {
+                    let version = String::from_utf8(value.to_vec())
+                        .map_err(|_| "malformed gc store version")?;
+                    seen.releases.insert(hash, Release { version, at: now });
+                }
+                _ => return Err("malformed gc store key".into()),
+            }
+        }
+        Ok(Collector {
             engine,
+            store,
             placement,
             me,
             origin,
             proven,
             grace: Duration::from_secs(config.grace_s),
             orphan_grace: Duration::from_secs(config.orphan_grace_s),
-            state: Mutex::default(),
-        }
+            state: Mutex::new(seen),
+        })
     }
 
     /// Whether this node collects `hash`: the first ready owner of its range.
@@ -147,15 +186,10 @@ impl Collector {
         }
         let now = bedrock_lib::monotonic_now();
         let released: Vec<Hash> = {
-            let mut state = self.state.lock().unwrap();
-            let released = state.retained.difference(&retained).copied().collect();
-            // A ref key that came back, or a range this node no longer owns, cancels a release.
-            state
-                .releases
-                .retain(|hash, _| !retained.contains(hash) && self.owns(&directory, hash));
-            state.retained = retained;
-            released
+            let state = self.state.lock().unwrap();
+            state.retained.difference(&retained).copied().collect()
         };
+        let mut recorded = BTreeMap::new();
         for hash in released {
             let head = self.origin.head(&hash).await;
             // Sampled after the head, so the grace never starts before the upload it saw.
@@ -164,20 +198,52 @@ impl Collector {
                 Ok(Some(version)) => match version.id {
                     Some(version) => {
                         tracing::info!(%hash, %version, "artifact released");
-                        let release = Release { version, at };
-                        self.state.lock().unwrap().releases.insert(hash, release);
+                        recorded.insert(hash, Release { version, at });
                     }
                     None => {
                         tracing::warn!(%hash, "the artifact bucket is not versioned; nothing is collected")
                     }
                 },
                 Ok(None) => {}
-                // Counted as retained again, so the next pass sees the release anew and retries.
+                // Counted as retained still, so the next pass sees the release anew and retries.
                 Err(error) => {
                     tracing::warn!(%hash, %error, "released artifact unreadable");
-                    self.state.lock().unwrap().retained.insert(hash);
+                    retained.insert(hash);
                 }
             }
+        }
+        {
+            let mut state = self.state.lock().unwrap();
+            // A ref key that came back, or a range this node no longer owns, cancels a release.
+            let dropped: Vec<Hash> = state
+                .releases
+                .keys()
+                .filter(|hash| retained.contains(hash) || !self.owns(&directory, hash))
+                .copied()
+                .collect();
+            let mut batch = WriteBatch::default();
+            for hash in state.retained.difference(&retained) {
+                batch.delete(store_key(RETAINED, hash));
+            }
+            for hash in retained.difference(&state.retained) {
+                batch.put(store_key(RETAINED, hash), Vec::new());
+            }
+            for hash in &dropped {
+                batch.delete(store_key(RELEASE, hash));
+            }
+            for (hash, release) in &recorded {
+                batch.put(
+                    store_key(RELEASE, hash),
+                    release.version.as_bytes().to_vec(),
+                );
+            }
+            // Memory follows the store only once the store has it.
+            self.store.write(batch).map_err(|e| e.to_string())?;
+            for hash in dropped {
+                state.releases.remove(&hash);
+            }
+            state.releases.extend(recorded);
+            state.retained = retained;
         }
         let due: Vec<(Hash, String)> = self
             .state
@@ -195,6 +261,10 @@ impl Collector {
             match self.origin.delete_version(&hash, &version).await {
                 Ok(()) => {
                     tracing::info!(%hash, %version, "released artifact deleted");
+                    let mut batch = WriteBatch::default();
+                    batch.delete(store_key(RELEASE, &hash));
+                    // Kept until the store forgets it, so a failed write retries the (harmless) delete.
+                    self.store.write(batch).map_err(|e| e.to_string())?;
                     self.state.lock().unwrap().releases.remove(&hash);
                 }
                 Err(error) => tracing::warn!(%hash, %error, "released artifact not deleted"),

@@ -86,8 +86,9 @@ Reuse KV's replication and sequencing system (§8).
 - Garbage-collect S3 from one designated cell (#92 / B-44, `docs/spec/cdn_gc.tla`). The bucket is versioned and every
   upload makes a version. When an artifact's last ref key leaves, the first ready owner of its range records the version
   current then, and after the grace deletes that version alone, while its copy is proven fresh and names no ref key.
-  Uploads nothing retained are swept after a much longer orphan grace. Pending releases are kept in memory, so a restart
-  leaves them to the sweep.
+  Uploads nothing retained are swept after a much longer orphan grace. The collector keeps the artifacts it saw retained
+  and its pending releases in a local store, so a restart, or a release while it was down, still collects within the
+  grace of its restart.
 - Avoid globally tracking individual artifact locations.
 
 ### Deployment Integration

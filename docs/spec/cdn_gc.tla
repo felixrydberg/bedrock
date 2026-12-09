@@ -9,7 +9,8 @@ EXTENDS Naturals, FiniteSets
 \* Grace is time, which the model does not have. Its assumption, which callers keep by bounding a publish well under
 \* it, is that every publish that had uploaded when the memo was taken has written its ref key or failed by the time
 \* the grace ends (Expire). The orphan sweep is the same protocol: its memo is the current version once that version
-\* is older than the orphan grace, which bounds every publish too. A memo is in memory; a restart loses it (Forget).
+\* is older than the orphan grace, which bounds every publish too. A memo survives a restart (the collector's local
+\* store), which only restarts its grace; Forget still drops it when a ref key returns or the range moves.
 \* Freshness is #140 / B-57b's proof: a relay's answer that the holder had applied the writer's head as of a moment
 \* after the grace ended (`fresh`).
 \* Bug names a deliberate bug for the check that must catch it (scripts/tlc.sh); "none" is the protocol.
