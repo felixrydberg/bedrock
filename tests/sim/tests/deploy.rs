@@ -10,8 +10,9 @@
 //! Replay one seed with `BEDROCK_DEPLOY_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
 
-use std::sync::Arc;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bedrock_cdn::artifact_storage::Memory;
@@ -41,12 +42,19 @@ const WORKER: &str = "w1";
 /// Small enough that a publish takes several bulks, so kills land between them.
 const BULK_MAX_BYTES: usize = 400;
 
+/// Another caller's work, run just before the first Quicksilver commit is forwarded.
+type Race = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// The write API until its budget of commits is spent; then the control plane is dead and every commit fails for good.
-/// With `lost`, the last commit of the budget lands but its acknowledgment is lost.
+/// With `lost`, the last commit of the budget lands but its acknowledgment is lost. With `flaky`, every other commit
+/// that lands answers unavailable, so the caller retries it. A `race` runs before the first Quicksilver commit.
 struct Killed {
     api: WriteApi,
     budget: AtomicUsize,
     lost: bool,
+    flaky: bool,
+    landed: AtomicUsize,
+    race: Mutex<Option<Race>>,
 }
 
 #[async_trait::async_trait]
@@ -62,6 +70,12 @@ impl Bulks for Killed {
         if left == 0 {
             return Err(Error::Invalid("killed".into()));
         }
+        if dataset == "quicksilver" {
+            let race = self.race.lock().unwrap().take();
+            if let Some(race) = race {
+                race.await;
+            }
+        }
         let revision = self
             .api
             .commit(dataset, namespace, changes, expected)
@@ -70,12 +84,24 @@ impl Bulks for Killed {
         if self.lost && left == 1 {
             return Err(Error::Invalid("killed".into()));
         }
+        if self.flaky && self.landed.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
+            return Err(Error::Unavailable("acknowledgment lost".into()));
+        }
         Ok(revision)
     }
 }
 
 /// A control plane that dies after `budget` commits, and its write API.
 fn deployer(budget: usize, lost: bool) -> (Deployer, Arc<Killed>) {
+    deployer_with(budget, lost, false, None)
+}
+
+fn deployer_with(
+    budget: usize,
+    lost: bool,
+    flaky: bool,
+    race: Option<Race>,
+) -> (Deployer, Arc<Killed>) {
     let killed = Arc::new(Killed {
         api: WriteApi {
             addresses: vec![format!("{API}:7002")],
@@ -84,6 +110,9 @@ fn deployer(budget: usize, lost: bool) -> (Deployer, Arc<Killed>) {
         },
         budget: AtomicUsize::new(budget),
         lost,
+        flaky,
+        landed: AtomicUsize::new(0),
+        race: Mutex::new(race),
     });
     let deployer = Deployer {
         client: client(),
@@ -315,14 +344,75 @@ async fn check() -> Vec<String> {
     *Memory::shared().0.lock().unwrap() = s3;
     trace.push(format!("rolled back to a at {revision} without S3"));
 
+    // A delete that loses the race to an activation of its deployment is refused, and its rows stay.
+    let race: Race = Box::pin(async {
+        let (other, _) = deployer(usize::MAX, false);
+        other.activate(WORKER, "k1").await.unwrap();
+    });
+    let (racing, _) = deployer_with(usize::MAX, false, false, Some(race));
+    let site = files("k1");
+    assert!(matches!(
+        racing.delete(WORKER, "k1", &site).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(retained(&client, "k1", &site).await.is_some());
+    // An activation that loses the race to its deployment's delete is refused.
+    let revision = full.activate(WORKER, "a").await.unwrap();
+    let race: Race = Box::pin(async {
+        let (other, _) = deployer(usize::MAX, false);
+        other.delete(WORKER, "k2", &files("k2")).await.unwrap();
+    });
+    let (racing, _) = deployer_with(usize::MAX, false, false, Some(race));
+    assert!(matches!(
+        racing.activate(WORKER, "k2").await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(
+        ok(|| deploy::active(&client, WORKER, revision))
+            .await
+            .as_deref(),
+        Some("a")
+    );
+    trace.push("races refused".into());
+
+    // Lost acknowledgments: retried bulks, conflicts and plans again, to the same end state.
+    let site = files("f");
+    let (flaky, _) = deployer_with(usize::MAX, false, true, None);
+    let revision = flaky.deploy(request("f", &site, false)).await.unwrap();
+    assert_eq!(
+        ok(|| deploy::active(&client, WORKER, revision))
+            .await
+            .as_deref(),
+        Some("f")
+    );
+    assert!(retained(&client, "f", &site).await.is_some());
+    flaky.activate(WORKER, "a").await.unwrap();
+    flaky.delete(WORKER, "f", &site).await.unwrap();
+    harness::until_some(
+        "f's removal reaches Quicksilver",
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        || async {
+            ok(|| deploy::get(&client, "f", 0))
+                .await
+                .is_none()
+                .then_some(())
+        },
+    )
+    .await;
+    trace.push("lost acknowledgments converged".into());
+
     // The active deployment cannot be deleted; the others can, also when killed between the record and the release.
-    assert!(matches!(full.delete("a", &a).await, Err(Error::Invalid(_))));
+    assert!(matches!(
+        full.delete(WORKER, "a", &a).await,
+        Err(Error::Invalid(_))
+    ));
     assert!(retained(&client, "a", &a).await.is_some());
     let id = "k0";
     let site = files(id);
     let (killed, _) = deployer(1, false);
-    assert!(killed.delete(id, &site).await.is_err());
-    let released = full.delete(id, &site).await.unwrap();
+    assert!(killed.delete(WORKER, id, &site).await.is_err());
+    let released = full.delete(WORKER, id, &site).await.unwrap();
     harness::until_some(
         "the record's removal reaches Quicksilver",
         Duration::from_secs(60),
@@ -345,7 +435,7 @@ async fn check() -> Vec<String> {
         }
     }
     // A delete rerun after it finished changes nothing.
-    full.delete(id, &site).await.unwrap();
+    full.delete(WORKER, id, &site).await.unwrap();
     trace.push(format!("{id} deleted at {released}"));
     trace
 }

@@ -10,13 +10,15 @@
 //!
 //! [`Deployer::deploy`] publishes to the CDN (B-33), optionally waits for readiness (B-45), then writes the record and,
 //! when asked, the active pointer. Quicksilver therefore only names deployments whose rows and ref keys exist.
-//! [`Deployer::activate`] (also rollback) and [`Deployer::delete`] change Quicksilver in transactions: each reads its keys
-//! at one revision of the namespace and commits only while the namespace is still at that revision (`If-Match`), so a
-//! rollback to a deployment and its delete never both succeed. Delete removes the record, then releases its CDN keys.
+//! Every Quicksilver change is a transaction: it reads its keys at one revision of the namespace and commits them only
+//! while the namespace is still at that revision (`If-Match`), also when it changes nothing or refuses, so no outcome
+//! rests on an owner that was behind and a rollback to a deployment and its delete never both succeed. Delete removes
+//! the record, then releases its CDN keys.
 //! Every step is keyed by `deployment_id` and converges when rerun after a failure or a kill.
 //!
 //! Sending a deployment's cron schedules to its Worker's cron actor on activation is added with that actor (S-13, #121).
 
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -185,9 +187,10 @@ pub struct Deployer {
 }
 
 impl Deployer {
-    /// Publishes `deploy.files`, waits for them when asked, then writes the record and, with `activate`, makes it active.
-    /// A rerun publishes again and keeps the record an earlier run stored. Returns the Quicksilver revision from which
-    /// the record (and the active pointer, when asked) is readable.
+    /// Checks that `deploy.deployment_id` is new or names the same request, publishes `deploy.files`, waits for them
+    /// when asked, then writes the record and, with `activate`, makes it active. A rerun publishes again and keeps the
+    /// record an earlier run stored. Returns the Quicksilver revision from which the record (and the active pointer,
+    /// when asked) is readable.
     pub async fn deploy(&self, deploy: Deploy<'_>) -> Result<u64, Error> {
         let Deploy {
             deployment_id,
@@ -207,6 +210,19 @@ impl Deployer {
         }
         let record_key = deployment_key(deployment_id)?;
         let active_key = active_key(&record.worker_id)?;
+        // Records are immutable: an earlier run's stands, its rows readable from its own revision. A reused ID with
+        // another request is refused before its publish could overwrite the live deployment's path rows.
+        let requested = record.requested();
+        let same = |found: &Option<Vec<u8>>| match decode(found.clone()).map_err(unavailable)? {
+            Some(stored) if stored.requested() != requested => Err(Error::Invalid(format!(
+                "deployment {deployment_id} exists with another record"
+            ))),
+            stored => Ok(stored.is_some()),
+        };
+        self.transact(std::slice::from_ref(&record_key), |found| {
+            same(&found[0]).map(|_| Vec::new())
+        })
+        .await?;
         record.cdn_revision = self.publisher.publish(ASSETS, deployment_id, files).await?;
         if let Some(wait) = wait {
             let hashes: Vec<Hash> = files.iter().map(|f| Hash::of(&f.bytes)).collect();
@@ -231,17 +247,10 @@ impl Deployer {
         let value = record.encode_to_vec();
         self.transact(&[record_key.clone(), active_key.clone()], |found| {
             let mut changes = Vec::new();
-            match decode(found[0].clone()).map_err(unavailable)? {
-                // Records are immutable: an earlier run's stands, its rows readable from its own revision.
-                Some(stored) if stored.requested() == record.requested() => {}
-                Some(_) => {
-                    return Err(Error::Invalid(format!(
-                        "deployment {deployment_id} exists with another record"
-                    )));
-                }
-                None => changes.push((record_key.clone(), Some(value.clone()))),
+            if !same(&found[0])? {
+                changes.push((record_key.clone(), Some(value.clone())));
             }
-            if activate && found[1].as_deref() != Some(deployment_id.as_bytes()) {
+            if activate {
                 changes.push((active_key.clone(), Some(deployment_id.into())));
             }
             Ok(changes)
@@ -249,7 +258,7 @@ impl Deployer {
         .await
     }
 
-    /// Makes `deployment_id` the active deployment of its Worker; activating an earlier one is a rollback. Only the
+    /// Makes `deployment_id` the active deployment of `worker_id`; activating an earlier one is a rollback. Only the
     /// record is read: its artifacts are as warm as their last request left them (B-44, B-45). Returns the revision
     /// from which the pointer is readable.
     pub async fn activate(&self, worker_id: &str, deployment_id: &str) -> Result<u64, Error> {
@@ -257,50 +266,45 @@ impl Deployer {
         let active_key = active_key(worker_id)?;
         self.transact(&[record_key, active_key.clone()], |found| {
             match decode(found[0].clone()).map_err(unavailable)? {
-                Some(record) if record.worker_id == worker_id => {}
-                Some(_) => {
-                    return Err(Error::Invalid(format!(
-                        "deployment {deployment_id} belongs to another Worker"
-                    )));
+                Some(record) if record.worker_id == worker_id => {
+                    Ok(vec![(active_key.clone(), Some(deployment_id.into()))])
                 }
-                None => return Err(Error::Invalid(format!("no deployment {deployment_id}"))),
+                Some(_) => Err(Error::Invalid(format!(
+                    "deployment {deployment_id} belongs to another Worker"
+                ))),
+                None => Err(Error::Invalid(format!("no deployment {deployment_id}"))),
             }
-            Ok(if found[1].as_deref() == Some(deployment_id.as_bytes()) {
-                Vec::new()
-            } else {
-                vec![(active_key.clone(), Some(deployment_id.into()))]
-            })
         })
         .await
     }
 
-    /// Removes the record of `deployment_id`, refused while it is active, then releases `files`, the same files its
-    /// deploy published. Returns the release's CDN revision.
-    pub async fn delete(&self, deployment_id: &str, files: &[File]) -> Result<u64, Error> {
+    /// Removes the record of `deployment_id` of `worker_id`, refused while it is active, then releases `files`, the
+    /// same files its deploy published. A rerun after the record went only releases. Returns the release's CDN
+    /// revision.
+    pub async fn delete(
+        &self,
+        worker_id: &str,
+        deployment_id: &str,
+        files: &[File],
+    ) -> Result<u64, Error> {
         let record_key = deployment_key(deployment_id)?;
-        let stored = retry(|| async {
-            let found = read(&self.client, &record_key, 0)
-                .await
-                .map_err(unavailable)?;
-            decode(found.value).map_err(unavailable)
+        let active_key = active_key(worker_id)?;
+        self.transact(&[record_key.clone(), active_key], |found| {
+            if let Some(record) = decode(found[0].clone()).map_err(unavailable)?
+                && record.worker_id != worker_id
+            {
+                return Err(Error::Invalid(format!(
+                    "deployment {deployment_id} belongs to another Worker"
+                )));
+            }
+            if found[1].as_deref() == Some(deployment_id.as_bytes()) {
+                return Err(Error::Invalid(format!(
+                    "deployment {deployment_id} is active"
+                )));
+            }
+            Ok(vec![(record_key.clone(), None)])
         })
         .await?;
-        // A rerun after the record went finds none and only releases.
-        if let Some(stored) = stored {
-            let active_key = active_key(&stored.worker_id)?;
-            self.transact(&[record_key.clone(), active_key], |found| {
-                if found[0].is_none() {
-                    return Ok(Vec::new());
-                }
-                if found[1].as_deref() == Some(deployment_id.as_bytes()) {
-                    return Err(Error::Invalid(format!(
-                        "deployment {deployment_id} is active"
-                    )));
-                }
-                Ok(vec![(record_key.clone(), None)])
-            })
-            .await?;
-        }
         let paths: Vec<String> = files.iter().filter_map(|f| f.path.clone()).collect();
         let artifacts: Vec<Hash> = files.iter().map(|f| Hash::of(&f.bytes)).collect();
         self.publisher
@@ -308,9 +312,11 @@ impl Deployer {
             .await
     }
 
-    /// Reads `keys` at one revision of the namespace, has `plan` turn their values into changes, and commits those
-    /// only while the namespace is still at that revision; planned again from the newer head otherwise. No changes
-    /// commit nothing. Returns the revision from which the planned state is readable.
+    /// Reads `keys` at one revision of the namespace and has `plan` decide from their values: changes to them, or an
+    /// [`Error::Invalid`] refusal. Either way it commits every key read, as read unless the plan changes it, only while
+    /// the namespace is still at that revision, and plans again from the newer head otherwise. So every outcome, a
+    /// refusal or a plan that changes nothing too, rests on the namespace's state at the commit, never on an owner
+    /// that was behind. Returns the commit's revision, from which the planned state is readable.
     async fn transact(
         &self,
         keys: &[Vec<u8>],
@@ -319,12 +325,16 @@ impl Deployer {
         let mut at = 0;
         for _ in 0..PLANS {
             let (revision, found) = self.snapshot(keys, at).await?;
-            let changes = plan(&found)?;
-            if changes.is_empty() {
-                return Ok(revision);
+            let planned = plan(&found);
+            let mut changes: BTreeMap<_, _> = keys.iter().cloned().zip(found).collect();
+            match &planned {
+                Ok(planned) => changes.extend(planned.iter().cloned()),
+                Err(Error::Invalid(_)) => {}
+                Err(error) => return Err(error.clone()),
             }
-            // A lost acknowledgment retries with the same expectation, finds the namespace moved on, and plans again:
-            // the second plan sees its own write and changes nothing.
+            let changes: Changes = changes.into_iter().collect();
+            // A lost acknowledgment retries with the same expectation, finds the namespace moved on, and plans again
+            // from a state that holds its own write.
             match retry(|| {
                 self.publisher
                     .bulks
@@ -333,7 +343,8 @@ impl Deployer {
             .await
             {
                 Err(Error::Conflict(head)) => at = head,
-                result => return result,
+                Ok(committed) => return planned.map(|_| committed),
+                Err(error) => return Err(error),
             }
         }
         Err(Error::Unavailable(format!(
