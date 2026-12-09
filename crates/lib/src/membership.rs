@@ -13,14 +13,12 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use prost::Message;
-use tokio::time::Instant;
 use tonic::Status;
 
 use crate::node::ServiceConfig;
-use crate::placement::{Directory, Owner, State};
+use crate::placement::{Directory, Owner, State, span_end};
 use crate::reconciliation::drain::{self, Drain, Scope};
 use crate::relays::client::{Selection, Session, Target, applied_at};
 use crate::replication::pb;
@@ -130,11 +128,7 @@ fn spans_valid(spans: &[pb::Span]) -> bool {
     let mut from = 0u128;
     !spans.is_empty()
         && spans.iter().all(|span| {
-            let end = if span.end == 0 {
-                1 << 64
-            } else {
-                u128::from(span.end)
-            };
+            let end = span_end(span.end);
             let ok = u128::from(span.start) >= from && end > u128::from(span.start);
             from = end;
             ok
@@ -147,11 +141,7 @@ fn sizes_valid(sizes: &[pb::RangeSize]) -> bool {
     let mut from = 0u128;
     sizes.iter().all(|size| {
         let Some(span) = &size.span else { return false };
-        let end = if span.end == 0 {
-            1 << 64
-        } else {
-            u128::from(span.end)
-        };
+        let end = span_end(span.end);
         let start = u128::from(span.start);
         let middle = u128::from(size.middle);
         let ok = start >= from
@@ -327,6 +317,19 @@ fn read_snapshot(snapshot: &dyn Snapshot, prefix: &[u8]) -> Result<Parsed, Statu
     }))
 }
 
+fn read_directories(snapshot: &dyn Snapshot, prefix: &[u8]) -> Result<Directories, Status> {
+    let mut range_prefix = prefix.to_vec();
+    range_prefix.extend_from_slice(RANGE.as_bytes());
+    let scan = snapshot
+        .scan(&KeyRange::prefix(range_prefix))
+        .map_err(|e| Status::internal(e.to_string()))?;
+    let (_, directories, _) = parse_generations(scan.map(|entry| {
+        let (key, value) = entry.map_err(|e| Status::internal(e.to_string()))?;
+        Ok((key[prefix.len()..].to_vec(), value))
+    }))?;
+    Ok(directories)
+}
+
 /// Node ID → entry, and the placement directories, from a membership namespace's `(key, value)` rows, as a
 /// subscription stores them or as a relay's `Routes` returns them (#56 / B-25).
 pub fn parse(
@@ -437,6 +440,7 @@ pub struct View {
     published: Published,
     namespace: String,
     seen: Mutex<(Option<u64>, BTreeMap<String, pb::Member>)>,
+    directories: Mutex<(Option<u64>, Directories)>,
 }
 
 impl View {
@@ -447,6 +451,7 @@ impl View {
             published,
             namespace: namespace(service, cell),
             seen: Mutex::default(),
+            directories: Mutex::default(),
         };
         (view, target)
     }
@@ -460,7 +465,33 @@ impl View {
     /// [`crate::placement::serves`] allows. Empty when the dataset has no directory, including for customer KV and before
     /// the first write. Scan and decoding errors from the membership view are returned to the caller.
     pub fn directory(&self, dataset: &str) -> Result<Directory, Status> {
-        Ok(self.published.read()?.1.remove(dataset).unwrap_or_default())
+        let snapshot = self
+            .published
+            .engine
+            .snapshot()
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let applied = applied_at(
+            &*snapshot,
+            DATASET,
+            &self.namespace,
+            &self.published.prefix,
+            None,
+        )
+        .map_err(|error| Status::internal(error.to_string()))?;
+        if let Some(revision) = applied {
+            let cache = self.directories.lock().unwrap();
+            if cache.0 == Some(revision) {
+                return Ok(cache.1.get(dataset).cloned().unwrap_or_default());
+            }
+        }
+        let mut directories = read_directories(&*snapshot, &self.published.prefix)?;
+        if let Some(revision) = applied {
+            let mut cache = self.directories.lock().unwrap();
+            if cache.0.is_none_or(|cached| revision > cached) {
+                *cache = (Some(revision), directories.clone());
+            }
+        }
+        Ok(directories.remove(dataset).unwrap_or_default())
     }
 
     /// [`View::directory`] and the generation of each owner's assignment, for a dataset no relay streams (#114 / S-06).
@@ -521,72 +552,6 @@ pub fn validate_drain(cell: &str, service: &str, id: &str, drain: &Drain) -> Res
         ));
     }
     Ok(())
-}
-
-/// What a cell relay's publisher sees and does, for relay introspection (#17 / B-18b). The publisher in `bedrock-relay`
-/// builds and updates it.
-pub struct Publisher {
-    published: Vec<(&'static str, Published)>,
-    frozen_since: Mutex<Option<Instant>>,
-    directory_writes: Mutex<BTreeMap<String, u64>>,
-}
-
-impl Publisher {
-    pub fn new(published: Vec<(&'static str, Published)>) -> Self {
-        Self {
-            published,
-            frozen_since: Mutex::default(),
-            directory_writes: Mutex::default(),
-        }
-    }
-
-    /// Each service's published members and per-dataset placement directories, as this relay's subscription applied
-    /// them. Returns scan or decoding errors from the membership views.
-    #[allow(clippy::type_complexity)]
-    pub fn views(
-        &self,
-    ) -> Result<Vec<(&'static str, BTreeMap<String, pb::Member>, Directories)>, Status> {
-        self.published
-            .iter()
-            .map(|(service, view)| {
-                view.read()
-                    .map(|(members, directory)| (*service, members, directory))
-            })
-            .collect()
-    }
-
-    /// How long this relay has been without a live majority, so membership and placement are frozen.
-    pub fn frozen(&self) -> Option<Duration> {
-        self.frozen_since
-            .lock()
-            .unwrap()
-            .map(|since| crate::monotonic_now().duration_since(since))
-    }
-
-    /// Successful placement-directory writes by service.
-    pub fn directory_writes(&self) -> BTreeMap<String, u64> {
-        self.directory_writes.lock().unwrap().clone()
-    }
-
-    /// Records whether this pass saw a live majority; the freeze runs from the first pass without one.
-    pub fn set_majority(&self, live: bool) {
-        let mut frozen = self.frozen_since.lock().unwrap();
-        match (live, *frozen) {
-            (true, _) => *frozen = None,
-            (false, None) => *frozen = Some(crate::monotonic_now()),
-            (false, Some(_)) => {}
-        }
-    }
-
-    /// Counts one successful placement-directory write for `service`.
-    pub fn wrote_directory(&self, service: &str) {
-        *self
-            .directory_writes
-            .lock()
-            .unwrap()
-            .entry(service.to_owned())
-            .or_default() += 1;
-    }
 }
 
 #[cfg(test)]

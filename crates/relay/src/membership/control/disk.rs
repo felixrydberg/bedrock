@@ -308,6 +308,13 @@ fn expiry(identity: &str) -> Result<u64, Status> {
         .ok_or_else(|| Status::invalid_argument("invalid idempotency timestamp"))
 }
 
+fn find_pair<'a>(values: &'a [Pair], key: &[u8]) -> Option<&'a Pair> {
+    values
+        .binary_search_by(|pair| pair.key.as_slice().cmp(key))
+        .ok()
+        .map(|index| &values[index])
+}
+
 pub(super) fn validate_request(
     config: &Config,
     state: &State,
@@ -339,10 +346,7 @@ pub(super) fn validate_request(
         .flat_map(|n| &n.values)
         .map(|p| p.key.len() + p.value.len())
         .sum();
-    let old = state.namespaces[&request.namespace]
-        .values
-        .iter()
-        .find(|p| p.key == request.key)
+    let old = find_pair(&state.namespaces[&request.namespace].values, &request.key)
         .map_or(0, |p| p.key.len() + p.value.len());
     if !state.retries.contains_key(&request.idempotency_key)
         && live - old
@@ -416,11 +420,8 @@ fn apply_entry(
                 .get_mut(&request.namespace)
                 .ok_or("committed cell request has unknown namespace")?;
             let conflict = request.expected.is_some_and(|base| base != ns.head);
-            let old = ns
-                .values
-                .iter()
-                .find(|p| p.key == request.key)
-                .map_or(0, |p| p.key.len() + p.value.len());
+            let old =
+                find_pair(&ns.values, &request.key).map_or(0, |p| p.key.len() + p.value.len());
             let full = live - old
                 + request
                     .value
@@ -636,10 +637,7 @@ pub(super) fn validate_drain_target(
         .namespaces
         .get(&request.namespace)
         .ok_or_else(|| Status::invalid_argument("unknown cell control namespace"))?;
-    let pair = ns
-        .values
-        .iter()
-        .find(|pair| pair.key.as_slice() == node.as_bytes())
+    let pair = find_pair(&ns.values, node.as_bytes())
         .ok_or_else(|| Status::failed_precondition("drain target is not a member in this cell"))?;
     let member = pb::Member::decode(pair.value.as_slice())
         .map_err(|_| Status::data_loss("drain target membership is corrupt"))?;

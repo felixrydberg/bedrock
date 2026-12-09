@@ -24,6 +24,8 @@ mod contract;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Bound;
+use std::path::Path;
+use std::sync::Arc;
 
 pub type StorageResult<T> = Result<T, StorageError>;
 
@@ -257,14 +259,6 @@ impl WriteBatch {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct StorageStats {
-    /// Stored keys; adapters may estimate.
-    pub keys: u64,
-    /// Key plus value bytes before engine overhead; adapters may estimate.
-    pub live_bytes: u64,
-}
-
 /// A point-in-time read view. Writes committed after it was taken are not visible through it.
 pub trait Snapshot: Send + Sync {
     fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>>;
@@ -332,8 +326,6 @@ pub trait StorageEngine: Send + Sync {
     /// Atomically replaces all data and revisions with those of `from`. On error the engine is unchanged.
     fn restore(&self, from: &dyn Snapshot) -> StorageResult<()>;
 
-    fn stats(&self) -> StorageResult<StorageStats>;
-
     /// Bytes on disk, or `Unsupported` for engines without a disk.
     fn disk_usage(&self) -> StorageResult<u64>;
 
@@ -397,6 +389,19 @@ pub trait StorageEngine: Send + Sync {
             partition: None,
             detail: "this engine cannot discard part of itself".into(),
         }))
+    }
+}
+
+/// Opens a local storage instance under `data_dir/name`: RocksDB in normal builds, simulated storage under `madsim`.
+pub fn open_local(data_dir: &Path, name: &str) -> StorageResult<Arc<dyn StorageEngine>> {
+    #[cfg(not(madsim))]
+    {
+        rocksdb::RocksDbAdapter::open(&data_dir.join(name), name, &Default::default())
+            .map(|engine| Arc::new(engine) as Arc<dyn StorageEngine>)
+    }
+    #[cfg(madsim)]
+    {
+        Ok(crate::sim::engine(data_dir, name))
     }
 }
 

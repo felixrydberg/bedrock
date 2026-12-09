@@ -67,8 +67,7 @@ impl Rebuild {
 
     /// Returns once the source stops `Rebuilding`.
     async fn quarantined_again(&self, dataset: &str, layer: &'static str) {
-        while self.health.get(dataset, layer).map(|report| report.state) == Some(State::Rebuilding)
-        {
+        while self.health.state(dataset, layer) == Some(State::Rebuilding) {
             tokio::time::sleep(INTERVAL).await;
         }
     }
@@ -112,17 +111,13 @@ impl Reconcile for Rebuild {
                 detail: format!("{layer} {detail}"),
             })
         };
-        if self.health.get(dataset, layer).map(|r| r.state) != Some(State::Rebuilding) {
+        if self.health.state(dataset, layer) != Some(State::Rebuilding) {
             return Err(failed("is not rebuilding"));
         }
         let restore = &self.sources[source];
         let rebuild = async {
             // Ranges a narrowed quarantine recorded before a restart need no new verification.
-            let mut ranges = self
-                .health
-                .get(dataset, layer)
-                .map(|r| r.ranges)
-                .unwrap_or_default();
+            let mut ranges = self.health.ranges(dataset, layer);
 
             if ranges.is_empty()
                 && let Some(found) = restore.narrow().await?

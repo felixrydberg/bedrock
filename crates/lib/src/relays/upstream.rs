@@ -94,7 +94,6 @@ impl Hub {
             }
             for peer in self.0.peers.health().route(&self.0.upstreams) {
                 let result = self.upstream_session(peer, &mut last).await;
-                self.0.stats.connected(None);
                 if let Err(error) = result {
                     tracing::warn!(%peer, %error, "relay upstream failed");
                     self.0.peers.health().trip(peer);
@@ -149,7 +148,6 @@ impl Hub {
                 "upstream must be a higher tier",
             ));
         }
-        self.0.stats.connected(Some(peer));
         *last = Some(peer.to_owned());
         self.0.fresh.lock().unwrap().reconnect();
         // Next expected revision per namespace, from namespace follows and whole-dataset follows alike.
@@ -284,7 +282,6 @@ impl Hub {
             match frame.kind {
                 Some(pb::relay_frame::Kind::Range(range)) => {
                     let key = (range.dataset, range.namespace);
-                    self.0.stats.upstream_head(&key, range.head);
                     self.observe_head(&key, range.head);
                     self.arrived(&key);
                 }

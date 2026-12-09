@@ -21,7 +21,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 
-use bedrock_lib::placement::{Directory, FLUSH_LAG_MS, LOAD_BUCKETS, Owner, State, sub_bucket};
+use bedrock_lib::placement::{
+    Directory, FLUSH_LAG_MS, LOAD_BUCKETS, Owner, State, span_end, sub_bucket,
+};
 use bedrock_lib::replication::pb;
 
 /// The hash space is `[0, 2⁶⁴)`.
@@ -74,11 +76,7 @@ fn reports_of(member: &pb::Member, by: By) -> BTreeMap<u128, Report> {
         .filter_map(|size| {
             let span = size.span.as_ref()?;
             let start = u128::from(span.start);
-            let end = if span.end == 0 {
-                SPACE
-            } else {
-                u128::from(span.end)
-            };
+            let end = span_end(span.end);
             let points = match by {
                 By::Load if size.load.is_empty() => return None,
                 By::Load if size.load.len() == 1 => vec![(start, 0.0), (end, size.load[0] as f64)],
@@ -114,18 +112,13 @@ fn reports_of(member: &pb::Member, by: By) -> BTreeMap<u128, Report> {
         .collect()
 }
 
-/// A span's end, 0 meaning 2⁶⁴.
-pub(crate) fn top(end: u64) -> u128 {
-    if end == 0 { SPACE } else { u128::from(end) }
-}
-
 /// Whether `sizes` cover `[from, end)` and show none of it healing.
 pub(crate) fn healed(sizes: &[pb::RangeSize], from: u128, end: u128) -> bool {
     let mut spans: Vec<(u128, u128, bool)> = sizes
         .iter()
         .filter_map(|s| {
             let span = s.span.as_ref()?;
-            Some((u128::from(span.start), top(span.end), s.healing))
+            Some((u128::from(span.start), span_end(span.end), s.healing))
         })
         .filter(|(start, stop, _)| *start < end && *stop > from)
         .collect();
@@ -228,16 +221,7 @@ impl<'a> Plan<'a> {
         for owners in ranges.values_mut() {
             owners.retain(|o| members.contains_key(&o.node));
         }
-        let by = if members
-            .values()
-            .any(|m| m.sizes.iter().any(|s| s.load.iter().any(|l| *l > 0)))
-        {
-            By::Load
-        } else if members.values().any(|m| !m.sizes.is_empty()) {
-            By::Bytes
-        } else {
-            By::Hash
-        };
+        let by = measure_by(members);
         let reports: BTreeMap<&str, _> = members
             .iter()
             .filter(|(_, m)| !m.sizes.is_empty())
@@ -257,23 +241,42 @@ impl<'a> Plan<'a> {
             lagging: Vec::new(),
             healing: BTreeSet::new(),
         };
+        plan.init_healing();
+        let known = plan.collect_known_and_lagging(&reports);
+        plan.init_weights(&known);
+        plan.init_loads();
+        plan.init_targets(unhealthy, replicas);
+        plan
+    }
+
+    fn init_healing(&mut self) {
         // An owner that has not reported a range whole and unhealing has not shown it healed: a repair's report follows
         // its ready report by up to a measuring period. Where no member reports sizes, nothing heals.
-        let sized = members.values().any(|m| !m.sizes.is_empty());
-        for (&start, owners) in &plan.ranges {
-            let (from, end) = (u128::from(start), plan.end(start));
+        let sized = self.members.values().any(|m| !m.sizes.is_empty());
+        if !sized {
+            return;
+        }
+        for (&start, owners) in &self.ranges {
+            let (from, end) = (u128::from(start), self.end(start));
             let healing = owners
                 .iter()
                 .filter(|o| o.state != State::Populating)
-                .any(|o| !healed(&members[&o.node].sizes, from, end));
-            if sized && healing {
-                plan.healing.insert(start);
+                .any(|o| !healed(&self.members[&o.node].sizes, from, end));
+            if healing {
+                self.healing.insert(start);
             }
         }
-        // The largest estimate of any owner holding the whole range.
+    }
+
+    /// The largest estimate of any owner holding the whole range, and ready ranges whose maintainer's flush lag
+    /// exceeds [`FLUSH_LAG_MS`].
+    fn collect_known_and_lagging<'r>(
+        &mut self,
+        reports: &'r BTreeMap<&str, BTreeMap<u128, Report>>,
+    ) -> BTreeMap<u64, (f64, Option<&'r Points>)> {
         let mut known = BTreeMap::new();
-        for (&start, owners) in &plan.ranges {
-            let (from, end) = (u128::from(start), plan.end(start));
+        for (&start, owners) in &self.ranges {
+            let (from, end) = (u128::from(start), self.end(start));
             let estimates = owners
                 .iter()
                 .filter(|o| o.state != State::Populating)
@@ -284,11 +287,10 @@ impl<'a> Plan<'a> {
             // The first owner not populating writes the range database (`bedrock-volume`'s `cold::maintainer`).
             let maintainer = owners.iter().find(|o| o.state != State::Populating);
             let lag = maintainer.and_then(|o| {
-                let span = members.get(&o.node)?.sizes.iter().find(|s| {
-                    s.span.as_ref().is_some_and(|s| {
-                        u128::from(s.start) == from
-                            && (if s.end == 0 { SPACE } else { u128::from(s.end) }) == end
-                    })
+                let span = self.members.get(&o.node)?.sizes.iter().find(|s| {
+                    s.span
+                        .as_ref()
+                        .is_some_and(|s| u128::from(s.start) == from && span_end(s.end) == end)
                 })?;
                 Some((span.lag_ms, o.node.clone()))
             });
@@ -296,25 +298,29 @@ impl<'a> Plan<'a> {
                 && lag >= FLUSH_LAG_MS
                 && owners.iter().all(|o| o.state == State::Ready)
             {
-                plan.lagging.push((start, node));
+                self.lagging.push((start, node));
             }
         }
+        known
+    }
+
+    fn init_weights(&mut self, known: &BTreeMap<u64, (f64, Option<&Points>)>) {
         let (sum, span): (f64, u128) = known.keys().fold((0.0, 0), |(b, s), start| {
-            (b + known[start].0, s + plan.span(*start))
+            (b + known[start].0, s + self.span(*start))
         });
         let density = if span > 0 { sum / span as f64 } else { 0.0 };
         // Weight per unit reported, and what the whole space weighs on top.
-        let (scale, floor) = match by {
+        let (scale, floor) = match self.by {
             By::Load => (LOAD_SCALE, (sum * LOAD_SCALE * LOAD_FLOOR).max(LOAD_SCALE)),
             _ => (1.0, EMPTY as f64),
         };
-        for start in plan.ranges.keys().copied().collect::<Vec<_>>() {
-            let span = plan.span(start);
-            if by == By::Hash {
-                plan.weights.insert(start, span);
+        for start in self.ranges.keys().copied().collect::<Vec<_>>() {
+            let span = self.span(start);
+            if self.by == By::Hash {
+                self.weights.insert(start, span);
                 continue;
             }
-            let (from, end) = (u128::from(start), plan.end(start));
+            let (from, end) = (u128::from(start), self.end(start));
             let unknown = [(from, 0.0), (end, span as f64 * density)];
             let (_, points) = known.get(&start).copied().unwrap_or((0.0, None));
             let points: Vec<(u128, f64)> = match points {
@@ -328,22 +334,28 @@ impl<'a> Plan<'a> {
             .map(|(x, w)| (x, w * scale + (x - from) as f64 * floor / SPACE as f64))
             .collect();
             let weight = points[points.len() - 1].1.round() as u128;
-            plan.weights.insert(start, weight);
-            plan.points.insert(start, points);
+            self.weights.insert(start, weight);
+            self.points.insert(start, points);
         }
-        let starts: Vec<u64> = plan.ranges.keys().copied().collect();
+    }
+
+    fn init_loads(&mut self) {
+        let starts: Vec<u64> = self.ranges.keys().copied().collect();
         for start in starts {
-            let size = plan.size(start);
-            let owners = &plan.ranges[&start];
-            plan.moving += usize::from(owners.iter().any(|o| o.state != State::Ready));
+            let size = self.size(start);
+            let owners = &self.ranges[&start];
+            self.moving += usize::from(owners.iter().any(|o| o.state != State::Ready));
             for owner in owners.iter().filter(|o| holds(o)) {
-                let node = members.get_key_value(&owner.node).unwrap().0.as_str();
-                *plan.load.entry(node).or_default() += size;
-                plan.held.entry(node).or_default().insert(start);
+                let node = self.members.get_key_value(&owner.node).unwrap().0.as_str();
+                *self.load.entry(node).or_default() += size;
+                self.held.entry(node).or_default().insert(start);
             }
         }
+    }
 
-        let eligible: Vec<(&'a str, &pb::Member)> = members
+    fn init_targets(&mut self, unhealthy: &BTreeSet<String>, replicas: usize) {
+        let eligible: Vec<(&'a str, &pb::Member)> = self
+            .members
             .iter()
             .filter(|(id, m)| {
                 m.status == pb::member::Status::Ready as i32
@@ -354,13 +366,13 @@ impl<'a> Plan<'a> {
             .collect();
         let eligible_ids: BTreeSet<&str> = eligible.iter().map(|(id, _)| *id).collect();
         // Ineligible members keep what they hold; the eligible ones share the rest.
-        let kept: u128 = plan
+        let kept: u128 = self
             .load
             .iter()
             .filter(|(n, _)| !eligible_ids.contains(*n))
             .map(|(_, l)| l)
             .sum();
-        let total: u128 = plan.weights.values().sum();
+        let total: u128 = self.weights.values().sum();
         let demand = replicas as f64 * total as f64 - kept as f64;
         // Each member's share of its scarcest resource. A resource some member leaves unset (0) is ignored.
         let mut weight = vec![f64::INFINITY; eligible.len()];
@@ -381,11 +393,10 @@ impl<'a> Plan<'a> {
         let total: f64 = weight.iter().sum();
         for ((node, _), w) in eligible.iter().zip(weight) {
             let target = (w / total * demand).max(1.0);
-            let load = *plan.load.entry(node).or_default();
-            plan.target.insert(node, target);
-            plan.order.insert((ratio(load, target), node));
+            let load = *self.load.entry(node).or_default();
+            self.target.insert(node, target);
+            self.order.insert((ratio(load, target), node));
         }
-        plan
     }
 
     /// Gives every range missing owners new `populating` ones, fewest owners first. A ready range is split so the new
@@ -877,6 +888,19 @@ impl<'a> Plan<'a> {
         nodes
             .filter(|n| self.domain(n).is_none_or(|d| named.insert(d)))
             .count()
+    }
+}
+
+fn measure_by(members: &BTreeMap<String, pb::Member>) -> By {
+    if members
+        .values()
+        .any(|m| m.sizes.iter().any(|s| s.load.iter().any(|l| *l > 0)))
+    {
+        By::Load
+    } else if members.values().any(|m| !m.sizes.is_empty()) {
+        By::Bytes
+    } else {
+        By::Hash
     }
 }
 

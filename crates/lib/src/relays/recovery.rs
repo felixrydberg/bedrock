@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use prost::Message;
@@ -8,7 +9,9 @@ use tonic::Status;
 
 use super::{Hub, IDLE, MAX_BYTES, PROGRESS, RECOVERY_WAIT, StreamKey, client, selects, span};
 use crate::placement::hash_of;
+use crate::replication::log::Watched;
 use crate::replication::pb;
+use crate::replication::writer::{RecoveryLease, Writer};
 use crate::transport::Class;
 
 impl Hub {
@@ -113,6 +116,197 @@ impl Hub {
             .await)
     }
 
+    /// Streams a consistent snapshot from the local write API's `writer` to subscriber `id`,
+    /// returning `Ok(Some((target, pin)))` on completion or `Ok(None)` if the subscription closed.
+    pub(super) async fn writer_bootstrap(
+        &self,
+        id: u64,
+        key: &StreamKey,
+        generation: u64,
+        writer: &Arc<Writer>,
+    ) -> Result<Option<(u64, Arc<RecoveryLease>)>, Status> {
+        let (mut view, pin) = writer
+            .begin_recovery(&key.0.0, &key.0.1)
+            .await
+            .map_err(|e| Status::unavailable(e.to_string()))?;
+        let mut hash =
+            client::bootstrap_digest(&key.0.0, &key.0.1, view.sequence, view.committed_at);
+        let base = pb::Bootstrap {
+            dataset: key.0.0.clone(),
+            namespace: key.0.1.clone(),
+            boundary: view.sequence,
+            committed_at: view.committed_at,
+            begin: false,
+            end: false,
+            entries: Vec::new(),
+            checksum: Vec::new(),
+            span: span(key.1),
+            ..Default::default()
+        };
+        if !self
+            .send_scoped(
+                id,
+                key,
+                generation,
+                pb::relay_frame::Kind::Bootstrap(pb::Bootstrap {
+                    begin: true,
+                    ..base.clone()
+                }),
+            )
+            .await
+        {
+            return Ok(None);
+        }
+        loop {
+            if self.current(id, key, generation).is_none() {
+                return Ok(None);
+            }
+            if !pin.valid() {
+                return Err(Status::deadline_exceeded(
+                    "bootstrap lease expired during transfer",
+                ));
+            }
+            let page = tokio::time::timeout(IDLE, view.next_page())
+                .await
+                .map_err(|_| Status::deadline_exceeded("bootstrap scan stalled"))?
+                .map_err(|e| Status::unavailable(e.to_string()))?;
+            if !pin.valid() {
+                return Err(Status::deadline_exceeded(
+                    "bootstrap lease expired during transfer",
+                ));
+            }
+            if page.is_empty() {
+                break;
+            }
+            let mut entries = Vec::new();
+            for (k, v) in page {
+                if !selects(key, hash_of(&key.0.0, &key.0.1, &k)) {
+                    continue;
+                }
+                for part in [&k, &v] {
+                    hash.update((part.len() as u64).to_be_bytes());
+                    hash.update(part);
+                }
+                entries.push(pb::StateEntry { key: k, value: v });
+            }
+            // Empty filtered pages still make scan progress visible downstream.
+            let chunk = pb::Bootstrap {
+                entries,
+                ..base.clone()
+            };
+            if chunk.encoded_len().saturating_add(16) > MAX_BYTES {
+                return Err(Status::resource_exhausted(
+                    "state entry cannot fit bounded bootstrap frame",
+                ));
+            }
+            if !self
+                .send_scoped(id, key, generation, pb::relay_frame::Kind::Bootstrap(chunk))
+                .await
+            {
+                return Ok(None);
+            }
+            pin.renew();
+            tokio::task::yield_now().await;
+        }
+        if !pin.valid() {
+            return Err(Status::deadline_exceeded(
+                "bootstrap lease expired during transfer",
+            ));
+        }
+        if !self
+            .send_scoped(
+                id,
+                key,
+                generation,
+                pb::relay_frame::Kind::Bootstrap(pb::Bootstrap {
+                    end: true,
+                    checksum: hash.finalize().to_vec(),
+                    ..base
+                }),
+            )
+            .await
+        {
+            return Ok(None);
+        }
+        let target = self
+            .source_head(&key.0)
+            .unwrap_or(view.sequence)
+            .max(view.sequence);
+        self.send_scoped(
+            id,
+            key,
+            generation,
+            pb::relay_frame::Kind::Range(pb::ReplayRange {
+                dataset: key.0.0.clone(),
+                namespace: key.0.1.clone(),
+                first: 0,
+                last: 0,
+                head: target,
+                recovered: false,
+                span: span(key.1),
+            }),
+        )
+        .await;
+        self.advance(id, key, generation, view.sequence);
+        self.baseline(id, key, generation, view.sequence);
+        Ok(Some((target, pin)))
+    }
+
+    /// Waits up to `IDLE` for the downstream subscriber to acknowledge through `applied`,
+    /// sending keepalive `Progress` ticks upstream meanwhile, then forwards the `Ack` upstream.
+    /// Returns `Ok(false)` if the subscription closed while waiting.
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_acked_and_forward(
+        &self,
+        id: u64,
+        key: &StreamKey,
+        generation: u64,
+        woken: &Arc<Watched<u64>>,
+        applied: u64,
+        tx: &mpsc::Sender<pb::RelayRequest>,
+        progress: &mut tokio::time::Interval,
+        stalled: &'static str,
+    ) -> Result<bool, Status> {
+        let acked = tokio::time::timeout(IDLE, async {
+            loop {
+                let version = woken.get();
+                let Some((_, acked, _)) = self.current(id, key, generation) else {
+                    return Ok::<bool, Status>(false);
+                };
+                if acked >= applied {
+                    return Ok(true);
+                }
+                tokio::select! {
+                    biased;
+                    _ = woken.wait_until(|v| *v != version) => {},
+                    _ = progress.tick() => {
+                        tx.send(pb::RelayRequest {
+                            kind: Some(pb::relay_request::Kind::Progress(true)),
+                        })
+                        .await
+                        .map_err(|_| Status::unavailable("recovery requests closed"))?;
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| Status::deadline_exceeded(stalled))??;
+        if !acked {
+            return Ok(false);
+        }
+        tx.send(pb::RelayRequest {
+            kind: Some(pb::relay_request::Kind::Ack(pb::Ack {
+                dataset: key.0.0.clone(),
+                namespace: key.0.1.clone(),
+                applied,
+                span: span(key.1),
+            })),
+        })
+        .await
+        .map_err(|_| Status::unavailable("recovery requests closed"))?;
+        Ok(true)
+    }
+
     /// A slot among this relay's concurrent recoveries. Waiting keeps them moving: a refusal costs the subscriber its next
     /// retry, however soon a slot frees.
     pub(super) async fn recovery_permit(
@@ -168,6 +362,17 @@ impl Hub {
                 .await
                 .unwrap();
                 let Some((from, force)) = self.recovery_start(id, key, generation, force) else {
+                    return Ok(());
+                };
+                let Some(woken) = self
+                    .0
+                    .subscribers
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .and_then(|s| s.follows.get(key).filter(|i| i.generation == generation))
+                    .map(|i| i.woken.clone())
+                else {
                     return Ok(());
                 };
                 let request = pb::Follow {
@@ -272,35 +477,21 @@ impl Hub {
                                 return Ok(());
                             }
                             self.advance(id, key, generation, through);
-                            tokio::time::timeout(IDLE, async {
-                                loop {
-                                    let Some((_, acked, _)) = self.current(id, key, generation)
-                                    else {
-                                        return Err(Status::cancelled("subscription closed"));
-                                    };
-                                    if acked >= through {
-                                        return Ok(());
-                                    }
-                                    tokio::select! {biased;
-                                        _ = tokio::time::sleep(Duration::from_millis(10)) => {},
-                                        _ = progress.tick() => tx.send(pb::RelayRequest { kind: Some(pb::relay_request::Kind::Progress(true)) }).await.map_err(|_| Status::unavailable("recovery requests closed"))?,
-                                    }
-                                }
-                            })
-                            .await
-                            .map_err(|_| {
-                                Status::deadline_exceeded("recovery acknowledgement stalled")
-                            })??;
-                            tx.send(pb::RelayRequest {
-                                kind: Some(pb::relay_request::Kind::Ack(pb::Ack {
-                                    dataset: key.0.0.clone(),
-                                    namespace: key.0.1.clone(),
-                                    applied: through,
-                                    span: span(key.1),
-                                })),
-                            })
-                            .await
-                            .map_err(|_| Status::unavailable("recovery requests closed"))?;
+                            if !self
+                                .wait_acked_and_forward(
+                                    id,
+                                    key,
+                                    generation,
+                                    &woken,
+                                    through,
+                                    &tx,
+                                    &mut progress,
+                                    "recovery acknowledgement stalled",
+                                )
+                                .await?
+                            {
+                                return Ok(());
+                            }
                             if !recovering && target.is_some_and(|t| through >= t) {
                                 return Ok(());
                             }
@@ -319,36 +510,21 @@ impl Hub {
                                 self.advance(id, key, generation, boundary);
                                 self.baseline(id, key, generation, boundary);
                                 // Keep this connection (and its lease) until downstream install is acknowledged.
-                                tokio::time::timeout(IDLE, async {
-                                    loop {
-                                        let Some((_, acked, _)) = self.current(id, key, generation)
-                                        else {
-                                            return Ok(());
-                                        };
-                                        if acked >= boundary {
-                                            break;
-                                        }
-                                        tokio::select! {biased;
-                                            _ = tokio::time::sleep(Duration::from_millis(10)) => {},
-                                            _ = progress.tick() => tx.send(pb::RelayRequest { kind: Some(pb::relay_request::Kind::Progress(true)) }).await.map_err(|_| Status::unavailable("recovery requests closed"))?,
-                                        }
-                                    }
-                                    Ok::<(), Status>(())
-                                })
-                                .await
-                                .map_err(|_| {
-                                    Status::deadline_exceeded("bootstrap acknowledgement stalled")
-                                })??;
-                                tx.send(pb::RelayRequest {
-                                    kind: Some(pb::relay_request::Kind::Ack(pb::Ack {
-                                        dataset: key.0.0.clone(),
-                                        namespace: key.0.1.clone(),
-                                        applied: boundary,
-                                        span: span(key.1),
-                                    })),
-                                })
-                                .await
-                                .map_err(|_| Status::unavailable("recovery requests closed"))?;
+                                if !self
+                                    .wait_acked_and_forward(
+                                        id,
+                                        key,
+                                        generation,
+                                        &woken,
+                                        boundary,
+                                        &tx,
+                                        &mut progress,
+                                        "bootstrap acknowledgement stalled",
+                                    )
+                                    .await?
+                                {
+                                    return Ok(());
+                                }
                             }
                         }
                         Some(pb::relay_frame::Kind::Error(e)) => {

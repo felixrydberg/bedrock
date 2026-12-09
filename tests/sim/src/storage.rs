@@ -20,7 +20,7 @@ use super::namespace::{
 };
 use super::{
     Entry, ErrorContext, KeyRange, Scan, Snapshot, StorageEngine, StorageError, StorageResult,
-    StorageStats, WriteBatch, WriteOp,
+    WriteBatch, WriteOp,
 };
 
 /// A running hash of everything a simulation decided and did, each with its simulated time. Two runs match only if every
@@ -1365,10 +1365,6 @@ impl StorageEngine for SimEngine {
         self.inner.restore(from)?;
         self.lock_damaged().clear();
         Ok(())
-    }
-
-    fn stats(&self) -> StorageResult<StorageStats> {
-        self.inner.stats()
     }
 
     fn disk_usage(&self) -> StorageResult<u64> {

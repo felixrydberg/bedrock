@@ -56,7 +56,7 @@ pub async fn run(config: RelayConfig) -> Result<(), ConfigError> {
     if let Some(mb) = config.node.budget.disk_mb {
         replay_config.max_bytes = replay_config.max_bytes.min(mb.saturating_mul(1024 * 1024));
     }
-    let replay = storage(&config.node, "replay")
+    let replay = bedrock_lib::storage::open_local(&config.node.data_dir, "replay")
         .and_then(|engine| bedrock_lib::relays::replay::Replay::open(engine, replay_config));
     let replay = match replay {
         Ok(replay) => Some(Arc::new(replay)),
@@ -70,7 +70,7 @@ pub async fn run(config: RelayConfig) -> Result<(), ConfigError> {
     let control = if let Some(settings) = &config.membership {
         let mut voters = config.replay_peers.clone();
         voters.push(config.node.advertised());
-        let engine = storage(&config.node, "control")
+        let engine = bedrock_lib::storage::open_local(&config.node.data_dir, "control")
             .map_err(|error| ConfigError(format!("cell control: {error}")))?;
         let (control, running) = membership::control::Control::start(
             engine,
@@ -108,7 +108,6 @@ pub async fn run(config: RelayConfig) -> Result<(), ConfigError> {
         hub = hub.with_control(control.clone());
     }
     tasks.push(hub.start());
-    let mut publisher = None;
     // Every relay serves and watches its siblings; only cell relays with membership also publish.
     let (siblings, watching) = bedrock_lib::relays::siblings::Siblings::start(
         hub.clone(),
@@ -118,7 +117,7 @@ pub async fn run(config: RelayConfig) -> Result<(), ConfigError> {
     );
     tasks.push(watching);
     if let Some(settings) = &config.membership {
-        let (publishing, published) = membership::Cell::start(
+        let publishing = membership::Cell::start(
             &admin,
             hub.clone(),
             peers,
@@ -130,20 +129,13 @@ pub async fn run(config: RelayConfig) -> Result<(), ConfigError> {
         )
         .map_err(|e| ConfigError(format!("membership: {e}")))?;
         tasks.push(publishing);
-        publisher = Some(published);
     }
     let tier = match config.tier {
         node::Tier::Cell => "cell",
         node::Tier::Dc => "dc",
         node::Tier::Region => "region",
     };
-    bedrock_lib::relays::introspection::register(
-        &admin,
-        &hub,
-        tier,
-        &config.node.location.cell,
-        publisher,
-    );
+    bedrock_lib::relays::metrics::register(&admin, &hub, tier, &config.node.location.cell);
     let router = bedrock_lib::transport::server(tls.as_ref())
         .add_service(bedrock_lib::replication::pb::relay_server::RelayServer::new(hub.clone()))
         .add_service(
@@ -180,24 +172,4 @@ pub async fn run(config: RelayConfig) -> Result<(), ConfigError> {
     }
     tracing::info!("shutting down");
     result
-}
-
-// Adapter boundary: control is durable authority; replay remains independently disposable.
-fn storage(
-    config: &node::NodeConfig,
-    name: &str,
-) -> bedrock_lib::storage::StorageResult<Arc<dyn bedrock_lib::storage::StorageEngine>> {
-    #[cfg(not(madsim))]
-    {
-        bedrock_lib::storage::rocksdb::RocksDbAdapter::open(
-            &config.data_dir.join(name),
-            name,
-            &Default::default(),
-        )
-        .map(|engine| Arc::new(engine) as Arc<dyn bedrock_lib::storage::StorageEngine>)
-    }
-    #[cfg(madsim)]
-    {
-        Ok(bedrock_lib::sim::engine(&config.data_dir, name))
-    }
 }

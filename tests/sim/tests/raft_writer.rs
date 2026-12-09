@@ -96,20 +96,23 @@ async fn commit(addresses: &[String], key: &str, value: &str) -> u64 {
     }
 }
 
-/// Which voter serves, from its introspection.
-async fn leader() -> Option<usize> {
+/// Which voter serves, probed via a non-mutating `If-Match` check on the write endpoint.
+async fn leader(not: Option<usize>) -> Option<usize> {
     for (i, ip) in VOTERS.iter().enumerate() {
-        if let Ok((_, body)) = harness::http_send(
-            &format!("{ip}:7001"),
-            "GET",
-            "/introspect/writer",
-            None,
-            None,
-            Bytes::new(),
-            Duration::from_secs(1),
-        )
-        .await
-            && String::from_utf8_lossy(&body).contains(r#""serving":true"#)
+        if Some(i) == not {
+            continue;
+        }
+        let address = format!("{ip}:7002");
+        let request = hyper::Request::builder()
+            .method("PUT")
+            .uri("/v1/quicksilver/infrastructure/probe")
+            .header("host", &address)
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("if-match", u64::MAX.to_string())
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        if let Ok((hyper::StatusCode::PRECONDITION_FAILED, _)) =
+            bedrock_lib::http::send(&address, None, request, Duration::from_secs(1)).await
         {
             return Some(i);
         }
@@ -122,7 +125,7 @@ async fn wait_for_leader(not: Option<usize>) -> usize {
         "no leader",
         FAILOVER,
         Duration::from_millis(100),
-        || async { leader().await.filter(|&i| Some(i) != not) },
+        || async { leader(not).await },
     )
     .await
 }

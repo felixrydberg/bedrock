@@ -1,7 +1,7 @@
 //! Pushed-data relay sessions, bounded fan-out and disposable replay (#14/B-17, #16/B-18).
 pub mod client;
 pub mod fresh;
-pub mod introspection;
+pub mod metrics;
 pub mod ranges;
 pub mod replay;
 pub mod siblings;
@@ -148,7 +148,7 @@ struct Inner {
     members_changed: Arc<Watched<u64>>,
     /// What each sibling shares, by address (#41 / B-12b).
     shared: Mutex<BTreeMap<String, siblings::Shared>>,
-    stats: introspection::Stats,
+    stats: metrics::Stats,
     /// Freshness asks from subscribers and upward (#140 / B-57b); `fresh_wanted` wakes the upstream session to send.
     fresh: Mutex<fresh::Asks>,
     fresh_wanted: Arc<Watched<u64>>,
@@ -187,8 +187,6 @@ struct Subscriber {
     /// For a pushed dataset that [`crate::datasets::capabilities::reports_holdings`] (`cdn`), the spans whose artifact
     /// bytes it holds (#91 / B-43).
     reported: BTreeMap<String, (u64, Vec<Held>)>,
-    /// When a session that replaced one on another relay opened (#41 / B-12b).
-    moved: Option<tokio::time::Instant>,
 }
 
 struct Interest {

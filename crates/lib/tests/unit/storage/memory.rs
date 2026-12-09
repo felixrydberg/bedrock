@@ -19,17 +19,9 @@ impl Harness for Memory {
 storage_contract!(Memory);
 
 #[test]
-fn exact_stats_and_no_disk() {
+fn memory_engine_has_no_disk() {
     let engine = MemoryEngine::new("test");
     engine.put(b"ab", b"xyz").unwrap();
-    engine.put(b"c", b"").unwrap();
-    assert_eq!(
-        engine.stats().unwrap(),
-        StorageStats {
-            keys: 2,
-            live_bytes: 6
-        }
-    );
     assert!(matches!(
         engine.disk_usage(),
         Err(StorageError::Unsupported(_))

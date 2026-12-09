@@ -59,7 +59,6 @@ fn subscribe(
             pushed: BTreeMap::new(),
             ranges_acked: BTreeMap::new(),
             reported: BTreeMap::new(),
-            moved: None,
         },
     );
     rx

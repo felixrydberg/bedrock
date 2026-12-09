@@ -7,7 +7,9 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
-use super::{Frames, Hub, IDLE, MAX_EVENTS, PROGRESS, Subscriber, WRITER, selectable};
+#[cfg(any(test, feature = "test-support"))]
+use super::selectable;
+use super::{Frames, Hub, IDLE, MAX_EVENTS, PROGRESS, Subscriber, WRITER};
 use crate::replication::log::Watched;
 use crate::replication::pb;
 use crate::transport::{Caller, host_of};
@@ -165,7 +167,7 @@ impl pb::relay_server::Relay for Hub {
         let first = tokio::time::timeout(Duration::from_secs(5), requests.message())
             .await
             .map_err(|_| Status::deadline_exceeded("hello timeout"))??;
-        let (tier, member, moved, child) = match first.and_then(|r| r.kind) {
+        let (tier, member, child) = match first.and_then(|r| r.kind) {
             Some(pb::relay_request::Kind::Hello(hello))
                 if hello.version == 1
                     && hello.tier < self.0.tier
@@ -176,7 +178,7 @@ impl pb::relay_server::Relay for Hub {
                 let child = child(caller.as_ref(), &hello).inspect_err(
                     |status| tracing::warn!(?caller, %status, "relay session rejected"),
                 )?;
-                (hello.tier, hello.member, hello.moved, child)
+                (hello.tier, hello.member, child)
             }
             _ => {
                 return Err(Status::failed_precondition(
@@ -225,7 +227,6 @@ impl pb::relay_server::Relay for Hub {
                 pushed: BTreeMap::new(),
                 ranges_acked: BTreeMap::new(),
                 reported: BTreeMap::new(),
-                moved: moved.then(crate::monotonic_now),
             },
         );
         self.members_changed();
@@ -257,15 +258,20 @@ impl pb::relay_server::Relay for Hub {
                         Ok(Some(request)) => {
                             received = crate::monotonic_now();
                             match request.kind {
-                                // Only a valid scope counts: a dataset becomes a metric label, so the caller must not pick it.
                                 Some(pb::relay_request::Kind::Follow(f)) => {
-                                    if selectable(&f) { hub.0.stats.followed(&f.dataset) };
+                                    #[cfg(any(test, feature = "test-support"))]
+                                    if selectable(&f) {
+                                        hub.0.stats.followed(&f.dataset);
+                                    }
                                     hub.follow(id, f, Vec::new(), false).await
                                 }
                                 Some(pb::relay_request::Kind::Recover(r)) => {
                                     if tier != 0 { break }
                                     if let Some(f) = r.follow {
-                                        if selectable(&f) { hub.0.stats.recovering(&f.dataset) };
+                                        #[cfg(any(test, feature = "test-support"))]
+                                        if selectable(&f) {
+                                            hub.0.stats.recovering(&f.dataset);
+                                        }
                                         let force = f.from == 0 && !f.namespace.is_empty();
                                         hub.follow(id, f, r.visited, force).await
                                     }

@@ -1,6 +1,6 @@
 use super::*;
 use bedrock_lib::datasets::capabilities::VOLUME;
-use bedrock_lib::membership::Generations;
+use bedrock_lib::membership::{Generations, key};
 use bedrock_lib::placement::State;
 use std::sync::Mutex;
 
