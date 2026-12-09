@@ -1,7 +1,5 @@
 use super::*;
 use crate::replication::Operation;
-use crate::storage::StorageEngine;
-use crate::storage::memory::MemoryEngine;
 use crate::storage::sim::MemoryFactory;
 
 #[test]
@@ -239,38 +237,6 @@ async fn open_validates_metadata_record_keys_and_retry_expiry() {
         Materialized::open(&factory, "kv", "one").await,
         Err(StorageError::Corruption(_))
     ));
-}
-
-#[tokio::test]
-async fn install_is_namespace_scoped_atomic_and_never_goes_backwards() {
-    let factory = MemoryFactory::default();
-    let materialized = Materialized::open(&factory, "kv", "one").await.unwrap();
-    materialized
-        .apply(&[committed(1, 100, b"key", Some(b"value"), None)])
-        .await
-        .unwrap();
-    let view = materialized.view().await.unwrap();
-    let engine = MemoryEngine::new("kv");
-    engine.put(b"one/old", b"old").unwrap();
-    engine.put(b"two/keep", b"keep").unwrap();
-    view.install(&engine, "one", KeyRange::prefix(b"one/"))
-        .unwrap();
-    assert_eq!(engine.get(b"one/key").unwrap(), Some(b"value".to_vec()));
-    assert_eq!(engine.get(b"one/old").unwrap(), None);
-    assert_eq!(engine.get(b"two/keep").unwrap(), Some(b"keep".to_vec()));
-    assert_eq!(engine.revision("one").unwrap(), Some(1));
-    assert!(
-        view.install(&engine, "two", KeyRange::prefix(b"two/"))
-            .is_err()
-    );
-    let mut newer = WriteBatch::default();
-    newer.set_revision("one", 2);
-    engine.write(newer).unwrap();
-    assert!(
-        view.install(&engine, "one", KeyRange::prefix(b"one/"))
-            .is_err()
-    );
-    assert_eq!(engine.get(b"one/key").unwrap(), Some(b"value".to_vec()));
 }
 
 #[test]
@@ -637,15 +603,9 @@ async fn a_failed_write_is_read_back_from_storage() {
     assert_eq!(materialized.progress().await.unwrap().sequence, 2);
 }
 
-/// Long enough for a real reader to poll a publication in; a model reader sees one at once.
-const PUBLISHED: Duration = Duration::from_secs(5);
-
-/// What every factory's read-only readers must do (#57 / B-39).
-async fn reader_contract(factory: &dyn NamespaceFactory) {
-    assert!(
-        Reader::open(factory, "kv", "one").await.unwrap().is_none(),
-        "no writer has created the database"
-    );
+/// Read-only durable metadata checks (`state`) without fencing the writer.
+async fn state_contract(factory: &dyn NamespaceFactory) {
+    assert_eq!(state(factory, "kv", "one").await.unwrap(), None);
     let writer = Materialized::open(factory, "kv", "one").await.unwrap();
     writer
         .apply(&[
@@ -654,55 +614,25 @@ async fn reader_contract(factory: &dyn NamespaceFactory) {
         ])
         .await
         .unwrap();
-    // The batch is buffered, not published: a reader sees none of it.
-    let reader = Reader::open(factory, "kv", "one").await.unwrap().unwrap();
-    assert_eq!(reader.position().await.unwrap(), Position::default());
-    assert_eq!(
-        reader.get(b"a", 0, Duration::ZERO).await.unwrap(),
-        (None, Position::default())
-    );
-    assert!(matches!(
-        reader.get(b"a", 2, Duration::ZERO).await,
-        Err(StorageError::Unavailable(_))
-    ));
+    // Buffered, not flushed: a read-only check sees no committed metadata.
+    assert_eq!(state(factory, "kv", "one").await.unwrap(), None);
 
     writer.persist(&[], None).await.unwrap();
-    let (value, position) = reader.get(b"a", 2, PUBLISHED).await.unwrap();
-    assert_eq!(value, Some(b"1".to_vec()));
-    assert_eq!(
-        position,
-        Position {
-            sequence: 2,
-            committed_at: 200
-        }
-    );
+    let stored = state(factory, "kv", "one").await.unwrap().unwrap();
+    assert_eq!((stored.sequence, stored.committed_at), (2, 200));
 
-    // Opening the reader fenced nothing: the writer keeps committing, and its delete is proven at its revision.
+    // Reading metadata fenced nothing: the writer keeps committing.
     writer
         .apply(&[committed(3, 300, b"a", None, None)])
         .await
         .unwrap();
     writer.persist(&[], None).await.unwrap();
-    let (value, position) = reader.get(b"a", 3, PUBLISHED).await.unwrap();
-    assert_eq!((value, position.sequence), (None, 3));
-    let (page, _) = reader.list(b"", None, 10, 3, PUBLISHED).await.unwrap();
-    assert_eq!(page, vec![(b"b".to_vec(), b"2".to_vec())]);
-    let (page, _) = reader
-        .list(b"", Some(b"b"), 10, 3, PUBLISHED)
-        .await
-        .unwrap();
-    assert!(page.is_empty());
-    assert!(
-        Reader::open(factory, "kv", "two").await.unwrap().is_none(),
-        "another namespace is its own database"
+    assert_eq!(
+        state(factory, "kv", "one").await.unwrap().unwrap().sequence,
+        3
     );
-    reader.close().await.unwrap();
+    assert_eq!(state(factory, "kv", "two").await.unwrap(), None);
     writer.close().await.unwrap();
-
-    // A reopened reader starts where the published state is.
-    let reopened = Reader::open(factory, "kv", "one").await.unwrap().unwrap();
-    assert_eq!(reopened.position().await.unwrap().sequence, 3);
-    reopened.close().await.unwrap();
 }
 
 /// Writes `m` as raw bytes, bypassing [`Materialized`].
@@ -713,7 +643,7 @@ async fn publish_raw(factory: &dyn NamespaceFactory, namespace: &str, changes: C
     db.close().await.unwrap();
 }
 
-async fn reader_corruption_contract(factory: &dyn NamespaceFactory) {
+async fn state_corruption_contract(factory: &dyn NamespaceFactory) {
     publish_raw(
         factory,
         "garbled",
@@ -721,7 +651,7 @@ async fn reader_corruption_contract(factory: &dyn NamespaceFactory) {
     )
     .await;
     assert!(matches!(
-        Reader::open(factory, "kv", "garbled").await,
+        state(factory, "kv", "garbled").await,
         Err(StorageError::Corruption(_))
     ));
     publish_raw(
@@ -731,7 +661,7 @@ async fn reader_corruption_contract(factory: &dyn NamespaceFactory) {
     )
     .await;
     assert!(matches!(
-        Reader::open(factory, "kv", "headless").await,
+        state(factory, "kv", "headless").await,
         Err(StorageError::Corruption(_))
     ));
     let mut wrong_scope = StateRecord {
@@ -751,7 +681,7 @@ async fn reader_corruption_contract(factory: &dyn NamespaceFactory) {
     )
     .await;
     assert!(matches!(
-        Reader::open(factory, "kv", "moved").await,
+        state(factory, "kv", "moved").await,
         Err(StorageError::Corruption(_))
     ));
     wrong_scope.namespace = "fine".into();
@@ -761,32 +691,33 @@ async fn reader_corruption_contract(factory: &dyn NamespaceFactory) {
         vec![(b"m".to_vec(), Some(wrong_scope.encode_to_vec()))],
     )
     .await;
-    Reader::open(factory, "kv", "fine")
-        .await
-        .unwrap()
-        .unwrap()
-        .close()
-        .await
-        .unwrap();
+    assert_eq!(
+        state(factory, "kv", "fine")
+            .await
+            .unwrap()
+            .unwrap()
+            .sequence,
+        1
+    );
 }
 
 #[tokio::test]
-async fn model_reader_contract() {
-    reader_contract(&MemoryFactory::default()).await;
-    reader_corruption_contract(&MemoryFactory::default()).await;
+async fn model_state_contract() {
+    state_contract(&MemoryFactory::default()).await;
+    state_corruption_contract(&MemoryFactory::default()).await;
 }
 
 #[cfg(not(madsim))]
 #[tokio::test]
-async fn actual_slatedb_reader_contract() {
+async fn actual_slatedb_state_contract() {
     let store = Arc::new(object_store::memory::InMemory::new());
-    reader_contract(&crate::storage::slate::SlateFactory::new(store)).await;
+    state_contract(&crate::storage::slate::SlateFactory::new(store)).await;
     let store = Arc::new(object_store::memory::InMemory::new());
-    reader_corruption_contract(&crate::storage::slate::SlateFactory::new(store)).await;
+    state_corruption_contract(&crate::storage::slate::SlateFactory::new(store)).await;
 }
 
 #[tokio::test]
-async fn a_crash_never_shows_a_reader_an_unpublished_batch() {
+async fn a_crash_never_shows_unpublished_state() {
     let factory = MemoryFactory::default();
     let writer = Materialized::open(&factory, "kv", "one").await.unwrap();
     writer
@@ -798,8 +729,13 @@ async fn a_crash_never_shows_a_reader_an_unpublished_batch() {
         .apply(&[committed(2, 200, b"a", Some(b"lost"), None)])
         .await
         .unwrap();
-    let reader = Reader::open(&factory, "kv", "one").await.unwrap().unwrap();
     factory.crash().unwrap();
-    let (value, position) = reader.get(b"a", 0, Duration::ZERO).await.unwrap();
-    assert_eq!((value, position.sequence), (Some(b"1".to_vec()), 1));
+    assert_eq!(
+        state(&factory, "kv", "one")
+            .await
+            .unwrap()
+            .unwrap()
+            .sequence,
+        1
+    );
 }

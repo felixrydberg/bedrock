@@ -353,7 +353,6 @@ impl Leader {
             }
             self.tail_entries.fetch_add(1, Ordering::SeqCst);
             ns.wake.notify_one();
-            self.gauges(writer);
         }
         if durable_mode && needs > state.durable {
             if let Some(reply) = reply {
@@ -363,15 +362,5 @@ impl Leader {
         }
         drop(state);
         answer(reply, result);
-    }
-
-    pub(super) fn gauges(&self, writer: &Writer) {
-        let metrics = &writer.persistence.metrics;
-        metrics
-            .tail_entries
-            .set(self.tail_entries.load(Ordering::SeqCst) as i64);
-        metrics
-            .tail_bytes
-            .set(self.tail_bytes.load(Ordering::SeqCst) as i64);
     }
 }

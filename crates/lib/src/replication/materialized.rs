@@ -12,11 +12,9 @@ use tokio::sync::Mutex;
 use super::Event;
 use super::pb;
 use crate::storage::namespace::{
-    Changes, NamespaceDatabase, NamespaceFactory, NamespaceReader, NamespaceScan, valid_identity,
+    Changes, NamespaceDatabase, NamespaceFactory, NamespaceScan, valid_identity,
 };
-use crate::storage::{
-    Entry, ErrorContext, KeyRange, StorageEngine, StorageError, StorageResult, WriteBatch,
-};
+use crate::storage::{Entry, ErrorContext, StorageError, StorageResult};
 
 pub const DEFAULT_RETENTION_MS: u64 = 86_400_000;
 /// The layout of namespace databases this code writes; customer-KV directory records note it (#56 / B-25).
@@ -170,48 +168,6 @@ pub struct View {
     pub raft: Option<RaftPosition>,
 }
 
-impl View {
-    /// Installs a coherent view into one physical namespace range in a pushed dataset's engine.
-    pub fn install(
-        &self,
-        engine: &(impl StorageEngine + ?Sized),
-        namespace: &str,
-        prefix: KeyRange,
-    ) -> StorageResult<()> {
-        let invalid = |detail: &str| {
-            StorageError::Unavailable(ErrorContext {
-                engine: "materialized",
-                instance: format!("{}/{}", self.dataset, self.namespace),
-                file: None,
-                partition: None,
-                detail: detail.into(),
-            })
-        };
-        if namespace != self.namespace
-            || engine
-                .revision(namespace)?
-                .is_some_and(|revision| revision > self.sequence)
-        {
-            return Err(invalid(
-                "namespace mismatch or target older than installed state",
-            ));
-        }
-        let mut batch = WriteBatch::default();
-        batch.delete_range(prefix.clone());
-        for (key, value) in &self.values {
-            let physical = [prefix.start.as_slice(), key.as_slice()].concat();
-            if !prefix.contains(&physical) {
-                return Err(invalid(
-                    "namespace key is outside supplied installation range",
-                ));
-            }
-            batch.put(physical, value.clone());
-        }
-        batch.set_revision(namespace, self.sequence);
-        engine.write(batch)
-    }
-}
-
 #[derive(Clone, PartialEq, Message)]
 struct StateRecord {
     #[prost(uint32, tag = "1")]
@@ -325,11 +281,12 @@ pub(crate) fn validate_scope(dataset: &str, namespace: &str) -> StorageResult<()
 }
 
 /// The validated `m` record: what a namespace's stored state represents.
-struct State {
-    sequence: u64,
-    committed_at: u64,
-    pruned_through: u64,
-    raft: Option<RaftPosition>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct State {
+    pub sequence: u64,
+    pub committed_at: u64,
+    pub pruned_through: u64,
+    pub raft: Option<RaftPosition>,
 }
 
 fn decode_state(dataset: &str, namespace: &str, value: &[u8]) -> StorageResult<State> {
@@ -543,6 +500,7 @@ impl Materialized {
     /// Buffers `entries` without flushing: not durable, so nothing may acknowledge it. [`Self::persist`] is the write
     /// path (it applies and flushes, and with no entries flushes what is buffered); this stages a batch for the
     /// buffered-versus-durable storage tests.
+    #[cfg(test)]
     pub async fn apply(&self, entries: &[Committed]) -> StorageResult<()> {
         let mut slot = self.tracked.lock().await;
         self.apply_locked(&mut slot, entries, None).await
@@ -873,13 +831,13 @@ impl Materialized {
     }
 }
 
-/// The Raft position a namespace's durable database represents, read without opening it for writing (which would fence
-/// its writer). `None` without a database or a represented position.
-pub async fn represented(
+/// The validated durable metadata of a namespace, read without opening it for writing (which would fence its writer).
+/// `None` while no database exists or no commit has landed yet.
+pub async fn state(
     factory: &dyn NamespaceFactory,
     dataset: &str,
     namespace: &str,
-) -> StorageResult<Option<RaftPosition>> {
+) -> StorageResult<Option<State>> {
     let Some(reader) = factory.open_reader(dataset, namespace).await? else {
         return Ok(None);
     };
@@ -904,8 +862,20 @@ pub async fn represented(
     let _ = reader.close().await;
     match record? {
         None => Ok(None),
-        Some(record) => Ok(decode_state(dataset, namespace, &record)?.raft),
+        Some(record) => Ok(Some(decode_state(dataset, namespace, &record)?)),
     }
+}
+
+/// The Raft position a namespace's durable database represents, read without opening it for writing (which would fence
+/// its writer). `None` without a database or a represented position.
+pub async fn represented(
+    factory: &dyn NamespaceFactory,
+    dataset: &str,
+    namespace: &str,
+) -> StorageResult<Option<RaftPosition>> {
+    Ok(state(factory, dataset, namespace)
+        .await?
+        .and_then(|s| s.raft))
 }
 
 /// The Raft position checkpoint `id` of a namespace represents, read and validated from the checkpoint itself.
@@ -921,152 +891,6 @@ pub async fn checkpoint_position(
     match record? {
         None => Ok(None),
         Some(record) => Ok(decode_state(dataset, namespace, &record)?.raft),
-    }
-}
-
-/// How often a minimum-revision read rechecks its reader's view, which follows publications on its own. A recheck reads
-/// one key the reader already holds.
-const RECHECK: Duration = Duration::from_millis(100);
-
-/// What a [`Reader`]'s view represents: the namespace revision and its writer's commit time. Revision 0 is a namespace no
-/// write has reached. Engine sequence numbers never appear here.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Position {
-    pub sequence: u64,
-    pub committed_at: u64,
-}
-
-/// Read-only access to a namespace as its writer published it, for customer-KV readers (#57 / B-39). It never writes
-/// namespace data, so it never fences the writer, and it trails the writer by the engine's publication polling.
-pub struct Reader {
-    db: Arc<dyn NamespaceReader>,
-    dataset: String,
-    namespace: String,
-}
-
-impl Reader {
-    /// `None` while no writer has created the namespace's database: every key is absent at revision 0, and the caller
-    /// opens again later rather than keeping an empty view.
-    pub async fn open(
-        factory: &dyn NamespaceFactory,
-        dataset: &str,
-        namespace: &str,
-    ) -> StorageResult<Option<Self>> {
-        validate_scope(dataset, namespace)?;
-        let Some(db) = factory.open_reader(dataset, namespace).await? else {
-            return Ok(None);
-        };
-        let reader = Reader {
-            db,
-            dataset: dataset.into(),
-            namespace: namespace.into(),
-        };
-        if let Err(error) = reader.position().await {
-            let _ = reader.db.close().await;
-            return Err(error);
-        }
-        Ok(Some(reader))
-    }
-
-    fn instance(&self) -> String {
-        format!("{}/{}", self.dataset, self.namespace)
-    }
-
-    /// The revision the view currently represents.
-    pub async fn position(&self) -> StorageResult<Position> {
-        let mut metadata = self.db.get(META_KEY).await?;
-        if metadata.is_none() {
-            // A created database that no commit reached is empty; data without atomic metadata is corruption.
-            if self.db.scan(b"", None, 1).await?.is_empty() {
-                return Ok(Position::default());
-            }
-            // The first commit may have been published between the two reads. It wrote `m` in the same batch as its
-            // data, so any view that shows the data shows `m` too.
-            metadata = self.db.get(META_KEY).await?;
-        }
-        let Some(metadata) = metadata else {
-            return Err(StorageError::Corruption(context(
-                &self.instance(),
-                "namespace data has no atomic revision metadata",
-            )));
-        };
-        let state = decode_state(&self.dataset, &self.namespace, &metadata)?;
-        Ok(Position {
-            sequence: state.sequence,
-            committed_at: state.committed_at,
-        })
-    }
-
-    /// The view's position once it reaches `min_revision`, rechecking for up to `wait` while publication catches up.
-    async fn reach(&self, min_revision: u64, wait: Duration) -> StorageResult<Position> {
-        let deadline = crate::monotonic_now() + wait;
-        loop {
-            let position = self.position().await?;
-            if position.sequence >= min_revision {
-                return Ok(position);
-            }
-            if crate::monotonic_now() >= deadline {
-                return Err(StorageError::Unavailable(context(
-                    &self.instance(),
-                    format!(
-                        "reader view at revision {} has not reached revision {min_revision}",
-                        position.sequence
-                    ),
-                )));
-            }
-            tokio::time::sleep(RECHECK.min(deadline - crate::monotonic_now())).await;
-        }
-    }
-
-    /// `key`'s value (or proven absence) and the position it was read at.
-    ///
-    // ponytail: the engine reader has no snapshot, so the position is read first and the value after it. The value comes
-    // from that view or a later one, so the position is a lower bound: safe for minimum revisions and cache fills. A
-    // pinned snapshot would give exact revisions if a caller ever needs them.
-    pub async fn get(
-        &self,
-        key: &[u8],
-        min_revision: u64,
-        wait: Duration,
-    ) -> StorageResult<(Option<Vec<u8>>, Position)> {
-        let position = self.reach(min_revision, wait).await?;
-        let value = self.db.get(&self::key(b'v', key)).await?;
-        Ok((value, position))
-    }
-
-    /// Up to `limit` live keys under `prefix` after `after`, in key order, and a lower bound on their position as for
-    /// [`Reader::get`]. Each page is one consistent engine view.
-    pub async fn list(
-        &self,
-        prefix: &[u8],
-        after: Option<&[u8]>,
-        limit: usize,
-        min_revision: u64,
-        wait: Duration,
-    ) -> StorageResult<(Vec<Entry>, Position)> {
-        let position = self.reach(min_revision, wait).await?;
-        let after = after.map(|after| key(b'v', after));
-        let entries = self
-            .db
-            .scan(&key(b'v', prefix), after.as_deref(), limit)
-            .await?;
-        let mut page = Vec::with_capacity(entries.len());
-        for (encoded, value) in entries {
-            match encoded.strip_prefix(b"v") {
-                Some(raw) if !raw.is_empty() => page.push((raw.to_vec(), value)),
-                _ => {
-                    return Err(StorageError::Corruption(context(
-                        &self.instance(),
-                        "invalid value key",
-                    )));
-                }
-            }
-        }
-        Ok((page, position))
-    }
-
-    pub async fn close(&self) -> StorageResult<()> {
-        self.db.close().await
     }
 }
 

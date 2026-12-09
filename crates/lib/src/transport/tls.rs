@@ -31,6 +31,18 @@ pub struct Identity {
     pub host: String,
 }
 
+impl Identity {
+    /// The expected certificate identity of a published membership entry.
+    pub fn from_member(member: &crate::replication::pb::Member) -> Self {
+        Self {
+            service: member.service.clone(),
+            cell: member.cell.clone(),
+            node_id: member.node_id.clone(),
+            host: super::host_of(&member.address).to_owned(),
+        }
+    }
+}
+
 /// Loads `node.tls` for `service` when configured. Until the files load, the node stays unready; it fails after a
 /// startup wait instead of falling back to plaintext.
 pub async fn start(

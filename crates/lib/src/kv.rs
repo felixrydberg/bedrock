@@ -21,7 +21,52 @@ pub const MAX_ENTRY_BYTES: usize = 224 << 20;
 pub const MAX_MESSAGE_BYTES: usize = 256 << 20;
 pub const RETRY_MS: u64 = 24 * 60 * 60 * 1000;
 pub const EVENT_MS: u64 = 60 * 1000;
+pub const PURGE_GRACE: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 pub const DIRECTORY_REVISION: &str = "bedrock-kv-directory-revision";
+
+/// Whether `value` is a 32-character lowercase hexadecimal identifier.
+pub fn valid_hex_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn valid_key(key: &[u8]) -> Result<(), tonic::Status> {
+    if key.is_empty()
+        || key == b"."
+        || key == b".."
+        || key.len() > MAX_KEY
+        || std::str::from_utf8(key).is_err()
+    {
+        Err(tonic::Status::invalid_argument(
+            "key must be 1 to 512 UTF-8 bytes, other than . or ..",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn valid_value(value: &[u8]) -> Result<(), tonic::Status> {
+    if value.len() > MAX_VALUE {
+        Err(tonic::Status::resource_exhausted(
+            "value exceeds 25 MiB KV limit",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn valid_metadata(metadata: &str) -> Result<(), tonic::Status> {
+    if metadata.len() > MAX_METADATA {
+        return Err(tonic::Status::resource_exhausted(
+            "metadata exceeds 1 KiB KV limit",
+        ));
+    }
+    serde_json::from_str::<serde_json::Value>(metadata)
+        .map_err(|_| tonic::Status::invalid_argument("metadata must be JSON"))?;
+    Ok(())
+}
 
 /// One process's observed infrastructure progress, shared by management, caches and holders.
 /// A caller floor is enforced before it can raise this observed floor.
@@ -120,16 +165,9 @@ pub async fn get(
     for _ in 0..2 {
         let table = client.routes("kv", seen).await?;
         seen = Some(table.revision);
-        let ranked = crate::placement::rank(
-            crate::placement::hash_of("kv", &record.id, key),
-            table
-                .members
-                .values()
-                .filter(|m| m.status == crate::replication::pb::member::Status::Ready as i32),
-        );
-        let addresses: Vec<_> = ranked.iter().map(|m| m.address.clone()).collect();
-        let usable = client.route(&addresses);
-        for member in ranked.iter().filter(|m| usable.contains(&&m.address)) {
+        let hash = crate::placement::hash_of("kv", &record.id, key);
+        for member in crate::relays::sources::readers(table.members.values(), client.health(), hash)
+        {
             let mut request = tonic::Request::new(crate::replication::pb::GetRequest {
                 dataset: "kv".into(),
                 namespace: record.id.clone(),
@@ -224,31 +262,11 @@ pub async fn call(
     let regions = std::collections::BTreeMap::from([(record.home_region.clone(), topology)]);
     let actor = actor(&regions, &record.home_region, &record.id)
         .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
-    let mut table = client.routes("gateway", None).await?;
-    if table.members.is_empty() {
-        table = client.routes("gateway", Some(table.revision)).await?;
-    }
-    let addresses: Vec<_> = table.members.values().map(|m| m.address.clone()).collect();
-    let routed = client.route(&addresses);
-    let address = routed
-        .first()
-        .ok_or_else(|| tonic::Status::unavailable("no Gateway in this cell"))?;
-    let member = table
-        .members
-        .values()
-        .find(|m| m.address.as_str() == address.as_str())
-        .expect("address came from table");
     let reply = client
-        .call_member(member, |channel| async move {
-            volume::actors_client::ActorsClient::new(channel)
-                .max_decoding_message_size(MAX_MESSAGE_BYTES)
-                .max_encoding_message_size(MAX_MESSAGE_BYTES)
-                .invoke(volume::InvokeRequest {
-                    actor: Some(actor),
-                    payload: request.encode_to_vec(),
-                    ..Default::default()
-                })
-                .await
+        .invoke_actor(volume::InvokeRequest {
+            actor: Some(actor),
+            payload: request.encode_to_vec(),
+            ..Default::default()
         })
         .await?;
     if reply.code != 0 {
@@ -266,10 +284,7 @@ pub async fn call(
 fn decode_record(id: &str, bytes: &[u8]) -> Result<Record, tonic::Status> {
     let record = Record::decode(bytes).map_err(|e| tonic::Status::data_loss(e.to_string()))?;
     if record.id != id
-        || id.len() != 32
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !valid_hex_id(id)
         || record.format_version != 1
         || record.storage != format!("kv/{id}")
         || record.cache_ttl_seconds != 60

@@ -14,6 +14,8 @@ tokio-tungstenite = { version = "0.28", default-features = false, features = ["h
 bedrock-lib = { path = "crates/lib" }
 figment = { version = "0.10.19", features = ["toml", "env"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+lru = { version = "0.18", default-features = false }
 # madsim shims re-export the real crates in normal builds and simulate them under `--cfg madsim` (B-23a).
 tokio = { package = "madsim-tokio", version = "0.2.30", features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tonic = { package = "madsim-tonic", version = "0.6" }
@@ -23,9 +25,8 @@ prost = "0.14"
 sha2 = "0.10"
 subtle = "2"
 madsim = "0.2.34"
-# `moka` is the shared reader block cache (#57 / B-39).
 # `wal_disable`: volume range databases run without SlateDB's WAL (#113 / S-05).
-slatedb = { version = "=0.17.0", default-features = false, features = ["moka", "wal_disable"] }
+slatedb = { version = "=0.17.0", default-features = false, features = ["wal_disable"] }
 object_store = { version = "0.14.2", features = ["aws"] }
 # B-05; compiled out under madsim. Building it needs libclang (bindgen).
 rocksdb = { version = "0.25", default-features = false, features = ["lz4", "bindgen-runtime"] }
@@ -67,6 +68,6 @@ lto = "fat"
 codegen-units = 1
 
 # madsim 0.2.34 with bedrock's changes, each marked `bedrock:` in vendor/madsim: a `Sleep` sets one timer, not one per poll
-# (B-61). Remove a change once upstream has it.
+# (B-61), and per-node clock drift (`TimeHandle::set_clock_rate`). Remove a change once upstream has it.
 [patch.crates-io]
 madsim = { path = "vendor/madsim" }

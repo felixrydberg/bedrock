@@ -18,11 +18,7 @@ use crate::replication::pb;
 pub type Range = (u64, u64);
 
 fn end(range: Range) -> u128 {
-    if range.1 == 0 {
-        1 << 64
-    } else {
-        u128::from(range.1)
-    }
+    crate::placement::span_end(range.1)
 }
 
 /// Whether `inner` lies within `outer`, including equal bounds. Ranges are half-open; neither range is validated.

@@ -20,8 +20,7 @@ raft.workspace = true
 protobuf.workspace = true
 slog.workspace = true
 serde.workspace = true
-# B-18b introspection JSON.
-serde_json = "1"
+serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tokio-stream = "0.1"

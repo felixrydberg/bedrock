@@ -278,12 +278,7 @@ impl RelayConfig {
             let location = &self.node.location;
             if ![&location.region, &location.dc, &location.cell]
                 .into_iter()
-                .all(|part| {
-                    !part.is_empty()
-                        && part
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                })
+                .all(|part| crate::membership::token(part))
             {
                 return Err(ConfigError(
                     "cell control requires plain, nonempty region, dc and cell identifiers".into(),

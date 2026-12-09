@@ -198,7 +198,6 @@ impl Leader {
         for (_, reply, result) in released {
             let _ = reply.send(result);
         }
-        self.gauges(writer);
         let metrics = &writer.persistence.metrics;
         let oldest = self.oldest_unpersisted();
         let applied = self.applied.load(Ordering::SeqCst);

@@ -3,9 +3,6 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use prometheus_client::encoding::EncodeLabelSet;
-use prometheus_client::metrics::counter::Counter;
-use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use serde::Deserialize;
@@ -161,59 +158,21 @@ pub struct Group {
 
 #[derive(Clone, Default)]
 pub struct PersistenceMetrics {
-    pub(super) runs: Family<PersistenceLabel, Counter>,
     pub(super) commit: Option<Histogram>,
-    pub(super) recovery: Option<Histogram>,
-    pub(super) leaderships: Counter,
-    pub(super) tail_entries: Gauge,
-    pub(super) tail_bytes: Gauge,
     pub(super) persistence_lag: Gauge,
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-pub(super) struct PersistenceLabel {
-    pub(super) dataset: String,
-    pub(super) outcome: String,
 }
 
 impl PersistenceMetrics {
     pub fn new(admin: &Admin) -> Self {
         let commit = Histogram::new(exponential_buckets(0.0005, 2.0, 16));
-        let recovery = Histogram::new(exponential_buckets(0.01, 2.0, 14));
         let metrics = Self {
             commit: Some(commit.clone()),
-            recovery: Some(recovery.clone()),
             ..Self::default()
         };
-        admin.register(
-            "retention_runs",
-            "Event-triggered namespace expiry cleanup runs by outcome",
-            metrics.runs.clone(),
-        );
         admin.register(
             "writer_commit_seconds",
             "From proposal to the leader's answer: quorum commit, apply and, in durable mode, persistence",
             commit,
-        );
-        admin.register(
-            "writer_recovery_seconds",
-            "A new leader's rebuild from the namespace databases and the log before it takes writes",
-            recovery,
-        );
-        admin.register(
-            "writer_leaderships",
-            "Times this voter became the write leader",
-            metrics.leaderships.clone(),
-        );
-        admin.register(
-            "writer_tail_entries",
-            "Applied entries waiting for persistence (the retained tail)",
-            metrics.tail_entries.clone(),
-        );
-        admin.register(
-            "writer_tail_bytes",
-            "Event bytes of the retained tail",
-            metrics.tail_bytes.clone(),
         );
         admin.register(
             "writer_persistence_lag_entries",
@@ -221,15 +180,6 @@ impl PersistenceMetrics {
             metrics.persistence_lag.clone(),
         );
         metrics
-    }
-
-    pub(super) fn record(&self, dataset: &str, failed: bool) {
-        self.runs
-            .get_or_create(&PersistenceLabel {
-                dataset: dataset.into(),
-                outcome: if failed { "failed" } else { "cleaned" }.into(),
-            })
-            .inc();
     }
 }
 
@@ -257,7 +207,8 @@ impl RecoveryLease {
     }
 }
 
-/// How far each position has reached (introspection; the metrics carry only totals).
+/// How far each position has reached (test-only diagnostics).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Positions {
     /// The Raft commit index this voter knows.
@@ -267,16 +218,6 @@ pub struct Positions {
     /// The truncation cutoff: every entry through it is in a verified checkpoint.
     pub truncated: u64,
     /// Applied entries waiting for persistence.
-    pub tail: usize,
-}
-
-/// One namespace's position on the leader: `head` is applied (and visible in quorum mode), `durable` persisted.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NamespacePosition {
-    pub dataset: String,
-    pub namespace: String,
-    pub head: u64,
-    pub durable: u64,
     pub tail: usize,
 }
 
