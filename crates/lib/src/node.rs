@@ -326,6 +326,9 @@ pub struct ApiConfig {
     /// The write API's Raft group (#75 / B-09b). Without voters, this node is a group of one.
     #[serde(default)]
     pub raft: RaftConfig,
+    /// Write rate limits (#102 / B-56) for service `api`, scoped by `{dataset}/{namespace}`.
+    #[serde(default)]
+    pub rate_limits: Vec<crate::ratelimit::Policy>,
     /// Bearer credential for the membership control routes on `write_listen` (#108 / B-67). Without it, they are off
     /// and the members never change.
     #[serde(default)]
@@ -423,6 +426,7 @@ impl fmt::Debug for ApiConfig {
             .field("retention", &self.retention)
             .field("bulk_max_bytes", &self.bulk_max_bytes)
             .field("raft", &self.raft)
+            .field("rate_limits", &self.rate_limits)
             .finish()
     }
 }

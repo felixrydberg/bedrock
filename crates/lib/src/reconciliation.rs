@@ -146,8 +146,7 @@ pub struct Reconciler<R: Reconcile> {
     source: Arc<R>,
     config: Config,
     metrics: Metrics,
-    tokens: u32,
-    refilled: Instant,
+    tokens: crate::ratelimit::Bucket,
     retries: BTreeMap<R::Key, Retry>,
     rng: u64,
 }
@@ -157,8 +156,7 @@ impl<R: Reconcile> Reconciler<R> {
         Reconciler {
             name,
             source,
-            tokens: config.burst,
-            refilled: monotonic_now(),
+            tokens: crate::ratelimit::Bucket::full(config.burst, monotonic_now()),
             rng: config.seed,
             config,
             metrics: metrics.clone(),
@@ -274,21 +272,9 @@ impl<R: Reconcile> Reconciler<R> {
     }
 
     fn take_token(&mut self, now: Instant) -> bool {
-        let refill = self.config.refill.max(Duration::from_nanos(1));
-        let earned = (now.duration_since(self.refilled).as_nanos() / refill.as_nanos())
-            .min(u128::from(self.config.burst)) as u32;
-        if self.tokens + earned >= self.config.burst {
-            self.tokens = self.config.burst;
-            self.refilled = now;
-        } else {
-            self.tokens += earned;
-            self.refilled += refill * earned;
-        }
-        let Some(left) = self.tokens.checked_sub(1) else {
-            return false;
-        };
-        self.tokens = left;
-        true
+        self.tokens
+            .take(now, self.config.burst, self.config.refill)
+            .is_ok()
     }
 
     /// `base · 2^(attempts−1)`, capped at the maximum, scaled into `[½, 1)` by SplitMix64 over the seed.

@@ -42,3 +42,141 @@ fn an_unreadable_keys_copy_is_replaced_and_other_join_errors_are_returned() {
     );
     assert!(join_keys(&keys, || -> Result<(), Status> { Err(damaged()) }).is_err());
 }
+
+fn limited_gateway(admin: &Arc<bedrock_lib::admin::Admin>) -> Gateway {
+    use bedrock_lib::ratelimit::{Limiter, Metrics, contract};
+    let client = Arc::new(Client::new(
+        admin,
+        Arc::new(bedrock_lib::transport::Peers::new(admin)),
+        Vec::new(),
+        String::new(),
+    ));
+    Gateway::new(admin, Role::Cell("c1".into()), client, 4).with_rate_limits(Limiter::new(
+        &Metrics::new(admin),
+        SERVICE,
+        &contract::policies(SERVICE),
+    ))
+}
+
+/// #102 / B-56: tenants are limited with `retry-after-ms`, and only keys that pass the check reach the limiter.
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn tenants_meet_the_rate_limit_contract_after_the_key_check() {
+    let admin = bedrock_lib::admin::Admin::new();
+    let gateway = limited_gateway(&admin);
+    bedrock_lib::ratelimit::contract::check(|tenant| {
+        let decided = gateway.limit(tenant).err().map(|status| {
+            assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+            let ms = status
+                .metadata()
+                .get(bedrock_lib::ratelimit::RETRY_AFTER_MS)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            Duration::from_millis(ms)
+        });
+        async move { decided }
+    })
+    .await;
+
+    let fresh = limited_gateway(&admin);
+    let peer = "192.0.2.1".parse().unwrap();
+    for key in ["bdrk_short".to_owned(), bedrock_lib::auth::generate()] {
+        assert!(fresh.admit(&key, peer, "kv:read").is_err());
+    }
+    let view = fresh.limits.as_ref().unwrap().introspect();
+    assert_eq!(view["scopes"], 0, "rejected keys created no scope");
+}
+
+fn public_limits(
+    policies: &[bedrock_lib::ratelimit::Policy],
+) -> Arc<bedrock_lib::ratelimit::Limiter> {
+    let admin = bedrock_lib::admin::Admin::new();
+    Arc::new(bedrock_lib::ratelimit::Limiter::new(
+        &bedrock_lib::ratelimit::Metrics::new(&admin),
+        PUBLIC_SERVICE,
+        policies,
+    ))
+}
+
+#[test]
+fn public_callers_are_scoped_by_ipv4_address_or_ipv6_64() {
+    let source = |ip: &str| source(ip.parse().unwrap());
+    assert_eq!(source("192.0.2.7"), "192.0.2.7");
+    assert_eq!(source("::ffff:192.0.2.7"), "192.0.2.7");
+    assert_eq!(source("2001:db8:0:1::1"), "2001:db8:0:1::/64");
+    assert_eq!(source("2001:db8:0:1:ffff::9"), "2001:db8:0:1::/64");
+    assert_ne!(source("2001:db8:0:2::1"), source("2001:db8:0:1::1"));
+}
+
+/// #102 / B-56: every public request is limited by its source before routing, keyed or not.
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn public_sources_meet_the_rate_limit_contract() {
+    use hyper::service::Service;
+    let router = hyper_util::service::TowerToHyperService::new(public_router(public_limits(
+        &bedrock_lib::ratelimit::contract::policies(PUBLIC_SERVICE),
+    )));
+    bedrock_lib::ratelimit::contract::check(|scope| {
+        let peer: SocketAddr = if scope == "a" {
+            "192.0.2.1:5000"
+        } else {
+            "192.0.2.2:5000"
+        }
+        .parse()
+        .unwrap();
+        let mut request = axum::http::Request::new(axum::body::Body::empty());
+        request
+            .extensions_mut()
+            .insert(bedrock_lib::http::Peer(peer));
+        let response = router.call(request);
+        async move {
+            let response = response.await.unwrap();
+            if response.status() == axum::http::StatusCode::NOT_FOUND {
+                return None;
+            }
+            assert_eq!(response.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+            let seconds = response.headers()[axum::http::header::RETRY_AFTER]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            Some(Duration::from_secs(seconds))
+        }
+    })
+    .await;
+}
+
+/// The shared HTTP listener hands the public router each connection's peer.
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn the_public_listener_limits_the_connecting_address() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let limits = public_limits(&[bedrock_lib::ratelimit::Policy {
+        service: PUBLIC_SERVICE.into(),
+        key: "127.0.0.1".into(),
+        rate: 1,
+        burst: 1,
+    }]);
+    tokio::spawn(bedrock_lib::http::serve(
+        listener,
+        public_router(limits),
+        None,
+        None,
+    ));
+    let get = || {
+        let request = axum::http::Request::get("/")
+            .header(axum::http::header::HOST, &address)
+            .body(http_body_util::Full::default())
+            .unwrap();
+        bedrock_lib::http::send(&address, None, request, Duration::from_secs(5))
+    };
+    assert_eq!(get().await.unwrap().0, axum::http::StatusCode::NOT_FOUND);
+    assert_eq!(
+        get().await.unwrap().0,
+        axum::http::StatusCode::TOO_MANY_REQUESTS
+    );
+}

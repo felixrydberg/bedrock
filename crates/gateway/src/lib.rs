@@ -24,6 +24,13 @@
 //! fresh, and evaluates the key's record ([`bedrock_lib::auth`]) locally: status, expiry, allowed addresses and
 //! permission. A restart keeps the copy but not the proof, so a restarted Gateway rejects keys until a new proof arrives.
 //!
+//! **Rate limits** (#102 / B-56). [`Gateway::admit`] checks a key and then limits its tenant under the `gateway`
+//! entries of `rate_limits`, answering `RESOURCE_EXHAUSTED` with `retry-after-ms`; the internal listener's own limit
+//! answers the same code without one. The public listener calls it once B-51 serves keyed requests.
+//! Every public request, keyed or not, is first limited by source under the `gateway-public` entries: the TCP peer's
+//! address, or its /64 for IPv6, answering 429 with `Retry-After`. Behind a proxy that hides the client's address,
+//! every caller shares the proxy's bucket, so leave `gateway-public` unset there.
+//!
 //! Actor requests (`Actors.Invoke`, #116 / S-08) are routed by [`actors::Router`] at the cell Gateway they enter and
 //! forwarded through the upper tiers like reads.
 
@@ -56,6 +63,10 @@ pub const INTERNAL_LIMIT: usize = 1024;
 pub const PUBLIC_LIMIT: usize = 4096;
 /// How long a public connection may stay open, so idle ones cannot hold the listener's limit.
 pub const PUBLIC_LIFETIME: Duration = Duration::from_secs(60);
+/// The service name of this binary's `rate_limits`.
+pub const SERVICE: &str = "gateway";
+/// The service name of this binary's per-source limits on the public listener.
+pub const PUBLIC_SERVICE: &str = "gateway-public";
 /// The namespace a cell Gateway proves fresh: the API keys it checks (decision 15).
 pub const KEYS: &str = "keys";
 /// `auth`, complete in every cell Gateway and never evicted: a revocation must not wait for a TTL (decision 15).
@@ -95,6 +106,9 @@ pub struct GatewayConfig {
     /// [`PUBLIC_LIFETIME`].
     #[serde(default = "public_limit")]
     pub public_limit: usize,
+    /// Request rate limits for service `gateway`, scoped by the key's tenant (#102 / B-56).
+    #[serde(default)]
+    pub rate_limits: Vec<bedrock_lib::ratelimit::Policy>,
     /// Actor locations a cell Gateway caches.
     #[serde(default = "actor_cache")]
     pub actor_cache: usize,
@@ -158,6 +172,8 @@ pub struct Gateway {
     sockets: Option<Arc<sockets::Sockets>>,
     /// A cell Gateway's proofs of `auth/keys`, and its copy.
     keys: Option<(bedrock_lib::relays::client::Proven, Arc<dyn StorageEngine>)>,
+    /// Per-tenant request rates.
+    limits: Option<bedrock_lib::ratelimit::Limiter>,
 }
 
 impl Gateway {
@@ -181,6 +197,7 @@ impl Gateway {
             router: None,
             sockets: None,
             keys: None,
+            limits: None,
         }
     }
 
@@ -232,6 +249,32 @@ impl Gateway {
                 }
             }
         })
+    }
+
+    /// Limits each tenant [`Gateway::admit`] admits.
+    pub fn with_rate_limits(mut self, limits: bedrock_lib::ratelimit::Limiter) -> Self {
+        self.limits = Some(limits);
+        self
+    }
+
+    /// [`Gateway::check`]s `key`, then counts the request against its tenant's rate limit. Only an admitted key reaches
+    /// the limiter, and its tenant comes from the record, so a caller can neither drain nor create another's scope.
+    pub fn admit(
+        &self,
+        key: &str,
+        peer: IpAddr,
+        permission: &str,
+    ) -> Result<bedrock_lib::auth::ApiKey, Status> {
+        let record = self.check(key, peer, permission)?;
+        self.limit(&record.tenant)?;
+        Ok(record)
+    }
+
+    fn limit(&self, tenant: &str) -> Result<(), Status> {
+        match &self.limits {
+            Some(limits) => limits.check(tenant).map_err(|limited| limited.status()),
+            None => Ok(()),
+        }
     }
 
     /// Routes actor requests that enter or reach this cell Gateway.
@@ -474,6 +517,37 @@ impl bedrock_lib::volume::actors_server::Actors for Gateway {
     }
 }
 
+/// The public listener's routes, every request first limited by its source. Until B-51 every path answers 404.
+fn public_router(limits: Arc<bedrock_lib::ratelimit::Limiter>) -> axum::Router {
+    axum::Router::new()
+        .fallback(|| async { axum::http::StatusCode::NOT_FOUND })
+        .layer(axum::middleware::from_fn_with_state(limits, limit_source))
+}
+
+async fn limit_source(
+    axum::extract::State(limits): axum::extract::State<Arc<bedrock_lib::ratelimit::Limiter>>,
+    axum::Extension(bedrock_lib::http::Peer(peer)): axum::Extension<bedrock_lib::http::Peer>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match limits.check(&source(peer.ip())) {
+        Ok(()) => next.run(request).await,
+        Err(limited) => limited.http().into_response(),
+    }
+}
+
+/// The scope of a public caller: its IPv4 address, or its IPv6 /64, which one subscriber usually holds whole.
+fn source(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+    }
+}
+
 /// The tier of the first of `relays` that welcomes a leaf session without a member.
 pub async fn tier_of(client: &Client, relays: &[String]) -> Result<u32, Status> {
     let mut last = Status::unavailable("no relays configured");
@@ -586,6 +660,8 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         .sockets
         .validate()
         .map_err(|e| ConfigError(e.to_string()))?;
+    bedrock_lib::ratelimit::validate(&config.rate_limits, &[SERVICE, PUBLIC_SERVICE])
+        .map_err(ConfigError)?;
     tracing::info!(node_id = %config.node.node_id, relays = ?config.relays, "starting bedrock-gateway");
     let admin = node::start_admin(&config.node).await?;
     let tls = bedrock_lib::transport::tls::start(&config.node, GATEWAY, &admin).await?;
@@ -647,7 +723,16 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         }
     };
     tracing::info!(role = role.label(), "gateway role");
-    let mut gateway = Gateway::new(&admin, role, client.clone(), config.internal_limit);
+    let limits = bedrock_lib::ratelimit::Metrics::new(&admin);
+    let public_limits = Arc::new(bedrock_lib::ratelimit::Limiter::new(
+        &limits,
+        PUBLIC_SERVICE,
+        &config.rate_limits,
+    ));
+    let mut gateway =
+        Gateway::new(&admin, role, client.clone(), config.internal_limit).with_rate_limits(
+            bedrock_lib::ratelimit::Limiter::new(&limits, SERVICE, &config.rate_limits),
+        );
     if let Role::Cell(cell) = &gateway.role {
         let home = Location {
             region: config.node.location.region.clone(),
@@ -669,6 +754,14 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         gateway = gateway.with_keys(session.proven(), engine);
     }
     let gateway = Arc::new(gateway);
+    let introspected = Arc::downgrade(&gateway);
+    let public_introspected = Arc::downgrade(&public_limits);
+    admin.introspect(move |view, _| {
+        let gateway = introspected.upgrade().filter(|_| view == "rate_limits")?;
+        let public = public_introspected.upgrade()?;
+        let tenants = gateway.limits.as_ref()?.introspect();
+        Some(format!("[{tenants},{}]", public.introspect()))
+    });
     let fresh = Gauge::<i64>::default();
     admin.register(
         "gateway_fresh",
@@ -686,7 +779,7 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         .map_err(|e| ConfigError(format!("public_listen {}: {e}", config.public_listen)))?;
     let public = tokio::spawn(bedrock_lib::http::serve(
         public,
-        axum::Router::new().fallback(|| async { axum::http::StatusCode::NOT_FOUND }),
+        public_router(public_limits),
         None,
         Some(bedrock_lib::http::Limit {
             permits: Arc::new(Semaphore::new(config.public_limit)),

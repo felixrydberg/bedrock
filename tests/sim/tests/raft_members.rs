@@ -64,6 +64,7 @@ fn config(i: usize) -> ApiConfig {
         control_token: Some(CONTROL.into()),
         retention: Default::default(),
         bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
+        rate_limits: Vec::new(),
         raft: RaftConfig {
             voters: NODES[..FOUNDING]
                 .iter()
