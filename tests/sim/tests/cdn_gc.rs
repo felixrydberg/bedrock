@@ -195,14 +195,20 @@ impl Check {
         self.note(what);
     }
 
+    /// Waits for `sha256` to have `want` versions in S3, observed by `deadline`: a match seen after it fails too, so the
+    /// caller polls this alongside any other wait.
     async fn versions_become(&self, sha256: &Hash, want: usize, deadline: Instant, what: &str) {
-        while self.s3.versions(sha256) != want {
+        loop {
+            let matched = self.s3.versions(sha256) == want;
             assert!(
                 bedrock_lib::monotonic_now() < deadline,
                 "{what} by its deadline ({:?} late; {} versions)",
                 bedrock_lib::monotonic_now() - deadline,
                 self.s3.versions(sha256)
             );
+            if matched {
+                break;
+            }
             sleep(Duration::from_millis(500)).await;
         }
         self.note(what);
@@ -290,10 +296,10 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
         // A release: both holders evict, and S3 drops it within the grace.
         reference(&released.1, "d1", false).await;
         let at = bedrock_lib::monotonic_now();
-        check.held_by(&released.1, 0, "released evicted").await;
-        check
-            .versions_become(&released.1, 0, at + RECLAIMED, "released reclaimed")
-            .await;
+        tokio::join!(
+            check.held_by(&released.1, 0, "released evicted"),
+            check.versions_become(&released.1, 0, at + RECLAIMED, "released reclaimed"),
+        );
         assert!(at.elapsed() >= GRACE, "released reclaimed before its grace");
 
         // Released by d1 and retained by d2 within the grace (a publish uploads, then writes its ref key): kept.
@@ -348,21 +354,20 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
     reference(&outage.1, "d1", false).await;
     s3.put(&late.1, artifact("late")).await.unwrap();
     reference(&late.1, "d4", true).await;
-    check
-        .held_by(&outage.1, 0, "outage evicted with a relay down")
-        .await;
-    check
-        .held_by(&late.1, 2, "late held with a relay down")
-        .await;
-    Handle::current().restart(relays[0]);
-    check
-        .versions_become(
-            &outage.1,
-            0,
-            bedrock_lib::monotonic_now() + RECLAIMED * 2,
-            "outage reclaimed",
-        )
-        .await;
+    let released = bedrock_lib::monotonic_now();
+    let converging = async {
+        check
+            .held_by(&outage.1, 0, "outage evicted with a relay down")
+            .await;
+        check
+            .held_by(&late.1, 2, "late held with a relay down")
+            .await;
+        Handle::current().restart(relays[0]);
+    };
+    tokio::join!(
+        converging,
+        check.versions_become(&outage.1, 0, released + RECLAIMED * 2, "outage reclaimed"),
+    );
     check.mark("converged after a relay failure");
 
     // Every collector goes down, the artifact is released meanwhile, and they restart well within the membership grace:

@@ -160,14 +160,16 @@ impl Collector {
             .any(|owner| owner.node == self.me)
     }
 
-    /// Whether `hash` may go now: this node collects it, its copy of the range is proven current, and it names no ref key
-    /// of it. Anything unreadable keeps it.
-    fn releasable(&self, directory: &Directory, hash: &Hash) -> bool {
-        self.collects(directory, hash)
+    /// Whether `hash` may go now: its copy of the range names no ref key of it, and after that read the copy is still
+    /// proven current and this node, in the directory as it is now, still collects it. Reading the ref keys first means a
+    /// copy that loses them by a rebuild or a handoff has also lost its freshness or ownership by the later checks; a
+    /// quarantined range refuses the read itself. Anything unreadable keeps it.
+    fn releasable(&self, hash: &Hash) -> bool {
+        retained(&*self.engine, hash).is_ok_and(|retained| !retained)
             && self
                 .proven
                 .fresh_at(CDN, NAMESPACE, placement::content(&hash.0))
-            && retained(&*self.engine, hash).is_ok_and(|retained| !retained)
+            && (self.placement)().is_ok_and(|(_, directory)| self.collects(&directory, hash))
     }
 
     /// One pass: records new releases, deletes those past their grace, and sweeps orphans once per grace.
@@ -260,7 +262,7 @@ impl Collector {
             .map(|(hash, release)| (*hash, release.version.clone()))
             .collect();
         for (hash, version) in due {
-            if !self.releasable(&directory, &hash) {
+            if !self.releasable(&hash) {
                 continue;
             }
             match self.origin.delete_version(&hash, &version).await {
@@ -282,7 +284,7 @@ impl Collector {
             .swept
             .is_none_or(|at| now.saturating_duration_since(at) >= self.grace);
         if sweep {
-            self.sweep(&directory).await?;
+            self.sweep().await?;
             self.state.lock().unwrap().swept = Some(now);
         }
         Ok(())
@@ -291,7 +293,7 @@ impl Collector {
     /// Deletes the current version of every artifact this node collects that nothing retains and that is older than the
     /// orphan grace.
     // ponytail: every collector lists the whole bucket once per grace; list by hash prefix per range if buckets grow.
-    async fn sweep(&self, directory: &Directory) -> Result<(), String> {
+    async fn sweep(&self) -> Result<(), String> {
         let releases: BTreeSet<Hash> = self
             .state
             .lock()
@@ -301,7 +303,7 @@ impl Collector {
             .copied()
             .collect();
         for hash in self.origin.list().await.map_err(|e| e.to_string())? {
-            if releases.contains(&hash) || !self.releasable(directory, &hash) {
+            if releases.contains(&hash) || !self.releasable(&hash) {
                 continue;
             }
             let version = match self.origin.head(&hash).await {
@@ -313,7 +315,7 @@ impl Collector {
                 }
             };
             // A ref key applied while the head was in flight keeps it.
-            if !self.releasable(directory, &hash) {
+            if !self.releasable(&hash) {
                 continue;
             }
             let Some(id) = version.id else {
