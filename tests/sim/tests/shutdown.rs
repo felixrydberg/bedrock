@@ -4,7 +4,6 @@
 
 use std::time::Duration;
 
-use bedrock_lib::datasets::Dataset;
 use bedrock_lib::node::{Role, ServiceConfig, Tier};
 use bedrock_sim::harness;
 use madsim::runtime::Handle;
@@ -12,9 +11,8 @@ use tokio::time::sleep;
 
 const S3: &str = "http://10.0.1.9:9000";
 
-fn service_config(name: &str, ip: &str, datasets: &[Dataset]) -> ServiceConfig {
-    let names: Vec<&str> = datasets.iter().map(|d| d.name).collect();
-    let mut config = harness::service(name, ip, "eu-1a", &["10.0.1.3"], "10.0.1.4", &names);
+fn service_config(name: &str, ip: &str, datasets: &[&str]) -> ServiceConfig {
+    let mut config = harness::service(name, ip, "eu-1a", &["10.0.1.3"], "10.0.1.4", datasets);
     config.roles = vec![Role::L1];
     config
 }

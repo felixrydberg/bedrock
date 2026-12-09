@@ -24,6 +24,7 @@ pub mod volume;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -932,7 +933,8 @@ struct Run {
     history: Mutex<History>,
     samples: Mutex<Vec<Sample>>,
     failure: Mutex<Option<Violation>>,
-    log: Mutex<Vec<String>>,
+    log: Mutex<File>,
+    kills: AtomicUsize,
     started: Instant,
     writing: AtomicBool,
     writers: AtomicUsize,
@@ -960,7 +962,10 @@ impl Run {
 
     fn record(&self, event: String) {
         let line = format!("{:>8.3}s {event}", self.started.elapsed().as_secs_f64());
-        self.log.lock().unwrap().push(line);
+        if line.contains(" kill ") {
+            self.kills.fetch_add(1, Ordering::Relaxed);
+        }
+        let _ = writeln!(self.log.lock().unwrap(), "{line}");
     }
 
     fn check(&self, result: Result<(), Violation>) {
@@ -1530,12 +1535,14 @@ async fn run_with(
     let observer = Arc::new(
         Session::start(peers.clone(), relays, vec![quicksilver_target, cdn_target]).unwrap(),
     );
+    let log = File::create(cluster.options.dir.join("faults.log")).unwrap();
     let run = Arc::new(Run {
         cluster,
         history: Mutex::default(),
         samples: Mutex::default(),
         failure: Mutex::default(),
-        log: Mutex::default(),
+        log: Mutex::new(log),
+        kills: AtomicUsize::new(0),
         started: Instant::now(),
         writing: AtomicBool::new(true),
         writers: AtomicUsize::new(WRITERS),
@@ -1566,8 +1573,7 @@ async fn run_with(
     refresher.abort();
     drop(subscriber);
     run.cluster.stop();
-    let log = run.log.lock().unwrap().join("\n");
-    fs::write(run.cluster.options.dir.join("faults.log"), log).unwrap();
+    let _ = run.log.lock().unwrap().flush();
     outcome
 }
 
@@ -1695,13 +1701,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     liveness(run).await?;
     verify(run).await?;
     checks_fire(run)?;
-    let kills = run
-        .log
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|line| line.contains(" kill "))
-        .count();
+    let kills = run.kills.load(Ordering::Relaxed);
     let history = run.history.lock().unwrap();
     let acknowledged = history
         .streams()

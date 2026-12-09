@@ -17,12 +17,11 @@
 //!
 //! Superseded by S-18 and left out, as the user decided on 2026-11-30: the per-namespace S3 reader scenarios (cold
 //! open, eviction/reopen, bounded handles, delayed S3 reads, checkpoint publication, relay loss under S3 reads, one
-//! namespace's corruption). Dashboards are a follow-up; the latencies printed here are loopback numbers, not an SLA.
-//! Leader changes wait for #75 / B-09b.
+//! namespace's corruption). Leader changes wait for #75 / B-09b.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -281,8 +280,7 @@ struct Load {
     down: AtomicBool,
     /// Checked reads sent while `down` was set.
     reads_while_down: AtomicU64,
-    write_ms: Mutex<Vec<u64>>,
-    read_ms: Mutex<Vec<u64>>,
+    writes: AtomicUsize,
 }
 
 impl Load {
@@ -299,7 +297,6 @@ async fn writer(cluster: Arc<Cluster>, load: Arc<Load>, ns: String, id: usize) {
         for k in 0..KEYS_PER_WRITER {
             let key = format!("load-{id}-{k}");
             load.sent.lock().unwrap().insert(key.clone(), n);
-            let started = Instant::now();
             let path = format!("{ROOT}/{ns}/values/{key}");
             match write(
                 &cluster,
@@ -311,10 +308,7 @@ async fn writer(cluster: Arc<Cluster>, load: Arc<Load>, ns: String, id: usize) {
             .await
             {
                 Ok(revision) => {
-                    load.write_ms
-                        .lock()
-                        .unwrap()
-                        .push(started.elapsed().as_millis() as u64);
+                    load.writes.fetch_add(1, Ordering::Relaxed);
                     let before = load
                         .acked
                         .lock()
@@ -344,7 +338,6 @@ async fn reader(cluster: Arc<Cluster>, load: Arc<Load>, ns: String, seed: u64) {
         };
         let node = nodes.choose(&mut rng).unwrap();
         let path = format!("{ROOT}/{ns}/values/{key}?min_revision={revision}");
-        let started = Instant::now();
         let while_down = load.down.load(Ordering::Relaxed);
         let answer = revised(&cluster, node, "GET", &path, None, Vec::new()).await;
         // Every value the answer can hold had been sent by now.
@@ -372,10 +365,6 @@ async fn reader(cluster: Arc<Cluster>, load: Arc<Load>, ns: String, seed: u64) {
                 continue;
             }
         };
-        load.read_ms
-            .lock()
-            .unwrap()
-            .push(started.elapsed().as_millis() as u64);
         match read {
             Some(read) if read < value => {
                 return load.fail(broke(
@@ -439,17 +428,6 @@ async fn faults(cluster: Arc<Cluster>, load: Arc<Load>, seed: u64) -> (usize, BT
     (count, kinds)
 }
 
-fn percentiles(samples: &Mutex<Vec<u64>>) -> [u64; 3] {
-    let mut samples = samples.lock().unwrap().clone();
-    samples.sort_unstable();
-    [50, 95, 99].map(|p| {
-        samples
-            .get((samples.len() * p / 100).min(samples.len().saturating_sub(1)))
-            .copied()
-            .unwrap_or(0)
-    })
-}
-
 /// What a KV run saw.
 #[derive(Debug)]
 pub struct KvOutcome {
@@ -458,9 +436,6 @@ pub struct KvOutcome {
     pub reads: u64,
     pub unanswered_reads: u64,
     pub retried_revision: u64,
-    /// Loopback milliseconds, p50/p95/p99, faults included.
-    pub write_ms: [u64; 3],
-    pub read_ms: [u64; 3],
 }
 
 pub async fn run(options: Options) -> Result<KvOutcome, Violation> {
@@ -542,15 +517,12 @@ pub async fn run(options: Options) -> Result<KvOutcome, Violation> {
         until_ready(node).await;
     }
     finish(&cluster, &ns, &idle, &load, ttl_written).await?;
-    let writes = load.write_ms.lock().unwrap().len();
     Ok(KvOutcome {
         faults,
-        writes,
+        writes: load.writes.load(Ordering::Relaxed),
         reads: load.reads.load(Ordering::Relaxed),
         unanswered_reads: load.unanswered.load(Ordering::Relaxed),
         retried_revision,
-        write_ms: percentiles(&load.write_ms),
-        read_ms: percentiles(&load.read_ms),
     })
 }
 
@@ -1009,20 +981,20 @@ async fn finish(
     }
     for relay in cluster.of(Kind::Relay) {
         let address = format!("127.0.0.1:{}", relay.admin);
-        for query in ["dataset=kv", "service=kv"] {
-            let path = format!("/introspect/namespaces?{query}");
-            let answer = request(None, &address, "GET", &path, &[], Vec::new()).await;
-            // A 200 with an items array, holding only the KV nodes' own membership stream.
-            let customer = answer.as_ref().and_then(|(status, body)| {
-                let items = parsed(body)["items"].as_array()?.clone();
-                (*status == 200).then(|| items.iter().any(|item| item["dataset"] != "membership"))
-            });
-            expect(
-                "no customer-KV relay subscription",
-                customer == Some(false),
-                || format!("{}: {path}: {answer:?}", relay.name),
-            )?;
-        }
+        let answer = request(None, &address, "GET", "/metrics", &[], Vec::new()).await;
+        // A complete /metrics page with no customer-KV dataset traffic on the relay.
+        let customer = answer.as_ref().and_then(|(status, body)| {
+            let page = String::from_utf8_lossy(body);
+            (*status == 200 && page.trim_end().ends_with("# EOF")).then(|| {
+                page.lines()
+                    .any(|line| !line.starts_with('#') && line.contains("dataset=\"kv\""))
+            })
+        });
+        expect(
+            "no customer-KV relay subscription",
+            customer == Some(false),
+            || format!("{}: /metrics: {answer:?}", relay.name),
+        )?;
     }
     Ok(())
 }

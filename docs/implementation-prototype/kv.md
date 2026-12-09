@@ -41,8 +41,8 @@ Storage engines are interchangeable through a common Rust abstraction.
       Cluster     Cluster      Cluster
          |           |           |
        StorageEngine Abstraction
-         |                       |
-      RocksDB                SurrealKV
+                 |
+              RocksDB
 
               L3: S3 Storage
        Materialized State + Events
@@ -213,9 +213,6 @@ The interface provides:
 | Adapter | Implementation | Advantages |
 |---|---|---|
 | `RocksDbAdapter` | Rust `rocksdb` crate | Mature LSM implementation, configurable compaction |
-| `SurrealKvAdapter` | SurrealKV | Pure Rust, async commit pipeline, MVCC |
-
-Both must implement the same logical correctness guarantees.
 
 Adapter-specific operations may use different implementation strategies. Unsupported capabilities must be explicitly reported rather than silently approximated.
 
@@ -601,18 +598,7 @@ Startup never reconstructs current state by replaying a separate raw journal.
 Missing referenced objects, corruption and unavailability are explicit errors;
 only an absent application key is Ok(None). Native block checksums protect ranged
 SST reads. Single-key reads use indexed storage rather than a whole namespace scan.
-B-39 adds read-only readers (below); local pushed StorageEngine and
-CDN artifact CacheStorage retain their existing contracts.
-
-### Readers (B-39)
-
-- A reader is a SlateDB `DbReader` with a managed checkpoint, which protects its
-  view's files from GC without writing data, so it never fences the writer.
-- A read takes the view's revision first and the value after it. The answer's
-  revision is therefore a lower bound on the value's: safe for minimum-revision
-  reads and cache fills.
-- Track O's volume ranges read their S3 database through it (S-02). B-39's
-  customer-KV namespace readers and purge are superseded by S-18.
+Local pushed `StorageEngine` and CDN artifact `CacheStorage` retain their existing contracts.
 
 ### Raft Integration (#75 / B-09b)
 
@@ -631,7 +617,7 @@ separately (`Writer::positions` in `lib/replication/writer.rs`).
 
 ## 15. Storage-Agnostic Fault Tolerance
 
-The platform must recover from local storage failures independently of RocksDB or SurrealKV.
+The platform must recover from local storage failures independently of the storage adapter.
 
 **Core principle:** A failed L1/L2 cache should reduce performance or local cache availability, not disable the entire node.
 
@@ -761,7 +747,7 @@ Prefer recovery at the smallest practical logical level.
 
 Physical storage-block recovery is optional and engine-specific.
 
-The generic replication layer should not depend on the ability to repair RocksDB SST blocks or SurrealKV internal pages.
+The generic replication layer should not depend on the ability to repair engine-specific SST blocks or internal pages.
 
 ### 15.8 Data Integrity
 
@@ -878,74 +864,13 @@ Security-sensitive actions such as ownership changes and access revocations requ
 
 Storage failure fallback must not weaken these guarantees.
 
-## 18. Observability
-
-Monitor:
-
-- Replication latency and revision lag.
-- L1/L2 cache hit rates.
-- Relay replay coverage.
-- L2 range placement, handoff state and redundancy.
-- Engine-specific I/O errors.
-- Corruption detections.
-- Storage-instance health.
-- Quarantined cache entries or partitions.
-- Cache fallback rates and latency.
-- Automatic recovery success rates.
-- Rebuild duration.
-- S3 recovery latency.
-- Compaction and write stalls.
-- Per-dataset storage capacity.
-- Full-replica completeness.
-- Node and relay health.
-- End-to-end replication lag: every event carries `committed_at`, and every hop reports `now - committed_at`.
-
-Rules:
-
-- Metrics use only low-cardinality labels (dataset, tier, cell, service, node). Per-namespace, per-key and per-subscriber state
-  is exposed through introspection APIs (relays: per-namespace revision, sequence, subscribers and replay range), or as top-N metrics.
-- Relays expose an admin introspection API for upstream state, namespaces, subscribers, the published membership view and
-  the placement directory with each range's handoff state.
-
-## 19. Implementation Phases
-
-### Phase 1 — Shared Engine and Storage Abstraction
-
-Build the separate `bedrock-quicksilver` and `bedrock-kv` binaries on the shared `lib` crate, datasets, namespaces, policy resolution, Docker deployment, RocksDB adapter, authoritative writes, ordered replication, and S3-backed durability.
-
-Define structured storage errors and atomic replication revision updates.
-
-### Phase 2 — Storage Fault Tolerance
-
-Implement the health manager, unhealthy-cache bypass, source fallback, integrity verification, and cache rebuilding.
-
-Add fault-injection and crash-recovery testing.
-
-### Phase 3 — SurrealKV Adapter
-
-Implement the same storage contract using SurrealKV.
-
-Validate transaction semantics, recovery behavior, corruption reporting, and performance against RocksDB.
-
-### Phase 4 — Hierarchical Replication
-
-Introduce regional relays, persistent update streams and bounded replay history.
-
-### Phase 5 — Regional Caching
-
-Implement per-node L1, relay-assigned L2 hash ranges for Quicksilver, healthy-peer discovery, and automatic redistribution.
-
-### Phase 6 — Advanced Optimization
-
-Add `full_replica` placement, adaptive cache promotion, regional load balancing, improved recovery, and optional engine-specific repair mechanisms.
-
 ---
 
 ## Core Architectural Principles
 
-1. **Separate binaries** run Quicksilver (`bedrock-quicksilver`) and customer KV (`bedrock-kv`); Auth awaits Gateway.
+1. **Separate binaries** run Quicksilver (`bedrock-quicksilver`), customer KV (`bedrock-kv`), CDN (`bedrock-cdn`), Volume (`bedrock-volume`), Compute (`bedrock-compute`), and Gateway (`bedrock-gateway`).
 2. **Dataset → Namespace** is the logical data hierarchy.
-3. **RocksDB and SurrealKV** implement a shared storage abstraction.
+3. **RocksDB** implements the shared `StorageEngine` abstraction (`StorageEngine` stays adapter-agnostic for simulation and recovery).
 4. **Each dataset has its own storage-engine instance** on applicable nodes.
 5. **L1 and L2 share a dataset's local engine instance** but use separate logical keyspaces.
 6. **Regional relays use separate storage** for bounded replay history.

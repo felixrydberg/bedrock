@@ -142,11 +142,12 @@ class SweepTests(unittest.TestCase):
                     self.assertEqual(output.returncode, 0, output.stdout + output.stderr)
                     self.assertEqual(jobs_file.read_text().strip(), expected)
 
-    def test_profile_subcommand_removed(self):
+    def test_profile_and_watch_subcommands_removed(self):
         self.assertFalse((SCRIPTS / "vopr-profile.py").exists())
-        with tempfile.TemporaryDirectory() as directory:
-            output = self.run_vopr(Path(directory), ["profile", "42"])
-            self.assertEqual(output.returncode, 2)
+        for subcommand in (["profile", "42"], ["watch"]):
+            with self.subTest(subcommand=subcommand), tempfile.TemporaryDirectory() as directory:
+                output = self.run_vopr(Path(directory), subcommand)
+                self.assertEqual(output.returncode, 2)
 
 
 if __name__ == "__main__":

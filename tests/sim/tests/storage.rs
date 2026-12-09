@@ -177,7 +177,7 @@ fn a_crash_can_undo_a_quarantine_and_its_rebuild_but_the_record_still_fails_a_re
     let health = StorageHealth::new(&Admin::new());
     let handle = health.wrap("a", "engine", disk.clone());
     assert!(handle.get(b"k1").is_err());
-    assert_eq!(health.get("a", "engine").unwrap().state, State::Unhealthy);
+    assert_eq!(health.state("a", "engine"), Some(State::Unhealthy));
     assert_eq!(disk.revision("health:quarantined").unwrap(), Some(1));
     let source = SimEngine::new("source", Arc::new(|_| None), None, false);
     disk.restore(source.snapshot().unwrap().as_ref()).unwrap();
@@ -188,9 +188,9 @@ fn a_crash_can_undo_a_quarantine_and_its_rebuild_but_the_record_still_fails_a_re
 
     let health = StorageHealth::new(&Admin::new());
     let handle = health.wrap("a", "engine", disk);
-    assert_eq!(health.get("a", "engine").unwrap().state, State::Healthy);
+    assert_eq!(health.state("a", "engine"), Some(State::Healthy));
     let mut scan = handle.scan(&KeyRange::all()).unwrap();
     assert!(scan.any(|entry| entry.is_err()));
     drop(scan);
-    assert_eq!(health.get("a", "engine").unwrap().state, State::Unhealthy);
+    assert_eq!(health.state("a", "engine"), Some(State::Unhealthy));
 }
