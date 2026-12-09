@@ -3,8 +3,8 @@
 //!
 //! - A deploy killed after each of its commits, rerun, ends with the same record and active pointer, and at every
 //!   kill point each deployment record Quicksilver holds has its path rows and ref keys in the CDN.
-//! - A delete killed between removing the record and releasing converges on a rerun; deleting the active deployment
-//!   is refused.
+//! - A delete killed between marking the record deleted and releasing converges on a rerun; deleting the active
+//!   deployment is refused, and so is deploying a deleted one, also when the delete lands during the deploy.
 //! - A rollback to a deployment whose artifacts its holders verified needs no S3: S3 is emptied first.
 //!
 //! Replay one seed with `BEDROCK_DEPLOY_SEED=42` and the documented simulation flags.
@@ -42,18 +42,19 @@ const WORKER: &str = "w1";
 /// Small enough that a publish takes several bulks, so kills land between them.
 const BULK_MAX_BYTES: usize = 400;
 
-/// Another caller's work, run just before the first Quicksilver commit is forwarded.
-type Race = Pin<Box<dyn Future<Output = ()> + Send>>;
+/// Another caller's work, run just before the Quicksilver commit of the given index (from 0) is forwarded.
+type Race = (usize, Pin<Box<dyn Future<Output = ()> + Send>>);
 
 /// The write API until its budget of commits is spent; then the control plane is dead and every commit fails for good.
 /// With `lost`, the last commit of the budget lands but its acknowledgment is lost. With `flaky`, every other commit
-/// that lands answers unavailable, so the caller retries it. A `race` runs before the first Quicksilver commit.
+/// that lands answers unavailable, so the caller retries it. A `race` runs before its Quicksilver commit.
 struct Killed {
     api: WriteApi,
     budget: AtomicUsize,
     lost: bool,
     flaky: bool,
     landed: AtomicUsize,
+    quicksilver: AtomicUsize,
     race: Mutex<Option<Race>>,
 }
 
@@ -71,7 +72,17 @@ impl Bulks for Killed {
             return Err(Error::Invalid("killed".into()));
         }
         if dataset == "quicksilver" {
-            let race = self.race.lock().unwrap().take();
+            let index = self.quicksilver.fetch_add(1, Ordering::SeqCst);
+            let race = {
+                let mut race = self.race.lock().unwrap();
+                match race.take() {
+                    Some((at, run)) if at == index => Some(run),
+                    other => {
+                        *race = other;
+                        None
+                    }
+                }
+            };
             if let Some(race) = race {
                 race.await;
             }
@@ -112,6 +123,7 @@ fn deployer_with(
         lost,
         flaky,
         landed: AtomicUsize::new(0),
+        quicksilver: AtomicUsize::new(0),
         race: Mutex::new(race),
     });
     let deployer = Deployer {
@@ -345,10 +357,13 @@ async fn check() -> Vec<String> {
     trace.push(format!("rolled back to a at {revision} without S3"));
 
     // A delete that loses the race to an activation of its deployment is refused, and its rows stay.
-    let race: Race = Box::pin(async {
-        let (other, _) = deployer(usize::MAX, false);
-        other.activate(WORKER, "k1").await.unwrap();
-    });
+    let race: Race = (
+        0,
+        Box::pin(async {
+            let (other, _) = deployer(usize::MAX, false);
+            other.activate(WORKER, "k1").await.unwrap();
+        }),
+    );
     let (racing, _) = deployer_with(usize::MAX, false, false, Some(race));
     let site = files("k1");
     assert!(matches!(
@@ -358,10 +373,13 @@ async fn check() -> Vec<String> {
     assert!(retained(&client, "k1", &site).await.is_some());
     // An activation that loses the race to its deployment's delete is refused.
     let revision = full.activate(WORKER, "a").await.unwrap();
-    let race: Race = Box::pin(async {
-        let (other, _) = deployer(usize::MAX, false);
-        other.delete(WORKER, "k2", &files("k2")).await.unwrap();
-    });
+    let race: Race = (
+        0,
+        Box::pin(async {
+            let (other, _) = deployer(usize::MAX, false);
+            other.delete(WORKER, "k2", &files("k2")).await.unwrap();
+        }),
+    );
     let (racing, _) = deployer_with(usize::MAX, false, false, Some(race));
     assert!(matches!(
         racing.activate(WORKER, "k2").await,
@@ -371,6 +389,29 @@ async fn check() -> Vec<String> {
         ok(|| deploy::active(&client, WORKER, revision))
             .await
             .as_deref(),
+        Some("a")
+    );
+    // A deploy whose deployment is deleted while it publishes is refused, and so is every later deploy of the ID.
+    let site = files("r");
+    let race: Race = (
+        1,
+        Box::pin(async {
+            let (other, _) = deployer(usize::MAX, false);
+            other.delete(WORKER, "r", &files("r")).await.unwrap();
+        }),
+    );
+    let (racing, _) = deployer_with(usize::MAX, false, false, Some(race));
+    assert!(matches!(
+        racing.deploy(request("r", &site, false)).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        full.deploy(request("r", &site, false)).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(ok(|| deploy::get(&client, "r", 0)).await.is_none());
+    assert_eq!(
+        ok(|| deploy::active(&client, WORKER, 0)).await.as_deref(),
         Some("a")
     );
     trace.push("races refused".into());
@@ -389,7 +430,7 @@ async fn check() -> Vec<String> {
     flaky.activate(WORKER, "a").await.unwrap();
     flaky.delete(WORKER, "f", &site).await.unwrap();
     harness::until_some(
-        "f's removal reaches Quicksilver",
+        "f's deletion reaches Quicksilver",
         Duration::from_secs(60),
         Duration::from_secs(1),
         || async {
@@ -402,7 +443,7 @@ async fn check() -> Vec<String> {
     .await;
     trace.push("lost acknowledgments converged".into());
 
-    // The active deployment cannot be deleted; the others can, also when killed between the record and the release.
+    // The active deployment cannot be deleted; the others can, also when killed between the mark and the release.
     assert!(matches!(
         full.delete(WORKER, "a", &a).await,
         Err(Error::Invalid(_))
@@ -414,7 +455,7 @@ async fn check() -> Vec<String> {
     assert!(killed.delete(WORKER, id, &site).await.is_err());
     let released = full.delete(WORKER, id, &site).await.unwrap();
     harness::until_some(
-        "the record's removal reaches Quicksilver",
+        "the record's deletion reaches Quicksilver",
         Duration::from_secs(60),
         Duration::from_secs(1),
         || async {

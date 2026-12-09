@@ -816,7 +816,9 @@ here (decision 17: "Pages" is API wording only), as a client of those services. 
 through S-10's shared execution layer: a Worker request is a stateless sandbox invocation of a CDN artifact, not an
 actor. B-51 routes it to a compute host, and B-52/B-60 exercise it. The deploy control plane is `lib/deploy` (B-50, decided
 2026-12-08): its records live in Quicksilver's own `deployments` namespace, and activation, rollback and delete are
-transactions that commit only at the namespace revision they read (`If-Match`).
+transactions that commit only at the namespace revision they read (`If-Match`). A record is pending, live or deleted
+(decided 2026-12-09); delete marks it deleted before releasing and never removes it, so a deleted ID is never deployed
+again (`docs/spec/deploy.tla`).
 
 ---
 

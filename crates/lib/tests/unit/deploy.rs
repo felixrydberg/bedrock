@@ -21,6 +21,7 @@ fn a_record_round_trips_and_names_its_bundle() {
         missing: Missing::Fallback as i32,
         fallback: "index.html".into(),
         settings: b"opaque".to_vec(),
+        state: State::Live as i32,
     };
     let decoded = decode(Some(record.encode_to_vec())).unwrap().unwrap();
     assert_eq!(decoded, record);
@@ -32,5 +33,8 @@ fn a_record_round_trips_and_names_its_bundle() {
         ..record.clone()
     };
     assert_eq!(rerun.requested(), record.requested());
+    // What a deploy writes first is pending, and so is a record without a state.
+    assert!(record.requested().is(State::Pending));
+    assert!(Deployment::default().is(State::Pending));
     assert!(decode(Some(vec![0xff])).is_err());
 }
