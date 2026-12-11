@@ -13,7 +13,9 @@
 //!   unless the copy read two slots of every part and none was repaired: then it votes (#77 / B-58). Such a copy
 //!   starts only [`HOLD`] after the node first tried to repair the range.
 //! - **Bootstrap.** A store that started empty while the node owned no range is `fresh`: a range it is then given
-//!   `ready` (a cell's first owners, `crates/relay` placement) has nothing anywhere to copy.
+//!   `ready` (a cell's first owners, `crates/relay` placement) has nothing anywhere to copy. Only spans it later held,
+//!   copied into or cleared lose that trust ([`Store::trusts`]): two bootstrap owners that each forgot another range
+//!   once named each other as repair sources of a range neither ever held (seed 16, #85 / B-59).
 //! - **Revoke.** A range the node no longer owns, once another owner is `ready`, is deleted with its marks.
 //!
 //! A copy holds the range only if no held span was forgotten meanwhile ([`Store::keep`]): a range revoked and given
@@ -203,7 +205,7 @@ impl Repair {
             }
             _ => {
                 // A fresh store trusts only what it never held: a copy of another assignment is stale.
-                if self.store.fresh() != Some(true)
+                if !self.store.trusts(start, end)
                     || self.store.repaired().overlaps(start, end)
                     || self.store.held().overlaps(start, end)
                 {

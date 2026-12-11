@@ -10,7 +10,7 @@ use prost::Message;
 
 use super::claims::endings;
 use super::keys::alarm_actor;
-use super::spans::{FRESH, HELD, Marks, REPAIRED, SEALED};
+use super::spans::{FRESH, HELD, Marks, REPAIRED, SEALED, STALE};
 use super::{
     Actor, Error, Spans, Store, bad_alarm_key, claim_key, corrupt, deletes, end, invalid,
     prefix_len, span,
@@ -46,15 +46,18 @@ impl Store {
             held: marks.held.clone(),
             sealed: marks.sealed.clone(),
             repaired: marks.repaired.clone(),
+            stale: marks.stale.clone(),
             copying: marks.copying.clone(),
             ..*marks
         };
         next.held.remove(start, end);
         next.sealed.remove(start, end);
         next.repaired.remove(start, end);
+        next.stale.add(start, end);
         batch.put(HELD.to_vec(), next.held.encode());
         batch.put(SEALED.to_vec(), next.sealed.encode());
         batch.put(REPAIRED.to_vec(), next.repaired.encode());
+        batch.put(STALE.to_vec(), next.stale.encode());
         self.commit(batch)?;
         *marks = next;
         drop(marks);
@@ -319,6 +322,7 @@ impl Store {
                 (HELD, &mut marks.held),
                 (SEALED, &mut marks.sealed),
                 (REPAIRED, &mut marks.repaired),
+                (STALE, &mut marks.stale),
             ] {
                 if let Some(bytes) = self.engine.get(key)? {
                     *spans = Spans::decode(&bytes)?;

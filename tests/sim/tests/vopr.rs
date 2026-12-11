@@ -108,6 +108,11 @@ const REGRESSIONS: &[(u64, &str)] = &[
     // healing, and placement replaced another of its owners. Actors first written there started repaired on two slots,
     // so a KV namespace never reached a quorum. Traced. `a_range_marked_repaired_heals_only_once_the_mark_is_lifted`.
     (133, ALL),
+    // volume/store (#85 / B-59): two bootstrap owners of a range whose first hold failed each forgot another range, and
+    // that made their whole store untrusted. Each then repaired the never-held range with the other as a required
+    // source, so the range had one holder and KV actors there no quorum. Trust is now per span. Traced.
+    // `a_forgotten_range_leaves_a_never_held_range_trusted`.
+    (16, ALL),
     // replication/quorum.rs (#169 / B-09b, fixed in #77 / B-58): an injected fault on the API's Raft log stopped the
     // write log for good while the process kept running, so writes never converged. Traced on seed 5; 6, 8, 9 and 50
     // failed the same way on main. `a_failed_write_log_write_stops_the_writer`.
@@ -280,8 +285,10 @@ const _: () = assert!(bedrock_lib::health::scrub::pass(2).as_secs() * 2 < LIVENE
 /// Events expire quickly, so cleanup and obsolete-cursor bootstraps happen during a run.
 const EVENT_RETENTION_MS: u64 = 20_000;
 /// Retry records expire within a soak, but only after a client's retries of one write have finished, or a retry would rightly
-/// apply again.
-const RETRY_RETENTION_MS: u64 = 120_000;
+/// apply again. A client retries through an outage that can last until the liveness bound (seed 97 retried for 146 s
+/// after the CDN load moved its schedule, #85 / B-59).
+const RETRY_RETENTION_MS: u64 = 600_000;
+const _: () = assert!(RETRY_RETENTION_MS >= 2 * LIVENESS_BOUND.as_secs() * 1000);
 /// Replay history ages out during a run. The default windows outlast any run.
 const REPLAY_WINDOW_MS: u64 = 30_000;
 /// A process unready this long is restarted, as a supervisor would. A dataset that fails to open stays unready until then.
