@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use bedrock_lib::admin::Admin;
@@ -50,7 +50,7 @@ struct Node {
     transfer: Arc<Transfer>,
 }
 
-fn node(origin: Arc<Gated>) -> Node {
+fn node(origin: Arc<dyn Origin>) -> Node {
     let admin = Admin::new();
     let cache = Arc::new(Memory::default());
     let artifacts = Artifacts::new(origin, cache.clone(), StorageHealth::new(&admin));
@@ -86,7 +86,7 @@ async fn peer_fetch(addr: String, hash: Hash) -> Bytes {
         .connect_lazy();
     let request = pb::FetchRequest {
         hash: Bytes::copy_from_slice(&hash.0),
-        held_only: false,
+        ..Default::default()
     };
     let mut stream = ArtifactTransferClient::new(channel)
         .fetch(request)
@@ -187,13 +187,13 @@ async fn concurrent_peer_and_local_requests_share_one_s3_fetch() {
         metrics.contains(r#"bedrock_read_coalesced_total{source="artifact"} 99"#),
         "{metrics}"
     );
-    assert!(server.cache.contains(&hash).await.unwrap());
+    assert!(server.cache.size(&hash).await.unwrap().is_some());
 }
 
 /// A peer's copy is used and cached, and S3 is not read.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peers_copy_is_streamed_verified_and_cached() {
-    let artifact = artifact(CHUNK * 3 + 5);
+    let artifact = artifact(MESSAGE * 3 + 5);
     let hash = Hash::of(&artifact);
     let holder = node(Gated::new(&[&artifact], true));
     let addr = serve(holder.transfer.clone()).await;
@@ -203,7 +203,7 @@ async fn a_peers_copy_is_streamed_verified_and_cached() {
     let got = receiver.transfer.get("cell-a", &hash, &[peer(&addr)]).await;
     assert_eq!(got.unwrap().unwrap(), artifact);
     assert_eq!(origin.gets.load(Ordering::SeqCst), 0);
-    assert!(receiver.cache.contains(&hash).await.unwrap());
+    assert!(receiver.cache.size(&hash).await.unwrap().is_some());
     // The call and its five chunk reads (four chunks and the end) ran on the bulk connection.
     let metrics = receiver.admin.render();
     assert!(
@@ -243,7 +243,7 @@ async fn a_peers_copy_is_streamed_verified_and_cached() {
 /// joining the fetch that is asking the other node, which would stall both for `TIMEOUT`.
 #[tokio::test(flavor = "multi_thread")]
 async fn nodes_fetching_from_each_other_do_not_wait_on_each_other() {
-    let artifact = artifact(CHUNK + 1);
+    let artifact = artifact(MESSAGE + 1);
     let hash = Hash::of(&artifact);
     let (a_origin, b_origin) = (
         Gated::new(&[&artifact], false),
@@ -301,7 +301,7 @@ impl ArtifactTransfer for Truncating {
 /// #79 acceptance: a truncated transfer is rejected, neither cached nor served, and the artifact comes from S3.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_truncated_transfer_is_rejected() {
-    let artifact = artifact(CHUNK + 1);
+    let artifact = artifact(MESSAGE + 1);
     let hash = Hash::of(&artifact);
     let addr = serve(Arc::new(Truncating(artifact.clone()))).await;
     let origin = Gated::new(&[&artifact], true);
@@ -364,7 +364,7 @@ fn retrieval(reader: &Node, holders: &[(&str, &str)]) -> Retrieval {
 /// cached for the next read.
 #[tokio::test(flavor = "multi_thread")]
 async fn steady_state_reads_come_from_an_l2_holder() {
-    let artifact = artifact(CHUNK + 3);
+    let artifact = artifact(MESSAGE + 3);
     let hash = Hash::of(&artifact);
     let holder_origin = Gated::new(&[&artifact], true);
     let holder = node(holder_origin.clone());
@@ -383,7 +383,7 @@ async fn steady_state_reads_come_from_an_l2_holder() {
     assert_eq!(origin.gets.load(Ordering::SeqCst), 0);
     // The holder served its copy and read nothing from S3 for it.
     assert_eq!(holder_origin.gets.load(Ordering::SeqCst), 1);
-    assert!(reader.cache.contains(&hash).await.unwrap());
+    assert!(reader.cache.size(&hash).await.unwrap().is_some());
 }
 
 /// #83 acceptance: with both L2 holders down, the artifact still comes from S3.
@@ -403,7 +403,7 @@ async fn both_holders_down_falls_back_to_s3() {
 /// #83 acceptance: the returned bytes always match the SHA-256. A holder sending damaged bytes is passed over.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_damaged_holder_copy_is_never_returned() {
-    let artifact = artifact(CHUNK + 1);
+    let artifact = artifact(MESSAGE + 1);
     let hash = Hash::of(&artifact);
     let addr = serve(Arc::new(Truncating(artifact.clone()))).await;
     let origin = Gated::new(&[&artifact], true);
@@ -429,7 +429,7 @@ async fn a_cold_artifact_warms_its_holder_and_a_missing_one_is_not_found() {
     let got = retrieval.get_artifact("cell-a", &hash).await.unwrap();
     assert_eq!(got.unwrap(), artifact);
     assert_eq!(origin.gets.load(Ordering::SeqCst), 0);
-    assert!(holder.cache.contains(&hash).await.unwrap());
+    assert!(holder.cache.size(&hash).await.unwrap().is_some());
 
     let missing = Hash::of(b"missing");
     assert_eq!(
@@ -478,7 +478,7 @@ async fn a_set_is_ready_only_when_both_owners_hold_every_artifact_verified() {
         "a damaged copy is not held"
     );
     assert!(
-        !peer.cache.contains(&Hash::of(&b)).await.unwrap(),
+        peer.cache.size(&Hash::of(&b)).await.unwrap().is_none(),
         "and is evicted"
     );
 
@@ -527,8 +527,8 @@ async fn a_held_only_miss_is_not_found_and_a_failed_cache_unavailable() {
         async fn put(&self, _: &Hash, _: Body) -> StorageResult<()> {
             unreachable!()
         }
-        async fn contains(&self, _: &Hash) -> StorageResult<bool> {
-            unreachable!()
+        async fn size(&self, _: &Hash) -> StorageResult<Option<u64>> {
+            Ok(None)
         }
         async fn delete(&self, _: &Hash) -> StorageResult<()> {
             Ok(())
@@ -570,6 +570,7 @@ async fn a_held_only_miss_is_not_found_and_a_failed_cache_unavailable() {
         let request = Request::new(pb::FetchRequest {
             hash: Bytes::copy_from_slice(&hash.0),
             held_only: true,
+            ..Default::default()
         });
         let code = transfer.fetch(request).await.err().unwrap().code();
         let expected = if matches!(read, Read::Miss) {
@@ -584,4 +585,256 @@ async fn a_held_only_miss_is_not_found_and_a_failed_cache_unavailable() {
             "held-only never reads S3"
         );
     }
+}
+
+/// S3 with manifests, as artifacts are stored since #96 / B-49. It counts whole reads and the bytes ranged reads return,
+/// and refuses whole reads over the budget, as S3 does. With `bytes` off it has only the manifests.
+struct Ranged {
+    memory: Memory,
+    bytes: bool,
+    wholes: AtomicUsize,
+    ranged: AtomicU64,
+}
+
+impl Ranged {
+    fn new(artifacts: &[&Bytes], bytes: bool) -> Arc<Self> {
+        Arc::new(Ranged {
+            memory: Memory::with(artifacts),
+            bytes,
+            wholes: AtomicUsize::new(0),
+            ranged: AtomicU64::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl Origin for Ranged {
+    async fn put(&self, _: &Hash, _: Bytes) -> StorageResult<()> {
+        unreachable!()
+    }
+    async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>> {
+        self.wholes.fetch_add(1, Ordering::SeqCst);
+        match self.bytes {
+            true => Origin::get(&self.memory, hash).await,
+            false => Ok(None),
+        }
+    }
+    async fn get_range(
+        &self,
+        hash: &Hash,
+        range: std::ops::Range<u64>,
+    ) -> StorageResult<Option<Body>> {
+        if !self.bytes {
+            return Ok(None);
+        }
+        let Some(body) = Origin::get_range(&self.memory, hash, range).await? else {
+            return Ok(None);
+        };
+        let bytes = crate::artifact_storage::collect(body).await?;
+        self.ranged.fetch_add(bytes.len() as u64, Ordering::SeqCst);
+        Ok(Some(crate::artifact_storage::body(bytes)))
+    }
+    async fn manifest(&self, hash: &Hash) -> StorageResult<Option<Manifest>> {
+        self.memory.manifest(hash).await
+    }
+}
+
+/// A holder that serves any range asked of it with its first byte flipped.
+struct Flipping(Bytes);
+
+#[tonic::async_trait]
+impl ArtifactTransfer for Flipping {
+    type FetchStream = Chunks;
+
+    async fn fetch(&self, request: Request<pb::FetchRequest>) -> Result<Response<Chunks>, Status> {
+        let ask = request.get_ref();
+        let span = span(ask.offset, ask.length, self.0.len() as u64)?;
+        let mut data = self
+            .0
+            .slice(span.start as usize..span.end as usize)
+            .to_vec();
+        data[0] ^= 1;
+        let chunk = pb::Chunk { data: data.into() };
+        Ok(Response::new(Box::pin(tokio_stream::iter([Ok(chunk)]))))
+    }
+
+    async fn held(&self, _: Request<pb::Hashes>) -> Result<Response<pb::Hashes>, Status> {
+        Err(Status::unimplemented("held"))
+    }
+}
+
+/// `length` bytes of the artifact from `offset` through `retrieval` (both `0` for the whole), checking that no message
+/// is over a chunk.
+async fn retrieve(
+    retrieval: &Retrieval,
+    hash: &Hash,
+    offset: u64,
+    length: u64,
+) -> Result<Bytes, Status> {
+    use pb::retrieval_server::Retrieval as _;
+    let request = Request::new(pb::RetrieveRequest {
+        hash: Bytes::copy_from_slice(&hash.0),
+        offset,
+        length,
+    });
+    let mut stream = retrieval.retrieve(request).await?.into_inner();
+    let mut body = BytesMut::new();
+    while let Some(message) = stream.next().await {
+        let data = message?.data;
+        assert!(
+            data.len() as u64 <= CHUNK,
+            "{} bytes in one message",
+            data.len()
+        );
+        body.extend_from_slice(&data);
+    }
+    Ok(body.freeze())
+}
+
+/// #96 acceptance: a cold range reads from S3 only the chunks it covers, never the whole artifact, for an artifact over
+/// the budget and one within it; a range past the end is `OUT_OF_RANGE`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_range_reads_only_the_chunks_it_covers() {
+    for size in [3 * CHUNK + 5, BUDGET + 3 * CHUNK + 5] {
+        let artifact = artifact(size as usize);
+        let hash = Hash::of(&artifact);
+        let origin = Ranged::new(&[&artifact], true);
+        let reader = node(origin.clone());
+        let retrieval = retrieval(&reader, &[("h1", DOWN), ("h2", DOWN)]);
+
+        // Ten bytes either side of the boundary between chunks 1 and 2.
+        let got = retrieve(&retrieval, &hash, 2 * CHUNK - 10, 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            artifact.slice((2 * CHUNK - 10) as usize..(2 * CHUNK + 10) as usize)
+        );
+        assert_eq!(origin.wholes.load(Ordering::SeqCst), 0);
+        assert_eq!(origin.ranged.load(Ordering::SeqCst), 2 * CHUNK);
+        assert!(
+            reader.cache.size(&hash).await.unwrap().is_none(),
+            "a range caches nothing"
+        );
+
+        // To the end, cut short there.
+        let got = retrieve(&retrieval, &hash, size - 3, 100).await.unwrap();
+        assert_eq!(got, artifact.slice(size as usize - 3..));
+        let past = retrieve(&retrieval, &hash, size, 1).await.unwrap_err();
+        assert_eq!(past.code(), Code::OutOfRange);
+    }
+}
+
+/// #96 acceptance: an artifact over the budget is served whole as a stream of checked chunks, never read whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_artifact_streams_whole_in_chunks() {
+    let artifact = artifact((BUDGET + CHUNK + 7) as usize);
+    let hash = Hash::of(&artifact);
+    let origin = Ranged::new(&[&artifact], true);
+    let reader = node(origin.clone());
+    let retrieval = retrieval(&reader, &[("h1", DOWN)]);
+
+    assert_eq!(retrieve(&retrieval, &hash, 0, 0).await.unwrap(), artifact);
+    assert_eq!(origin.ranged.load(Ordering::SeqCst), artifact.len() as u64);
+    // Tried whole once and refused; then known to be large.
+    assert_eq!(origin.wholes.load(Ordering::SeqCst), 1);
+    assert_eq!(retrieve(&retrieval, &hash, 0, 0).await.unwrap(), artifact);
+    assert_eq!(origin.wholes.load(Ordering::SeqCst), 1);
+}
+
+/// A holder's damaged chunk is rejected and S3 serves the range instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_holder_chunk_is_rejected() {
+    let artifact = artifact((2 * CHUNK) as usize);
+    let hash = Hash::of(&artifact);
+    let addr = serve(Arc::new(Flipping(artifact.clone()))).await;
+    let origin = Ranged::new(&[&artifact], true);
+    let reader = node(origin.clone());
+    let retrieval = retrieval(&reader, &[("h1", &addr)]);
+
+    let got = retrieve(&retrieval, &hash, CHUNK + 1, 5).await.unwrap();
+    assert_eq!(
+        got,
+        artifact.slice((CHUNK + 1) as usize..(CHUNK + 6) as usize)
+    );
+    assert_eq!(origin.ranged.load(Ordering::SeqCst), CHUNK);
+}
+
+/// #96 acceptance: a holder fills an artifact over the budget chunk by chunk, checking its whole SHA-256, and then
+/// serves a reader's range from its copy, so the reader reads only the manifest from S3.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_artifact_is_filled_in_chunks_and_served_by_its_holder() {
+    let artifact = artifact((BUDGET + 2 * CHUNK + 1) as usize);
+    let hash = Hash::of(&artifact);
+    let holder = node(Ranged::new(&[&artifact], true));
+    let manifest = holder
+        .transfer
+        .artifacts
+        .manifest(&hash)
+        .await
+        .unwrap()
+        .unwrap();
+    holder
+        .transfer
+        .fill_chunked("cell-a/warm", manifest, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        holder.cache.size(&hash).await.unwrap(),
+        Some(artifact.len() as u64)
+    );
+    let held = holder
+        .transfer
+        .artifacts
+        .held_verified([&hash])
+        .await
+        .unwrap();
+    assert!(
+        held.contains(&hash),
+        "checked as it streams, never held whole"
+    );
+
+    let addr = serve(holder.transfer.clone()).await;
+    let origin = Ranged::new(&[&artifact], false);
+    let reader = node(origin.clone());
+    let retrieval = retrieval(&reader, &[("h1", &addr)]);
+    let got = retrieve(&retrieval, &hash, 5 * CHUNK, CHUNK).await.unwrap();
+    assert_eq!(
+        got,
+        artifact.slice((5 * CHUNK) as usize..(6 * CHUNK) as usize)
+    );
+    assert_eq!(origin.ranged.load(Ordering::SeqCst), 0);
+
+    // A peer asking for it whole is told to ask for ranges, which opens no breaker.
+    let whole = holder.transfer.held(&peer(&addr), &hash).await.unwrap_err();
+    assert_eq!(whole.code(), Code::FailedPrecondition);
+}
+
+/// A fill whose chunks match a manifest but whose whole does not match the artifact's SHA-256 caches nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunked_fill_that_fails_the_whole_hash_caches_nothing() {
+    let (real, forged) = (
+        artifact(3 * CHUNK as usize),
+        Bytes::from(vec![9u8; 3 * CHUNK as usize]),
+    );
+    let manifest = Manifest {
+        sha256: Hash::of(&real),
+        ..Manifest::of(&forged)
+    };
+    // S3 serves the forged bytes under the real artifact's name.
+    let memory = Memory::default();
+    memory.0.lock().unwrap().insert(Hash::of(&real), forged);
+    let origin = Arc::new(Ranged {
+        memory,
+        bytes: true,
+        wholes: AtomicUsize::new(0),
+        ranged: AtomicU64::new(0),
+    });
+    let node = node(origin);
+    let got = node
+        .transfer
+        .fill_chunked("cell-a/warm", Arc::new(manifest), &[])
+        .await;
+    assert!(matches!(got, Err(StorageError::Corruption(_))), "{got:?}");
+    assert!(node.cache.size(&Hash::of(&real)).await.unwrap().is_none());
 }

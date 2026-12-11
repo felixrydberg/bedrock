@@ -1,20 +1,25 @@
 //! The filesystem [`CacheStorage`] (#95 / B-47): one plain file per artifact under `files/`, named by its SHA-256.
 //!
-//! A put writes `tmp/{hash}`, fsyncs it and renames it into place, so a crash leaves either the whole artifact or
-//! nothing listed; opening clears `tmp/`. Opening also scans `files/` and hashes every file, dropping any whose
-//! contents no longer match its name, so the inventory lists only verified artifacts. Artifacts past the capacity are
-//! evicted oldest-written first.
+//! A put streams into a file of its own under `tmp/`, fsyncs it and renames it into place, so a crash or a failed
+//! body leaves either the whole artifact or nothing listed; opening clears `tmp/`. Opening also scans `files/` and
+//! hashes every file, dropping any whose contents no longer match its name, so the inventory lists only verified
+//! artifacts. Artifacts past the capacity are evicted oldest-written first. Reads stream in [`CHUNK`]s and ranges read
+//! only their bytes (#96 / B-49), so no artifact is held whole.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 use bedrock_lib::storage::{ErrorContext, StorageError, StorageResult};
+use bytes::Bytes;
+use sha2::{Digest, Sha256};
+use tokio_stream::StreamExt;
 
-use super::{Body, CacheStorage, Hash, body, collect};
+use super::{Body, CHUNK, CacheStorage, Hash};
 
 pub struct Filesystem {
     files: PathBuf,
@@ -86,14 +91,19 @@ impl Filesystem {
             let path = entry.path();
             let named = entry.file_name().to_str().and_then(Hash::parse);
             // A failed read is an I/O error; only contents that do not match their name are damage.
-            let bytes = fs::read(&path).map_err(|e| failed(named.as_ref(), e))?;
+            let mut hasher = Sha256::new();
+            let size = std::io::copy(
+                &mut File::open(&path).map_err(|e| failed(named.as_ref(), e))?,
+                &mut hasher,
+            )
+            .map_err(|e| failed(named.as_ref(), e))?;
             match named {
-                Some(hash) if Hash::of(&bytes) == hash => {
+                Some(hash) if Hash(hasher.finalize().into()) == hash => {
                     let written = entry
                         .metadata()
                         .and_then(|m| m.modified())
                         .map_err(|e| failed(Some(&hash), e))?;
-                    found.push((written, hash, bytes.len() as u64));
+                    found.push((written, hash, size));
                 }
                 _ => {
                     tracing::warn!(?path, "dropping a cached artifact that fails verification");
@@ -131,56 +141,49 @@ impl Filesystem {
         Ok(())
     }
 
-    /// Writes `bytes` to `tmp/`, syncs them and renames them into `files/`.
-    fn write(&self, hash: &Hash, bytes: &[u8]) -> std::io::Result<()> {
-        let name = hash.to_string();
-        let tmp = self.tmp.join(&name);
-        let mut file = File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, self.files.join(name))?;
+    /// Writes `body` to `tmp` and syncs it; its size, or `None` once it passes the capacity.
+    async fn write(&self, hash: &Hash, tmp: &Path, mut body: Body) -> StorageResult<Option<u64>> {
+        let mut file = File::create(tmp).map_err(|e| failed(Some(hash), e))?;
+        let mut size = 0;
+        while let Some(piece) = body.next().await {
+            let piece = piece?;
+            size += piece.len() as u64;
+            // Too large for the whole cache: dropped, as any cache may drop an artifact.
+            if size > self.capacity {
+                return Ok(None);
+            }
+            file.write_all(&piece).map_err(|e| failed(Some(hash), e))?;
+        }
+        file.sync_all().map_err(|e| failed(Some(hash), e))?;
+        Ok(Some(size))
+    }
+
+    /// Renames `tmp` into `files/`.
+    fn commit(&self, hash: &Hash, tmp: &Path) -> std::io::Result<()> {
+        fs::rename(tmp, self.files.join(hash.to_string()))?;
         // The rename is durable once the directory is synced.
         #[cfg(unix)]
         File::open(&self.files)?.sync_all()?;
         Ok(())
     }
-}
 
-// ponytail: blocking file I/O on the runtime's threads, as Foyer's inventory does; move it to `spawn_blocking` if
-// large artifacts stall other tasks.
-#[async_trait]
-impl CacheStorage for Filesystem {
-    async fn put(&self, hash: &Hash, body: Body) -> StorageResult<()> {
-        let bytes = collect(body).await?;
-        let size = bytes.len() as u64;
-        // Too large for the whole cache: dropped, as any cache may drop an artifact.
-        if size > self.capacity {
-            return Ok(());
-        }
-        // ponytail: one lock serializes puts, evictions and deletes; per-hash locks if put throughput matters.
-        let mut held = self.held.lock().unwrap();
-        // Rewritten even when listed: a refill replaces a damaged copy that `delete` could not remove.
+    /// Lists the artifact as its file is after a failed put: a failed replacement can leave the old file, a failed
+    /// directory sync the new one.
+    fn relist(&self, held: &mut Held, hash: &Hash) -> StorageResult<()> {
         held.remove(hash);
-        self.evict(&mut held, size)?;
-        if let Err(e) = self.write(hash, &bytes) {
-            // Best effort: the next open clears `tmp/` anyway.
-            let _ = remove(&self.tmp.join(hash.to_string()));
-            // A failed replacement can leave the old file; a failed directory sync leaves the new one.
-            match fs::metadata(self.files.join(hash.to_string())) {
-                Ok(metadata) => held.insert(*hash, metadata.len()),
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(failed(Some(hash), e)),
-            }
-            return Err(failed(Some(hash), e));
+        match fs::metadata(self.files.join(hash.to_string())) {
+            Ok(metadata) => held.insert(*hash, metadata.len()),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(failed(Some(hash), e)),
         }
-        held.insert(*hash, size);
         Ok(())
     }
 
-    async fn get(&self, hash: &Hash) -> StorageResult<Option<Body>> {
+    /// Opens the artifact's file, or `None` when it is gone, then no longer listing it.
+    fn open_file(&self, hash: &Hash) -> StorageResult<Option<File>> {
         let path = self.files.join(hash.to_string());
-        match fs::read(&path) {
-            Ok(bytes) => Ok(Some(body(bytes.into()))),
+        match File::open(&path) {
+            Ok(file) => Ok(Some(file)),
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 // Removed outside the cache: stop listing it. Rechecked under the lock, which a put holds until its
                 // file is in place and listed.
@@ -195,9 +198,80 @@ impl CacheStorage for Filesystem {
             Err(e) => Err(failed(Some(hash), e)),
         }
     }
+}
 
-    async fn contains(&self, hash: &Hash) -> StorageResult<bool> {
-        Ok(self.held.lock().unwrap().artifacts.contains_key(hash))
+/// Up to `limit` bytes from `file`; empty at its end.
+fn read_up_to(file: &mut File, limit: u64) -> std::io::Result<Bytes> {
+    let mut piece = Vec::with_capacity(limit.min(CHUNK) as usize);
+    file.take(limit).read_to_end(&mut piece)?;
+    Ok(piece.into())
+}
+
+// ponytail: blocking file I/O on the runtime's threads, as Foyer's inventory does; move it to `spawn_blocking` if
+// large artifacts stall other tasks.
+#[async_trait]
+impl CacheStorage for Filesystem {
+    async fn put(&self, hash: &Hash, body: Body) -> StorageResult<()> {
+        // A file of its own, so concurrent puts of one artifact never write into one file.
+        let tmp = self.tmp.join(format!("{hash}.{}", bedrock_lib::uuid()));
+        let size = match self.write(hash, &tmp, body).await {
+            Ok(Some(size)) => size,
+            Ok(None) => {
+                let _ = remove(&tmp);
+                return Ok(());
+            }
+            Err(e) => {
+                // Best effort: the next open clears `tmp/` anyway.
+                let _ = remove(&tmp);
+                self.relist(&mut self.held.lock().unwrap(), hash)?;
+                return Err(e);
+            }
+        };
+        // ponytail: one lock serializes commits, evictions and deletes; per-hash locks if put throughput matters.
+        let mut held = self.held.lock().unwrap();
+        // Rewritten even when listed: a refill replaces a damaged copy that `delete` could not remove.
+        held.remove(hash);
+        if let Err(e) = self.evict(&mut held, size) {
+            let _ = remove(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = self.commit(hash, &tmp) {
+            let _ = remove(&tmp);
+            self.relist(&mut held, hash)?;
+            return Err(failed(Some(hash), e));
+        }
+        held.insert(*hash, size);
+        Ok(())
+    }
+
+    async fn get(&self, hash: &Hash) -> StorageResult<Option<Body>> {
+        let Some(mut file) = self.open_file(hash)? else {
+            return Ok(None);
+        };
+        // The first chunk now, so a file that cannot be read fails here; the rest as the body is polled.
+        let first = read_up_to(&mut file, CHUNK).map_err(|e| failed(Some(hash), e))?;
+        let hash = *hash;
+        let rest = std::iter::from_fn(move || match read_up_to(&mut file, CHUNK) {
+            Ok(piece) if piece.is_empty() => None,
+            read => Some(read.map_err(|e| failed(Some(&hash), e))),
+        });
+        let pieces = std::iter::once(Ok(first)).chain(rest);
+        Ok(Some(Box::pin(tokio_stream::iter(pieces))))
+    }
+
+    async fn get_range(&self, hash: &Hash, range: Range<u64>) -> StorageResult<Option<Bytes>> {
+        let Some(mut file) = self.open_file(hash)? else {
+            return Ok(None);
+        };
+        file.seek(SeekFrom::Start(range.start))
+            .and_then(|_| read_up_to(&mut file, range.end.saturating_sub(range.start)))
+            .map(Some)
+            .map_err(|e| failed(Some(hash), e))
+    }
+
+    async fn size(&self, hash: &Hash) -> StorageResult<Option<u64>> {
+        let held = self.held.lock().unwrap();
+        Ok(held.artifacts.get(hash).map(|&(_, size)| size))
     }
 
     /// The artifact stays listed until its file is gone, so a failed removal is retried.

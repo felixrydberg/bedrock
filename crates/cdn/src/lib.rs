@@ -319,8 +319,10 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
             refill: Duration::from_millis(10),
             // Two of B-31's whole-transfer deadlines: the held copies of the range's other holders share the first, and a
             // repair whose holders used it up reads S3 at once, so a slow or hung holder falls back to S3 within one
-            // repair. Otherwise an owner ahead and then S3 have the rest.
-            repair_timeout: artifact_transfer::DEADLINE * 2,
+            // repair. Otherwise an owner ahead and then S3 have the rest. A chunked fill of an artifact over the
+            // budget has its own deadline by size, up to the largest artifact's (#96 / B-49).
+            repair_timeout: artifact_transfer::DEADLINE * 2
+                + bedrock_lib::cdn::deadline(bedrock_lib::cdn::LARGEST),
             base_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
             seed: bedrock_lib::placement::hash_of("prewarm", &config.node.node_id, b""),

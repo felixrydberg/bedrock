@@ -7,16 +7,24 @@
 //! no verified read between them quarantine the whole cache; reads then bypass it to S3. Nothing rebuilds a quarantined
 //! cache yet, so it stays bypassed until restart.
 //!
+//! An artifact over [`BUDGET`] is never held whole (#96 / B-49): it is read, cached and served in [`CHUNK`]s, each
+//! checked against its [`Manifest`], and its whole SHA-256 is checked as a fill streams into the cache.
+//!
 //! Foyer, the filesystem cache and native S3 I/O ([`S3`]) are compiled out of simulation builds, like RocksDB; simulation supplies its own
 //! [`Origin`] and [`CacheStorage`].
 
+use std::collections::BTreeMap;
+use std::ops::Range;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use bedrock_lib::health::storage::{State, StorageHealth};
 use bedrock_lib::storage::{ErrorContext, StorageError, StorageResult};
 use bytes::Bytes;
+use sha2::{Digest, Sha256};
 use tokio_stream::{Stream, StreamExt};
 
 #[cfg(not(madsim))]
@@ -31,20 +39,15 @@ mod filesystem;
 #[cfg(not(madsim))]
 pub use self::filesystem::Filesystem;
 
-use bedrock_lib::cdn::error_context;
-pub use bedrock_lib::cdn::{Hash, Origin};
-
-/// An artifact's bytes as a stream of chunks.
-pub type Body = Pin<Box<dyn Stream<Item = StorageResult<Bytes>> + Send>>;
+pub use bedrock_lib::cdn::{BUDGET, Body, CHUNK, Hash, Manifest, Origin};
+use bedrock_lib::cdn::{error_context, over_budget};
 
 /// A body of one chunk.
 pub fn body(bytes: Bytes) -> Body {
     Box::pin(tokio_stream::once(Ok(bytes)))
 }
 
-/// Reads a whole body.
-// ponytail: whole artifacts are buffered, because a hash is only known at the end and S3's checked reads and Foyer hold
-// whole values. That bounds artifacts by memory (and Foyer's block size); verify per chunk with a manifest if they grow.
+/// Reads a whole body. Only for artifacts within [`BUDGET`]: larger ones move in chunks.
 pub async fn collect(mut body: Body) -> StorageResult<Bytes> {
     let mut all = Vec::new();
     while let Some(chunk) = body.next().await {
@@ -53,14 +56,39 @@ pub async fn collect(mut body: Body) -> StorageResult<Bytes> {
     Ok(all.into())
 }
 
+/// The SHA-256 of a body, and its bytes if `keep`.
+async fn digest(mut body: Body, keep: bool) -> StorageResult<(Hash, Bytes)> {
+    let (mut hasher, mut all) = (Sha256::new(), Vec::new());
+    while let Some(piece) = body.next().await {
+        let piece = piece?;
+        hasher.update(&piece);
+        if keep {
+            all.extend_from_slice(&piece);
+        }
+    }
+    Ok((Hash(hasher.finalize().into()), all.into()))
+}
+
 /// A local artifact cache, independent of KV's `StorageEngine` (`cdn.md` Core Principle 7). It may drop artifacts at
 /// any time; S3 still has them. It stores what it is given: [`Artifacts`] verifies hashes on both sides.
 #[async_trait]
 pub trait CacheStorage: Send + Sync {
+    /// Stores the artifact streamed in `body`. A body that fails, at any point, stores nothing.
     async fn put(&self, hash: &Hash, body: Body) -> StorageResult<()>;
     /// The artifact, or `Ok(None)` when it is not cached.
     async fn get(&self, hash: &Hash) -> StorageResult<Option<Body>>;
-    async fn contains(&self, hash: &Hash) -> StorageResult<bool>;
+    /// `range` of the artifact, cut at its end, or `Ok(None)` when it is not cached. This default reads the whole
+    /// artifact, for caches that only hold artifacts within [`BUDGET`].
+    async fn get_range(&self, hash: &Hash, range: Range<u64>) -> StorageResult<Option<Bytes>> {
+        let Some(body) = self.get(hash).await? else {
+            return Ok(None);
+        };
+        let bytes = collect(body).await?;
+        let end = (range.end as usize).min(bytes.len());
+        Ok(Some(bytes.slice((range.start as usize).min(end)..end)))
+    }
+    /// The artifact's size, or `Ok(None)` when it is not cached.
+    async fn size(&self, hash: &Hash) -> StorageResult<Option<u64>>;
     /// Removes the artifact; removing an absent one succeeds.
     async fn delete(&self, hash: &Hash) -> StorageResult<()>;
     /// The local artifact inventory, with sizes, in hash order. It survives restarts.
@@ -89,7 +117,17 @@ pub struct Artifacts {
     origin: Arc<dyn Origin>,
     cache: Arc<dyn CacheStorage>,
     health: Arc<StorageHealth>,
+    /// Manifests read from the origin, which never change.
+    manifests: Mutex<Manifests>,
 }
+
+/// The memo of manifests, and how many chunks they list.
+#[derive(Default)]
+struct Manifests(BTreeMap<Hash, Arc<Manifest>>, usize);
+
+/// Chunk hashes the manifest memo holds: 2 MiB of them, or about 64 GiB of artifacts.
+// ponytail: the memo is emptied when full; keep the most recently used ones if large artifacts churn through it.
+const MEMO_CHUNKS: usize = 1 << 16;
 
 impl Artifacts {
     pub fn new(
@@ -101,6 +139,7 @@ impl Artifacts {
             origin,
             cache,
             health,
+            manifests: Mutex::default(),
         }
     }
 
@@ -152,6 +191,101 @@ impl Artifacts {
         Ok(Some(bytes))
     }
 
+    /// The artifact's manifest from the origin (#96 / B-49), or `Ok(None)` when it has none: the artifact is absent or was
+    /// stored before manifests. Remembered once read.
+    pub async fn manifest(&self, hash: &Hash) -> StorageResult<Option<Arc<Manifest>>> {
+        if let Some(manifest) = self.manifests.lock().unwrap().0.get(hash) {
+            return Ok(Some(manifest.clone()));
+        }
+        let Some(manifest) = self.origin.manifest(hash).await? else {
+            return Ok(None);
+        };
+        let manifest = Arc::new(manifest);
+        let mut memo = self.manifests.lock().unwrap();
+        if memo.1 + manifest.chunks.len() > MEMO_CHUNKS {
+            *memo = Manifests::default();
+        }
+        memo.1 += manifest.chunks.len();
+        memo.0.insert(*hash, manifest.clone());
+        Ok(Some(manifest))
+    }
+
+    /// The cached artifact's size, or `Ok(None)` when it is not cached; a quarantined cache holds nothing it serves.
+    pub async fn held_size(&self, hash: &Hash) -> StorageResult<Option<u64>> {
+        if !self.healthy() {
+            return Err(quarantined());
+        }
+        self.cache.size(hash).await
+    }
+
+    /// `range` of the artifact in the origin, unchecked: the caller checks each chunk against the manifest.
+    pub(crate) async fn origin_range(
+        &self,
+        hash: &Hash,
+        range: Range<u64>,
+    ) -> StorageResult<Option<Body>> {
+        self.origin.get_range(hash, range).await
+    }
+
+    /// Whether the artifact is known to be over [`BUDGET`], from its cached copy or a remembered manifest, so it is read
+    /// in chunks without first trying it whole.
+    pub async fn over_budget(&self, hash: &Hash) -> bool {
+        let remembered = self.manifests.lock().unwrap().0.get(hash).map(|m| m.size);
+        let size = match remembered {
+            Some(size) => Some(size),
+            None => self.cache.size(hash).await.ok().flatten(),
+        };
+        size.is_some_and(|size| size > BUDGET)
+    }
+
+    /// Chunk `index` of the cached artifact, checked against `manifest`; `None` when it is not cached, or damaged and
+    /// then evicted and reported.
+    pub(crate) async fn cached_chunk(&self, manifest: &Manifest, index: u64) -> Option<Bytes> {
+        let hash = &manifest.sha256;
+        if !self.healthy() {
+            return None;
+        }
+        let error = match self.cache.get_range(hash, manifest.chunk(index)).await {
+            Ok(None) => return None,
+            Ok(Some(bytes)) if manifest.verify(index, &bytes) => {
+                self.health.verified(DATASET, LAYER);
+                return Some(bytes);
+            }
+            Ok(Some(_)) => StorageError::Corruption(error_context(
+                "cache",
+                hash,
+                "cached chunk failed SHA-256 verification",
+            )),
+            Err(error) => error,
+        };
+        self.evict(hash, &error).await;
+        None
+    }
+
+    /// Caches the artifact streamed in `body`, whose chunks the caller verified; its whole SHA-256 is checked as it
+    /// ends, and nothing is cached unless it matches (#96 / B-49). A failure of `body` is returned; a failure of the
+    /// cache is reported, as [`Artifacts::fill`] does.
+    pub(crate) async fn fill_stream(&self, hash: &Hash, body: Body) -> StorageResult<()> {
+        if !self.healthy() {
+            return Ok(());
+        }
+        let source_failed = Arc::new(AtomicBool::new(false));
+        let checked = Checked {
+            body,
+            hasher: Some(Sha256::new()),
+            hash: *hash,
+            source_failed: source_failed.clone(),
+        };
+        match self.cache.put(hash, Box::pin(checked)).await {
+            Err(error) if source_failed.load(Ordering::Relaxed) => Err(error),
+            Err(error) => {
+                self.health.report_contained(DATASET, LAYER, &error);
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        }
+    }
+
     /// Caches `bytes`, which the caller verified against `hash`. A failure is reported, not returned: the cache may
     /// drop artifacts anyway.
     pub(crate) async fn fill(&self, hash: &Hash, bytes: Bytes) {
@@ -181,7 +315,8 @@ impl Artifacts {
         let listed = self.inventory()?;
         let mut held = std::collections::BTreeSet::new();
         for hash in hashes {
-            if listed.contains(hash) && self.cached(hash).await.is_some() {
+            // Streamed through the hash, so an artifact over the budget is checked without being held.
+            if listed.contains(hash) && matches!(self.read(hash, false).await, Ok(Some(_))) {
                 held.insert(*hash);
             }
         }
@@ -197,14 +332,27 @@ impl Artifacts {
     /// The cached artifact, verified. `Ok(None)` only when the cache is in service and holds no verified copy, a damaged
     /// one being evicted and reported; a quarantined cache or a failed read is an error, so a held-only ask does not
     /// take it for a miss (#91 / B-43).
+    /// One over [`BUDGET`] is `Unsupported`: read it in chunks.
     pub(crate) async fn lookup(&self, hash: &Hash) -> StorageResult<Option<Bytes>> {
+        self.read(hash, true).await
+    }
+
+    /// [`Artifacts::lookup`], keeping the bytes only if `keep`; otherwise an artifact of any size is checked as it
+    /// streams through its SHA-256, and a verified one is `Some` of nothing.
+    async fn read(&self, hash: &Hash, keep: bool) -> StorageResult<Option<Bytes>> {
         if !self.healthy() {
             return Err(quarantined());
         }
+        if keep
+            && let Ok(Some(size)) = self.cache.size(hash).await
+            && size > BUDGET
+        {
+            return Err(over_budget(hash));
+        }
         let (error, failed) = match self.cache.get(hash).await {
             Ok(None) => return Ok(None),
-            Ok(Some(body)) => match collect(body).await {
-                Ok(bytes) if Hash::of(&bytes) == *hash => {
+            Ok(Some(body)) => match digest(body, keep).await {
+                Ok((got, bytes)) if got == *hash => {
                     self.health.verified(DATASET, LAYER);
                     return Ok(Some(bytes));
                 }
@@ -220,12 +368,60 @@ impl Artifacts {
             },
             Err(error) => (error, true),
         };
+        self.evict(hash, &error).await;
+        if failed { Err(error) } else { Ok(None) }
+    }
+
+    /// Evicts and reports a damaged or unreadable cached artifact.
+    async fn evict(&self, hash: &Hash, error: &StorageError) {
         tracing::warn!(%hash, %error, "evicting a damaged cached artifact");
-        self.health.report_contained(DATASET, LAYER, &error);
+        self.health.report_contained(DATASET, LAYER, error);
         if let Err(error) = self.cache.delete(hash).await {
             tracing::warn!(%hash, %error, "could not evict a damaged cached artifact");
         }
-        if failed { Err(error) } else { Ok(None) }
+    }
+}
+
+/// A body passed through its SHA-256: it ends in an error, and so stores nothing, unless the whole matches `hash`.
+/// `source_failed` records that the body, not the cache, failed.
+struct Checked {
+    body: Body,
+    hasher: Option<Sha256>,
+    hash: Hash,
+    source_failed: Arc<AtomicBool>,
+}
+
+impl Stream for Checked {
+    type Item = StorageResult<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let item = match self.body.as_mut().poll_next(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(item) => item,
+        };
+        let item = match item {
+            Some(Ok(piece)) => {
+                if let Some(hasher) = &mut self.hasher {
+                    hasher.update(&piece);
+                }
+                Some(Ok(piece))
+            }
+            Some(Err(error)) => Some(Err(error)),
+            None => match self.hasher.take().map(|h| Hash(h.finalize().into())) {
+                Some(got) if got != self.hash => {
+                    Some(Err(StorageError::Corruption(error_context(
+                        "transfer",
+                        &self.hash,
+                        "streamed artifact failed SHA-256 verification",
+                    ))))
+                }
+                _ => None,
+            },
+        };
+        if matches!(item, Some(Err(_))) {
+            self.source_failed.store(true, Ordering::Relaxed);
+        }
+        Poll::Ready(item)
     }
 }
 

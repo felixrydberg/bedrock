@@ -1,13 +1,14 @@
 //! Artifacts in memory, as a cache or an origin, for tests and simulation.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 use bedrock_lib::storage::StorageResult;
 use bytes::Bytes;
 
-use super::{Body, CacheStorage, Hash, Origin, body, collect};
+use super::{BUDGET, Body, CacheStorage, Hash, Manifest, Origin, body, collect};
 
 #[derive(Default)]
 pub struct Memory(pub Mutex<BTreeMap<Hash, Bytes>>);
@@ -37,8 +38,24 @@ impl Origin for Memory {
         self.0.lock().unwrap().insert(*hash, bytes);
         Ok(())
     }
+    /// Refuses an artifact over the budget, as S3 does.
     async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>> {
-        Ok(self.0.lock().unwrap().get(hash).cloned())
+        let bytes = self.0.lock().unwrap().get(hash).cloned();
+        match bytes {
+            Some(bytes) if bytes.len() as u64 > BUDGET => Err(bedrock_lib::cdn::over_budget(hash)),
+            bytes => Ok(bytes),
+        }
+    }
+    async fn get_range(&self, hash: &Hash, range: Range<u64>) -> StorageResult<Option<Body>> {
+        let bytes = self.0.lock().unwrap().get(hash).cloned();
+        Ok(bytes.map(|bytes| {
+            let end = (range.end as usize).min(bytes.len());
+            body(bytes.slice((range.start as usize).min(end)..end))
+        }))
+    }
+    /// Every artifact has one, as those S3 stored since #96 / B-49 do.
+    async fn manifest(&self, hash: &Hash) -> StorageResult<Option<Manifest>> {
+        Ok(self.0.lock().unwrap().get(hash).map(|b| Manifest::of(b)))
     }
 }
 
@@ -52,8 +69,8 @@ impl CacheStorage for Memory {
     async fn get(&self, hash: &Hash) -> StorageResult<Option<Body>> {
         Ok(self.0.lock().unwrap().get(hash).cloned().map(body))
     }
-    async fn contains(&self, hash: &Hash) -> StorageResult<bool> {
-        Ok(self.0.lock().unwrap().contains_key(hash))
+    async fn size(&self, hash: &Hash) -> StorageResult<Option<u64>> {
+        Ok(self.0.lock().unwrap().get(hash).map(|b| b.len() as u64))
     }
     async fn delete(&self, hash: &Hash) -> StorageResult<()> {
         self.0.lock().unwrap().remove(hash);

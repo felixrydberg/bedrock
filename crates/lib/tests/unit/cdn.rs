@@ -366,3 +366,30 @@ async fn the_write_api_client_posts_one_bulk_and_maps_rejections() {
         assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
     }
 }
+
+/// #96 / B-49: a manifest round-trips, checks each chunk, and names one artifact only; spans cut at the end.
+#[test]
+fn a_manifest_checks_chunks_and_spans_cut_at_the_end() {
+    let bytes: Vec<u8> = (0..2 * CHUNK + 3).map(|i| i as u8).collect();
+    let manifest = Manifest::of(&bytes);
+    assert_eq!(manifest.chunks.len(), 3);
+    let encoded = manifest.encode();
+    assert_eq!(
+        Manifest::decode(&manifest.sha256, &encoded),
+        Ok(manifest.clone())
+    );
+    assert!(Manifest::decode(&Hash::of(b"other"), &encoded).is_err());
+    assert!(Manifest::decode(&manifest.sha256, &encoded[..encoded.len() - 32]).is_err());
+    assert_eq!(manifest.chunk(2), 2 * CHUNK..2 * CHUNK + 3);
+    assert!(manifest.verify(2, &bytes[2 * CHUNK as usize..]));
+    assert!(!manifest.verify(1, &bytes[2 * CHUNK as usize..]));
+    assert_eq!(manifest.covering(&(CHUNK - 1..CHUNK + 1)), 0..2);
+    let empty = Manifest::of(b"");
+    assert_eq!(Manifest::decode(&empty.sha256, &empty.encode()), Ok(empty));
+
+    assert_eq!(span(0, 0, 10).unwrap(), 0..10);
+    assert_eq!(span(0, 0, 0).unwrap(), 0..0);
+    assert_eq!(span(4, 0, 10).unwrap(), 4..10);
+    assert_eq!(span(4, u64::MAX, 10).unwrap(), 4..10);
+    assert_eq!(span(10, 1, 10).unwrap_err().code(), Code::OutOfRange);
+}
