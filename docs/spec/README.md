@@ -141,7 +141,7 @@ record, including `handoff-volume-faulty`, which did not finish locally:
 | `merge` | 262 | 112 | 1 s |
 | `materialized` | 2,207 | 888 | 1 s |
 | `publisher` | 2,965 | 436 | 1 s |
-| `deploy` | 48,327 | 11,005 | 1 s |
+| `deploy` (2026-12-11) | 48,327 | 11,005 | 1 s |
 | `membership` | 17,874,929 | 1,437,600 | 37 s |
 | `handoff` | 396,310,318 | 34,143,510 | 8 min |
 

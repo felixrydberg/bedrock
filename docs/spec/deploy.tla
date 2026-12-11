@@ -14,12 +14,14 @@
 \* delete remove the record after its release, so the ID can be deployed again while another delete still releases.
 EXTENDS FiniteSets
 CONSTANTS Deployers, Deleters, Files, Bug
-VARIABLES state, active, held, dpc, dsent, xpc, xsent
-vars == <<state, active, held, dpc, dsent, xpc, xsent>>
+\* `marked` is history: some delete has marked the record deleted.
+VARIABLES state, active, held, dpc, dsent, xpc, xsent, marked
+vars == <<state, active, held, dpc, dsent, xpc, xsent, marked>>
 
 Init == /\ state = "none" /\ active = FALSE /\ held = {}
         /\ dpc = [d \in Deployers |-> "claim"] /\ dsent = [d \in Deployers |-> {}]
         /\ xpc = [x \in Deleters |-> "mark"] /\ xsent = [x \in Deleters |-> {}]
+        /\ marked = FALSE
 
 \* The deploy's first transaction: a deleted record refuses it, a live one needs no publish.
 Claim(d) == /\ dpc[d] = "claim"
@@ -28,19 +30,19 @@ Claim(d) == /\ dpc[d] = "claim"
                ELSE IF state = "live"
                   THEN dpc' = [dpc EXCEPT ![d] = "finalize"] /\ UNCHANGED state
                ELSE state' = "pending" /\ dpc' = [dpc EXCEPT ![d] = "publish"]
-            /\ UNCHANGED <<active, held, dsent, xpc, xsent>>
+            /\ UNCHANGED <<active, held, dsent, xpc, xsent, marked>>
 Publish(d, f) == /\ dpc[d] = "publish" /\ f \notin dsent[d]
                  /\ held' = held \cup {f}
                  /\ dsent' = [dsent EXCEPT ![d] = @ \cup {f}]
                  /\ dpc' = [dpc EXCEPT ![d] = IF dsent'[d] = Files THEN "finalize" ELSE "publish"]
-                 /\ UNCHANGED <<state, active, xpc, xsent>>
+                 /\ UNCHANGED <<state, active, xpc, xsent, marked>>
 \* The deploy's last transaction: live only from its own pending or live record, and active when asked.
 Finalize(d) == /\ dpc[d] = "finalize"
                /\ dpc' = [dpc EXCEPT ![d] = "done"]
                /\ IF state \in {"pending", "live"} \/ Bug = "unchecked"
                      THEN state' = "live" /\ \E activate \in BOOLEAN : active' = (active \/ activate)
                      ELSE UNCHANGED <<state, active>>
-               /\ UNCHANGED <<held, dsent, xpc, xsent>>
+               /\ UNCHANGED <<held, dsent, xpc, xsent, marked>>
 
 \* The delete's transaction: refused while the deployment is active, otherwise the record becomes deleted, also
 \* when there was none yet.
@@ -48,28 +50,29 @@ Mark(x) == /\ xpc[x] = "mark"
            /\ IF active /\ Bug # "delete-active"
                  THEN xpc' = [xpc EXCEPT ![x] = "done"] /\ UNCHANGED state
                  ELSE state' = "deleted" /\ xpc' = [xpc EXCEPT ![x] = "release"]
+           /\ marked' = (marked \/ state' = "deleted")
            /\ UNCHANGED <<active, held, dpc, dsent, xsent>>
 Release(x, f) == /\ xpc[x] = "release" /\ f \notin xsent[x]
                  /\ held' = held \ {f}
                  /\ xsent' = [xsent EXCEPT ![x] = @ \cup {f}]
                  /\ xpc' = [xpc EXCEPT ![x] = IF xsent'[x] # Files THEN "release"
                                              ELSE IF Bug = "remove" THEN "remove" ELSE "done"]
-                 /\ UNCHANGED <<state, active, dpc, dsent>>
+                 /\ UNCHANGED <<state, active, dpc, dsent, marked>>
 Remove(x) == /\ xpc[x] = "remove"
              /\ state' = "none" /\ xpc' = [xpc EXCEPT ![x] = "done"]
-             /\ UNCHANGED <<active, held, dpc, dsent, xsent>>
+             /\ UNCHANGED <<active, held, dpc, dsent, xsent, marked>>
 
 \* A rollback or a deploy of this Worker's other deployments moves the active pointer here or away.
 Activate == /\ state = "live" \/ Bug = "activate-any"
             /\ active' = TRUE
-            /\ UNCHANGED <<state, held, dpc, dsent, xpc, xsent>>
+            /\ UNCHANGED <<state, held, dpc, dsent, xpc, xsent, marked>>
 Move == /\ active /\ active' = FALSE
-        /\ UNCHANGED <<state, held, dpc, dsent, xpc, xsent>>
+        /\ UNCHANGED <<state, held, dpc, dsent, xpc, xsent, marked>>
 
 KillDeploy(d) == /\ dpc[d] # "done" /\ dpc' = [dpc EXCEPT ![d] = "done"]
-                 /\ UNCHANGED <<state, active, held, dsent, xpc, xsent>>
+                 /\ UNCHANGED <<state, active, held, dsent, xpc, xsent, marked>>
 KillDelete(x) == /\ xpc[x] # "done" /\ xpc' = [xpc EXCEPT ![x] = "done"]
-                 /\ UNCHANGED <<state, active, held, dpc, dsent, xsent>>
+                 /\ UNCHANGED <<state, active, held, dpc, dsent, xsent, marked>>
 
 Next == \/ \E d \in Deployers : Claim(d) \/ Finalize(d) \/ KillDeploy(d) \/ \E f \in Files : Publish(d, f)
         \/ \E x \in Deleters : Mark(x) \/ Remove(x) \/ KillDelete(x) \/ \E f \in Files : Release(x, f)
@@ -77,6 +80,7 @@ Next == \/ \E d \in Deployers : Claim(d) \/ Finalize(d) \/ KillDeploy(d) \/ \E f
 Spec == Init /\ [][Next]_vars
 
 TypeOK == /\ state \in {"none", "pending", "live", "deleted"} /\ active \in BOOLEAN /\ held \subseteq Files
+          /\ marked \in BOOLEAN
           /\ dpc \in [Deployers -> {"claim", "publish", "finalize", "done"}]
           /\ xpc \in [Deleters -> {"mark", "release", "remove", "done"}]
           /\ dsent \in [Deployers -> SUBSET Files] /\ xsent \in [Deleters -> SUBSET Files]
@@ -84,6 +88,8 @@ TypeOK == /\ state \in {"none", "pending", "live", "deleted"} /\ active \in BOOL
 LiveHeld == state = "live" => held = Files
 \* The active pointer only names a live record.
 ActiveLive == active => state = "live"
+\* A deleted record stays deleted.
+DeletedFinal == marked => state = "deleted"
 \* Reachability (scripts/tlc.sh): a deployment does become active.
 NeverActive == ~active
 =============================================================================

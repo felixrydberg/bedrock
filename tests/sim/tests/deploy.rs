@@ -290,11 +290,10 @@ async fn check() -> Vec<String> {
     let mut trace = Vec::new();
     let client = client();
 
-    // The first deploy, waited for and active, counts the commits a whole deploy takes.
+    // The first deploy, waited for and active, retried while the services start.
     let a = files("a");
-    let (full, writes) = deployer(usize::MAX, false);
+    let (full, _) = deployer(usize::MAX, false);
     let revision = eventually("first deploy", || full.deploy(request("a", &a, true))).await;
-    let commits = usize::MAX - writes.budget.load(Ordering::SeqCst);
     assert_eq!(
         ok(|| deploy::active(&client, WORKER, revision))
             .await
@@ -302,12 +301,20 @@ async fn check() -> Vec<String> {
         Some("a")
     );
     let expected = retained(&client, "a", &a).await.unwrap();
-    trace.push(format!("a active at {revision} after {commits} commits"));
+    // A deploy on the started cluster counts the commits a whole deploy takes.
+    let m = files("m");
+    let (counted, writes) = deployer(usize::MAX, false);
+    counted.deploy(request("m", &m, false)).await.unwrap();
+    let commits = usize::MAX - writes.budget.load(Ordering::SeqCst);
+    trace.push(format!(
+        "a active at {revision}, a deploy takes {commits} commits"
+    ));
 
-    // Killed after each commit, with the last acknowledgment delivered or lost, then rerun.
-    for kill in 0..commits {
+    // Killed after each commit, with the last acknowledgment delivered or lost, then rerun. A deploy whose every
+    // commit lands only fails when its last acknowledgment is lost.
+    for kill in 0..=commits {
         for lost in [false, true] {
-            if lost && kill == 0 {
+            if (lost && kill == 0) || (!lost && kill == commits) {
                 continue;
             }
             let id = format!("k{kill}{}", if lost { "l" } else { "" });
@@ -317,6 +324,11 @@ async fn check() -> Vec<String> {
             retained(&client, &id, &site).await;
             let active = ok(|| deploy::active(&client, WORKER, 0)).await.unwrap();
             assert!(ok(|| deploy::get(&client, &active, 0)).await.is_some());
+            if kill == commits {
+                // The finalize landed: the record is live and active before the rerun.
+                assert_eq!(active, id);
+                assert!(retained(&client, &id, &site).await.is_some());
+            }
 
             let revision = full.deploy(request(&id, &site, false)).await.unwrap();
             assert_eq!(
@@ -331,6 +343,7 @@ async fn check() -> Vec<String> {
     }
 
     // Rollback to a, whose holders verified its artifacts, with S3 empty.
+    let s3 = std::mem::take(&mut *Memory::shared().0.lock().unwrap());
     let revision = full.activate(WORKER, "a").await.unwrap();
     assert_eq!(
         ok(|| deploy::active(&client, WORKER, revision))
@@ -338,7 +351,6 @@ async fn check() -> Vec<String> {
             .as_deref(),
         Some("a")
     );
-    let s3 = std::mem::take(&mut *Memory::shared().0.lock().unwrap());
     let record = ok(|| deploy::get(&client, "a", revision)).await.unwrap();
     for file in &a {
         let sha256 = match &file.path {

@@ -22,6 +22,7 @@ fn a_record_round_trips_and_names_its_bundle() {
         fallback: "index.html".into(),
         settings: b"opaque".to_vec(),
         state: State::Live as i32,
+        assets: Hash::of(b"assets").0.to_vec(),
     };
     let decoded = decode(Some(record.encode_to_vec())).unwrap().unwrap();
     assert_eq!(decoded, record);
@@ -37,4 +38,26 @@ fn a_record_round_trips_and_names_its_bundle() {
     assert!(record.requested().is(State::Pending));
     assert!(Deployment::default().is(State::Pending));
     assert!(decode(Some(vec![0xff])).is_err());
+    let unknown = Deployment { state: 7, ..record };
+    assert!(decode(Some(unknown.encode_to_vec())).is_err());
+}
+
+#[test]
+fn a_repeated_cell_counts_once() {
+    let cell = |name: &str| Location {
+        region: "eu".into(),
+        dc: "arn1".into(),
+        cell: name.into(),
+    };
+    let wait = |cells: Vec<Location>, threshold| Wait {
+        cells,
+        threshold,
+        timeout: Duration::from_secs(1),
+    };
+    let once = distinct(wait(vec![cell("a"), cell("a"), cell("b")], 2)).unwrap();
+    assert_eq!(once.cells, vec![cell("a"), cell("b")]);
+    assert!(matches!(
+        distinct(wait(vec![cell("a"), cell("a")], 2)),
+        Err(Error::Invalid(_))
+    ));
 }

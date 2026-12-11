@@ -165,6 +165,8 @@ publisher unconditional NoLostUpdate
 deploy redeploy LiveHeld
 deploy unchecked LiveHeld
 deploy remove LiveHeld
+deploy remove DeletedFinal
+deploy redeploy DeletedFinal
 deploy delete-active ActiveLive
 deploy activate-any ActiveLive
 deploy none NeverActive

@@ -31,6 +31,7 @@ use tonic::Status;
 use crate::cdn::{self, Changes, Error, File, Hash, Publisher, retry};
 use crate::client::{Client, Found, Location};
 use crate::datasets::capabilities::QUICKSILVER;
+use crate::replication::writer::encoded_change_len;
 
 /// Quicksilver's namespace for deployment records. Deploys conflict only with each other, not with other metadata.
 pub const NAMESPACE: &str = "deployments";
@@ -86,6 +87,10 @@ pub struct Deployment {
     /// Set by [`Deployer`].
     #[prost(enumeration = "State", tag = "8")]
     pub state: i32,
+    /// The SHA-256 of the asset set (each path, content type and SHA-256), so a reused ID with other assets is
+    /// refused. Filled in by [`Deployer::deploy`].
+    #[prost(bytes = "vec", tag = "9")]
+    pub assets: Vec<u8>,
 }
 
 impl Deployment {
@@ -165,9 +170,15 @@ async fn read(client: &Client, key: &[u8], min_revision: u64) -> Result<Found, S
 }
 
 fn decode(value: Option<Vec<u8>>) -> Result<Option<Deployment>, Status> {
-    value
-        .map(|v| Deployment::decode(v.as_slice()).map_err(|e| Status::data_loss(e.to_string())))
-        .transpose()
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let record =
+        Deployment::decode(value.as_slice()).map_err(|e| Status::data_loss(e.to_string()))?;
+    // An unknown state is neither served nor overwritten.
+    State::try_from(record.state)
+        .map_err(|_| Status::data_loss(format!("unknown deployment state {}", record.state)))?;
+    Ok(Some(record))
 }
 
 fn utf8(value: Option<Vec<u8>>) -> Result<Option<String>, Status> {
@@ -187,7 +198,7 @@ pub struct Wait {
 pub struct Deploy<'a> {
     /// A new UUID per deployment; a rerun passes the same one.
     pub deployment_id: &'a str,
-    /// The record to write; [`Deployer::deploy`] fills in `bundle` and `cdn_revision`.
+    /// The record to write; [`Deployer::deploy`] fills in `bundle`, `assets`, `cdn_revision` and `state`.
     pub record: Deployment,
     /// The assets, each with its path, and at most one Worker bundle, without one.
     pub files: &'a [File],
@@ -229,8 +240,36 @@ impl Deployer {
                 "a deployment has at most one Worker bundle".into(),
             ));
         }
+        let mut assets: Vec<_> = files
+            .iter()
+            .filter_map(|f| Some((f.path.as_deref()?, &f.content_type, Hash::of(&f.bytes))))
+            .collect();
+        assets.sort();
+        let mut digest = Vec::new();
+        for (path, content_type, sha256) in assets {
+            for part in [path.as_bytes(), content_type.as_bytes(), &sha256.0] {
+                digest.extend_from_slice(&(part.len() as u64).to_be_bytes());
+                digest.extend_from_slice(part);
+            }
+        }
+        record.assets = Hash::of(&digest).0.to_vec();
+        let wait = wait.map(distinct).transpose()?;
         let record_key = deployment_key(deployment_id)?;
         let active_key = active_key(&record.worker_id)?;
+        // The finalize must fit one bulk, at its largest `cdn_revision`, or the claim would stay pending.
+        let largest = Deployment {
+            cdn_revision: u64::MAX,
+            state: State::Deleted as i32,
+            ..record.clone()
+        };
+        let finalize = encoded_change_len(&record_key, Some(&largest.encode_to_vec()))
+            + encoded_change_len(&active_key, Some(deployment_id.as_bytes()));
+        if finalize > self.publisher.bulk_max_bytes {
+            return Err(Error::Invalid(format!(
+                "a record of {finalize} bytes exceeds the {}-byte bulk cap",
+                self.publisher.bulk_max_bytes
+            )));
+        }
         // Records are immutable: an earlier run's stands, its rows readable from its own revision. A reused ID with
         // another request is refused before its publish could overwrite the live deployment's path rows.
         let requested = record.requested();
@@ -441,6 +480,25 @@ impl Deployer {
             "deployment records changed under {PLANS} reads in a row"
         )))
     }
+}
+
+/// `wait` with each cell once, so a repeated cell cannot count twice toward the threshold.
+fn distinct(mut wait: Wait) -> Result<Wait, Error> {
+    let mut cells = Vec::with_capacity(wait.cells.len());
+    for cell in wait.cells {
+        if !cells.contains(&cell) {
+            cells.push(cell);
+        }
+    }
+    if wait.threshold > cells.len() {
+        return Err(Error::Invalid(format!(
+            "a threshold of {} exceeds the {} distinct cells",
+            wait.threshold,
+            cells.len()
+        )));
+    }
+    wait.cells = cells;
+    Ok(wait)
 }
 
 fn unavailable(status: Status) -> Error {
