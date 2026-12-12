@@ -5,7 +5,7 @@ use std::time::Duration;
 use bedrock_lib::actors::{self, ActorId, SLOTS, Topology};
 use bedrock_lib::client::Table;
 use bedrock_lib::placement;
-use bedrock_lib::transport::{Class, Peers, host_of, tls};
+use bedrock_lib::transport::{Class, Peers, tls};
 use bedrock_lib::volume::volume_client::VolumeClient;
 use bedrock_lib::volume::{self as pb, Refusal, entry::Kind};
 use tokio::sync::mpsc;
@@ -149,12 +149,7 @@ pub fn slot_nodes_without(
         nodes.push(Slot {
             cell: (*cell).to_owned(),
             address: member.address.clone(),
-            identity: tls::Identity {
-                service: member.service.clone(),
-                cell: member.cell.clone(),
-                node_id: member.node_id.clone(),
-                host: host_of(&member.address).into(),
-            },
+            identity: tls::Identity::from_member(member),
         });
     }
     Ok(nodes.try_into().expect("one node per slot"))

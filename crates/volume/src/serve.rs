@@ -690,25 +690,29 @@ impl pb::volume_server::Volume for Service {
         }
         // The whole span must lie in one range this node serves.
         self.owns(request.start)?;
-        let directory = self
-            .directory
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let start = placement::start_of(&directory, request.start);
-        if !bedrock_lib::relays::ranges::within(
-            (request.start, request.end),
-            (start, placement::end_of(&directory, start)),
-        ) {
+        let (within_range, leaving) = {
+            let directory = self
+                .directory
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            let start = placement::start_of(&directory, request.start);
+            let within = bedrock_lib::relays::ranges::within(
+                (request.start, request.end),
+                (start, placement::end_of(&directory, start)),
+            );
+            let leaving = request.seal
+                && placement::owners(&directory, request.start)
+                    .iter()
+                    .any(|o| o.node == self.node && o.state == placement::State::Leaving);
+            (within, leaving)
+        };
+        if !within_range {
             return Err(Status::failed_precondition(
                 "the span crosses a range boundary",
             ));
         }
         // A range handoff copies only from the sealed leaving owner (`docs/spec/volume.tla`, `Copy`).
         if request.seal {
-            let leaving = placement::owners(&directory, request.start)
-                .iter()
-                .any(|o| o.node == self.node && o.state == placement::State::Leaving);
             if !leaving {
                 return Err(Status::failed_precondition(format!(
                     "{} is not the leaving owner of the range holding {:016x}",

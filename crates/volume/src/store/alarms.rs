@@ -84,11 +84,14 @@ impl Store {
             }
         }
         // A prospective batch must never publish a summary before its storage write succeeds.
+        // Only cache while a pending tail exists; otherwise the claim field already holds the committed alarm in O(1).
         if remember {
-            self.alarm_summaries
+            let mut summaries = self
+                .alarm_summaries
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(
+                .unwrap_or_else(PoisonError::into_inner);
+            if end(claim).seq > claim.committed {
+                summaries.insert(
                     actor.prefix.clone(),
                     AlarmSummary {
                         flushed: claim.flushed,
@@ -98,6 +101,9 @@ impl Store {
                         alarm_ms: alarm,
                     },
                 );
+            } else {
+                summaries.remove(&actor.prefix);
+            }
         }
         Ok(alarm)
     }
@@ -192,12 +198,10 @@ impl Store {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(&prefix);
-                if alarm.is_none() && end(&claim).seq <= claim.committed {
-                    self.alarm_summaries
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove(&prefix);
-                }
+                self.alarm_summaries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&prefix);
                 continue;
             }
             // An uncommitted tail may still commit an alarm, and the claim's own `alarm_ms` is that tail, so the hint

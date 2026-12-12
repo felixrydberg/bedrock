@@ -42,3 +42,15 @@ async fn a_limited_listener_refuses_over_its_limit_and_frees_idle_connections() 
     assert_eq!(get(&addr).await, Ok(StatusCode::NOT_FOUND));
     drop(idle);
 }
+
+#[test]
+fn verify_bearer_requires_single_matching_bearer_header() {
+    let mut headers = axum::http::HeaderMap::new();
+    assert!(!verify_bearer(&headers, "secret"));
+    headers.insert(header::AUTHORIZATION, "bearer secret".parse().unwrap());
+    assert!(verify_bearer(&headers, "secret"));
+    assert!(!verify_bearer(&headers, "wrong"));
+    assert!(!verify_bearer(&headers, ""));
+    headers.append(header::AUTHORIZATION, "Bearer secret".parse().unwrap());
+    assert!(!verify_bearer(&headers, "secret"));
+}

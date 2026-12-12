@@ -41,9 +41,6 @@ impl StorageEngine for Flaky {
     fn restore(&self, from: &dyn Snapshot) -> StorageResult<()> {
         self.inner.restore(from)
     }
-    fn stats(&self) -> StorageResult<StorageStats> {
-        self.inner.stats()
-    }
     fn disk_usage(&self) -> StorageResult<u64> {
         self.inner.disk_usage()
     }
@@ -76,19 +73,12 @@ fn corruption_in_one_dataset_quarantines_only_that_dataset() {
     assert!(matches!(a.get(b"other"), Err(StorageError::Unavailable(_))));
     assert!(a.put(b"new", b"v").is_err());
     assert!(a.health().is_err());
-    let report = health.get("a", ENGINE).unwrap();
-    assert_eq!(report.state, State::Unhealthy);
-    assert_eq!(report.errors, 1);
-    assert!(
-        report
-            .last
-            .is_some_and(|e| e.context().partition.as_deref() == Some("key k"))
-    );
+    assert_eq!(health.state("a", ENGINE), Some(State::Unhealthy));
 
     // Dataset b keeps serving.
     assert_eq!(b.get(b"k").unwrap(), Some(b"v".to_vec()));
     b.put(b"new", b"v").unwrap();
-    assert_eq!(health.get("b", ENGINE).unwrap().state, State::Healthy);
+    assert_eq!(health.state("b", ENGINE), Some(State::Healthy));
     assert_eq!(health.unhealthy(), BTreeSet::from(["a".to_string()]));
 
     let metrics = admin.render();
@@ -110,13 +100,14 @@ fn corruption_found_while_scanning_quarantines() {
     let entries: Vec<_> = snapshot.scan(&KeyRange::all()).unwrap().collect();
     assert!(entries[0].is_ok());
     assert!(matches!(entries[1], Err(StorageError::Corruption(_))));
-    assert_eq!(health.get("a", ENGINE).unwrap().state, State::Unhealthy);
+    assert_eq!(health.state("a", ENGINE), Some(State::Unhealthy));
     assert!(snapshot.get(b"k1").is_err());
 }
 
 #[test]
 fn repeated_io_errors_quarantine_and_a_success_resets_the_count() {
-    let health = StorageHealth::new(&Admin::new());
+    let admin = Admin::new();
+    let health = StorageHealth::new(&admin);
     let flaky = Arc::new(Flaky {
         inner: MemoryEngine::new("a"),
         failing: AtomicBool::new(true),
@@ -131,9 +122,9 @@ fn repeated_io_errors_quarantine_and_a_success_resets_the_count() {
     for _ in 1..CONSECUTIVE_FAILURES {
         assert!(engine.get(b"k").is_err());
     }
-    assert_eq!(health.get("a", ENGINE).unwrap().state, State::Healthy);
+    assert_eq!(health.state("a", ENGINE), Some(State::Healthy));
     assert!(engine.get(b"k").is_err());
-    assert_eq!(health.get("a", ENGINE).unwrap().state, State::Unhealthy);
+    assert_eq!(health.state("a", ENGINE), Some(State::Unhealthy));
 
     // Neither a fenced writer nor a missing capability is a storage failure.
     let other = health.wrap("b", ENGINE, Arc::new(MemoryEngine::new("b")));
@@ -143,7 +134,8 @@ fn repeated_io_errors_quarantine_and_a_success_resets_the_count() {
             Err(StorageError::Unsupported(_))
         ));
     }
-    assert_eq!(health.get("b", ENGINE).unwrap().errors, 0);
+    assert_eq!(health.state("b", ENGINE), Some(State::Healthy));
+    assert!(!admin.render().contains(r#"dataset="b",kind="#));
 }
 
 #[test]
@@ -169,14 +161,13 @@ fn rebuild_tracks_attempts_and_restores_service() {
         ENGINE,
         &StorageError::Corruption(io().context().clone()),
     );
-    assert_eq!(health.get("a", ENGINE).unwrap().state, State::Unhealthy);
+    assert_eq!(health.state("a", ENGINE), Some(State::Unhealthy));
     assert!(health.rebuilding("a", ENGINE));
     raw.delete(b"k").unwrap();
     assert!(health.recovered("a", ENGINE));
 
     assert_eq!(engine.get(b"k").unwrap(), None);
-    let report = health.get("a", ENGINE).unwrap();
-    assert_eq!((report.state, report.recoveries), (State::Healthy, 2));
+    assert_eq!(health.state("a", ENGINE), Some(State::Healthy));
     assert!(health.unhealthy().is_empty());
 }
 
@@ -237,25 +228,26 @@ fn a_failure_reading_the_quarantine_record_is_reported() {
 #[test]
 fn contained_corruption_quarantines_only_when_repeated() {
     const LAYER: &str = "artifacts";
-    let health = StorageHealth::new(&Admin::new());
+    let admin = Admin::new();
+    let health = StorageHealth::new(&admin);
     let corrupt = StorageError::Corruption(io().context().clone());
     for _ in 0..CONSECUTIVE_FAILURES * 2 {
         health.report_contained("a", LAYER, &corrupt);
         health.verified("a", LAYER);
     }
-    let report = health.get("a", LAYER).unwrap();
-    assert_eq!(
-        (report.state, report.errors),
-        (State::Healthy, u64::from(CONSECUTIVE_FAILURES) * 2)
+    assert_eq!(health.state("a", LAYER), Some(State::Healthy));
+    let expected = format!(
+        r#"bedrock_storage_errors_total{{dataset="a",kind="corruption"}} {}"#,
+        u64::from(CONSECUTIVE_FAILURES) * 2
     );
-    assert_eq!(report.last, Some(corrupt.clone()));
+    assert!(admin.render().contains(&expected));
 
     for _ in 1..CONSECUTIVE_FAILURES {
         health.report_contained("a", LAYER, &corrupt);
     }
     assert!(health.unhealthy().is_empty());
     health.report_contained("a", LAYER, &corrupt);
-    assert_eq!(health.get("a", LAYER).unwrap().state, State::Unhealthy);
+    assert_eq!(health.state("a", LAYER), Some(State::Unhealthy));
 }
 
 const HALF: u64 = 1 << 63;
@@ -330,7 +322,7 @@ fn a_failure_while_narrowed_quarantines_the_whole_source() {
         Err(StorageError::Unavailable(_))
     ));
     assert!(health.damaged().is_empty());
-    assert!(health.get("a", ENGINE).unwrap().ranges.is_empty());
+    assert!(health.ranges("a", ENGINE).is_empty());
 }
 
 #[test]
@@ -343,7 +335,7 @@ fn a_restart_refuses_the_ranges_its_record_lists() {
         engine.get(&crate::storage::l2_key(HALF, "n", b"high")),
         Ok(Some(b"v".to_vec()))
     );
-    assert_eq!(restarted.get("a", ENGINE).unwrap().ranges, vec![(0, HALF)]);
+    assert_eq!(restarted.ranges("a", ENGINE), vec![(0, HALF)]);
 
     // A listing that cannot be read as a range means the whole instance.
     let mut bad = WriteBatch::default();
@@ -356,7 +348,7 @@ fn a_restart_refuses_the_ranges_its_record_lists() {
             .get(&crate::storage::l2_key(HALF, "n", b"high"))
             .is_err()
     );
-    assert!(restarted.get("a", ENGINE).unwrap().ranges.is_empty());
+    assert!(restarted.ranges("a", ENGINE).is_empty());
 
     // Released once a rebuild validated the ranges.
     release(raw.as_ref()).unwrap();
@@ -422,9 +414,6 @@ impl StorageEngine for DamagedListing {
     fn restore(&self, from: &dyn Snapshot) -> StorageResult<()> {
         self.0.restore(from)
     }
-    fn stats(&self) -> StorageResult<StorageStats> {
-        self.0.stats()
-    }
     fn disk_usage(&self) -> StorageResult<u64> {
         self.0.disk_usage()
     }
@@ -460,7 +449,7 @@ fn a_damaged_quarantine_listing_does_not_stop_its_rebuild() {
     assert!(health.rebuilding("a", ENGINE));
 
     assert!(listed(engine.snapshot().unwrap().as_ref()).is_err());
-    assert_eq!(health.get("a", ENGINE).unwrap().state, State::Rebuilding);
+    assert_eq!(health.state("a", ENGINE), Some(State::Rebuilding));
     let empty = MemoryEngine::new("empty");
     engine.restore(&*empty.snapshot().unwrap()).unwrap();
     assert!(health.recovered("a", ENGINE));

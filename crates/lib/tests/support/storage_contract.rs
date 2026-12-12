@@ -33,7 +33,7 @@ macro_rules! storage_contract {
             restore_replaces_everything,
             failed_restore_leaves_engine_unchanged,
             corruption_is_an_error_not_a_miss,
-            stats_disk_usage_and_health,
+            disk_usage_and_health,
             compact_keeps_data_outside_range,
             approximate_size_of_an_empty_or_reversed_range_is_zero,
         );
@@ -371,11 +371,10 @@ pub fn corruption_is_an_error_not_a_miss(h: &mut impl Harness) {
     ));
 }
 
-pub fn stats_disk_usage_and_health(h: &mut impl Harness) {
+pub fn disk_usage_and_health(h: &mut impl Harness) {
     let engine = h.open();
     engine.put(b"k", b"v").unwrap();
     assert_eq!(engine.health(), Ok(()));
-    engine.stats().unwrap();
     let usage = engine.disk_usage();
     assert!(
         matches!(usage, Ok(_) | Err(StorageError::Unsupported(_))),

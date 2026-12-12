@@ -17,9 +17,11 @@ use bedrock_lib::actors::{self, ActorId, cells::Cells as Lookup};
 use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::VOLUME;
 use bedrock_lib::placement::{self, State};
+use bedrock_lib::replication::pb::Member;
 use bedrock_lib::transport::{Class, Peers, tls};
 use bedrock_lib::volume as pb;
 use tonic::Status;
+use tonic::transport::Channel;
 
 use super::Placement;
 use crate::repair::Source;
@@ -52,6 +54,32 @@ impl Cells {
             cell: location.cell.clone(),
             node: node.to_owned(),
         }
+    }
+
+    async fn call_volume<T, Fut>(
+        &self,
+        member: &Member,
+        call: impl FnOnce(pb::volume_client::VolumeClient<Channel>) -> Fut,
+    ) -> Result<T, Status>
+    where
+        Fut: Future<Output = Result<tonic::Response<T>, Status>>,
+    {
+        let channel = self
+            .peers
+            .pinned(
+                &member.address,
+                Class::Control,
+                tls::Identity::from_member(member),
+            )
+            .map_err(|e| Status::unavailable(e.to_string()))?;
+        let client = pb::volume_client::VolumeClient::new(channel)
+            .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES);
+        let reply = self
+            .peers
+            .call(&member.address, Class::Control, TIMEOUT, call(client))
+            .await?;
+        Ok(reply.into_inner())
     }
 }
 
@@ -101,35 +129,15 @@ impl Placement for Cells {
                     done = false;
                     continue;
                 };
-                let identity = tls::Identity {
-                    service: member.service.clone(),
-                    cell: member.cell.clone(),
-                    node_id: member.node_id.clone(),
-                    host: bedrock_lib::transport::host_of(&member.address).into(),
-                };
                 let request = pb::TruncateRequest {
                     actor: Some(actor.clone()),
                     through,
                 };
-                let answered = async {
-                    let channel = self
-                        .peers
-                        .pinned(&member.address, Class::Control, identity)
-                        .map_err(|e| Status::unavailable(e.to_string()))?;
-                    let call = async move {
-                        pb::volume_client::VolumeClient::new(channel)
-                            .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
-                            .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
-                            .truncate(request)
-                            .await
-                    };
-                    self.peers
-                        .call(&member.address, Class::Control, TIMEOUT, call)
-                        .await
-                }
-                .await;
+                let answered = self
+                    .call_volume(member, |mut c| async move { c.truncate(request).await })
+                    .await;
                 let finished = match answered {
-                    Ok(answer) => answer.into_inner().slot.is_some_and(|slot| {
+                    Ok(answer) => answer.slot.is_some_and(|slot| {
                         // A node holding no slot of the actor has nothing to truncate.
                         slot.flushed >= through || (slot.epoch == 0 && slot.end.is_none())
                     }),
@@ -242,26 +250,8 @@ impl crate::repair::Peers for Cells {
                 source.node
             )));
         };
-        let identity = tls::Identity {
-            service: member.service.clone(),
-            cell: member.cell.clone(),
-            node_id: member.node_id.clone(),
-            host: bedrock_lib::transport::host_of(&member.address).into(),
-        };
-        let channel = self
-            .peers
-            .pinned(&member.address, Class::Control, identity)
-            .map_err(|e| Status::unavailable(e.to_string()))?;
-        let call = async move {
-            pb::volume_client::VolumeClient::new(channel)
-                .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
-                .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
-                .repair(request)
-                .await
-        };
         let reply = self
-            .peers
-            .call(&member.address, Class::Control, TIMEOUT, call)
+            .call_volume(member, |mut c| async move { c.repair(request).await })
             .await;
         // The source no longer serves the span as this view says: the next fetch must be newer.
         if let Err(status) = &reply
@@ -269,6 +259,6 @@ impl crate::repair::Peers for Cells {
         {
             self.lookup.stale(&source.cell, table.revision);
         }
-        Ok(reply?.into_inner())
+        reply
     }
 }

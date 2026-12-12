@@ -5,9 +5,7 @@ use super::*;
 use crate::admin::Admin;
 use crate::health::storage::{State, StorageHealth};
 use crate::storage::memory::MemoryEngine;
-use crate::storage::{
-    ErrorContext, Scan, Snapshot, StorageError, StorageStats, WriteBatch, l2_key,
-};
+use crate::storage::{ErrorContext, Scan, Snapshot, StorageError, WriteBatch, l2_key};
 
 const ENGINE: &str = "engine";
 
@@ -48,9 +46,6 @@ impl StorageEngine for Damaged {
     }
     fn restore(&self, from: &dyn Snapshot) -> StorageResult<()> {
         self.inner.restore(from)
-    }
-    fn stats(&self) -> StorageResult<StorageStats> {
-        self.inner.stats()
     }
     fn disk_usage(&self) -> StorageResult<u64> {
         self.inner.disk_usage()
@@ -107,14 +102,14 @@ fn a_failed_read_of_a_cold_record_quarantines_through_the_handle() {
     let ranges = ranges();
     assert!(handle.get(&cold).unwrap().is_some());
     assert!(verify(handle.as_ref(), Some(&ranges[0])).unwrap() > 0);
-    assert_eq!(health.get("a", ENGINE).unwrap().state, State::Healthy);
+    assert_eq!(health.state("a", ENGINE), Some(State::Healthy));
 
     let range = ranges.iter().find(|range| range.contains(&cold)).unwrap();
     assert!(matches!(
         verify(handle.as_ref(), Some(range)),
         Err(StorageError::Corruption(_))
     ));
-    assert_eq!(health.get("a", ENGINE).unwrap().state, State::Unhealthy);
+    assert_eq!(health.state("a", ENGINE), Some(State::Unhealthy));
 }
 
 #[cfg_attr(not(madsim), tokio::test(start_paused = true))]
@@ -150,5 +145,5 @@ fn the_walk_reads_revisions_so_hidden_damage_there_quarantines() {
         verify(handle.as_ref(), None),
         Err(StorageError::Corruption(_))
     ));
-    assert_eq!(health.get("a", ENGINE).unwrap().state, State::Unhealthy);
+    assert_eq!(health.state("a", ENGINE), Some(State::Unhealthy));
 }

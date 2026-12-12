@@ -190,18 +190,20 @@ async fn members(i: usize) -> Option<String> {
     })
 }
 
-/// Which node serves writes, from its introspection.
+/// Which node serves writes, probed via a non-mutating `If-Match` check on the write endpoint.
 async fn leader() -> Option<usize> {
     for (i, ip) in NODES.iter().enumerate() {
+        let address = format!("{ip}:7002");
         let request = hyper::Request::builder()
-            .uri("/introspect/writer")
-            .header("host", *ip)
+            .method("PUT")
+            .uri("/v1/quicksilver/infrastructure/probe")
+            .header("host", &address)
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("if-match", u64::MAX.to_string())
             .body(Full::new(Bytes::new()))
             .unwrap();
-        if let Ok((_, body)) =
-            bedrock_lib::http::send(&format!("{ip}:7001"), None, request, Duration::from_secs(1))
-                .await
-            && String::from_utf8_lossy(&body).contains(r#""serving":true"#)
+        if let Ok((hyper::StatusCode::PRECONDITION_FAILED, _)) =
+            bedrock_lib::http::send(&address, None, request, Duration::from_secs(1)).await
         {
             return Some(i);
         }

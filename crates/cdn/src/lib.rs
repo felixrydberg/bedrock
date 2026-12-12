@@ -2,18 +2,17 @@
 
 pub mod artifact_storage;
 pub mod artifact_transfer;
-pub mod paths;
 pub mod retention;
 
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bedrock_lib::datasets::{self, CachePolicy, Dataset, Policy, Registry, ReplicationPolicy};
+use bedrock_lib::datasets::{self, Registry};
 use bedrock_lib::health::storage::StorageHealth;
 use bedrock_lib::health::{fallback, protection};
 use bedrock_lib::membership;
-use bedrock_lib::node::{self, Budget, ConfigError, NodeConfig, ServiceConfig};
+use bedrock_lib::node::{self, ConfigError, NodeConfig, ServiceConfig};
 use bedrock_lib::reconciliation::{self, Reconciler};
 use bedrock_lib::s3::S3Config;
 use serde::Deserialize;
@@ -23,24 +22,7 @@ use crate::artifact_transfer::{
     ArtifactTransferServer, ReadinessServer, Retrieval, RetrievalServer, Transfer,
 };
 
-pub const DATASETS: &[Dataset] = &[Dataset {
-    name: datasets::capabilities::CDN,
-    // Path rows and ref keys (#80 / B-32) in the global `deployments` retention namespace (decision 17). A range's L2
-    // owners never evict its records; idle artifact bytes are evicted through `CacheStorage` (B-44).
-    defaults: Policy {
-        replication: ReplicationPolicy::Global,
-        cache: CachePolicy {
-            l1_recent_window_seconds: 0,
-            l2_eviction: false,
-            pinned_prefixes: Vec::new(),
-        },
-        budget: Budget {
-            cpus: None,
-            memory_mb: None,
-            disk_mb: None,
-        },
-    },
-}];
+pub const DATASETS: &[&str] = &[datasets::capabilities::CDN];
 
 #[derive(Clone, Deserialize)]
 pub struct CdnConfig {
@@ -173,22 +155,18 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
     let storage = StorageHealth::new(&admin);
     // Pushed ranges apply through the replication handles, which keep working while B-22 rebuilds a dataset.
     let mut replication = std::collections::BTreeMap::new();
-    let datasets = Registry::open(DATASETS, &config.datasets, |d| {
-        let engine = datasets::open_engine(&config.node.data_dir, d)?;
+    let datasets = Registry::open(DATASETS, &config.datasets, |dataset| {
+        let engine = datasets::open_engine(&config.node.data_dir, dataset)?;
         replication.insert(
-            d.name,
-            storage.wrap_replication(d.name, "engine", engine.clone()),
+            dataset,
+            storage.wrap_replication(dataset, "engine", engine.clone()),
         );
-        Ok(storage.wrap(d.name, "engine", engine))
+        Ok(storage.wrap(dataset, "engine", engine))
     })?;
-    // ponytail: role subsystems don't exist yet; each starts here as its issue lands.
-    for role in &config.roles {
-        tracing::info!(?role, "role enabled");
-    }
     // Relays push the `cdn` ranges this node owns, like Quicksilver's (§4 decision 14).
     let mut ranged = std::collections::BTreeMap::new();
     for instance in datasets.iter() {
-        let name = instance.dataset.name;
+        let name = instance.dataset;
         match &instance.engine {
             // A quarantined dataset still joins: its rebuild refills it through this session.
             Ok(engine) if engine.health().is_ok() || storage.unhealthy().contains(name) => {
@@ -259,7 +237,7 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
             .iter()
             .filter_map(|instance| {
                 let engine = instance.engine.as_ref().ok()?.clone();
-                Some((instance.dataset.name.to_owned(), engine))
+                Some((instance.dataset.to_owned(), engine))
             })
             .collect(),
     );
@@ -298,22 +276,22 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
             .iter()
             .filter_map(|instance| {
                 let engine = instance.engine.as_ref().ok()?.clone();
-                Some((instance.dataset.name.to_owned(), engine))
+                Some((instance.dataset.to_owned(), engine))
             })
             .collect(),
     };
     let prewarming = cdn_engine.map(|engine| {
-        let prewarm = retention::Prewarm {
+        let prewarm = retention::Prewarm::new(
             engine,
-            placement: placement(members.clone()),
-            me: config.node.node_id.clone(),
-            lane: format!("{}/warm", config.node.location.cell),
-            artifacts: artifacts.clone(),
-            transfer: transfer.clone(),
-            replicas: cdn_metrics.replicas.clone(),
+            placement(members.clone()),
+            config.node.node_id.clone(),
+            format!("{}/warm", config.node.location.cell),
+            artifacts.clone(),
+            transfer.clone(),
+            cdn_metrics.replicas.clone(),
             absent,
-            report: Box::new(session.reporter()),
-        };
+            Box::new(session.reporter()),
+        );
         let settings = reconciliation::Config {
             burst: 64,
             refill: Duration::from_millis(10),

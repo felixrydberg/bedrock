@@ -308,7 +308,7 @@ impl Session {
     fn open(
         peers: Arc<Peers>,
         upstreams: Vec<String>,
-        mut targets: Vec<Target>,
+        targets: Vec<Target>,
         member: Option<pb::Member>,
         ranged: BTreeMap<String, Arc<dyn StorageEngine>>,
         holdings: BTreeMap<String, Arc<dyn Holdings>>,
@@ -316,6 +316,8 @@ impl Session {
         if upstreams.is_empty() {
             return Err(Status::invalid_argument("upstreams are required"));
         }
+        let mut targets: Vec<(Target, Option<Vec<Consumer>>)> =
+            targets.into_iter().map(|target| (target, None)).collect();
         // Ranges held before a restart resume where they left off until the relays push the current set. One that cannot
         // be read waits for that push: the session must start, because storage is rebuilt through it (#23 / B-22).
         for (dataset, engine) in &ranged {
@@ -340,17 +342,15 @@ impl Session {
                     Err(error) if local(&error) => {
                         tracing::warn!(%dataset, %error, "held range unreadable; waiting for the relays");
                     }
-                    resumed => {
-                        resumed?;
-                        targets.push(target);
-                    }
+                    Ok(resumed) => targets.push((target, Some(resumed))),
+                    Err(error) => return Err(error),
                 }
             }
         }
         let mut consumers = BTreeMap::new();
         let mut groups = Groups::new();
         let mut state = Progress::default();
-        for target in targets {
+        for (target, pre_resumed) in targets {
             let resumed = match target.span {
                 Some(range) => {
                     let dataset = target.selection.dataset.clone();
@@ -363,15 +363,16 @@ impl Session {
                     {
                         return Err(Status::invalid_argument("invalid relay range selection"));
                     }
-                    // Damage found in a later range quarantines the engine after the read above passed.
-                    let resumed = match Consumer::resumed(&target, range) {
-                        Err(error) if local(&error) => {
-                            tracing::warn!(%dataset, %error, "held range unreadable; waiting for the relays");
-                            continue;
-                        }
-                        resumed => resumed?,
+                    let mut resumed = match pre_resumed {
+                        Some(resumed) => resumed,
+                        None => match Consumer::resumed(&target, range) {
+                            Err(error) if local(&error) => {
+                                tracing::warn!(%dataset, %error, "held range unreadable; waiting for the relays");
+                                continue;
+                            }
+                            resumed => resumed?,
+                        },
                     };
-                    let mut resumed = resumed;
                     let held: BTreeSet<Scope> = resumed.iter().map(Consumer::scope).collect();
                     resumed.extend(Consumer::missing(
                         &dataset,

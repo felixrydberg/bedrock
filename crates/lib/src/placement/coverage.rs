@@ -39,10 +39,7 @@ pub fn coverage(directory: &Directory, replicas: usize, holder: impl Fn(&str) ->
         redundant: 0,
     };
     for (start, owners) in directory {
-        let end = match end_of(directory, *start) {
-            0 => SPACE,
-            end => u128::from(end),
-        };
+        let end = super::span_end(end_of(directory, *start));
         let width = end - u128::from(*start);
         let held = owners
             .iter()

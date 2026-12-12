@@ -1,6 +1,7 @@
 bedrock/crates/
 ├── lib/                  # bedrock-lib: shared distributed core (library only)
-│   ├── admin             # shared metrics registry and administrative HTTP endpoint
+│   ├── actors            # actor IDs, topology, placement and cell lookup
+│   ├── admin             # shared metrics registry and /health /ready /metrics endpoint
 │   ├── auth              # API key format and `auth/keys` records, checked by cell Gateways (B-42)
 │   ├── membership        # shared half: the announced entry, the published namespace layout and the View
 │   ├── health
@@ -15,7 +16,8 @@ bedrock/crates/
 │   ├── datasets
 │   ├── node
 │   ├── s3
-│   └── transport
+│   ├── transport
+│   └── websockets        # durable actor WebSocket protocol helpers
 │
 ├── api/                  # bedrock-api: write API
 ├── relay/                # bedrock-relay: relay process, built on lib
@@ -25,21 +27,23 @@ bedrock/crates/
 │   └── raft_runtime      # durable Raft ready processing and state-machine contract
 │
 ├── quicksilver/          # bedrock-quicksilver: quicksilver dataset (auth lives on Gateways)
-│   ├── storage
-│   └── namespaces
 │
-├── kv/                   # bedrock-kv: customer KV readers and caches (no virtual buckets)
+├── kv/                   # bedrock-kv: customer KV REST API and per-cell value caches (no virtual buckets)
 │   ├── storage
 │   ├── namespaces
 │   └── operations
 │
-└── cdn/                  # bedrock-cdn: cdn dataset and artifact bytes
-    ├── artifact_storage
-    ├── artifact_transfer
-    ├── paths             # re-exports lib/cdn
-    └── retention
+├── cdn/                  # bedrock-cdn: cdn dataset and artifact bytes
+│   ├── artifact_storage
+│   ├── artifact_transfer
+│   ├── paths             # re-exports lib/cdn
+│   └── retention
+│
+├── volume/               # bedrock-volume: actor slot quorum storage and cold S3 tier
+├── compute/              # bedrock-compute: actor host, built-in KV/D1 actors and Sandbox seam
+└── gateway/              # bedrock-gateway: cell/DC actor routing, Auth and WebSocket entry
 
-Each binary (`bedrock-api`, `bedrock-relay`, `bedrock-quicksilver`, `bedrock-kv`, `bedrock-cdn`) runs as its own process, depends on
+Each binary (`bedrock-api`, `bedrock-relay`, `bedrock-quicksilver`, `bedrock-kv`, `bedrock-cdn`, `bedrock-volume`, `bedrock-compute`, `bedrock-gateway`) runs as its own process, depends on
 `bedrock-lib` and never on another binary crate. Each binary crate is a library with a `run(config)` entry point
 (service-specific code) plus a `main.rs` that only initialises logging, loads config and calls `run`.
 
@@ -72,7 +76,6 @@ writer acknowledged. Every seed sends the same load; the seed decides only how i
 | Quick | `scripts/vopr.sh quick` | Retained seeds and deliberate bugs | Every change |
 | Sweep | `scripts/vopr.sh sweep 500` | Many 60-second runs (default `min(nproc, 4)` jobs) | Before merging |
 | Soak | `scripts/vopr.sh soak 3600 8` | 8 seeds for a simulated hour each | What only appears over time |
-| Watch | `scripts/vopr.sh watch main` | Sweeps and soaks of the branch's latest commit, forever, from a dedicated clone | Always-on testing of latest builds |
 
 Everything except the code under test is deterministic: faults, event order, keys, values and time all come from the seed.
 A seed and commit reproduce the exact run, including a failure, in another process, with logging on, and in a debug or
@@ -128,8 +131,7 @@ the API, and `us-1a`), each with region and cell relays and three machines of `b
 `bedrock-cdn`. It publishes deployments with the `lib/cdn` client and reads them from both regions with `get_path` and
 `get_artifact` as a Gateway of each cell does, through relay kills mid-publish, an L2 holder's death, a damaged artifact
 cache, concurrent cold requests and one service killed beside the others on a machine. It checks two verified holders
-per artifact per cell with held-only asks, and S3 use and replica counts through `/metrics`, the inputs of
-`deploy/dashboards/cdn.json`. It runs locally, not in CI.
+per artifact per cell with held-only asks, and S3 use and replica counts through `/metrics`. It runs locally, not in CI.
 
 Assertions check only this process's own memory, and stay on in release: a release build aborts on panic and on integer
 overflow, so containers must restart on exit. Data from disk or the network is never asserted on, because one bad event
@@ -138,7 +140,7 @@ The I/O rules in `clippy.toml` apply to every crate; adapters opt out with an ex
 
 | Module           | Responsibility                                                        |
 | ---------------- | --------------------------------------------------------------------- |
-| `admin`          | Shared metrics registry, health/readiness endpoints and introspection |
+| `admin`          | Shared metrics registry and `/health`, `/ready`, `/metrics` endpoints |
 | `membership`     | Cell membership and the L2 placement directory from relay streams, published as one namespace |
 | `health`         | Per-peer reachability from real traffic, storage health and scrubbing, availability |
 | `buckets`        | 64-bit key hash, hash ranges and owner checks (`feature-drafts.md` §4 decision 13) |
@@ -151,6 +153,5 @@ The I/O rules in `clippy.toml` apply to every crate; adapters opt out with an ex
 | `node`           | Node config (file + `BEDROCK_*` env), roles, logging and graceful shutdown |
 | `s3`             | Namespace-engine object I/O and checksummed CDN artifact storage     |
 | `transport`      | Node-to-node transport and mutual TLS                     |
-| `quicksilver/storage` | Quicksilver L1/L2 hash-range keyspace and eviction, on top of `lib/storage`; Auth awaits Gateway |
-| `kv/storage`     | Customer-KV reader residency and cache eviction (B-28, B-39)          |
+| `kv/storage`     | Customer-KV per-cell value cache and eviction (S-18)                  |
 

@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bedrock_lib::client::Client;
-use bedrock_lib::datasets::capabilities::GATEWAY;
 use bedrock_lib::placement::{self, Directory, State};
 use bedrock_lib::volume as pb;
 use tokio::time::Instant;
@@ -34,20 +33,6 @@ pub struct Gateway(pub Arc<Client>);
 #[async_trait]
 impl Wake for Gateway {
     async fn wake(&self, actor: pb::Actor, at_ms: u64) -> Result<(), Status> {
-        let mut table = self.0.routes(GATEWAY, None).await?;
-        if table.members.is_empty() {
-            table = self.0.routes(GATEWAY, Some(table.revision)).await?;
-        }
-        let addresses: Vec<_> = table.members.values().map(|m| m.address.clone()).collect();
-        let routes = self.0.route(&addresses);
-        let address = routes
-            .first()
-            .ok_or_else(|| Status::unavailable("no gateway in this cell"))?;
-        let member = table
-            .members
-            .values()
-            .find(|m| m.address == **address)
-            .expect("routed from table");
         let request = pb::InvokeRequest {
             actor: Some(actor),
             payload: Vec::new(),
@@ -55,18 +40,7 @@ impl Wake for Gateway {
             alarm_ms: Some(at_ms),
             socket: None,
         };
-        let reply = self
-            .0
-            .call_member(member, |channel| async move {
-                pb::actors_client::ActorsClient::new(channel)
-                    .invoke(request)
-                    .await
-            })
-            .await;
-        if reply.is_err() {
-            let _ = self.0.routes(GATEWAY, Some(table.revision)).await;
-        }
-        let reply = reply?;
+        let reply = self.0.invoke_actor(request).await?;
         if reply.code != 0 {
             return Err(Status::new(
                 tonic::Code::from_i32(reply.code),

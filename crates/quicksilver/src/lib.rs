@@ -1,32 +1,11 @@
 //! `bedrock-quicksilver`: hosts the `quicksilver` dataset (control-plane data in relay-assigned L2 hash ranges).
 
-pub mod namespaces;
-pub mod storage;
-
-use bedrock_lib::datasets::{self, CachePolicy, Dataset, Policy, Registry, ReplicationPolicy};
+use bedrock_lib::datasets::{self, Registry};
 use bedrock_lib::health::storage::StorageHealth;
 use bedrock_lib::membership;
-use bedrock_lib::node::{self, Budget, ConfigError, ServiceConfig};
+use bedrock_lib::node::{self, ConfigError, ServiceConfig};
 
-pub const DATASETS: &[Dataset] = &[
-    // Routing and deployment metadata, complete in every datacenter (`kv.md` §4).
-    Dataset {
-        name: datasets::capabilities::QUICKSILVER,
-        defaults: Policy {
-            replication: ReplicationPolicy::FullReplica,
-            cache: CachePolicy {
-                l1_recent_window_seconds: 60,
-                l2_eviction: false,
-                pinned_prefixes: Vec::new(),
-            },
-            budget: Budget {
-                cpus: None,
-                memory_mb: None,
-                disk_mb: None,
-            },
-        },
-    },
-];
+pub const DATASETS: &[&str] = &[datasets::capabilities::QUICKSILVER];
 
 /// Runs the node until Ctrl-C or SIGTERM. `main` and the simulation both start here.
 /// Enabled datasets whose engines cannot open or are unhealthy at startup are skipped and keep the node unready until
@@ -38,22 +17,18 @@ pub async fn run(config: ServiceConfig) -> Result<(), ConfigError> {
     let storage = StorageHealth::new(&admin);
     // Pushed ranges apply through the replication handles, which keep working while B-22 rebuilds a dataset.
     let mut replication = std::collections::BTreeMap::new();
-    let datasets = Registry::open(DATASETS, &config.datasets, |d| {
-        let engine = datasets::open_engine(&config.node.data_dir, d)?;
+    let datasets = Registry::open(DATASETS, &config.datasets, |dataset| {
+        let engine = datasets::open_engine(&config.node.data_dir, dataset)?;
         replication.insert(
-            d.name,
-            storage.wrap_replication(d.name, "engine", engine.clone()),
+            dataset,
+            storage.wrap_replication(dataset, "engine", engine.clone()),
         );
-        Ok(storage.wrap(d.name, "engine", engine))
+        Ok(storage.wrap(dataset, "engine", engine))
     })?;
-    // ponytail: role subsystems don't exist yet; each starts here as its issue lands.
-    for role in &config.roles {
-        tracing::info!(?role, "role enabled");
-    }
     // Relays push the ranges this node owns of each dataset it carries.
     let mut ranged = std::collections::BTreeMap::new();
     for instance in datasets.iter() {
-        let name = instance.dataset.name;
+        let name = instance.dataset;
         match &instance.engine {
             // A quarantined dataset still joins: its rebuild refills it through this session.
             Ok(engine) if engine.health().is_ok() || storage.unhealthy().contains(name) => {
@@ -94,7 +69,7 @@ pub async fn run(config: ServiceConfig) -> Result<(), ConfigError> {
             .iter()
             .filter_map(|instance| {
                 let engine = instance.engine.as_ref().ok()?.clone();
-                Some((instance.dataset.name.to_owned(), engine))
+                Some((instance.dataset.to_owned(), engine))
             })
             .collect(),
     );
@@ -107,7 +82,7 @@ pub async fn run(config: ServiceConfig) -> Result<(), ConfigError> {
             .iter()
             .filter_map(|instance| {
                 let engine = instance.engine.as_ref().ok()?.clone();
-                Some((instance.dataset.name.to_owned(), engine))
+                Some((instance.dataset.to_owned(), engine))
             })
             .collect(),
     };

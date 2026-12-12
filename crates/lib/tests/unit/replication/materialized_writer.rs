@@ -237,13 +237,12 @@ async fn event_and_retry_retention_windows_are_independent_and_survive_crash() {
 }
 
 #[tokio::test]
-async fn expiry_cleanup_failure_is_metered_after_durable_acknowledgement() {
+async fn expiry_cleanup_failure_does_not_affect_durable_acknowledgement() {
     static NOW: AtomicU64 = AtomicU64::new(1_000);
     fn now() -> u64 {
         NOW.load(Ordering::SeqCst)
     }
     let factory = Factory::default();
-    let metrics = PersistenceMetrics::default();
     let writer = Writer::open(
         now,
         config(
@@ -252,7 +251,7 @@ async fn expiry_cleanup_failure_is_metered_after_durable_acknowledgement() {
                 event_retention_ms: 10,
                 retry_retention_ms: 5_000,
             },
-            metrics.clone(),
+            PersistenceMetrics::default(),
         ),
     )
     .await
@@ -269,16 +268,6 @@ async fn expiry_cleanup_failure_is_metered_after_durable_acknowledgement() {
         Ok(2)
     );
     idle(&writer).await;
-    assert!(
-        metrics
-            .runs
-            .get_or_create(&PersistenceLabel {
-                dataset: "kv".into(),
-                outcome: "failed".into()
-            })
-            .get()
-            > 0
-    );
     factory.inner.crash().unwrap();
     factory.controls.fail_cleanup.store(false, Ordering::SeqCst);
     let reopened = Writer::open(

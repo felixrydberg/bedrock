@@ -307,7 +307,7 @@ impl History {
                 self.sequences.remove(&(stream.clone(), id));
             }
             let versions = self.versions.get_mut(stream).expect("it was just written");
-            let mut changed: Vec<&Key> = operation.changes.iter().map(|(key, _)| key).collect();
+            let mut changed: Vec<Key> = operation.changes.into_iter().map(|(key, _)| key).collect();
             let gaps = self.gaps.get_mut(stream);
             let passed: Vec<Gap> = match gaps {
                 Some(gaps) => {
@@ -319,10 +319,23 @@ impl History {
                 }
                 None => Vec::new(),
             };
-            changed.extend(passed.iter().flat_map(|gap| &gap.adopted));
+            changed.extend(passed.into_iter().flat_map(|gap| gap.adopted));
+            let mut written = self.written.get_mut(stream);
             for key in changed {
-                let versions = versions.get_mut(key).expect("it was written");
-                *versions = versions.split_off(&sequence);
+                let tombstoned = match versions.get_mut(&key) {
+                    Some(key_versions) => {
+                        *key_versions = key_versions.split_off(&sequence);
+                        key_versions.len() == 1
+                            && key_versions.values().next().is_some_and(Option::is_none)
+                    }
+                    None => false,
+                };
+                if tombstoned {
+                    versions.remove(&key);
+                    if let Some(written) = &mut written {
+                        written.remove(&key);
+                    }
+                }
             }
         }
     }

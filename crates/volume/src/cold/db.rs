@@ -413,7 +413,7 @@ mod slate {
             // A writer's open writes the first manifest, so no manifest means no database yet.
             let manifests = path(name).join("manifest");
             {
-                use tokio_stream::StreamExt;
+                use futures_util::StreamExt;
                 if self.store.list(Some(&manifests)).next().await.is_none() {
                     return Ok(None);
                 }
@@ -440,7 +440,27 @@ mod slate {
         }
 
         async fn catalog(&self, cell: &str) -> StorageResult<(Catalog, Option<String>)> {
-            self.get_catalog(cell).await
+            let at = catalog_path(cell);
+            let result = match self.store.get(&at).await {
+                Ok(result) => result,
+                Err(object_store::Error::NotFound { .. }) => return Ok((Catalog::default(), None)),
+                Err(e) => return Err(store_error(cell, "get catalog", e)),
+            };
+            let version = encode_version(result.meta.e_tag.clone(), result.meta.version.clone());
+            let bytes = result
+                .bytes()
+                .await
+                .map_err(|e| store_error(cell, "read catalog", e))?;
+            let catalog = Catalog::decode(&bytes).ok_or_else(|| {
+                StorageError::Corruption(ErrorContext {
+                    engine: "volume",
+                    instance: format!("volume/{cell}/catalog"),
+                    file: None,
+                    partition: None,
+                    detail: "the catalog does not decode".into(),
+                })
+            })?;
+            Ok((catalog, Some(version)))
         }
 
         async fn put_catalog(
@@ -494,32 +514,6 @@ mod slate {
                 .iter()
                 .filter_map(|p| p.filename().map(str::to_owned))
                 .collect())
-        }
-    }
-
-    impl Slate {
-        async fn get_catalog(&self, cell: &str) -> StorageResult<(Catalog, Option<String>)> {
-            let at = catalog_path(cell);
-            let result = match self.store.get(&at).await {
-                Ok(result) => result,
-                Err(object_store::Error::NotFound { .. }) => return Ok((Catalog::default(), None)),
-                Err(e) => return Err(store_error(cell, "get catalog", e)),
-            };
-            let version = encode_version(result.meta.e_tag.clone(), result.meta.version.clone());
-            let bytes = result
-                .bytes()
-                .await
-                .map_err(|e| store_error(cell, "read catalog", e))?;
-            let catalog = Catalog::decode(&bytes).ok_or_else(|| {
-                StorageError::Corruption(ErrorContext {
-                    engine: "volume",
-                    instance: format!("volume/{cell}/catalog"),
-                    file: None,
-                    partition: None,
-                    detail: "the catalog does not decode".into(),
-                })
-            })?;
-            Ok((catalog, Some(version)))
         }
     }
 
@@ -738,6 +732,36 @@ mod memory {
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect()
                 }))
+        }
+
+        async fn page(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            limit: usize,
+        ) -> StorageResult<(Vec<Entry>, bool)> {
+            self.bucket.wait().await;
+            let bucket = self.bucket.bucket();
+            self.check(&bucket)?;
+            if start >= end {
+                return Ok((Vec::new(), false));
+            }
+            let Some(db) = bucket.databases.get(&self.name) else {
+                return Ok((Vec::new(), false));
+            };
+            let mut entries = Vec::new();
+            let mut bytes = 0;
+            for (k, v) in db.data.range(start.to_vec()..end.to_vec()) {
+                let size = k.len() + v.len() + 32;
+                if entries.len() == limit
+                    || (!entries.is_empty() && bytes + size > crate::store::PAGE_BYTES)
+                {
+                    return Ok((entries, true));
+                }
+                bytes += size;
+                entries.push((k.clone(), v.clone()));
+            }
+            Ok((entries, false))
         }
 
         async fn close(&self) -> StorageResult<()> {

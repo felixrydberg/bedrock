@@ -37,9 +37,9 @@ services:
     image: bedrock-relay
     volumes: [/var/lib/bedrock/relay:/data, ./config/relay.toml:/etc/bedrock/config.toml:ro, ./tls/relay:/etc/bedrock/tls:ro]
     environment:
-      # Cell membership uses Raft; this token authorizes operator drain writes over mTLS.
+      # Cell membership uses Raft; optional token authorizes operator drain writes over mTLS.
       # Issue this relay's certificate and CA bundle into deploy/tls/relay before startup.
-      BEDROCK_WRITE_TOKEN: "${BEDROCK_WRITE_TOKEN:?Set a random cell operator bearer token}"
+      BEDROCK_WRITE_TOKEN: "${BEDROCK_WRITE_TOKEN:-}"
     cpus: 1
     mem_limit: 2g
 
@@ -49,8 +49,8 @@ services:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { BIN: bedrock-api } }
     image: bedrock-api
     environment:
-      # Required by Compose even when the api profile is disabled.
-      BEDROCK_WRITE_TOKEN: "${BEDROCK_WRITE_TOKEN:?Set a random write API bearer token}"
+      # Set a random write API bearer token when running with `--profile api`; bedrock-api rejects an empty token at startup.
+      BEDROCK_WRITE_TOKEN: "${BEDROCK_WRITE_TOKEN:-}"
     volumes: [/var/lib/bedrock/api:/data, ./config/api.toml:/etc/bedrock/config.toml:ro]
     cpus: 1
     mem_limit: 2g

@@ -181,7 +181,7 @@ pub(super) struct Shared {
     pub(super) state: Mutex<State>,
     /// Woken on every change to `state`. Not a `watch`: it picks its waiter shard with tokio's thread RNG, which the
     /// simulation seed does not decide; `Notify` wakes in order.
-    pub(super) changed: Notify,
+    pub(super) changed: Arc<Notify>,
 }
 
 impl Shared {

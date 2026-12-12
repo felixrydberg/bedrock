@@ -11,12 +11,12 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 
 @unittest.skipUnless(os.name == "posix", "requires Bash and Linux command utilities")
 class CrashCleanupTests(unittest.TestCase):
-    def run_crash(self, root, args, extra_env=None):
+    def run_crash(self, root, args, fixtures=None, extra_env=None):
         commands = root / "bin"
         commands.mkdir(exist_ok=True)
         tmpdir = root / "tmp"
         tmpdir.mkdir(exist_ok=True)
-        fixtures = {
+        base_fixtures = {
             "cargo": '#!/bin/bash\necho "Executable crash ($TEST_BIN)"\n',
             "docker": '#!/bin/bash\necho true\n',
             "curl": '#!/bin/bash\nexit 0\n',
@@ -32,7 +32,9 @@ class CrashCleanupTests(unittest.TestCase):
                 'echo "CRASH seed=$BEDROCK_CRASH_SEED ok"\n'
             ),
         }
-        for name, contents in fixtures.items():
+        if fixtures:
+            base_fixtures.update(fixtures)
+        for name, contents in base_fixtures.items():
             path = commands / name
             path.write_text(contents)
             path.chmod(0o755)
@@ -43,6 +45,9 @@ class CrashCleanupTests(unittest.TestCase):
             TMPDIR=str(tmpdir),
         )
         env.pop("KEEP_CRASH_DIRS", None)
+        env.pop("CRASH_MAX_DIRS", None)
+        env.pop("CRASH_KEEP_S3", None)
+        env.pop("CARGO_BUILD_JOBS", None)
         env.pop("BEDROCK_CRASH_DIR", None)
         env.pop("BEDROCK_CRASH_SEED", None)
         if extra_env:
@@ -115,6 +120,60 @@ class CrashCleanupTests(unittest.TestCase):
                 self.assertTrue(
                     (root / f"tmp/bedrock-crash-{fail_seed}/faults.log").is_file()
                 )
+
+    def test_prunes_retained_failure_dirs_to_max(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tmpdir = root / "tmp"
+            tmpdir.mkdir()
+            for idx, mtime in enumerate((1000, 2000, 3000), start=1):
+                old = tmpdir / f"bedrock-crash-old-{idx}"
+                old.mkdir()
+                (old / "faults.log").write_text("old\n")
+                os.utime(old, (mtime, mtime))
+            output = self.run_crash(
+                root,
+                ["run"],
+                extra_env={
+                    "BEDROCK_CRASH_SEED": "999",
+                    "FAIL_SEED": "999",
+                    "CRASH_MAX_DIRS": "2",
+                },
+            )
+            self.assertEqual(output.returncode, 1, output.stdout + output.stderr)
+            kept = sorted(p.name for p in tmpdir.glob("bedrock-crash-*"))
+            self.assertEqual(kept, ["bedrock-crash-999", "bedrock-crash-old-3"])
+
+    def test_cleans_s3_container_on_exit_and_caps_build_jobs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            docker_log = root / "docker.log"
+            jobs_file = root / "jobs.txt"
+            fixtures = {
+                "cargo": (
+                    '#!/bin/bash\n'
+                    'echo "$CARGO_BUILD_JOBS" > "$JOBS_FILE"\n'
+                    'echo "Executable crash ($TEST_BIN)"\n'
+                ),
+                "docker": (
+                    '#!/bin/bash\n'
+                    'echo "$*" >> "$DOCKER_LOG"\n'
+                    'if [ "$1" = "inspect" ]; then echo true; fi\n'
+                ),
+            }
+            output = self.run_crash(
+                root,
+                ["run"],
+                fixtures=fixtures,
+                extra_env={
+                    "BEDROCK_CRASH_SEED": "500",
+                    "DOCKER_LOG": str(docker_log),
+                    "JOBS_FILE": str(jobs_file),
+                },
+            )
+            self.assertEqual(output.returncode, 0, output.stdout + output.stderr)
+            self.assertEqual(jobs_file.read_text().strip(), "4")
+            self.assertIn("rm -f bedrock-crash-s3", docker_log.read_text())
 
 
 if __name__ == "__main__":

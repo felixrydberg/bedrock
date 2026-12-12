@@ -502,29 +502,25 @@ async fn a_set_is_ready_only_when_both_owners_hold_every_artifact_verified() {
 /// repair does not take it for a holder without the artifact.
 #[tokio::test]
 async fn a_held_only_miss_is_not_found_and_a_failed_cache_unavailable() {
-    use crate::artifact_storage::{Body, DATASET, LAYER};
+    use crate::artifact_storage::{DATASET, LAYER};
 
     #[derive(Clone, Copy, Debug)]
     enum Read {
         Miss,
         CacheError,
-        BodyError,
         Quarantined,
     }
 
     #[async_trait]
     impl CacheStorage for Read {
-        async fn get(&self, _: &Hash) -> StorageResult<Option<Body>> {
+        async fn get(&self, _: &Hash) -> StorageResult<Option<Bytes>> {
             match self {
                 Self::Miss => Ok(None),
                 Self::CacheError => Err(unavailable("cache read failed".into())),
-                Self::BodyError => Ok(Some(Box::pin(tokio_stream::once(Err(unavailable(
-                    "body read failed".into(),
-                )))))),
                 Self::Quarantined => panic!("a quarantined cache must not be read"),
             }
         }
-        async fn put(&self, _: &Hash, _: Body) -> StorageResult<()> {
+        async fn put(&self, _: &Hash, _: Bytes) -> StorageResult<()> {
             unreachable!()
         }
         async fn contains(&self, _: &Hash) -> StorageResult<bool> {
@@ -542,12 +538,7 @@ async fn a_held_only_miss_is_not_found_and_a_failed_cache_unavailable() {
     }
 
     let hash = Hash::of(b"artifact");
-    for read in [
-        Read::Miss,
-        Read::CacheError,
-        Read::BodyError,
-        Read::Quarantined,
-    ] {
+    for read in [Read::Miss, Read::CacheError, Read::Quarantined] {
         let admin = Admin::new();
         let health = StorageHealth::new(&admin);
         if matches!(read, Read::Quarantined) {

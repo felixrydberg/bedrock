@@ -28,6 +28,8 @@ const KEYS: u32 = 16;
 const BULK_KEYS: std::ops::RangeInclusive<usize> = 1..=4;
 const PADDING: usize = 8192;
 const PAGE: usize = 4;
+/// Most recently deleted namespaces retained for listing checks so long soaks stay bounded.
+const DELETED_KEPT: usize = 256;
 
 /// The customer-KV load's state, shared by its tasks.
 #[derive(Default)]
@@ -556,6 +558,18 @@ async fn delete(run: &Arc<Run>, namespace: &Namespace) -> Option<u64> {
                 let mut state = run.kv.state.lock().unwrap();
                 state.live.remove(&namespace.id);
                 state.deleted.insert(namespace.id.clone(), revision);
+                while state.deleted.len() > DELETED_KEPT {
+                    let oldest = state
+                        .deleted
+                        .iter()
+                        .min_by(|(ka, ra), (kb, rb)| ra.cmp(rb).then_with(|| ka.cmp(kb)))
+                        .map(|(k, _)| k.clone());
+                    if let Some(oldest) = oldest {
+                        state.deleted.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
                 return Some(revision);
             }
             // 409: the directory moved under every attempt, and nothing committed.

@@ -39,8 +39,8 @@ use super::CONSECUTIVE_FAILURES;
 use crate::admin::Admin;
 use crate::relays::ranges::Range;
 use crate::storage::{
-    ErrorContext, KeyRange, Scan, Snapshot, StorageEngine, StorageError, StorageResult,
-    StorageStats, WriteBatch, WriteOp, l2_span, prefixed,
+    ErrorContext, KeyRange, Scan, Snapshot, StorageEngine, StorageError, StorageResult, WriteBatch,
+    WriteOp, l2_span, prefixed,
 };
 
 /// The revision that records a quarantine in the quarantined engine: [`WHOLE`], or [`NARROWED`] to the ranges listed
@@ -71,18 +71,10 @@ struct StateLabels {
     state: State,
 }
 
-/// What the manager knows about one source, for introspection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Report {
-    pub state: State,
-    /// Storage failures reported since startup.
-    pub errors: u64,
-    /// Rebuilds started.
-    pub recoveries: u32,
-    /// The latest failure: engine, instance, file and partition when the adapter knows them.
-    pub last: Option<StorageError>,
+struct Status {
+    state: State,
     /// The L2 hash ranges still quarantined after narrowing, in order; empty means the whole instance.
-    pub ranges: Vec<Range>,
+    ranges: Vec<Range>,
 }
 
 /// One dataset's storage in one cache layer, e.g. its whole engine instance.
@@ -91,8 +83,8 @@ struct Source {
     healthy: AtomicBool,
     rebuilding: AtomicBool,
     consecutive: AtomicU32,
-    report: Mutex<Report>,
-    /// The keys of [`Report::ranges`], read on every call while the source is not healthy.
+    status: Mutex<Status>,
+    /// The keys of [`Status::ranges`], read on every call while the source is not healthy.
     refused: RwLock<Vec<KeyRange>>,
 }
 
@@ -169,11 +161,11 @@ impl StorageHealth {
                     })
                     .flatten()
                     .unwrap_or_default();
-                let mut report = monitored.source.report.lock().unwrap();
-                if report.state == State::Healthy {
+                let mut status = monitored.source.status.lock().unwrap();
+                if status.state == State::Healthy {
                     tracing::error!(%dataset, ?ranges, "local storage was quarantined before this restart");
-                    self.set(&monitored.source, &mut report, State::Unhealthy);
-                    self.refuse(&monitored.source, &mut report, ranges);
+                    self.set(&monitored.source, &mut status, State::Unhealthy);
+                    self.refuse(&monitored.source, &mut status, ranges);
                 }
             }
             Ok(None) => {}
@@ -206,15 +198,15 @@ impl StorageHealth {
     pub fn damaged(&self) -> BTreeMap<String, Vec<Range>> {
         let mut damaged: BTreeMap<String, Option<Vec<Range>>> = BTreeMap::new();
         for source in self.sources.lock().unwrap().values() {
-            let report = source.report.lock().unwrap();
-            if report.state == State::Healthy {
+            let status = source.status.lock().unwrap();
+            if status.state == State::Healthy {
                 continue;
             }
             let entry = damaged
                 .entry(source.dataset.clone())
                 .or_insert_with(|| Some(Vec::new()));
             match entry {
-                Some(ranges) if !report.ranges.is_empty() => ranges.extend(&report.ranges),
+                Some(ranges) if !status.ranges.is_empty() => ranges.extend(&status.ranges),
                 _ => *entry = None,
             }
         }
@@ -235,10 +227,19 @@ impl StorageHealth {
             .collect()
     }
 
-    pub fn get(&self, dataset: &str, layer: &'static str) -> Option<Report> {
+    pub fn state(&self, dataset: &str, layer: &'static str) -> Option<State> {
         let sources = self.sources.lock().unwrap();
         let source = sources.get(&(dataset.to_owned(), layer))?;
-        Some(source.report.lock().unwrap().clone())
+        Some(source.status.lock().unwrap().state)
+    }
+
+    /// Quarantined L2 hash ranges for a narrowed source; empty if whole-instance or absent.
+    pub fn ranges(&self, dataset: &str, layer: &'static str) -> Vec<Range> {
+        let sources = self.sources.lock().unwrap();
+        let Some(source) = sources.get(&(dataset.to_owned(), layer)) else {
+            return Vec::new();
+        };
+        source.status.lock().unwrap().ranges.clone()
     }
 
     /// Every source's state, for the rebuild coordinator.
@@ -247,7 +248,7 @@ impl StorageHealth {
             .lock()
             .unwrap()
             .iter()
-            .map(|(key, source)| (key.clone(), source.report.lock().unwrap().state))
+            .map(|(key, source)| (key.clone(), source.status.lock().unwrap().state))
             .collect()
     }
 
@@ -261,12 +262,12 @@ impl StorageHealth {
     /// rebuilding the whole instance.
     pub fn narrow(&self, dataset: &str, layer: &'static str, ranges: Vec<Range>) -> bool {
         let source = self.source(dataset, layer);
-        let mut report = source.report.lock().unwrap();
-        if report.state != State::Rebuilding || !report.ranges.is_empty() || ranges.is_empty() {
+        let mut status = source.status.lock().unwrap();
+        if status.state != State::Rebuilding || !status.ranges.is_empty() || ranges.is_empty() {
             return false;
         }
         tracing::info!(%dataset, layer, ?ranges, "local storage quarantine narrowed");
-        self.refuse(&source, &mut report, ranges);
+        self.refuse(&source, &mut status, ranges);
         true
     }
 
@@ -292,11 +293,8 @@ impl StorageHealth {
                     healthy: AtomicBool::new(true),
                     rebuilding: AtomicBool::new(false),
                     consecutive: AtomicU32::new(0),
-                    report: Mutex::new(Report {
+                    status: Mutex::new(Status {
                         state: State::Healthy,
-                        errors: 0,
-                        recoveries: 0,
-                        last: None,
                         ranges: Vec::new(),
                     }),
                     refused: RwLock::default(),
@@ -307,15 +305,12 @@ impl StorageHealth {
 
     fn transition(&self, dataset: &str, layer: &'static str, from: State, to: State) -> bool {
         let source = self.source(dataset, layer);
-        let mut report = source.report.lock().unwrap();
-        if report.state != from {
+        let mut status = source.status.lock().unwrap();
+        if status.state != from {
             return false;
         }
-        if to == State::Rebuilding {
-            report.recoveries += 1;
-        }
         source.consecutive.store(0, Ordering::Relaxed);
-        self.set(&source, &mut report, to);
+        self.set(&source, &mut status, to);
         true
     }
 
@@ -345,42 +340,40 @@ impl StorageHealth {
                 kind,
             })
             .inc();
-        let mut report = source.report.lock().unwrap();
-        report.errors += 1;
-        report.last = Some(error.clone());
+        let mut status = source.status.lock().unwrap();
         // A narrowed source is quarantined whole again: the new failure may lie anywhere.
-        let newly = quarantine && (report.state != State::Unhealthy || !report.ranges.is_empty());
+        let newly = quarantine && (status.state != State::Unhealthy || !status.ranges.is_empty());
         if newly {
             tracing::error!(dataset = %source.dataset, %error, "local storage quarantined");
-            if report.state != State::Unhealthy {
-                self.set(source, &mut report, State::Unhealthy);
+            if status.state != State::Unhealthy {
+                self.set(source, &mut status, State::Unhealthy);
             }
-            self.refuse(source, &mut report, Vec::new());
+            self.refuse(source, &mut status, Vec::new());
         }
         newly
     }
 
     /// Quarantines `ranges` only, or the whole source when empty.
-    fn refuse(&self, source: &Source, report: &mut Report, ranges: Vec<Range>) {
+    fn refuse(&self, source: &Source, status: &mut Status, ranges: Vec<Range>) {
         let ranges = merged(ranges);
         *source.refused.write().unwrap() = ranges.iter().map(|r| l2_span(r.0, r.1)).collect();
-        report.ranges = ranges;
+        status.ranges = ranges;
     }
 
-    fn set(&self, source: &Source, report: &mut Report, to: State) {
+    fn set(&self, source: &Source, status: &mut Status, to: State) {
         assert!(
             matches!(
-                (report.state, to),
+                (status.state, to),
                 (State::Healthy, State::Unhealthy)
                     | (State::Unhealthy, State::Rebuilding)
                     | (State::Rebuilding, State::Healthy | State::Unhealthy)
             ),
             "storage health cannot go from {:?} to {to:?}",
-            report.state
+            status.state
         );
-        self.gauge(&source.dataset, report.state).dec();
+        self.gauge(&source.dataset, status.state).dec();
         self.gauge(&source.dataset, to).inc();
-        report.state = to;
+        status.state = to;
         source
             .healthy
             .store(to == State::Healthy, Ordering::Relaxed);
@@ -388,7 +381,7 @@ impl StorageHealth {
             .rebuilding
             .store(to == State::Rebuilding, Ordering::Relaxed);
         if to == State::Healthy {
-            self.refuse(source, report, Vec::new());
+            self.refuse(source, status, Vec::new());
         }
     }
 
@@ -615,10 +608,6 @@ impl StorageEngine for Monitored {
 
     fn restore(&self, from: &dyn Snapshot) -> StorageResult<()> {
         self.call_on(Some(&KeyRange::all()), || self.inner.restore(from))
-    }
-
-    fn stats(&self) -> StorageResult<StorageStats> {
-        self.call(|| self.inner.stats())
     }
 
     fn disk_usage(&self) -> StorageResult<u64> {

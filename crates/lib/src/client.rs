@@ -153,6 +153,25 @@ impl Client {
         }
     }
 
+    /// A short-lived client without metrics registration, failure domain, or home location.
+    pub fn ephemeral(peers: Arc<Peers>, relays: Vec<String>) -> Self {
+        Self {
+            peers,
+            relays,
+            siblings: BTreeMap::new(),
+            domain: String::new(),
+            home: None,
+            tables: Mutex::default(),
+            sources: Sources::default(),
+            refreshes: Family::default(),
+        }
+    }
+
+    /// Real-traffic peer reachability tracker shared with this client's transport pool.
+    pub fn health(&self) -> &crate::health::Health {
+        self.peers.health()
+    }
+
     /// Adds sibling cells' relays, by cell, for [`Client::routes_in`].
     pub fn with_siblings(mut self, siblings: BTreeMap<String, Vec<String>>) -> Self {
         self.siblings = siblings;
@@ -510,6 +529,42 @@ impl Client {
             .await
     }
 
+    /// Invokes an actor through one of this cell's Gateways. A failed call is not resent because
+    /// the event may already have run; on transport error, refreshes the Gateway table so the
+    /// caller's next attempt skips a stale or broken Gateway.
+    pub async fn invoke_actor(
+        &self,
+        request: crate::volume::InvokeRequest,
+    ) -> Result<crate::volume::InvokeReply, Status> {
+        let mut table = self.routes(GATEWAY, None).await?;
+        if table.members.is_empty() {
+            table = self.routes(GATEWAY, Some(table.revision)).await?;
+        }
+        let addresses: Vec<String> = table.members.values().map(|m| m.address.clone()).collect();
+        let routed = self.route(&addresses);
+        let address = routed
+            .first()
+            .ok_or_else(|| Status::unavailable("no gateway in this cell"))?;
+        let member = table
+            .members
+            .values()
+            .find(|m| m.address.as_str() == address.as_str())
+            .expect("address came from table");
+        let reply = self
+            .call_member(member, |channel| async move {
+                crate::volume::actors_client::ActorsClient::new(channel)
+                    .max_decoding_message_size(crate::kv::MAX_MESSAGE_BYTES)
+                    .max_encoding_message_size(crate::kv::MAX_MESSAGE_BYTES)
+                    .invoke(request)
+                    .await
+            })
+            .await;
+        if reply.is_err() {
+            let _ = self.routes(GATEWAY, Some(table.revision)).await;
+        }
+        reply
+    }
+
     /// [`Client::call_member`] on traffic `class`, bounded by `timeout`: bulk transfers such as CDN artifacts.
     pub async fn call_member_on<T, F, Fut>(
         &self,
@@ -522,12 +577,7 @@ impl Client {
         F: FnOnce(Channel) -> Fut,
         Fut: Future<Output = Result<tonic::Response<T>, Status>>,
     {
-        let identity = tls::Identity {
-            service: member.service.clone(),
-            cell: member.cell.clone(),
-            node_id: member.node_id.clone(),
-            host: crate::transport::host_of(&member.address).into(),
-        };
+        let identity = tls::Identity::from_member(member);
         self.call(&member.address, Some(identity), class, timeout, call)
             .await
     }

@@ -3,7 +3,7 @@
 //!
 //! - **Entry.** A request enters a cell Gateway: a Worker binding from a Compute host of the cell, or (with B-51's
 //!   Worker forwarding) a public request. That Gateway reads `topology/region/{code}` (decision 15 keeps upper tiers
-//!   free of Quicksilver), computes `dc_of(id)` and `cells_of(id)` and keeps the [`Lru`] location cache (actor → DC,
+//!   free of Quicksilver), computes `dc_of(id)` and `cells_of(id)` and keeps a bounded LRU location cache (actor → DC,
 //!   cell, host), learned from answers and redirects and dropped on failure.
 //! - **Forwarding.** A request for another cell goes through the target DC's Gateways, then the region's, with the
 //!   target cell in `bedrock-cell` metadata ([`Client::through_gateways`]); they pick the cell as for reads.
@@ -19,6 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -37,69 +38,6 @@ use tonic::{Code, Status};
 pub const CACHE: usize = 100_000;
 /// Redirects one request follows before it is answered with a retryable 503.
 pub const REDIRECTS: usize = 2;
-
-/// A bounded least-recently-used map.
-pub struct Lru<K, V> {
-    capacity: usize,
-    tick: u64,
-    entries: BTreeMap<K, (V, u64)>,
-    /// Use tick → key, oldest first.
-    order: BTreeMap<u64, K>,
-}
-
-impl<K: Ord + Clone, V: Clone> Lru<K, V> {
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            tick: 0,
-            entries: BTreeMap::new(),
-            order: BTreeMap::new(),
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    fn touch(&mut self, key: &K) -> Option<&mut (V, u64)> {
-        self.tick += 1;
-        let entry = self.entries.get_mut(key)?;
-        self.order.remove(&entry.1);
-        entry.1 = self.tick;
-        self.order.insert(self.tick, key.clone());
-        Some(entry)
-    }
-
-    pub fn get(&mut self, key: &K) -> Option<V> {
-        self.touch(key).map(|(value, _)| value.clone())
-    }
-
-    pub fn insert(&mut self, key: K, value: V) {
-        if let Some(entry) = self.touch(&key) {
-            entry.0 = value;
-            return;
-        }
-        if self.entries.len() >= self.capacity
-            && let Some((_, oldest)) = self.order.pop_first()
-        {
-            self.entries.remove(&oldest);
-        }
-        if self.capacity > 0 {
-            self.order.insert(self.tick, key.clone());
-            self.entries.insert(key, (value, self.tick));
-        }
-    }
-
-    pub fn remove(&mut self, key: &K) {
-        if let Some((_, tick)) = self.entries.remove(key) {
-            self.order.remove(&tick);
-        }
-    }
-}
 
 /// One actor event's sends through a forwarding loop built for reads (`Cells::forward`, `Client::through_gateways`),
 /// which tries the next Gateway after any failure. Once a send fails in a way that may have reached a host (a timeout,
@@ -176,8 +114,8 @@ pub struct Router {
     client: Arc<Client>,
     peers: Arc<Peers>,
     home: Location,
-    /// (namespace, ID) → place.
-    cache: Mutex<Lru<(String, String), Place>>,
+    /// (namespace, ID) → place; `None` when capacity is 0.
+    cache: Mutex<Option<lru::LruCache<(String, String), Place>>>,
     redirects: Family<KindLabel, Counter>,
 }
 
@@ -219,12 +157,12 @@ impl Router {
             client,
             peers,
             home,
-            cache: Mutex::new(Lru::new(capacity)),
+            cache: Mutex::new(NonZeroUsize::new(capacity).map(lru::LruCache::new)),
             redirects,
         }
     }
 
-    fn cache(&self) -> std::sync::MutexGuard<'_, Lru<(String, String), Place>> {
+    fn cache(&self) -> std::sync::MutexGuard<'_, Option<lru::LruCache<(String, String), Place>>> {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -257,7 +195,7 @@ impl Router {
         socket: Option<Box<pb::SocketEvent>>,
     ) -> Result<Vec<u8>, Status> {
         let key = (actor.namespace.clone(), actor.id.clone());
-        let mut place = self.cache().get(&key);
+        let mut place = self.cache().as_mut().and_then(|c| c.get(&key).cloned());
         let mut redirects = 0;
         loop {
             let result = match &place {
@@ -270,7 +208,9 @@ impl Router {
             let (dc, reply) = match result {
                 Ok(answer) => answer,
                 Err(status) => {
-                    self.cache().remove(&key);
+                    if let Some(cache) = self.cache().as_mut() {
+                        cache.pop(&key);
+                    }
                     return Err(status);
                 }
             };
@@ -278,7 +218,9 @@ impl Router {
                 .holder
                 .ok_or_else(|| Status::internal("compute answered without a holder"))?;
             let seen = Place { dc, holder };
-            self.cache().insert(key.clone(), seen.clone());
+            if let Some(cache) = self.cache().as_mut() {
+                cache.put(key.clone(), seen.clone());
+            }
             if reply.code != 0 {
                 // A handler refusal is an outcome, even when its code resembles a pre-dispatch refusal.
                 let code = if socket.is_some() {

@@ -366,7 +366,7 @@ fn a_pending_alarm_change_does_not_suppress_the_committed_alarm() {
 
 #[test]
 fn alarm_scans_read_only_newly_committed_entries_and_refresh_after_flush() {
-    use bedrock_lib::storage::{Scan, Snapshot, StorageStats};
+    use bedrock_lib::storage::{Scan, Snapshot};
     use std::sync::atomic::AtomicUsize;
 
     struct Counted {
@@ -406,9 +406,6 @@ fn alarm_scans_read_only_newly_committed_entries_and_refresh_after_flush() {
         }
         fn restore(&self, from: &dyn Snapshot) -> StorageResult<()> {
             self.inner.restore(from)
-        }
-        fn stats(&self) -> StorageResult<StorageStats> {
-            self.inner.stats()
         }
         fn disk_usage(&self) -> StorageResult<u64> {
             self.inner.disk_usage()
@@ -635,7 +632,7 @@ fn a_pending_alarm_change_keeps_a_released_alarm_indexed_until_commit_or_truncat
 }
 
 #[test]
-fn released_alarm_index_repairs_missing_and_legacy_keys_across_save_and_recovery() {
+fn released_alarm_index_repairs_missing_and_stale_keys_on_recovery() {
     let at = |time: u64| {
         [
             b"alarm/".as_slice(),
@@ -652,61 +649,54 @@ fn released_alarm_index_repairs_missing_and_legacy_keys_across_save_and_recovery
             .map(|row| row.unwrap().0)
             .collect::<Vec<_>>()
     };
-    for legacy_at in [None, Some(100)] {
-        for recover in [false, true] {
-            let original = store();
-            let holder = host("a");
-            claimed(&original, &holder, 1);
-            let mut set = entry(1, 1, &[]);
-            set.alarm = Some(pb::Alarm { at_ms: Some(42) });
-            let mut later = entry(2, 1, &[]);
-            later.alarm = Some(pb::Alarm { at_ms: Some(100) });
-            let mut release = entry(3, 1, &[]);
-            release.kind = EntryKind::Release as i32;
-            append(&original, &holder, 1, 0, vec![set, later, release], 1);
-            // Older stores could omit this key or index the uncommitted tail's alarm instead.
-            let mut legacy = WriteBatch::default();
-            legacy.delete(at(42));
-            if let Some(time) = legacy_at {
-                legacy.put(at(time), Vec::new());
-            }
-            original.engine.write(legacy).unwrap();
-            let active = if recover {
-                let reopened = Store::new(original.engine.clone());
-                reopened.recover().unwrap();
-                assert_eq!(indexed(&reopened), vec![at(42)]);
-                reopened
-            } else {
-                original
-            };
-            for now in [42, 100] {
-                let due = active.due_alarms(now).unwrap();
-                assert_eq!(due.len(), 1);
-                assert_eq!((due[0].at_ms, due[0].released), (42, true));
-            }
-
-            // The committed index key is unchanged, but saving must repair its durable representation.
-            let mut later = entry(4, 1, &[]);
-            later.alarm = Some(pb::Alarm { at_ms: Some(200) });
-            assert_eq!(
-                refused(&append(&active, &holder, 1, 1, vec![later.clone()], 1)),
-                Refusal::None
-            );
-            assert_eq!(indexed(&active), vec![at(42)]);
-            append(&active, &holder, 1, 1, vec![later], 4);
-            assert!(active.due_alarms(100).unwrap().is_empty());
-            let due = active.due_alarms(200).unwrap();
-            assert_eq!(due.len(), 1);
-            assert_eq!((due[0].at_ms, due[0].released), (200, true));
-            assert_eq!(indexed(&active), vec![at(200)]);
-
-            let reopened = Store::new(active.engine.clone());
-            reopened.recover().unwrap();
-            let due = reopened.due_alarms(200).unwrap();
-            assert_eq!(due.len(), 1);
-            assert_eq!((due[0].at_ms, due[0].released), (200, true));
-            assert_eq!(indexed(&reopened), vec![at(200)]);
+    for stale_at in [None, Some(100)] {
+        let original = store();
+        let holder = host("a");
+        claimed(&original, &holder, 1);
+        let mut set = entry(1, 1, &[]);
+        set.alarm = Some(pb::Alarm { at_ms: Some(42) });
+        let mut later = entry(2, 1, &[]);
+        later.alarm = Some(pb::Alarm { at_ms: Some(100) });
+        let mut release = entry(3, 1, &[]);
+        release.kind = EntryKind::Release as i32;
+        append(&original, &holder, 1, 0, vec![set, later, release], 1);
+        // Simulate a missing or stale durable index key before startup recovery.
+        let mut corrupted = WriteBatch::default();
+        corrupted.delete(at(42));
+        if let Some(time) = stale_at {
+            corrupted.put(at(time), Vec::new());
         }
+        original.engine.write(corrupted).unwrap();
+        let active = Store::new(original.engine.clone());
+        active.recover().unwrap();
+        assert_eq!(indexed(&active), vec![at(42)]);
+        for now in [42, 100] {
+            let due = active.due_alarms(now).unwrap();
+            assert_eq!(due.len(), 1);
+            assert_eq!((due[0].at_ms, due[0].released), (42, true));
+        }
+
+        // Appending an uncommitted alarm keeps the committed index key; committing moves it.
+        let mut later = entry(4, 1, &[]);
+        later.alarm = Some(pb::Alarm { at_ms: Some(200) });
+        assert_eq!(
+            refused(&append(&active, &holder, 1, 1, vec![later.clone()], 1)),
+            Refusal::None
+        );
+        assert_eq!(indexed(&active), vec![at(42)]);
+        append(&active, &holder, 1, 1, vec![later], 4);
+        assert!(active.due_alarms(100).unwrap().is_empty());
+        let due = active.due_alarms(200).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!((due[0].at_ms, due[0].released), (200, true));
+        assert_eq!(indexed(&active), vec![at(200)]);
+
+        let reopened = Store::new(active.engine.clone());
+        reopened.recover().unwrap();
+        let due = reopened.due_alarms(200).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!((due[0].at_ms, due[0].released), (200, true));
+        assert_eq!(indexed(&reopened), vec![at(200)]);
     }
 }
 

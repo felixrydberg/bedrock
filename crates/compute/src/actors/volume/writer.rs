@@ -243,7 +243,7 @@ impl Writer {
                     version,
                     deleting: kind == Kind::Delete,
                     state: Mutex::new(state),
-                    changed: Notify::new(),
+                    changed: Arc::new(Notify::new()),
                 }))
                 .await;
             }
@@ -318,6 +318,11 @@ impl Writer {
 
     pub(crate) async fn wait_stopped(&self) {
         let _ = self.wait::<()>(|_| None).await;
+    }
+
+    /// Notified whenever committed writer state (including the alarm or fence flag) changes.
+    pub(crate) fn changed(&self) -> Arc<Notify> {
+        self.shared.changed.clone()
     }
 
     /// Waits until `ready` returns a value, failing once the writer stops serving, even when an acknowledgement that

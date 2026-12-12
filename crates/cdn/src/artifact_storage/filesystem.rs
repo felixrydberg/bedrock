@@ -9,12 +9,13 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use async_trait::async_trait;
 use bedrock_lib::storage::{ErrorContext, StorageError, StorageResult};
+use bytes::Bytes;
 
-use super::{Body, CacheStorage, Hash, body, collect};
+use super::{CacheStorage, Hash};
 
 pub struct Filesystem {
     files: PathBuf,
@@ -115,7 +116,7 @@ impl Filesystem {
         };
         // A lowered capacity applies at once.
         cache.evict(&mut held, 0)?;
-        *cache.held.lock().unwrap() = held;
+        *cache.held.lock().unwrap_or_else(PoisonError::into_inner) = held;
         Ok(cache)
     }
 
@@ -150,15 +151,14 @@ impl Filesystem {
 // large artifacts stall other tasks.
 #[async_trait]
 impl CacheStorage for Filesystem {
-    async fn put(&self, hash: &Hash, body: Body) -> StorageResult<()> {
-        let bytes = collect(body).await?;
+    async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()> {
         let size = bytes.len() as u64;
         // Too large for the whole cache: dropped, as any cache may drop an artifact.
         if size > self.capacity {
             return Ok(());
         }
         // ponytail: one lock serializes puts, evictions and deletes; per-hash locks if put throughput matters.
-        let mut held = self.held.lock().unwrap();
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         // Rewritten even when listed: a refill replaces a damaged copy that `delete` could not remove.
         held.remove(hash);
         self.evict(&mut held, size)?;
@@ -177,14 +177,14 @@ impl CacheStorage for Filesystem {
         Ok(())
     }
 
-    async fn get(&self, hash: &Hash) -> StorageResult<Option<Body>> {
+    async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>> {
         let path = self.files.join(hash.to_string());
         match fs::read(&path) {
-            Ok(bytes) => Ok(Some(body(bytes.into()))),
+            Ok(bytes) => Ok(Some(bytes.into())),
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 // Removed outside the cache: stop listing it. Rechecked under the lock, which a put holds until its
                 // file is in place and listed.
-                let mut held = self.held.lock().unwrap();
+                let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
                 match fs::metadata(&path) {
                     Err(e) if e.kind() == ErrorKind::NotFound => held.remove(hash),
                     Err(e) => return Err(failed(Some(hash), e)),
@@ -197,19 +197,24 @@ impl CacheStorage for Filesystem {
     }
 
     async fn contains(&self, hash: &Hash) -> StorageResult<bool> {
-        Ok(self.held.lock().unwrap().artifacts.contains_key(hash))
+        Ok(self
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .artifacts
+            .contains_key(hash))
     }
 
     /// The artifact stays listed until its file is gone, so a failed removal is retried.
     async fn delete(&self, hash: &Hash) -> StorageResult<()> {
-        let mut held = self.held.lock().unwrap();
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         remove(&self.files.join(hash.to_string())).map_err(|e| failed(Some(hash), e))?;
         held.remove(hash);
         Ok(())
     }
 
     fn inventory(&self) -> StorageResult<Vec<(Hash, u64)>> {
-        let held = self.held.lock().unwrap();
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(held
             .artifacts
             .iter()
@@ -218,6 +223,10 @@ impl CacheStorage for Filesystem {
     }
 
     fn usage(&self) -> StorageResult<u64> {
-        Ok(self.held.lock().unwrap().total)
+        Ok(self
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .total)
     }
 }

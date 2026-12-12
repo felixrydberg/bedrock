@@ -22,8 +22,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
+use bedrock_lib::cdn::ref_prefix;
 use bedrock_lib::datasets::capabilities::{CDN, COMPUTE, GATEWAY};
 use bedrock_lib::placement::{self, Directory};
 use bedrock_lib::reconciliation::Reconcile;
@@ -36,7 +37,6 @@ use tonic::{Code, Request, Response, Status};
 
 use crate::artifact_storage::{Artifacts, Hash};
 use crate::artifact_transfer::{DEADLINE, Transfer, hashes_of, pb};
-use crate::paths::ref_prefix;
 
 /// Whether `engine` holds a ref key of `sha256` in any namespace. Only meaningful on a holder of the artifact's range.
 pub fn retained(engine: &dyn StorageEngine, sha256: &Hash) -> StorageResult<bool> {
@@ -163,7 +163,11 @@ impl Holdings for Holding {
         let Ok(held) = self.artifacts.inventory() else {
             return Vec::new();
         };
-        let absent = self.absent.lock().unwrap().clone();
+        let absent = self
+            .absent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         spans
             .iter()
             .enumerate()
@@ -232,6 +236,37 @@ pub struct Prewarm {
     pub absent: Absent,
     /// Asks the relay session to acknowledge again with a fresh [`Holding`] report (`Session::reporter`).
     pub report: Box<dyn Fn() + Send + Sync>,
+    /// Desired artifact hashes from the current pass, shared with [`Reconcile::actual`] to update [`Self::replicas`]
+    /// without calling `artifacts.inventory()` twice per pass.
+    desired: Mutex<BTreeSet<Hash>>,
+}
+
+impl Prewarm {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        engine: Arc<dyn StorageEngine>,
+        placement: Placement,
+        me: String,
+        lane: String,
+        artifacts: Arc<Artifacts>,
+        transfer: Arc<Transfer>,
+        replicas: Gauge,
+        absent: Absent,
+        report: Box<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            engine,
+            placement,
+            me,
+            lane,
+            artifacts,
+            transfer,
+            replicas,
+            absent,
+            report,
+            desired: Mutex::default(),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -281,21 +316,32 @@ impl Reconcile for Prewarm {
         // Evidence of an artifact no longer desired, or retained by other ref keys since, is dropped.
         self.absent
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .retain(|sha256, refs| desired.get(sha256).is_some_and(|s| s.refs == *refs));
-        // Each repair reports what it changed; this one covers ranges that need none, and evidence dropped above.
-        // ponytail: one acknowledgement per pass (1 s) whether or not anything changed; report on change if that shows.
-        (self.report)();
-        // An unavailable (quarantined) cache serves nothing, so it holds no replicas; `actual` reports the failure.
-        let replicas = self.artifacts.inventory().map_or(0, |held| {
-            desired.keys().filter(|hash| held.contains(hash)).count()
-        });
-        self.replicas.set(replicas as i64);
+        *self.desired.lock().unwrap_or_else(PoisonError::into_inner) =
+            desired.keys().copied().collect();
         Ok(desired)
     }
 
     async fn actual(&self) -> Result<BTreeMap<Hash, ()>, Error> {
-        let held: BTreeSet<Hash> = self.artifacts.inventory().map_err(failed)?;
+        let held = match self.artifacts.inventory() {
+            Ok(held) => held,
+            Err(error) => {
+                // An unavailable (quarantined) cache serves nothing, so it holds no replicas.
+                self.replicas.set(0);
+                (self.report)();
+                return Err(failed(error));
+            }
+        };
+        let replicas = self
+            .desired
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|hash| held.contains(hash))
+            .count();
+        self.replicas.set(replicas as i64);
+        (self.report)();
         Ok(held.into_iter().map(|hash| (hash, ())).collect())
     }
 
@@ -315,7 +361,13 @@ impl Reconcile for Prewarm {
     async fn repair(&self, sha256: &Hash, sources: &Sources) -> Result<(), Error> {
         // Only this attempt's own answer counts: an S3 or holder error below leaves the artifact unheld. Dropped
         // evidence is reported before any of that can fail or be cancelled.
-        if self.absent.lock().unwrap().remove(sha256).is_some() {
+        if self
+            .absent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(sha256)
+            .is_some()
+        {
             (self.report)();
         }
         // Held-only asks never read S3 nor wait on another fetch, so asking holders behind this one cannot loop. They
@@ -366,7 +418,7 @@ impl Reconcile for Prewarm {
                 if down.is_empty() && !timed_out && !sources.unresolved {
                     self.absent
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(PoisonError::into_inner)
                         .insert(*sha256, sources.refs.clone());
                     (self.report)();
                 }

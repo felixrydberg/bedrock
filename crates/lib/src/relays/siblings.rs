@@ -134,7 +134,8 @@ impl Hub {
     }
 
     /// [`Hub::derived`] for what this relay's subscribers want right now.
-    pub(super) fn sibling_interests(&self) -> (Vec<pb::Follow>, Vec<pb::Follow>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sibling_interests(&self) -> (Vec<pb::Follow>, Vec<pb::Follow>) {
         let (namespaces, datasets) = self.own();
         self.derived(&namespaces, &datasets)
     }

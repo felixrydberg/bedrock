@@ -19,7 +19,7 @@
 //! 6. kills `bedrock-cdn` on a machine: that machine's `bedrock-quicksilver` and `bedrock-kv` stay up and ready;
 //! 7. kills `bedrock-quicksilver` and `bedrock-kv` on a machine: that machine's `bedrock-cdn` stays ready and serves.
 //!
-//! Every scenario reads the nodes' `/metrics` too, the inputs of `deploy/dashboards/cdn.json`. Not deterministic, as the
+//! Every scenario reads the nodes' `/metrics` too. Not deterministic, as the
 //! other real-binary runs: a failure names its seed and keeps its logs.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
@@ -1025,7 +1025,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     }
     run.record("killed quicksilver-us-2 and kv-us-2; cdn-us-2 stayed ready and served".into());
 
-    // The dashboards' inputs moved: tier hits, S3 reads, peer transfers and served bytes.
+    // Key CDN metrics moved: tier hits, S3 reads, peer transfers and served bytes.
     for (name, labels) in [
         (
             "bedrock_fallback_tier_reads_total",

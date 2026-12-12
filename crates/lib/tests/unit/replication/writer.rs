@@ -948,9 +948,6 @@ impl StorageEngine for FailingLog {
     fn restore(&self, from: &dyn crate::storage::Snapshot) -> StorageResult<()> {
         self.inner.restore(from)
     }
-    fn stats(&self) -> StorageResult<crate::storage::StorageStats> {
-        self.inner.stats()
-    }
     fn disk_usage(&self) -> StorageResult<u64> {
         self.inner.disk_usage()
     }

@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
+use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
-use axum::{Json, Router};
 use base64::Engine;
 use bedrock_lib::client::Client;
 use bedrock_lib::health::protection::{self, Coalescer, Limiter};
@@ -115,7 +115,7 @@ impl Values {
     ) -> Result<pb::GetReply, Status> {
         if let Some((bytes, revision)) = self.cache.get(&record.id, key, minimum) {
             let value = decode(&bytes)?;
-            if !value.expired(namespaces::wall_ms() / 1000) {
+            if !value.expired(bedrock_lib::wall_ms() / 1000) {
                 return Ok(pb::GetReply {
                     revision,
                     value: Some(bytes),
@@ -134,7 +134,7 @@ impl Values {
             .await
             .1?;
         if let Some(bytes) = &reply.value
-            && decode(bytes)?.expired(namespaces::wall_ms() / 1000)
+            && decode(bytes)?.expired(bedrock_lib::wall_ms() / 1000)
         {
             reply.value = None;
         }
@@ -170,11 +170,12 @@ impl Values {
         }
         let value = item
             .value
-            .filter(|value| !value.expired(namespaces::wall_ms() / 1000));
+            .filter(|value| !value.expired(bedrock_lib::wall_ms() / 1000));
+        let expiration = value.as_ref().map_or(0, |v| v.expiration);
         let value = value.map(|value| value.encode_to_vec());
         if let Some(bytes) = &value {
             self.cache
-                .fill_at(&record.id, key, bytes, reply.revision, started);
+                .fill_at(&record.id, key, bytes, expiration, reply.revision, started);
         }
         Ok(pb::GetReply {
             revision: reply.revision,
@@ -239,7 +240,7 @@ impl Values {
             match result {
                 Ok(reply) if reply.revision >= minimum => {
                     if let Some(bytes) = &reply.value
-                        && decode(bytes)?.expired(namespaces::wall_ms() / 1000)
+                        && decode(bytes)?.expired(bedrock_lib::wall_ms() / 1000)
                     {
                         return Ok(pb::GetReply {
                             value: None,
@@ -378,13 +379,7 @@ async fn get_metadata(
             .map(decode)
             .transpose()?
             .ok_or_else(|| Status::not_found("key not found"))?;
-        stored
-            .metadata
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|_| Status::data_loss("stored metadata is not JSON"))
-            .map(|v| v.unwrap_or(Value::Null))
+        metadata(&stored.metadata)
     }
     .await;
     response(result)
@@ -400,11 +395,11 @@ async fn put_value(
     State(values): State<Arc<Values>>,
     Path((tenant, id, key)): Path<(String, String, String)>,
     Query(expiry): Query<Expiry>,
-    headers: HeaderMap,
-    body: Bytes,
+    request: Request<Body>,
 ) -> Response {
     let result = async {
-        let (value, metadata) = value_and_metadata(&headers, body).await?;
+        let headers = request.headers().clone();
+        let (value, metadata) = value_and_metadata(request).await?;
         let mut value = stored(
             value,
             metadata,
@@ -633,7 +628,7 @@ async fn bulk_get(
                 String::from_utf8(item.key).map_err(|_| Status::data_loss("key is not UTF-8"))?;
             let value = item
                 .value
-                .filter(|v| !v.expired(namespaces::wall_ms() / 1000));
+                .filter(|v| !v.expired(bedrock_lib::wall_ms() / 1000));
             let entry = match value {
                 None => Value::Null,
                 Some(value) => {
@@ -690,10 +685,7 @@ async fn list(
         Ok((Value::Array(keys), info))
     }.await;
     match result {
-        Ok((keys, info)) => {
-            Json(json!({"success":true,"errors":[],"messages":[],"result":keys,"result_info":info}))
-                .into_response()
-        }
+        Ok((keys, info)) => namespaces::ok_envelope(keys, Some(info)),
         Err(e) => error_response(e),
     }
 }
@@ -766,7 +758,7 @@ fn valid_key(key: &str) -> Result<Vec<u8>, Status> {
     Ok(key.as_bytes().to_vec())
 }
 fn expiration(at: Option<u64>, ttl: Option<u64>) -> Result<u64, Status> {
-    let now = namespaces::wall_ms() / 1000;
+    let now = bedrock_lib::wall_ms() / 1000;
     let at = match (at, ttl) {
         (None, None) => return Ok(0),
         (Some(at), None) => at,
@@ -807,30 +799,22 @@ fn stored(value: Vec<u8>, metadata: Option<String>, expiration: u64) -> Result<S
     })
 }
 
-async fn value_and_metadata(
-    headers: &HeaderMap,
-    body: Bytes,
-) -> Result<(Vec<u8>, Option<String>), Status> {
-    if !headers
+async fn value_and_metadata(request: Request<Body>) -> Result<(Vec<u8>, Option<String>), Status> {
+    let is_multipart = request
+        .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| {
             v.split(';')
                 .next()
                 .is_some_and(|media| media.trim().eq_ignore_ascii_case("multipart/form-data"))
-        })
-    {
+        });
+    if !is_multipart {
+        let body = Bytes::from_request(request, &())
+            .await
+            .map_err(|e| Status::invalid_argument(e.body_text()))?;
         return Ok((body.to_vec(), None));
     }
-    let mut request = Request::builder();
-    request = request.header(
-        header::CONTENT_TYPE,
-        headers.get(header::CONTENT_TYPE).expect("checked above"),
-    );
-    let mut request = request
-        .body(Body::from(body))
-        .map_err(|e| Status::invalid_argument(e.to_string()))?;
-    DefaultBodyLimit::max(kv::MAX_REQUEST).apply(&mut request);
     let mut form = Multipart::from_request(request, &())
         .await
         .map_err(|e| Status::invalid_argument(e.body_text()))?;
@@ -867,9 +851,7 @@ async fn value_and_metadata(
 
 fn response(result: Result<Value, Status>) -> Response {
     match result {
-        Ok(value) => {
-            Json(json!({"success":true,"errors":[],"messages":[],"result":value})).into_response()
-        }
+        Ok(value) => namespaces::ok_envelope(value, None),
         Err(error) => error_response(error),
     }
 }
@@ -884,7 +866,7 @@ fn error_response(error: Status) -> Response {
         tonic::Code::DataLoss | tonic::Code::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
-    (status,Json(json!({"success":false,"errors":[{"code":10000,"message":error.message()}],"messages":[],"result":null}))).into_response()
+    namespaces::err_envelope(status, error.message())
 }
 
 #[cfg(test)]
