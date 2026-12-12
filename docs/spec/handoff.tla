@@ -23,6 +23,11 @@ EXTENDS Naturals, FiniteSets, Sequences, TLC
 \* S3 proved absent has no bytes anywhere, so it is left out and counts as held, user decision 2026-12-04). Its
 \* relay counts it ready only once the streams are done and the node's report says it holds those bytes,
 \* so a leaving owner goes only once another owner holds the artifacts. The node keeps its bytes on disk.
+\* Idle eviction (#92 / B-44): an artifact no owner has read within the idle window is not in use, and like one S3
+\* proved absent it is left out of bytes, so its holders may evict it and a new owner need not fetch it. Becoming in
+\* use again (a read, or a new ref key) makes it wanted like a newly retained one, which the CDN prewarms outside
+\* this model. Evict stands for evicting what is not in use, which leaves bytes as it is; bug "evict-in-use" also
+\* evicts an artifact still in use.
 \* Bug names a deliberate bug for the check that must catch it (scripts/tlc.sh); "none" is the protocol.
 CONSTANTS Nodes, Points, Carriers, MaxRev, Faulty, Capped, MaxCuts, MaxFlips, Reported, Bytes, Bug
 VARIABLES pub, sick, bad, conn, quorum, starts, own, gen, rev, told, chan, follow, copy, view, rep, sent, known,
@@ -235,6 +240,12 @@ Fetch(n, h) == /\ Bytes /\ conn[n] /\ follow[n][h] /\ copy[n][h] /\ ~bytes[n][h]
                /\ bytes' = [bytes EXCEPT ![n][h] = TRUE]
                /\ UNCHANGED <<pub, sick, bad, conn, quorum, starts, own, gen, rev, told, chan, follow, copy, view, rep, sent,
                               known, held, cuts, flips>>
+\* With Bytes, a holder evicts artifacts no owner has used within the idle window: bytes is unchanged, so only the bug
+\* that evicts one in use is a step.
+Evict(n, h) == /\ Bytes /\ Bug = "evict-in-use" /\ bytes[n][h]
+               /\ bytes' = [bytes EXCEPT ![n][h] = FALSE]
+               /\ UNCHANGED <<pub, sick, bad, conn, quorum, starts, own, gen, rev, told, chan, follow, copy, view, rep, sent,
+                              known, held, cuts, flips>>
 \* The node reports the generation it holds a copy for, on the stream that carries its
 \* acknowledgements. Bug "early-report" reports the one it is still copying.
 Report(n, h) == LET r == IF Bytes THEN BytesReport(n, h, follow, copy, bytes)
@@ -250,7 +261,7 @@ Next == \/ Partition
                             \/ \E D \in SUBSET Points : Sicken(n, D) \/ Narrow(n, D)
         \/ \E p \in Points, o \in [Nodes -> {"none", "populating"} \cup Holds] : Write(p, o)
         \/ \E n \in Nodes, h \in Points : Push(n, h) \/ BadRevoke(n, h) \/ Receive(n, h) \/ Copy(n, h)
-                                         \/ Report(n, h) \/ Heal(n, h) \/ Fetch(n, h)
+                                         \/ Report(n, h) \/ Heal(n, h) \/ Fetch(n, h) \/ Evict(n, h)
 Spec == Init /\ [][Next]_vars
 \* Bounds the directory revisions, pushed frames, disconnects and quorum changes TLC explores.
 Bound == /\ rev <= MaxRev /\ cuts <= MaxCuts /\ flips <= MaxFlips

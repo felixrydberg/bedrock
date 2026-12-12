@@ -155,8 +155,8 @@ struct Progress {
     fresh: super::fresh::Proofs,
 }
 
-/// Whether a session's proven namespaces are current, evaluated when asked (#140 / B-57b).
-#[derive(Clone)]
+/// Whether a session's proven namespaces are current, evaluated when asked (#140 / B-57b). The default proves nothing.
+#[derive(Clone, Default)]
 pub struct Proven(Arc<Mutex<Progress>>);
 
 impl Proven {
@@ -169,6 +169,28 @@ impl Proven {
             .get(&(dataset.to_owned(), namespace.to_owned(), None))
             .filter(|(_, _, validated)| *validated)
             .map(|(applied, _, _)| *applied);
+        state.fresh.fresh(
+            &(dataset.to_owned(), namespace.to_owned()),
+            applied,
+            crate::monotonic_now(),
+        )
+    }
+
+    /// [`Proven::fresh`] for a ranged follower (#92 / B-44): its validated range stream covering `point` has applied the
+    /// writer's head of the namespace as of less than [`super::fresh::BOUND`] ago. A range's stream advances past writes
+    /// outside it, so its applied revision is comparable with the namespace's head.
+    pub fn fresh_at(&self, dataset: &str, namespace: &str, point: u64) -> bool {
+        let state = self.0.lock().unwrap();
+        let applied = state
+            .scopes
+            .iter()
+            .find(|((d, n, range), (_, _, validated))| {
+                *validated
+                    && d == dataset
+                    && n == namespace
+                    && range.is_some_and(|(start, end)| start <= point && (end == 0 || point < end))
+            })
+            .map(|(_, (applied, _, _))| *applied);
         state.fresh.fresh(
             &(dataset.to_owned(), namespace.to_owned()),
             applied,

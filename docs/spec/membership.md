@@ -230,18 +230,24 @@ holder is removed from membership (killed past the grace period), its entry may 
 new owners repair from S3, and the checks promise no L2 holder through such a failure. The model's restart guarantee
 applies only to bytes that persist on disk (#84 / B-36). Artifacts larger than Foyer's 16 MiB block remain memory-only
 and are lost when their holder restarts; the model does not guarantee a holder for those bytes after restart.
-The model has no cache capacity either. Foyer evicts on its own under memory or disk pressure, independent of B-44's
-coordinated eviction, and a `ready` holder that loses an artifact so is not modeled: `BytesHeld` promises no L2 holder
+The model has no cache capacity either. Foyer evicts on its own under memory or disk pressure, independent of #92 /
+B-44's eviction, and a `ready` holder that loses an artifact so is not modeled: `BytesHeld` promises no L2 holder
 after such a loss, and the artifact is fetched again from another holder or S3.
+Idle eviction (#92 / B-44) is left out the same way as absence: an artifact no owner of its range used within the idle
+window is not in use, its holders evict it, a new owner does not fetch it, and it is owed nowhere. Under storage
+pressure a holder treats its least recently used artifacts as idle on its own. `Evict` stands for evicting what is not
+in use, which leaves `bytes` unchanged; becoming in use again is like a newly retained artifact, which the CDN
+prewarms outside the model. S3 garbage collection is `cdn_gc.tla` (see below).
 
 | `Bug` | Breaks | What it does |
 | --- | --- | --- |
 | `streams-only` | `BytesHeld` | Readiness checks only the streams, as before #91 / B-43 |
 | `vacuous` | `BytesHeld` | The node reports a range whose copy is incomplete, which names nothing missing, as held |
+| `evict-in-use` | `BytesHeld` | A holder evicts an artifact still in use (#92 / B-44) |
 
 `handoff-cdn` (two nodes, both carriers, one point, `MaxRev = 4`, one cut, no flips) generated 8,153,348 and
-found 682,071 distinct states, depth 35, no violation (32 s, 4 workers, 4 GB heap, 2026-12-04). Both bugs break
-`BytesHeld`. The other `handoff` configs set `Bytes = FALSE`, which disables `Fetch` and the bytes report and leaves
+found 682,071 distinct states, depth 35, no violation (32 s, 4 workers, 4 GB heap, 2026-12-04; the same with `Evict`,
+43 s, 2026-12-09). All three bugs break `BytesHeld`. The other `handoff` configs set `Bytes = FALSE`, which disables `Fetch` and the bytes report and leaves
 their behaviour unchanged.
 
 ## Drain records

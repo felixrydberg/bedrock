@@ -87,6 +87,7 @@ async fn peer_fetch(addr: String, hash: Hash) -> Bytes {
     let request = pb::FetchRequest {
         hash: Bytes::copy_from_slice(&hash.0),
         held_only: false,
+        read: false,
     };
     let mut stream = ArtifactTransferClient::new(channel)
         .fetch(request)
@@ -141,6 +142,10 @@ impl ArtifactTransfer for Counting {
 
     async fn held(&self, _: Request<pb::Hashes>) -> Result<Response<pb::Hashes>, Status> {
         Err(Status::unimplemented("held"))
+    }
+
+    async fn used(&self, _: Request<pb::Hashes>) -> Result<Response<pb::Ages>, Status> {
+        Err(Status::unimplemented("used"))
     }
 }
 
@@ -295,6 +300,10 @@ impl ArtifactTransfer for Truncating {
 
     async fn held(&self, _: Request<pb::Hashes>) -> Result<Response<pb::Hashes>, Status> {
         Err(Status::unimplemented("held"))
+    }
+
+    async fn used(&self, _: Request<pb::Hashes>) -> Result<Response<pb::Ages>, Status> {
+        Err(Status::unimplemented("used"))
     }
 }
 
@@ -570,6 +579,7 @@ async fn a_held_only_miss_is_not_found_and_a_failed_cache_unavailable() {
         let request = Request::new(pb::FetchRequest {
             hash: Bytes::copy_from_slice(&hash.0),
             held_only: true,
+            read: false,
         });
         let code = transfer.fetch(request).await.err().unwrap().code();
         let expected = if matches!(read, Read::Miss) {

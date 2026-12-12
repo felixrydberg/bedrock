@@ -207,6 +207,7 @@ impl Side {
             let request = FetchRequest {
                 hash: Bytes::copy_from_slice(&sha256.0),
                 held_only: true,
+                read: false,
             };
             let fetch = async {
                 let mut stream = ArtifactTransferClient::new(channel)
@@ -502,7 +503,8 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         max_attempts: 3,
         attempt_timeout_ms: 30_000,
     };
-    let origin: Arc<dyn Origin> = Arc::new(S3(bedrock_lib::s3::object_store(&s3).unwrap()));
+    let origin: Arc<dyn Origin> =
+        Arc::new(S3::new(bedrock_lib::s3::object_store(&s3).unwrap(), None));
     let publisher = Publisher {
         origin: origin.clone(),
         bulks: Arc::new(WriteApi {

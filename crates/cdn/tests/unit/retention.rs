@@ -240,6 +240,7 @@ async fn repair_reports_dropped_absence_before_fetching() {
             engine: engine.clone(),
             artifacts: artifacts.clone(),
             absent: absent.clone(),
+            idle: Absent::default(),
         };
         let spans = [Span { start: 0, end: 0 }];
         assert_eq!(holding.held("cdn", &spans, &[1]), [(spans[0], 1)]);
@@ -259,6 +260,10 @@ async fn repair_reports_dropped_absence_before_fetching() {
             )),
             replicas: Gauge::default(),
             absent,
+            idle: Absent::default(),
+            window: Duration::from_secs(3600),
+            capacity: 0,
+            state: Default::default(),
             report: Box::new(move || {
                 reported
                     .lock()
@@ -273,7 +278,7 @@ async fn repair_reports_dropped_absence_before_fetching() {
             refs,
         };
         // Poll once, including a fetch that never completes, then drop it to cancel the repair.
-        let mut repair = Box::pin(prewarm.repair(&hash, &sources));
+        let mut repair = Box::pin(prewarm.fetch(&hash, &sources));
         let result = std::future::poll_fn(|cx| Poll::Ready(repair.as_mut().poll(cx))).await;
         match fetch {
             Fetch::Failed => assert!(matches!(result, Poll::Ready(Err(Error::Failed(_))))),
@@ -320,6 +325,7 @@ async fn a_range_is_held_once_its_retained_artifacts_are_cached_or_absent() {
         engine: engine.clone(),
         artifacts: artifacts.clone(),
         absent: Absent::default(),
+        idle: Absent::default(),
     };
     let at = placement::content(&cached.0);
     let (own, high) = (
@@ -370,9 +376,162 @@ async fn a_range_is_held_once_its_retained_artifacts_are_cached_or_absent() {
         .unwrap()
         .insert(missing, BTreeSet::from([physical("d1"), physical("d2")]));
     assert_eq!(held(&[own, high]), [(own, 7), (high, 8)]);
+    // An idle artifact holds its range back no more than an absent one, for the same ref keys (#92 / B-44).
+    let evidence = std::mem::take(&mut *holding.absent.lock().unwrap());
+    assert_eq!(held(&[own, high]), [(own, 7)]);
+    *holding.idle.lock().unwrap() = evidence;
+    assert_eq!(
+        held(&[own, high]),
+        [(own, 7), (high, 8)],
+        "idle counts as held"
+    );
     assert_eq!(
         holding.held("cdn", &[Span { start: 1, end: 2 }], &[]),
         [(Span { start: 1, end: 2 }, 0)],
         "a range retaining nothing is held"
     );
+}
+
+/// #92 / B-44: what is cached and not desired is evicted, after every fetch; under storage pressure the least recently
+/// used in-use artifacts go first, those without a recorded use before any, down to the low water mark.
+#[tokio::test]
+async fn eviction_takes_the_undesired_and_under_pressure_the_least_recently_used() {
+    use crate::artifact_storage::Memory;
+    use crate::artifact_transfer::Metrics;
+    use bedrock_lib::admin::Admin;
+    use bedrock_lib::health::{protection, storage::StorageHealth};
+    use bedrock_lib::transport::Peers;
+
+    let admin = Admin::new();
+    let cache = Arc::new(Memory::default());
+    let artifacts = Arc::new(Artifacts::new(
+        Arc::new(Memory::default()),
+        cache.clone(),
+        StorageHealth::new(&admin),
+    ));
+    let transfer = Arc::new(Transfer::new(
+        artifacts.clone(),
+        Arc::new(Peers::new(&admin)),
+        &protection::Metrics::new(&admin),
+        &Metrics::new(&admin),
+    ));
+    let hashes: Vec<Hash> = (0..4u8)
+        .map(|i| {
+            let bytes = bytes::Bytes::from(vec![i; 100]);
+            let hash = Hash::of(&bytes);
+            cache.0.lock().unwrap().insert(hash, bytes);
+            hash
+        })
+        .collect();
+    // The first has no recorded use; the rest were used 30, 20 and 10 s ago.
+    for (hash, ago) in hashes[1..].iter().zip([30, 20, 10]) {
+        transfer.usage.used_ago(hash, Duration::from_secs(ago));
+    }
+    let prewarm = |capacity| Prewarm {
+        engine: Arc::new(MemoryEngine::new("cdn")),
+        placement: Box::new(|| unreachable!()),
+        me: "a".into(),
+        lane: "cell/warm".into(),
+        artifacts: artifacts.clone(),
+        transfer: transfer.clone(),
+        replicas: Gauge::default(),
+        absent: Absent::default(),
+        idle: Absent::default(),
+        window: Duration::from_secs(3600),
+        capacity,
+        report: Box::new(|| ()),
+        state: Default::default(),
+    };
+    let all = || hashes.iter().copied();
+    assert_eq!(
+        prewarm(0).pressed(all()),
+        BTreeSet::new(),
+        "no capacity, no pressure"
+    );
+    assert_eq!(
+        prewarm(445).pressed(all()),
+        BTreeSet::new(),
+        "under the high water mark"
+    );
+    assert_eq!(prewarm(400).pressed(all()), BTreeSet::from([hashes[0]]));
+    assert_eq!(
+        prewarm(300).pressed(all()),
+        BTreeSet::from([hashes[0], hashes[1]])
+    );
+    let plan = prewarm(0);
+    assert!(matches!(
+        plan.plan(&hashes[0], None, Some(&())),
+        Some((1, Action::Evict))
+    ));
+    assert!(plan.plan(&hashes[0], None, None).is_none());
+}
+
+/// #92 / B-44: an artifact evicted under storage pressure stays undesired on later passes, so it is not fetched straight
+/// back, until a read after the eviction makes it in use again.
+#[tokio::test]
+async fn a_pressure_eviction_holds_until_the_next_use() {
+    use crate::artifact_storage::Memory;
+    use crate::artifact_transfer::Metrics;
+    use bedrock_lib::admin::Admin;
+    use bedrock_lib::health::{protection, storage::StorageHealth};
+    use bedrock_lib::placement::Owner;
+    use bedrock_lib::transport::Peers;
+
+    let admin = Admin::new();
+    let engine = Arc::new(MemoryEngine::new("cdn"));
+    let cache = Arc::new(Memory::default());
+    let artifacts = Arc::new(Artifacts::new(
+        Arc::new(Memory::default()),
+        cache.clone(),
+        StorageHealth::new(&admin),
+    ));
+    let transfer = Arc::new(Transfer::new(
+        artifacts.clone(),
+        Arc::new(Peers::new(&admin)),
+        &protection::Metrics::new(&admin),
+        &Metrics::new(&admin),
+    ));
+    for i in 0..4u8 {
+        let bytes = bytes::Bytes::from(vec![i; 100]);
+        let hash = Hash::of(&bytes);
+        cache.0.lock().unwrap().insert(hash, bytes);
+        apply(
+            &engine,
+            "deployments",
+            &ref_key(&hash, "d1").unwrap(),
+            Some(b"".as_slice()),
+        );
+    }
+    let prewarm = Prewarm {
+        engine,
+        placement: Box::new(|| {
+            let owner = Owner {
+                node: "a".into(),
+                state: State::Ready,
+            };
+            Ok((BTreeMap::new(), Directory::from([(0, vec![owner])])))
+        }),
+        me: "a".into(),
+        lane: "cell/warm".into(),
+        artifacts,
+        transfer: transfer.clone(),
+        replicas: Gauge::default(),
+        absent: Absent::default(),
+        idle: Absent::default(),
+        window: Duration::from_secs(3600),
+        // 400 bytes cached: high water 270, low water 240, so two go.
+        capacity: 300,
+        report: Box::new(|| ()),
+        state: Default::default(),
+    };
+    let first: BTreeSet<Hash> = prewarm.desired().await.unwrap().into_keys().collect();
+    assert_eq!(first.len(), 2, "pressure evicts down to the low water mark");
+    let second: BTreeSet<Hash> = prewarm.desired().await.unwrap().into_keys().collect();
+    assert_eq!(first, second, "a pressure eviction is not fetched back");
+    let evicted = *prewarm.idle.lock().unwrap().keys().next().unwrap();
+    assert!(!second.contains(&evicted));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    transfer.usage.used(&evicted);
+    let third = prewarm.desired().await.unwrap();
+    assert!(third.contains_key(&evicted), "a read makes it in use again");
 }

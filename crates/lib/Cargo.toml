@@ -36,6 +36,8 @@ subtle.workspace = true
 tonic-prost.workspace = true
 slatedb.workspace = true
 object_store.workspace = true
+# #92 / B-44: S3 version deletes, which object_store signs but does not send; already in the tree through object_store.
+reqwest = { version = "0.13", default-features = false }
 percent-encoding = "2"
 # SlateDB checkpoint IDs (#75 / B-09b); already in the tree through slatedb.
 uuid = "1"

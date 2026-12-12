@@ -12,6 +12,9 @@ service ArtifactTransfer {
   rpc Fetch(FetchRequest) returns (stream Chunk);
   // Which of `hashes` the node holds verified (listed and matching its SHA-256): an owner's share of a readiness check (#93 / B-45).
   rpc Held(Hashes) returns (Hashes);
+  // How long ago the node last used each of `hashes`, in the same order (#92 / B-44): served to a caller, or newly
+  // retained while the node held its range. A holder asks its range's other owners before it evicts an idle artifact.
+  rpc Used(Hashes) returns (Ages);
 }
 
 // Retrieval for the CDN's callers, e.g. Gateways and compute hosts (#83 / B-35, `bedrock_lib::cdn::get_artifact`).
@@ -33,9 +36,17 @@ service Readiness {
 message FetchRequest {
   bytes hash = 1;
   bool held_only = 2;
+  // A caller's read, which keeps the artifact in use on the serving holder (#92 / B-44); repairs and prewarming leave it
+  // unset.
+  bool read = 3;
 }
 message RetrieveRequest { bytes hash = 1; }
 message Chunk { bytes data = 1; }
 // 32-byte SHA-256s.
 message Hashes { repeated bytes hashes = 1; }
 message ReadyReply { bool ready = 1; }
+// Milliseconds since each artifact was last used; absent from `known` when the node has no record of it.
+message Ages {
+  repeated uint64 millis = 1;
+  repeated bool known = 2;
+}

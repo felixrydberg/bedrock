@@ -55,14 +55,17 @@ Reuse the shared L2 range placement (`kv.md` §9–10, `feature-drafts.md` §4 d
   one range; that range's two owners in the relay-published placement directory hold the artifact, and relays deliver its
   ref keys only to them. Path rows are placed by their own key.
 - L2 owners keep path rows and ref keys on disk and never evict them.
-- Maintain two verified replicas per retained artifact while it is in use. Artifacts not read within a configurable idle
-  window are evicted from L2 and fetched from S3 again on the next miss.
+- Maintain two verified replicas per retained artifact while it is in use. Artifacts no owner of their range used (served
+  or newly retained) within a configurable idle window are evicted from L2 and fetched from S3 again on the next miss; a
+  holder asks the other holders before it evicts, so both agree. Under storage pressure the least recently used go first.
+  Released artifacts, and those of ranges a node no longer owns, are evicted by each holder from its own copy (#92 / B-44).
 - Health reaches the relays' range assignment, so unhealthy nodes get no new ranges.
 - Track local artifact availability independently of range ownership.
 - Implement CDN-specific replica repair and range migration on top of the relay-driven handoff. A repair asks the
   range's other holders for their verified copies before S3, and a new owner counts as ready only once each artifact the
-  range retains is cached or S3 has proved it absent, so a handoff never drops the last holder of an artifact S3 still
-  has (#91 / B-43, [membership.md](../spec/membership.md)).
+  range retains is cached, proved absent from S3, or idle (#92 / B-44) with the ref keys it had when found so. A handoff
+  therefore never drops the last holder of an artifact S3 still has and that is in use; an idle one may have no holder,
+  and its next read comes from S3 (#91 / B-43, [membership.md](../spec/membership.md)).
 - Allow L1 to cache path rows and artifact bytes (by sha256) in memory independently, with automatic eviction.
 
 ### Declarative Retention
@@ -80,6 +83,12 @@ Reuse KV's replication and sequencing system (§8).
   callers removed their references to the deployment.
 - Reconcile desired replica counts against local inventories.
 - Recover rows and ref keys through range bootstrap; there is no derived state.
+- Garbage-collect S3 from one designated cell (#92 / B-44, `docs/spec/cdn_gc.tla`). The bucket is versioned and every
+  upload makes a version. When an artifact's last ref key leaves, the first ready owner of its range records the version
+  current then, and after the grace deletes that version alone, while its copy is proven fresh and names no ref key.
+  Uploads nothing retained are swept after a much longer orphan grace. The collector keeps the artifacts it saw retained
+  and its pending releases in a local store, so a restart, or a release while it was down, still collects within the
+  grace of its restart.
 - Avoid globally tracking individual artifact locations.
 
 ### Deployment Integration

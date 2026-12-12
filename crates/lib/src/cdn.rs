@@ -71,12 +71,42 @@ impl fmt::Display for Hash {
 
 /// Where artifacts live for good: S3, or a model of it in simulation. It returns what it holds; readers check that the
 /// bytes match their name.
+///
+/// The bucket is versioned (#92 / B-44): every [`Origin::put`] makes a new version, even of an artifact that exists, and
+/// garbage collection deletes only the version it found released ([`Origin::delete_version`]), so a publish racing it
+/// keeps its own. Origins without versions answer the GC methods with `Unsupported`, and nothing is collected.
 #[async_trait]
 pub trait Origin: Send + Sync {
-    /// Stores `bytes` under `hash`; storing an artifact that exists succeeds.
+    /// Stores `bytes` under `hash` as a new version.
     async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()>;
     /// The bytes stored under `hash`, or `Ok(None)`.
     async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>>;
+    /// The current version of `hash`, or `Ok(None)` when there is none.
+    async fn head(&self, hash: &Hash) -> StorageResult<Option<Version>> {
+        Err(unsupported(hash, "this origin has no versions"))
+    }
+    /// Deletes version `id` of `hash` alone; a newer version stays current. Deleting an absent version succeeds.
+    async fn delete_version(&self, hash: &Hash, id: &str) -> StorageResult<()> {
+        let _ = id;
+        Err(unsupported(hash, "this origin has no versions"))
+    }
+    /// Every artifact stored, in no particular order.
+    async fn list(&self) -> StorageResult<Vec<Hash>> {
+        Err(unsupported(&Hash([0; 32]), "this origin cannot list"))
+    }
+}
+
+/// One version of an artifact in its origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Version {
+    /// The bucket's version ID; `None` when the bucket is not versioned, which garbage collection refuses.
+    pub id: Option<String>,
+    /// How long ago it was stored.
+    pub age: Duration,
+}
+
+fn unsupported(hash: &Hash, detail: &str) -> crate::storage::StorageError {
+    crate::storage::StorageError::Unsupported(error_context("origin", hash, detail))
 }
 
 /// An artifact's object name in S3.
@@ -102,37 +132,118 @@ pub use s3::S3;
 #[cfg(not(madsim))]
 mod s3 {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use axum::body::Bytes;
-    use object_store::{ObjectStore, PutMode};
+    use object_store::signer::{Method, SignedUrlOptions, Signer};
+    use object_store::{ObjectStore, ObjectStoreExt, PutMode};
+    use tokio_stream::StreamExt;
 
-    use super::{Hash, Origin, error_context, object_path};
+    use super::{Hash, Origin, Version, error_context, object_path};
     use crate::s3::{get_checked, put_checked};
     use crate::storage::{StorageError, StorageResult};
 
-    /// Artifacts in S3 under `artifacts/{sha256}`.
-    pub struct S3(pub Arc<dyn ObjectStore>);
+    /// How long a signed version delete stays valid.
+    const SIGNED: Duration = Duration::from_secs(60);
+
+    /// Artifacts in S3 under `artifacts/{sha256}`. Without a signer, versions cannot be deleted.
+    pub struct S3 {
+        pub store: Arc<dyn ObjectStore>,
+        pub signer: Option<Arc<dyn Signer>>,
+        http: reqwest::Client,
+    }
+
+    impl S3 {
+        pub fn new(store: Arc<dyn ObjectStore>, signer: Option<Arc<dyn Signer>>) -> Self {
+            S3 {
+                store,
+                signer,
+                http: reqwest::Client::new(),
+            }
+        }
+    }
+
+    // Backend errors can carry configured URLs, so only the classification is kept.
+    fn unavailable(hash: &Hash, detail: &str) -> StorageError {
+        StorageError::Unavailable(error_context("object_store", hash, detail))
+    }
 
     #[async_trait]
     impl Origin for S3 {
         async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()> {
+            // Overwrite, so each publish makes a version a concurrent GC never deletes (#92 / B-44).
             let path = object_path(hash).into();
-            match put_checked(&*self.0, &path, bytes.into(), PutMode::Create).await {
-                Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
-                // Backend errors can carry configured URLs, so only the classification is kept.
-                Err(_) => Err(StorageError::Unavailable(error_context(
-                    "object_store",
-                    hash,
-                    "artifact upload failed",
-                ))),
-            }
+            put_checked(&*self.store, &path, bytes.into(), PutMode::Overwrite)
+                .await
+                .map(|_| ())
+                .map_err(|_| unavailable(hash, "artifact upload failed"))
         }
 
         async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>> {
             // `get_checked` matches the body to its metadata.
-            let bytes = get_checked(&*self.0, &object_path(hash).into()).await?;
+            let bytes = get_checked(&*self.store, &object_path(hash).into()).await?;
             Ok(bytes.map(Bytes::from))
+        }
+
+        #[allow(clippy::disallowed_methods)] // adapter code: S3 dates objects by wall time
+        async fn head(&self, hash: &Hash) -> StorageResult<Option<Version>> {
+            match self.store.head(&object_path(hash).into()).await {
+                Ok(meta) => {
+                    let stored = std::time::SystemTime::from(meta.last_modified);
+                    let age = std::time::SystemTime::now()
+                        .duration_since(stored)
+                        .unwrap_or_default();
+                    Ok(Some(Version {
+                        id: meta.version,
+                        age,
+                    }))
+                }
+                // S3 maps missing buckets and keys to the same error: a successful LIST confirms the bucket, as in
+                // `get_checked`.
+                Err(object_store::Error::NotFound { .. }) => {
+                    let path = object_path(hash).into();
+                    match self.store.list(Some(&path)).next().await {
+                        Some(Err(_)) => Err(unavailable(hash, "artifact bucket unavailable")),
+                        _ => Ok(None),
+                    }
+                }
+                Err(_) => Err(unavailable(hash, "artifact head failed")),
+            }
+        }
+
+        async fn delete_version(&self, hash: &Hash, id: &str) -> StorageResult<()> {
+            // object_store deletes only current objects, which on a versioned bucket writes a delete marker over every
+            // version; S3's DeleteObject with `versionId` removes that version alone.
+            let Some(signer) = &self.signer else {
+                return Err(StorageError::Unsupported(error_context(
+                    "object_store",
+                    hash,
+                    "no signer for version deletes",
+                )));
+            };
+            let options = SignedUrlOptions::default().with_query([("versionId", id)]);
+            let url = signer
+                .signed_url_opts(Method::DELETE, &object_path(hash).into(), SIGNED, &options)
+                .await
+                .map_err(|_| unavailable(hash, "signing a version delete failed"))?;
+            match tokio::time::timeout(SIGNED, self.http.delete(url).send()).await {
+                Ok(Ok(reply)) if reply.status().is_success() => Ok(()),
+                _ => Err(unavailable(hash, "artifact version delete failed")),
+            }
+        }
+
+        async fn list(&self) -> StorageResult<Vec<Hash>> {
+            let mut hashes = Vec::new();
+            let mut listing = self.store.list(Some(&"artifacts".into()));
+            while let Some(meta) = listing.next().await {
+                let meta =
+                    meta.map_err(|_| unavailable(&Hash([0; 32]), "artifact listing failed"))?;
+                if let Some(hash) = meta.location.filename().and_then(Hash::parse) {
+                    hashes.push(hash);
+                }
+            }
+            Ok(hashes)
         }
     }
 }

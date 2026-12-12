@@ -93,6 +93,7 @@ async fn transfer(server: &str) {
         let request = FetchRequest {
             hash: Bytes::copy_from_slice(&hash.0),
             held_only: false,
+            read: false,
         };
         let call = client.fetch(request);
         let response = peers.call(server, Class::Bulk, TIMEOUT, call).await;
@@ -210,6 +211,12 @@ impl bedrock_cdn::artifact_transfer::pb::artifact_transfer_server::ArtifactTrans
         _: Request<bedrock_cdn::artifact_transfer::pb::Hashes>,
     ) -> Result<Response<bedrock_cdn::artifact_transfer::pb::Hashes>, Status> {
         Err(Status::unimplemented("held"))
+    }
+    async fn used(
+        &self,
+        _: Request<bedrock_cdn::artifact_transfer::pb::Hashes>,
+    ) -> Result<Response<bedrock_cdn::artifact_transfer::pb::Ages>, Status> {
+        Err(Status::unimplemented("used"))
     }
 }
 
