@@ -160,15 +160,14 @@ impl Collector {
             .any(|owner| owner.node == self.me)
     }
 
-    /// Whether `hash` may go now: its copy of the range names no ref key of it, and after that read the copy is still
-    /// proven current and this node, in the directory as it is now, still collects it. Reading the ref keys first means a
-    /// copy that loses them by a rebuild or a handoff has also lost its freshness or ownership by the later checks; a
-    /// quarantined range refuses the read itself. Anything unreadable keeps it.
+    /// Whether `hash` may go now: its copy of the range is proven current, then names no ref key of it, then this node,
+    /// in the directory as it is now, still collects it. The proof comes first so the read sees every write up to the
+    /// head it vouches for; the ownership check is last, nearest the delete. A rebuilding range is quarantined, so its
+    /// discarded ref keys refuse the read rather than look absent. Anything unreadable keeps it.
     fn releasable(&self, hash: &Hash) -> bool {
-        retained(&*self.engine, hash).is_ok_and(|retained| !retained)
-            && self
-                .proven
-                .fresh_at(CDN, NAMESPACE, placement::content(&hash.0))
+        self.proven
+            .fresh_at(CDN, NAMESPACE, placement::content(&hash.0))
+            && retained(&*self.engine, hash).is_ok_and(|retained| !retained)
             && (self.placement)().is_ok_and(|(_, directory)| self.collects(&directory, hash))
     }
 
