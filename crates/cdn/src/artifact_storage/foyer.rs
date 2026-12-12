@@ -19,7 +19,9 @@ use foyer::{
     HybridCachePolicy, PsyncIoEngineConfig, RecoverMode,
 };
 
-use super::{Body, CacheStorage, Hash, body, collect};
+use tokio_stream::StreamExt;
+
+use super::{BUDGET, Body, CacheStorage, Hash, body};
 
 pub struct Foyer {
     cache: HybridCache<Vec<u8>, Bytes>,
@@ -39,8 +41,7 @@ fn failed(hash: Option<&Hash>, error: impl std::fmt::Display) -> StorageError {
 
 impl Foyer {
     /// Opens the cache under `dir`, with `memory_mb` MiB in memory and `disk_mb` MiB on disk.
-    // ponytail: Foyer's 16 MiB default block size bounds what reaches disk. Larger artifacts silently stay in memory
-    // only, so they are refetched after eviction or a restart; raise the block size with the largest artifact.
+    // Foyer's 16 MiB default block size bounds what reaches disk; `put` keeps only artifacts within the 8 MiB budget.
     pub async fn open(dir: &Path, memory_mb: u64, disk_mb: u64) -> StorageResult<Self> {
         let inventory = dir.join("inventory");
         let data = dir.join("foyer");
@@ -138,8 +139,16 @@ impl Foyer {
 
 #[async_trait]
 impl CacheStorage for Foyer {
-    async fn put(&self, hash: &Hash, body: Body) -> StorageResult<()> {
-        let bytes = collect(body).await?;
+    /// Foyer holds whole values, so an artifact over [`BUDGET`] is dropped, as any cache may drop one (#96 / B-49).
+    async fn put(&self, hash: &Hash, mut body: Body) -> StorageResult<()> {
+        let mut all = Vec::new();
+        while let Some(piece) = body.next().await {
+            all.extend_from_slice(&piece?);
+            if all.len() as u64 > BUDGET {
+                return Ok(());
+            }
+        }
+        let bytes = Bytes::from(all);
         let size = bytes.len() as u64;
         // ponytail: one lock serializes puts and record cleanup; per-hash locks if put throughput matters.
         let mut inventory = self.inventory.lock().unwrap();
@@ -166,9 +175,12 @@ impl CacheStorage for Foyer {
     }
 
     /// Listed and still in Foyer, as `get` serves.
-    async fn contains(&self, hash: &Hash) -> StorageResult<bool> {
+    async fn size(&self, hash: &Hash) -> StorageResult<Option<u64>> {
         let inventory = self.inventory.lock().unwrap();
-        Ok(inventory.contains_key(hash) && self.cache.contains(&hash.0[..]))
+        Ok(inventory
+            .get(hash)
+            .copied()
+            .filter(|_| self.cache.contains(&hash.0[..])))
     }
 
     async fn delete(&self, hash: &Hash) -> StorageResult<()> {

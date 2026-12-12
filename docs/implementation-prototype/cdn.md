@@ -134,7 +134,14 @@ then reads the path row and the artifact from the CDN.
 - Prewarming and artifact-set readiness.
 - Popularity-based retention.
 - Compiled Worker artifact caching moves to Compute; it uses the CDN as ordinary artifacts.
-- Large-object and range transfer optimization.
+- Large-object and range transfers (#96 / B-49). Every artifact is stored with a chunk manifest,
+  `artifacts/{sha256}.chunks`, holding one SHA-256 per 1 MiB chunk. A transfer holds at most an 8 MiB budget of one
+  artifact. A larger artifact is never read whole. It is fetched, cached, served and prewarmed chunk by chunk, and each
+  chunk is checked against the manifest. A fill also checks the whole SHA-256 before the artifact is listed. Retrieval
+  and peer fetches take an offset and a length. A range of an artifact the node does not hold reads only the chunks it
+  covers, from holders' verified copies or S3. Only the filesystem cache holds large artifacts; Foyer keeps those within
+  the budget. Artifacts stored before manifests are read whole, so over the budget they cannot be read. Streaming
+  uploads are a follow-up.
 - Additional storage adapters.
 
 ---

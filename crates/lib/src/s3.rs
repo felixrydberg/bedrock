@@ -7,7 +7,7 @@
 #[cfg(not(madsim))]
 mod object;
 #[cfg(not(madsim))]
-pub use object::{get_checked, object_store, put_checked};
+pub use object::{get_checked, get_checked_within, object_store, put_checked};
 
 #[cfg(all(test, not(madsim)))]
 #[path = "../tests/support/s3_contract.rs"]

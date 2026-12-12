@@ -17,6 +17,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Range;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +27,7 @@ use axum::body::Bytes;
 use axum::http::StatusCode;
 use prost::Message;
 use sha2::{Digest, Sha256};
+use tokio_stream::Stream;
 use tonic::{Code, Status};
 
 use crate::client::{Client, Location, targeted};
@@ -32,7 +35,7 @@ use crate::datasets::capabilities::CDN;
 use crate::replication::materialized::validate_scope;
 use crate::replication::writer::{CommitError, Write, Writer, encoded_change_len};
 use crate::replication::{self, Operation};
-use crate::storage::{ErrorContext, StorageResult};
+use crate::storage::{ErrorContext, StorageError, StorageResult};
 use crate::transport::Class;
 use crate::transport::tls::Tls;
 
@@ -69,19 +72,139 @@ impl fmt::Display for Hash {
     }
 }
 
+/// Artifacts move and are verified in chunks of this size (#96 / B-49); an artifact's last chunk may be shorter.
+pub const CHUNK: u64 = 1 << 20;
+/// The most of one artifact a transfer holds in memory (#96 / B-49). A larger artifact is never read whole: it moves
+/// chunk by chunk, each checked against its [`Manifest`].
+pub const BUDGET: u64 = 8 << 20;
+
+/// An artifact's bytes, or a range of them, as a stream of pieces.
+pub type Body = Pin<Box<dyn Stream<Item = StorageResult<Bytes>> + Send>>;
+
+/// The SHA-256 of each [`CHUNK`] of an artifact, stored in S3 beside it (#96 / B-49), so a range can be checked without
+/// the whole artifact. S3's checksum metadata guards the manifest itself; a whole read still checks the artifact's own
+/// SHA-256.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Manifest {
+    pub sha256: Hash,
+    pub size: u64,
+    pub chunks: Vec<Hash>,
+}
+
+impl Manifest {
+    pub fn of(bytes: &[u8]) -> Self {
+        Manifest {
+            sha256: Hash::of(bytes),
+            size: bytes.len() as u64,
+            chunks: bytes.chunks(CHUNK as usize).map(Hash::of).collect(),
+        }
+    }
+
+    /// `{version}{sha256}{size as u64 BE}{chunk SHA-256s}`.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEADER + 32 * self.chunks.len());
+        out.push(VERSION);
+        out.extend_from_slice(&self.sha256.0);
+        out.extend_from_slice(&self.size.to_be_bytes());
+        self.chunks.iter().for_each(|c| out.extend_from_slice(&c.0));
+        out
+    }
+
+    /// The manifest of `sha256`. One naming another artifact, or with a chunk count its size does not give, is malformed.
+    pub fn decode(sha256: &Hash, value: &[u8]) -> Result<Self, Malformed> {
+        if value.len() < HEADER || value[0] != VERSION {
+            return Err(Malformed("manifest header"));
+        }
+        let named = Hash(value[1..33].try_into().unwrap());
+        let size = u64::from_be_bytes(value[33..HEADER].try_into().unwrap());
+        let chunks = &value[HEADER..];
+        if named != *sha256 || chunks.len() as u64 != 32 * size.div_ceil(CHUNK) {
+            return Err(Malformed("manifest does not describe this artifact"));
+        }
+        Ok(Manifest {
+            sha256: named,
+            size,
+            chunks: chunks
+                .chunks(32)
+                .map(|c| Hash(c.try_into().unwrap()))
+                .collect(),
+        })
+    }
+
+    /// The bytes of chunk `index`.
+    pub fn chunk(&self, index: u64) -> Range<u64> {
+        index * CHUNK..((index + 1) * CHUNK).min(self.size)
+    }
+
+    /// The chunks that cover `range`.
+    pub fn covering(&self, range: &Range<u64>) -> Range<u64> {
+        range.start / CHUNK..range.end.div_ceil(CHUNK)
+    }
+
+    /// Whether `bytes` are chunk `index`.
+    pub fn verify(&self, index: u64, bytes: &[u8]) -> bool {
+        let range = self.chunk(index);
+        self.chunks.get(index as usize).is_some_and(|hash| {
+            bytes.len() as u64 == range.end - range.start && Hash::of(bytes) == *hash
+        })
+    }
+}
+
+/// The bytes a request asks for in an artifact of `size` bytes: `length` from `offset`, `0` meaning to the end, cut at
+/// the end. An offset past the last byte is `OUT_OF_RANGE`; offset and length `0` are the whole artifact, even if empty.
+pub fn span(offset: u64, length: u64, size: u64) -> Result<Range<u64>, Status> {
+    if offset >= size && offset > 0 {
+        return Err(Status::out_of_range(format!(
+            "offset {offset} is past the artifact's {size} bytes"
+        )));
+    }
+    let end = match length {
+        0 => size,
+        _ => offset.saturating_add(length).min(size),
+    };
+    Ok(offset..end)
+}
+
 /// Where artifacts live for good: S3, or a model of it in simulation. It returns what it holds; readers check that the
 /// bytes match their name.
 #[async_trait]
 pub trait Origin: Send + Sync {
-    /// Stores `bytes` under `hash`; storing an artifact that exists succeeds.
+    /// Stores `bytes` under `hash`, with its [`Manifest`]; storing an artifact that exists succeeds.
     async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()>;
-    /// The bytes stored under `hash`, or `Ok(None)`.
+    /// The bytes stored under `hash`, or `Ok(None)`. An artifact over [`BUDGET`] is `Unsupported`: read it in ranges.
     async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>>;
+    /// `range` of the bytes stored under `hash`, or `Ok(None)`. Readers check each chunk against the manifest.
+    async fn get_range(&self, hash: &Hash, range: Range<u64>) -> StorageResult<Option<Body>> {
+        let Some(bytes) = self.get(hash).await? else {
+            return Ok(None);
+        };
+        let end = (range.end as usize).min(bytes.len());
+        let piece = bytes.slice((range.start as usize).min(end)..end);
+        Ok(Some(Box::pin(tokio_stream::once(Ok(piece)))))
+    }
+    /// The artifact's manifest, or `Ok(None)` when it is absent or was stored before #96 / B-49 without one.
+    async fn manifest(&self, _hash: &Hash) -> StorageResult<Option<Manifest>> {
+        Ok(None)
+    }
 }
 
 /// An artifact's object name in S3.
 pub fn object_path(hash: &Hash) -> String {
     format!("artifacts/{hash}")
+}
+
+/// The object name of an artifact's [`Manifest`] in S3.
+pub fn manifest_path(hash: &Hash) -> String {
+    format!("artifacts/{hash}.chunks")
+}
+
+/// Reading `hash` whole would pass [`BUDGET`].
+pub fn over_budget(hash: &Hash) -> StorageError {
+    StorageError::Unsupported(error_context(
+        "artifact",
+        hash,
+        "larger than the whole-read budget; read it in ranges",
+    ))
 }
 
 /// Names the artifact in a storage error, for the storage-health manager.
@@ -103,22 +226,27 @@ pub use s3::S3;
 mod s3 {
     use std::sync::Arc;
 
+    use std::ops::Range;
+
     use async_trait::async_trait;
     use axum::body::Bytes;
-    use object_store::{ObjectStore, PutMode};
+    use object_store::path::Path;
+    use object_store::{GetOptions, ObjectStore, PutMode};
+    use tokio_stream::StreamExt;
 
-    use super::{Hash, Origin, error_context, object_path};
-    use crate::s3::{get_checked, put_checked};
+    use super::{
+        BUDGET, Body, Hash, Manifest, Origin, error_context, manifest_path, object_path,
+        over_budget,
+    };
+    use crate::s3::{get_checked, get_checked_within, put_checked};
     use crate::storage::{StorageError, StorageResult};
 
-    /// Artifacts in S3 under `artifacts/{sha256}`.
+    /// Artifacts in S3 under `artifacts/{sha256}`, each with its [`Manifest`] under `artifacts/{sha256}.chunks`.
     pub struct S3(pub Arc<dyn ObjectStore>);
 
-    #[async_trait]
-    impl Origin for S3 {
-        async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()> {
-            let path = object_path(hash).into();
-            match put_checked(&*self.0, &path, bytes.into(), PutMode::Create).await {
+    impl S3 {
+        async fn create(&self, hash: &Hash, path: String, bytes: Vec<u8>) -> StorageResult<()> {
+            match put_checked(&*self.0, &path.into(), bytes, PutMode::Create).await {
                 Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
                 // Backend errors can carry configured URLs, so only the classification is kept.
                 Err(_) => Err(StorageError::Unavailable(error_context(
@@ -128,11 +256,55 @@ mod s3 {
                 ))),
             }
         }
+    }
+
+    #[async_trait]
+    impl Origin for S3 {
+        async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()> {
+            // The manifest first, so every artifact stored from now on has one.
+            let manifest = Manifest::of(&bytes).encode();
+            self.create(hash, manifest_path(hash), manifest).await?;
+            self.create(hash, object_path(hash), bytes.into()).await
+        }
 
         async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>> {
             // `get_checked` matches the body to its metadata.
-            let bytes = get_checked(&*self.0, &object_path(hash).into()).await?;
-            Ok(bytes.map(Bytes::from))
+            let path: Path = object_path(hash).into();
+            match get_checked_within(&*self.0, &path, BUDGET).await {
+                Ok(bytes) => Ok(bytes.map(Bytes::from)),
+                Err(StorageError::Unsupported(_)) => Err(over_budget(hash)),
+                Err(error) => Err(error),
+            }
+        }
+
+        async fn get_range(&self, hash: &Hash, range: Range<u64>) -> StorageResult<Option<Body>> {
+            if range.is_empty() {
+                return Ok(Some(Box::pin(tokio_stream::empty())));
+            }
+            let hash = *hash;
+            let unavailable = move || {
+                StorageError::Unavailable(error_context("object_store", &hash, "range read failed"))
+            };
+            let options = GetOptions::new().with_range(Some(range));
+            match self.0.get_opts(&object_path(&hash).into(), options).await {
+                Ok(result) => Ok(Some(Box::pin(
+                    result
+                        .into_stream()
+                        .map(move |piece| piece.map_err(|_| unavailable())),
+                ))),
+                // The manifest was found first, so the bucket exists.
+                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                Err(_) => Err(unavailable()),
+            }
+        }
+
+        async fn manifest(&self, hash: &Hash) -> StorageResult<Option<Manifest>> {
+            let Some(value) = get_checked(&*self.0, &manifest_path(hash).into()).await? else {
+                return Ok(None);
+            };
+            Manifest::decode(hash, &value).map(Some).map_err(|e| {
+                StorageError::Corruption(error_context("object_store", hash, &e.to_string()))
+            })
         }
     }
 }
@@ -492,9 +664,18 @@ pub mod pb {
     tonic::include_proto!("bedrock.artifact");
 }
 
-/// Bounds a whole artifact transfer, so a source trickling chunks cannot hold a fetch and everyone waiting on it.
-// ponytail: one bound for every size; scale it with the artifact's size once callers know it (B-32 ref keys).
+/// Bounds a whole artifact transfer within [`BUDGET`], so a source trickling chunks cannot hold a fetch and everyone
+/// waiting on it.
 pub const DEADLINE: Duration = Duration::from_secs(120);
+/// The slowest rate, in bytes a second, that a large transfer is given time for.
+const SLOWEST: u64 = 8 << 20;
+/// The largest artifact that transfers are given time for: 5 GiB, S3's largest single-request copy.
+pub const LARGEST: u64 = 5 << 30;
+
+/// How long moving `size` bytes may take: [`DEADLINE`], plus time for what passes [`BUDGET`] at the slowest rate.
+pub fn deadline(size: u64) -> Duration {
+    DEADLINE + Duration::from_secs(size.saturating_sub(BUDGET) / SLOWEST)
+}
 
 /// The path row of `path` in `deployment_id`, read from its key's owners at `min_revision` or later (#83 / B-35), or
 /// `None` when no row exists there. An owner behind `min_revision` turns the read down and the next one is tried; an
@@ -523,14 +704,40 @@ pub async fn get_path(
 
 /// The verified artifact by SHA-256 (#83 / B-35), or `None` when S3 has none by that hash. Asks the CDN nodes of the
 /// caller's cell, the artifact's L2 holders first; each serves from its cache, the holders, peers or S3. When every node
-/// in the table failed, a newer table is fetched, a bounded number of times, as [`Client::get`] does.
+/// in the table failed, a newer table is fetched, a bounded number of times, as [`Client::get`] does. It is held whole:
+/// read an artifact over [`BUDGET`] with [`get_artifact_range`].
 pub async fn get_artifact(client: &Client, sha256: &Hash) -> Result<Option<Bytes>, Status> {
+    get_range(client, sha256, 0..0).await
+}
+
+/// `range` of the artifact (#96 / B-49), cut at its end, or `None` when S3 has no artifact by that hash; `OUT_OF_RANGE`
+/// when `range` starts past its last byte. The serving node checks every chunk it sends against the artifact's
+/// [`Manifest`], and reads from its sources only the chunks the range covers.
+pub async fn get_artifact_range(
+    client: &Client,
+    sha256: &Hash,
+    range: Range<u64>,
+) -> Result<Option<Bytes>, Status> {
+    if range.is_empty() {
+        return Err(Status::invalid_argument(
+            "an artifact range has at least one byte",
+        ));
+    }
+    get_range(client, sha256, range).await
+}
+
+/// The whole artifact for an empty `range`.
+async fn get_range(
+    client: &Client,
+    sha256: &Hash,
+    range: Range<u64>,
+) -> Result<Option<Bytes>, Status> {
     let mut stale = None;
     let mut last = Status::unavailable("no cdn node in this cell");
     for _ in 0..=crate::client::REFRESHES {
         let table = client.routes(CDN, stale).await?;
         stale = Some(table.revision);
-        if let Some(found) = retrieve(client, &table, sha256, &mut last).await {
+        if let Some(found) = retrieve(client, &table, sha256, &range, &mut last).await {
             return found;
         }
     }
@@ -542,17 +749,21 @@ async fn retrieve(
     client: &Client,
     table: &crate::client::Table,
     sha256: &Hash,
+    range: &Range<u64>,
     last: &mut Status,
 ) -> Option<Result<Option<Bytes>, Status>> {
     for member in client.holders_first(table, CDN, crate::placement::content(&sha256.0)) {
         let request = pb::RetrieveRequest {
             hash: Bytes::copy_from_slice(&sha256.0),
+            offset: range.start,
+            length: range.end - range.start,
         };
+        let limit = deadline(range.end - range.start);
         // ponytail: whole artifacts are buffered, as everywhere in the CDN, and a node that hangs holds the caller for
         // up to DEADLINE before the next is tried; bound the first answer and each chunk apart if that shows.
         let retrieve = async {
             let mut stream = client
-                .call_member_on(&member, Class::Bulk, DEADLINE, |channel| async move {
+                .call_member_on(&member, Class::Bulk, limit, |channel| async move {
                     pb::retrieval_client::RetrievalClient::new(channel)
                         .retrieve(request)
                         .await
@@ -564,11 +775,17 @@ async fn retrieve(
             }
             Ok::<_, Status>(Bytes::from(body))
         };
-        let got = tokio::time::timeout(DEADLINE, retrieve)
+        let got = tokio::time::timeout(limit, retrieve)
             .await
             .unwrap_or_else(|_| Err(Status::deadline_exceeded("artifact retrieval timed out")));
         match got {
-            Ok(body) if Hash::of(&body) == *sha256 => return Some(Ok(Some(body))),
+            // A range was verified chunk by chunk where it was served; it may only be cut short at the artifact's end.
+            Ok(body) if !range.is_empty() && body.len() as u64 <= range.end - range.start => {
+                return Some(Ok(Some(body)));
+            }
+            Ok(body) if range.is_empty() && Hash::of(&body) == *sha256 => {
+                return Some(Ok(Some(body)));
+            }
             Ok(body) => {
                 *last = Status::data_loss(format!(
                     "{} bytes from {} do not match the artifact's SHA-256",
@@ -578,6 +795,7 @@ async fn retrieve(
             }
             // The node's chain reached S3, which proved the artifact absent.
             Err(status) if status.code() == Code::NotFound => return Some(Ok(None)),
+            Err(status) if status.code() == Code::OutOfRange => return Some(Err(status)),
             Err(status) => *last = status,
         }
         tracing::warn!(node = %member.node_id, %sha256, status = %last, "artifact retrieval failed");

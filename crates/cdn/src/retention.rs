@@ -34,7 +34,7 @@ use bedrock_lib::transport::Caller;
 use prometheus_client::metrics::gauge::Gauge;
 use tonic::{Code, Request, Response, Status};
 
-use crate::artifact_storage::{Artifacts, Hash};
+use crate::artifact_storage::{Artifacts, BUDGET, Hash};
 use crate::artifact_transfer::{DEADLINE, Transfer, hashes_of, pb};
 use crate::paths::ref_prefix;
 
@@ -318,6 +318,9 @@ impl Reconcile for Prewarm {
         if self.absent.lock().unwrap().remove(sha256).is_some() {
             (self.report)();
         }
+        if self.artifacts.over_budget(sha256).await {
+            return self.fill_chunked(sha256, sources, None).await;
+        }
         // Held-only asks never read S3 nor wait on another fetch, so asking holders behind this one cannot loop. They
         // share one transfer deadline, however many there are, so the rest of the repair's time is left for S3.
         let mut down = Vec::new();
@@ -375,12 +378,42 @@ impl Reconcile for Prewarm {
                 )))
             }
             Err(error @ StorageError::Overloaded(_)) => Err(Error::Busy(error.to_string())),
-            Err(error) => Err(failed(error)),
+            // Over the budget, so read whole nowhere: it moves in chunks (#96 / B-49).
+            Err(error) => self.fill_chunked(sha256, sources, Some(error)).await,
         }
     }
 
     fn backpressure(&self, error: &Error) -> bool {
         matches!(error, Error::Busy(_))
+    }
+}
+
+impl Prewarm {
+    /// Fills the artifact chunk by chunk if its manifest puts it over the budget; otherwise fails with `whole`, the
+    /// error of reading it whole.
+    async fn fill_chunked(
+        &self,
+        sha256: &Hash,
+        sources: &Sources,
+        whole: Option<StorageError>,
+    ) -> Result<(), Error> {
+        let manifest = match (self.artifacts.manifest(sha256).await, whole) {
+            (Ok(Some(manifest)), _) if manifest.size > BUDGET => manifest,
+            (_, Some(error)) | (Err(error), None) => return Err(failed(error)),
+            (Ok(_), None) => return Err(Error::Failed(format!("{sha256} has no manifest"))),
+        };
+        match self
+            .transfer
+            .fill_chunked(&self.lane, manifest, &sources.holders)
+            .await
+        {
+            Ok(()) => {
+                (self.report)();
+                Ok(())
+            }
+            Err(error @ StorageError::Overloaded(_)) => Err(Error::Busy(error.to_string())),
+            Err(error) => Err(failed(error)),
+        }
     }
 }
 
