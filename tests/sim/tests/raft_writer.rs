@@ -2,7 +2,8 @@
 //! and are retried, on every voter in turn, until one answers. Each seed isolates the leader while it holds writes the
 //! store has not published, so the isolated leader can neither commit nor publish; the majority elects a new leader
 //! that takes writes within the election timeout plus its rebuild, keeps every acknowledged write, and answers every
-//! retry with its original revision. The old leader then rejoins as a follower, the new leader is killed and restarted,
+//! retry with its original revision. A write still sent to the old leader after the failover is refused and never
+//! applied (#107 / B-66). The old leader then rejoins as a follower, the new leader is killed and restarted,
 //! and the namespace still holds exactly one revision per write, gap-free. Runs in quorum and durable mode. Replay one
 //! seed with `BEDROCK_RAFT_WRITER_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
@@ -189,6 +190,11 @@ async fn scenario(ack: Ack) -> Vec<String> {
             acked.insert(format!("w{}", WRITES / 2), revision);
             let second = wait_for_leader(Some(first)).await;
             trace.push(format!("leader {second}"));
+            // A caller that still addresses the old leader after the failover is refused, never served (#107 / B-66).
+            assert!(
+                put(&isolated, "stale", "never").await.is_err(),
+                "the old leader took a write after the failover"
+            );
             for i in WRITES / 2 + 1..WRITES {
                 let key = format!("w{i}");
                 acked.insert(key.clone(), commit(&others, &key, "v").await);

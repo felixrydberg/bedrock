@@ -17,9 +17,16 @@
 //! within 30 seconds, and a Gateway restarted there keeps the key in its durable copy yet still rejects it until a new
 //! proof arrives after healing. Each Gateway's verdict is [`Gateway::check`]'s: fresh (`gateway_fresh`) and
 //! [`bedrock_lib::auth::check`] on its own `auth` engine. Replay one seed with `BEDROCK_GATEWAY_KEYS_SEED=42`.
+//!
+//! #107 / B-66, in the same topology: S3 becomes unreachable while every relay stays healthy. The writer can no longer
+//! prove it owns `auth/keys`, so the Gateway fails closed within 30 seconds and admits nothing while S3 is down; a
+//! write is not acknowledged; holders keep serving what was acknowledged, never a read above it. Once S3 is back the
+//! Gateway admits the key again and the write's retry gets the one revision after the last acknowledged one. Replay one
+//! seed with `BEDROCK_GATEWAY_S3_SEED=42`.
 #![cfg(madsim)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bedrock_gateway::GatewayConfig;
@@ -31,7 +38,7 @@ use bedrock_lib::replication::pb;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::namespace::NamespaceFactory;
-use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
+use bedrock_lib::storage::sim::{Disks, Fingerprint, SimFactory, StoreFault};
 use bedrock_lib::transport::Peers;
 use bedrock_sim::harness::{self, spawn};
 use madsim::net::NetSim;
@@ -195,13 +202,22 @@ async fn until<T, F: Future<Output = Option<T>>>(
 }
 
 fn hooks() -> Arc<Disks> {
+    hooks_with(Arc::default())
+}
+
+/// [`hooks`] with an object store that fails every call while `s3_down` is set.
+fn hooks_with(s3_down: Arc<AtomicBool>) -> Arc<Disks> {
     let disks = Arc::new(Disks::new(
         Arc::new(|_| None),
         None,
         false,
         Fingerprint::new(),
     ));
-    let databases = Arc::new(MemoryFactory::default());
+    let databases = Arc::new(SimFactory::new(Arc::new(move |_| {
+        s3_down
+            .load(Ordering::SeqCst)
+            .then_some(StoreFault::Unavailable)
+    })));
     let opened = disks.clone();
     install(Hooks {
         engine: Box::new(move |dir, name| opened.open(dir, name) as Arc<dyn StorageEngine>),
@@ -809,6 +825,163 @@ async fn keys_scenario() -> Vec<String> {
         .unwrap()
 }
 
+/// Reads `probe` of `quicksilver/infrastructure` through the cell's holders at `min_revision`.
+async fn read_probe(client: &Client, min_revision: u64) -> Result<(u64, Option<Vec<u8>>), String> {
+    client
+        .get(
+            "quicksilver",
+            "quicksilver",
+            "infrastructure",
+            b"probe",
+            min_revision,
+        )
+        .await
+        .map(|found| (found.revision, found.value))
+        .map_err(|status| status.to_string())
+}
+
+async fn s3_scenario() -> Vec<String> {
+    let s3_down = Arc::new(AtomicBool::new(false));
+    let disks = hooks_with(s3_down.clone());
+    spawn("api", API, || bedrock_api::run(api()));
+    let config = region_relay();
+    spawn("region-relay", REGION_RELAY, move || {
+        bedrock_relay::run(config.clone())
+    });
+    for ip in DC_RELAYS {
+        let config = dc_relay(ip);
+        spawn(&format!("dc-relay-{ip}"), ip, move || {
+            bedrock_relay::run(config.clone())
+        });
+    }
+    let (cell, relays, quicksilvers, gateway_ip) = CELLS[0];
+    for ip in relays {
+        let config = cell_relay(ip, cell, &relays);
+        spawn(&format!("relay-{ip}"), ip, move || {
+            bedrock_relay::run(config.clone())
+        });
+    }
+    for (i, ip) in quicksilvers.iter().enumerate() {
+        let name = format!("qs-{cell}-{i}");
+        let config = quicksilver(&name, ip, cell, &relays);
+        spawn(&name, ip, move || bedrock_quicksilver::run(config.clone()));
+    }
+    let name = format!("gw-{cell}");
+    let config = gateway(&name, gateway_ip, cell, &relays);
+    spawn(&name, gateway_ip, move || {
+        bedrock_gateway::run(config.clone())
+    });
+    let caller = Handle::current()
+        .create_node()
+        .name("caller")
+        .ip("10.0.7.90".parse().unwrap())
+        .build();
+    caller
+        .spawn(async move {
+            let mut trace = Vec::new();
+            let key = auth::generate();
+            let hash = auth::hash(&key);
+            until("key write", Duration::from_secs(60), || {
+                put_in("auth/keys", hash.as_bytes(), record(auth::Status::Active))
+            })
+            .await;
+            let acked = until("probe write", Duration::from_secs(60), || {
+                put(b"probe", b"v".to_vec())
+            })
+            .await;
+            until("admitted", Duration::from_secs(180), || async {
+                admits(&disks, &name, gateway_ip, &key).await.then_some(())
+            })
+            .await;
+            let admin = Admin::new();
+            let client = Client::new(
+                &admin,
+                Arc::new(Peers::new(&admin)),
+                addresses(&relays),
+                String::new(),
+            );
+            until("probe read", Duration::from_secs(60), || async {
+                read_probe(&client, acked).await.ok()
+            })
+            .await;
+            trace.push(format!("probe at {acked}, key admitted"));
+
+            // S3 goes away; every relay, holder and the Gateway's session stay up.
+            s3_down.store(true, Ordering::SeqCst);
+            let cut = bedrock_lib::monotonic_now();
+            assert_eq!(
+                put_as(
+                    "quicksilver/infrastructure",
+                    "during",
+                    b"v".to_vec(),
+                    "during"
+                )
+                .await,
+                None,
+                "a write was acknowledged without S3"
+            );
+            until("failing closed", Duration::from_secs(35), || async {
+                (!admits(&disks, &name, gateway_ip, &key).await).then_some(())
+            })
+            .await;
+            let closed = cut.elapsed();
+            assert!(
+                closed <= Duration::from_secs(31),
+                "failed closed after {closed:?}"
+            );
+            trace.push(format!(
+                "rejected {} s after S3 went away",
+                closed.as_secs()
+            ));
+            for _ in 0..60 {
+                sleep(Duration::from_secs(1)).await;
+                assert!(
+                    !admits(&disks, &name, gateway_ip, &key).await,
+                    "a Gateway admitted a key while its writer could not prove ownership"
+                );
+                let (revision, value) = read_probe(&client, acked)
+                    .await
+                    .expect("healthy relays keep acknowledged reads available");
+                assert!(revision >= acked, "a read below its minimum revision");
+                assert_eq!(value.as_deref(), Some(&b"v"[..]));
+                assert!(
+                    read_probe(&client, acked + 1).await.is_err(),
+                    "a holder answered above the last acknowledged revision"
+                );
+            }
+            trace.push("reads served at the acknowledged revision only".into());
+
+            s3_down.store(false, Ordering::SeqCst);
+            let healed = bedrock_lib::monotonic_now();
+            until("admitted again", Duration::from_secs(120), || async {
+                admits(&disks, &name, gateway_ip, &key).await.then_some(())
+            })
+            .await;
+            trace.push(format!(
+                "admitted {} s after S3 returned",
+                healed.elapsed().as_secs()
+            ));
+            let retried = until("retried write", Duration::from_secs(60), || {
+                put_as(
+                    "quicksilver/infrastructure",
+                    "during",
+                    b"v".to_vec(),
+                    "during",
+                )
+            })
+            .await;
+            assert_eq!(
+                retried,
+                acked + 1,
+                "one revision for the unacknowledged write"
+            );
+            trace.push(format!("retry committed at {retried}"));
+            trace
+        })
+        .await
+        .unwrap()
+}
+
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run<F: Future<Output = Vec<String>> + 'static>(
     seed: u64,
@@ -875,5 +1048,20 @@ fn a_revoked_key_is_rejected_in_every_cell_within_30_seconds_or_the_check_fails_
             "seed {seed} changed its trace"
         );
         println!("gateway keys seed {seed}: {first:?}");
+    }
+}
+
+#[test]
+fn s3_unreachable_while_relays_are_healthy_fails_closed_and_loses_no_write() {
+    const VARIABLE: &str = "BEDROCK_GATEWAY_S3_SEED";
+    const TEST: &str = "s3_unreachable_while_relays_are_healthy_fails_closed_and_loses_no_write";
+    for seed in seeds(VARIABLE) {
+        let first = run(seed, s3_scenario, VARIABLE, TEST);
+        assert_eq!(
+            first,
+            run(seed, s3_scenario, VARIABLE, TEST),
+            "seed {seed} changed its trace"
+        );
+        println!("gateway s3 seed {seed}: {first:?}");
     }
 }
