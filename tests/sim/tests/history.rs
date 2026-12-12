@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bedrock_sim::history::{
-    History, KEPT, OwnerState, Placement, Stream, Violation, check_coverage, check_handoff,
-    check_handoff_by, check_held, check_routing,
+    History, KEPT, OwnerState, Placement, Stream, Violation, check_artifact, check_coverage,
+    check_handoff, check_handoff_by, check_held, check_routing, check_served,
 };
 
 fn stream() -> Stream {
@@ -473,4 +473,54 @@ fn an_answer_without_a_revision_is_bounded_by_the_writes_sent_before_it() {
     assert!(!history.held_between(&s, 1, 1, b"a", None));
     assert!(history.held_between(&s, 1, 2, b"a", None));
     assert!(history.held_between(&s, 0, 1, b"a", None));
+}
+
+/// A path row is visible only while its artifact's ref key is: one released first breaks it (#85 / B-59).
+#[test]
+fn a_row_without_its_ref_key_is_caught() {
+    let s = stream();
+    let mut history = History::default();
+    let changes = [(b"ref/h/d".to_vec(), Some(Vec::new()))];
+    history
+        .acknowledged_changes(&s, 1, "refs", &changes)
+        .unwrap();
+    history
+        .acknowledged(&s, 2, "rows", b"path/d/p", Some(b"row"))
+        .unwrap();
+    history
+        .acknowledged(&s, 3, "unref", b"ref/h/d", None)
+        .unwrap();
+    history
+        .check_row_retained(&s, 2, b"path/d/p", b"ref/h/d")
+        .unwrap();
+    assert_eq!(
+        invariant(history.check_row_retained(&s, 3, b"path/d/p", b"ref/h/d")),
+        "RetainedWhileVisible"
+    );
+}
+
+/// A referenced artifact comes back whole: missing or different bytes each fire (#85 / B-59).
+#[test]
+fn a_missing_or_changed_artifact_is_caught() {
+    check_artifact("h", b"bytes", Some(b"bytes")).unwrap();
+    assert_eq!(invariant(check_artifact("h", b"bytes", None)), "Retained");
+    assert_eq!(
+        invariant(check_artifact("h", b"bytes", Some(b"bytez"))),
+        "ArtifactIntact"
+    );
+}
+
+/// A published row reads back, and a released one is gone (#85 / B-59).
+#[test]
+fn a_served_row_matches_its_publish_or_release() {
+    check_served(b"p", Some(b"row"), Some(b"row")).unwrap();
+    check_served(b"p", None, None).unwrap();
+    assert_eq!(
+        invariant(check_served(b"p", Some(b"row"), None)),
+        "Published"
+    );
+    assert_eq!(
+        invariant(check_served(b"p", None, Some(b"row"))),
+        "Released"
+    );
 }

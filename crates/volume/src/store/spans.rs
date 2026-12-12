@@ -176,7 +176,11 @@ pub(super) struct Marks {
     pub(super) held: Spans,
     pub(super) sealed: Spans,
     pub(super) repaired: Spans,
+    /// Spans a fresh store no longer trusts: it held or copied into them, then forgot or cleared them (seed 16, #85 /
+    /// B-59). Grow-only.
+    pub(super) stale: Spans,
     pub(super) initialized: bool,
+    /// Whether the store started empty while the node owned no range, decided once.
     pub(super) fresh: bool,
     /// Bumped whenever a held span, or one being copied, is forgotten: a copy that saw it change may be stale.
     pub(super) forgotten: u64,
@@ -187,6 +191,7 @@ pub(super) struct Marks {
 pub(super) const HELD: &[u8] = b"m/held";
 pub(super) const SEALED: &[u8] = b"m/sealed";
 pub(super) const REPAIRED: &[u8] = b"m/repaired";
+pub(super) const STALE: &[u8] = b"m/stale";
 /// Present once the node has decided whether its store started fresh; holds 1 while it is fresh.
 pub(super) const FRESH: &[u8] = b"m/fresh";
 
@@ -215,6 +220,14 @@ impl Store {
         marks.initialized.then_some(marks.fresh)
     }
 
+    /// Whether a range given `ready` may be held without a copy: the store started fresh and never forgot, failed a copy
+    /// into or cleared any of `[start, end)`, so it holds every promise it gave there. A forget elsewhere leaves it
+    /// trusted (seed 16, #85 / B-59).
+    pub fn trusts(&self, start: u64, end: u64) -> bool {
+        let marks = self.marks();
+        marks.initialized && marks.fresh && !marks.stale.overlaps(start, end)
+    }
+
     /// How often a held span was forgotten.
     pub fn forgotten(&self) -> u64 {
         self.marks().forgotten
@@ -227,6 +240,7 @@ impl Store {
             held: marks.held.clone(),
             sealed: marks.sealed.clone(),
             repaired: marks.repaired.clone(),
+            stale: marks.stale.clone(),
             copying: marks.copying.clone(),
             ..*marks
         };
@@ -237,6 +251,7 @@ impl Store {
             (HELD, &marks.held, &next.held),
             (SEALED, &marks.sealed, &next.sealed),
             (REPAIRED, &marks.repaired, &next.repaired),
+            (STALE, &marks.stale, &next.stale),
         ] {
             if old != new {
                 batch.put(key.to_vec(), new.encode());
@@ -270,7 +285,7 @@ impl Store {
     /// Ends the copy of `[start, end)` that [`Store::start_copy`] began, and holds it for `generation` if it `copied` and
     /// no held span or copy was forgotten since `start_copy` returned `forgotten`: the copy may then be stale. Both happen
     /// under the marks lock, so a [`Store::keep`] either sees the copy being made or the span held. A copy it does not
-    /// hold may have left part of a stale copy behind, so the store is no longer fresh. Returns whether it holds.
+    /// hold may have left part of a stale copy behind, so the span is no longer trusted. Returns whether it holds.
     pub fn finish_copy(
         &self,
         start: u64,
@@ -286,7 +301,7 @@ impl Store {
                 m.held.add_generation(start, end, generation);
                 held = true;
             } else {
-                m.fresh = false;
+                m.stale.add(start, end);
             }
         })?;
         Ok(held)
@@ -299,8 +314,8 @@ impl Store {
     }
 
     /// Forgets held spans outside `kept` (a pushed range set, each span with this node's generation of it) or held for
-    /// another generation, and returns what stays held. A store that forgets one is
-    /// no longer fresh: a range it is given `ready` again needs a repair, not trust. It reads and writes the marks
+    /// another generation, and returns what stays held. A forgotten span is no longer trusted: a range given `ready`
+    /// there again needs a repair. It reads and writes the marks
     /// under their lock, so a copy held meanwhile is judged against this set too. `confirmed` is what the caller saw held
     /// and confirmed may go: a held span outside it (a copy that finished since) is not forgotten unconfirmed, and the
     /// call changes nothing and fails.
@@ -330,8 +345,13 @@ impl Store {
                 m.forgotten += 1;
             }
             if stays != m.held {
+                for (s, e) in m.held.list() {
+                    m.stale.add(s, e);
+                }
+                for (s, e) in stays.list() {
+                    m.stale.remove(s, e);
+                }
                 m.held = stays.clone();
-                m.fresh = false;
                 m.forgotten += 1;
             }
         })?;

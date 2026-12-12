@@ -251,11 +251,11 @@ async fn a_fresh_store_given_a_range_again_repairs_its_old_copy() {
 }
 
 #[tokio::test]
-async fn a_revoked_copy_leaves_the_store_unfresh_and_a_later_ready_range_repairs() {
+async fn a_revoked_copy_leaves_the_range_untrusted_and_a_later_ready_range_repairs() {
     // A fresh store's handoff copy is revoked partway: part of the leaving owner's actor is left behind, unheld.
     let (target, held) = copied(true).await;
     assert!(!held);
-    assert_eq!(target.fresh(), Some(false));
+    assert!(!target.trusts(0, 0));
     let ready = Directory::from([(
         0,
         vec![Owner {
@@ -296,6 +296,44 @@ async fn a_cell_s_first_owner_holds_its_range_without_a_repair() {
     assert!(held);
     assert_eq!(target.fresh(), Some(true));
     assert!(!target.repaired().overlaps(0, 0));
+}
+
+/// Seed 16 (#85 / B-59): a bootstrap owner that forgot one range still holds a range it never held without a repair,
+/// while the forgotten range repairs. Before, the forget made the whole store untrusted, and two such owners of one
+/// range each waited on the other as a repair source.
+#[tokio::test]
+async fn a_forgotten_range_leaves_a_never_held_range_trusted() {
+    let target = Arc::new(Store::new(Arc::new(MemoryEngine::new("volume"))));
+    decide(&target, &Directory::new(), "d").unwrap();
+    let (half, gone) = (1u64 << 63, (0, 1u64 << 63, 1));
+    target.hold(gone.0, gone.1, gone.2).unwrap();
+    target.keep(&[], &[gone]).unwrap();
+    let mine = || {
+        vec![Owner {
+            node: "d".into(),
+            state: State::Ready,
+        }]
+    };
+    let ready = Directory::from([(0, mine()), (half, mine())]);
+    let generations = BTreeMap::from([
+        (0, BTreeMap::from([("d".to_owned(), 2)])),
+        (half, BTreeMap::from([("d".to_owned(), 2)])),
+    ]);
+    let held = Repair::new(target.clone(), Arc::new(Nobody), "d", "cell-c")
+        .tick(&ready, &generations)
+        .await
+        .unwrap();
+    assert!(held);
+    assert_eq!(target.held().generation(half, 0), Some(2));
+    assert!(
+        !target.repaired().overlaps(half, 0),
+        "the never-held range is trusted"
+    );
+    assert_eq!(target.held().generation(0, half), Some(2));
+    assert!(
+        target.repaired().overlaps(0, half),
+        "the forgotten range is repaired, not trusted"
+    );
 }
 
 #[tokio::test]

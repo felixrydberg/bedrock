@@ -76,3 +76,33 @@ impl CacheStorage for Memory {
             .sum())
     }
 }
+
+/// The simulation's faulty artifact cache (#85 / B-59), which `bedrock-lib` defines without this trait.
+#[cfg(madsim)]
+#[async_trait]
+impl CacheStorage for bedrock_lib::storage::sim::SimArtifacts {
+    async fn put(&self, hash: &Hash, body: Body) -> StorageResult<()> {
+        bedrock_lib::storage::sim::SimArtifacts::put(self, hash, collect(body).await?).await
+    }
+    async fn get(&self, hash: &Hash) -> StorageResult<Option<Body>> {
+        Ok(bedrock_lib::storage::sim::SimArtifacts::get(self, hash)
+            .await?
+            .map(body))
+    }
+    async fn contains(&self, hash: &Hash) -> StorageResult<bool> {
+        Ok(bedrock_lib::storage::sim::SimArtifacts::contains(
+            self, hash,
+        ))
+    }
+    async fn delete(&self, hash: &Hash) -> StorageResult<()> {
+        bedrock_lib::storage::sim::SimArtifacts::delete(self, hash);
+        Ok(())
+    }
+    fn inventory(&self) -> StorageResult<Vec<(Hash, u64)>> {
+        Ok(bedrock_lib::storage::sim::SimArtifacts::inventory(self))
+    }
+    fn usage(&self) -> StorageResult<u64> {
+        let inventory = bedrock_lib::storage::sim::SimArtifacts::inventory(self);
+        Ok(inventory.iter().map(|(_, size)| size).sum())
+    }
+}

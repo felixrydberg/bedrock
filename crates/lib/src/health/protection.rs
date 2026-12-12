@@ -20,7 +20,7 @@ use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 
 use crate::admin::Admin;
 use crate::storage::{ErrorContext, StorageError, StorageResult};
@@ -119,10 +119,12 @@ impl Metrics {
 ///
 /// The first caller for a key leads: it runs the operation on its own task. The rest wait for its answer. If the leader
 /// is cancelled, say its client disconnected, one waiter takes over, so nobody is stranded and nothing runs detached.
+/// Waiters wake in the order they came: `watch` would pick each waiter's slot from a thread RNG seeded by a process-wide
+/// counter, so a simulation's second run in one process woke them in another order (#85 / B-59).
 // ponytail: one lock per coalescer, taken on every read; shard by key if it shows up in a profile.
 // ponytail: waiters are not capped; each is a caller already holding a request, and costs the source nothing.
 pub struct Coalescer<Key: Ord, Value> {
-    flights: Mutex<BTreeMap<Key, watch::Receiver<Option<Value>>>>,
+    flights: Mutex<BTreeMap<Key, broadcast::Sender<Value>>>,
     coalesced: Counter,
 }
 
@@ -160,32 +162,28 @@ impl<Key: Ord + Clone, Value: Clone> Coalescer<Key, Value> {
     ) -> Value {
         let sender = loop {
             let mut flight = match self.flights.lock().unwrap().entry(key.clone()) {
-                Entry::Occupied(flight) => flight.get().clone(),
+                Entry::Occupied(flight) => flight.get().subscribe(),
                 Entry::Vacant(free) => {
-                    let (sender, receiver) = watch::channel(None);
-                    free.insert(receiver);
+                    let (sender, _) = broadcast::channel(1);
+                    free.insert(sender.clone());
                     break sender;
                 }
             };
             // An error means the leader was cancelled.
-            let landed = flight
-                .wait_for(Option::is_some)
-                .await
-                .ok()
-                .and_then(|value| (*value).clone());
-            if let Some(value) = landed.filter(&accept) {
+            if let Some(value) = flight.recv().await.ok().filter(&accept) {
                 self.coalesced.inc();
                 return value;
             }
         };
-        // Dropped before `sender` on cancellation, so waiters that wake find the flight gone.
+        // Dropped before `sender` on cancellation, so waiters that wake find the flight gone and the channel closed.
         let leading = Leading {
             coalescer: self,
             key,
         };
         let value = fetch().await;
         drop(leading);
-        sender.send_replace(Some(value.clone()));
+        // No receivers is fine: nobody waited.
+        let _ = sender.send(value.clone());
         value
     }
 }
