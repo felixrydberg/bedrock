@@ -9,6 +9,7 @@ axum.workspace = true
 bedrock-lib.workspace = true
 tokio.workspace = true
 prost.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

@@ -53,7 +53,7 @@ impl Writer {
                     while leader
                         && !self.closed.load(Ordering::SeqCst)
                         && !self.lead(term, handed).await
-                        && self.service.voters.len() > 1
+                        && self.grouped()
                         && self.leads(term)
                     {
                         tokio::time::sleep(backoff).await;

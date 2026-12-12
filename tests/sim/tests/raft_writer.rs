@@ -38,6 +38,7 @@ fn config(ip: &str, ack: Ack) -> ApiConfig {
         voters: harness::addresses(&VOTERS, 7000),
         writes: harness::addresses(&VOTERS, 7002),
         bootstrap: true,
+        join: false,
         settings: Settings {
             ack,
             // Long enough that the isolated leader holds unpublished writes.

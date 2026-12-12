@@ -979,6 +979,7 @@ fn group(log: Arc<dyn crate::storage::StorageEngine>, settings: Settings) -> Gro
         id: 1,
         voters: vec!["local".into()],
         writes: Vec::new(),
+        domain: String::new(),
         engine: log,
         peers: None,
         bootstrap: false,

@@ -278,6 +278,7 @@ dependencies = [
  "bedrock-lib",
  "madsim-tokio",
  "prost",
+ "serde_json",
  "tracing",
 ]
 

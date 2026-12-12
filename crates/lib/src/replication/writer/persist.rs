@@ -295,8 +295,8 @@ impl Leader {
         let record = pb::Truncation {
             index: cut,
             term,
-            voters: writer.service.voters.clone(),
             checkpoints,
+            ..Default::default()
         };
         // The record travels as a log entry and as a lagging voter's snapshot, each in one Raft packet. One that could
         // not would stall replication, so the log keeps growing instead.
