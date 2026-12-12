@@ -114,3 +114,10 @@ revisions, one time unit and two holders: all invariants passed 215,752 states i
 second bulk overwriting a committed first-revision row. This supplements the
 quota-5 check without pretending the larger quota-7 configs finished. Neither
 `kv_actor-review` nor either full three-revision config was run in this review.
+
+On 2026-12-12 (#88 / B-41), after adding `Spread`, `kv_actor-local` with one cache again passed exactly 10,188,440
+distinct states, depth 16, in 767 seconds with one worker and a 4 GiB heap, and all seventeen bugs broke their named
+invariants. `kv_actor-spread` passed 14,971,400 distinct states, depth 15, in 1,740 seconds with the same settings;
+its four cache bugs broke their invariants and `SpreadAgree` was violated as required. A first `kv_actor-spread`
+draft with three time units was stopped past 17.5 million distinct states with 10 million queued, hence its bound of
+two. The three-revision configurations were not run for this change.
