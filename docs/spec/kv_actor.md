@@ -49,7 +49,14 @@ the minimum. Ordinary cache reads may return a still-live older version.
 Read and retry responses update Boolean safety monitors instead of retaining all
 response tuples, keeping observations from multiplying the reachable state space.
 
-All configurations use the same safety invariants and seventeen deliberate bugs:
+`Spread` is the number of cell value caches a key may be read from (#88 / B-41). Each cache keeps its own revision
+high-water mark and window, and caches never copy from each other. The four original configurations keep one cache.
+`kv_actor-spread` checks two caches with two revisions, two time units and one holder (holder moves do not touch the
+caches), and only the four cache bugs (stale overwrite, extended TTL, unproved minimum, expired read): the other
+thirteen are writer bugs the original configurations already catch. Its `SpreadAgree` entry is a reachability check, not a safety property: TLC must find two live caches
+holding different revisions of one key, the accepted non-monotonic read across a spread key.
+
+All configurations use the same safety invariants; all but `kv_actor-spread` check the seventeen deliberate bugs:
 
 | Configuration | Revisions | Time | Holders | Quota |
 | --- | ---: | ---: | ---: | ---: |
@@ -57,6 +64,7 @@ All configurations use the same safety invariants and seventeen deliberate bugs:
 | `kv_actor-local.cfg` | 2 | 4 | 2 | 5 |
 | `kv_actor-overwrite.cfg` | 3 | 4 | 2 | 7 |
 | `kv_actor-review.cfg` | 3 | 3 | 2 | 7 |
+| `kv_actor-spread.cfg` (two caches) | 2 | 2 | 1 | 5 |
 
 The original full and local configurations retain their committed bounds. With
 quota 5 a bulk at revision 1 fills both keys, but a bulk at revision 2 costs 7 and

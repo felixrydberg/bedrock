@@ -2,15 +2,17 @@
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 \* #126 / S-18: KV semantics above the existing fenced volume quorum protocol.
 CONSTANTS MaxSeq, MaxTime, MaxHolders, Quota, RetryWindow, EventWindow,
-          CacheWindow, ValueWindow, Bug
+          CacheWindow, ValueWindow, Spread, Bug
 Keys == {1, 2}
+\* #88 / B-41: a hot key is spread over several cell value caches, each filled by its own fetch.
+Caches == 1..Spread
 Ids == {1, 2}
 EmptyRow == [value |-> 0, expiry |-> 0, bytes |-> 0]
 EmptyRows == [k \in Keys |-> EmptyRow]
 EmptyRetry == [revision |-> 0, expiry |-> 0]
 EmptyDB == [revision |-> 0, rows |-> EmptyRows, bytes |-> 0,
             retries |-> [id \in Ids |-> EmptyRetry], events |-> [s \in {} |-> s]]
-EmptyFill == [key |-> 1, row |-> EmptyRow, revision |-> 0, at |-> 0]
+EmptyFill == [cache |-> 1, key |-> 1, row |-> EmptyRow, revision |-> 0, at |-> 0]
 EmptyCache == [row |-> EmptyRow, revision |-> 0, until |-> 0, at |-> 0]
 VARIABLES history, buffered, durable, pending, acknowledged, now, holder,
           flight, cache, highWater, minimumOK, visibilityOK, retryOK
@@ -36,8 +38,8 @@ Mutate(rows, mode, s) == CASE mode = "put" -> [rows EXCEPT ![1] = NewRow(1, s)]
 
 Init == /\ history = <<>> /\ buffered = EmptyDB /\ durable = EmptyDB
         /\ pending = 0 /\ acknowledged = {} /\ now = 0 /\ holder = 1
-        /\ flight = EmptyFill /\ cache = [k \in Keys |-> EmptyCache]
-        /\ highWater = [k \in Keys |-> 0]
+        /\ flight = EmptyFill /\ cache = [c \in Caches |-> [k \in Keys |-> EmptyCache]]
+        /\ highWater = [c \in Caches |-> [k \in Keys |-> 0]]
         /\ minimumOK = TRUE /\ visibilityOK = TRUE /\ retryOK = TRUE
 
 \* Data, namespace revision, exact physical bytes, retry and event form one entry.
@@ -108,18 +110,20 @@ Cleanup == /\ pending = 0 /\ buffered = durable
                            cache, highWater, minimumOK, visibilityOK, retryOK>>
 
 \* Network responses can be delayed across writes, expiry and holder changes.
-Fetch(k) == /\ flight' = [key |-> k, row |-> durable.rows[k],
+Fetch(c, k) == /\ flight' = [cache |-> c, key |-> k, row |-> durable.rows[k],
                          revision |-> durable.revision, at |-> now]
             /\ UNCHANGED <<history, buffered, durable, pending, acknowledged,
                             now, holder, cache, highWater, minimumOK, visibilityOK, retryOK>>
-Fill(response) == /\ (response.revision >= highWater[response.key] \/ Bug = "cache-regress")
+\* Each cache keeps its own revision high-water mark; caches never copy from each other, since a copy would restart
+\* the window. Reads across caches may therefore return an older live version after a newer one.
+Fill(response) == /\ (response.revision >= highWater[response.cache][response.key] \/ Bug = "cache-regress")
         /\ LET deadline == response.at + CacheWindow + (IF Bug = "cache-ttl" THEN 1 ELSE 0)
                until == IF response.row.value = 0 THEN deadline
                         ELSE IF deadline < response.row.expiry THEN deadline ELSE response.row.expiry
-           IN cache' = [cache EXCEPT ![response.key] =
+           IN cache' = [cache EXCEPT ![response.cache][response.key] =
                  [row |-> response.row, revision |-> response.revision,
                   until |-> until, at |-> response.at]]
-        /\ highWater' = [highWater EXCEPT ![response.key] =
+        /\ highWater' = [highWater EXCEPT ![response.cache][response.key] =
              IF @ > response.revision THEN @ ELSE response.revision]
         /\ UNCHANGED <<history, buffered, durable, pending, acknowledged, now,
                         holder, flight, minimumOK, visibilityOK, retryOK>>
@@ -131,12 +135,12 @@ HolderRead(k, minimum) ==
            = Visible(RowsAt(durable.revision)[k], now)))
     /\ UNCHANGED <<history, buffered, durable, pending, acknowledged, now,
                     holder, flight, cache, highWater, retryOK>>
-CacheRead(k, minimum) ==
-    /\ cache[k].until > now
-    /\ (cache[k].revision >= minimum \/ Bug = "minimum")
-    /\ minimumOK' = (minimumOK /\ cache[k].revision >= minimum)
+CacheRead(c, k, minimum) ==
+    /\ cache[c][k].until > now
+    /\ (cache[c][k].revision >= minimum \/ Bug = "minimum")
+    /\ minimumOK' = (minimumOK /\ cache[c][k].revision >= minimum)
     /\ visibilityOK' = (visibilityOK /\
-          (Visible(cache[k].row, now) = Visible(RowsAt(cache[k].revision)[k], now)))
+          (Visible(cache[c][k].row, now) = Visible(RowsAt(cache[c][k].revision)[k], now)))
     /\ UNCHANGED <<history, buffered, durable, pending, acknowledged, now,
                     holder, flight, cache, highWater, retryOK>>
 Tick == /\ now < MaxTime /\ now' = now + 1
@@ -146,9 +150,11 @@ Tick == /\ now < MaxTime /\ now' = now + 1
 Next == \/ \E id \in Ids, mode \in {"put", "bulk", "delete"} : Stage(id, mode)
         \/ Commit \/ Ack \/ Move \/ Cleanup \/ Tick \/ Fill(flight)
         \/ \E id \in Ids : Retry(id)
-        \/ \E k \in Keys : Fetch(k) \/ Fill([key |-> k, row |-> durable.rows[k],
-                                             revision |-> durable.revision, at |-> now])
-        \/ \E k \in Keys, minimum \in 0..MaxSeq : HolderRead(k, minimum) \/ CacheRead(k, minimum)
+        \/ \E c \in Caches, k \in Keys :
+              Fetch(c, k) \/ Fill([cache |-> c, key |-> k, row |-> durable.rows[k],
+                                  revision |-> durable.revision, at |-> now])
+        \/ \E k \in Keys, minimum \in 0..MaxSeq : HolderRead(k, minimum)
+        \/ \E c \in Caches, k \in Keys, minimum \in 0..MaxSeq : CacheRead(c, k, minimum)
 Spec == Init /\ [][Next]_vars
 
 Consistent(db) == /\ db.revision \in 0..Len(history)
@@ -175,10 +181,14 @@ RetryProtection == \A id \in Ids :
 RetryOriginalResult == retryOK
 YoungEventsSurvive == \A s \in 1..durable.revision :
     history[s].at + EventWindow > now => s \in DOMAIN durable.events
-CacheMonotonic == \A k \in Keys : cache[k].revision = highWater[k]
-CacheLifetime == \A k \in Keys :
-    /\ cache[k].until <= cache[k].at + CacheWindow
-    /\ cache[k].row.value # 0 => cache[k].until <= cache[k].row.expiry
+CacheMonotonic == \A c \in Caches, k \in Keys : cache[c][k].revision = highWater[c][k]
+CacheLifetime == \A c \in Caches, k \in Keys :
+    /\ cache[c][k].until <= cache[c][k].at + CacheWindow
+    /\ cache[c][k].row.value # 0 => cache[c][k].until <= cache[c][k].row.expiry
 ReadMinimum == minimumOK
+\* Reachability, not safety: TLC must find two live caches holding different revisions of a key, the accepted
+\* non-monotonic read across a spread key (kv.md §16). Checked only with Spread > 1.
+SpreadAgree == \A c, d \in Caches, k \in Keys :
+    (cache[c][k].until > now /\ cache[d][k].until > now) => cache[c][k].revision = cache[d][k].revision
 ReadVisibility == visibilityOK
 =============================================================================

@@ -278,3 +278,74 @@ async fn a_holder_missing_an_artifact_is_skipped_for_that_artifact_until_recheck
     tokio::time::sleep(RECHECK).await;
     assert_eq!(select(H), ["a", "b"]);
 }
+
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn hot_kv_keys_spread_over_their_first_ranked_caches_by_load() {
+    let admin = Admin::new();
+    let spread = Spread::new(&admin);
+    let members = members(&[
+        ("a", ""),
+        ("b", ""),
+        ("c", ""),
+        ("d", ""),
+        ("e", ""),
+        ("f", ""),
+    ]);
+    let hash = hash_of("kv", "ns", b"hot");
+    let ranked = placement::rank(hash, members.values());
+    let first = |spread: &Spread, key: &[u8]| {
+        let hash = hash_of("kv", "ns", key);
+        let order = spread.order("ns", key, hash, placement::rank(hash, members.values()));
+        assert_eq!(order.len(), members.len(), "every reader stays a fallback");
+        order[0].node_id.clone()
+    };
+
+    // A cold key keeps its preferred cache.
+    for _ in 0..HOT_READS_PER_SECOND - 1 {
+        assert_eq!(first(&spread, b"hot"), ranked[0].node_id);
+    }
+    // Hot, it spreads evenly over its first SPREAD_MAX ranked caches and no further.
+    for _ in 0..2 * HOT_READS_PER_SECOND {
+        first(&spread, b"hot");
+    }
+    let mut served = BTreeMap::<String, u32>::new();
+    for _ in 0..4 * HOT_READS_PER_SECOND {
+        *served.entry(first(&spread, b"hot")).or_default() += 1;
+    }
+    let expected: BTreeSet<String> = ranked[..SPREAD_MAX]
+        .iter()
+        .map(|m| m.node_id.clone())
+        .collect();
+    assert_eq!(served.keys().cloned().collect::<BTreeSet<_>>(), expected);
+    let (low, high) = (
+        served.values().min().unwrap(),
+        served.values().max().unwrap(),
+    );
+    assert!(high - low <= 1, "uneven spread: {served:?}");
+
+    // A busy cache is skipped while others are idle.
+    let busy: Vec<_> = ranked[..SPREAD_MAX - 1]
+        .iter()
+        .map(|m| spread.busy(&m.address))
+        .collect();
+    assert_eq!(first(&spread, b"hot"), ranked[SPREAD_MAX - 1].node_id);
+    drop(busy);
+
+    // The heat lasts into the next second, then decays.
+    sleep(Duration::from_millis(1_500)).await;
+    assert_ne!(
+        (0..SPREAD_MAX)
+            .map(|_| first(&spread, b"hot"))
+            .collect::<BTreeSet<_>>()
+            .len(),
+        1
+    );
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(first(&spread, b"hot"), ranked[0].node_id);
+    let metrics = admin.render();
+    assert!(
+        metrics.contains("kv_spread_reads_total{cache=\"promoted\"}"),
+        "{metrics}"
+    );
+}

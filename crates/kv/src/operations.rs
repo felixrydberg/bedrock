@@ -16,7 +16,7 @@ use bedrock_lib::kv::{
 };
 use bedrock_lib::membership;
 use bedrock_lib::replication::pb;
-use bedrock_lib::transport::{Caller, Peers};
+use bedrock_lib::transport::Caller;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prost::Message;
 use serde::Deserialize;
@@ -33,7 +33,6 @@ pub struct Values {
     client: Arc<Client>,
     directory: Arc<kv::DirectoryView>,
     members: Arc<membership::View>,
-    peers: Arc<Peers>,
     node_id: String,
     cell: String,
     cache: Arc<ValueCache>,
@@ -47,7 +46,6 @@ impl Values {
         admin: &bedrock_lib::admin::Admin,
         directory: Arc<kv::DirectoryView>,
         members: Arc<membership::View>,
-        peers: Arc<Peers>,
         node_id: String,
         cell: String,
         budget_bytes: u64,
@@ -63,7 +61,6 @@ impl Values {
             client: directory.client.clone(),
             directory,
             members,
-            peers,
             node_id,
             cell,
             cache: Arc::new(ValueCache::new(admin, budget_bytes)),
@@ -202,11 +199,10 @@ impl Values {
         minimum: u64,
     ) -> Result<pb::GetReply, Status> {
         let members = self.members.members()?;
-        let hash = bedrock_lib::placement::hash_of("kv", &record.id, key);
-        let candidates =
-            bedrock_lib::relays::sources::readers(members.values(), self.peers.health(), hash);
+        let candidates = self.client.kv_caches(members.values(), &record.id, key);
         let mut last = Status::unavailable("no healthy KV cache in this cell");
         for member in candidates {
+            let _busy = self.client.spread().busy(&member.address);
             let result = if member.node_id == self.node_id {
                 self.local(record, key, minimum).await
             } else {
