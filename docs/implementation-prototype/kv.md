@@ -846,6 +846,28 @@ Metrics, with no namespace labels: `kv_value_cache_lookups{result}`, `kv_value_c
 `kv_value_cache_rejected{reason=frequency|share}`, `kv_value_cache_evicted{reason=expired|pressure|share}`,
 `kv_value_cache_bytes` and the `kv_read_seconds` histogram.
 
+### Hot-key spreading (#88 / B-41)
+
+A key's preferred cache is the first ready, healthy member in rendezvous order. A hot key would overload that one
+cache, so each caller (the REST front in `bedrock-kv` and the Worker binding in `compute`) also counts its own reads per
+key in a decaying count-min sketch (`Spread` in `lib/relays/sources.rs`). A key read at least 50 times per second at
+that caller is spread over its first `1 + rate / 50` ranked caches, at most 4. Each read goes to the cache this caller
+has the fewest calls in flight to, and ties rotate. The rest of the ranked list stays behind it for fallback. Load and
+heat come only from the caller's own traffic: there is no heartbeat and no extra reply field, so a key that is hot only
+across many callers is not spread (user decision 2026-12-12).
+
+Each spread cache fills from the namespace actor on its own miss, coalesced and bounded there, so the actor sees at
+most one fetch per spread cache per cache window. Caches never copy values from each other, because a copy would
+restart the 60-second window. Reads without a minimum revision may therefore return an older live value after a newer
+one, from two caches whose windows differ. This is accepted (user decision 2026-12-12), and `kv_actor-spread` checks
+that every other cache guarantee holds with two caches per key. Spreading spreads reads; it adds no write capacity to
+the namespace's one writer.
+
+Metrics: `kv_spread_reads{cache=preferred|promoted}`, `kv_spread_extra_copies` (cache copies beyond each hot key's
+preferred cache) and the top-N `kv_top_hot_key_reads_per_second{namespace,key}`, the only per-key series, capped at 20
+keys. Per-cache hit distribution is `kv_value_cache_lookups` per node, actor load is `read_limit_running` and
+`read_coalesced` for source `kv_holder`, and latency is `kv_read_seconds`.
+
 The L1 recent-update window (`l1_recent_window_seconds`) is for pushed datasets and belongs in `quicksilver/storage`.
 Nothing evicts pushed data yet (Quicksilver is `full_replica`), so the window takes effect when pushed-data eviction
 exists.
@@ -938,6 +960,8 @@ Implement per-node L1, relay-assigned L2 hash ranges for Quicksilver, healthy-pe
 ### Phase 6 — Advanced Optimization
 
 Add `full_replica` placement, adaptive cache promotion, regional load balancing, improved recovery, and optional engine-specific repair mechanisms.
+
+Adaptive cache promotion and load balancing for customer KV landed with #88 / B-41 (§16, Hot-key spreading).
 
 ---
 

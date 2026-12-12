@@ -120,16 +120,7 @@ pub async fn get(
     for _ in 0..2 {
         let table = client.routes("kv", seen).await?;
         seen = Some(table.revision);
-        let ranked = crate::placement::rank(
-            crate::placement::hash_of("kv", &record.id, key),
-            table
-                .members
-                .values()
-                .filter(|m| m.status == crate::replication::pb::member::Status::Ready as i32),
-        );
-        let addresses: Vec<_> = ranked.iter().map(|m| m.address.clone()).collect();
-        let usable = client.route(&addresses);
-        for member in ranked.iter().filter(|m| usable.contains(&&m.address)) {
+        for member in client.kv_caches(table.members.values(), &record.id, key) {
             let mut request = tonic::Request::new(crate::replication::pb::GetRequest {
                 dataset: "kv".into(),
                 namespace: record.id.clone(),
@@ -139,6 +130,7 @@ pub async fn get(
             request
                 .metadata_mut()
                 .insert(DIRECTORY_REVISION, directory.minimum().into());
+            let _busy = client.spread().busy(&member.address);
             match client
                 .call_member(member, |channel| async move {
                     let response = crate::replication::pb::reads_client::ReadsClient::new(channel)

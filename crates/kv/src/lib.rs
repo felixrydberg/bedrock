@@ -105,7 +105,6 @@ pub async fn run(config: KvConfig) -> Result<(), ConfigError> {
         &admin,
         directory_view.clone(),
         members.clone(),
-        peers.clone(),
         config.node.node_id.clone(),
         config.node.location.cell.clone(),
         memory_mb.saturating_mul(1024 * 1024) / 2,

@@ -27,7 +27,7 @@ use crate::admin::Admin;
 use crate::datasets::capabilities::{GATEWAY, QUICKSILVER};
 use crate::membership::{self, Directories};
 use crate::placement;
-use crate::relays::sources::{Sources, readers};
+use crate::relays::sources::{Sources, Spread, readers};
 use crate::replication::pb;
 use crate::transport::{Class, Peers, tls};
 
@@ -130,6 +130,7 @@ pub struct Client {
     home: Option<Location>,
     tables: Mutex<BTreeMap<String, (Arc<Table>, Instant)>>,
     sources: Sources,
+    spread: Spread,
     refreshes: Family<RefreshLabels, Counter>,
 }
 
@@ -149,8 +150,27 @@ impl Client {
             home: None,
             tables: Mutex::default(),
             sources: Sources::default(),
+            spread: Spread::new(admin),
             refreshes,
         }
+    }
+
+    /// Hot-key spreading for customer-KV reads (#88 / B-41): hold [`Spread::busy`] across each call to a cache.
+    pub fn spread(&self) -> &Spread {
+        &self.spread
+    }
+
+    /// The customer-KV value caches to ask for `key` of `namespace`, in order: [`readers`] with a hot key's least busy
+    /// promoted cache first ([`Spread::order`]).
+    pub fn kv_caches<'a>(
+        &self,
+        members: impl IntoIterator<Item = &'a pb::Member>,
+        namespace: &str,
+        key: &[u8],
+    ) -> Vec<&'a pb::Member> {
+        let hash = placement::hash_of("kv", namespace, key);
+        let readers = readers(members, self.peers.health(), hash);
+        self.spread.order(namespace, key, hash, readers)
     }
 
     /// Adds sibling cells' relays, by cell, for [`Client::routes_in`].
