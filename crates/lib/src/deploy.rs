@@ -256,14 +256,22 @@ impl Deployer {
         let wait = wait.map(distinct).transpose()?;
         let record_key = deployment_key(deployment_id)?;
         let active_key = active_key(&record.worker_id)?;
-        // The finalize must fit one bulk, at its largest `cdn_revision`, or the claim would stay pending.
+        // The finalize must fit one bulk, at its largest `cdn_revision`, or the claim would stay pending. It reads, and
+        // so rewrites, the active pointer only when it sets it.
+        let finalize_keys = if activate {
+            vec![record_key.clone(), active_key.clone()]
+        } else {
+            vec![record_key.clone()]
+        };
         let largest = Deployment {
             cdn_revision: u64::MAX,
             state: State::Deleted as i32,
             ..record.clone()
         };
-        let finalize = encoded_change_len(&record_key, Some(&largest.encode_to_vec()))
-            + encoded_change_len(&active_key, Some(deployment_id.as_bytes()));
+        let mut finalize = encoded_change_len(&record_key, Some(&largest.encode_to_vec()));
+        if activate {
+            finalize += encoded_change_len(&active_key, Some(deployment_id.as_bytes()));
+        }
         if finalize > self.publisher.bulk_max_bytes {
             return Err(Error::Invalid(format!(
                 "a record of {finalize} bytes exceeds the {}-byte bulk cap",
@@ -300,7 +308,7 @@ impl Deployer {
         }
         record.state = State::Live as i32;
         let value = record.encode_to_vec();
-        self.transact(&[record_key.clone(), active_key.clone()], |found| {
+        self.transact(&finalize_keys, |found| {
             let mut changes = Vec::new();
             match stored(&found[0])? {
                 Some(stored) if stored.is(State::Live) => {}

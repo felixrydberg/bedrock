@@ -301,6 +301,31 @@ async fn check() -> Vec<String> {
         Some("a")
     );
     let expected = retained(&client, "a", &a).await.unwrap();
+    // A reused ID with the same bundle but other asset bytes or content type is refused before any CDN write; the
+    // same files in another order are the same request.
+    for changed in [
+        {
+            let mut files = a.clone();
+            files[1].bytes = Bytes::from_static(b"other bytes");
+            files
+        },
+        {
+            let mut files = a.clone();
+            files[1].content_type = "text/plain".into();
+            files
+        },
+    ] {
+        let (reused, writes) = deployer(usize::MAX, false);
+        assert!(matches!(
+            reused.deploy(request("a", &changed, false)).await,
+            Err(Error::Invalid(_))
+        ));
+        // Only the refusal's Quicksilver proof was committed.
+        assert_eq!(usize::MAX - writes.budget.load(Ordering::SeqCst), 1);
+    }
+    let reordered: Vec<File> = a.iter().rev().cloned().collect();
+    full.deploy(request("a", &reordered, false)).await.unwrap();
+    assert_eq!(retained(&client, "a", &a).await.unwrap(), expected);
     // A deploy on the started cluster counts the commits a whole deploy takes.
     let m = files("m");
     let (counted, writes) = deployer(usize::MAX, false);
