@@ -28,7 +28,8 @@ const CAPABILITIES: &[Capability] = &[
         dataset: QUICKSILVER,
         pushed: true,
         full_replica: true,
-        namespaces: &["infrastructure"],
+        // `deployments`: the deploy control plane's records (#97 / B-50).
+        namespaces: &["infrastructure", "deployments"],
         ranged_service: Some(QUICKSILVER),
     },
     Capability {

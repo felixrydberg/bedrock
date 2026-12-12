@@ -191,7 +191,7 @@ Rules this implies:
 | [B-47](https://github.com/felixrydberg/bedrock/issues/95) | Filesystem `CacheStorage` adapter | CDN | `cdn/artifact_storage` | B-36 |
 | [B-49](https://github.com/felixrydberg/bedrock/issues/96) | Large-object and range transfers | CDN | `cdn/artifact_transfer` | B-36 |
 | **L — Compute and deploy control plane (future)** |||||
-| [B-50](https://github.com/felixrydberg/bedrock/issues/97) | Deploy control plane: publish, activate, roll back, delete | Compute | not decided | B-24, B-33, B-45 |
+| [B-50](https://github.com/felixrydberg/bedrock/issues/97) | Deploy control plane: publish, activate, roll back, delete | Compute | `lib/deploy` | B-24, B-33, B-45 |
 | [B-51](https://github.com/felixrydberg/bedrock/issues/98) | Gateway: Worker and Pages request routing | Compute | `gateway` | B-35, B-50, B-57 |
 | [B-48](https://github.com/felixrydberg/bedrock/issues/99) | Compiled Worker artifact caching | Compute | not decided | B-51 |
 | [B-52](https://github.com/felixrydberg/bedrock/issues/100) | Deploy end-to-end acceptance | Compute | not decided | B-29, B-36, B-50, B-51 |
@@ -814,8 +814,11 @@ Created: [#96](https://github.com/felixrydberg/bedrock/issues/96) — Feature �
 KV, CDN and (later) Compute are backing services. Everything that knows about Workers, deployments, assets or revisions lives
 here (decision 17: "Pages" is API wording only), as a client of those services. Nothing in tracks A-K depends on this track. Worker execution runs in `bedrock-compute`
 through S-10's shared execution layer: a Worker request is a stateless sandbox invocation of a CDN artifact, not an
-actor. B-51 routes it to a compute host, and B-52/B-60 exercise it. The deploy control plane's crate is decided when
-the track starts.
+actor. B-51 routes it to a compute host, and B-52/B-60 exercise it. The deploy control plane is `lib/deploy` (B-50, decided
+2026-12-08): its records live in Quicksilver's own `deployments` namespace, and activation, rollback and delete are
+transactions that commit only at the namespace revision they read (`If-Match`). A record is pending, live or deleted
+(decided 2026-12-09); delete marks it deleted before releasing and never removes it, so a deleted ID is never deployed
+again (`docs/spec/deploy.tla`).
 
 ---
 

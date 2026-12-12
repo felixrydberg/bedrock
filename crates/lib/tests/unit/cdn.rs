@@ -126,11 +126,17 @@ struct Checked(Arc<Writer>, Arc<Faults>, Arc<Store>);
 
 #[async_trait]
 impl Bulks for Checked {
-    async fn commit(&self, namespace: &str, changes: Changes) -> Result<u64, Error> {
+    async fn commit(
+        &self,
+        dataset: &str,
+        namespace: &str,
+        changes: Changes,
+        expected: Option<u64>,
+    ) -> Result<u64, Error> {
         if self.1.fail() {
             return Err(Error::Unavailable("injected".into()));
         }
-        let revision = Bulks::commit(&self.0, namespace, changes).await?;
+        let revision = Bulks::commit(&self.0, dataset, namespace, changes, expected).await?;
         let values = self.0.bootstrap(CDN, namespace).await.unwrap().values;
         for (key, value) in &values {
             let Some(rest) = key.strip_prefix(b"path/") else {
@@ -335,9 +341,13 @@ async fn a_publish_that_can_never_succeed_uploads_and_writes_nothing() {
 #[tokio::test]
 async fn the_write_api_client_posts_one_bulk_and_maps_rejections() {
     use axum::routing::post;
-    // The first key picks the answer; every request goes to the one namespace the client accepts.
-    let answer = |body: Bytes| async move {
+    // The first key picks the answer; every request goes to the one namespace the client accepts. An expectation
+    // other than 7 conflicts at head 7.
+    let answer = |headers: axum::http::HeaderMap, body: Bytes| async move {
         let bulk = crate::replication::pb::Bulk::decode(body).unwrap();
+        if headers.get("if-match").is_some_and(|e| e != "7") {
+            return (StatusCode::PRECONDITION_FAILED, "7".into());
+        }
         match &bulk.changes[0].key[..] {
             b"big" => (StatusCode::PAYLOAD_TOO_LARGE, String::new()),
             b"busy" => (StatusCode::TOO_MANY_REQUESTS, String::new()),
@@ -354,15 +364,20 @@ async fn the_write_api_client_posts_one_bulk_and_maps_rejections() {
         tls: None,
     };
     let changes: Changes = vec![(b"a".to_vec(), Some(Vec::new())), (b"b".to_vec(), None)];
-    assert_eq!(api.commit(NS, changes.clone()).await, Ok(2));
+    assert_eq!(api.commit(CDN, NS, changes.clone(), None).await, Ok(2));
+    assert_eq!(api.commit(CDN, NS, changes.clone(), Some(7)).await, Ok(2));
+    assert_eq!(
+        api.commit(CDN, NS, changes.clone(), Some(6)).await,
+        Err(Error::Conflict(7))
+    );
     let first = |key: &[u8]| vec![(key.to_vec(), None)];
-    let big = api.commit(NS, first(b"big")).await;
+    let big = api.commit(CDN, NS, first(b"big"), None).await;
     assert!(matches!(big, Err(Error::Invalid(_))));
-    let busy = api.commit(NS, first(b"busy")).await;
+    let busy = api.commit(CDN, NS, first(b"busy"), None).await;
     assert!(matches!(busy, Err(Error::Unavailable(_))));
     // Refused before sending: a 404 from the stub would be Unavailable.
     for namespace in ["", "deployments/x", "x?y", ".."] {
-        let result = api.commit(namespace, changes.clone()).await;
+        let result = api.commit(CDN, namespace, changes.clone(), None).await;
         assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
     }
 }

@@ -59,6 +59,7 @@ The logical hierarchy is:
 ```text
 Dataset: quicksilver
   Namespace: infrastructure
+  Namespace: deployments      (deploy control plane records, B-50)
 
 Dataset: kv
   Namespace: customer-123/store-A
