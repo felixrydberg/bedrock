@@ -303,6 +303,7 @@ dependencies = [
  "bytes",
  "figment",
  "foyer",
+ "lru",
  "madsim-tokio",
  "madsim-tonic",
  "object_store",

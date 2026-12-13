@@ -316,6 +316,47 @@ async fn memory_meets_the_cache_contract() {
 }
 
 #[tokio::test]
+async fn l1_meets_the_cache_contract() {
+    contract(&L1::new(1 << 20)).await;
+}
+
+/// #94 acceptance: L1 evicts its least recently used artifacts by bytes, keeps no artifact larger than itself and
+/// evicts nothing for one, counts a repeated put once, and never touches the L2 cache beside it.
+#[tokio::test]
+async fn l1_evicts_least_recently_used_bytes_and_never_l2() {
+    let artifact = |n: u8| Bytes::from(vec![n; 4]);
+    let hash = |n: u8| Hash::of(&artifact(n));
+    let l2 = Arc::new(Memory::default());
+    let artifacts = Artifacts::new(
+        Arc::new(Memory::with(&[])),
+        l2.clone(),
+        StorageHealth::new(&Admin::new()),
+    );
+    let l1 = L1::new(12);
+    for n in 0..3 {
+        artifacts.fill(&hash(n), artifact(n)).await;
+        l1.put(&hash(n), body(artifact(n))).await.unwrap();
+    }
+    l1.put(&hash(0), body(artifact(0))).await.unwrap();
+    assert_eq!(l1.usage().unwrap(), 12, "a repeated put counts once");
+    // 0 was just used, so 1 is the least recently used.
+    l1.put(&hash(3), body(artifact(3))).await.unwrap();
+    assert!(!l1.contains(&hash(1)).await.unwrap());
+    assert!(l1.contains(&hash(0)).await.unwrap());
+    assert_eq!(l1.usage().unwrap(), 12);
+
+    let big = Bytes::from(vec![9; 13]);
+    l1.put(&Hash::of(&big), body(big.clone())).await.unwrap();
+    assert!(!l1.contains(&Hash::of(&big)).await.unwrap());
+    assert_eq!(l1.inventory().unwrap().len(), 3, "nothing evicted for it");
+
+    // L1's evictions left L2 whole, and L2's leave L1 serving.
+    assert_eq!(artifacts.inventory().unwrap().len(), 3);
+    artifacts.evict(&hash(0)).await.unwrap();
+    assert!(l1.get(&hash(0)).await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn foyer_meets_the_cache_contract() {
     let dir = tempfile::tempdir().unwrap();
     contract(&Foyer::open(dir.path(), 4, 16).await.unwrap()).await;

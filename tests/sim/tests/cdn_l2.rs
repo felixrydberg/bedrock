@@ -407,7 +407,7 @@ async fn the_second_holder_falls_back_to_s3_when_the_first_fails() {
         .unwrap();
 }
 
-/// A non-holder's retrieval (#83 / B-35) over `owners`, reading S3 from `origin`.
+/// A non-holder's retrieval (#83 / B-35) over `owners`, reading S3 from `origin`, with a 1 MiB L1 (#94 / B-46).
 #[cfg(madsim)]
 fn reader(
     owners: &[(&str, String)],
@@ -429,6 +429,7 @@ fn reader(
     let (members, directory) = view(owners);
     bedrock_cdn::artifact_transfer::Retrieval::new(
         transfer,
+        Some(Arc::new(bedrock_cdn::artifact_storage::L1::new(1 << 20))),
         Box::new(move || Ok((members.clone(), directory.clone()))),
         "reader".into(),
         String::new(),
@@ -487,14 +488,19 @@ async fn retrieval_reads_l2_and_falls_back_to_s3_when_both_holders_fail() {
             let owners = [("a", hung.to_string()), ("b", "10.0.0.3:7000".to_owned())];
             let origin = Arc::new(Counted::default());
             let started = bedrock_lib::monotonic_now();
-            let got = reader(&owners, origin.clone())
-                .get_artifact("cell-a", &sha256)
-                .await;
+            let retrieval = reader(&owners, origin.clone());
+            let got = retrieval.get_artifact("cell-a", &sha256).await;
             let took = bedrock_lib::monotonic_now() - started;
             assert_eq!(got.unwrap(), Some(artifact()));
             assert_eq!(origin.gets.load(Ordering::SeqCst), 1);
             // The hung holder is asked by the L2 tier and again as a peer, each bounded by `TIMEOUT`.
             assert!(took < TIMEOUT * 2 + Duration::from_secs(1), "{took:?}");
+            // #94: the repeat read is answered by the reader's L1 at once, asking neither holder nor S3.
+            let started = bedrock_lib::monotonic_now();
+            let got = retrieval.get_artifact("cell-a", &sha256).await;
+            assert_eq!(got.unwrap(), Some(artifact()));
+            assert_eq!(origin.gets.load(Ordering::SeqCst), 1);
+            assert!(bedrock_lib::monotonic_now() - started < Duration::from_millis(100));
         })
         .await
         .unwrap();

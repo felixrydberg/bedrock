@@ -62,6 +62,9 @@ pub struct CdnConfig {
     /// S3 garbage collection, set only on the designated cell's nodes (#92 / B-44).
     #[serde(default)]
     pub gc: Option<gc::GcConfig>,
+    /// The optional in-memory L1 that retrieval reads first, in MiB; 0 leaves it out (#94 / B-46).
+    #[serde(default)]
+    pub l1_mb: u64,
 }
 
 /// The artifact cache's engine (#95 / B-47); both store under `data_dir/cdn-artifacts`.
@@ -92,6 +95,7 @@ impl From<ServiceConfig> for CdnConfig {
             cache_engine: CacheEngine::default(),
             idle_window_s: default_idle_window_s(),
             gc: None,
+            l1_mb: 0,
         }
     }
 }
@@ -111,6 +115,7 @@ impl fmt::Debug for CdnConfig {
             .field("cache_engine", &self.cache_engine)
             .field("idle_window_s", &self.idle_window_s)
             .field("gc", &self.gc)
+            .field("l1_mb", &self.l1_mb)
             .finish()
     }
 }
@@ -186,6 +191,7 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
         cache_engine,
         idle_window_s,
         gc,
+        l1_mb,
     } = config.into();
     config.validate()?;
     if let Some(gc) = &gc
@@ -307,9 +313,13 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
         &protection,
         &cdn_metrics,
     ));
-    // Callers retrieve artifacts through the cache, L2 holders, peers and S3, and path rows from their owners (#83 / B-35).
+    // Callers retrieve artifacts through the L1 (#94 / B-46), the cache, L2 holders, peers and S3, and path rows from their owners (#83 / B-35).
+    let l1 = (l1_mb > 0).then(|| {
+        Arc::new(artifact_storage::L1::new(l1_mb.saturating_mul(1 << 20))) as Arc<dyn CacheStorage>
+    });
     let retrieval = Retrieval::new(
         transfer.clone(),
+        l1,
         placement(members.clone()),
         config.node.node_id.clone(),
         config.node.location.failure_domain.clone(),

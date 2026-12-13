@@ -57,7 +57,8 @@ Reuse the shared L2 range placement (`kv.md` §9–10, `feature-drafts.md` §4 d
 - L2 owners keep path rows and ref keys on disk and never evict them.
 - Maintain two verified replicas per retained artifact while it is in use. Artifacts no owner of their range used (served
   or newly retained) within a configurable idle window are evicted from L2 and fetched from S3 again on the next miss; a
-  holder asks the other holders before it evicts, so both agree. Under storage pressure the least recently used go first.
+  holder asks the other holders before it evicts, so both agree. Under storage pressure the least popular go first: those
+  with the fewest reads on this node, older reads counting less (#94 / B-46).
   Released artifacts, and those of ranges a node no longer owns, are evicted by each holder from its own copy (#92 / B-44).
 - Health reaches the relays' range assignment, so unhealthy nodes get no new ranges.
 - Track local artifact availability independently of range ownership.
@@ -66,7 +67,9 @@ Reuse the shared L2 range placement (`kv.md` §9–10, `feature-drafts.md` §4 d
   range retains is cached, proved absent from S3, or idle (#92 / B-44) with the ref keys it had when found so. A handoff
   therefore never drops the last holder of an artifact S3 still has and that is in use; an idle one may have no holder,
   and its next read comes from S3 (#91 / B-43, [membership.md](../spec/membership.md)).
-- Allow L1 to cache path rows and artifact bytes (by sha256) in memory independently, with automatic eviction.
+- An optional L1 (`l1_mb`, off by default) keeps artifact bytes by sha256 in memory, least recently used evicted first,
+  apart from L2: retrieval reads it first and fills it, nothing else sees it, and its evictions never touch L2
+  (#94 / B-46). Path rows are cached by the Gateway (B-51), not here.
 
 ### Declarative Retention
 

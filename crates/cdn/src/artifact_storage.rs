@@ -30,6 +30,8 @@ pub use self::foyer::Foyer;
 mod filesystem;
 #[cfg(not(madsim))]
 pub use self::filesystem::Filesystem;
+mod l1;
+pub use self::l1::L1;
 
 use bedrock_lib::cdn::error_context;
 pub use bedrock_lib::cdn::{Hash, Origin};
@@ -63,7 +65,7 @@ pub trait CacheStorage: Send + Sync {
     async fn contains(&self, hash: &Hash) -> StorageResult<bool>;
     /// Removes the artifact; removing an absent one succeeds.
     async fn delete(&self, hash: &Hash) -> StorageResult<()>;
-    /// The local artifact inventory, with sizes, in hash order. It survives restarts.
+    /// The local artifact inventory, with sizes, in hash order. The L2 adapters keep it across restarts.
     fn inventory(&self) -> StorageResult<Vec<(Hash, u64)>>;
     /// Bytes of artifacts in the inventory.
     fn usage(&self) -> StorageResult<u64>;

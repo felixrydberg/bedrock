@@ -356,10 +356,20 @@ fn placed(holders: &[(&str, &str)]) -> Placement {
 
 /// `reader`'s retrieval, with `holders` (node ID and address) owning the whole ring in that order.
 fn retrieval(reader: &Node, holders: &[(&str, &str)]) -> Retrieval {
+    retrieval_with(reader, holders, None)
+}
+
+/// As [`retrieval`], reading `l1` first.
+fn retrieval_with(
+    reader: &Node,
+    holders: &[(&str, &str)],
+    l1: Option<Arc<dyn CacheStorage>>,
+) -> Retrieval {
     // Its own registry: the reader's already holds the protection metrics.
     let admin = Admin::new();
     Retrieval::new(
         reader.transfer.clone(),
+        l1,
         placed(holders),
         "reader".into(),
         String::new(),
@@ -393,6 +403,49 @@ async fn steady_state_reads_come_from_an_l2_holder() {
     // The holder served its copy and read nothing from S3 for it.
     assert_eq!(holder_origin.gets.load(Ordering::SeqCst), 1);
     assert!(reader.cache.contains(&hash).await.unwrap());
+}
+
+/// #94 acceptance: a popular artifact keeps being served from the reader's L1 after both L2 copies were evicted, so
+/// it costs no further holder or S3 read; without L1 the same read goes back to S3 through the holder.
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_reads_are_served_from_l1_after_l2_evicts() {
+    for with_l1 in [true, false] {
+        let artifact = artifact(CHUNK + 3);
+        let hash = Hash::of(&artifact);
+        let holder_origin = Gated::new(&[&artifact], true);
+        let holder = node(holder_origin.clone());
+        let addr = serve(holder.transfer.clone()).await;
+        let origin = Gated::new(&[], true);
+        let reader = node(origin.clone());
+        let l1 = with_l1.then(|| Arc::new(crate::artifact_storage::L1::new(1 << 20)));
+        let retrieval = retrieval_with(
+            &reader,
+            &[("h1", &addr)],
+            l1.clone().map(|l1| l1 as Arc<dyn CacheStorage>),
+        );
+
+        let got = retrieval.get_artifact("cell-a", &hash).await.unwrap();
+        assert_eq!(got.unwrap(), artifact);
+        assert_eq!(holder_origin.gets.load(Ordering::SeqCst), 1);
+        if let Some(l1) = &l1 {
+            assert!(l1.contains(&hash).await.unwrap(), "every answer fills L1");
+        }
+        // B-44 evicts both L2 copies; L1 keeps its own.
+        reader.transfer.artifacts.evict(&hash).await.unwrap();
+        holder.transfer.artifacts.evict(&hash).await.unwrap();
+        for _ in 0..3 {
+            let got = retrieval.get_artifact("cell-a", &hash).await.unwrap();
+            assert_eq!(got.unwrap(), artifact);
+            reader.transfer.artifacts.evict(&hash).await.unwrap();
+        }
+        let s3_reads = holder_origin.gets.load(Ordering::SeqCst);
+        if with_l1 {
+            assert_eq!(s3_reads, 1, "L1 answered every repeat read");
+        } else {
+            assert!(s3_reads > 1, "without L1 the repeats read S3 again");
+        }
+        assert_eq!(origin.gets.load(Ordering::SeqCst), 0);
+    }
 }
 
 /// #83 acceptance: with both L2 holders down, the artifact still comes from S3.

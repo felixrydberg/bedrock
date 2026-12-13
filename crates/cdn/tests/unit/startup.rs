@@ -48,6 +48,7 @@ fn cdn_config_takes_s3_and_the_cache_size() {
             relays = ["relay-1:7300"]
             cache_mb = 64
             cache_engine = "filesystem"
+            l1_mb = 32
             [location]
             region = "eu"
             dc = "arn1"
@@ -62,6 +63,7 @@ fn cdn_config_takes_s3_and_the_cache_size() {
         let config: CdnConfig = node::load().map_err(|e| e.0)?;
         assert_eq!(config.cache_mb, 64);
         assert_eq!(config.cache_engine, CacheEngine::Filesystem);
+        assert_eq!(config.l1_mb, 32);
         assert_eq!(config.s3.as_ref().unwrap().bucket, "bedrock");
         assert!(!format!("{config:?}").contains("private-s3-key"));
         // The selected engine opens its own layout under the data directory.
@@ -93,6 +95,7 @@ fn cdn_config_takes_s3_and_the_cache_size() {
         let defaults = CdnConfig::from(config.service);
         assert_eq!(defaults.cache_mb, 10 * 1024);
         assert_eq!(defaults.cache_engine, CacheEngine::Foyer);
+        assert_eq!(defaults.l1_mb, 0, "L1 is optional and off by default");
         Ok(())
     });
 }
