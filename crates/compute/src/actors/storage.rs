@@ -202,6 +202,8 @@ impl Storage {
     ) -> Result<rusqlite::Result<R>, Error> {
         self.check()?;
         let _serial = self.0.sql.lock().await;
+        // The transaction before may have fenced the storage while this one waited.
+        self.check()?;
         if self.lock().is_none() {
             let size = self.get(vec![SIZE_KEY.to_vec()]).await?;
             let size = match size.first().and_then(|v| v.value.as_deref()) {
