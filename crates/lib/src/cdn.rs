@@ -240,6 +240,8 @@ pub enum Error {
     Invalid(String),
     /// S3 or the write API failed after every attempt; a rerun may succeed.
     Unavailable(String),
+    /// The namespace moved past the bulk's expected revision to this head; nothing was written.
+    Conflict(u64),
 }
 
 impl fmt::Display for Error {
@@ -247,6 +249,7 @@ impl fmt::Display for Error {
         match self {
             Error::Invalid(reason) => write!(f, "invalid cdn publish: {reason}"),
             Error::Unavailable(reason) => write!(f, "cdn publish unavailable: {reason}"),
+            Error::Conflict(head) => write!(f, "namespace moved on to revision {head}"),
         }
     }
 }
@@ -259,36 +262,50 @@ impl From<Malformed> for Error {
     }
 }
 
-/// Commits one bulk to a namespace of the `cdn` dataset and returns its revision.
+/// Commits one bulk to a namespace and returns its revision. With `expected`, it commits only while the namespace's head
+/// is that revision, and answers [`Error::Conflict`] otherwise.
 #[async_trait]
 pub trait Bulks: Send + Sync {
-    async fn commit(&self, namespace: &str, changes: Changes) -> Result<u64, Error>;
+    async fn commit(
+        &self,
+        dataset: &str,
+        namespace: &str,
+        changes: Changes,
+        expected: Option<u64>,
+    ) -> Result<u64, Error>;
 }
 
 /// An in-process writer, as in simulation and on the API node itself.
 #[async_trait]
 impl Bulks for Arc<Writer> {
-    async fn commit(&self, namespace: &str, changes: Changes) -> Result<u64, Error> {
+    async fn commit(
+        &self,
+        dataset: &str,
+        namespace: &str,
+        changes: Changes,
+        expected: Option<u64>,
+    ) -> Result<u64, Error> {
         let write = Write {
-            dataset: CDN.into(),
+            dataset: dataset.into(),
             namespace: namespace.into(),
             key: Vec::new(),
             operation: Operation::Bulk(changes),
             // A bulk sets or deletes fixed values, so committing it twice is harmless. An idempotency key would make
             // a republish after a release return the old revision and write nothing.
             idempotency_key: None,
-            expected: None,
+            expected,
         };
         Writer::commit(self, write)
             .await
             .map_err(|error| match error {
                 CommitError::Invalid(reason) => Error::Invalid(reason),
+                CommitError::Conflict { head } => Error::Conflict(head),
                 error => Error::Unavailable(error.to_string()),
             })
     }
 }
 
-/// `bedrock-api`'s bulk endpoint, `POST /v1/cdn/{namespace}`, on each voter in turn until the leader answers.
+/// `bedrock-api`'s bulk endpoint, `POST /v1/{dataset}/{namespace}`, on each voter in turn until the leader answers.
 pub struct WriteApi {
     pub addresses: Vec<String>,
     pub token: String,
@@ -299,20 +316,30 @@ const API_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[async_trait]
 impl Bulks for WriteApi {
-    async fn commit(&self, namespace: &str, changes: Changes) -> Result<u64, Error> {
-        // Also keeps the namespace one URI path segment.
-        scope(namespace)?;
+    async fn commit(
+        &self,
+        dataset: &str,
+        namespace: &str,
+        changes: Changes,
+        expected: Option<u64>,
+    ) -> Result<u64, Error> {
+        // Also keeps the dataset and namespace one URI path segment each.
+        scope(dataset, namespace)?;
         let changes = changes
             .into_iter()
             .map(|(key, value)| replication::pb::Change { key, value })
             .collect();
         let body = Bytes::from(replication::pb::Bulk { changes }.encode_to_vec());
         let request = |address: &str| {
-            hyper::Request::builder()
+            let mut request = hyper::Request::builder()
                 .method(hyper::Method::POST)
-                .uri(format!("/v1/{CDN}/{namespace}"))
+                .uri(format!("/v1/{dataset}/{namespace}"))
                 .header("host", crate::transport::host_of(address))
-                .header("authorization", format!("Bearer {}", self.token))
+                .header("authorization", format!("Bearer {}", self.token));
+            if let Some(expected) = expected {
+                request = request.header("if-match", expected.to_string());
+            }
+            request
                 .body(http_body_util::Full::new(body.clone()))
                 .map_err(|e| e.to_string())
         };
@@ -329,6 +356,11 @@ impl Bulks for WriteApi {
             StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => {
                 Err(Error::Invalid(format!("api answered {status}: {body}")))
             }
+            // The body is the head.
+            StatusCode::PRECONDITION_FAILED => Err(body.trim().parse().map_or_else(
+                |_| Error::Unavailable(format!("412 without a head: {body}")),
+                Error::Conflict,
+            )),
             status => Err(Error::Unavailable(format!("api answered {status}: {body}"))),
         }
     }
@@ -367,7 +399,7 @@ impl Publisher {
         deployment_id: &str,
         files: &[File],
     ) -> Result<u64, Error> {
-        scope(namespace)?;
+        scope(CDN, namespace)?;
         let mut artifacts = BTreeMap::new();
         let mut paths = BTreeMap::new();
         for file in files {
@@ -416,7 +448,7 @@ impl Publisher {
         paths: &[String],
         artifacts: &[Hash],
     ) -> Result<u64, Error> {
-        scope(namespace)?;
+        scope(CDN, namespace)?;
         let paths = paths
             .iter()
             .map(|path| path_key(deployment_id, path))
@@ -434,15 +466,15 @@ impl Publisher {
     async fn write(&self, namespace: &str, bulks: Vec<Changes>) -> Result<u64, Error> {
         let mut revision = 0;
         for bulk in bulks {
-            revision = retry(|| self.bulks.commit(namespace, bulk.clone())).await?;
+            revision = retry(|| self.bulks.commit(CDN, namespace, bulk.clone(), None)).await?;
         }
         Ok(revision)
     }
 }
 
 /// The writer's namespace check, run before anything is uploaded or sent.
-fn scope(namespace: &str) -> Result<(), Error> {
-    validate_scope(CDN, namespace).map_err(|e| Error::Invalid(e.to_string()))
+fn scope(dataset: &str, namespace: &str) -> Result<(), Error> {
+    validate_scope(dataset, namespace).map_err(|e| Error::Invalid(e.to_string()))
 }
 
 /// Consecutive runs of `changes`, each of at most `max_bytes` as the writer counts them; at least one.
@@ -473,8 +505,10 @@ fn split(changes: Changes, max_bytes: usize) -> Result<Vec<Changes>, Error> {
     Ok(bulks)
 }
 
-/// Runs `step` until it succeeds, it is [`Error::Invalid`], or [`ATTEMPTS`] have failed.
-async fn retry<T, F: Future<Output = Result<T, Error>>>(step: impl Fn() -> F) -> Result<T, Error> {
+/// Runs `step` until it succeeds, it fails for good, or [`ATTEMPTS`] have failed.
+pub(crate) async fn retry<T, F: Future<Output = Result<T, Error>>>(
+    step: impl Fn() -> F,
+) -> Result<T, Error> {
     let mut attempt = 1;
     loop {
         match step().await {

@@ -1,6 +1,6 @@
 # Write API Raft group model (#75 / B-09b)
 
-`raft_writer.tla` checks the write API as a fixed-voter Raft group over the B-11 namespace databases. Like
+`raft_writer.tla` checks the write API as a Raft group over the B-11 namespace databases, with its voters fixed. Like
 `cell.tla`, it abstracts Raft's voting and log matching, which the embedded `raft` library implements, into one chosen
 log with leader completeness. It checks Bedrock's side of that boundary, following
 `crates/lib/src/replication/{quorum,writer}.rs`.
@@ -76,12 +76,13 @@ TLC 2.19 (tools jar v1.8.0), Java 24, `-Xmx4g`.
 The model starts from empty databases and never loses a fsynced log. In the code, a voter of a group creates an empty
 log only while `raft.bootstrap` is set, which is for the group's first start: set it back to false once every voter has
 created its log. With it off, a voter that kept its disk restarts as usual, and one with an empty replacement disk
-refuses to start rather than vote again or lead without the committed entries it lost; rejoining it needs a membership
-change (B-67). While `raft.bootstrap` stays on, nothing stops a replaced disk from starting a new log. A group of one creates
+refuses to start rather than vote again or lead without the committed entries it lost; it rejoins as a new member
+with `raft.join` (B-67). While `raft.bootstrap` stays on, nothing stops a replaced disk from starting a new log. A group of one creates
 its log over existing databases after the highest Raft position any of them represents, as if truncated there; in
 durable mode that loses nothing, and in quorum mode a lost log loses what was committed but not yet persisted (the
 issue's known limit). No fairness or liveness is checked. The model does not prove raft-rs's voting, SlateDB's fencing implementation or
 checkpoint internals, retry expiry (`materialized.tla` checks it), multi-key values, bulk atomicity (also
-`materialized.tla`), relay streams, or membership changes (B-67). Restoring a namespace from its checkpoint is not
+`materialized.tla`), relay streams, or membership changes: [`raft_members.tla`](raft_members.md) checks those (#108 /
+B-67). Restoring a namespace from its checkpoint is not
 automated: the live database always covers its checkpoint, and the checkpoint is what keeps a truncated prefix
 recoverable if the live database must be rolled back.

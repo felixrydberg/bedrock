@@ -18,8 +18,9 @@ fn record() -> ApiKey {
     }
 }
 
-#[test]
-fn checksum_is_crc32_and_keys_round_trip() {
+// `generate` draws from the runtime RNG, which needs a runtime under madsim.
+#[tokio::test]
+async fn checksum_is_crc32_and_keys_round_trip() {
     // The CRC-32 check value, 0xCBF43926, in base62.
     assert_eq!(checksum("123456789"), "3jZRME");
     let key = generate();
@@ -34,8 +35,8 @@ fn checksum_is_crc32_and_keys_round_trip() {
     assert!(!well_formed(&key[..42]));
 }
 
-#[test]
-fn records_admit_only_active_unexpired_permitted_keys_from_allowed_addresses() {
+#[tokio::test]
+async fn records_admit_only_active_unexpired_permitted_keys_from_allowed_addresses() {
     let engine = MemoryEngine::new("auth");
     let key = generate();
     let ip = |s: &str| s.parse::<IpAddr>().unwrap();

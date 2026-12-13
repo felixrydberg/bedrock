@@ -174,6 +174,7 @@ pub(super) async fn start_on(
             id: 1,
             voters: vec!["local".into()],
             writes: Vec::new(),
+            domain: String::new(),
             engine: log,
             peers: None,
             bootstrap: false,
@@ -182,6 +183,38 @@ pub(super) async fn start_on(
     )
     .await
     .unwrap()
+}
+
+/// A learner of a one-voter group never leads, so its start returns at once instead of waiting to lead.
+#[tokio::test]
+async fn a_learner_of_a_one_voter_group_starts_without_leading() {
+    let voters = vec!["local".to_owned()];
+    let log: Arc<dyn StorageEngine> = Arc::new(crate::storage::memory::MemoryEngine::new("raft"));
+    super::quorum::join(&*log, &voters, 2).unwrap();
+    let start = Writer::start(
+        clock,
+        Persistence {
+            factory: Arc::new(Factory::default()),
+            retention: Retention::default(),
+            metrics: PersistenceMetrics::default(),
+        },
+        Group {
+            id: 0,
+            voters,
+            writes: Vec::new(),
+            domain: String::new(),
+            engine: log,
+            peers: None,
+            bootstrap: false,
+            settings: Settings::default(),
+        },
+    );
+    let writer = tokio::time::timeout(Duration::from_secs(10), start)
+        .await
+        .expect("a learner waited to lead")
+        .unwrap();
+    assert!(!writer.serving());
+    writer.close().await.unwrap();
 }
 
 /// Stops `writer` as a crash would: its tasks end and nothing it buffered is flushed. The storage stays as it is.
@@ -807,7 +840,11 @@ async fn the_first_truncation_record_names_every_touched_namespace() {
         .collect();
     named.sort();
     assert_eq!(named, ["one", "three", "two"]);
-    assert_eq!(cut.voters, ["local"]);
+    // The snapshot carries the membership with the record.
+    let snapshot = writer.store.0.read().unwrap().snapshot.clone();
+    let record = pb::Truncation::decode(snapshot.data.as_ref()).unwrap();
+    let members: Vec<_> = record.members.iter().map(|m| m.address.as_str()).collect();
+    assert_eq!((members, record.next_id), (vec!["local"], 2));
     assert!(cut.index >= 1 && cut.term >= 1);
 }
 

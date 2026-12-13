@@ -422,10 +422,15 @@ type Pause = (
 impl Bulks for Signalling {
     async fn commit(
         &self,
+        dataset: &str,
         namespace: &str,
         changes: bedrock_lib::cdn::Changes,
+        expected: Option<u64>,
     ) -> Result<u64, bedrock_lib::cdn::Error> {
-        let revision = self.api.commit(namespace, changes).await?;
+        let revision = self
+            .api
+            .commit(dataset, namespace, changes, expected)
+            .await?;
         let first = self.first.lock().unwrap().take();
         if let Some((committed, resume)) = first {
             let _ = committed.send(revision);

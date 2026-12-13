@@ -71,6 +71,7 @@ pub fn api(ip: &str, token: &str, s3_endpoint: &str) -> ApiConfig {
         node: node("api", ip, "eu-1a"),
         write_listen: format!("{ip}:7002").parse().unwrap(),
         write_token: token.into(),
+        control_token: None,
         retention: Default::default(),
         bulk_max_bytes: DEFAULT_BULK_MAX_BYTES,
         raft: Default::default(),

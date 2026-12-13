@@ -119,7 +119,7 @@ impl Namespace {
         // a store within what this leader applied yet different is another writer's: this leadership is stale.
         let verdict = {
             let mut state = self.state.lock().unwrap();
-            if index > applied && term <= leader.term && writer.service.voters.len() > 1 {
+            if index > applied && term <= leader.term && writer.grouped() {
                 Some(false)
             } else if index > state.represented
                 || progress.sequence > state.head
@@ -176,8 +176,7 @@ impl Namespace {
         let replaced = slot
             .as_ref()
             .is_some_and(|source| !Arc::ptr_eq(source, failed));
-        if matches!(error, StorageError::Fenced(_)) && writer.service.voters.len() == 1 && !replaced
-        {
+        if matches!(error, StorageError::Fenced(_)) && !writer.grouped() && !replaced {
             self.state.lock().unwrap().fenced = true;
         }
         if !replaced {

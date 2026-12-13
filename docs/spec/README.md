@@ -95,11 +95,12 @@ contracts do not claim a custom timer-free fork.
 
 ## Raft integration (#75 / B-09b)
 
-The writer is a fixed-voter Raft group: [the write API Raft model](raft_writer.md), `raft_writer.tla`. A write commits
+The writer is a Raft group: [the write API Raft model](raft_writer.md), `raft_writer.tla`. A write commits
 once a majority fsynced it; the leader applies, retains the committed not-yet-durable tail for retry lookup and
 recovery, and calls the same persistence operation with its represented Raft position. Raft truncation requires a
-verified native checkpoint covering every namespace in the truncated prefix, with Raft index, term and voters. A
-standalone writer is a group of one in durable mode.
+verified native checkpoint covering every namespace in the truncated prefix, with Raft index, term and the members. A
+standalone writer is a group of one in durable mode. Its voters change only by operator command, one change at a time,
+past the safety checks of [the membership model](raft_members.md), `raft_members.tla` (#108 / B-67).
 
 ## Model checks (#25 / B-23 Layer 1)
 
@@ -141,6 +142,7 @@ record, including `handoff-volume-faulty`, which did not finish locally:
 | `merge` | 262 | 112 | 1 s |
 | `materialized` | 2,207 | 888 | 1 s |
 | `publisher` | 2,965 | 436 | 1 s |
+| `deploy` (2026-12-11) | 48,327 | 11,005 | 1 s |
 | `membership` | 17,874,929 | 1,437,600 | 37 s |
 | `handoff` | 396,310,318 | 34,143,510 | 8 min |
 

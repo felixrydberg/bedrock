@@ -1,5 +1,6 @@
-//! Fixed-voter Raft storage and durable Ready processing, independent of the state machine: each cell's control
-//! authority and the write API (#75 / B-09b) supply their own [`Machine`].
+//! Raft storage and durable Ready processing, independent of the state machine: each cell's control authority (fixed
+//! voters) and the write API (#75 / B-09b, voters changed by operator command in #108 / B-67) supply their own
+//! [`Machine`].
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -30,7 +31,7 @@ pub trait Policy {
     fn ready(&mut self) -> Result<(), String>;
 }
 
-/// Drive a fixed-voter actor, acknowledging inbound steps only after Ready processing.
+/// Drive a Raft actor, acknowledging inbound steps only after Ready processing.
 pub async fn run<P: Policy>(
     policy: &mut P,
     mut receiver: mpsc::Receiver<Input<P::Command>>,
@@ -143,7 +144,13 @@ impl Drop for Outbound {
 pub trait Machine: Clone {
     type Applied;
 
+    /// The voters and learners as of the applied position, which the snapshot carries too.
     fn conf(&self) -> ConfState;
+    /// Whether a durable vote for `id` is plausible. A machine whose voters change may have voted for a node it has not
+    /// yet applied the promotion of.
+    fn valid_vote(&self, id: u64) -> bool {
+        self.conf().get_voters().contains(&id)
+    }
     fn position(&self) -> (u64, u64);
     fn truncated(&self) -> (u64, u64);
     fn truncate(&mut self, index: u64, term: u64);
@@ -184,7 +191,7 @@ impl<M: Machine> Saved<M> {
             .persist(&self.hard, &self.entries, &self.snapshot, engine)
     }
 
-    /// Validate the fixed-voter log and durable positions before exposing them to Raft.
+    /// Validate the log and durable positions before exposing them to Raft.
     pub fn validate_raft(&self) -> Result<(), String> {
         let (applied, term) = self.disk.position();
         let (point, point_term) = self.disk.snapshot_point();
@@ -199,7 +206,7 @@ impl<M: Machine> Saved<M> {
             || truncated_term > term
             || self.hard.commit < applied
             || self.hard.term < term
-            || (self.hard.vote != 0 && !voters.get_voters().contains(&self.hard.vote))
+            || (self.hard.vote != 0 && !self.disk.valid_vote(self.hard.vote))
         {
             return Err("invalid Raft durable progress".into());
         }
@@ -221,10 +228,14 @@ impl<M: Machine> Saved<M> {
         Ok(())
     }
 
+    /// Rebuilds the snapshot when its point or the configuration moved.
     fn refresh_snapshot(&mut self) -> Result<(), String> {
         let (index, term) = self.disk.snapshot_point();
         let meta = self.snapshot.get_metadata();
-        if index == 0 || (meta.index, meta.term) == (index, term) {
+        if index == 0
+            || ((meta.index, meta.term) == (index, term)
+                && meta.get_conf_state() == &self.disk.conf())
+        {
             return Ok(());
         }
         let payload = self.disk.snapshot()?;
@@ -341,10 +352,10 @@ pub fn advance<M: Machine>(
         let protected_commit = next.hard.commit.max(ready.snapshot().get_metadata().index);
         let snapshot = ready.snapshot();
         if snapshot.get_metadata().index != 0 {
+            next.disk.restore(snapshot)?;
             if snapshot.get_metadata().get_conf_state() != &next.disk.conf() {
                 return Err("snapshot voter configuration mismatch".into());
             }
-            next.disk.restore(snapshot)?;
             next.disk
                 .truncate(snapshot.get_metadata().index, snapshot.get_metadata().term);
             next.entries.clear();

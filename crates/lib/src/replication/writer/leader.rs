@@ -213,7 +213,9 @@ impl Leader {
         if entry.term == self.term && !self.fenced.load(Ordering::SeqCst) {
             self.ready.store(true, Ordering::SeqCst);
         }
-        if entry.data.is_empty() {
+        // Membership changes belong to the Raft layer.
+        if entry.data.is_empty() || entry.get_entry_type() != raft::eraftpb::EntryType::EntryNormal
+        {
             return;
         }
         let kind = match pb::LogEntry::decode(entry.data.as_ref()) {
@@ -231,6 +233,7 @@ impl Leader {
                 self.truncated(writer, cut);
                 return;
             }
+            pb::log_entry::Kind::Drain(_) => return,
             pb::log_entry::Kind::Write(proposal) => proposal,
         };
         let Ok(ns) = self
