@@ -152,7 +152,7 @@ impl Services for Slow {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
         let settings = Settings {
             bindings: vec![Binding {
                 name: "OBJ".into(),
@@ -218,6 +218,7 @@ async fn replies_wait_for_every_op_of_their_call_and_later_ops_are_refused() {
         finished.store(false, Ordering::SeqCst);
         let spec = ExecutionSpec::Worker {
             worker: "w".into(),
+            deployment: String::new(),
             min_revision: 0,
         };
         let mut instance = executor.start(spec).await.unwrap();
@@ -272,7 +273,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
     let host = Host {
         settings: Arc::new(
             Slow(Arc::default())
-                .deployment("w", 0)
+                .deployment("w", "", 0)
                 .await
                 .unwrap()
                 .settings()

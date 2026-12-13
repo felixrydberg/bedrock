@@ -227,7 +227,9 @@ service Workers {
   rpc Invoke(WorkerRequest) returns (WorkerReply);
 }
 // `min_revision`: the deployments namespace revision the caller has seen, so a just-activated deployment is used.
-message WorkerRequest { string worker = 1; HttpRequest request = 2; uint64 min_revision = 3; }
+// `deployment_id` (#98 / B-51): run this live deployment of `worker` rather than the active one, so a Gateway's routing
+// and the bundle that runs come from one deployment; empty runs the active one.
+message WorkerRequest { string worker = 1; HttpRequest request = 2; uint64 min_revision = 3; string deployment_id = 4; }
 // A nonzero `code` (a gRPC code, with `message`) is the host's failure: the request ran or may have, so it is an answer.
 message WorkerReply { HttpResponse response = 1; int32 code = 2; string message = 3; }
 message Header { string name = 1; string value = 2; }

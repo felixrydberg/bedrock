@@ -20,7 +20,7 @@
 //!   quorum, the reply leaves only once every op of its call has finished, and ops arriving after that are refused. A
 //!   failed storage op fails the event, whatever the code answered.
 //!
-//! Workers are not actors: [`ExecutionSpec::Worker`] reads the Worker's active deployment (B-50) and its bundle from the
+//! Workers are not actors: [`ExecutionSpec::Worker`] reads the Worker's active (or Gateway-pinned, B-51) deployment (B-50) and its bundle from the
 //! CDN (B-35), and its calls have no storage. Customer WebSocket handlers, `ASSETS`, KV bindings, JS RPC on stubs, and
 //! restarting an awake object on a newly active deployment are follow-ups (user decision 2026-12-13).
 //!
@@ -194,8 +194,14 @@ pub trait HostChannel: Send + Sync {
 pub trait Services: Send + Sync {
     /// `actor_ns/{id}`.
     async fn namespace(&self, id: &str) -> Result<ActorNamespace, Error>;
-    /// The live deployment active for `worker`, at `min_revision` or later.
-    async fn deployment(&self, worker: &str, min_revision: u64) -> Result<Deployment, Error>;
+    /// The live deployment of `worker` at `min_revision` or later: `deployment` when it is not empty, otherwise the
+    /// active one.
+    async fn deployment(
+        &self,
+        worker: &str,
+        deployment: &str,
+        min_revision: u64,
+    ) -> Result<Deployment, Error>;
     /// The bundle with this SHA-256.
     async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error>;
     /// A binding's event for another actor, through this cell's Gateway; answers the actor's payload.
@@ -218,17 +224,29 @@ impl Services for ClientServices {
             .ok_or_else(|| Error::Unsupported(format!("no actor namespace {id}")))
     }
 
-    async fn deployment(&self, worker: &str, min_revision: u64) -> Result<Deployment, Error> {
-        let id = deploy::active(&self.0, worker, min_revision)
-            .await
-            .map_err(unavailable)?
-            .ok_or_else(|| {
-                Error::Unsupported(format!("Worker {worker} has no active deployment"))
-            })?;
+    async fn deployment(
+        &self,
+        worker: &str,
+        deployment: &str,
+        min_revision: u64,
+    ) -> Result<Deployment, Error> {
+        let id = if deployment.is_empty() {
+            deploy::active(&self.0, worker, min_revision)
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(|| {
+                    Error::Unsupported(format!("Worker {worker} has no active deployment"))
+                })?
+        } else {
+            deployment.to_owned()
+        };
         deploy::get(&self.0, &id, min_revision)
             .await
             .map_err(unavailable)?
-            .ok_or_else(|| Error::Unsupported(format!("deployment {id} is not live")))
+            .filter(|record| record.worker_id == worker)
+            .ok_or_else(|| {
+                Error::Unsupported(format!("no live deployment {id} of Worker {worker}"))
+            })
     }
 
     async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
@@ -269,9 +287,12 @@ impl SandboxExecutor {
         }
     }
 
-    /// The warm load of `worker`'s active deployment.
-    async fn load(&self, worker: &str, min_revision: u64) -> Result<Load, Error> {
-        let deployment = self.services.deployment(worker, min_revision).await?;
+    /// The warm load of `worker`'s `deployment`, or of its active one when that is empty.
+    async fn load(&self, worker: &str, deployment: &str, min_revision: u64) -> Result<Load, Error> {
+        let deployment = self
+            .services
+            .deployment(worker, deployment, min_revision)
+            .await?;
         let hash = deployment
             .bundle()
             .ok_or_else(|| Error::Unsupported(format!("Worker {worker} deploys no bundle")))?;
@@ -306,11 +327,12 @@ impl SandboxExecutor {
 #[async_trait]
 impl Executor for SandboxExecutor {
     async fn start(&self, spec: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
-        let (target, worker, min_revision, storage) = match spec {
+        let (target, worker, deployment, min_revision, storage) = match spec {
             ExecutionSpec::Worker {
                 worker,
+                deployment,
                 min_revision,
-            } => (Target::Worker, worker, min_revision, None),
+            } => (Target::Worker, worker, deployment, min_revision, None),
             ExecutionSpec::Actor { actor, storage } => {
                 if actor.kind != Kind::Do as i32 {
                     return Err(Error::Unsupported(format!(
@@ -332,10 +354,10 @@ impl Executor for SandboxExecutor {
                         .instances
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 };
-                (target, namespace.worker, 0, Some(storage))
+                (target, namespace.worker, String::new(), 0, Some(storage))
             }
         };
-        let (loaded, settings) = self.load(&worker, min_revision).await?;
+        let (loaded, settings) = self.load(&worker, &deployment, min_revision).await?;
         Ok(Box::new(Running {
             loaded,
             target,
@@ -695,12 +717,13 @@ impl pb::workers_server::Workers for Workers {
         let request = request.into_inner();
         let spec = ExecutionSpec::Worker {
             worker: request.worker,
+            deployment: request.deployment_id,
             min_revision: request.min_revision,
         };
-        // Nothing ran before the instance started, so these failures are plain errors a caller may retry.
+        // Nothing ran before the instance started: `FAILED_PRECONDITION` tells a Gateway it may try another host.
         let mut instance = self.executor.start(spec).await.map_err(|e| match e {
             Error::Unsupported(detail) => Status::not_found(detail),
-            other => Status::unavailable(other.to_string()),
+            other => Status::failed_precondition(other.to_string()),
         })?;
         let payload = request.request.unwrap_or_default().encode_to_vec();
         let reply = match instance.invoke(payload).await {

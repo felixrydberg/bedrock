@@ -11,6 +11,7 @@ futures-util.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+lru = { version = "0.18", default-features = false }
 tokio-tungstenite.workspace = true
 prometheus-client.workspace = true
 serde.workspace = true

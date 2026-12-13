@@ -364,6 +364,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "lru",
  "madsim-tokio",
  "madsim-tonic",
  "prometheus-client",

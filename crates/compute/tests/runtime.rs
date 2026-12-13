@@ -65,6 +65,7 @@ fn workers_never_start_a_registered_rust_handler() {
         for worker in ["", "customer-worker"] {
             let spec = ExecutionSpec::Worker {
                 worker: worker.into(),
+                deployment: String::new(),
                 min_revision: 0,
             };
             assert_eq!(spec.builtin(), None);

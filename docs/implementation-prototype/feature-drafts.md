@@ -1198,7 +1198,9 @@ issue, its body is written from those sections in the usual template. All are cr
       (B-09c): one revision for all of them. A deployment larger than one bulk is split; the caller records the last bulk's
       revision. Release starts only after the control plane removed its references to the deployment, then deletes the same
       keys in bulks under the cap, retrying any that fail. Rerunning either converges.
-    - **Reads (Gateway, B-51):** host or project → `deployment_id` → `deployment/{id}` in Quicksilver. The Gateway reads
+    - **Reads (Gateway, B-51):** host or project → `deployment_id` → `deployment/{id}` in Quicksilver (a Host
+      `{worker_id}.{deployments_domain}` names its Worker, any other the `host/{hostname}` record; decided 2026-12-13,
+      #98). The Gateway reads
       `path/{id}/{path}` at the recorded minimum revision and serves a hit from its sha256's holders; a miss, or a route that
       runs the Worker first, goes to compute with the bundle's sha256 (decision 17). Both are point reads of immutable data,
       so a warm Gateway does neither.

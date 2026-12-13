@@ -54,8 +54,12 @@ impl From<volume::Error> for Error {
 pub enum ExecutionSpec {
     /// A stateless Worker: one execution of its active deployment's bundle (B-50, B-35) on any host, with no claim,
     /// lease, actor ID or storage. Runs in the sandbox (S-10). `min_revision` is the deployments namespace revision the
-    /// caller has seen.
-    Worker { worker: String, min_revision: u64 },
+    /// caller has seen. A non-empty `deployment` runs that live deployment of the Worker instead of the active one.
+    Worker {
+        worker: String,
+        deployment: String,
+        min_revision: u64,
+    },
     /// An awake actor of `actor.kind`, with its volume-backed storage.
     Actor { actor: pb::Actor, storage: Storage },
 }
