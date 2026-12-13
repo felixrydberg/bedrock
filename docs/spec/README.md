@@ -3,6 +3,8 @@
 Relay protocol and recovery: [#14 / B-17 and #16 / B-18](relays.md). The cells below a relay, for upper-tier Gateways: [#89 / B-57](relays.md#cells-below-a-relay-89--b-57), `cells.tla`. The freshness request behind a Gateway's fail-closed bound: [#140 / B-57b](relays.md#freshness-request-140--b-57b), `freshness.tla`.
 Cell membership from relay streams, the L2 placement directory and range handoff: [#15 / B-12, #19 / B-16 and #22 / B-21](membership.md).
 The cell's relays now own this control authority through embedded Raft; `cell.tla` models its durable commit/apply boundary.
+A writer group whose sequencer a root log appoints (seal, appoint, commit, reads and publisher fencing), with the
+decision against N Raft groups: [#105 / B-64](appointed_writer.md), `appointed_writer.tla`.
 `service_isolation.tla` checks that an unreadable service freezes independently, including recovery clocks and conditional writes.
 Actor storage on `bedrock-volume` (claims, quorum appends, lease, release, slot repair, range handoff and topology
 changes): [S-02 / #110](volume.md).
