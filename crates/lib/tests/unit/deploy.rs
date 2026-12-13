@@ -17,6 +17,10 @@ fn keys_have_one_parse() {
         assert!(matches!(deployment_key(bad), Err(Error::Invalid(_))));
         assert!(matches!(active_key(bad), Err(Error::Invalid(_))));
     }
+    // A compiled-cache entry's ID (#99 / B-48) is never a deployment's.
+    let reserved = cdn::compiled_id(&Hash::of(b"key"));
+    assert!(matches!(deployment_key(&reserved), Err(Error::Invalid(_))));
+    assert!(deployment_key(&reserved[..64]).is_ok());
 }
 
 #[test]

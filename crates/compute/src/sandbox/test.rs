@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use bedrock_lib::volume as pb;
 use futures_util::future::BoxFuture;
+use prost::bytes::Bytes;
 
 use super::{Bundle, Call, HostChannel, Loaded, Sandbox, Target};
 use crate::runtime::Error;
@@ -29,11 +30,41 @@ pub struct TestSandbox {
     pub code: BTreeMap<Vec<u8>, Code>,
     /// Bundles launched, which a warm host launches once.
     pub launches: AtomicUsize,
+    /// The compiled form's runtime (#99 / B-48); `None` has no compiled form.
+    pub runtime: Option<String>,
+    /// Bundles compiled, which a compiled-cache hit skips.
+    pub compiles: AtomicUsize,
+    /// Every compile fails.
+    pub compile_fails: bool,
+}
+
+/// What [`TestSandbox`] compiles `code` to; it launches no other compiled bytes.
+pub fn compiled(code: &[u8]) -> Bytes {
+    [b"compiled:".as_slice(), code].concat().into()
 }
 
 #[async_trait]
 impl Sandbox for TestSandbox {
+    fn runtime(&self) -> Option<String> {
+        self.runtime.clone()
+    }
+
+    async fn compile(&self, code: &Bytes, _compatibility_date: &str) -> Result<Bytes, Error> {
+        if self.compile_fails {
+            return Err(Error::Handler("the test compiler fails".into()));
+        }
+        self.compiles.fetch_add(1, Ordering::SeqCst);
+        Ok(compiled(code))
+    }
+
     async fn launch(&self, bundle: Arc<Bundle>) -> Result<Arc<dyn Loaded>, Error> {
+        if bundle
+            .compiled
+            .as_ref()
+            .is_some_and(|c| *c != compiled(&bundle.code))
+        {
+            return Err(Error::Handler("not this bundle's compiled output".into()));
+        }
         let code = self
             .code
             .get(bundle.code.as_ref())

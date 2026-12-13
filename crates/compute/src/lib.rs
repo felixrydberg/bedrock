@@ -46,6 +46,40 @@ pub struct ComputeConfig {
     /// The workerd sandbox; without it, customer code is refused as unsupported.
     #[serde(default)]
     pub workerd: Option<sandbox::WorkerdConfig>,
+    /// Publishing compiled Worker output to the CDN (#99 / B-48); without it the host only reads that cache.
+    #[serde(default)]
+    pub compiled: Option<CompiledConfig>,
+}
+
+/// Where compiled Worker output is published: the artifacts' S3 bucket and the write API.
+#[derive(Clone, Deserialize)]
+pub struct CompiledConfig {
+    pub s3: bedrock_lib::s3::S3Config,
+    /// The write API's addresses, tried in turn.
+    pub write_api: Vec<String>,
+    /// The write API's bearer token. It writes every dataset, so a host holding it is trusted as a writer.
+    pub token: String,
+}
+
+impl std::fmt::Debug for CompiledConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledConfig")
+            .field("s3", &self.s3)
+            .field("write_api", &self.write_api)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl CompiledConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.write_api.is_empty() || self.token.is_empty() {
+            return Err(ConfigError(
+                "compiled needs write_api addresses and a token".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl AsRef<NodeConfig> for ComputeConfig {
@@ -129,18 +163,40 @@ fn placement_error(status: tonic::Status) -> Error {
 
 /// Customer code's executor: workerd when configured, otherwise one that refuses every spec.
 fn sandbox_executor(
-    workerd: Option<sandbox::WorkerdConfig>,
+    config: &ComputeConfig,
     client: &Arc<Client>,
-) -> Arc<dyn Executor> {
+    tls: Option<Arc<bedrock_lib::transport::tls::Tls>>,
+    admin: &bedrock_lib::admin::Admin,
+) -> Result<Arc<dyn Executor>, ConfigError> {
     #[cfg(all(unix, not(madsim)))]
-    if let Some(config) = workerd {
-        return Arc::new(sandbox::SandboxExecutor::new(
-            Arc::new(sandbox::workerd::Workerd::new(config)),
-            Arc::new(sandbox::ClientServices(client.clone())),
-        ));
+    if let Some(workerd) = config.workerd.clone() {
+        let publisher = match &config.compiled {
+            Some(compiled) => Some(Arc::new(bedrock_lib::cdn::Publisher {
+                origin: Arc::new(bedrock_lib::cdn::S3(
+                    bedrock_lib::s3::object_store(&compiled.s3)
+                        .map_err(|e| ConfigError(format!("compiled.s3: {e}")))?,
+                )),
+                bulks: Arc::new(bedrock_lib::cdn::WriteApi {
+                    addresses: compiled.write_api.clone(),
+                    token: compiled.token.clone(),
+                    tls,
+                }),
+                bulk_max_bytes: node::DEFAULT_BULK_MAX_BYTES,
+            })),
+            None => None,
+        };
+        let executor = sandbox::SandboxExecutor::new(
+            Arc::new(sandbox::workerd::Workerd::new(workerd)),
+            Arc::new(sandbox::ClientServices {
+                client: client.clone(),
+                publisher,
+            }),
+        );
+        executor.register(admin, &config.node.location.cell);
+        return Ok(Arc::new(executor));
     }
-    let _ = (workerd, client);
-    Arc::new(RustExecutor::new([]))
+    let _ = (config, client, tls, admin);
+    Ok(Arc::new(RustExecutor::new([])))
 }
 
 /// This host as a member of its cell: no datasets, role `compute`, which Gateways pick wake hosts from.
@@ -170,6 +226,9 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
     if config.relays.is_empty() {
         return Err(ConfigError("relays must not be empty".into()));
     }
+    if let Some(compiled) = &config.compiled {
+        compiled.validate()?;
+    }
     let node = &config.node;
     let (cell, dc) = (&node.location.cell, &node.location.dc);
     tracing::info!(node_id = %node.node_id, relays = ?config.relays, "starting bedrock-compute");
@@ -184,7 +243,7 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
             config.relays.clone(),
             node.location.failure_domain.clone(),
         )
-        .with_siblings(config.sibling_relays),
+        .with_siblings(config.sibling_relays.clone()),
     );
     let directory = Arc::new(bedrock_lib::kv::DirectoryView::new(client.clone()));
     // Volume slots accept a holder only as the node its certificate names.
@@ -193,7 +252,7 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
         host: node.node_id.clone(),
     };
     let placement = Cells::new(client.clone(), &node.location, siblings);
-    let customer = sandbox_executor(config.workerd.clone(), &client);
+    let customer = sandbox_executor(&config, &client, tls.clone(), &admin)?;
     let host = ActorHost::new(
         &admin,
         cell,

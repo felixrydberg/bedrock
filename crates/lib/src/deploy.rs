@@ -147,6 +147,11 @@ impl Deployment {
 /// `deployment/{deployment_id}`.
 pub fn deployment_key(deployment_id: &str) -> Result<Vec<u8>, Error> {
     id("deployment", deployment_id)?;
+    if cdn::is_compiled_id(deployment_id) {
+        return Err(Error::Invalid(format!(
+            "deployment ID {deployment_id} is reserved for compiled Worker output"
+        )));
+    }
     Ok(format!("deployment/{deployment_id}").into_bytes())
 }
 

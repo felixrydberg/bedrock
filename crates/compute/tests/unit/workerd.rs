@@ -166,6 +166,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
             hash: Hash::of(BUNDLE.as_bytes()),
             code: Bytes::from_static(BUNDLE.as_bytes()),
             settings,
+            compiled: None,
         }))
         .await
         .unwrap();
