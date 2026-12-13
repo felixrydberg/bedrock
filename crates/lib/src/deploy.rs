@@ -21,7 +21,6 @@
 //!
 //! Sending a deployment's cron schedules to its Worker's cron actor on activation is added with that actor (S-13, #121).
 
-use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -455,10 +454,11 @@ impl Deployer {
     }
 
     /// Reads `keys` at one revision of the namespace and has `plan` decide from their values: changes to them, or an
-    /// [`Error::Invalid`] refusal. Either way it commits every key read, as read unless the plan changes it, only while
-    /// the namespace is still at that revision, and plans again from the newer head otherwise. So every outcome, a
-    /// refusal or a plan that changes nothing too, rests on the namespace's state at the commit, never on an owner
-    /// that was behind. Returns the commit's revision, from which the planned state is readable.
+    /// [`Error::Invalid`] refusal. It commits the planned changes only while the namespace is still at that revision
+    /// (`If-Match` covers every key read), and plans again from the newer head otherwise. A refusal or a plan that
+    /// changes nothing commits the first key as read, since a bulk needs a change, so every outcome rests on the
+    /// namespace's state at the commit, never on an owner that was behind. Returns the commit's revision, from which
+    /// the planned state is readable.
     async fn transact(
         &self,
         keys: &[Vec<u8>],
@@ -468,13 +468,11 @@ impl Deployer {
         for _ in 0..PLANS {
             let (revision, found) = self.snapshot(keys, at).await?;
             let planned = plan(&found);
-            let mut changes: BTreeMap<_, _> = keys.iter().cloned().zip(found).collect();
-            match &planned {
-                Ok(planned) => changes.extend(planned.iter().cloned()),
-                Err(Error::Invalid(_)) => {}
+            let changes: Changes = match &planned {
+                Ok(planned) if !planned.is_empty() => planned.clone(),
+                Ok(_) | Err(Error::Invalid(_)) => vec![(keys[0].clone(), found[0].clone())],
                 Err(error) => return Err(error.clone()),
-            }
-            let changes: Changes = changes.into_iter().collect();
+            };
             // A lost acknowledgment retries with the same expectation, finds the namespace moved on, and plans again
             // from a state that holds its own write.
             match retry(|| {
