@@ -42,19 +42,23 @@ export class Counter {
   }
 }
 
-// Initializes with a nested blockConcurrencyWhile, failing the first time.
+// Initializes with nested blockConcurrencyWhile calls, one awaited and one not, failing the first time.
 let failures = 1;
 export class Init {
   constructor(state) {
     this.ready = false;
     state.blockConcurrencyWhile(async () => {
       await state.blockConcurrencyWhile(async () => {});
+      state.blockConcurrencyWhile(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        this.nested = true;
+      });
       if (failures-- > 0) throw new Error("init failed");
       this.ready = true;
     });
   }
   async fetch() {
-    return new Response(String(this.ready));
+    return new Response(`${this.ready} ${this.nested}`);
   }
 }
 "#;
@@ -273,7 +277,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
     assert!(matches!(alarmed, HostReply::Json(ref v) if *v == json!({ "alarmed": "2" })));
 
     // A failed initialization fails its event, and the next event constructs the object again; a nested
-    // blockConcurrencyWhile does not wait for its outer callback.
+    // blockConcurrencyWhile does not wait for its outer callback, and events wait for it.
     let init = Target::Object {
         class: "Init".into(),
         id: id.to_string(),
@@ -290,7 +294,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         .call(&init, request("GET", "https://do/", ""), channel.clone())
         .await
         .unwrap();
-    assert_eq!(text(&reply), "true");
+    assert_eq!(text(&reply), "true true");
 
     // A new wake starts from storage alone: the released instance's memory is gone.
     loaded.release(&object(0)).await;
@@ -310,5 +314,56 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         std::fs::read_dir(&dir).unwrap().next().is_none(),
         "a stopped bundle left its files"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A workerd child dies with the thread that launched it, as with its host on SIGKILL, when no `Drop` runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn workerd_dies_with_its_host() {
+    let Some(binary) = binary() else {
+        eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("bwd-{}", std::process::id()));
+    let config = dir.join("b0").join("config.capnp");
+    let running = || {
+        std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+            std::fs::read(entry.path().join("cmdline")).is_ok_and(|cmdline| {
+                String::from_utf8_lossy(&cmdline).contains(&*config.to_string_lossy())
+            })
+        })
+    };
+    let launcher = dir.clone();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let sandbox = Workerd::new(WorkerdConfig {
+                binary,
+                dir: launcher,
+                compatibility_date: "2025-09-01".into(),
+            });
+            let bundle = Arc::new(Bundle {
+                hash: Hash::of(BUNDLE.as_bytes()),
+                code: Bytes::from_static(BUNDLE.as_bytes()),
+                settings: Settings::default(),
+            });
+            // Never dropped: only the kernel can stop it.
+            std::mem::forget(sandbox.launch(bundle).await.unwrap());
+        });
+    })
+    .join()
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while running() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "workerd outlived its host"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

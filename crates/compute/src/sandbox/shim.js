@@ -57,7 +57,12 @@ async function dispatch(meta, request, settings, call) {
   // Handlers wait for the initialization `blockConcurrencyWhile` started. If it failed, the next event constructs the
   // object again.
   try {
-    await o.ready;
+    // Initialization may chain more work while it runs.
+    let ready;
+    do {
+      ready = o.ready;
+      await ready;
+    } while (ready !== o.ready);
   } catch (error) {
     if (objects.get(key) === o) objects.delete(key);
     throw error;
@@ -253,8 +258,13 @@ function state(o, id) {
     id: new Id(id),
     storage,
     blockConcurrencyWhile(fn) {
-      // A call from inside another's callback runs at once: waiting for its outer callback would never end.
-      if (o.blocking) return Promise.resolve().then(fn);
+      // A call from inside another's callback runs at once, as waiting for its outer callback would never end; events
+      // still wait for it.
+      if (o.blocking) {
+        const nested = Promise.resolve().then(fn);
+        o.ready = o.ready.then(() => nested);
+        return nested;
+      }
       const done = o.ready.then(async () => {
         o.blocking = true;
         try {
