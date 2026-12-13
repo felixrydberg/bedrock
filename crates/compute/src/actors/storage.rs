@@ -51,6 +51,9 @@ struct Inner {
     /// Set once a commit's outcome is unknown to this storage (its caller was cancelled).
     fenced: AtomicBool,
     fenced_changed: Notify,
+    /// Held by a SQLite transaction until its commit answered: a later transaction never builds on pages that may
+    /// not commit.
+    sql: tokio::sync::Mutex<()>,
 }
 
 /// Fences the storage when dropped armed: a commit future cancelled before its quorum answered.
@@ -70,6 +73,7 @@ impl Storage {
             db: Mutex::new(None),
             fenced: AtomicBool::new(false),
             fenced_changed: Notify::new(),
+            sql: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -197,6 +201,9 @@ impl Storage {
         alarm: Option<pb::Alarm>,
     ) -> Result<rusqlite::Result<R>, Error> {
         self.check()?;
+        let _serial = self.0.sql.lock().await;
+        // The transaction before may have fenced the storage while this one waited.
+        self.check()?;
         if self.lock().is_none() {
             let size = self.get(vec![SIZE_KEY.to_vec()]).await?;
             let size = match size.first().and_then(|v| v.value.as_deref()) {
@@ -276,8 +283,8 @@ thread_local! {
 }
 
 /// Runs `f`, whose statements are customer SQL (#118 / S-10): while it runs, statements prepared on this thread may not
-/// name a table starting `_cf_` (the hidden tables), attach a database or control the transaction. SQLite asks the
-/// authorizer while it prepares, on the calling thread.
+/// name a table starting `_cf_` (the hidden tables), attach a database, control the transaction or run a pragma outside
+/// [`PRAGMAS`]. SQLite asks the authorizer while it prepares, on the calling thread.
 pub fn guarded<R>(f: impl FnOnce() -> R) -> R {
     struct Reset;
     impl Drop for Reset {
@@ -290,9 +297,34 @@ pub fn guarded<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Installs the authorizer [`guarded`] relies on.
+/// The pragmas customer SQL may run, as Cloudflare's.
+const PRAGMAS: &[&str] = &[
+    "table_list",
+    "table_info",
+    "table_xinfo",
+    "index_list",
+    "index_info",
+    "index_xinfo",
+    "foreign_key_list",
+    "foreign_key_check",
+    "quick_check",
+    "integrity_check",
+    "optimize",
+    "foreign_keys",
+    "defer_foreign_keys",
+    "case_sensitive_like",
+    "ignore_check_constraints",
+    "legacy_alter_table",
+    "recursive_triggers",
+    "reverse_unordered_selects",
+];
+
+/// Installs the authorizer [`guarded`] relies on, and SQLite's defensive mode, which refuses writes to the schema
+/// table.
 pub fn restrict(connection: &mut Connection) -> rusqlite::Result<()> {
+    use rusqlite::config::DbConfig;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     connection.authorizer(Some(|context: AuthContext<'_>| {
         if !GUARDED.get() {
             return Authorization::Allow;
@@ -302,6 +334,12 @@ pub fn restrict(connection: &mut Connection) -> rusqlite::Result<()> {
             | AuthAction::Detach { .. }
             | AuthAction::Transaction { .. }
             | AuthAction::Savepoint { .. } => Authorization::Deny,
+            // Others could change the journal, locking or page size the VFS relies on, or the schema's protection.
+            AuthAction::Pragma { pragma_name, .. }
+                if !PRAGMAS.iter().any(|p| pragma_name.eq_ignore_ascii_case(p)) =>
+            {
+                Authorization::Deny
+            }
             // Every action that names a table names it as a quoted string in its debug form.
             action
                 if format!("{action:?}")

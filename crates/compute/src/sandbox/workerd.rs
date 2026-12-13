@@ -71,6 +71,15 @@ impl Sandbox for Workerd {
             .dir
             .join(format!("b{}", self.next.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&dir);
+        // Owns the directory, server and child from here: a failed launch drops it, which cleans up.
+        let mut process = Process {
+            dir,
+            child: Mutex::new(None),
+            calls: Calls::default(),
+            next: AtomicU64::new(0),
+            server: None,
+        };
+        let dir = process.dir.clone();
         std::fs::create_dir_all(&dir).map_err(io("directory"))?;
         let settings = &bundle.settings;
         let date = if settings.compatibility_date.is_empty() {
@@ -92,9 +101,8 @@ impl Sandbox for Workerd {
         ] {
             std::fs::write(dir.join(name), contents).map_err(io("files"))?;
         }
-        let calls = Calls::default();
         let listener = UnixListener::bind(dir.join("host.sock")).map_err(io("host socket"))?;
-        let server = tokio::spawn(serve(listener, calls.clone()));
+        process.server = Some(tokio::spawn(serve(listener, process.calls.clone())));
         let log = std::fs::File::create(dir.join("log")).map_err(io("log"))?;
         let child = Command::new(&self.config.binary)
             .arg("serve")
@@ -105,20 +113,13 @@ impl Sandbox for Workerd {
             .stderr(log)
             .spawn()
             .map_err(io("spawn"))?;
-        let process = Process {
-            dir,
-            child: Mutex::new(child),
-            calls,
-            next: AtomicU64::new(0),
-            server,
-        };
+        *process.lock() = Some(child);
         let deadline = bedrock_lib::monotonic_now() + START;
         while UnixStream::connect(process.dir.join("worker.sock"))
             .await
             .is_err()
         {
-            let exited = process.lock().try_wait().map_err(io("wait"))?;
-            if exited.is_some() || bedrock_lib::monotonic_now() > deadline {
+            if !process.alive() || bedrock_lib::monotonic_now() > deadline {
                 let log = std::fs::read_to_string(process.dir.join("log")).unwrap_or_default();
                 return Err(Error::Handler(format!("workerd did not start: {log}")));
             }
@@ -157,25 +158,27 @@ const config :Workerd.Config = (
 
 struct Process {
     dir: PathBuf,
-    child: Mutex<Child>,
+    child: Mutex<Option<Child>>,
     calls: Calls,
     next: AtomicU64,
-    server: tokio::task::JoinHandle<()>,
+    server: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Process {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Child> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
         self.child.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
-        let mut child = self.lock();
-        let _ = child.kill();
-        let _ = child.wait();
-        drop(child);
-        self.server.abort();
+        if let Some(mut child) = self.lock().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(server) = &self.server {
+            server.abort();
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -210,7 +213,7 @@ fn hop(name: &str) -> bool {
 #[async_trait]
 impl Loaded for Process {
     fn alive(&self) -> bool {
-        matches!(self.lock().try_wait(), Ok(None))
+        matches!(self.lock().as_mut().map(Child::try_wait), Some(Ok(None)))
     }
 
     async fn release(&self, target: &Target) {
