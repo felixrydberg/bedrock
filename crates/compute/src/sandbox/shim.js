@@ -48,12 +48,14 @@ async function dispatch(meta, request, settings, call) {
   if (!o) {
     const Class = user[object.class];
     if (typeof Class !== "function") throw new Error(`the bundle exports no class ${object.class}`);
-    o = { call };
+    o = { call, ready: Promise.resolve() };
     const instance = new Class(state(o, object.id), makeEnv(settings, () => o.call));
     o.instance = instance;
     objects.set(key, o);
   }
   o.call = call;
+  // Handlers wait for the initialization `blockConcurrencyWhile` started, and fail with it.
+  await o.ready;
   if (meta.alarm != null) {
     await o.instance.alarm?.({ retryCount: 0 });
     return undefined;
@@ -160,17 +162,23 @@ function namespace(binding, call) {
 function stub(binding, id, call) {
   return {
     id: new Id(id),
-    async fetch(input, init) {
-      const request = new Request(input, init);
-      const operation = {
-        op: "fetch",
-        binding: binding.name,
-        id,
-        method: request.method,
-        url: request.url,
-        headers: [...request.headers],
-      };
-      return host(call(), operation, await request.arrayBuffer());
+    fetch(input, init) {
+      // The call that started the fetch owns it, and its output gate waits for it from the start.
+      const owner = call();
+      const sent = (async () => {
+        const request = new Request(input, init);
+        const operation = {
+          op: "fetch",
+          binding: binding.name,
+          id,
+          method: request.method,
+          url: request.url,
+          headers: [...request.headers],
+        };
+        return host(owner, operation, await request.arrayBuffer());
+      })();
+      wait(owner, sent);
+      return sent;
     },
   };
 }
@@ -196,8 +204,8 @@ function state(o, id) {
     async get(key) {
       const keys = Array.isArray(key) ? key : [key];
       const found = await run({ op: "get", keys });
-      if (!Array.isArray(key)) return key in found ? JSON.parse(found[key]) : undefined;
-      return new Map(keys.filter((k) => k in found).map((k) => [k, JSON.parse(found[k])]));
+      if (!Array.isArray(key)) return Object.hasOwn(found, key) ? JSON.parse(found[key]) : undefined;
+      return new Map(keys.filter((k) => Object.hasOwn(found, k)).map((k) => [k, JSON.parse(found[k])]));
     },
     async put(key, value) {
       const entries = typeof key === "object" ? key : { [key]: value };
@@ -238,7 +246,11 @@ function state(o, id) {
   return {
     id: new Id(id),
     storage,
-    blockConcurrencyWhile: (fn) => fn(),
+    blockConcurrencyWhile(fn) {
+      const done = o.ready.then(() => fn());
+      o.ready = done;
+      return done;
+    },
     waitUntil: (p) => wait(o.call, p),
   };
 }

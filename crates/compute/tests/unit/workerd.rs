@@ -1,8 +1,6 @@
 //! The workerd adapter and its shim against a real workerd, over an in-memory host. Skipped, with a note, when no
 //! workerd binary is found (`BEDROCK_WORKERD`, else `workerd` on `PATH`).
 
-use std::sync::atomic::AtomicUsize;
-
 use bedrock_lib::cdn::Hash;
 use bedrock_lib::deploy::{Binding, Settings};
 use rusqlite::Connection;
@@ -50,13 +48,11 @@ export class Counter {
 struct Memory {
     db: Mutex<Option<Connection>>,
     alarm: Mutex<Option<u64>>,
-    ops: AtomicUsize,
 }
 
 #[async_trait]
 impl HostChannel for Memory {
     async fn handle(&self, op: HostOp, body: Bytes) -> Result<HostReply, Error> {
-        self.ops.fetch_add(1, Ordering::SeqCst);
         // Slow enough that an unawaited op is still running when the code answers.
         tokio::time::sleep(Duration::from_millis(20)).await;
         let json = match op {
@@ -231,21 +227,18 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
             .await
             .unwrap();
         assert_eq!(text(&reply), format!("{n}:{n}"));
-        let before = host.ops.load(Ordering::SeqCst);
-        // The unawaited put already ran: reading it back is one more op, with the value it wrote.
-        let last = host
-            .handle(
-                HostOp::Get {
-                    keys: vec!["last".into()],
-                },
-                Bytes::new(),
-            )
-            .await
+        // The unawaited put committed before the answer: read it straight from the database, with no await between.
+        let last: String = host
+            .db
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .query_row("SELECT value FROM _cf_KV WHERE key = 'last'", [], |row| {
+                row.get(0)
+            })
             .unwrap();
-        assert!(
-            matches!(last, HostReply::Json(ref v) if *v == json!({ "last": format!("{{\"n\":{n}}}") }))
-        );
-        assert_eq!(host.ops.load(Ordering::SeqCst), before + 1);
+        assert_eq!(last, format!("{{\"n\":{n}}}"));
     }
     assert_eq!(*host.alarm.lock().unwrap(), Some(1234));
     loaded

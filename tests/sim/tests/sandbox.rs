@@ -4,6 +4,7 @@
 //!   write, and a new host wakes it from the slots.
 //! - Concurrent events on one object never interleave inside a storage transaction.
 //! - A stateless Worker request runs the same bundle through the same adapter and wakes no actor.
+//! - An alarm handler that sets its own time again is not cleared after it.
 //! - A seed replays its trace.
 #![cfg(madsim)]
 
@@ -125,14 +126,64 @@ impl Services for Platform {
     }
 }
 
+/// One SQL op's results.
+async fn sql(host: &dyn HostChannel, statements: &[&str]) -> Result<serde_json::Value, Error> {
+    let statements = statements
+        .iter()
+        .map(|sql| Statement {
+            sql: (*sql).into(),
+            params: vec![],
+        })
+        .collect();
+    match host
+        .handle(HostOp::Sql { statements }, Bytes::new())
+        .await?
+    {
+        HostReply::Json(results) => Ok(results),
+        HostReply::Response(_) => unreachable!(),
+    }
+}
+
+const ALARMS: [&str; 3] = [
+    "CREATE TABLE IF NOT EXISTS a (n INTEGER)",
+    "INSERT INTO a VALUES (1)",
+    "SELECT count(*) FROM a",
+];
+
 /// The counter's code: an object inserts a row and answers the row count in one transaction; the Worker answers
-/// without storage.
+/// without storage. `/arm` sets an alarm, whose first run sets the same time again; `/alarms` counts the runs.
 fn sandbox() -> TestSandbox {
     let mut sandbox = TestSandbox::default();
     sandbox.code.insert(
         BUNDLE.to_vec(),
-        Arc::new(|target, _call: Call, host: Arc<dyn HostChannel>| {
+        Arc::new(|target, call: Call, host: Arc<dyn HostChannel>| {
             async move {
+                let url = match call {
+                    Call::Alarm(at) => {
+                        let runs = sql(&*host, &ALARMS).await?;
+                        if runs[2]["rows"][0][0] == 1 {
+                            let rearm = HostOp::SetAlarm { at: Some(at) };
+                            host.handle(rearm, Bytes::new()).await?;
+                        }
+                        return Ok(pb::HttpResponse::default());
+                    }
+                    Call::Fetch(request) => request.url,
+                };
+                if url.ends_with("/arm") {
+                    let at = Some(bedrock_lib::wall_ms() + 500);
+                    host.handle(HostOp::SetAlarm { at }, Bytes::new()).await?;
+                    return Ok(pb::HttpResponse {
+                        body: b"0".to_vec(),
+                        ..Default::default()
+                    });
+                }
+                if url.ends_with("/alarms") {
+                    let runs = sql(&*host, &[ALARMS[0], ALARMS[2]]).await?;
+                    return Ok(pb::HttpResponse {
+                        body: runs[1]["rows"][0][0].to_string().into_bytes(),
+                        ..Default::default()
+                    });
+                }
                 if target == Target::Worker {
                     return Ok(pb::HttpResponse {
                         status: 200,
@@ -140,22 +191,15 @@ fn sandbox() -> TestSandbox {
                         ..Default::default()
                     });
                 }
-                let statements = [
-                    "CREATE TABLE IF NOT EXISTS c (n INTEGER)",
-                    "INSERT INTO c VALUES (1)",
-                    "SELECT count(*) FROM c",
-                ]
-                .map(|sql| Statement {
-                    sql: sql.into(),
-                    params: vec![],
-                })
-                .into();
-                let HostReply::Json(results) = host
-                    .handle(HostOp::Sql { statements }, Bytes::new())
-                    .await?
-                else {
-                    unreachable!()
-                };
+                let results = sql(
+                    &*host,
+                    &[
+                        "CREATE TABLE IF NOT EXISTS c (n INTEGER)",
+                        "INSERT INTO c VALUES (1)",
+                        "SELECT count(*) FROM c",
+                    ],
+                )
+                .await?;
                 let count = results[2]["rows"][0][0].as_u64().unwrap();
                 Ok(pb::HttpResponse {
                     status: 200,
@@ -199,11 +243,15 @@ fn compute(n: usize) -> NodeHandle {
         .build()
 }
 
-/// One request to the object, retried while a previous holder's lease is live; its count.
+/// One request to the object; its count.
 async fn count(host: &ActorHost) -> Result<u64, Error> {
+    request(host, "https://object/").await
+}
+
+async fn request(host: &ActorHost, url: &str) -> Result<u64, Error> {
     let request = pb::HttpRequest {
         method: "POST".into(),
-        url: "https://object/".into(),
+        url: url.into(),
         ..Default::default()
     };
     let reply = host
@@ -286,6 +334,10 @@ async fn scenario() -> u64 {
             let response = pb::HttpResponse::decode(reply.as_slice()).unwrap();
             assert_eq!(response.body, b"worker");
             assert_eq!(host.awake().await, 1, "a Worker request woke an actor");
+            request(&host, "https://object/arm").await.unwrap();
+            sleep(Duration::from_secs(3)).await;
+            let runs = request(&host, "https://object/alarms").await.unwrap();
+            assert_eq!(runs, 2, "the alarm set again at its own time was cleared");
             woken
         })
         .await

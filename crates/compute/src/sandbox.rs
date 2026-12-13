@@ -28,6 +28,7 @@
 //! wait on their own input gates.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -219,13 +220,13 @@ impl Services for ClientServices {
     }
 
     async fn deployment(&self, worker: &str, min_revision: u64) -> Result<Deployment, Error> {
-        let id = deploy::active(&self.0, worker, min_revision)
+        let (id, revision) = deploy::active_at(&self.0, worker, min_revision)
             .await
             .map_err(unavailable)?
             .ok_or_else(|| {
                 Error::Unsupported(format!("Worker {worker} has no active deployment"))
             })?;
-        deploy::get(&self.0, &id, min_revision)
+        deploy::get(&self.0, &id, revision)
             .await
             .map_err(unavailable)?
             .ok_or_else(|| Error::Unsupported(format!("deployment {id} is not live")))
@@ -246,17 +247,18 @@ impl Services for ClientServices {
 }
 
 type Load = (Arc<dyn Loaded>, Arc<Settings>);
-/// Loads by bundle hash and encoded settings.
-type Warm = BTreeMap<(Vec<u8>, Vec<u8>), Arc<OnceCell<Load>>>;
+/// Each Worker's load, by the bundle hash and encoded settings it was loaded from. A newer deployment replaces it; calls
+/// and awake objects keep their own reference until they end.
+type Warm = BTreeMap<String, ((Vec<u8>, Vec<u8>), Arc<OnceCell<Load>>)>;
 
 /// Runs customer code: Durable Objects (kind `do`) and stateless Workers.
 pub struct SandboxExecutor {
     sandbox: Arc<dyn Sandbox>,
     services: Arc<dyn Services>,
-    // ponytail: every bundle this host loaded stays warm until the process ends; evict the least recently used once
-    // a host runs more bundles than fit.
+    // ponytail: every Worker this host ran stays warm until the process ends; evict the least recently used once a
+    // host runs more Workers than fit.
     warm: Mutex<Warm>,
-    instances: std::sync::atomic::AtomicU64,
+    instances: AtomicU64,
 }
 
 impl SandboxExecutor {
@@ -278,14 +280,18 @@ impl SandboxExecutor {
         let cell = {
             let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
             let key = (hash.0.to_vec(), deployment.settings.clone());
-            if warm
-                .get(&key)
-                .and_then(|cell| cell.get())
-                .is_some_and(|(loaded, _)| !loaded.alive())
-            {
-                warm.remove(&key);
+            match warm.get(worker) {
+                Some((loaded, cell))
+                    if *loaded == key && cell.get().is_none_or(|(loaded, _)| loaded.alive()) =>
+                {
+                    cell.clone()
+                }
+                _ => {
+                    let cell = Arc::<OnceCell<Load>>::default();
+                    warm.insert(worker.to_owned(), (key, cell.clone()));
+                    cell
+                }
             }
-            warm.entry(key).or_default().clone()
         };
         let loaded = cell
             .get_or_try_init(|| async {
@@ -328,9 +334,7 @@ impl Executor for SandboxExecutor {
                 let target = Target::Object {
                     class: namespace.class,
                     id: actor.id,
-                    instance: self
-                        .instances
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                    instance: self.instances.fetch_add(1, Ordering::Relaxed),
                 };
                 (target, namespace.worker, 0, Some(storage))
             }
@@ -343,6 +347,7 @@ impl Executor for SandboxExecutor {
                 storage,
                 settings,
                 services: self.services.clone(),
+                alarm_written: AtomicBool::new(false),
             }),
         }))
     }
@@ -374,6 +379,13 @@ impl Running {
         let reply = self.loaded.call(&self.target, call, gate.clone()).await;
         // The output gate: wait for every op of this call, refuse later ones, and fail the event if storage failed.
         *gate.open.write().await = false;
+        // A dead process lost the instance: the actor host drops this wake on a volume error, so the next event starts
+        // a new one. The failed event is answered, not replayed.
+        if reply.is_err() && !self.loaded.alive() {
+            return Err(Error::Volume(crate::actors::volume::Error::Fenced(
+                "the sandbox process exited".into(),
+            )));
+        }
         if let Some(error) = gate
             .failed
             .lock()
@@ -395,11 +407,12 @@ impl Instance for Running {
     }
 
     async fn alarm(&mut self, at_ms: u64) -> Result<(), Error> {
+        self.host.alarm_written.store(false, Ordering::Relaxed);
         self.run(Call::Alarm(at_ms)).await?;
-        // The handler ran. Clear the alarm unless it set another; a kill before the clear fires it again, so alarms
-        // are at least once, as Cloudflare's are.
+        // The handler ran. Clear the alarm unless it wrote one, even at the same time; a kill before the clear fires
+        // it again, so alarms are at least once, as Cloudflare's are.
         let storage = self.host.storage()?;
-        if storage.alarm_ms() == Some(at_ms) {
+        if !self.host.alarm_written.load(Ordering::Relaxed) && storage.alarm_ms() == Some(at_ms) {
             storage
                 .sql_with_alarm(|_| Ok(()), None)
                 .await?
@@ -423,9 +436,8 @@ impl HostChannel for Gate {
         if !*open {
             return Err(Error::Handler("the event has finished".into()));
         }
-        let result = self.host.handle(op, body).await;
-        drop(open);
-        match result {
+        // The permit is held until a failure is recorded, so the closing gate sees it.
+        match self.host.handle(op, body).await {
             Err(Error::Volume(error)) => {
                 let detail = format!("storage failed: {error}");
                 self.failed
@@ -445,6 +457,8 @@ struct Host {
     storage: Option<Storage>,
     settings: Arc<Settings>,
     services: Arc<dyn Services>,
+    /// Set by an alarm write, so an alarm handler that set one is not cleared after it.
+    alarm_written: AtomicBool,
 }
 
 /// Cloudflare's limits for the KV API.
@@ -494,6 +508,7 @@ impl Host {
             }
             HostOp::GetAlarm => json!(self.storage()?.alarm_ms()),
             HostOp::SetAlarm { at } => {
+                self.alarm_written.store(true, Ordering::Relaxed);
                 self.storage()?
                     .sql_with_alarm(|_| Ok(()), at)
                     .await?
@@ -598,7 +613,8 @@ fn kv(tx: &Transaction<'_>, op: &HostOp) -> rusqlite::Result<Json> {
         } => {
             let order = if *reverse { "DESC" } else { "ASC" };
             let mut list = tx.prepare(&format!(
-                "SELECT key, value FROM _cf_KV WHERE substr(key, 1, length(?1)) = ?1 \
+                "SELECT key, value FROM _cf_KV \
+                 WHERE substr(CAST(key AS BLOB), 1, length(CAST(?1 AS BLOB))) = CAST(?1 AS BLOB) \
                  AND (?2 IS NULL OR key >= ?2) AND (?3 IS NULL OR key < ?3) ORDER BY key {order} LIMIT ?4"
             ))?;
             let limit = limit.map_or(-1, i64::from);
@@ -624,7 +640,7 @@ fn statement(tx: &Transaction<'_>, statement: &Statement) -> rusqlite::Result<Js
     let mut prepared = tx.prepare(&statement.sql)?;
     let columns: Vec<String> = prepared.column_names().map(String::from).collect();
     let params: Vec<Value> = statement.params.iter().map(to_sql).collect();
-    let readonly = prepared.readonly();
+    let before = tx.total_changes();
     let mut rows = prepared.query(rusqlite::params_from_iter(params))?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
@@ -634,7 +650,7 @@ fn statement(tx: &Transaction<'_>, statement: &Statement) -> rusqlite::Result<Js
         out.push(Json::Array(values));
     }
     drop(rows);
-    let written = if readonly { 0 } else { tx.changes() };
+    let written = tx.total_changes() - before;
     Ok(json!({ "columns": columns, "rows": out, "rows_written": written }))
 }
 
@@ -716,6 +732,16 @@ impl pb::workers_server::Workers for Workers {
                 message: error.to_string(),
                 ..Default::default()
             },
+        };
+        // An answer the transport would refuse still says the Worker ran.
+        let reply = if reply.encoded_len() > bedrock_lib::kv::MAX_MESSAGE_BYTES {
+            pb::WorkerReply {
+                code: tonic::Code::ResourceExhausted as i32,
+                message: "the Worker's response exceeds the message size limit".into(),
+                ..Default::default()
+            }
+        } else {
+            reply
         };
         Ok(Response::new(reply))
     }
