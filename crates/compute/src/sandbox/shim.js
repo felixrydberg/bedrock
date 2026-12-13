@@ -16,6 +16,10 @@ const NULL_BODY = [101, 204, 205, 304];
 export default {
   async fetch(request, env) {
     const meta = JSON.parse(request.headers.get("bedrock-call"));
+    if (meta.release) {
+      objects.delete(objectKey(meta.target.object));
+      return new Response(null, { status: 204 });
+    }
     const call = { id: meta.id, host: env.HOST, pending: [] };
     try {
       const response = await dispatch(meta, request, env.BEDROCK, call);
@@ -39,7 +43,7 @@ async function dispatch(meta, request, settings, call) {
     const ctx = { waitUntil: (p) => wait(call, p), passThroughOnException() {} };
     return user.default.fetch(customerRequest(meta, request), makeEnv(settings, () => call), ctx);
   }
-  const key = `${object.class}\n${object.id}`;
+  const key = objectKey(object);
   let o = objects.get(key);
   if (!o) {
     const Class = user[object.class];
@@ -55,6 +59,11 @@ async function dispatch(meta, request, settings, call) {
     return undefined;
   }
   return o.instance.fetch(customerRequest(meta, request));
+}
+
+// One instance per wake of an object (`Target::Object.instance`), dropped when the wake ends.
+function objectKey(object) {
+  return `${object.class}\n${object.id}\n${object.instance}`;
 }
 
 function customerRequest(meta, request) {

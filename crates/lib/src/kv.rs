@@ -1,5 +1,5 @@
 //! Customer-KV binding and built-in actor wire contract (#126 / S-18).
-//! Requests use the existing Gateway `Actors.Invoke` path; the Worker sandbox consumes this contract in S-10.
+//! Requests use the existing Gateway `Actors.Invoke` path; the Worker sandbox's `env` KV binding is a follow-up to S-10.
 
 use crate::actors::{ActorId, Kind, Regions};
 use crate::volume;

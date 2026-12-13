@@ -17,7 +17,7 @@ export default {
     if (url.pathname === "/stub") {
       const id = env.OBJ.idFromName("x");
       const reply = await env.OBJ.get(id).fetch("http://object/hi", { method: "POST", body: "ping" });
-      return new Response(`${id}|${reply.status}|${await reply.text()}`);
+      return new Response(`${id}|${reply.status}|${reply.headers.get("x-object")}|${await reply.text()}`);
     }
     if (url.pathname === "/throw") throw new Error("boom");
     return new Response(`${request.method} ${url.pathname} ${env.GREETING} ${await request.text()}`, {
@@ -35,7 +35,8 @@ export class Counter {
     // Not awaited: the output gate still waits for it.
     this.state.storage.put("last", { n });
     if (new URL(request.url).pathname === "/alarm") await this.state.storage.setAlarm(1234);
-    return new Response(String(n));
+    this.seen = (this.seen ?? 0) + 1;
+    return new Response(`${n}:${this.seen}`);
   }
   async alarm() {
     const last = await this.state.storage.get("last");
@@ -66,9 +67,14 @@ impl HostChannel for Memory {
                 url,
                 ..
             } => {
+                // A framing header from another hop must not reach the shim's connection.
+                let header = |name: &str, value: &str| pb::Header {
+                    name: name.into(),
+                    value: value.into(),
+                };
                 return Ok(HostReply::Response(pb::HttpResponse {
                     status: 202,
-                    headers: vec![],
+                    headers: vec![header("x-object", "1"), header("content-length", "999")],
                     body: format!(
                         "{binding} {id} {method} {url} {}",
                         String::from_utf8_lossy(&body)
@@ -195,7 +201,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
     let id = bedrock_lib::actors::ActorId::from_name(&regions, "eu", "ns1", "x").unwrap();
     assert_eq!(
         text(&reply),
-        format!("{id}|202|OBJ {id} POST http://object/hi ping")
+        format!("{id}|202|1|OBJ {id} POST http://object/hi ping")
     );
 
     match loaded
@@ -210,20 +216,21 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         other => panic!("an exception answered {other:?}"),
     }
 
-    let object = Target::Object {
+    let object = |instance| Target::Object {
         class: "Counter".into(),
         id: id.to_string(),
+        instance,
     };
     for (n, path) in [(1, "/"), (2, "/alarm")] {
         let reply = loaded
             .call(
-                &object,
+                &object(0),
                 request("GET", &format!("https://do{path}"), ""),
                 channel.clone(),
             )
             .await
             .unwrap();
-        assert_eq!(text(&reply), n.to_string());
+        assert_eq!(text(&reply), format!("{n}:{n}"));
         let before = host.ops.load(Ordering::SeqCst);
         // The unawaited put already ran: reading it back is one more op, with the value it wrote.
         let last = host
@@ -242,7 +249,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
     }
     assert_eq!(*host.alarm.lock().unwrap(), Some(1234));
     loaded
-        .call(&object, Call::Alarm(1234), channel.clone())
+        .call(&object(0), Call::Alarm(1234), channel.clone())
         .await
         .unwrap();
     let alarmed = host
@@ -255,6 +262,19 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         .await
         .unwrap();
     assert!(matches!(alarmed, HostReply::Json(ref v) if *v == json!({ "alarmed": "2" })));
+
+    // A new wake starts from storage alone: the released instance's memory is gone.
+    loaded.release(&object(0)).await;
+    let reply = loaded
+        .call(
+            &object(1),
+            request("GET", "https://do/", ""),
+            channel.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text(&reply), "3:1");
+    assert!(loaded.alive());
 
     drop(loaded);
     assert!(

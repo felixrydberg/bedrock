@@ -6,6 +6,8 @@
 //! - A delete killed between marking the record deleted and releasing converges on a rerun; deleting the active
 //!   deployment is refused, and so is deploying a deleted one, also when the delete lands during the deploy.
 //! - A rollback to a deployment whose artifacts its holders verified needs no S3: S3 is emptied first.
+//! - A stateless Worker request (#118 / S-10) through the `Workers` service runs the active deployment's bundle, read
+//!   from the CDN, in the sandbox.
 //!
 //! Replay one seed with `BEDROCK_DEPLOY_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
@@ -221,6 +223,57 @@ async fn retained(client: &Client, id: &str, files: &[File]) -> Option<Deploymen
     Some(record)
 }
 
+/// Runs Worker `WORKER` through the `Workers` service with the platform's real reads (`ClientServices`); the test
+/// adapter answers with the bundle it was launched with, which must be the active deployment's, from the CDN.
+async fn worker_request(revision: u64, bundle: &Bytes) -> String {
+    use bedrock_compute::sandbox::test::TestSandbox;
+    use bedrock_compute::sandbox::{ClientServices, SandboxExecutor, Workers};
+    use bedrock_lib::volume::{self as pb, workers_server::Workers as _};
+    use futures_util::FutureExt;
+
+    let mut sandbox = TestSandbox::default();
+    let answer = bundle.clone();
+    sandbox.code.insert(
+        bundle.to_vec(),
+        Arc::new(move |_, _, _| {
+            let body = answer.to_vec();
+            async move {
+                Ok(pb::HttpResponse {
+                    status: 200,
+                    body,
+                    ..Default::default()
+                })
+            }
+            .boxed()
+        }),
+    );
+    let sandbox = Arc::new(sandbox);
+    let executor = SandboxExecutor::new(
+        sandbox.clone(),
+        Arc::new(ClientServices(Arc::new(client()))),
+    );
+    let workers = Workers::new(Arc::new(executor), CELL.into());
+    for _ in 0..2 {
+        let reply = workers
+            .invoke(tonic::Request::new(pb::WorkerRequest {
+                worker: WORKER.into(),
+                request: Some(pb::HttpRequest::default()),
+                min_revision: revision,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(reply.code, 0, "{}", reply.message);
+        assert_eq!(reply.response.unwrap().body, bundle.to_vec());
+    }
+    assert_eq!(
+        sandbox.launches.load(Ordering::SeqCst),
+        1,
+        "a warm Worker launched again"
+    );
+    "worker served from the CDN".into()
+}
+
 /// `f`'s answer once a read succeeds: a range can briefly have no ready holder while placement settles.
 async fn ok<T, F: Future<Output = Result<T, tonic::Status>>>(f: impl Fn() -> F) -> T {
     harness::until_some(
@@ -301,6 +354,7 @@ async fn check() -> Vec<String> {
         Some("a")
     );
     let expected = retained(&client, "a", &a).await.unwrap();
+    trace.push(worker_request(revision, &a[0].bytes).await);
     // A reused ID with the same bundle but other asset bytes or content type is refused before any CDN write; the
     // same files in another order are the same request.
     for changed in [

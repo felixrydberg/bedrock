@@ -10,7 +10,8 @@
 //!   returns only once that entry has its quorum. Every commit returns only after its quorum, so a response that waits
 //!   for its storage calls never precedes durability (the output gate). One entry holds at most
 //!   [`super::volume::MAX_ENTRY_BYTES`], including the change envelopes.
-// Each event commits its complete KV batch in one call; customer execution may pipeline calls in S-10 if measured.
+// Each event commits its complete KV batch in one call. Sandboxed code (S-10) commits one transaction per storage op;
+// pipelining them is a later measurement.
 //! - **Pending pages.** A transaction's pages enter the cache before their entry commits. A commit that fails drops the
 //!   database (cache and connection). A commit whose caller is cancelled may still commit later, so it fences the
 //!   storage instead: every later call fails and the actor host claims the actor again, recovering from the slots.

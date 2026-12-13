@@ -223,7 +223,7 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
             .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),
         )
         .add_service(
-            pb::workers_server::WorkersServer::new(sandbox::Workers::new(customer))
+            pb::workers_server::WorkersServer::new(sandbox::Workers::new(customer, cell.clone()))
                 .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
                 .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),
         );

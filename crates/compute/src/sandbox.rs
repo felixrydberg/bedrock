@@ -22,7 +22,10 @@
 //!
 //! Workers are not actors: [`ExecutionSpec::Worker`] reads the Worker's active deployment (B-50) and its bundle from the
 //! CDN (B-35), and its calls have no storage. Customer WebSocket handlers, `ASSETS`, KV bindings, JS RPC on stubs, and
-//! restarting an awake object on a newly active deployment are follow-ups.
+//! restarting an awake object on a newly active deployment are follow-ups (user decision 2026-12-13).
+//!
+//! Limits: a bundle has no CPU or wall-time limit yet, and an object calling itself, or two objects calling each other,
+//! wait on their own input gates.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -31,6 +34,7 @@ use async_trait::async_trait;
 use bedrock_lib::actors::{ActorId, ActorNamespace, Kind};
 use bedrock_lib::cdn::Hash;
 use bedrock_lib::client::Client;
+use bedrock_lib::datasets::capabilities::GATEWAY;
 use bedrock_lib::deploy::{self, Deployment, Settings};
 use bedrock_lib::volume as pb;
 use prost::Message;
@@ -79,8 +83,13 @@ pub struct Bundle {
 pub enum Target {
     /// The bundle's default export.
     Worker,
-    /// Instance `id` of the exported Durable Object class `class`.
-    Object { class: String, id: String },
+    /// Object `id` of the exported Durable Object class `class`, in this wake of it: a new `instance` per
+    /// [`Executor::start`], so an object woken again never sees an earlier wake's in-memory state.
+    Object {
+        class: String,
+        id: String,
+        instance: u64,
+    },
 }
 
 /// One entrypoint call; Workers and Durable Objects take the same calls.
@@ -100,6 +109,14 @@ pub trait Sandbox: Send + Sync {
 /// A loaded bundle; dropping it stops it.
 #[async_trait]
 pub trait Loaded: Send + Sync {
+    /// Whether it can still take calls; a dead one is launched again.
+    fn alive(&self) -> bool {
+        true
+    }
+
+    /// Drops an object instance's in-memory state once its wake ends.
+    async fn release(&self, _target: &Target) {}
+
     /// Runs `call`; every call the code makes back out goes to `host`. An alarm's response is ignored.
     async fn call(
         &self,
@@ -239,6 +256,7 @@ pub struct SandboxExecutor {
     // ponytail: every bundle this host loaded stays warm until the process ends; evict the least recently used once
     // a host runs more bundles than fit.
     warm: Mutex<Warm>,
+    instances: std::sync::atomic::AtomicU64,
 }
 
 impl SandboxExecutor {
@@ -247,6 +265,7 @@ impl SandboxExecutor {
             sandbox,
             services,
             warm: Mutex::default(),
+            instances: Default::default(),
         }
     }
 
@@ -256,13 +275,18 @@ impl SandboxExecutor {
         let hash = deployment
             .bundle()
             .ok_or_else(|| Error::Unsupported(format!("Worker {worker} deploys no bundle")))?;
-        let cell = self
-            .warm
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry((hash.0.to_vec(), deployment.settings.clone()))
-            .or_default()
-            .clone();
+        let cell = {
+            let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
+            let key = (hash.0.to_vec(), deployment.settings.clone());
+            if warm
+                .get(&key)
+                .and_then(|cell| cell.get())
+                .is_some_and(|(loaded, _)| !loaded.alive())
+            {
+                warm.remove(&key);
+            }
+            warm.entry(key).or_default().clone()
+        };
         let loaded = cell
             .get_or_try_init(|| async {
                 let settings = deployment.settings().map_err(unavailable)?;
@@ -304,6 +328,9 @@ impl Executor for SandboxExecutor {
                 let target = Target::Object {
                     class: namespace.class,
                     id: actor.id,
+                    instance: self
+                        .instances
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 };
                 (target, namespace.worker, 0, Some(storage))
             }
@@ -326,6 +353,15 @@ struct Running {
     loaded: Arc<dyn Loaded>,
     target: Target,
     host: Arc<Host>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if matches!(self.target, Target::Object { .. }) {
+            let (loaded, target) = (self.loaded.clone(), self.target.clone());
+            tokio::spawn(async move { loaded.release(&target).await });
+        }
+    }
 }
 
 impl Running {
@@ -635,14 +671,15 @@ fn to_json(value: ValueRef<'_>) -> Json {
     }
 }
 
-/// The `Workers` service: a stateless Worker request on this host.
+/// The `Workers` service: a stateless Worker request on this host, sent by a Gateway of its cell (B-51).
 pub struct Workers {
     executor: Arc<dyn Executor>,
+    cell: String,
 }
 
 impl Workers {
-    pub fn new(executor: Arc<dyn Executor>) -> Self {
-        Self { executor }
+    pub fn new(executor: Arc<dyn Executor>, cell: String) -> Self {
+        Self { executor, cell }
     }
 }
 
@@ -652,6 +689,9 @@ impl pb::workers_server::Workers for Workers {
         &self,
         request: Request<pb::WorkerRequest>,
     ) -> Result<Response<pb::WorkerReply>, Status> {
+        if let Some(caller) = bedrock_lib::transport::Caller::of(&request) {
+            caller.require(&[GATEWAY], Some(&self.cell))?;
+        }
         let request = request.into_inner();
         let spec = ExecutionSpec::Worker {
             worker: request.worker,

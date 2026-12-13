@@ -106,7 +106,8 @@ The Gateway exposes `Sockets::upgrade` as a mountable HTTP handler, plus interna
 `Sockets.Lookup` and `Sockets.Apply` RPCs. The public listener remains B-57b / #140.
 `Instance::event` carries typed socket events, ordinary requests and alarms through
 the existing actor gate; its borrowed socket context stages outgoing effects.
-The production customer Sandbox adapter remains S-10 / #118. The initial
+S-10 / #118 ships the customer Sandbox without socket handlers; wiring them is a
+follow-up (user decision 2026-12-13). The initial
 multi-service contract uses a test executor over real actor/volume services.
 
 `tests/sim/tests/websockets.rs` runs in normal and `cfg(madsim)` builds. Set

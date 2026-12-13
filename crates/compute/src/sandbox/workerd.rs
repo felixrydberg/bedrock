@@ -192,24 +192,42 @@ impl Drop for Registered<'_> {
     }
 }
 
+/// Hop-by-hop and framing headers, which each HTTP hop sets for itself.
+fn hop(name: &str) -> bool {
+    [
+        "connection",
+        "content-length",
+        "transfer-encoding",
+        "keep-alive",
+        "upgrade",
+        "te",
+        "trailer",
+    ]
+    .iter()
+    .any(|h| name.eq_ignore_ascii_case(h))
+}
+
 #[async_trait]
 impl Loaded for Process {
+    fn alive(&self) -> bool {
+        matches!(self.lock().try_wait(), Ok(None))
+    }
+
+    async fn release(&self, target: &Target) {
+        let release = pb::HttpRequest {
+            method: "POST".into(),
+            url: "http://release/".into(),
+            ..Default::default()
+        };
+        let _ = self.send(target, release, json!({ "release": true })).await;
+    }
+
     async fn call(
         &self,
         target: &Target,
         call: Call,
         host: Arc<dyn HostChannel>,
     ) -> Result<pb::HttpResponse, Error> {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        self.calls
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, host);
-        let _registered = Registered(&self.calls, id);
-        let target = match target {
-            Target::Worker => json!({ "worker": true }),
-            Target::Object { class, id } => json!({ "object": { "class": class, "id": id } }),
-        };
         let (request, alarm) = match call {
             Call::Fetch(request) => (request, None),
             Call::Alarm(at) => (
@@ -221,7 +239,35 @@ impl Loaded for Process {
                 Some(at),
             ),
         };
-        let meta = json!({ "id": id, "url": request.url, "target": target, "alarm": alarm });
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, host);
+        let _registered = Registered(&self.calls, id);
+        self.send(target, request, json!({ "id": id, "alarm": alarm }))
+            .await
+    }
+}
+
+impl Process {
+    /// One request to the shim; `meta` gains the target and the customer's URL.
+    async fn send(
+        &self,
+        target: &Target,
+        request: pb::HttpRequest,
+        mut meta: serde_json::Value,
+    ) -> Result<pb::HttpResponse, Error> {
+        let target = match target {
+            Target::Worker => json!({ "worker": true }),
+            Target::Object {
+                class,
+                id,
+                instance,
+            } => json!({ "object": { "class": class, "id": id, "instance": instance } }),
+        };
+        meta["url"] = json!(request.url);
+        meta["target"] = target;
         let mut builder = hyper::Request::builder()
             .method(request.method.as_str())
             .uri("/")
@@ -231,6 +277,7 @@ impl Loaded for Process {
             // The customer's URL travels in `bedrock-call`; HTTP/1 needs exactly one Host.
             if !header.name.eq_ignore_ascii_case("bedrock-call")
                 && !header.name.eq_ignore_ascii_case("host")
+                && !hop(&header.name)
             {
                 builder = builder.header(&header.name, &header.value);
             }
@@ -269,6 +316,7 @@ impl Loaded for Process {
 
 fn headers(map: &hyper::HeaderMap) -> Vec<pb::Header> {
     map.iter()
+        .filter(|(name, _)| !hop(name.as_str()))
         .filter_map(|(name, value)| {
             Some(pb::Header {
                 name: name.to_string(),
@@ -347,7 +395,7 @@ async fn op(
         Ok(HostReply::Response(response)) => {
             let mut builder = hyper::Response::builder().status(response.status as u16);
             for header in response.headers {
-                if !header.name.eq_ignore_ascii_case("bedrock-error") {
+                if !header.name.eq_ignore_ascii_case("bedrock-error") && !hop(&header.name) {
                     builder = builder.header(header.name, header.value);
                 }
             }
