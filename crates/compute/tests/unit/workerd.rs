@@ -56,6 +56,22 @@ export class Counter {
     await this.state.storage.put("alarmed", last.n);
   }
 }
+
+// Initializes with a nested blockConcurrencyWhile, failing the first time.
+let failures = 1;
+export class Init {
+  constructor(state) {
+    this.ready = false;
+    state.blockConcurrencyWhile(async () => {
+      await state.blockConcurrencyWhile(async () => {});
+      if (failures-- > 0) throw new Error("init failed");
+      this.ready = true;
+    });
+  }
+  async fetch() {
+    return new Response(String(this.ready));
+  }
+}
 "#;
 
 /// The host as an in-memory database; a stub fetch answers with its own request.
@@ -328,6 +344,26 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         .await
         .unwrap();
     assert!(matches!(alarmed, HostReply::Json(ref v) if *v == json!({ "alarmed": "2" })));
+
+    // A failed initialization fails its event, and the next event constructs the object again; a nested
+    // blockConcurrencyWhile does not wait for its outer callback.
+    let init = Target::Object {
+        class: "Init".into(),
+        id: id.to_string(),
+        instance: 0,
+    };
+    match loaded
+        .call(&init, request("GET", "https://do/", ""), channel.clone())
+        .await
+    {
+        Err(Error::Handler(detail)) => assert!(detail.contains("init failed"), "{detail}"),
+        other => panic!("a failed initialization answered {other:?}"),
+    }
+    let reply = loaded
+        .call(&init, request("GET", "https://do/", ""), channel.clone())
+        .await
+        .unwrap();
+    assert_eq!(text(&reply), "true");
 
     // A new wake starts from storage alone: the released instance's memory is gone.
     loaded.release(&object(0)).await;
