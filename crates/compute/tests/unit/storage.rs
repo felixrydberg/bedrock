@@ -241,3 +241,49 @@ fn read_only_sql_produces_no_changes_and_failed_updates_preserve_existing_rows()
     assert_eq!(query(&mut db, "SELECT sum(n) FROM t").unwrap(), 14);
     assert!(lock(&db.pages).sync().is_empty());
 }
+
+/// The cache keeps the most recently used pages between transactions (#119 / S-11), oldest and then lowest first.
+#[test]
+fn eviction_keeps_the_most_recently_used_pages() {
+    let mut pages = Pages::default();
+    for page in 0..5u32 {
+        pages.cached.insert(page, vec![page as u8]);
+    }
+    // Pages 3 and 1 were used, in that order; the others never were, so they go first, lowest first.
+    pages.touch(3);
+    pages.touch(1);
+    pages.evict(3);
+    assert_eq!(pages.cached.keys().copied().collect::<Vec<_>>(), [1, 3, 4]);
+    pages.evict(1);
+    assert_eq!(pages.cached.keys().copied().collect::<Vec<_>>(), [1]);
+    assert_eq!(pages.used.keys().copied().collect::<Vec<_>>(), [1]);
+    pages.evict(CACHE_PAGES);
+    assert_eq!(pages.cached.len(), 1);
+}
+
+/// A statement still running at its deadline is interrupted (#119 / S-11), and the next one on the same connection is
+/// not.
+#[test]
+fn a_passed_deadline_interrupts_only_its_own_statements() {
+    let mut db = Db::new(0);
+    let count = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 100000) SELECT count(*) FROM c";
+    let past = bedrock_lib::monotonic_now();
+    let interrupted = deadline(past, || query(&mut db, count)).unwrap_err();
+    assert_eq!(
+        interrupted.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::OperationInterrupted)
+    );
+    assert_eq!(query(&mut db, count).unwrap(), 100_000);
+}
+
+/// Foreign keys are enforced, as Cloudflare's are.
+#[test]
+fn foreign_keys_are_on() {
+    let mut db = Db::new(0);
+    let on = db
+        .connection()
+        .unwrap()
+        .query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))
+        .unwrap();
+    assert_eq!(on, 1);
+}

@@ -187,6 +187,7 @@ impl Services for Slow {
                 name: "OBJ".into(),
                 durable_object: "ns".into(),
                 region: "eu".into(),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -353,4 +354,114 @@ async fn a_dead_process_fails_its_call_as_lost_and_is_launched_again() {
     sandbox.dead.store(true, Ordering::SeqCst);
     executor.start(spec()).await.unwrap();
     assert_eq!(sandbox.launches.load(Ordering::SeqCst), 2);
+}
+
+/// Answers every D1 query with an empty result and counts them (#119 / S-11).
+#[derive(Default)]
+struct Databases(Mutex<Vec<(pb::Actor, pb::HttpRequest)>>);
+
+#[async_trait]
+impl Services for Databases {
+    async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
+        unreachable!()
+    }
+    async fn deployment(&self, _: &str, _: u64) -> Result<Deployment, Error> {
+        unreachable!()
+    }
+    async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
+        unreachable!()
+    }
+    async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let request = pb::HttpRequest::decode(payload.as_slice()).unwrap();
+        self.0.lock().unwrap().push((actor, request));
+        Ok(pb::HttpResponse {
+            status: 200,
+            body: br#"{"result":[],"success":true,"errors":[],"messages":[]}"#.to_vec(),
+            ..Default::default()
+        }
+        .encode_to_vec())
+    }
+}
+
+/// A D1 binding's query goes to its database's actor as a query API request; an unknown binding or a malformed
+/// database ID never leaves, and a call's 1001st query is refused with Cloudflare's message.
+#[tokio::test]
+async fn d1_bindings_send_query_requests_and_a_call_has_at_most_1000() {
+    let id = format!("eu_{}", "a".repeat(26));
+    let services = Arc::new(Databases::default());
+    let binding = |name: &str, d1: &str| Binding {
+        name: name.into(),
+        d1: d1.into(),
+        ..Default::default()
+    };
+    let gate = Gate {
+        host: Arc::new(Host {
+            storage: None,
+            settings: Arc::new(Settings {
+                bindings: vec![binding("DB", &id), binding("BAD", "not-an-id")],
+                ..Default::default()
+            }),
+            services: services.clone(),
+            alarm_written: AtomicBool::new(false),
+        }),
+        open: RwLock::new(true),
+        failed: Mutex::new(None),
+        d1_queries: Default::default(),
+    };
+    let op = |binding: &str, path| HostOp::D1 {
+        binding: binding.into(),
+        path,
+    };
+    let body = Bytes::from_static(br#"{"sql":"SELECT 1"}"#);
+    match gate.handle(op("DB", D1Path::Raw), body.clone()).await {
+        Ok(HostReply::Response(response)) => assert_eq!(response.status, 200),
+        other => panic!("{other:?}"),
+    }
+    {
+        let sent = services.0.lock().unwrap();
+        let (actor, request) = &sent[0];
+        assert_eq!(actor, &bedrock_lib::d1::actor(&id));
+        assert_eq!(
+            (request.method.as_str(), request.url.as_str()),
+            ("POST", "/raw")
+        );
+        assert_eq!(request.body, body.to_vec());
+    }
+    for name in ["OTHER", "BAD"] {
+        assert!(matches!(
+            gate.handle(op(name, D1Path::Query), body.clone()).await,
+            Err(Error::Handler(_))
+        ));
+    }
+    // Refused attempts count too: three so far, and the call may make 1000 in all.
+    for _ in 3..D1_QUERIES {
+        gate.handle(op("DB", D1Path::Query), body.clone())
+            .await
+            .unwrap();
+    }
+    match gate.handle(op("DB", D1Path::Query), body).await {
+        Ok(HostReply::Response(response)) => {
+            assert_eq!(response.status, 400);
+            let envelope: Json = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(
+                envelope["errors"][0]["message"],
+                "Too many API requests by single Worker invocation"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(services.0.lock().unwrap().len(), D1_QUERIES as usize - 2);
+}
+
+/// Ops name D1 paths as the shim sends them.
+#[test]
+fn op_json_names_d1_paths() {
+    let op: HostOp = serde_json::from_str(r#"{"op":"d1","binding":"DB","path":"raw"}"#).unwrap();
+    assert!(matches!(
+        op,
+        HostOp::D1 {
+            path: D1Path::Raw,
+            ..
+        }
+    ));
 }

@@ -106,7 +106,7 @@ pub struct Settings {
     pub compatibility_date: String,
 }
 
-/// An `env` binding. Only Durable Object namespaces so far; KV and `ASSETS` add their own fields.
+/// An `env` binding: a Durable Object namespace or a D1 database; KV and `ASSETS` add their own fields.
 #[derive(Clone, PartialEq, Message)]
 pub struct Binding {
     #[prost(string, tag = "1")]
@@ -117,6 +117,9 @@ pub struct Binding {
     /// The region the binding's `idFromName` and `newUniqueId` IDs are in.
     #[prost(string, tag = "3")]
     pub region: String,
+    /// The database ID (`d1/{id}`) of a D1 binding (#119 / S-11).
+    #[prost(string, tag = "4")]
+    pub d1: String,
 }
 
 impl Deployment {

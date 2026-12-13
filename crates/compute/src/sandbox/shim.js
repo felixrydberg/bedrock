@@ -4,7 +4,8 @@
 // host's volume-backed SQLite.
 //
 // Differences from Cloudflare: `ctx.storage.sql.exec` is async; `sql.batch` runs statements in one transaction and
-// `transaction()` is refused; KV values are JSON, not structured clones; stubs offer `fetch`, not JS RPC.
+// `transaction()` is refused; KV values are JSON, not structured clones; stubs offer `fetch`, not JS RPC; D1 bindings
+// (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`.
 
 import * as user from "./user.js";
 import { createHash } from "node:crypto";
@@ -106,6 +107,7 @@ function makeEnv(settings, call) {
   const env = { ...settings.vars };
   for (const binding of settings.bindings) {
     if (binding.durable_object) env[binding.name] = namespace(binding, call);
+    if (binding.d1) env[binding.name] = database(binding, call);
   }
   return env;
 }
@@ -181,6 +183,68 @@ function stub(binding, id, call) {
       return sent;
     },
   };
+}
+
+// A D1 binding (#119 / S-11): each query is one request to the database's actor, in Cloudflare's query API shape.
+function database(binding, call) {
+  const query = async (path, body) => {
+    const response = await host(call(), { op: "d1", binding: binding.name, path }, JSON.stringify(body));
+    const envelope = await response.json();
+    if (!envelope.success) throw new Error(envelope.errors?.[0]?.message ?? "D1_ERROR: unknown error");
+    return envelope.result;
+  };
+  const result = (r) => ({ results: r.results, success: r.success, meta: r.meta });
+  return {
+    prepare: (sql) => new D1Statement(query, sql, []),
+    async batch(statements) {
+      const results = await query("query", { batch: statements.map((s) => ({ sql: s.sql, params: s.params })) });
+      return results.map(result);
+    },
+    async exec(sql) {
+      const results = await query("query", { sql });
+      return { count: results.length, duration: results.reduce((d, r) => d + (r.meta?.duration ?? 0), 0) };
+    },
+  };
+}
+
+class D1Statement {
+  constructor(query, sql, params) {
+    this.query = query;
+    this.sql = sql;
+    this.params = params;
+  }
+  bind(...values) {
+    return new D1Statement(this.query, this.sql, values.map(d1Value));
+  }
+  async all() {
+    const [r] = await this.query("query", { sql: this.sql, params: this.params });
+    return { results: r.results, success: r.success, meta: r.meta };
+  }
+  run() {
+    return this.all();
+  }
+  async first(column) {
+    const row = (await this.all()).results[0];
+    if (row === undefined) return null;
+    if (column === undefined) return row;
+    if (!Object.hasOwn(row, column)) throw new Error(`D1_COLUMN_NOTFOUND: Column not found (${column})`);
+    return row[column];
+  }
+  async raw(options) {
+    const [r] = await this.query("raw", { sql: this.sql, params: this.params });
+    return options?.columnNames ? [r.results.columns, ...r.results.rows] : r.results.rows;
+  }
+}
+
+// A bound value as D1 takes it: a BLOB is an array of bytes; arrays, objects and undefined are refused.
+function d1Value(value) {
+  if (value instanceof ArrayBuffer) value = new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) return [...new Uint8Array(value.buffer, value.byteOffset, value.byteLength)];
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (value === null || typeof value === "string" || (typeof value === "number" && Number.isFinite(value))) {
+    return value;
+  }
+  throw new Error(`D1_TYPE_ERROR: Type '${typeof value}' not supported for value '${value}'`);
 }
 
 function state(o, id) {

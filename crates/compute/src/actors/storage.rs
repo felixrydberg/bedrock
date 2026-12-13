@@ -15,8 +15,8 @@
 //! - **Pending pages.** A transaction's pages enter the cache before their entry commits. A commit that fails drops the
 //!   database (cache and connection). A commit whose caller is cancelled may still commit later, so it fences the
 //!   storage instead: every later call fails and the actor host claims the actor again, recovering from the slots.
-// ponytail: the page cache is unbounded while the actor is awake and dropped when it sleeps; evict when a large
-// database's working set must fit (S-11 measurements).
+//! - **Cache bound** (#119 / S-11). Once a transaction has ended (and its commit answered), the least recently used
+//!   pages are evicted down to [`CACHE_PAGES`]. Never during one: a transaction touching more pages still finishes.
 //!
 //! An actor uses either the key/value calls or SQLite: a page key is 4 bytes, so a customer key could alias it.
 
@@ -246,7 +246,9 @@ impl Storage {
                         if let (Ok(n), Some(bytes)) =
                             (<[u8; 4]>::try_from(value.key.as_slice()), value.value)
                         {
-                            pages.cached.entry(u32::from_be_bytes(n)).or_insert(bytes);
+                            let n = u32::from_be_bytes(n);
+                            pages.cached.entry(n).or_insert(bytes);
+                            pages.touch(n);
                         }
                     }
                     if !pages.cached.contains_key(&page) {
@@ -265,6 +267,7 @@ impl Storage {
                         *self.lock() = None;
                         return Err(error);
                     }
+                    lock(&pages).evict(CACHE_PAGES);
                     return Ok(result);
                 }
             }
@@ -278,6 +281,21 @@ impl Storage {
 
 thread_local! {
     static GUARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DEADLINE: std::cell::Cell<Option<tokio::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f`, whose statements SQLite interrupts (`SQLITE_INTERRUPT`) once `at` has passed (#119 / S-11). Under madsim
+/// the clock does not advance during synchronous SQL, so the bound only applies in real time.
+pub fn deadline<R>(at: tokio::time::Instant, f: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DEADLINE.set(None);
+        }
+    }
+    DEADLINE.set(Some(at));
+    let _reset = Reset;
+    f()
 }
 
 /// Runs `f`, whose statements are customer SQL (#118 / S-10): while it runs, statements prepared on this thread may not
@@ -402,9 +420,17 @@ impl Db {
             // Only the main database touches the VFS: the journal and temporary tables stay in memory, and one
             // connection holds the file.
             connection.execute_batch(&format!(
-                "PRAGMA page_size = {PAGE}; PRAGMA journal_mode = MEMORY; PRAGMA temp_store = MEMORY;                  PRAGMA locking_mode = EXCLUSIVE;"
+                "PRAGMA page_size = {PAGE}; PRAGMA journal_mode = MEMORY; PRAGMA temp_store = MEMORY;                  PRAGMA locking_mode = EXCLUSIVE; PRAGMA foreign_keys = ON;"
             ))?;
             restrict(&mut connection)?;
+            connection.progress_handler(
+                1000,
+                Some(|| {
+                    DEADLINE
+                        .get()
+                        .is_some_and(|at| bedrock_lib::monotonic_now() >= at)
+                }),
+            )?;
             self.connection = Some(connection);
         }
         Ok(self.connection.as_mut().expect("opened above"))
@@ -452,9 +478,39 @@ struct Pages {
     synced_size: u64,
     /// A page read that missed the cache, for [`Storage::sql`] to fetch.
     missing: Option<u32>,
+    /// When each cached page was last read or stored, by [`Pages::tick`].
+    used: BTreeMap<u32, u64>,
+    tick: u64,
 }
 
+/// Cached pages kept between transactions: 64 MiB per awake actor.
+pub const CACHE_PAGES: usize = 16_384;
+
 impl Pages {
+    fn touch(&mut self, page: u32) {
+        self.tick += 1;
+        self.used.insert(page, self.tick);
+    }
+
+    /// Drops the least recently used pages until at most `cap` remain; ties go to the lower page, so the order is
+    /// deterministic.
+    fn evict(&mut self, cap: usize) {
+        let excess = self.cached.len().saturating_sub(cap);
+        if excess == 0 {
+            return;
+        }
+        let mut order: Vec<(u64, u32)> = self
+            .cached
+            .keys()
+            .map(|p| (self.used.get(p).copied().unwrap_or(0), *p))
+            .collect();
+        order.sort_unstable();
+        for (_, page) in order.into_iter().take(excess) {
+            self.cached.remove(&page);
+            self.used.remove(&page);
+        }
+    }
+
     /// Drops the writes since the last sync.
     fn discard(&mut self) {
         self.dirty.clear();
@@ -466,9 +522,15 @@ impl Pages {
         let mut changes = Vec::with_capacity(self.dirty.len() + 1);
         for (page, bytes) in std::mem::take(&mut self.dirty) {
             match &bytes {
-                Some(bytes) => self.cached.insert(page, bytes.clone()),
-                None => self.cached.remove(&page),
-            };
+                Some(bytes) => {
+                    self.cached.insert(page, bytes.clone());
+                    self.touch(page);
+                }
+                None => {
+                    self.cached.remove(&page);
+                    self.used.remove(&page);
+                }
+            }
             changes.push(pb::Change {
                 key: page.to_be_bytes().to_vec(),
                 value: bytes,
@@ -559,6 +621,9 @@ impl Vfs for PagesVfs {
             return Ok(0);
         }
         let (page, within) = page_of(offset, data.len()).ok_or(vars::SQLITE_IOERR_READ)?;
+        if !pages.dirty.contains_key(&page) && pages.cached.contains_key(&page) {
+            pages.touch(page);
+        }
         let bytes = match pages.dirty.get(&page) {
             Some(Some(bytes)) => bytes,
             Some(None) => return Ok(0),

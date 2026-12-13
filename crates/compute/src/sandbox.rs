@@ -15,7 +15,8 @@
 //!   SQL cannot name. A multi-statement transaction is one [`HostOp::Sql`] batch; a JavaScript transaction spanning
 //!   several round trips is not offered.
 //! - **Bindings** are resolved by name from the deployment's [`Settings`] (decision 15). Customer code never gets an
-//!   address: a Durable Object stub's `fetch` goes through this cell's Gateway to the holder (S-08).
+//!   address: a Durable Object stub's `fetch`, and a D1 binding's query ([`HostOp::D1`], #119 / S-11, at most
+//!   [`D1_QUERIES`] per call), go through this cell's Gateway to the holder (S-08).
 //! - **Gates.** The actor host's event lock is the input gate. The output gate: every storage op answers after its
 //!   quorum, the reply leaves only once every op of its call has finished, and ops arriving after that are refused. A
 //!   failed storage op fails the event, whatever the code answered.
@@ -168,6 +169,39 @@ pub enum HostOp {
         #[serde(default)]
         headers: Vec<(String, String)>,
     },
+    /// A D1 binding's query (#119 / S-11); the op's body is the query API's JSON body. Answers the database's response.
+    D1 {
+        binding: String,
+        path: D1Path,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum D1Path {
+    Query,
+    Raw,
+}
+
+/// Cloudflare's D1 queries per Worker invocation (Workers Paid); a batch counts as one.
+pub const D1_QUERIES: u32 = 1000;
+
+/// A D1 query refused before it reached the database, in Cloudflare's envelope.
+fn d1_refusal(message: &str) -> pb::HttpResponse {
+    let body = json!({
+        "result": null,
+        "success": false,
+        "errors": [{ "code": 7500, "message": message }],
+        "messages": [],
+    });
+    pb::HttpResponse {
+        status: 400,
+        headers: vec![pb::Header {
+            name: "content-type".into(),
+            value: "application/json".into(),
+        }],
+        body: body.to_string().into_bytes(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -375,6 +409,7 @@ impl Running {
             host: self.host.clone(),
             open: RwLock::new(true),
             failed: Mutex::new(None),
+            d1_queries: AtomicU64::new(0),
         });
         let reply = self.loaded.call(&self.target, call, gate.clone()).await;
         // The output gate: wait for every op of this call, refuse later ones, and fail the event if storage failed.
@@ -427,6 +462,7 @@ struct Gate {
     host: Arc<Host>,
     open: RwLock<bool>,
     failed: Mutex<Option<Error>>,
+    d1_queries: AtomicU64,
 }
 
 #[async_trait]
@@ -435,6 +471,13 @@ impl HostChannel for Gate {
         let open = self.open.read().await;
         if !*open {
             return Err(Error::Handler("the event has finished".into()));
+        }
+        if matches!(op, HostOp::D1 { .. })
+            && self.d1_queries.fetch_add(1, Ordering::Relaxed) >= u64::from(D1_QUERIES)
+        {
+            return Ok(HostReply::Response(d1_refusal(
+                "Too many API requests by single Worker invocation",
+            )));
         }
         // The permit is held until a failure is recorded, so the closing gate sees it.
         match self.host.handle(op, body).await {
@@ -495,6 +538,7 @@ impl Host {
                 url,
                 headers,
             } => return self.fetch(&binding, id, method, url, headers, body).await,
+            HostOp::D1 { binding, path } => return self.d1(&binding, path, body).await,
             HostOp::Sql { statements } => {
                 Json::Array(self.transaction(|tx| execute(tx, &statements)).await?)
             }
@@ -517,6 +561,38 @@ impl Host {
             }
         };
         Ok(HostReply::Json(reply))
+    }
+
+    /// A D1 binding's query, sent to the database's actor through this cell's Gateway like a stub's `fetch`.
+    async fn d1(&self, binding: &str, path: D1Path, body: Bytes) -> Result<HostReply, Error> {
+        let binding = self
+            .settings
+            .bindings
+            .iter()
+            .find(|b| b.name == binding && !b.d1.is_empty())
+            .ok_or_else(|| Error::Handler(format!("no D1 binding {binding}")))?;
+        ActorId::hash_of(&binding.d1)
+            .map_err(|e| Error::Handler(format!("invalid D1 database ID: {e}")))?;
+        let request = pb::HttpRequest {
+            method: "POST".into(),
+            url: match path {
+                D1Path::Query => "/query",
+                D1Path::Raw => "/raw",
+            }
+            .into(),
+            headers: vec![pb::Header {
+                name: "content-type".into(),
+                value: "application/json".into(),
+            }],
+            body: body.to_vec(),
+        };
+        let reply = self
+            .services
+            .call(bedrock_lib::d1::actor(&binding.d1), request.encode_to_vec())
+            .await?;
+        let response = pb::HttpResponse::decode(reply.as_slice())
+            .map_err(|e| Error::Handler(format!("the database answered no HTTP response: {e}")))?;
+        Ok(HostReply::Response(response))
     }
 
     async fn fetch(

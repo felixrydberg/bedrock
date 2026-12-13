@@ -1,0 +1,522 @@
+//! D1 (#119 / S-11, `statefull/v2.md` §8): one actor of kind `d1` per database, whose built-in handler runs statement
+//! batches on the actor's SQLite.
+//!
+//! - **Requests** are encoded [`pb::HttpRequest`]s of Cloudflare's query API: `POST …/query` or `POST …/raw` with
+//!   `{"sql", "params"}` or `{"batch": [{"sql", "params"}, …]}`. A Worker binding sends the same requests through the
+//!   cell Gateway; the public route (API key → `bedrock-owner`) is a follow-up on the Gateway.
+//! - **Atomicity.** Every statement of a request runs in one [`Storage::sql`] transaction, so one failure rolls them all
+//!   back, and the transaction is one volume entry that commits whole or not at all, also across a holder kill.
+//! - **Answers** use Cloudflare's v4 envelope (`result`, `success`, `errors`, `messages`). A statement's error is
+//!   `D1_ERROR: <SQLite message>: SQLITE_<CODE>` with code 7500; Cloudflare's documented limits (Workers Paid) are set on
+//!   the connection, so SQLite raises them itself.
+//! - **Record.** Each request reads `d1/{id}`: a missing or deleting database answers 404, and a public request whose
+//!   owner differs answers 403.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bedrock_lib::actors::Kind;
+use bedrock_lib::client::Client;
+use bedrock_lib::d1;
+use bedrock_lib::volume as pb;
+use prost::Message;
+use rusqlite::fallible_iterator::FallibleIterator;
+use rusqlite::limits::Limit;
+use rusqlite::types::{Value, ValueRef};
+use rusqlite::{Batch, Transaction};
+use serde::Deserialize;
+use serde_json::{Map, Value as Json, json};
+
+use crate::actors::storage::{self, PAGE, Storage};
+use crate::actors::volume;
+use crate::runtime::{self, ExecutionSpec, Instance};
+
+/// The header a public request's owner (the API key's tenant) travels in.
+pub const OWNER: &str = "bedrock-owner";
+/// Cloudflare's SQL query duration limit; it covers the whole batch.
+pub const TIMEOUT: Duration = Duration::from_secs(30);
+/// Cloudflare's D1 limits (Workers Paid), from its D1 limits page.
+const LIMITS: [(Limit, i32); 7] = [
+    (Limit::SQLITE_LIMIT_LENGTH, 2_000_000),
+    (Limit::SQLITE_LIMIT_SQL_LENGTH, 100_000),
+    (Limit::SQLITE_LIMIT_COLUMN, 100),
+    (Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 100),
+    (Limit::SQLITE_LIMIT_COMPOUND_SELECT, 5),
+    (Limit::SQLITE_LIMIT_FUNCTION_ARG, 127),
+    (Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 50),
+];
+/// 10 GB.
+const MAX_PAGES: u64 = 10_000_000_000 / PAGE as u64;
+/// A query result's size limit.
+pub const MAX_RESULT: usize = 50_000_000;
+
+/// Adds D1 to an existing executor; every other execution spec keeps its original executor.
+pub struct D1Executor {
+    client: Arc<Client>,
+    fallback: Arc<dyn runtime::Executor>,
+}
+
+impl D1Executor {
+    pub fn new(client: Arc<Client>, fallback: Arc<dyn runtime::Executor>) -> Self {
+        Self { client, fallback }
+    }
+}
+
+#[async_trait]
+impl runtime::Executor for D1Executor {
+    async fn start(&self, spec: ExecutionSpec) -> Result<Box<dyn Instance>, runtime::Error> {
+        if spec.builtin() != Some(Kind::D1) {
+            return self.fallback.start(spec).await;
+        }
+        let ExecutionSpec::Actor { actor, storage } = spec else {
+            unreachable!("builtin identified an actor")
+        };
+        Ok(Box::new(D1 {
+            client: self.client.clone(),
+            actor,
+            storage,
+        }))
+    }
+}
+
+struct D1 {
+    client: Arc<Client>,
+    actor: pb::Actor,
+    storage: Storage,
+}
+
+/// A refusal: the HTTP status, Cloudflare's error code and its message.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Refused(pub u16, pub u32, pub String);
+
+fn sql_error(message: impl Into<String>) -> Refused {
+    Refused(400, 7500, message.into())
+}
+
+enum Failure {
+    Refused(Refused),
+    Volume(volume::Error),
+}
+
+impl From<Refused> for Failure {
+    fn from(value: Refused) -> Self {
+        Self::Refused(value)
+    }
+}
+
+#[async_trait]
+impl Instance for D1 {
+    async fn invoke(&mut self, payload: Vec<u8>) -> Result<Vec<u8>, runtime::Error> {
+        let (status, body) = match self.handle(&payload).await {
+            Ok(result) => (200, envelope(Ok(result))),
+            Err(Failure::Refused(refused)) => (refused.0, envelope(Err(refused))),
+            Err(Failure::Volume(error)) => return Err(error.into()),
+        };
+        Ok(pb::HttpResponse {
+            status: u32::from(status),
+            headers: vec![pb::Header {
+                name: "content-type".into(),
+                value: "application/json".into(),
+            }],
+            body: body.to_string().into_bytes(),
+        }
+        .encode_to_vec())
+    }
+}
+
+/// Cloudflare's v4 envelope.
+pub(crate) fn envelope(result: Result<Json, Refused>) -> Json {
+    match result {
+        Ok(result) => json!({ "result": result, "success": true, "errors": [], "messages": [] }),
+        Err(Refused(_, code, message)) => json!({
+            "result": null,
+            "success": false,
+            "errors": [{ "code": code, "message": message }],
+            "messages": [],
+        }),
+    }
+}
+
+/// One statement's text and parameters.
+#[derive(Debug, Deserialize)]
+pub(crate) struct Query {
+    #[serde(default)]
+    pub sql: String,
+    #[serde(default)]
+    pub params: Vec<Json>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Body {
+    sql: Option<String>,
+    #[serde(default)]
+    params: Vec<Json>,
+    batch: Option<Vec<Query>>,
+}
+
+impl D1 {
+    async fn handle(&mut self, payload: &[u8]) -> Result<Json, Failure> {
+        let request = pb::HttpRequest::decode(payload)
+            .map_err(|e| Refused(400, 7500, format!("not an HTTP request: {e}")))?;
+        if self.actor.namespace != d1::NAMESPACE_ID {
+            return Err(Refused(404, 7404, "not a D1 database actor".into()).into());
+        }
+        let raw = route(&request)?;
+        let queries = parse(&request.body)?;
+        let owner = owner(&request)?;
+        self.check(owner.as_deref()).await?;
+        let deadline = bedrock_lib::monotonic_now() + TIMEOUT;
+        let started = bedrock_lib::monotonic_now();
+        let ran = self
+            .storage
+            .sql(|tx| storage::deadline(deadline, || run(tx, &queries, raw, started)))
+            .await;
+        match ran {
+            Ok(Ok(results)) => Ok(Json::Array(results)),
+            Ok(Err(error)) => Err(refusal(&error).into()),
+            // Nothing was appended: the writer still serves, so the batch is refused like any other.
+            Err(volume::Error::TooLarge(bytes)) => Err(sql_error(format!(
+                "D1_ERROR: the batch's changes ({bytes} bytes) exceed the maximum transaction size: SQLITE_TOOBIG"
+            ))
+            .into()),
+            Err(error) => Err(Failure::Volume(error)),
+        }
+    }
+
+    /// The database exists, is active and, for a public request, belongs to `owner`.
+    async fn check(&self, owner: Option<&str>) -> Result<(), Refused> {
+        let record = match d1::read(&self.client, &self.actor.id, 0).await {
+            Ok((record, _)) => record,
+            Err(status) => {
+                return Err(match status.code() {
+                    tonic::Code::InvalidArgument => Refused(404, 7404, status.message().into()),
+                    tonic::Code::DataLoss | tonic::Code::Internal => Refused(
+                        500,
+                        7500,
+                        format!("D1_ERROR: unreadable database record: {}", status.message()),
+                    ),
+                    _ => Refused(
+                        503,
+                        7500,
+                        "D1_ERROR: Cannot resolve D1 DB due to transient issue on remote node."
+                            .into(),
+                    ),
+                });
+            }
+        };
+        let record = record
+            .filter(d1::Database::active)
+            .ok_or_else(|| Refused(404, 7404, "D1_ERROR: database not found".into()))?;
+        if owner.is_some_and(|owner| owner != record.owner) {
+            return Err(Refused(
+                403,
+                7403,
+                "Not authorized to access this database".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `true` for `…/raw`, `false` for `…/query`.
+pub(crate) fn route(request: &pb::HttpRequest) -> Result<bool, Refused> {
+    let path = request
+        .url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    let raw = match path.rsplit('/').next() {
+        Some("query") => false,
+        Some("raw") => true,
+        _ => return Err(Refused(404, 7003, "No route for the URI".into())),
+    };
+    if !request.method.eq_ignore_ascii_case("POST") {
+        return Err(Refused(405, 7001, "Method not allowed".into()));
+    }
+    Ok(raw)
+}
+
+/// The request body's queries.
+pub(crate) fn parse(body: &[u8]) -> Result<Vec<Query>, Refused> {
+    let body: Body = serde_json::from_slice(body)
+        .map_err(|e| Refused(400, 7400, format!("invalid request body: {e}")))?;
+    let queries = match (body.sql, body.batch) {
+        (Some(sql), None) => vec![Query {
+            sql,
+            params: body.params,
+        }],
+        (None, Some(batch)) if body.params.is_empty() => batch,
+        _ => {
+            return Err(Refused(
+                400,
+                7400,
+                "the body needs either `sql` (with `params`) or `batch`".into(),
+            ));
+        }
+    };
+    if queries.is_empty() || queries.iter().any(|q| q.sql.trim().is_empty()) {
+        return Err(sql_error("D1_ERROR: No SQL statements detected."));
+    }
+    Ok(queries)
+}
+
+/// The public owner, at most one non-empty `bedrock-owner` header; `None` for a binding call.
+fn owner(request: &pb::HttpRequest) -> Result<Option<String>, Refused> {
+    let mut owners = request
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case(OWNER));
+    let owner = owners.next().map(|h| h.value.clone());
+    if owners.next().is_some() || owner.as_deref() == Some("") {
+        return Err(Refused(400, 7400, format!("invalid {OWNER} header")));
+    }
+    Ok(owner)
+}
+
+/// A refusal raised inside the transaction, so that it rolls back.
+#[derive(Debug)]
+struct Fail(String);
+
+impl std::fmt::Display for Fail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Fail {}
+
+fn fail(message: impl Into<String>) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(Fail(message.into())))
+}
+
+/// Runs every query in the open transaction; any error rolls them all back.
+pub(crate) fn run(
+    tx: &Transaction<'_>,
+    queries: &[Query],
+    raw: bool,
+    started: tokio::time::Instant,
+) -> rusqlite::Result<Vec<Json>> {
+    for (limit, value) in LIMITS {
+        tx.set_limit(limit, value)?;
+    }
+    tx.query_row(&format!("PRAGMA max_page_count = {MAX_PAGES}"), [], |_| {
+        Ok(())
+    })?;
+    let mut results = Vec::new();
+    let mut size = 0;
+    for query in queries {
+        storage::guarded(|| {
+            let mut statements = Batch::new(tx, &query.sql);
+            let mut count = 0;
+            while let Some(mut statement) = statements.next()? {
+                count += 1;
+                // Parameters belong to a query of one statement.
+                let params: &[Json] = if count == 1 { &query.params } else { &[] };
+                results.push(statement_result(
+                    tx,
+                    &mut statement,
+                    params,
+                    raw,
+                    &mut size,
+                )?);
+            }
+            if count == 0 {
+                return Err(fail("D1_ERROR: No SQL statements detected."));
+            }
+            if count > 1 && !query.params.is_empty() {
+                return Err(fail(
+                    "D1_ERROR: Wrong number of parameter bindings for SQL query.",
+                ));
+            }
+            Ok(())
+        })?;
+    }
+    let size_after =
+        tx.query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0))? * PAGE as i64;
+    let duration = started.elapsed().as_secs_f64() * 1000.0;
+    for result in &mut results {
+        result["meta"]["size_after"] = json!(size_after);
+        result["meta"]["duration"] = json!(duration);
+    }
+    Ok(results)
+}
+
+fn statement_result(
+    tx: &Transaction<'_>,
+    statement: &mut rusqlite::Statement<'_>,
+    params: &[Json],
+    raw: bool,
+    size: &mut usize,
+) -> rusqlite::Result<Json> {
+    if params.len() != statement.parameter_count() {
+        return Err(fail(
+            "D1_ERROR: Wrong number of parameter bindings for SQL query.",
+        ));
+    }
+    let values = params
+        .iter()
+        .map(to_sql)
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let columns: Vec<String> = statement.column_names().map(String::from).collect();
+    let readonly = statement.readonly();
+    let (changes, row_id) = (tx.total_changes(), tx.last_insert_rowid());
+    let mut rows = statement.query(rusqlite::params_from_iter(values))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let values = (0..columns.len())
+            .map(|i| row.get_ref(i).map(to_json))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        *size += values
+            .iter()
+            .map(|v| v.to_string().len() + 1)
+            .sum::<usize>();
+        if *size > MAX_RESULT {
+            return Err(fail(
+                "D1_ERROR: D1 query result exceeded the maximum response size limit of 50 MB",
+            ));
+        }
+        out.push(if raw {
+            Json::Array(values)
+        } else {
+            Json::Object(columns.iter().cloned().zip(values).collect::<Map<_, _>>())
+        });
+    }
+    drop(rows);
+    let changes = tx.total_changes() - changes;
+    // An UPDATE or DELETE leaves the last inserted row ID as it was.
+    let last_row_id = match tx.last_insert_rowid() {
+        id if changes > 0 && id != row_id => id,
+        _ => 0,
+    };
+    let rows_read = out.len();
+    let results = if raw {
+        json!({ "columns": columns, "rows": out })
+    } else {
+        Json::Array(out)
+    };
+    Ok(json!({
+        "results": results,
+        "success": true,
+        "meta": {
+            "changes": changes,
+            "last_row_id": last_row_id,
+            "changed_db": !readonly,
+            "rows_read": rows_read,
+            "rows_written": changes,
+        },
+    }))
+}
+
+/// JSON to SQL, as Cloudflare binds: a BLOB is an array of bytes; objects and other arrays are refused.
+pub(crate) fn to_sql(value: &Json) -> rusqlite::Result<Value> {
+    Ok(match value {
+        Json::Null => Value::Null,
+        Json::Bool(b) => Value::Integer(i64::from(*b)),
+        Json::Number(n) => match n.as_i64() {
+            Some(i) => Value::Integer(i),
+            None => Value::Real(n.as_f64().unwrap_or(f64::NAN)),
+        },
+        Json::String(s) => Value::Text(s.clone()),
+        Json::Array(items) => Value::Blob(
+            items
+                .iter()
+                .map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()))
+                .collect::<Option<_>>()
+                .ok_or_else(|| type_error(value))?,
+        ),
+        Json::Object(_) => return Err(type_error(value)),
+    })
+}
+
+fn type_error(value: &Json) -> rusqlite::Error {
+    fail(format!(
+        "D1_TYPE_ERROR: Type '{}' not supported for value '{value}'",
+        if value.is_array() { "array" } else { "object" }
+    ))
+}
+
+fn to_json(value: ValueRef<'_>) -> Json {
+    match value {
+        ValueRef::Null => Json::Null,
+        ValueRef::Integer(i) => json!(i),
+        ValueRef::Real(f) => json!(f),
+        ValueRef::Text(t) => Json::String(String::from_utf8_lossy(t).into_owned()),
+        ValueRef::Blob(b) => json!(b),
+    }
+}
+
+/// A failed statement as Cloudflare answers it.
+pub(crate) fn refusal(error: &rusqlite::Error) -> Refused {
+    if let rusqlite::Error::ToSqlConversionFailure(inner) = error
+        && let Some(Fail(message)) = inner.downcast_ref::<Fail>()
+    {
+        return sql_error(message.clone());
+    }
+    let message = match error {
+        rusqlite::Error::SqliteFailure(e, detail) => match e.extended_code & 0xff {
+            rusqlite::ffi::SQLITE_FULL => "D1_ERROR: Exceeded maximum DB size.".into(),
+            rusqlite::ffi::SQLITE_INTERRUPT => {
+                "D1_ERROR: D1 DB exceeded its CPU time limit and was reset.".into()
+            }
+            code => format!(
+                "D1_ERROR: {}: SQLITE_{}",
+                detail.clone().unwrap_or_else(|| e.to_string()),
+                code_name(code)
+            ),
+        },
+        // An error SQLite places in the statement text, as Cloudflare shows it.
+        rusqlite::Error::SqlInputError {
+            error, msg, offset, ..
+        } => format!(
+            "D1_ERROR: {msg} at offset {offset}: SQLITE_{}",
+            code_name(error.extended_code & 0xff)
+        ),
+        other => format!("D1_ERROR: {other}"),
+    };
+    sql_error(message)
+}
+
+/// SQLite's primary result code names.
+fn code_name(code: i32) -> &'static str {
+    const NAMES: [&str; 27] = [
+        "OK",
+        "ERROR",
+        "INTERNAL",
+        "PERM",
+        "ABORT",
+        "BUSY",
+        "LOCKED",
+        "NOMEM",
+        "READONLY",
+        "INTERRUPT",
+        "IOERR",
+        "CORRUPT",
+        "NOTFOUND",
+        "FULL",
+        "CANTOPEN",
+        "PROTOCOL",
+        "EMPTY",
+        "SCHEMA",
+        "TOOBIG",
+        "CONSTRAINT",
+        "MISMATCH",
+        "MISUSE",
+        "NOLFS",
+        "AUTH",
+        "FORMAT",
+        "RANGE",
+        "NOTADB",
+    ];
+    usize::try_from(code)
+        .ok()
+        .and_then(|i| NAMES.get(i))
+        .copied()
+        .unwrap_or("ERROR")
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/d1.rs"]
+mod tests;
