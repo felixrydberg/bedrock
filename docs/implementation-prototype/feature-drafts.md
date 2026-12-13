@@ -235,6 +235,12 @@ Rules this implies:
 | [S-19](https://github.com/felixrydberg/bedrock/issues/127) | Load- and flush-lag-based range splitting for `volume` ranges (later, gated on measurements; bytes balancing is in S-03) | Actors | `lib/placement`, `volume` | S-03, S-16 |
 | [S-20](https://github.com/felixrydberg/bedrock/issues/147) | `bedrock-compute` binary: `run`, internal listener and relay membership | Actors | `compute` | S-08 |
 | [S-20b](https://github.com/felixrydberg/bedrock/issues/148) | `Relay.Routes` for compute callers and sibling cells' `volume` tables | Actors | `lib/relays`, `compute`, `volume` | S-20, B-62 |
+| [S-21](https://github.com/felixrydberg/bedrock/issues/188) | `ASSETS` binding for Workers | Compute | `compute/sandbox`, `compute/runtime` | S-10 |
+| [S-22](https://github.com/felixrydberg/bedrock/issues/189) | Restart awake Durable Objects when a new deployment goes active (TLA+ first) | Compute | `compute/actors`, `compute/sandbox` | S-10, B-50 |
+| [S-23](https://github.com/felixrydberg/bedrock/issues/190) | Customer WebSocket handlers in Durable Objects | Compute | `compute/sandbox`, `gateway/actors` | S-10, S-15 |
+| [S-24](https://github.com/felixrydberg/bedrock/issues/191) | KV `env` binding to the S-18 `kv` actors | Compute | `compute/sandbox`, `compute/builtin` | S-10, S-18 |
+| [S-25](https://github.com/felixrydberg/bedrock/issues/192) | JS RPC on Durable Object stubs | Compute | `compute/sandbox` | S-10 |
+| [S-26](https://github.com/felixrydberg/bedrock/issues/193) | CPU and wall-time limits per bundle; self and mutual call waits | Compute | `compute/sandbox`, `compute/runtime` | S-10 |
 
 ### Parallel work inside the shared core
 
