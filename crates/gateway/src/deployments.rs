@@ -174,7 +174,7 @@ impl Deployments {
         let Some(worker) = worker else {
             return Ok(not_found());
         };
-        let (Some(id), revision) = deploy::active_at(&self.client, &worker, 0).await? else {
+        let Some((id, revision)) = deploy::active_at(&self.client, &worker, 0).await? else {
             return Ok(not_found());
         };
         let Some(record) = self.record(&id, revision).await? else {

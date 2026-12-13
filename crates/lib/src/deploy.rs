@@ -191,18 +191,21 @@ pub async fn active(
     worker_id: &str,
     min_revision: u64,
 ) -> Result<Option<String>, Status> {
-    Ok(active_at(client, worker_id, min_revision).await?.0)
+    Ok(active_at(client, worker_id, min_revision)
+        .await?
+        .map(|(id, _)| id))
 }
 
-/// [`active`] with the revision it was read at, from which its record is readable too.
+/// [`active`] with the revision it was read at: the deployment record read at that revision or later is the one the
+/// pointer was activated with, not an older `Pending` version.
 pub async fn active_at(
     client: &Client,
     worker_id: &str,
     min_revision: u64,
-) -> Result<(Option<String>, u64), Status> {
+) -> Result<Option<(String, u64)>, Status> {
     let key = active_key(worker_id).map_err(|e| Status::invalid_argument(e.to_string()))?;
     let found = read(client, &key, min_revision).await?;
-    Ok((utf8(found.value)?, found.revision))
+    Ok(utf8(found.value)?.map(|id| (id, found.revision)))
 }
 
 /// The `worker_id` that `hostname` serves, or `None` when no Worker claimed it.
