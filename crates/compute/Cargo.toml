@@ -3,7 +3,7 @@ name = "bedrock-compute"
 version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
-description = "Compute hosts: the `bedrock-compute` binary, the actor host, its volume client and SQLite storage, and the one execution seam (#112 / S-04, #115 / S-07, #147 / S-20)."
+description = "Compute hosts: the `bedrock-compute` binary, the actor host, its volume client and SQLite storage, the one execution seam and the customer-code sandbox (#112 / S-04, #115 / S-07, #147 / S-20, #118 / S-10)."
 
 [features]
 test-support = []
@@ -14,13 +14,20 @@ bedrock-lib.workspace = true
 futures-util.workspace = true
 prometheus-client.workspace = true
 prost.workspace = true
-rusqlite.workspace = true
+# `hooks`: the authorizer that keeps customer SQL off the hidden tables (#118 / S-10).
+rusqlite = { workspace = true, features = ["hooks"] }
 serde.workspace = true
 serde_json = "1"
 sqlite-plugin.workspace = true
 tokio.workspace = true
 tonic.workspace = true
 tracing.workspace = true
+
+# The workerd sandbox adapter's HTTP transport over unix sockets (#118 / S-10).
+[target.'cfg(all(unix, not(madsim)))'.dependencies]
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 
 [lints]
 workspace = true

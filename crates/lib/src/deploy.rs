@@ -81,7 +81,7 @@ pub struct Deployment {
     /// The asset path served when `missing` is [`Missing::Fallback`].
     #[prost(string, tag = "6")]
     pub fallback: String,
-    /// Runtime settings, bindings and env and secret references, opaque until S-10 (#118) defines them.
+    /// An encoded [`Settings`] (#118 / S-10); empty is no bindings and no vars.
     #[prost(bytes = "vec", tag = "7")]
     pub settings: Vec<u8>,
     /// Set by [`Deployer`].
@@ -93,7 +93,39 @@ pub struct Deployment {
     pub assets: Vec<u8>,
 }
 
+/// A Worker's runtime settings (#118 / S-10): what its `env` holds. Bindings are checked by the host, outside the
+/// sandbox (decision 15).
+#[derive(Clone, PartialEq, Message)]
+pub struct Settings {
+    #[prost(message, repeated, tag = "1")]
+    pub bindings: Vec<Binding>,
+    /// Plain-text `env` vars.
+    #[prost(btree_map = "string, string", tag = "2")]
+    pub vars: BTreeMap<String, String>,
+    /// workerd's compatibility date, `YYYY-MM-DD`; empty takes the sandbox's default.
+    #[prost(string, tag = "3")]
+    pub compatibility_date: String,
+}
+
+/// An `env` binding. Only Durable Object namespaces so far; KV and `ASSETS` add their own fields.
+#[derive(Clone, PartialEq, Message)]
+pub struct Binding {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// The actor namespace (`actor_ns/{id}`) of a Durable Object binding.
+    #[prost(string, tag = "2")]
+    pub durable_object: String,
+    /// The region the binding's `idFromName` and `newUniqueId` IDs are in.
+    #[prost(string, tag = "3")]
+    pub region: String,
+}
+
 impl Deployment {
+    /// The decoded [`Settings`].
+    pub fn settings(&self) -> Result<Settings, Status> {
+        Settings::decode(self.settings.as_slice()).map_err(|e| Status::data_loss(e.to_string()))
+    }
+
     pub fn bundle(&self) -> Option<Hash> {
         Some(Hash(self.bundle.as_slice().try_into().ok()?))
     }

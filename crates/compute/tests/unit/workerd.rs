@@ -1,0 +1,265 @@
+//! The workerd adapter and its shim against a real workerd, over an in-memory host. Skipped, with a note, when no
+//! workerd binary is found (`BEDROCK_WORKERD`, else `workerd` on `PATH`).
+
+use std::sync::atomic::AtomicUsize;
+
+use bedrock_lib::cdn::Hash;
+use bedrock_lib::deploy::{Binding, Settings};
+use rusqlite::Connection;
+
+use super::*;
+use crate::sandbox::{execute, kv};
+
+const BUNDLE: &str = r#"
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (url.pathname === "/stub") {
+      const id = env.OBJ.idFromName("x");
+      const reply = await env.OBJ.get(id).fetch("http://object/hi", { method: "POST", body: "ping" });
+      return new Response(`${id}|${reply.status}|${await reply.text()}`);
+    }
+    if (url.pathname === "/throw") throw new Error("boom");
+    return new Response(`${request.method} ${url.pathname} ${env.GREETING} ${await request.text()}`, {
+      status: 201, headers: { "x-worker": "yes" },
+    });
+  },
+};
+
+export class Counter {
+  constructor(state, env) { this.state = state; this.env = env; }
+  async fetch(request) {
+    await this.state.storage.sql.exec("CREATE TABLE IF NOT EXISTS c (n INTEGER)");
+    await this.state.storage.sql.exec("INSERT INTO c VALUES (?)", 1);
+    const { n } = (await this.state.storage.sql.exec("SELECT count(*) AS n FROM c")).one();
+    // Not awaited: the output gate still waits for it.
+    this.state.storage.put("last", { n });
+    if (new URL(request.url).pathname === "/alarm") await this.state.storage.setAlarm(1234);
+    return new Response(String(n));
+  }
+  async alarm() {
+    const last = await this.state.storage.get("last");
+    await this.state.storage.put("alarmed", last.n);
+  }
+}
+"#;
+
+/// The host as an in-memory database; a stub fetch answers with its own request.
+#[derive(Default)]
+struct Memory {
+    db: Mutex<Option<Connection>>,
+    alarm: Mutex<Option<u64>>,
+    ops: AtomicUsize,
+}
+
+#[async_trait]
+impl HostChannel for Memory {
+    async fn handle(&self, op: HostOp, body: Bytes) -> Result<HostReply, Error> {
+        self.ops.fetch_add(1, Ordering::SeqCst);
+        // Slow enough that an unawaited op is still running when the code answers.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let json = match op {
+            HostOp::Fetch {
+                binding,
+                id,
+                method,
+                url,
+                ..
+            } => {
+                return Ok(HostReply::Response(pb::HttpResponse {
+                    status: 202,
+                    headers: vec![],
+                    body: format!(
+                        "{binding} {id} {method} {url} {}",
+                        String::from_utf8_lossy(&body)
+                    )
+                    .into_bytes(),
+                }));
+            }
+            HostOp::GetAlarm => json!(*self.alarm.lock().unwrap()),
+            HostOp::SetAlarm { at } => {
+                *self.alarm.lock().unwrap() = at;
+                json!(null)
+            }
+            op => {
+                let mut db = self.db.lock().unwrap();
+                let connection = db.get_or_insert_with(|| {
+                    let mut connection = Connection::open_in_memory().unwrap();
+                    crate::actors::storage::restrict(&mut connection).unwrap();
+                    connection
+                });
+                let tx = connection.transaction().unwrap();
+                let result = match &op {
+                    HostOp::Sql { statements } => execute(&tx, statements).map(Json::Array),
+                    op => kv(&tx, op),
+                }
+                .map_err(|e| Error::Handler(e.to_string()))?;
+                tx.commit().unwrap();
+                result
+            }
+        };
+        Ok(HostReply::Json(json))
+    }
+}
+
+use serde_json::{Value as Json, json};
+
+fn binary() -> Option<PathBuf> {
+    let path = std::env::var_os("BEDROCK_WORKERD")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .map(|dir| dir.join("workerd"))
+                .find(|p| p.is_file())
+        })?;
+    path.is_file().then_some(path)
+}
+
+fn request(method: &str, url: &str, body: &str) -> Call {
+    Call::Fetch(pb::HttpRequest {
+        method: method.into(),
+        url: url.into(),
+        headers: vec![pb::Header {
+            name: "content-type".into(),
+            value: "text/plain".into(),
+        }],
+        body: body.as_bytes().to_vec(),
+    })
+}
+
+fn text(response: &pb::HttpResponse) -> String {
+    String::from_utf8(response.body.clone()).unwrap()
+}
+
+/// A Worker and a Durable Object run through one workerd process and one transport: the Worker's request, env vars,
+/// a stub fetch with an `idFromName` ID matching `ActorId::from_name`, and an exception; the object's SQL, KV and alarm
+/// ops, with an unawaited put finished before the answer, and its state kept between calls.
+#[tokio::test]
+async fn workers_and_durable_objects_run_in_one_workerd() {
+    let Some(binary) = binary() else {
+        eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("bw-{}", std::process::id()));
+    let sandbox = Workerd::new(WorkerdConfig {
+        binary,
+        dir: dir.clone(),
+        compatibility_date: "2025-09-01".into(),
+    });
+    let settings = Settings {
+        bindings: vec![Binding {
+            name: "OBJ".into(),
+            durable_object: "ns1".into(),
+            region: "eu".into(),
+        }],
+        vars: [("GREETING".to_owned(), "hello".to_owned())].into(),
+        compatibility_date: String::new(),
+    };
+    let loaded = sandbox
+        .launch(Arc::new(Bundle {
+            hash: Hash::of(BUNDLE.as_bytes()),
+            code: Bytes::from_static(BUNDLE.as_bytes()),
+            settings,
+        }))
+        .await
+        .unwrap();
+    let host = Arc::new(Memory::default());
+    let channel: Arc<dyn HostChannel> = host.clone();
+
+    let reply = loaded
+        .call(
+            &Target::Worker,
+            request("PUT", "https://example.com/path", "body"),
+            channel.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 201);
+    assert_eq!(text(&reply), "PUT /path hello body");
+    assert!(
+        reply
+            .headers
+            .iter()
+            .any(|h| h.name == "x-worker" && h.value == "yes")
+    );
+
+    let reply = loaded
+        .call(
+            &Target::Worker,
+            request("GET", "https://example.com/stub", ""),
+            channel.clone(),
+        )
+        .await
+        .unwrap();
+    let regions = [("eu".to_owned(), bedrock_lib::actors::Topology::default())].into();
+    let id = bedrock_lib::actors::ActorId::from_name(&regions, "eu", "ns1", "x").unwrap();
+    assert_eq!(
+        text(&reply),
+        format!("{id}|202|OBJ {id} POST http://object/hi ping")
+    );
+
+    match loaded
+        .call(
+            &Target::Worker,
+            request("GET", "https://example.com/throw", ""),
+            channel.clone(),
+        )
+        .await
+    {
+        Err(Error::Handler(detail)) => assert!(detail.contains("boom"), "{detail}"),
+        other => panic!("an exception answered {other:?}"),
+    }
+
+    let object = Target::Object {
+        class: "Counter".into(),
+        id: id.to_string(),
+    };
+    for (n, path) in [(1, "/"), (2, "/alarm")] {
+        let reply = loaded
+            .call(
+                &object,
+                request("GET", &format!("https://do{path}"), ""),
+                channel.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(text(&reply), n.to_string());
+        let before = host.ops.load(Ordering::SeqCst);
+        // The unawaited put already ran: reading it back is one more op, with the value it wrote.
+        let last = host
+            .handle(
+                HostOp::Get {
+                    keys: vec!["last".into()],
+                },
+                Bytes::new(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(last, HostReply::Json(ref v) if *v == json!({ "last": format!("{{\"n\":{n}}}") }))
+        );
+        assert_eq!(host.ops.load(Ordering::SeqCst), before + 1);
+    }
+    assert_eq!(*host.alarm.lock().unwrap(), Some(1234));
+    loaded
+        .call(&object, Call::Alarm(1234), channel.clone())
+        .await
+        .unwrap();
+    let alarmed = host
+        .handle(
+            HostOp::Get {
+                keys: vec!["alarmed".into()],
+            },
+            Bytes::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(alarmed, HostReply::Json(ref v) if *v == json!({ "alarmed": "2" })));
+
+    drop(loaded);
+    assert!(
+        std::fs::read_dir(&dir).unwrap().next().is_none(),
+        "a stopped bundle left its files"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

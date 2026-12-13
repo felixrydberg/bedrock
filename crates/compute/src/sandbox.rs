@@ -1,0 +1,686 @@
+//! The sandbox (#118 / S-10, `statefull/v2.md` §8, §10 item 8): all customer code, stateless Workers and Durable
+//! Objects alike, runs through [`SandboxExecutor`], one [`crate::runtime::Executor`] beside the built-in actors' Rust
+//! executor. Below it, [`Sandbox`] is the adapter contract, and the adapter is a deployment choice:
+//!
+//! - [`workerd`]: V8 isolates in a workerd child process (unix builds outside simulation).
+//! - [`test`]: Rust closures standing in for customer code, for unit and simulation tests.
+//! - Later: the same workerd in a Firecracker microVM, over vsock, behind the same contract.
+//!
+//! An adapter never sees claims, leases, the volume or the gates. It runs one [`Call`] of a [`Target`] and sends every
+//! call the code makes back out as a [`HostOp`] over the [`HostChannel`], which the host serves outside the sandbox:
+//!
+//! - **Storage.** A Durable Object's SQLite runs in the host (user decision 2026-12-13), over [`Storage::sql`]: each
+//!   storage op is one SQLite transaction that returns only after its commit's quorum. `ctx.storage.sql.exec` is
+//!   therefore async, unlike Cloudflare's. The KV API is the hidden table `_cf_KV` in the same database, which customer
+//!   SQL cannot name. A multi-statement transaction is one [`HostOp::Sql`] batch; a JavaScript transaction spanning
+//!   several round trips is not offered.
+//! - **Bindings** are resolved by name from the deployment's [`Settings`] (decision 15). Customer code never gets an
+//!   address: a Durable Object stub's `fetch` goes through this cell's Gateway to the holder (S-08).
+//! - **Gates.** The actor host's event lock is the input gate. The output gate: every storage op answers after its
+//!   quorum, the reply leaves only once every op of its call has finished, and ops arriving after that are refused. A
+//!   failed storage op fails the event, whatever the code answered.
+//!
+//! Workers are not actors: [`ExecutionSpec::Worker`] reads the Worker's active deployment (B-50) and its bundle from the
+//! CDN (B-35), and its calls have no storage. Customer WebSocket handlers, `ASSETS`, KV bindings, JS RPC on stubs, and
+//! restarting an awake object on a newly active deployment are follow-ups.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use async_trait::async_trait;
+use bedrock_lib::actors::{ActorId, ActorNamespace, Kind};
+use bedrock_lib::cdn::Hash;
+use bedrock_lib::client::Client;
+use bedrock_lib::deploy::{self, Deployment, Settings};
+use bedrock_lib::volume as pb;
+use prost::Message;
+use prost::bytes::Bytes;
+use rusqlite::types::{Value, ValueRef};
+use rusqlite::{OptionalExtension, Transaction};
+use serde::Deserialize;
+use serde_json::{Value as Json, json};
+use tokio::sync::{OnceCell, RwLock};
+use tonic::{Request, Response, Status};
+
+use crate::actors::storage::{self, Storage};
+use crate::runtime::{Error, ExecutionSpec, Executor, Instance};
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test;
+#[cfg(all(unix, not(madsim)))]
+pub mod workerd;
+
+/// `workerd` in the compute config.
+#[derive(Clone, Debug, Deserialize)]
+pub struct WorkerdConfig {
+    /// The workerd binary.
+    pub binary: std::path::PathBuf,
+    /// An absolute directory for each loaded bundle's config, modules and sockets; keep it short, as a unix socket path
+    /// is at most 107 bytes.
+    pub dir: std::path::PathBuf,
+    /// The compatibility date of bundles whose settings name none.
+    #[serde(default = "default_date")]
+    pub compatibility_date: String,
+}
+
+fn default_date() -> String {
+    "2025-09-01".into()
+}
+
+/// A Worker bundle as the sandbox loads it: one ES module, and the settings its `env` is built from.
+pub struct Bundle {
+    pub hash: Hash,
+    pub code: Bytes,
+    pub settings: Settings,
+}
+
+/// Whom a call runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The bundle's default export.
+    Worker,
+    /// Instance `id` of the exported Durable Object class `class`.
+    Object { class: String, id: String },
+}
+
+/// One entrypoint call; Workers and Durable Objects take the same calls.
+#[derive(Clone, Debug)]
+pub enum Call {
+    Fetch(pb::HttpRequest),
+    Alarm(u64),
+}
+
+/// The adapter contract.
+#[async_trait]
+pub trait Sandbox: Send + Sync {
+    /// Loads a bundle. The executor keeps the result warm and calls it for every target of the bundle.
+    async fn launch(&self, bundle: Arc<Bundle>) -> Result<Arc<dyn Loaded>, Error>;
+}
+
+/// A loaded bundle; dropping it stops it.
+#[async_trait]
+pub trait Loaded: Send + Sync {
+    /// Runs `call`; every call the code makes back out goes to `host`. An alarm's response is ignored.
+    async fn call(
+        &self,
+        target: &Target,
+        call: Call,
+        host: Arc<dyn HostChannel>,
+    ) -> Result<pb::HttpResponse, Error>;
+}
+
+/// A call from the code to the host. The JSON form is what the workerd shim sends.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum HostOp {
+    /// Statements run in one transaction; each answers its columns, rows and rows written.
+    Sql {
+        statements: Vec<Statement>,
+    },
+    /// The KV API. Values are JSON text.
+    Get {
+        keys: Vec<String>,
+    },
+    Put {
+        entries: BTreeMap<String, String>,
+    },
+    Delete {
+        keys: Vec<String>,
+    },
+    List {
+        #[serde(default)]
+        prefix: String,
+        start: Option<String>,
+        end: Option<String>,
+        limit: Option<u32>,
+        #[serde(default)]
+        reverse: bool,
+    },
+    DeleteAll,
+    GetAlarm,
+    SetAlarm {
+        at: Option<u64>,
+    },
+    /// A Durable Object stub's `fetch`; the request body is the op's body.
+    Fetch {
+        binding: String,
+        id: String,
+        method: String,
+        url: String,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Statement {
+    pub sql: String,
+    #[serde(default)]
+    pub params: Vec<Json>,
+}
+
+#[derive(Debug)]
+pub enum HostReply {
+    Json(Json),
+    Response(pb::HttpResponse),
+}
+
+/// The host side of the storage channel and the bindings, served outside the sandbox.
+#[async_trait]
+pub trait HostChannel: Send + Sync {
+    /// An error is the code's exception.
+    async fn handle(&self, op: HostOp, body: Bytes) -> Result<HostReply, Error>;
+}
+
+/// What the executor reads from the rest of the platform. [`ClientServices`] in production.
+#[async_trait]
+pub trait Services: Send + Sync {
+    /// `actor_ns/{id}`.
+    async fn namespace(&self, id: &str) -> Result<ActorNamespace, Error>;
+    /// The live deployment active for `worker`, at `min_revision` or later.
+    async fn deployment(&self, worker: &str, min_revision: u64) -> Result<Deployment, Error>;
+    /// The bundle with this SHA-256.
+    async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error>;
+    /// A binding's event for another actor, through this cell's Gateway; answers the actor's payload.
+    async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error>;
+}
+
+pub struct ClientServices(pub Arc<Client>);
+
+fn unavailable(status: Status) -> Error {
+    Error::Handler(format!("{}: {}", status.code(), status.message()))
+}
+
+#[async_trait]
+impl Services for ClientServices {
+    async fn namespace(&self, id: &str) -> Result<ActorNamespace, Error> {
+        ActorNamespace::read(&self.0, id, 0)
+            .await
+            .map_err(|e| Error::Handler(format!("actor namespace {id}: {e}")))?
+            .0
+            .ok_or_else(|| Error::Unsupported(format!("no actor namespace {id}")))
+    }
+
+    async fn deployment(&self, worker: &str, min_revision: u64) -> Result<Deployment, Error> {
+        let id = deploy::active(&self.0, worker, min_revision)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| {
+                Error::Unsupported(format!("Worker {worker} has no active deployment"))
+            })?;
+        deploy::get(&self.0, &id, min_revision)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| Error::Unsupported(format!("deployment {id} is not live")))
+    }
+
+    async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
+        bedrock_lib::cdn::get_artifact(&self.0, hash)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| Error::Handler("the CDN has no such bundle".into()))
+    }
+
+    async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
+        crate::bindings::call(&self.0, actor, payload)
+            .await
+            .map_err(unavailable)
+    }
+}
+
+type Load = (Arc<dyn Loaded>, Arc<Settings>);
+/// Loads by bundle hash and encoded settings.
+type Warm = BTreeMap<(Vec<u8>, Vec<u8>), Arc<OnceCell<Load>>>;
+
+/// Runs customer code: Durable Objects (kind `do`) and stateless Workers.
+pub struct SandboxExecutor {
+    sandbox: Arc<dyn Sandbox>,
+    services: Arc<dyn Services>,
+    // ponytail: every bundle this host loaded stays warm until the process ends; evict the least recently used once
+    // a host runs more bundles than fit.
+    warm: Mutex<Warm>,
+}
+
+impl SandboxExecutor {
+    pub fn new(sandbox: Arc<dyn Sandbox>, services: Arc<dyn Services>) -> Self {
+        Self {
+            sandbox,
+            services,
+            warm: Mutex::default(),
+        }
+    }
+
+    /// The warm load of `worker`'s active deployment.
+    async fn load(&self, worker: &str, min_revision: u64) -> Result<Load, Error> {
+        let deployment = self.services.deployment(worker, min_revision).await?;
+        let hash = deployment
+            .bundle()
+            .ok_or_else(|| Error::Unsupported(format!("Worker {worker} deploys no bundle")))?;
+        let cell = self
+            .warm
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry((hash.0.to_vec(), deployment.settings.clone()))
+            .or_default()
+            .clone();
+        let loaded = cell
+            .get_or_try_init(|| async {
+                let settings = deployment.settings().map_err(unavailable)?;
+                let code = self.services.bundle(&hash).await?;
+                let bundle = Arc::new(Bundle {
+                    hash,
+                    code,
+                    settings: settings.clone(),
+                });
+                Ok::<_, Error>((self.sandbox.launch(bundle).await?, Arc::new(settings)))
+            })
+            .await?;
+        Ok(loaded.clone())
+    }
+}
+
+#[async_trait]
+impl Executor for SandboxExecutor {
+    async fn start(&self, spec: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
+        let (target, worker, min_revision, storage) = match spec {
+            ExecutionSpec::Worker {
+                worker,
+                min_revision,
+            } => (Target::Worker, worker, min_revision, None),
+            ExecutionSpec::Actor { actor, storage } => {
+                if actor.kind != Kind::Do as i32 {
+                    return Err(Error::Unsupported(format!(
+                        "no handler for actor kind {}",
+                        actor.kind
+                    )));
+                }
+                let namespace = self.services.namespace(&actor.namespace).await?;
+                if namespace.kind != Kind::Do as i32 {
+                    return Err(Error::Unsupported(format!(
+                        "actor namespace {} is not a Durable Object namespace",
+                        actor.namespace
+                    )));
+                }
+                let target = Target::Object {
+                    class: namespace.class,
+                    id: actor.id,
+                };
+                (target, namespace.worker, 0, Some(storage))
+            }
+        };
+        let (loaded, settings) = self.load(&worker, min_revision).await?;
+        Ok(Box::new(Running {
+            loaded,
+            target,
+            host: Arc::new(Host {
+                storage,
+                settings,
+                services: self.services.clone(),
+            }),
+        }))
+    }
+}
+
+/// A started Worker or Durable Object.
+struct Running {
+    loaded: Arc<dyn Loaded>,
+    target: Target,
+    host: Arc<Host>,
+}
+
+impl Running {
+    async fn run(&self, call: Call) -> Result<pb::HttpResponse, Error> {
+        let gate = Arc::new(Gate {
+            host: self.host.clone(),
+            open: RwLock::new(true),
+            failed: Mutex::new(None),
+        });
+        let reply = self.loaded.call(&self.target, call, gate.clone()).await;
+        // The output gate: wait for every op of this call, refuse later ones, and fail the event if storage failed.
+        *gate.open.write().await = false;
+        if let Some(error) = gate
+            .failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            return Err(error);
+        }
+        reply
+    }
+}
+
+#[async_trait]
+impl Instance for Running {
+    async fn invoke(&mut self, request: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let request = pb::HttpRequest::decode(request.as_slice())
+            .map_err(|e| Error::Handler(format!("not an HTTP request: {e}")))?;
+        Ok(self.run(Call::Fetch(request)).await?.encode_to_vec())
+    }
+
+    async fn alarm(&mut self, at_ms: u64) -> Result<(), Error> {
+        self.run(Call::Alarm(at_ms)).await?;
+        // The handler ran. Clear the alarm unless it set another; a kill before the clear fires it again, so alarms
+        // are at least once, as Cloudflare's are.
+        let storage = self.host.storage()?;
+        if storage.alarm_ms() == Some(at_ms) {
+            storage
+                .sql_with_alarm(|_| Ok(()), None)
+                .await?
+                .map_err(sql)?;
+        }
+        Ok(())
+    }
+}
+
+/// One call's view of the host: ops run while it is open.
+struct Gate {
+    host: Arc<Host>,
+    open: RwLock<bool>,
+    failed: Mutex<Option<Error>>,
+}
+
+#[async_trait]
+impl HostChannel for Gate {
+    async fn handle(&self, op: HostOp, body: Bytes) -> Result<HostReply, Error> {
+        let open = self.open.read().await;
+        if !*open {
+            return Err(Error::Handler("the event has finished".into()));
+        }
+        let result = self.host.handle(op, body).await;
+        drop(open);
+        match result {
+            Err(Error::Volume(error)) => {
+                let detail = format!("storage failed: {error}");
+                self.failed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_or_insert(Error::Volume(error));
+                Err(Error::Handler(detail))
+            }
+            other => other,
+        }
+    }
+}
+
+/// The host side of an instance's calls.
+struct Host {
+    /// `None` for a Worker.
+    storage: Option<Storage>,
+    settings: Arc<Settings>,
+    services: Arc<dyn Services>,
+}
+
+/// Cloudflare's limits for the KV API.
+const MAX_KEY: usize = 2048;
+const MAX_VALUE: usize = 128 << 10;
+const KV_TABLE: &str =
+    "CREATE TABLE IF NOT EXISTS _cf_KV (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID";
+
+fn sql(error: rusqlite::Error) -> Error {
+    Error::Handler(format!("SQL: {error}"))
+}
+
+impl Host {
+    fn storage(&self) -> Result<&Storage, Error> {
+        self.storage
+            .as_ref()
+            .ok_or_else(|| Error::Handler("a Worker has no storage".into()))
+    }
+
+    /// Runs `f` as one transaction, after its quorum.
+    async fn transaction<R>(
+        &self,
+        f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
+    ) -> Result<R, Error> {
+        self.storage()?.sql(f).await?.map_err(sql)
+    }
+
+    async fn handle(&self, op: HostOp, body: Bytes) -> Result<HostReply, Error> {
+        let reply = match op {
+            HostOp::Fetch {
+                binding,
+                id,
+                method,
+                url,
+                headers,
+            } => return self.fetch(&binding, id, method, url, headers, body).await,
+            HostOp::Sql { statements } => {
+                Json::Array(self.transaction(|tx| execute(tx, &statements)).await?)
+            }
+            HostOp::Get { .. }
+            | HostOp::Put { .. }
+            | HostOp::Delete { .. }
+            | HostOp::List { .. }
+            | HostOp::DeleteAll => {
+                check(&op)?;
+                self.transaction(|tx| kv(tx, &op)).await?
+            }
+            HostOp::GetAlarm => json!(self.storage()?.alarm_ms()),
+            HostOp::SetAlarm { at } => {
+                self.storage()?
+                    .sql_with_alarm(|_| Ok(()), at)
+                    .await?
+                    .map_err(sql)?;
+                Json::Null
+            }
+        };
+        Ok(HostReply::Json(reply))
+    }
+
+    async fn fetch(
+        &self,
+        binding: &str,
+        id: String,
+        method: String,
+        url: String,
+        headers: Vec<(String, String)>,
+        body: Bytes,
+    ) -> Result<HostReply, Error> {
+        let binding = self
+            .settings
+            .bindings
+            .iter()
+            .find(|b| b.name == binding && !b.durable_object.is_empty())
+            .ok_or_else(|| Error::Handler(format!("no Durable Object binding {binding}")))?;
+        ActorId::hash_of(&id).map_err(|e| Error::Handler(format!("invalid object ID: {e}")))?;
+        let actor = pb::Actor {
+            namespace: binding.durable_object.clone(),
+            id,
+            kind: Kind::Do as i32,
+        };
+        let request = pb::HttpRequest {
+            method,
+            url,
+            headers: headers
+                .into_iter()
+                .map(|(name, value)| pb::Header { name, value })
+                .collect(),
+            body: body.to_vec(),
+        };
+        let reply = self.services.call(actor, request.encode_to_vec()).await?;
+        let response = pb::HttpResponse::decode(reply.as_slice())
+            .map_err(|e| Error::Handler(format!("the object answered no HTTP response: {e}")))?;
+        Ok(HostReply::Response(response))
+    }
+}
+
+/// Cloudflare's key and value limits.
+fn check(op: &HostOp) -> Result<(), Error> {
+    let (keys, values): (Vec<&String>, Vec<&String>) = match op {
+        HostOp::Get { keys } | HostOp::Delete { keys } => (keys.iter().collect(), Vec::new()),
+        HostOp::Put { entries } => (entries.keys().collect(), entries.values().collect()),
+        _ => (Vec::new(), Vec::new()),
+    };
+    if keys.iter().any(|k| k.len() > MAX_KEY) {
+        return Err(Error::Handler("a key exceeds 2048 bytes".into()));
+    }
+    if values.iter().any(|v| v.len() > MAX_VALUE) {
+        return Err(Error::Handler("a value exceeds 128 KiB".into()));
+    }
+    Ok(())
+}
+
+/// The KV API over the hidden `_cf_KV` table.
+fn kv(tx: &Transaction<'_>, op: &HostOp) -> rusqlite::Result<Json> {
+    tx.execute(KV_TABLE, [])?;
+    Ok(match op {
+        HostOp::Get { keys } => {
+            let mut get = tx.prepare("SELECT value FROM _cf_KV WHERE key = ?1")?;
+            let mut found = serde_json::Map::new();
+            for key in keys {
+                if let Some(value) = get
+                    .query_row([key], |row| row.get::<_, String>(0))
+                    .optional()?
+                {
+                    found.insert(key.clone(), Json::String(value));
+                }
+            }
+            Json::Object(found)
+        }
+        HostOp::Put { entries } => {
+            let mut put =
+                tx.prepare("INSERT OR REPLACE INTO _cf_KV (key, value) VALUES (?1, ?2)")?;
+            for (key, value) in entries {
+                put.execute([key, value])?;
+            }
+            Json::Null
+        }
+        HostOp::Delete { keys } => {
+            let mut delete = tx.prepare("DELETE FROM _cf_KV WHERE key = ?1")?;
+            json!(
+                keys.iter()
+                    .try_fold(0, |n, key| delete.execute([key]).map(|d| n + d))?
+            )
+        }
+        HostOp::List {
+            prefix,
+            start,
+            end,
+            limit,
+            reverse,
+        } => {
+            let order = if *reverse { "DESC" } else { "ASC" };
+            let mut list = tx.prepare(&format!(
+                "SELECT key, value FROM _cf_KV WHERE substr(key, 1, length(?1)) = ?1 \
+                 AND (?2 IS NULL OR key >= ?2) AND (?3 IS NULL OR key < ?3) ORDER BY key {order} LIMIT ?4"
+            ))?;
+            let limit = limit.map_or(-1, i64::from);
+            let rows = list.query_map(rusqlite::params![prefix, start, end, limit], |row| {
+                Ok(json!([row.get::<_, String>(0)?, row.get::<_, String>(1)?]))
+            })?;
+            Json::Array(rows.collect::<rusqlite::Result<_>>()?)
+        }
+        HostOp::DeleteAll => {
+            tx.execute("DELETE FROM _cf_KV", [])?;
+            Json::Null
+        }
+        _ => unreachable!("not a KV op"),
+    })
+}
+
+/// Customer statements, with the hidden tables, other databases and transaction control refused.
+fn execute(tx: &Transaction<'_>, statements: &[Statement]) -> rusqlite::Result<Vec<Json>> {
+    storage::guarded(|| statements.iter().map(|s| statement(tx, s)).collect())
+}
+
+fn statement(tx: &Transaction<'_>, statement: &Statement) -> rusqlite::Result<Json> {
+    let mut prepared = tx.prepare(&statement.sql)?;
+    let columns: Vec<String> = prepared.column_names().map(String::from).collect();
+    let params: Vec<Value> = statement.params.iter().map(to_sql).collect();
+    let readonly = prepared.readonly();
+    let mut rows = prepared.query(rusqlite::params_from_iter(params))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let values = (0..columns.len())
+            .map(|i| row.get_ref(i).map(to_json))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        out.push(Json::Array(values));
+    }
+    drop(rows);
+    let written = if readonly { 0 } else { tx.changes() };
+    Ok(json!({ "columns": columns, "rows": out, "rows_written": written }))
+}
+
+/// JSON to SQL: a blob is `{"blob": [bytes]}`.
+fn to_sql(value: &Json) -> Value {
+    match value {
+        Json::Null => Value::Null,
+        Json::Bool(b) => Value::Integer(i64::from(*b)),
+        Json::Number(n) => n
+            .as_i64()
+            .map(Value::Integer)
+            .unwrap_or_else(|| Value::Real(n.as_f64().unwrap_or(f64::NAN))),
+        Json::String(s) => Value::Text(s.clone()),
+        Json::Object(o) => match o.get("blob").and_then(Json::as_array) {
+            Some(bytes) => Value::Blob(
+                bytes
+                    .iter()
+                    .map(|b| b.as_u64().unwrap_or(0) as u8)
+                    .collect(),
+            ),
+            None => Value::Text(value.to_string()),
+        },
+        Json::Array(_) => Value::Text(value.to_string()),
+    }
+}
+
+fn to_json(value: ValueRef<'_>) -> Json {
+    match value {
+        ValueRef::Null => Json::Null,
+        ValueRef::Integer(i) => json!(i),
+        ValueRef::Real(f) => json!(f),
+        ValueRef::Text(t) => Json::String(String::from_utf8_lossy(t).into_owned()),
+        ValueRef::Blob(b) => json!({ "blob": b }),
+    }
+}
+
+/// The `Workers` service: a stateless Worker request on this host.
+pub struct Workers {
+    executor: Arc<dyn Executor>,
+}
+
+impl Workers {
+    pub fn new(executor: Arc<dyn Executor>) -> Self {
+        Self { executor }
+    }
+}
+
+#[tonic::async_trait]
+impl pb::workers_server::Workers for Workers {
+    async fn invoke(
+        &self,
+        request: Request<pb::WorkerRequest>,
+    ) -> Result<Response<pb::WorkerReply>, Status> {
+        let request = request.into_inner();
+        let spec = ExecutionSpec::Worker {
+            worker: request.worker,
+            min_revision: request.min_revision,
+        };
+        // Nothing ran before the instance started, so these failures are plain errors a caller may retry.
+        let mut instance = self.executor.start(spec).await.map_err(|e| match e {
+            Error::Unsupported(detail) => Status::not_found(detail),
+            other => Status::unavailable(other.to_string()),
+        })?;
+        let payload = request.request.unwrap_or_default().encode_to_vec();
+        let reply = match instance.invoke(payload).await {
+            Ok(bytes) => pb::WorkerReply {
+                response: Some(
+                    pb::HttpResponse::decode(bytes.as_slice())
+                        .map_err(|e| Status::internal(e.to_string()))?,
+                ),
+                ..Default::default()
+            },
+            Err(error) => pb::WorkerReply {
+                code: tonic::Code::Internal as i32,
+                message: error.to_string(),
+                ..Default::default()
+            },
+        };
+        Ok(Response::new(reply))
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/sandbox.rs"]
+mod tests;

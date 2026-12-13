@@ -1,0 +1,292 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use bedrock_lib::deploy::Binding;
+use futures_util::FutureExt;
+use rusqlite::Connection;
+
+use super::test::TestSandbox;
+use super::*;
+
+fn with_tx<R>(f: impl FnOnce(&Transaction<'_>) -> R) -> R {
+    let mut connection = Connection::open_in_memory().unwrap();
+    storage::restrict(&mut connection).unwrap();
+    let tx = connection.transaction().unwrap();
+    f(&tx)
+}
+
+fn statements(sql: &[&str]) -> Vec<Statement> {
+    sql.iter()
+        .map(|s| Statement {
+            sql: (*s).into(),
+            params: Vec::new(),
+        })
+        .collect()
+}
+
+/// Customer SQL runs with its rows and counts, round-trips blobs, and can name neither the hidden KV table nor another
+/// database nor the host's transaction.
+#[test]
+fn customer_sql_runs_but_cannot_reach_hidden_tables_databases_or_transactions() {
+    with_tx(|tx| {
+        kv(
+            tx,
+            &HostOp::Put {
+                entries: [("k".into(), "1".into())].into(),
+            },
+        )
+        .unwrap();
+        let results = execute(
+            tx,
+            &[
+                Statement {
+                    sql: "CREATE TABLE t (n INTEGER, b BLOB)".into(),
+                    params: vec![],
+                },
+                Statement {
+                    sql: "INSERT INTO t VALUES (?1, ?2), (?1 + 1, NULL)".into(),
+                    params: vec![json!(41), json!({ "blob": [0, 255] })],
+                },
+                Statement {
+                    sql: "SELECT n, b FROM t ORDER BY n".into(),
+                    params: vec![],
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(results[1]["rows_written"], 2);
+        assert_eq!(results[2]["columns"], json!(["n", "b"]));
+        assert_eq!(
+            results[2]["rows"],
+            json!([[41, { "blob": [0, 255] }], [42, null]])
+        );
+        assert_eq!(results[2]["rows_written"], 0);
+        for refused in [
+            "SELECT * FROM _cf_KV",
+            "select * from _CF_kv",
+            "DELETE FROM _cf_KV",
+            "DROP TABLE _cf_KV",
+            "CREATE TABLE _cf_other (n)",
+            "ATTACH ':memory:' AS other",
+            "BEGIN",
+            "SAVEPOINT s",
+            "COMMIT",
+        ] {
+            assert!(
+                execute(tx, &statements(&[refused])).is_err(),
+                "{refused} ran"
+            );
+        }
+        // The host's own KV access is unaffected once the customer's statements are done.
+        let found = kv(
+            tx,
+            &HostOp::Get {
+                keys: vec!["k".into()],
+            },
+        )
+        .unwrap();
+        assert_eq!(found, json!({ "k": "1" }));
+    });
+}
+
+/// The KV API: get, put, delete counts, and list's prefix, range, limit and order.
+#[test]
+fn kv_api_reads_writes_deletes_and_lists_in_order() {
+    with_tx(|tx| {
+        let put = HostOp::Put {
+            entries: ["a", "b/1", "b/2", "b/3", "c"]
+                .into_iter()
+                .map(|k| (k.to_owned(), format!("\"{k}\"")))
+                .collect(),
+        };
+        kv(tx, &put).unwrap();
+        let get = HostOp::Get {
+            keys: vec!["a".into(), "missing".into()],
+        };
+        assert_eq!(kv(tx, &get).unwrap(), json!({ "a": "\"a\"" }));
+        let list = |prefix: &str, start: Option<&str>, limit, reverse| HostOp::List {
+            prefix: prefix.into(),
+            start: start.map(Into::into),
+            end: None,
+            limit,
+            reverse,
+        };
+        let keys = |op| -> Vec<String> {
+            kv(tx, &op)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row[0].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(keys(list("b/", None, None, false)), ["b/1", "b/2", "b/3"]);
+        assert_eq!(keys(list("b/", Some("b/2"), Some(1), false)), ["b/2"]);
+        assert_eq!(keys(list("", None, Some(2), true)), ["c", "b/3"]);
+        let delete = HostOp::Delete {
+            keys: vec!["a".into(), "a".into(), "missing".into()],
+        };
+        assert_eq!(kv(tx, &delete).unwrap(), json!(1));
+        kv(tx, &HostOp::DeleteAll).unwrap();
+        assert_eq!(keys(list("", None, None, false)), Vec::<String>::new());
+    });
+    assert!(
+        check(&HostOp::Get {
+            keys: vec!["k".repeat(MAX_KEY + 1)]
+        })
+        .is_err()
+    );
+    assert!(
+        check(&HostOp::Put {
+            entries: [("k".into(), "v".repeat(MAX_VALUE + 1))].into()
+        })
+        .is_err()
+    );
+}
+
+/// A stub fetch that never leaves the host: answers after a delay and records that it finished.
+struct Slow(Arc<AtomicBool>);
+
+#[async_trait]
+impl Services for Slow {
+    async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
+        unreachable!()
+    }
+    async fn deployment(&self, _: &str, _: u64) -> Result<Deployment, Error> {
+        let settings = Settings {
+            bindings: vec![Binding {
+                name: "OBJ".into(),
+                durable_object: "ns".into(),
+                region: "eu".into(),
+            }],
+            ..Default::default()
+        };
+        Ok(Deployment {
+            bundle: Hash::of(b"fire").0.to_vec(),
+            settings: settings.encode_to_vec(),
+            ..Default::default()
+        })
+    }
+    async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
+        Ok(Bytes::from_static(b"fire"))
+    }
+    async fn call(&self, actor: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+        assert_eq!(actor.namespace, "ns");
+        assert_eq!(actor.kind, Kind::Do as i32);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.0.store(true, Ordering::SeqCst);
+        Ok(pb::HttpResponse::default().encode_to_vec())
+    }
+}
+
+/// The output gate: a Worker that starts a binding call without awaiting it and answers at once still answers only
+/// after the call finished; an op sent after the answer is refused. Warm Workers launch their bundle once, and a
+/// Worker has no storage.
+#[tokio::test]
+async fn replies_wait_for_every_op_of_their_call_and_later_ops_are_refused() {
+    let finished = Arc::new(AtomicBool::new(false));
+    let kept: Arc<Mutex<Option<Arc<dyn HostChannel>>>> = Arc::default();
+    let k = kept.clone();
+    let mut sandbox = TestSandbox::default();
+    sandbox.code.insert(
+        b"fire".to_vec(),
+        Arc::new(move |target, _call, host: Arc<dyn HostChannel>| {
+            assert_eq!(target, Target::Worker);
+            *k.lock().unwrap() = Some(host.clone());
+            async move {
+                let fetch = HostOp::Fetch {
+                    binding: "OBJ".into(),
+                    id: format!("eu_{}", "a".repeat(26)),
+                    method: "GET".into(),
+                    url: "http://object/".into(),
+                    headers: vec![],
+                };
+                tokio::spawn(async move { host.handle(fetch, Bytes::new()).await.unwrap() });
+                // Let the op enter the gate before answering.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                Ok(pb::HttpResponse {
+                    status: 200,
+                    ..Default::default()
+                })
+            }
+            .boxed()
+        }),
+    );
+    let sandbox = Arc::new(sandbox);
+    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(Slow(finished.clone())));
+    for _ in 0..2 {
+        finished.store(false, Ordering::SeqCst);
+        let spec = ExecutionSpec::Worker {
+            worker: "w".into(),
+            min_revision: 0,
+        };
+        let mut instance = executor.start(spec).await.unwrap();
+        let reply = instance
+            .invoke(pb::HttpRequest::default().encode_to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            pb::HttpResponse::decode(reply.as_slice()).unwrap().status,
+            200
+        );
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "the reply left before its op finished"
+        );
+        let late = kept.lock().unwrap().take().unwrap();
+        match late.handle(HostOp::GetAlarm, Bytes::new()).await {
+            Err(Error::Handler(detail)) => assert!(detail.contains("finished"), "{detail}"),
+            other => panic!("a late op ran: {other:?}"),
+        }
+    }
+    assert_eq!(sandbox.launches.load(Ordering::SeqCst), 1);
+}
+
+/// Storage ops of a Worker fail as the code's exception; a stub of an unknown binding or a malformed ID never leaves.
+#[tokio::test]
+async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
+    let host = Host {
+        storage: None,
+        settings: Arc::new(Settings::default()),
+        services: Arc::new(Slow(Arc::default())),
+    };
+    for op in [
+        HostOp::GetAlarm,
+        HostOp::Sql {
+            statements: statements(&["SELECT 1"]),
+        },
+        HostOp::Get { keys: vec![] },
+    ] {
+        assert!(matches!(
+            host.handle(op, Bytes::new()).await,
+            Err(Error::Handler(_))
+        ));
+    }
+    let fetch = |binding: &str, id: &str| HostOp::Fetch {
+        binding: binding.into(),
+        id: id.into(),
+        method: "GET".into(),
+        url: "http://x/".into(),
+        headers: vec![],
+    };
+    let host = Host {
+        settings: Arc::new(
+            Slow(Arc::default())
+                .deployment("w", 0)
+                .await
+                .unwrap()
+                .settings()
+                .unwrap(),
+        ),
+        ..host
+    };
+    for op in [
+        fetch("OTHER", &format!("eu_{}", "a".repeat(26))),
+        fetch("OBJ", "not-an-id"),
+    ] {
+        assert!(matches!(
+            host.handle(op, Bytes::new()).await,
+            Err(Error::Handler(_))
+        ));
+    }
+}

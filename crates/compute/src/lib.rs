@@ -4,13 +4,14 @@
 //!
 //! [`run`] is the `bedrock-compute` binary (#147 / S-20): it joins its cell relay as a `compute` member with no datasets,
 //! so the cell's Gateways route actor events to it, and serves `Actors` on the internal mTLS listener. It places an
-//! actor's slots through the shared lookup of its DC's `volume` tables (#148 / S-20b). The sandbox is
-//! S-10.
+//! actor's slots through the shared lookup of its DC's `volume` tables (#148 / S-20b). Customer code, Durable Objects
+//! and stateless Workers (the `Workers` service), runs in [`sandbox`] (#118 / S-10) when `workerd` is configured.
 
 pub mod actors;
 pub mod bindings;
 pub mod builtin;
 pub mod runtime;
+pub mod sandbox;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -42,6 +43,9 @@ pub struct ComputeConfig {
     /// Relays of the other cells in this DC, as on Volume hosts.
     #[serde(default)]
     pub sibling_relays: BTreeMap<String, Vec<String>>,
+    /// The workerd sandbox; without it, customer code is refused as unsupported.
+    #[serde(default)]
+    pub workerd: Option<sandbox::WorkerdConfig>,
 }
 
 impl AsRef<NodeConfig> for ComputeConfig {
@@ -123,6 +127,22 @@ fn placement_error(status: tonic::Status) -> Error {
     }
 }
 
+/// Customer code's executor: workerd when configured, otherwise one that refuses every spec.
+fn sandbox_executor(
+    workerd: Option<sandbox::WorkerdConfig>,
+    client: &Arc<Client>,
+) -> Arc<dyn Executor> {
+    #[cfg(all(unix, not(madsim)))]
+    if let Some(config) = workerd {
+        return Arc::new(sandbox::SandboxExecutor::new(
+            Arc::new(sandbox::workerd::Workerd::new(config)),
+            Arc::new(sandbox::ClientServices(client.clone())),
+        ));
+    }
+    let _ = (workerd, client);
+    Arc::new(RustExecutor::new([]))
+}
+
 /// This host as a member of its cell: no datasets, role `compute`, which Gateways pick wake hosts from.
 fn member(node: &NodeConfig) -> rpb::Member {
     rpb::Member {
@@ -173,6 +193,7 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
         host: node.node_id.clone(),
     };
     let placement = Cells::new(client.clone(), &node.location, siblings);
+    let customer = sandbox_executor(config.workerd.clone(), &client);
     let host = ActorHost::new(
         &admin,
         cell,
@@ -180,8 +201,7 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
         volume::Host::start(peers.clone(), holder.clone()),
         Arc::new(placement),
         Arc::new(builtin::KvExecutor::new(&admin, directory.clone(), builtin)),
-        // The sandbox executor is S-10; until then customer code is refused as unsupported.
-        Arc::new(RustExecutor::new([])),
+        customer.clone(),
     )
     .with_sockets(&admin, client.clone(), config.sockets.clone())
     .map_err(|e| ConfigError(e.to_string()))?;
@@ -194,13 +214,19 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
         BTreeMap::new(),
     )
     .map_err(|e| ConfigError(e.to_string()))?;
-    let router = bedrock_lib::transport::server(tls.as_ref()).add_service(
-        pb::actors_server::ActorsServer::new(
-            actors::serve::Actors::new(host, holder).with_kv(directory),
+    let router = bedrock_lib::transport::server(tls.as_ref())
+        .add_service(
+            pb::actors_server::ActorsServer::new(
+                actors::serve::Actors::new(host, holder).with_kv(directory),
+            )
+            .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),
         )
-        .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
-        .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),
-    );
+        .add_service(
+            pb::workers_server::WorkersServer::new(sandbox::Workers::new(customer))
+                .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),
+        );
     let mut server = bedrock_lib::transport::serve(router, node.listen, tls);
     let mut shutdown = std::pin::pin!(node::shutdown_signal());
     let mut readiness = tokio::time::interval(Duration::from_millis(100));

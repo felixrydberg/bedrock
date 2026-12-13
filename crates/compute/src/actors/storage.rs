@@ -270,6 +270,50 @@ impl Storage {
     }
 }
 
+thread_local! {
+    static GUARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, whose statements are customer SQL (#118 / S-10): while it runs, statements prepared on this thread may not
+/// name a table starting `_cf_` (the hidden tables), attach a database or control the transaction. SQLite asks the
+/// authorizer while it prepares, on the calling thread.
+pub fn guarded<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            GUARDED.set(false);
+        }
+    }
+    GUARDED.set(true);
+    let _reset = Reset;
+    f()
+}
+
+/// Installs the authorizer [`guarded`] relies on.
+pub fn restrict(connection: &mut Connection) -> rusqlite::Result<()> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    connection.authorizer(Some(|context: AuthContext<'_>| {
+        if !GUARDED.get() {
+            return Authorization::Allow;
+        }
+        match context.action {
+            AuthAction::Attach { .. }
+            | AuthAction::Detach { .. }
+            | AuthAction::Transaction { .. }
+            | AuthAction::Savepoint { .. } => Authorization::Deny,
+            // Every action that names a table names it as a quoted string in its debug form.
+            action
+                if format!("{action:?}")
+                    .to_ascii_lowercase()
+                    .contains("\"_cf_") =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }
+    }))
+}
+
 /// Runs `f` in a transaction and commits it.
 fn run<R>(
     connection: &mut Connection,
@@ -311,7 +355,7 @@ impl Db {
 
     fn connection(&mut self) -> rusqlite::Result<&mut Connection> {
         if self.connection.is_none() {
-            let connection = Connection::open_with_flags_and_vfs(
+            let mut connection = Connection::open_with_flags_and_vfs(
                 &self.name,
                 OpenFlags::SQLITE_OPEN_READ_WRITE
                     | OpenFlags::SQLITE_OPEN_CREATE
@@ -323,6 +367,7 @@ impl Db {
             connection.execute_batch(&format!(
                 "PRAGMA page_size = {PAGE}; PRAGMA journal_mode = MEMORY; PRAGMA temp_store = MEMORY;                  PRAGMA locking_mode = EXCLUSIVE;"
             ))?;
+            restrict(&mut connection)?;
             self.connection = Some(connection);
         }
         Ok(self.connection.as_mut().expect("opened above"))

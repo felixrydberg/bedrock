@@ -1,0 +1,368 @@
+//! The workerd adapter: each loaded bundle runs in its own workerd child process, as V8 isolates, behind the bedrock
+//! shim (`shim.js`), which turns an entrypoint call into the customer's `fetch` or `alarm` and its `env` and
+//! `ctx.storage` calls into [`HostOp`]s.
+//!
+//! The transport is HTTP over two unix sockets in the bundle's directory:
+//!
+//! - `worker.sock` (workerd listens): one request per [`Call`]. A fetch is the customer's request with a `bedrock-call`
+//!   header of JSON `{id, url, target, alarm}`; the answer is the customer's response, or a `bedrock-error` header and
+//!   the exception's text.
+//! - `host.sock` (the host listens; the shim's `HOST` binding): one POST per op whose body is the op's JSON, which
+//!   names its call `id`, a newline, then the op's payload (a stub `fetch`'s request body). The answer is JSON, a stub's
+//!   response, or a `bedrock-error` header and the error.
+//!
+//! The process, its files and its sockets go when the [`Loaded`] is dropped. File and process access stays here.
+// Adapter code: the bundle's files and the workerd child process are OS resources by design (B-23a); the module is not
+// built under madsim.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bedrock_lib::volume as pb;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper_util::rt::TokioIo;
+use prost::bytes::Bytes;
+use serde::Deserialize;
+use serde_json::json;
+use tokio::net::{UnixListener, UnixStream};
+
+use super::{Bundle, Call, HostChannel, HostOp, HostReply, Loaded, Sandbox, Target, WorkerdConfig};
+use crate::runtime::Error;
+
+const SHIM: &str = include_str!("shim.js");
+/// How long a new process may take to listen.
+const START: Duration = Duration::from_secs(10);
+
+pub struct Workerd {
+    config: WorkerdConfig,
+    next: AtomicU64,
+}
+
+impl Workerd {
+    pub fn new(config: WorkerdConfig) -> Self {
+        Self {
+            config,
+            next: AtomicU64::new(0),
+        }
+    }
+}
+
+fn io(context: &str) -> impl Fn(std::io::Error) -> Error + '_ {
+    move |e| Error::Handler(format!("workerd {context}: {e}"))
+}
+
+type Calls = Arc<Mutex<BTreeMap<u64, Arc<dyn HostChannel>>>>;
+
+#[async_trait]
+impl Sandbox for Workerd {
+    async fn launch(&self, bundle: Arc<Bundle>) -> Result<Arc<dyn Loaded>, Error> {
+        // Short names: the socket paths must fit in 107 bytes. A previous process's directory of the same name is gone
+        // with that process, or left by a crash and reused.
+        let dir = self
+            .config
+            .dir
+            .join(format!("b{}", self.next.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(io("directory"))?;
+        let settings = &bundle.settings;
+        let date = if settings.compatibility_date.is_empty() {
+            &self.config.compatibility_date
+        } else {
+            &settings.compatibility_date
+        };
+        let env = json!({
+            "vars": settings.vars,
+            "bindings": settings.bindings.iter().map(|b| json!({
+                "name": b.name, "durable_object": b.durable_object, "region": b.region,
+            })).collect::<Vec<_>>(),
+        });
+        for (name, contents) in [
+            ("shim.js", SHIM.as_bytes()),
+            ("user.js", bundle.code.as_ref()),
+            ("settings.json", env.to_string().as_bytes()),
+            ("config.capnp", config(&dir, date).as_bytes()),
+        ] {
+            std::fs::write(dir.join(name), contents).map_err(io("files"))?;
+        }
+        let calls = Calls::default();
+        let listener = UnixListener::bind(dir.join("host.sock")).map_err(io("host socket"))?;
+        let server = tokio::spawn(serve(listener, calls.clone()));
+        let log = std::fs::File::create(dir.join("log")).map_err(io("log"))?;
+        let child = Command::new(&self.config.binary)
+            .arg("serve")
+            .arg(dir.join("config.capnp"))
+            .arg("--experimental")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(io("log"))?)
+            .stderr(log)
+            .spawn()
+            .map_err(io("spawn"))?;
+        let process = Process {
+            dir,
+            child: Mutex::new(child),
+            calls,
+            next: AtomicU64::new(0),
+            server,
+        };
+        let deadline = bedrock_lib::monotonic_now() + START;
+        while UnixStream::connect(process.dir.join("worker.sock"))
+            .await
+            .is_err()
+        {
+            let exited = process.lock().try_wait().map_err(io("wait"))?;
+            if exited.is_some() || bedrock_lib::monotonic_now() > deadline {
+                let log = std::fs::read_to_string(process.dir.join("log")).unwrap_or_default();
+                return Err(Error::Handler(format!("workerd did not start: {log}")));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(Arc::new(process))
+    }
+}
+
+/// The workerd config: the shim as the main module, the bundle beside it, and the host as the `HOST` service.
+fn config(dir: &Path, date: &str) -> String {
+    let dir = dir.display();
+    format!(
+        r#"using Workerd = import "/workerd/workerd.capnp";
+const config :Workerd.Config = (
+  services = [
+    (name = "main", worker = (
+      modules = [
+        (name = "shim.js", esModule = embed "shim.js"),
+        (name = "user.js", esModule = embed "user.js"),
+      ],
+      compatibilityDate = "{date}",
+      compatibilityFlags = ["nodejs_compat"],
+      bindings = [
+        (name = "HOST", service = "host"),
+        (name = "BEDROCK", json = embed "settings.json"),
+      ],
+    )),
+    (name = "host", external = (address = "unix:{dir}/host.sock", http = ())),
+  ],
+  sockets = [(name = "http", address = "unix:{dir}/worker.sock", http = (), service = "main")],
+);
+"#
+    )
+}
+
+struct Process {
+    dir: PathBuf,
+    child: Mutex<Child>,
+    calls: Calls,
+    next: AtomicU64,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Process {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Child> {
+        self.child.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let mut child = self.lock();
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(child);
+        self.server.abort();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Removes a call from the map when it ends, so its late ops are refused.
+struct Registered<'a>(&'a Calls, u64);
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.1);
+    }
+}
+
+#[async_trait]
+impl Loaded for Process {
+    async fn call(
+        &self,
+        target: &Target,
+        call: Call,
+        host: Arc<dyn HostChannel>,
+    ) -> Result<pb::HttpResponse, Error> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, host);
+        let _registered = Registered(&self.calls, id);
+        let target = match target {
+            Target::Worker => json!({ "worker": true }),
+            Target::Object { class, id } => json!({ "object": { "class": class, "id": id } }),
+        };
+        let (request, alarm) = match call {
+            Call::Fetch(request) => (request, None),
+            Call::Alarm(at) => (
+                pb::HttpRequest {
+                    method: "POST".into(),
+                    url: "http://alarm/".into(),
+                    ..Default::default()
+                },
+                Some(at),
+            ),
+        };
+        let meta = json!({ "id": id, "url": request.url, "target": target, "alarm": alarm });
+        let mut builder = hyper::Request::builder()
+            .method(request.method.as_str())
+            .uri("/")
+            .header("host", "worker")
+            .header("bedrock-call", ascii_json(&meta));
+        for header in &request.headers {
+            // The customer's URL travels in `bedrock-call`; HTTP/1 needs exactly one Host.
+            if !header.name.eq_ignore_ascii_case("bedrock-call")
+                && !header.name.eq_ignore_ascii_case("host")
+            {
+                builder = builder.header(&header.name, &header.value);
+            }
+        }
+        let request = builder
+            .body(Full::new(Bytes::from(request.body)))
+            .map_err(|e| Error::Handler(format!("invalid request: {e}")))?;
+        let stream = UnixStream::connect(self.dir.join("worker.sock"))
+            .await
+            .map_err(io("connect"))?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| Error::Handler(format!("workerd: {e}")))?;
+        let connection = tokio::spawn(connection);
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|e| Error::Handler(format!("workerd: {e}")))?;
+        let (parts, body) = response.into_parts();
+        let body = body
+            .collect()
+            .await
+            .map_err(|e| Error::Handler(format!("workerd: {e}")))?
+            .to_bytes();
+        connection.abort();
+        if parts.headers.contains_key("bedrock-error") {
+            return Err(Error::Handler(String::from_utf8_lossy(&body).into_owned()));
+        }
+        Ok(pb::HttpResponse {
+            status: parts.status.as_u16().into(),
+            headers: headers(&parts.headers),
+            body: body.to_vec(),
+        })
+    }
+}
+
+fn headers(map: &hyper::HeaderMap) -> Vec<pb::Header> {
+    map.iter()
+        .filter_map(|(name, value)| {
+            Some(pb::Header {
+                name: name.to_string(),
+                value: value.to_str().ok()?.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// JSON with every non-ASCII character escaped, so it fits in a header.
+fn ascii_json(value: &serde_json::Value) -> String {
+    let mut out = String::new();
+    for c in value.to_string().chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/workerd.rs"]
+mod tests;
+
+async fn serve(listener: UnixListener, calls: Calls) {
+    while let Ok((stream, _)) = listener.accept().await {
+        let calls = calls.clone();
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |request| op(request, calls.clone()));
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+    }
+}
+
+#[derive(Deserialize)]
+struct Envelope {
+    call: u64,
+    #[serde(flatten)]
+    op: HostOp,
+}
+
+async fn op(
+    request: hyper::Request<Incoming>,
+    calls: Calls,
+) -> Result<hyper::Response<Full<Bytes>>, Infallible> {
+    let reply = async {
+        let body = request
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| Error::Handler(e.to_string()))?
+            .to_bytes();
+        let split = body.iter().position(|b| *b == b'\n').unwrap_or(body.len());
+        let envelope: Envelope = serde_json::from_slice(&body[..split])
+            .map_err(|e| Error::Handler(format!("invalid op: {e}")))?;
+        let host = calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&envelope.call)
+            .cloned()
+            .ok_or_else(|| Error::Handler("the event has finished".into()))?;
+        host.handle(envelope.op, body.slice((split + 1).min(body.len())..))
+            .await
+    }
+    .await;
+    let response = match reply {
+        Ok(HostReply::Json(value)) => hyper::Response::builder()
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(value.to_string()))),
+        Ok(HostReply::Response(response)) => {
+            let mut builder = hyper::Response::builder().status(response.status as u16);
+            for header in response.headers {
+                if !header.name.eq_ignore_ascii_case("bedrock-error") {
+                    builder = builder.header(header.name, header.value);
+                }
+            }
+            builder.body(Full::new(Bytes::from(response.body)))
+        }
+        Err(error) => hyper::Response::builder()
+            .status(500)
+            .header("bedrock-error", "1")
+            .body(Full::new(Bytes::from(error.to_string()))),
+    };
+    Ok(response.unwrap_or_else(|e| {
+        hyper::Response::builder()
+            .status(500)
+            .header("bedrock-error", "1")
+            .body(Full::new(Bytes::from(e.to_string())))
+            .expect("a fixed response")
+    }))
+}

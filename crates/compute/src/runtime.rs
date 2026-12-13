@@ -1,7 +1,7 @@
 //! The one execution seam (`statefull/v2.md` §8, §9, §10 item 8; #115 / S-07): every event reaches a Worker or an actor
 //! through an [`Executor`] that starts an [`Instance`] for an [`ExecutionSpec`]. Built-in actor kinds run in the
-//! [`RustExecutor`]; customer code (Workers, Durable Objects) runs in S-10's sandbox executor. There is no second
-//! invoke path.
+//! [`RustExecutor`]; customer code (Workers, Durable Objects) runs in [`crate::sandbox::SandboxExecutor`]. There is no
+//! second invoke path.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -21,7 +21,8 @@ pub enum Error {
     /// The actor's storage failed, or this holder stopped serving. A request that fails this way may be retried; a
     /// commit it made may still have committed.
     Volume(volume::Error),
-    /// No executor here runs this spec (sandboxed code before S-10), or the actor ID does not place.
+    /// No executor here runs this spec (no sandbox configured, an unknown kind, no active deployment), or the actor ID
+    /// does not place.
     Unsupported(String),
     /// The handler failed; nothing it did is lost or sent.
     Handler(String),
@@ -51,9 +52,10 @@ impl From<volume::Error> for Error {
 
 /// What to run.
 pub enum ExecutionSpec {
-    /// A stateless Worker: one execution of a CDN artifact (B-35, B-51) on any host, with no claim, lease, actor ID or
-    /// storage. Runs in the sandbox (S-10).
-    Worker { artifact: String },
+    /// A stateless Worker: one execution of its active deployment's bundle (B-50, B-35) on any host, with no claim,
+    /// lease, actor ID or storage. Runs in the sandbox (S-10). `min_revision` is the deployments namespace revision the
+    /// caller has seen.
+    Worker { worker: String, min_revision: u64 },
     /// An awake actor of `actor.kind`, with its volume-backed storage.
     Actor { actor: pb::Actor, storage: Storage },
 }

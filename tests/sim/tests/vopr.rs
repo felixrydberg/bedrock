@@ -1228,6 +1228,7 @@ fn start_cluster(run: &Arc<Run>) -> Vec<Process> {
             relays: relay_addresses(),
             sockets: Default::default(),
             sibling_relays: BTreeMap::new(),
+            workerd: None,
         };
         let id = spawn(run, &name, ip, move || {
             let builtin = Arc::new(bedrock_compute::runtime::RustExecutor::new([]));

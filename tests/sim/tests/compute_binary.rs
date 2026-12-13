@@ -145,6 +145,7 @@ fn compute(ip: &'static str, multicell: bool) -> NodeHandle {
                 relays: addresses(&RELAYS),
                 sockets: Default::default(),
                 sibling_relays: siblings(0, multicell),
+                workerd: None,
             },
             Arc::new(RustExecutor::new([(Kind::D1, counter)])),
         )
