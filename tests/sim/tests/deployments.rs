@@ -7,6 +7,7 @@
 //! - An asset miss on a deployment whose missing assets go to its Worker, and a `worker_first` route, reach `Invoke`.
 //! - Activating another deployment changes what both Gateways serve; its misses serve its fallback page, not the
 //!   Worker. `Invoke` pinned to the earlier deployment still runs its bundle, and refuses another Worker's.
+//! - With no compute host a Worker request answers 503 while assets are still served.
 //! - A warm asset is served with every CDN node down: the Gateway makes no CDN lookup for it.
 //!
 //! Replay one seed with `BEDROCK_DEPLOYMENTS_SEED=42` and the documented simulation flags.
@@ -317,7 +318,7 @@ async fn scenario() -> Vec<String> {
             bedrock_gateway::run(config.clone())
         });
     }
-    spawn("compute-0", COMPUTE_IP, || async {
+    let compute = spawn("compute-0", COMPUTE_IP, || async {
         compute().await;
         Ok::<(), bedrock_lib::node::ConfigError>(())
     });
@@ -327,12 +328,15 @@ async fn scenario() -> Vec<String> {
         .name("caller")
         .ip("10.0.9.90".parse().unwrap())
         .build()
-        .spawn(Box::pin(check(cdn)))
+        .spawn(Box::pin(check(cdn, compute)))
         .await
         .unwrap()
 }
 
-async fn check(cdn: Arc<Vec<madsim::runtime::NodeHandle>>) -> Vec<String> {
+async fn check(
+    cdn: Arc<Vec<madsim::runtime::NodeHandle>>,
+    compute: madsim::runtime::NodeHandle,
+) -> Vec<String> {
     let mut trace = Vec::new();
     let deployer = deployer();
     let (a, b) = (files("a"), files("b"));
@@ -409,6 +413,21 @@ async fn check(cdn: Arc<Vec<madsim::runtime::NodeHandle>>) -> Vec<String> {
         Err(tonic::Code::NotFound)
     );
     trace.push("invocations run the pinned deployment".to_owned());
+
+    // Without a compute host a Worker request is unavailable, while assets are still served.
+    Handle::current().kill(compute.id());
+    harness::until_some(
+        "a Worker request unavailable without compute",
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        || async {
+            let (status, _) = get(first, "PUT", &subdomain, "/api/x", None).await?;
+            (status == 503).then_some(())
+        },
+    )
+    .await;
+    until(first, "GET", CUSTOM, "/app.js", 200, "b app.js").await;
+    trace.push("no compute host answers 503".to_owned());
 
     // Warm assets need no CDN.
     for node in cdn.iter() {

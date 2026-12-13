@@ -44,6 +44,8 @@ const RECORDS: usize = 10_000;
 const ROWS: usize = 100_000;
 /// The largest request body passed to a Worker, well under the gRPC message limit.
 pub const BODY_LIMIT: usize = 100 << 20;
+/// The longest path whose row, or absence, is cached: request paths are the caller's choice.
+const CACHED_PATH: usize = 1024;
 /// How long one Worker invocation may take, a cold bundle load included.
 const INVOKE: Duration = Duration::from_secs(60);
 
@@ -236,7 +238,9 @@ impl Deployments {
             return Ok(row.clone());
         }
         let row = cdn::get_path(&self.client, ASSETS, id, path, cdn_revision).await?;
-        lock(&self.rows).put(key, row.clone());
+        if path.len() <= CACHED_PATH {
+            lock(&self.rows).put(key, row.clone());
+        }
         Ok(row)
     }
 
@@ -337,6 +341,8 @@ impl Deployments {
         let mut stale = None;
         // ponytail: one rendezvous host per Worker per cell takes all its traffic; spread hot Workers over the next
         // hosts once one host's load shows.
+        // A cached table may lack a host that joined: only an empty one is fetched again, so a bundle that fails to
+        // start costs one launch per host, not two.
         'tables: for _ in 0..2 {
             let table = self.client.routes(COMPUTE, stale).await?;
             stale = Some(table.revision);
@@ -348,6 +354,7 @@ impl Deployments {
             .into_iter()
             .cloned()
             .collect();
+            let tried = !hosts.is_empty();
             for host in hosts {
                 let request = request.clone();
                 let sent = dispatch
@@ -372,6 +379,9 @@ impl Deployments {
                         break 'tables;
                     }
                 }
+            }
+            if tried {
+                break;
             }
         }
         let status = dispatch.finish::<()>(Err(last)).unwrap_err();
