@@ -100,7 +100,7 @@ pub struct Settings {
     pub bindings: Vec<Binding>,
     /// Plain-text `env` vars.
     #[prost(btree_map = "string, string", tag = "2")]
-    pub vars: BTreeMap<String, String>,
+    pub vars: std::collections::BTreeMap<String, String>,
     /// workerd's compatibility date, `YYYY-MM-DD`; empty takes the sandbox's default.
     #[prost(string, tag = "3")]
     pub compatibility_date: String,
