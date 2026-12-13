@@ -121,3 +121,19 @@ async fn kv_serves_every_acknowledged_write_across_kills() {
         ),
     }
 }
+
+/// #100 / B-52: deploys of every shape served in two regions, through rollback, delete, a killed control plane and
+/// relay and Quicksilver kills.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the release binaries, workerd and an S3 service: scripts/crash.sh deploy"]
+async fn deploy_scenarios_pass_in_two_regions() {
+    let options = bedrock_crash::Options::from_env();
+    let (seed, dir) = (options.seed, options.dir.clone());
+    match bedrock_crash::deploy::run(options).await {
+        Ok(outcome) => println!("CRASH deploy seed={seed} {outcome:?}"),
+        Err(violation) => panic!(
+            "seed {seed} broke {violation}\nLogs: {}\nRerun: BEDROCK_CRASH_SEED={seed} scripts/crash.sh deploy",
+            dir.display()
+        ),
+    }
+}

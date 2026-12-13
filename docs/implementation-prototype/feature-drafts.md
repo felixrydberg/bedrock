@@ -194,7 +194,7 @@ Rules this implies:
 | [B-50](https://github.com/felixrydberg/bedrock/issues/97) | Deploy control plane: publish, activate, roll back, delete | Compute | `lib/deploy` | B-24, B-33, B-45 |
 | [B-51](https://github.com/felixrydberg/bedrock/issues/98) | Gateway: Worker and Pages request routing | Compute | `gateway` | B-35, B-50, B-57 |
 | [B-48](https://github.com/felixrydberg/bedrock/issues/99) | Compiled Worker artifact caching | Compute | not decided | B-51 |
-| [B-52](https://github.com/felixrydberg/bedrock/issues/100) | Deploy end-to-end acceptance | Compute | not decided | B-29, B-36, B-50, B-51 |
+| [B-52](https://github.com/felixrydberg/bedrock/issues/100) | Deploy end-to-end acceptance | Compute | `tests/crash` (`scripts/crash.sh deploy`) | B-29, B-36, B-50, B-51 |
 | [B-60](https://github.com/felixrydberg/bedrock/issues/101) | Simulation load: Workers, Pages and deploys | Compute | `tests/sim` | B-23, B-52 |
 | **M — Node security** (parent [#44](https://github.com/felixrydberg/bedrock/issues/44); scope amended 2026-11-03, drafts not yet issues) |||||
 | [B-55](https://github.com/felixrydberg/bedrock/issues/44) | Mutual TLS and caller identity for node-to-node traffic, enabled by config | Shared core | `lib/transport` + every bin | B-03, B-12, B-17 |
