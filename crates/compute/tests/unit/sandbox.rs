@@ -61,7 +61,30 @@ fn customer_sql_runs_but_cannot_reach_hidden_tables_databases_or_transactions() 
             json!([[41, { "blob": [0, 255] }], [42, null]])
         );
         assert_eq!(results[2]["rows_written"], 0);
+        // DDL writes no rows, even right after an insert.
+        let ddl = execute(
+            tx,
+            &statements(&["INSERT INTO t VALUES (1, NULL)", "CREATE TABLE u (n)"]),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                ddl[0]["rows_written"].clone(),
+                ddl[1]["rows_written"].clone()
+            ),
+            (json!(1), json!(0))
+        );
+        // Cloudflare's pragmas run; others do not.
+        execute(
+            tx,
+            &statements(&["PRAGMA foreign_keys = ON", "PRAGMA table_info(t)"]),
+        )
+        .unwrap();
         for refused in [
+            "PRAGMA writable_schema = ON",
+            "PRAGMA journal_mode = WAL",
+            "DELETE FROM sqlite_master",
+            "UPDATE sqlite_schema SET sql = ''",
             "SELECT * FROM _cf_KV",
             "select * from _CF_kv",
             "DELETE FROM _cf_KV",
@@ -123,6 +146,12 @@ fn kv_api_reads_writes_deletes_and_lists_in_order() {
         assert_eq!(keys(list("b/", None, None, false)), ["b/1", "b/2", "b/3"]);
         assert_eq!(keys(list("b/", Some("b/2"), Some(1), false)), ["b/2"]);
         assert_eq!(keys(list("", None, Some(2), true)), ["c", "b/3"]);
+        // Prefixes compare bytes, including NULs.
+        let nul = HostOp::Put {
+            entries: [("a\0x".to_owned(), "1".to_owned())].into(),
+        };
+        kv(tx, &nul).unwrap();
+        assert_eq!(keys(list("a\0", None, None, false)), ["a\0x"]);
         let delete = HostOp::Delete {
             keys: vec!["a".into(), "a".into(), "missing".into()],
         };
@@ -250,6 +279,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
         storage: None,
         settings: Arc::new(Settings::default()),
         services: Arc::new(Slow(Arc::default())),
+        alarm_written: AtomicBool::new(false),
     };
     for op in [
         HostOp::GetAlarm,
@@ -290,6 +320,41 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
             Err(Error::Handler(_))
         ));
     }
+}
+
+/// A call that fails because the process died fails as a volume error, so the actor host drops the wake, and the next
+/// start launches the bundle again.
+#[tokio::test]
+async fn a_dead_process_fails_its_call_as_lost_and_is_launched_again() {
+    let mut sandbox = TestSandbox::default();
+    sandbox.code.insert(
+        b"fire".to_vec(),
+        Arc::new(|_, _, _| async { Err(Error::Handler("connection reset".into())) }.boxed()),
+    );
+    let sandbox = Arc::new(sandbox);
+    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(Slow(Arc::default())));
+    let spec = || ExecutionSpec::Worker {
+        worker: "w".into(),
+        deployment: String::new(),
+        min_revision: 0,
+    };
+    let request = pb::HttpRequest::default().encode_to_vec();
+    let mut instance = executor.start(spec()).await.unwrap();
+    assert!(matches!(
+        instance.invoke(request.clone()).await,
+        Err(Error::Handler(_))
+    ));
+    sandbox.dead.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        instance.invoke(request).await,
+        Err(Error::Volume(_))
+    ));
+    sandbox.dead.store(false, Ordering::SeqCst);
+    executor.start(spec()).await.unwrap();
+    assert_eq!(sandbox.launches.load(Ordering::SeqCst), 1);
+    sandbox.dead.store(true, Ordering::SeqCst);
+    executor.start(spec()).await.unwrap();
+    assert_eq!(sandbox.launches.load(Ordering::SeqCst), 2);
 }
 
 /// One Worker `w` whose bundle is `code`, and an in-memory compiled cache shared by every host built on it (#99 / B-48).

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use bedrock_lib::volume as pb;
@@ -36,6 +36,8 @@ pub struct TestSandbox {
     pub compiles: AtomicUsize,
     /// Every compile fails.
     pub compile_fails: bool,
+    /// Whether the launched bundles' process has died.
+    pub dead: Arc<AtomicBool>,
 }
 
 /// What [`TestSandbox`] compiles `code` to; it launches no other compiled bytes.
@@ -71,14 +73,18 @@ impl Sandbox for TestSandbox {
             .ok_or_else(|| Error::Handler("unknown test bundle".into()))?
             .clone();
         self.launches.fetch_add(1, Ordering::SeqCst);
-        Ok(Arc::new(Launched(code)))
+        Ok(Arc::new(Launched(code, self.dead.clone())))
     }
 }
 
-struct Launched(Code);
+struct Launched(Code, Arc<AtomicBool>);
 
 #[async_trait]
 impl Loaded for Launched {
+    fn alive(&self) -> bool {
+        !self.1.load(Ordering::SeqCst)
+    }
+
     async fn call(
         &self,
         target: &Target,
