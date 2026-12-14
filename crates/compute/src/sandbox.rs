@@ -737,7 +737,8 @@ impl pb::workers_server::Workers for Workers {
             deployment: request.deployment_id,
             min_revision: request.min_revision,
         };
-        // Nothing ran before the instance started: `FAILED_PRECONDITION` tells a Gateway it may try another host.
+        // Nothing ran before the instance started: `FAILED_PRECONDITION` tells a Gateway it may try another host, such as
+        // one with a sandbox. `NOT_FOUND` says no host has this deployment.
         let mut instance = self.executor.start(spec).await.map_err(|e| match e {
             Error::Unsupported(detail) => Status::not_found(detail),
             other => Status::failed_precondition(other.to_string()),

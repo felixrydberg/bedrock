@@ -28,7 +28,26 @@ fn routes_and_paths_map_to_rows() {
     assert!(!route_matches("/api/*", "/apix"));
     assert!(route_matches("/login", "/login"));
     assert!(!route_matches("/login", "/login/x"));
-    assert_eq!(asset_path("/"), "index.html");
-    assert_eq!(asset_path("/docs/"), "docs/index.html");
-    assert_eq!(asset_path("/img/logo.svg"), "img/logo.svg");
+    let path = |p| asset_path(p).unwrap();
+    assert_eq!(path("/"), "index.html");
+    assert_eq!(path("/docs/"), "docs/index.html");
+    assert_eq!(path("/img/logo.svg"), "img/logo.svg");
+    // Decoded exactly once; a malformed escape stays as written.
+    assert_eq!(path("/my%20file.html"), "my file.html");
+    assert_eq!(path("/a%2520b"), "a%20b");
+    assert_eq!(path("/100%zz"), "100%zz");
+    assert_eq!(asset_path("/%ff"), None);
+}
+
+#[test]
+fn etags_cover_the_content_type() {
+    use bedrock_gateway::deployments::etag;
+    use bedrock_lib::cdn::{Hash, PathRow};
+    let row = |content_type: &str| PathRow {
+        sha256: Hash::of(b"x"),
+        content_type: content_type.into(),
+        size: 1,
+    };
+    assert_eq!(etag(&row("text/plain")), etag(&row("text/plain")));
+    assert_ne!(etag(&row("text/plain")), etag(&row("text/html")));
 }

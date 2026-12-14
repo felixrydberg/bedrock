@@ -8,10 +8,13 @@ fn keys_have_one_parse() {
         host_key("shop.example.com").unwrap(),
         b"host/shop.example.com"
     );
-    assert!(matches!(
-        host_key("Shop.example.com"),
-        Err(Error::Invalid(_))
-    ));
+    for noncanonical in [
+        "Shop.example.com",
+        "shop.example.com.",
+        "shop.example.com:443",
+    ] {
+        assert!(matches!(host_key(noncanonical), Err(Error::Invalid(_))));
+    }
     for bad in ["", "a/b"] {
         assert!(matches!(host_key(bad), Err(Error::Invalid(_))));
         assert!(matches!(deployment_key(bad), Err(Error::Invalid(_))));

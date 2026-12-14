@@ -156,11 +156,17 @@ pub fn active_key(worker_id: &str) -> Result<Vec<u8>, Error> {
     Ok(format!("worker/{worker_id}/active").into_bytes())
 }
 
-/// `host/{hostname}`. A hostname is lowercase, as the Gateway looks it up.
+/// `host/{hostname}`. A hostname is canonical, as the Gateway looks it up: lowercase, without a port or a trailing dot.
 pub fn host_key(hostname: &str) -> Result<Vec<u8>, Error> {
     id("host", hostname)?;
-    if hostname.bytes().any(|b| b.is_ascii_uppercase()) {
-        return Err(Error::Invalid("hostname is not lowercase".into()));
+    if hostname
+        .bytes()
+        .any(|b| b.is_ascii_uppercase() || b == b':')
+        || hostname.ends_with('.')
+    {
+        return Err(Error::Invalid(
+            "hostname is not lowercase, or has a port or a trailing dot".into(),
+        ));
     }
     Ok(format!("host/{hostname}").into_bytes())
 }
