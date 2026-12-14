@@ -659,21 +659,7 @@ impl Cluster {
         );
     }
 
-    /// Compute hosts get SIGTERM first, so they stop their workerd children, which a SIGKILL would orphan.
     fn stop(&self) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        for node in self.of(Kind::Compute) {
-            if let Some(child) = node.child.lock().unwrap().as_ref() {
-                let _ = Command::new("kill")
-                    .args(["-TERM", &child.id().to_string()])
-                    .status();
-            }
-        }
-        for node in self.of(Kind::Compute) {
-            while Instant::now() < deadline && self.exited(node).is_none() && node.running() {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
         for node in &self.nodes {
             self.kill(node);
         }
