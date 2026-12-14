@@ -158,7 +158,13 @@ impl Deployments {
                 .or(request.uri().host())
                 .unwrap_or_default(),
         );
-        let path = request.uri().path().to_owned();
+        // Decoded once, for routes and rows alike, so an encoded alias of a route reaches the Worker too.
+        let Some(path) = decode_path(request.uri().path()) else {
+            return Ok((
+                "rejected",
+                plain(StatusCode::BAD_REQUEST, "path is not UTF-8"),
+            ));
+        };
         let readable = matches!(request.method().as_str(), "GET" | "HEAD");
         let if_none_match = request
             .headers()
@@ -196,13 +202,10 @@ impl Deployments {
                 plain(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
             ));
         }
-        let Some(asset) = asset_path(&path) else {
-            return Ok((
-                "rejected",
-                plain(StatusCode::BAD_REQUEST, "path is not UTF-8"),
-            ));
-        };
-        if let Some(row) = self.row(&id, &asset, record.cdn_revision).await? {
+        if let Some(row) = self
+            .row(&id, &asset_path(&path), record.cdn_revision)
+            .await?
+        {
             return self.asset(&row, if_none_match.as_deref()).await;
         }
         match Missing::try_from(record.missing) {
@@ -254,12 +257,7 @@ impl Deployments {
 
     async fn asset(&self, row: &PathRow, if_none_match: Option<&str>) -> Result<Answer, Status> {
         let etag = etag(row);
-        // Weak comparison (RFC 9110 §13.1.2): a `W/` prefix is ignored.
-        let matched = if_none_match.is_some_and(|v| {
-            v.split(',')
-                .map(str::trim)
-                .any(|t| t == "*" || t.strip_prefix("W/").unwrap_or(t) == etag)
-        });
+        let matched = if_none_match.is_some_and(|v| none_match(v, &etag));
         let headers = |status: StatusCode, body: Body| {
             let mut response = Response::new(body);
             *response.status_mut() = status;
@@ -350,14 +348,22 @@ impl Deployments {
         let hash = bedrock_lib::placement::hash_of(COMPUTE, "workers", worker.as_bytes());
         let dispatch = crate::actors::Dispatch::default();
         let mut last = Status::failed_precondition("no healthy compute host in this cell");
-        // After every host failed a request, the next one fetches a newer table: a host may have joined.
-        let mut stale = Some(self.stale.swap(0, Ordering::Relaxed)).filter(|r| *r != 0);
+        // After every host failed a request, the next one fetches a newer table: a host may have joined. A hint is kept
+        // until a fetch succeeds; the newest of concurrent hints wins.
+        let hint = self.stale.swap(0, Ordering::Relaxed);
+        let mut stale = Some(hint).filter(|r| *r != 0);
         // ponytail: one rendezvous host per Worker per cell takes all its traffic; spread hot Workers over the next
         // hosts once one host's load shows.
         // A cached table may lack a host that joined: only an empty one is fetched again, so a bundle that fails to
         // start costs one launch per host, not two.
         'tables: for _ in 0..2 {
-            let table = self.client.routes(COMPUTE, stale).await?;
+            let table = match self.client.routes(COMPUTE, stale).await {
+                Ok(table) => table,
+                Err(status) => {
+                    self.stale.fetch_max(hint, Ordering::Relaxed);
+                    return Err(status);
+                }
+            };
             stale = Some(table.revision);
             let hosts: Vec<_> = bedrock_lib::relays::sources::readers(
                 table.members.values(),
@@ -398,7 +404,7 @@ impl Deployments {
             }
         }
         if let Some(revision) = stale {
-            self.stale.store(revision, Ordering::Relaxed);
+            self.stale.fetch_max(revision, Ordering::Relaxed);
         }
         let status = dispatch.finish::<()>(Err(last)).unwrap_err();
         tracing::warn!(%status, "worker request failed");
@@ -472,16 +478,45 @@ pub fn route_matches(pattern: &str, path: &str) -> bool {
     }
 }
 
-/// The path row a request path is served from: the path percent-decoded once, without its leading `/`, and a
-/// directory's `index.html`. An escape that is not one stays as written; `None` when the decoded path is not UTF-8.
-pub fn asset_path(path: &str) -> Option<String> {
-    let path = path.strip_prefix('/').unwrap_or(path);
-    let path = percent_encoding::percent_decode_str(path)
+/// A request path percent-decoded once; an escape that is not one stays as written. `None` when it is not UTF-8.
+pub fn decode_path(path: &str) -> Option<String> {
+    percent_encoding::percent_decode_str(path)
         .decode_utf8()
-        .ok()?;
-    Some(if path.is_empty() || path.ends_with('/') {
+        .ok()
+        .map(Into::into)
+}
+
+/// The path row a decoded request path is served from: without its leading `/`, and a directory's `index.html`.
+pub fn asset_path(path: &str) -> String {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    if path.is_empty() || path.ends_with('/') {
         format!("{path}index.html")
     } else {
-        path.into_owned()
-    })
+        path.to_owned()
+    }
+}
+
+/// Whether an `If-None-Match` value matches `etag`: `*`, or a listed entity tag by weak comparison (RFC 9110
+/// §13.1.2), where a `W/` prefix is ignored. Quoted tags may hold commas; a malformed list matches nothing further.
+pub fn none_match(value: &str, etag: &str) -> bool {
+    let mut rest = value.trim_start();
+    if rest == "*" {
+        return true;
+    }
+    while !rest.is_empty() {
+        let tag = rest.strip_prefix("W/").unwrap_or(rest);
+        let Some(end) = tag
+            .strip_prefix('"')
+            .and_then(|t| t.find('"'))
+            .map(|i| i + 2)
+        else {
+            return false;
+        };
+        if &tag[..end] == etag {
+            return true;
+        }
+        rest = tag[end..].trim_start();
+        rest = rest.strip_prefix(',').unwrap_or(rest).trim_start();
+    }
+    false
 }
