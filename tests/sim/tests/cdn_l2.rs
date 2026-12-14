@@ -341,6 +341,14 @@ impl bedrock_cdn::artifact_transfer::pb::artifact_transfer_server::ArtifactTrans
     ) -> Result<tonic::Response<bedrock_cdn::artifact_transfer::pb::Hashes>, tonic::Status> {
         Err(tonic::Status::unimplemented("held"))
     }
+
+    async fn manifest(
+        &self,
+        _: tonic::Request<bedrock_cdn::artifact_transfer::pb::ManifestRequest>,
+    ) -> Result<tonic::Response<bedrock_cdn::artifact_transfer::pb::ManifestReply>, tonic::Status>
+    {
+        Err(tonic::Status::unimplemented("manifest"))
+    }
 }
 
 /// The second owner prewarms from S3 when the first is down or hangs, within B-31's per-call timeout.

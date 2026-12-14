@@ -83,7 +83,7 @@ pub type Body = Pin<Box<dyn Stream<Item = StorageResult<Bytes>> + Send>>;
 
 /// The SHA-256 of each [`CHUNK`] of an artifact, stored in S3 beside it (#96 / B-49), so a range can be checked without
 /// the whole artifact. S3's checksum metadata guards the manifest itself; a whole read still checks the artifact's own
-/// SHA-256.
+/// SHA-256. When S3 cannot be read, a holder's copy is used, which only that holder vouches for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub sha256: Hash,

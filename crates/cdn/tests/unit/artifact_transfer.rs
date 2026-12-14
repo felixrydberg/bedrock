@@ -142,6 +142,13 @@ impl ArtifactTransfer for Counting {
     async fn held(&self, _: Request<pb::Hashes>) -> Result<Response<pb::Hashes>, Status> {
         Err(Status::unimplemented("held"))
     }
+
+    async fn manifest(
+        &self,
+        _: Request<pb::ManifestRequest>,
+    ) -> Result<Response<pb::ManifestReply>, Status> {
+        Err(Status::unimplemented("manifest"))
+    }
 }
 
 /// #79 acceptance: 100 concurrent requests for one missing hash, from peers and local prewarming, cause one S3 fetch,
@@ -296,6 +303,13 @@ impl ArtifactTransfer for Truncating {
 
     async fn held(&self, _: Request<pb::Hashes>) -> Result<Response<pb::Hashes>, Status> {
         Err(Status::unimplemented("held"))
+    }
+
+    async fn manifest(
+        &self,
+        _: Request<pb::ManifestRequest>,
+    ) -> Result<Response<pb::ManifestReply>, Status> {
+        Err(Status::unimplemented("manifest"))
     }
 }
 
@@ -665,6 +679,13 @@ impl ArtifactTransfer for Flipping {
     async fn held(&self, _: Request<pb::Hashes>) -> Result<Response<pb::Hashes>, Status> {
         Err(Status::unimplemented("held"))
     }
+
+    async fn manifest(
+        &self,
+        _: Request<pb::ManifestRequest>,
+    ) -> Result<Response<pb::ManifestReply>, Status> {
+        Err(Status::unimplemented("manifest"))
+    }
 }
 
 /// `length` bytes of the artifact from `offset` through `retrieval` (both `0` for the whole), checking that no message
@@ -882,4 +903,140 @@ async fn a_dropped_stream_stops_reading_s3() {
     sleep(Duration::from_millis(200)).await;
     assert_eq!(origin.ranged.load(Ordering::SeqCst), read, "S3 reads go on");
     assert!(read <= BUDGET, "{read} bytes read for one chunk");
+}
+
+/// An S3 that cannot be read.
+struct Down;
+
+#[async_trait]
+impl Origin for Down {
+    async fn put(&self, _: &Hash, _: Bytes) -> StorageResult<()> {
+        unreachable!()
+    }
+    async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>> {
+        let context = bedrock_lib::cdn::error_context("origin", hash, "S3 down");
+        Err(StorageError::Unavailable(context))
+    }
+    async fn manifest(&self, hash: &Hash) -> StorageResult<Option<Manifest>> {
+        self.get(hash).await.map(|_| None)
+    }
+}
+
+/// #96: with S3 down, a large artifact's manifest comes from its holder, so a range is served and a repair fills it
+/// from the holder alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_s3_down_a_holders_manifest_serves_ranges_and_repairs() {
+    let artifact = artifact((BUDGET + 2 * CHUNK + 1) as usize);
+    let hash = Hash::of(&artifact);
+    let holder = node(Ranged::new(&[&artifact], true));
+    let manifest = holder.transfer.artifacts.manifest(&hash, false);
+    let manifest = manifest.await.unwrap().unwrap();
+    holder
+        .transfer
+        .fill_chunked("cell-a/warm", manifest, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    let addr = serve(holder.transfer.clone()).await;
+
+    let reader = node(Arc::new(Down));
+    let retrieval = retrieval(&reader, &[("h1", &addr)]);
+    let got = retrieve(&retrieval, &hash, 5 * CHUNK, CHUNK + 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        artifact.slice((5 * CHUNK) as usize..(6 * CHUNK + 3) as usize)
+    );
+
+    let holders = [peer(&addr)];
+    let manifest = reader
+        .transfer
+        .manifest(&hash, &holders)
+        .await
+        .unwrap()
+        .unwrap();
+    let filled = reader
+        .transfer
+        .fill_chunked("cell-a/warm", manifest, &holders);
+    assert_eq!(filled.await.unwrap(), Some(()));
+    let held = reader
+        .transfer
+        .artifacts
+        .held_verified([&hash])
+        .await
+        .unwrap();
+    assert!(held.contains(&hash));
+
+    // With no holder to ask, S3's outage stands.
+    let other = Hash::of(b"other");
+    let got = reader.transfer.manifest(&other, &holders).await;
+    assert!(matches!(got, Err(StorageError::Unavailable(_))), "{got:?}");
+}
+
+/// A holder whose manifest and bytes are forged under a real artifact's name: they agree chunk by chunk, but the fill
+/// fails the whole SHA-256, caches nothing, and its manifest is not passed on as this node's own.
+struct Forging(Hash, Bytes);
+
+#[tonic::async_trait]
+impl ArtifactTransfer for Forging {
+    type FetchStream = Chunks;
+
+    async fn fetch(&self, request: Request<pb::FetchRequest>) -> Result<Response<Chunks>, Status> {
+        let ask = request.get_ref();
+        let span = span(ask.offset, ask.length, self.1.len() as u64)?;
+        let chunks: Vec<_> = (span.start..span.end)
+            .step_by(CHUNK as usize)
+            .map(|at| {
+                let end = span.end.min(at + CHUNK);
+                let data = self.1.slice(at as usize..end as usize);
+                Ok(pb::Chunk { data, offset: at })
+            })
+            .collect();
+        Ok(Response::new(Box::pin(tokio_stream::iter(chunks))))
+    }
+
+    async fn held(&self, _: Request<pb::Hashes>) -> Result<Response<pb::Hashes>, Status> {
+        Err(Status::unimplemented("held"))
+    }
+
+    async fn manifest(
+        &self,
+        _: Request<pb::ManifestRequest>,
+    ) -> Result<Response<pb::ManifestReply>, Status> {
+        let manifest = Manifest {
+            sha256: self.0,
+            ..Manifest::of(&self.1)
+        };
+        Ok(Response::new(pb::ManifestReply {
+            manifest: manifest.encode().into(),
+        }))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_holder_manifest_fills_nothing_and_is_not_remembered() {
+    let real = artifact((BUDGET + CHUNK) as usize);
+    let hash = Hash::of(&real);
+    let forged = Bytes::from(vec![9u8; real.len()]);
+    let addr = serve(Arc::new(Forging(hash, forged))).await;
+    let reader = node(Arc::new(Down));
+    let holders = [peer(&addr)];
+    let manifest = reader
+        .transfer
+        .manifest(&hash, &holders)
+        .await
+        .unwrap()
+        .unwrap();
+    let filled = reader
+        .transfer
+        .fill_chunked("cell-a/warm", manifest, &holders)
+        .await;
+    assert!(
+        matches!(filled, Err(StorageError::Corruption(_))),
+        "{filled:?}"
+    );
+    assert!(reader.cache.size(&hash).await.unwrap().is_none());
+    let artifacts = &reader.transfer.artifacts;
+    assert!(artifacts.manifest(&hash, true).await.unwrap().is_none());
 }

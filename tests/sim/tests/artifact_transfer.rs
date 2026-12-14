@@ -212,6 +212,13 @@ impl bedrock_cdn::artifact_transfer::pb::artifact_transfer_server::ArtifactTrans
     ) -> Result<Response<bedrock_cdn::artifact_transfer::pb::Hashes>, Status> {
         Err(Status::unimplemented("held"))
     }
+
+    async fn manifest(
+        &self,
+        _: Request<bedrock_cdn::artifact_transfer::pb::ManifestRequest>,
+    ) -> Result<Response<bedrock_cdn::artifact_transfer::pb::ManifestReply>, Status> {
+        Err(Status::unimplemented("manifest"))
+    }
 }
 
 /// A trickling peer is abandoned at the transfer deadline, and the artifact comes from S3.

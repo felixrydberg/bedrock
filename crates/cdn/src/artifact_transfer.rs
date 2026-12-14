@@ -273,6 +273,61 @@ impl Transfer {
         hashes_of(&reply.into_inner())
     }
 
+    /// The artifact's manifest (#96 / B-49) from this node or S3, or when S3 fails, from the first of `holders` that has
+    /// one: the S3 error stands if none has. A holder's manifest is checked only for naming the artifact, so it is not
+    /// remembered: a fill still checks the whole SHA-256, but a range read with it trusts that holder.
+    pub async fn manifest(
+        &self,
+        hash: &Hash,
+        holders: &[Member],
+    ) -> StorageResult<Option<Arc<Manifest>>> {
+        let error = match self.artifacts.manifest(hash, false).await {
+            Err(error) => error,
+            got => return got,
+        };
+        for holder in holders {
+            match self.manifest_of(holder, hash).await {
+                Ok(Some(manifest)) => return Ok(Some(Arc::new(manifest))),
+                Ok(None) => {}
+                Err(status) => {
+                    tracing::warn!(%hash, holder = %holder.node_id, %status, "manifest unavailable")
+                }
+            }
+        }
+        Err(error)
+    }
+
+    /// `peer`'s manifest of the artifact, or `None` when it has none or predates the call.
+    async fn manifest_of(&self, peer: &Member, hash: &Hash) -> Result<Option<Manifest>, Status> {
+        let channel = self
+            .peers
+            .pinned(&peer.address, Class::Control, identity(peer))
+            .map_err(|e| Status::unavailable(e.to_string()))?;
+        let request = pb::ManifestRequest {
+            hash: Bytes::copy_from_slice(&hash.0),
+        };
+        let mut client = ArtifactTransferClient::new(channel);
+        let call = client.manifest(request);
+        match self
+            .peers
+            .call(&peer.address, Class::Control, TIMEOUT, call)
+            .await
+        {
+            Ok(reply) => Manifest::decode(hash, &reply.into_inner().manifest)
+                .map(Some)
+                .map_err(|e| Status::data_loss(e.to_string())),
+            Err(status)
+                if matches!(
+                    status.code(),
+                    tonic::Code::NotFound | tonic::Code::Unimplemented
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(status) => Err(status),
+        }
+    }
+
     /// The artifact streamed from `peer` and verified, or `None` when the peer could not find it. An artifact over the
     /// budget is `FAILED_PRECONDITION`, from the peer or once more than the budget arrived.
     async fn fetch_peer(
@@ -693,6 +748,30 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
             hashes: held.iter().map(|h| Bytes::copy_from_slice(&h.0)).collect(),
         }))
     }
+
+    async fn manifest(
+        &self,
+        request: Request<pb::ManifestRequest>,
+    ) -> Result<Response<pb::ManifestReply>, Status> {
+        if let Some(caller) = Caller::of(&request) {
+            caller.require(&["cdn"], None)?;
+        }
+        let hash = <[u8; 32]>::try_from(&request.get_ref().hash[..])
+            .map(Hash)
+            .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))?;
+        // Only what this node knows: asking S3 or peers here could loop between holders.
+        match self
+            .artifacts
+            .manifest(&hash, true)
+            .await
+            .map_err(status_of)?
+        {
+            Some(manifest) => Ok(Response::new(pb::ManifestReply {
+                manifest: manifest.encode().into(),
+            })),
+            None => Err(Status::not_found(format!("no manifest of {hash}"))),
+        }
+    }
 }
 
 /// The artifact, or the range `offset` and `length` ask for, streamed in messages, or the status of a failed lookup.
@@ -840,7 +919,14 @@ impl pb::retrieval_server::Retrieval for Retrieval {
                 got => return answer(&hash, got, offset, length, &self.metrics, "to_caller"),
             }
         }
-        let manifest = match artifacts.manifest(&hash, false).await {
+        // Without a placement view no holder is asked; the cache and S3 still are.
+        let holders = self.holders.members(&hash).unwrap_or_else(|error| {
+            tracing::warn!(%hash, %error, "artifact holders unknown");
+            Vec::new()
+        });
+        let me = &self.holders.placed.me;
+        let holders: Vec<_> = holders.into_iter().filter(|h| &h.node_id != me).collect();
+        let manifest = match self.transfer.manifest(&hash, &holders).await {
             Ok(Some(manifest)) if !whole || manifest.size > BUDGET => manifest,
             // Stored before manifests, or within the budget and not readable whole.
             Ok(_) => {
@@ -854,18 +940,7 @@ impl pb::retrieval_server::Retrieval for Retrieval {
         };
         let span = span(offset, length, manifest.size)?;
         let mut sources = vec![Source::Cache];
-        // Without a placement view no holder is asked; the cache and S3 still are.
-        let holders = self.holders.members(&hash).unwrap_or_else(|error| {
-            tracing::warn!(%hash, %error, "artifact holders unknown");
-            Vec::new()
-        });
-        let me = &self.holders.placed.me;
-        sources.extend(
-            holders
-                .into_iter()
-                .filter(|h| &h.node_id != me)
-                .map(|h| Source::Holder(Box::new(h))),
-        );
+        sources.extend(holders.into_iter().map(|h| Source::Holder(Box::new(h))));
         sources.push(Source::S3);
         let chunks = manifest.covering(&span);
         let base = chunks.start * CHUNK;

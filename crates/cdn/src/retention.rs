@@ -404,7 +404,8 @@ impl Prewarm {
         whole: Option<StorageError>,
         answered: bool,
     ) -> Result<(), Error> {
-        let manifest = match (self.artifacts.manifest(sha256, false).await, whole) {
+        let manifest = self.transfer.manifest(sha256, &sources.holders).await;
+        let manifest = match (manifest, whole) {
             (Ok(Some(manifest)), _) if manifest.size > BUDGET => manifest,
             (_, Some(error)) | (Err(error), None) => return Err(failed(error)),
             (Ok(_), None) => return Err(Error::Failed(format!("{sha256} has no manifest"))),
