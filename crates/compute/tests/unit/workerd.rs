@@ -61,6 +61,23 @@ export class Init {
     return new Response(`${this.ready} ${this.nested}`);
   }
 }
+
+// Three levels: the second, not awaited, starts the third after the first has ended.
+export class Deep {
+  constructor(state) {
+    state.blockConcurrencyWhile(async () => {
+      state.blockConcurrencyWhile(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        await state.blockConcurrencyWhile(async () => {
+          this.deep = true;
+        });
+      });
+    });
+  }
+  async fetch() {
+    return new Response(String(this.deep));
+  }
+}
 "#;
 
 /// The host as an in-memory database; a stub fetch answers with its own request.
@@ -295,6 +312,19 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         .await
         .unwrap();
     assert_eq!(text(&reply), "true true");
+    let deep = Target::Object {
+        class: "Deep".into(),
+        id: id.to_string(),
+        instance: 0,
+    };
+    let reply = tokio::time::timeout(
+        Duration::from_secs(10),
+        loaded.call(&deep, request("GET", "https://do/", ""), channel.clone()),
+    )
+    .await
+    .expect("a nested blockConcurrencyWhile deadlocked")
+    .unwrap();
+    assert_eq!(text(&reply), "true");
 
     // A new wake starts from storage alone: the released instance's memory is gone.
     loaded.release(&object(0)).await;

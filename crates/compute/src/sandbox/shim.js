@@ -48,7 +48,7 @@ async function dispatch(meta, request, settings, call) {
   if (!o) {
     const Class = user[object.class];
     if (typeof Class !== "function") throw new Error(`the bundle exports no class ${object.class}`);
-    o = { call, ready: Promise.resolve() };
+    o = { call, ready: Promise.resolve(), blocking: 0 };
     const instance = new Class(state(o, object.id), makeEnv(settings, () => o.call));
     o.instance = instance;
     objects.set(key, o);
@@ -258,21 +258,23 @@ function state(o, id) {
     id: new Id(id),
     storage,
     blockConcurrencyWhile(fn) {
-      // A call from inside another's callback runs at once, as waiting for its outer callback would never end; events
+      // `blocking` counts callbacks still running. A call made while any runs comes from inside one, at any depth and
+      // even after its outer callback ended: it runs at once, as waiting for its ancestors would never end. Events
       // still wait for it.
-      if (o.blocking) {
-        const nested = Promise.resolve().then(fn);
-        o.ready = o.ready.then(() => nested);
-        return nested;
-      }
-      const done = o.ready.then(async () => {
-        o.blocking = true;
+      const run = async () => {
+        o.blocking++;
         try {
           return await fn();
         } finally {
-          o.blocking = false;
+          o.blocking--;
         }
-      });
+      };
+      if (o.blocking > 0) {
+        const nested = Promise.resolve().then(run);
+        o.ready = o.ready.then(() => nested);
+        return nested;
+      }
+      const done = o.ready.then(run);
       o.ready = done;
       return done;
     },
