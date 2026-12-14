@@ -405,8 +405,15 @@ impl Artifacts {
                     )),
                     false,
                 ),
-                // Grown past the budget since its size was read: not damage.
-                Err(error @ StorageError::Unsupported(_)) => return Err(error),
+                // Listed within the budget, so larger contents are damage.
+                Err(StorageError::Unsupported(_)) => (
+                    StorageError::Corruption(error_context(
+                        "cache",
+                        hash,
+                        "cached artifact is larger than listed",
+                    )),
+                    false,
+                ),
                 Err(error) => (error, true),
             },
             Err(error) => (error, true),

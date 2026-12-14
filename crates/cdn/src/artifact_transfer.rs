@@ -469,6 +469,8 @@ impl Feed {
                     }
                 }
                 // One permit for the whole stage, so a long artifact queues once.
+                // ponytail: unlike whole reads, concurrent feeds of one artifact read S3 apart, costing one read per
+                // reader of a cold large artifact until its holders have it; coalesce windows if S3 cost shows.
                 Source::S3 => match self.s3.acquire(&lane).await {
                     Err(error) => {
                         let _ = tx.send(Err(error)).await;

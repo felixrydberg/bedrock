@@ -812,3 +812,27 @@ async fn a_dropped_filesystem_put_leaves_no_file_and_manifests_survive_restarts(
         Some(Manifest::of(&artifact))
     );
 }
+
+/// A failed refill keeps the manifest of the copy that survives it.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // the test obstructs writes through the adapter's permissions
+async fn a_failed_filesystem_refill_keeps_the_manifest() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Filesystem::open(dir.path(), 64).unwrap();
+    let artifact: Bytes = (0..BUDGET + 1).map(|i| (i % 251) as u8).collect();
+    let hash = Hash::of(&artifact);
+    cache.put(&hash, body(artifact.clone())).await.unwrap();
+    let tmp = dir.path().join("tmp");
+    let permissions = std::fs::metadata(&tmp).unwrap().permissions();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refill = cache.put(&hash, body(artifact.clone())).await;
+    std::fs::set_permissions(&tmp, permissions).unwrap();
+    assert!(refill.is_err());
+    assert_eq!(
+        cache.manifest(&hash).await.unwrap(),
+        Some(Manifest::of(&artifact))
+    );
+}

@@ -53,6 +53,10 @@ impl Held {
     /// the budget.
     fn insert_built(&mut self, hash: Hash, manifest: Manifest) {
         self.insert(hash, manifest.size);
+        self.insert_built_manifest(hash, manifest);
+    }
+
+    fn insert_built_manifest(&mut self, hash: Hash, manifest: Manifest) {
         if manifest.sha256 == hash && manifest.size > BUDGET {
             self.manifests.insert(hash, manifest);
         }
@@ -200,11 +204,18 @@ impl Filesystem {
     }
 
     /// Lists the artifact as its file is after a failed put: a failed replacement can leave the old file, a failed
-    /// directory sync the new one.
-    fn relist(&self, held: &mut Held, hash: &Hash) -> StorageResult<()> {
+    /// directory sync the new one, `built` its manifest. Either is the artifact's bytes, so a manifest of its size, old
+    /// or built, is kept.
+    fn relist(&self, held: &mut Held, hash: &Hash, built: Option<Manifest>) -> StorageResult<()> {
+        let manifest = built.or_else(|| held.manifests.get(hash).cloned());
         held.remove(hash);
         match fs::metadata(self.files.join(hash.to_string())) {
-            Ok(metadata) => held.insert(*hash, metadata.len()),
+            Ok(metadata) => {
+                held.insert(*hash, metadata.len());
+                if let Some(manifest) = manifest.filter(|m| m.size == metadata.len()) {
+                    held.insert_built_manifest(*hash, manifest);
+                }
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(failed(Some(hash), e)),
         }
@@ -251,7 +262,7 @@ impl CacheStorage for Filesystem {
             Ok(Some(manifest)) => manifest,
             Ok(None) => return Ok(()),
             Err(e) => {
-                self.relist(&mut self.held.lock().unwrap(), hash)?;
+                self.relist(&mut self.held.lock().unwrap(), hash, None)?;
                 return Err(e);
             }
         };
@@ -261,7 +272,7 @@ impl CacheStorage for Filesystem {
         held.remove(hash);
         self.evict(&mut held, manifest.size)?;
         if let Err(e) = self.commit(hash, &tmp.0) {
-            self.relist(&mut held, hash)?;
+            self.relist(&mut held, hash, Some(manifest))?;
             return Err(failed(Some(hash), e));
         }
         held.insert_built(*hash, manifest);

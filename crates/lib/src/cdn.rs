@@ -826,6 +826,13 @@ async fn retrieve(
                     )));
                 }
                 body.extend_from_slice(&chunk.data);
+                // A range longer than asked is that node's fault; a whole artifact over the budget is every node's.
+                if !range.is_empty() && body.len() as u64 > range.end - range.start {
+                    return Err(Status::data_loss(format!(
+                        "more than the {} bytes asked for",
+                        range.end - range.start
+                    )));
+                }
                 if body.len() as u64 > BUDGET {
                     return Err(Status::failed_precondition(format!(
                         "artifact {sha256} is over the budget; read it in ranges"

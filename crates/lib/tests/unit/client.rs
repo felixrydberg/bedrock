@@ -619,10 +619,18 @@ impl crate::cdn::pb::retrieval_server::Retrieval for Retriever {
             .0
             .clone()
             .ok_or_else(|| Status::not_found("no artifact"))?;
-        // Ranges ignored, as by a node from before #96 / B-49.
-        let half = bytes.len() / 2;
-        let chunks = [(bytes.slice(..half), 0), (bytes.slice(half..), half as u64)]
-            .map(|(data, offset)| Ok(crate::cdn::pb::Chunk { data, offset }));
+        // Ranges ignored, as by a node from before #96 / B-49; in two messages, or 1 MiB ones, under gRPC's limit.
+        let size = (bytes.len() / 2).clamp(1, 1 << 20);
+        let chunks: Vec<_> = (0..bytes.len())
+            .step_by(size)
+            .map(|at| {
+                let data = bytes.slice(at..bytes.len().min(at + size));
+                Ok(crate::cdn::pb::Chunk {
+                    data,
+                    offset: at as u64,
+                })
+            })
+            .collect();
         Ok(Response::new(Box::pin(tokio_stream::iter(chunks))))
     }
 }
@@ -651,7 +659,7 @@ async fn get_artifact_falls_through_holders_to_any_cdn_node_and_verifies() {
         node_id: "n3".into(),
         service: "cdn".into(),
         cell: "c1".into(),
-        address: good,
+        address: good.clone(),
         datasets: vec!["cdn".into()],
         ..Default::default()
     };
@@ -668,6 +676,14 @@ async fn get_artifact_falls_through_holders_to_any_cdn_node_and_verifies() {
     assert_eq!(range.unwrap_err().code(), tonic::Code::DataLoss);
     let range = crate::cdn::get_artifact_range(&client, &sha256, 0..crate::cdn::BUDGET + 1).await;
     assert_eq!(range.unwrap_err().code(), tonic::Code::InvalidArgument);
+    // Nor is a whole artifact over the budget, sent for a range from the start: that node failed, not the read, so the
+    // other nodes are asked rather than the read refused as too large.
+    let large = vec![1u8; crate::cdn::BUDGET as usize + 1];
+    let large_node = retriever(Some(&large)).await;
+    *relay.table.lock().unwrap() = table_of("cdn", "c1", 3, &[(0, &[("h1", &large_node)])]);
+    let client = self::client(&relay).await;
+    let range = crate::cdn::get_artifact_range(&client, &sha256, 0..3).await;
+    assert_eq!(range.unwrap_err().code(), tonic::Code::DataLoss);
 
     let absent = retriever(None).await;
     *relay.table.lock().unwrap() = table_of("cdn", "c1", 2, &[(0, &[("h1", &absent)])]);
