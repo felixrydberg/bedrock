@@ -497,12 +497,13 @@ pub fn asset_path(path: &str) -> String {
 }
 
 /// Whether an `If-None-Match` value matches `etag`: `*`, or a listed entity tag by weak comparison (RFC 9110
-/// §13.1.2), where a `W/` prefix is ignored. Quoted tags may hold commas; a malformed list matches nothing further.
+/// §13.1.2), where a `W/` prefix is ignored. Quoted tags may hold commas; empty list elements are skipped (RFC 9110
+/// §5.6.1), and a malformed list matches nothing further.
 pub fn none_match(value: &str, etag: &str) -> bool {
-    let mut rest = value.trim_start();
-    if rest == "*" {
+    if value.trim() == "*" {
         return true;
     }
+    let mut rest = skip_separators(value);
     while !rest.is_empty() {
         let tag = rest.strip_prefix("W/").unwrap_or(rest);
         let Some(end) = tag
@@ -515,8 +516,12 @@ pub fn none_match(value: &str, etag: &str) -> bool {
         if &tag[..end] == etag {
             return true;
         }
-        rest = tag[end..].trim_start();
-        rest = rest.strip_prefix(',').unwrap_or(rest).trim_start();
+        rest = skip_separators(&tag[end..]);
     }
     false
+}
+
+/// `s` without its leading commas and whitespace: empty list elements.
+fn skip_separators(s: &str) -> &str {
+    s.trim_start_matches(|c: char| c == ',' || c.is_ascii_whitespace())
 }
