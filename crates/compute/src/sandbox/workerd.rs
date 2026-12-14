@@ -104,15 +104,16 @@ impl Sandbox for Workerd {
         let listener = UnixListener::bind(dir.join("host.sock")).map_err(io("host socket"))?;
         process.server = Some(tokio::spawn(serve(listener, process.calls.clone())));
         let log = std::fs::File::create(dir.join("log")).map_err(io("log"))?;
-        let child = Command::new(&self.config.binary)
+        let mut command = Command::new(&self.config.binary);
+        command
             .arg("serve")
             .arg(dir.join("config.capnp"))
             .arg("--experimental")
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(io("log"))?)
-            .stderr(log)
-            .spawn()
-            .map_err(io("spawn"))?;
+            .stderr(log);
+        die_with_host(&mut command);
+        let child = command.spawn().map_err(io("spawn"))?;
         *process.lock() = Some(child);
         let deadline = bedrock_lib::monotonic_now() + START;
         while UnixStream::connect(process.dir.join("worker.sock"))
@@ -128,6 +129,32 @@ impl Sandbox for Workerd {
         Ok(Arc::new(process))
     }
 }
+
+/// The child is killed when the host dies, even by SIGKILL, which runs no `Drop`. Linux ties this to the thread that
+/// spawns the child: a launch on a thread that exits first loses its process, which the next call finds dead and
+/// launches again.
+#[cfg(target_os = "linux")]
+fn die_with_host(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    let host = std::process::id();
+    // SAFETY: between fork and exec the closure makes only async-signal-safe calls and does not allocate.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The host may have died before the prctl took effect.
+            if libc::getppid() as u32 != host {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
+
+// ponytail: other unix hosts (macOS development) keep orphans after a SIGKILL.
+#[cfg(not(target_os = "linux"))]
+fn die_with_host(_: &mut Command) {}
 
 /// The workerd config: the shim as the main module, the bundle beside it, and the host as the `HOST` service.
 fn config(dir: &Path, date: &str) -> String {
