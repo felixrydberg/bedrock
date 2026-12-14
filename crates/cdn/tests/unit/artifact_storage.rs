@@ -9,6 +9,8 @@ use bedrock_lib::storage::StorageError;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 
+use tokio_stream::wrappers::ReceiverStream;
+
 use super::*;
 
 /// A cache that flips a byte of every artifact it returns while `damaged` is set, and counts reads.
@@ -622,6 +624,19 @@ async fn foyer_drops_an_artifact_over_the_budget() {
     cache.put(&hash, body(big)).await.unwrap();
     assert!(cache.get(&hash).await.unwrap().is_none());
     assert!(cache.inventory().unwrap().is_empty());
+
+    // So a chunked fill for it is refused before anything is fetched, rather than fetched and dropped.
+    let admin = Admin::new();
+    let artifacts = Artifacts::new(
+        Arc::new(Memory::default()),
+        Arc::new(cache),
+        StorageHealth::new(&admin),
+    );
+    let refused = artifacts.fillable(&hash, BUDGET + 1);
+    assert!(
+        matches!(refused, Err(StorageError::Unsupported(_))),
+        "{refused:?}"
+    );
 }
 
 /// A record that cannot be removed stays listed so a later cleanup retries; one that cannot be read fails the open
@@ -762,4 +777,38 @@ async fn the_filesystem_cache_streams_and_reads_ranges() {
     #[allow(clippy::disallowed_methods)] // the test inspects the adapter's files
     let left = std::fs::read_dir(dir.path().join("tmp")).unwrap().count();
     assert_eq!(left, 0);
+}
+
+/// A put dropped mid-write leaves nothing in `tmp/`, and the manifest of a large artifact, built as it was written,
+/// survives a restart, so a holder checks its ranges without S3 (#96 / B-49).
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // the test lists the adapter's temporary files
+async fn a_dropped_filesystem_put_leaves_no_file_and_manifests_survive_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Filesystem::open(dir.path(), 64).unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tx.send(Ok(Bytes::from_static(b"one piece"))).await.unwrap();
+    let never = Hash::of(b"never");
+    let put = cache.put(&never, Box::pin(ReceiverStream::new(rx)));
+    let pending = tokio::time::timeout(std::time::Duration::from_millis(50), put).await;
+    assert!(pending.is_err(), "the body never ends");
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("tmp")).unwrap().count(),
+        0
+    );
+    drop(tx);
+
+    let artifact: Bytes = (0..BUDGET + CHUNK + 1).map(|i| (i % 251) as u8).collect();
+    let hash = Hash::of(&artifact);
+    cache.put(&hash, body(artifact.clone())).await.unwrap();
+    assert_eq!(
+        cache.manifest(&hash).await.unwrap(),
+        Some(Manifest::of(&artifact))
+    );
+    drop(cache);
+    let cache = Filesystem::open(dir.path(), 64).unwrap();
+    assert_eq!(
+        cache.manifest(&hash).await.unwrap(),
+        Some(Manifest::of(&artifact))
+    );
 }

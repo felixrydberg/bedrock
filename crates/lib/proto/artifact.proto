@@ -45,7 +45,12 @@ message RetrieveRequest {
   uint64 offset = 2;
   uint64 length = 3;
 }
-message Chunk { bytes data = 1; }
+// `offset` is where `data` starts in the artifact, so a caller can tell a range from what a node that ignores ranges
+// sends (#96 / B-49).
+message Chunk {
+  bytes data = 1;
+  uint64 offset = 2;
+}
 // 32-byte SHA-256s.
 message Hashes { repeated bytes hashes = 1; }
 message ReadyReply { bool ready = 1; }

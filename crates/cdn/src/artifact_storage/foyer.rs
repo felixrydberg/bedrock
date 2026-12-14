@@ -183,6 +183,10 @@ impl CacheStorage for Foyer {
             .filter(|_| self.cache.contains(&hash.0[..])))
     }
 
+    fn largest(&self) -> u64 {
+        BUDGET
+    }
+
     async fn delete(&self, hash: &Hash) -> StorageResult<()> {
         self.forget(hash, true)
     }

@@ -56,13 +56,16 @@ pub async fn collect(mut body: Body) -> StorageResult<Bytes> {
     Ok(all.into())
 }
 
-/// The SHA-256 of a body, and its bytes if `keep`.
-async fn digest(mut body: Body, keep: bool) -> StorageResult<(Hash, Bytes)> {
+/// The SHA-256 of a body, and its bytes if `keep`, which holds at most [`BUDGET`] of them.
+async fn digest(hash: &Hash, mut body: Body, keep: bool) -> StorageResult<(Hash, Bytes)> {
     let (mut hasher, mut all) = (Sha256::new(), Vec::new());
     while let Some(piece) = body.next().await {
         let piece = piece?;
         hasher.update(&piece);
         if keep {
+            if (all.len() + piece.len()) as u64 > BUDGET {
+                return Err(over_budget(hash));
+            }
             all.extend_from_slice(&piece);
         }
     }
@@ -89,6 +92,15 @@ pub trait CacheStorage: Send + Sync {
     }
     /// The artifact's size, or `Ok(None)` when it is not cached.
     async fn size(&self, hash: &Hash) -> StorageResult<Option<u64>>;
+    /// The manifest of a cached artifact over [`BUDGET`], built from bytes that matched its SHA-256 (#96 / B-49), so a
+    /// holder checks the chunks it serves without asking S3; `Ok(None)` when the cache keeps none.
+    async fn manifest(&self, _hash: &Hash) -> StorageResult<Option<Manifest>> {
+        Ok(None)
+    }
+    /// The largest artifact the cache can hold; a larger one is not fetched for it.
+    fn largest(&self) -> u64 {
+        u64::MAX
+    }
     /// Removes the artifact; removing an absent one succeeds.
     async fn delete(&self, hash: &Hash) -> StorageResult<()>;
     /// The local artifact inventory, with sizes, in hash order. It survives restarts.
@@ -191,14 +203,23 @@ impl Artifacts {
         Ok(Some(bytes))
     }
 
-    /// The artifact's manifest from the origin (#96 / B-49), or `Ok(None)` when it has none: the artifact is absent or was
-    /// stored before manifests. Remembered once read.
-    pub async fn manifest(&self, hash: &Hash) -> StorageResult<Option<Arc<Manifest>>> {
+    /// The artifact's manifest (#96 / B-49) from the cache, then the origin unless `local`; `Ok(None)` when it has none:
+    /// the artifact is absent or was stored before manifests. Remembered once read.
+    pub async fn manifest(&self, hash: &Hash, local: bool) -> StorageResult<Option<Arc<Manifest>>> {
         if let Some(manifest) = self.manifests.lock().unwrap().0.get(hash) {
             return Ok(Some(manifest.clone()));
         }
-        let Some(manifest) = self.origin.manifest(hash).await? else {
-            return Ok(None);
+        let cached = match self.healthy() {
+            true => self.cache.manifest(hash).await.ok().flatten(),
+            false => None,
+        };
+        let manifest = match cached {
+            Some(manifest) => manifest,
+            None if local => return Ok(None),
+            None => match self.origin.manifest(hash).await? {
+                Some(manifest) => manifest,
+                None => return Ok(None),
+            },
         };
         let manifest = Arc::new(manifest);
         let mut memo = self.manifests.lock().unwrap();
@@ -262,12 +283,28 @@ impl Artifacts {
         None
     }
 
+    /// Whether the cache can take an artifact of `size` bytes now; checked before any of it is fetched.
+    pub(crate) fn fillable(&self, hash: &Hash, size: u64) -> StorageResult<()> {
+        if !self.healthy() {
+            return Err(quarantined());
+        }
+        if size > self.cache.largest() {
+            return Err(StorageError::Unsupported(error_context(
+                "cache",
+                hash,
+                "larger than the cache can hold",
+            )));
+        }
+        Ok(())
+    }
+
     /// Caches the artifact streamed in `body`, whose chunks the caller verified; its whole SHA-256 is checked as it
-    /// ends, and nothing is cached unless it matches (#96 / B-49). A failure of `body` is returned; a failure of the
-    /// cache is reported, as [`Artifacts::fill`] does.
+    /// ends, and nothing is cached unless it matches (#96 / B-49). `Ok` only once the artifact is cached: unlike
+    /// [`Artifacts::fill`], whose caller has the bytes anyway, a fill that stored nothing is an error. A failure of the
+    /// cache is also reported.
     pub(crate) async fn fill_stream(&self, hash: &Hash, body: Body) -> StorageResult<()> {
         if !self.healthy() {
-            return Ok(());
+            return Err(quarantined());
         }
         let source_failed = Arc::new(AtomicBool::new(false));
         let checked = Checked {
@@ -280,8 +317,12 @@ impl Artifacts {
             Err(error) if source_failed.load(Ordering::Relaxed) => Err(error),
             Err(error) => {
                 self.health.report_contained(DATASET, LAYER, &error);
-                Ok(())
+                Err(error)
             }
+            // A cache may drop an artifact; then it is not held.
+            Ok(()) if self.cache.size(hash).await?.is_none() => Err(StorageError::Unavailable(
+                error_context("cache", hash, "the cache dropped the artifact"),
+            )),
             Ok(()) => Ok(()),
         }
     }
@@ -351,7 +392,7 @@ impl Artifacts {
         }
         let (error, failed) = match self.cache.get(hash).await {
             Ok(None) => return Ok(None),
-            Ok(Some(body)) => match digest(body, keep).await {
+            Ok(Some(body)) => match digest(hash, body, keep).await {
                 Ok((got, bytes)) if got == *hash => {
                     self.health.verified(DATASET, LAYER);
                     return Ok(Some(bytes));
@@ -364,6 +405,8 @@ impl Artifacts {
                     )),
                     false,
                 ),
+                // Grown past the budget since its size was read: not damage.
+                Err(error @ StorageError::Unsupported(_)) => return Err(error),
                 Err(error) => (error, true),
             },
             Err(error) => (error, true),

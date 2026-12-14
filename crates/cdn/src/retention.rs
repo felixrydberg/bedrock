@@ -319,7 +319,7 @@ impl Reconcile for Prewarm {
             (self.report)();
         }
         if self.artifacts.over_budget(sha256).await {
-            return self.fill_chunked(sha256, sources, None).await;
+            return self.fill_chunked(sha256, sources, None, true).await;
         }
         // Held-only asks never read S3 nor wait on another fetch, so asking holders behind this one cannot loop. They
         // share one transfer deadline, however many there are, so the rest of the repair's time is left for S3.
@@ -357,29 +357,19 @@ impl Reconcile for Prewarm {
             .filter(|peer| !timed_out && !down.contains(&&peer.node_id))
             .cloned()
             .collect();
+        let answered = down.is_empty() && !timed_out;
         match self.transfer.get(&self.lane, sha256, &ahead).await {
             Ok(Some(_)) => {
                 (self.report)();
                 Ok(())
             }
-            // Publishing uploads before it writes ref keys (B-33), so this is retried rather than trusted; meanwhile it
-            // does not hold the range back. A holder that could not answer may still have it, so then it does
-            // (user decision 2026-12-04: absent skips, outage blocks).
-            Ok(None) => {
-                if down.is_empty() && !timed_out && !sources.unresolved {
-                    self.absent
-                        .lock()
-                        .unwrap()
-                        .insert(*sha256, sources.refs.clone());
-                    (self.report)();
-                }
-                Err(Error::Failed(format!(
-                    "retained artifact {sha256} is not in S3"
-                )))
-            }
+            Ok(None) => self.missing(sha256, sources, answered),
             Err(error @ StorageError::Overloaded(_)) => Err(Error::Busy(error.to_string())),
             // Over the budget, so read whole nowhere: it moves in chunks (#96 / B-49).
-            Err(error) => self.fill_chunked(sha256, sources, Some(error)).await,
+            Err(error) => {
+                self.fill_chunked(sha256, sources, Some(error), answered)
+                    .await
+            }
         }
     }
 
@@ -389,15 +379,32 @@ impl Reconcile for Prewarm {
 }
 
 impl Prewarm {
+    /// S3 proved the artifact absent. Publishing uploads before it writes ref keys (B-33), so this is retried rather than
+    /// trusted; meanwhile it does not hold the range back, unless some holder could not answer (`answered` false or an
+    /// unresolved holder), which may still have it (user decision 2026-12-04: absent skips, outage blocks).
+    fn missing(&self, sha256: &Hash, sources: &Sources, answered: bool) -> Result<(), Error> {
+        if answered && !sources.unresolved {
+            self.absent
+                .lock()
+                .unwrap()
+                .insert(*sha256, sources.refs.clone());
+            (self.report)();
+        }
+        Err(Error::Failed(format!(
+            "retained artifact {sha256} is not in S3"
+        )))
+    }
+
     /// Fills the artifact chunk by chunk if its manifest puts it over the budget; otherwise fails with `whole`, the
-    /// error of reading it whole.
+    /// error of reading it whole. `answered` is whether every holder asked before answered.
     async fn fill_chunked(
         &self,
         sha256: &Hash,
         sources: &Sources,
         whole: Option<StorageError>,
+        answered: bool,
     ) -> Result<(), Error> {
-        let manifest = match (self.artifacts.manifest(sha256).await, whole) {
+        let manifest = match (self.artifacts.manifest(sha256, false).await, whole) {
             (Ok(Some(manifest)), _) if manifest.size > BUDGET => manifest,
             (_, Some(error)) | (Err(error), None) => return Err(failed(error)),
             (Ok(_), None) => return Err(Error::Failed(format!("{sha256} has no manifest"))),
@@ -407,10 +414,12 @@ impl Prewarm {
             .fill_chunked(&self.lane, manifest, &sources.holders)
             .await
         {
-            Ok(()) => {
+            Ok(Some(())) => {
                 (self.report)();
                 Ok(())
             }
+            // Its holders were asked again, chunk by chunk.
+            Ok(None) => self.missing(sha256, sources, answered),
             Err(error @ StorageError::Overloaded(_)) => Err(Error::Busy(error.to_string())),
             Err(error) => Err(failed(error)),
         }

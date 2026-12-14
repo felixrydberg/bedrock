@@ -619,9 +619,10 @@ impl crate::cdn::pb::retrieval_server::Retrieval for Retriever {
             .0
             .clone()
             .ok_or_else(|| Status::not_found("no artifact"))?;
+        // Ranges ignored, as by a node from before #96 / B-49.
         let half = bytes.len() / 2;
-        let chunks = [bytes.slice(..half), bytes.slice(half..)]
-            .map(|data| Ok(crate::cdn::pb::Chunk { data }));
+        let chunks = [(bytes.slice(..half), 0), (bytes.slice(half..), half as u64)]
+            .map(|(data, offset)| Ok(crate::cdn::pb::Chunk { data, offset }));
         Ok(Response::new(Box::pin(tokio_stream::iter(chunks))))
     }
 }
@@ -662,6 +663,11 @@ async fn get_artifact_falls_through_holders_to_any_cdn_node_and_verifies() {
     let client = client(&relay).await;
     let got = get_artifact(&client, &sha256).await.unwrap();
     assert_eq!(got.as_deref(), Some(artifact));
+    // Nodes that ignore ranges answer from the first byte, which is never taken for the range (#96 / B-49).
+    let range = crate::cdn::get_artifact_range(&client, &sha256, 2..5).await;
+    assert_eq!(range.unwrap_err().code(), tonic::Code::DataLoss);
+    let range = crate::cdn::get_artifact_range(&client, &sha256, 0..crate::cdn::BUDGET + 1).await;
+    assert_eq!(range.unwrap_err().code(), tonic::Code::InvalidArgument);
 
     let absent = retriever(None).await;
     *relay.table.lock().unwrap() = table_of("cdn", "c1", 2, &[(0, &[("h1", &absent)])]);

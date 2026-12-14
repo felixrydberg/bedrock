@@ -196,6 +196,7 @@ impl bedrock_cdn::artifact_transfer::pb::artifact_transfer_server::ArtifactTrans
                 sleep(Duration::from_secs(9)).await;
                 let chunk = bedrock_cdn::artifact_transfer::pb::Chunk {
                     data: Bytes::from_static(b"x"),
+                    ..Default::default()
                 };
                 if tx.send(Ok(chunk)).await.is_err() {
                     return;

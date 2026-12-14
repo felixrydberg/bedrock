@@ -4,7 +4,8 @@
 //! body leaves either the whole artifact or nothing listed; opening clears `tmp/`. Opening also scans `files/` and
 //! hashes every file, dropping any whose contents no longer match its name, so the inventory lists only verified
 //! artifacts. Artifacts past the capacity are evicted oldest-written first. Reads stream in [`CHUNK`]s and ranges read
-//! only their bytes (#96 / B-49), so no artifact is held whole.
+//! only their bytes (#96 / B-49), so no artifact is held whole. The scan and each put also build the [`Manifest`] of an
+//! artifact over [`BUDGET`] from the bytes they hash, so a range of it is checked without S3.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -14,12 +15,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use bedrock_lib::cdn::Chunker;
 use bedrock_lib::storage::{ErrorContext, StorageError, StorageResult};
 use bytes::Bytes;
-use sha2::{Digest, Sha256};
 use tokio_stream::StreamExt;
 
-use super::{Body, CHUNK, CacheStorage, Hash};
+use super::{BUDGET, Body, CHUNK, CacheStorage, Hash, Manifest};
 
 pub struct Filesystem {
     files: PathBuf,
@@ -28,11 +29,14 @@ pub struct Filesystem {
     held: Mutex<Held>,
 }
 
-/// The listed artifacts: size and write order of each, and their total size.
+/// The listed artifacts: size and write order of each, their total size, and the manifests of those over the budget.
+// ponytail: manifests stay in memory, 32 bytes per MiB cached (32 MiB for 1 TiB); write them beside the files if that
+// shows.
 #[derive(Default)]
 struct Held {
     artifacts: BTreeMap<Hash, (u64, u64)>,
     by_age: BTreeMap<u64, Hash>,
+    manifests: BTreeMap<Hash, Manifest>,
     next: u64,
     total: u64,
 }
@@ -45,11 +49,31 @@ impl Held {
         self.total += size;
     }
 
+    /// Lists an artifact whose bytes `manifest` was built from, keeping the manifest if they match `hash` and are over
+    /// the budget.
+    fn insert_built(&mut self, hash: Hash, manifest: Manifest) {
+        self.insert(hash, manifest.size);
+        if manifest.sha256 == hash && manifest.size > BUDGET {
+            self.manifests.insert(hash, manifest);
+        }
+    }
+
     fn remove(&mut self, hash: &Hash) {
         if let Some((age, size)) = self.artifacts.remove(hash) {
             self.by_age.remove(&age);
             self.total -= size;
         }
+        self.manifests.remove(hash);
+    }
+}
+
+/// A put's file under `tmp/`, removed when the put ends however it ends: once renamed into place it is already gone.
+struct Tmp(PathBuf);
+
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        // Best effort: the next open clears `tmp/` anyway.
+        let _ = remove(&self.0);
     }
 }
 
@@ -91,19 +115,20 @@ impl Filesystem {
             let path = entry.path();
             let named = entry.file_name().to_str().and_then(Hash::parse);
             // A failed read is an I/O error; only contents that do not match their name are damage.
-            let mut hasher = Sha256::new();
-            let size = std::io::copy(
+            let mut chunker = Chunker::default();
+            std::io::copy(
                 &mut File::open(&path).map_err(|e| failed(named.as_ref(), e))?,
-                &mut hasher,
+                &mut chunker,
             )
             .map_err(|e| failed(named.as_ref(), e))?;
+            let manifest = chunker.finish();
             match named {
-                Some(hash) if Hash(hasher.finalize().into()) == hash => {
+                Some(hash) if manifest.sha256 == hash => {
                     let written = entry
                         .metadata()
                         .and_then(|m| m.modified())
                         .map_err(|e| failed(Some(&hash), e))?;
-                    found.push((written, hash, size));
+                    found.push((written, hash, manifest));
                 }
                 _ => {
                     tracing::warn!(?path, "dropping a cached artifact that fails verification");
@@ -112,10 +137,10 @@ impl Filesystem {
             }
         }
         // Oldest first, so eviction order survives a restart.
-        found.sort();
+        found.sort_by_key(|&(written, hash, _)| (written, hash));
         let mut held = Held::default();
-        for (_, hash, size) in found {
-            held.insert(hash, size);
+        for (_, hash, manifest) in found {
+            held.insert_built(hash, manifest);
         }
         let cache = Filesystem {
             files,
@@ -141,9 +166,15 @@ impl Filesystem {
         Ok(())
     }
 
-    /// Writes `body` to `tmp` and syncs it; its size, or `None` once it passes the capacity.
-    async fn write(&self, hash: &Hash, tmp: &Path, mut body: Body) -> StorageResult<Option<u64>> {
+    /// Writes `body` to `tmp` and syncs it; the manifest of what it wrote, or `None` once it passes the capacity.
+    async fn write(
+        &self,
+        hash: &Hash,
+        tmp: &Path,
+        mut body: Body,
+    ) -> StorageResult<Option<Manifest>> {
         let mut file = File::create(tmp).map_err(|e| failed(Some(hash), e))?;
+        let mut chunker = Chunker::default();
         let mut size = 0;
         while let Some(piece) = body.next().await {
             let piece = piece?;
@@ -152,10 +183,11 @@ impl Filesystem {
             if size > self.capacity {
                 return Ok(None);
             }
+            chunker.update(&piece);
             file.write_all(&piece).map_err(|e| failed(Some(hash), e))?;
         }
         file.sync_all().map_err(|e| failed(Some(hash), e))?;
-        Ok(Some(size))
+        Ok(Some(chunker.finish()))
     }
 
     /// Renames `tmp` into `files/`.
@@ -212,17 +244,13 @@ fn read_up_to(file: &mut File, limit: u64) -> std::io::Result<Bytes> {
 #[async_trait]
 impl CacheStorage for Filesystem {
     async fn put(&self, hash: &Hash, body: Body) -> StorageResult<()> {
-        // A file of its own, so concurrent puts of one artifact never write into one file.
-        let tmp = self.tmp.join(format!("{hash}.{}", bedrock_lib::uuid()));
-        let size = match self.write(hash, &tmp, body).await {
-            Ok(Some(size)) => size,
-            Ok(None) => {
-                let _ = remove(&tmp);
-                return Ok(());
-            }
+        // A file of its own, so concurrent puts of one artifact never write into one file. Removed if the put fails or
+        // is dropped before its rename.
+        let tmp = Tmp(self.tmp.join(format!("{hash}.{}", bedrock_lib::uuid())));
+        let manifest = match self.write(hash, &tmp.0, body).await {
+            Ok(Some(manifest)) => manifest,
+            Ok(None) => return Ok(()),
             Err(e) => {
-                // Best effort: the next open clears `tmp/` anyway.
-                let _ = remove(&tmp);
                 self.relist(&mut self.held.lock().unwrap(), hash)?;
                 return Err(e);
             }
@@ -231,16 +259,12 @@ impl CacheStorage for Filesystem {
         let mut held = self.held.lock().unwrap();
         // Rewritten even when listed: a refill replaces a damaged copy that `delete` could not remove.
         held.remove(hash);
-        if let Err(e) = self.evict(&mut held, size) {
-            let _ = remove(&tmp);
-            return Err(e);
-        }
-        if let Err(e) = self.commit(hash, &tmp) {
-            let _ = remove(&tmp);
+        self.evict(&mut held, manifest.size)?;
+        if let Err(e) = self.commit(hash, &tmp.0) {
             self.relist(&mut held, hash)?;
             return Err(failed(Some(hash), e));
         }
-        held.insert(*hash, size);
+        held.insert_built(*hash, manifest);
         Ok(())
     }
 
@@ -272,6 +296,14 @@ impl CacheStorage for Filesystem {
     async fn size(&self, hash: &Hash) -> StorageResult<Option<u64>> {
         let held = self.held.lock().unwrap();
         Ok(held.artifacts.get(hash).map(|&(_, size)| size))
+    }
+
+    async fn manifest(&self, hash: &Hash) -> StorageResult<Option<Manifest>> {
+        Ok(self.held.lock().unwrap().manifests.get(hash).cloned())
+    }
+
+    fn largest(&self) -> u64 {
+        self.capacity
     }
 
     /// The artifact stays listed until its file is gone, so a failed removal is retried.

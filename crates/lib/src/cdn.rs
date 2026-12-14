@@ -93,11 +93,9 @@ pub struct Manifest {
 
 impl Manifest {
     pub fn of(bytes: &[u8]) -> Self {
-        Manifest {
-            sha256: Hash::of(bytes),
-            size: bytes.len() as u64,
-            chunks: bytes.chunks(CHUNK as usize).map(Hash::of).collect(),
-        }
+        let mut chunker = Chunker::default();
+        chunker.update(bytes);
+        chunker.finish()
     }
 
     /// `{version}{sha256}{size as u64 BE}{chunk SHA-256s}`.
@@ -147,6 +145,54 @@ impl Manifest {
         self.chunks.get(index as usize).is_some_and(|hash| {
             bytes.len() as u64 == range.end - range.start && Hash::of(bytes) == *hash
         })
+    }
+}
+
+/// Builds an artifact's [`Manifest`] from its bytes as they pass, in pieces of any size.
+#[derive(Default)]
+pub struct Chunker {
+    whole: Sha256,
+    chunk: Sha256,
+    size: u64,
+    chunks: Vec<Hash>,
+}
+
+impl Chunker {
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let room = (CHUNK - self.size % CHUNK) as usize;
+            let (piece, rest) = bytes.split_at(room.min(bytes.len()));
+            self.whole.update(piece);
+            self.chunk.update(piece);
+            self.size += piece.len() as u64;
+            bytes = rest;
+            if self.size.is_multiple_of(CHUNK) {
+                let chunk = std::mem::take(&mut self.chunk);
+                self.chunks.push(Hash(chunk.finalize().into()));
+            }
+        }
+    }
+
+    pub fn finish(mut self) -> Manifest {
+        if !self.size.is_multiple_of(CHUNK) {
+            self.chunks.push(Hash(self.chunk.finalize().into()));
+        }
+        Manifest {
+            sha256: Hash(self.whole.finalize().into()),
+            size: self.size,
+            chunks: self.chunks,
+        }
+    }
+}
+
+impl std::io::Write for Chunker {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -271,7 +317,7 @@ mod s3 {
             // `get_checked` matches the body to its metadata.
             let path: Path = object_path(hash).into();
             match get_checked_within(&*self.0, &path, BUDGET).await {
-                Ok(bytes) => Ok(bytes.map(Bytes::from)),
+                Ok(bytes) => Ok(bytes),
                 Err(StorageError::Unsupported(_)) => Err(over_budget(hash)),
                 Err(error) => Err(error),
             }
@@ -705,12 +751,12 @@ pub async fn get_path(
 /// The verified artifact by SHA-256 (#83 / B-35), or `None` when S3 has none by that hash. Asks the CDN nodes of the
 /// caller's cell, the artifact's L2 holders first; each serves from its cache, the holders, peers or S3. When every node
 /// in the table failed, a newer table is fetched, a bounded number of times, as [`Client::get`] does. It is held whole:
-/// read an artifact over [`BUDGET`] with [`get_artifact_range`].
+/// an artifact over [`BUDGET`] is `FAILED_PRECONDITION`: read it with [`get_artifact_range`].
 pub async fn get_artifact(client: &Client, sha256: &Hash) -> Result<Option<Bytes>, Status> {
     get_range(client, sha256, 0..0).await
 }
 
-/// `range` of the artifact (#96 / B-49), cut at its end, or `None` when S3 has no artifact by that hash; `OUT_OF_RANGE`
+/// `range` of the artifact (#96 / B-49), of at most [`BUDGET`] bytes, cut at its end, or `None` when S3 has no artifact by that hash; `OUT_OF_RANGE`
 /// when `range` starts past its last byte. The serving node checks every chunk it sends against the artifact's
 /// [`Manifest`], and reads from its sources only the chunks the range covers.
 pub async fn get_artifact_range(
@@ -718,10 +764,10 @@ pub async fn get_artifact_range(
     sha256: &Hash,
     range: Range<u64>,
 ) -> Result<Option<Bytes>, Status> {
-    if range.is_empty() {
-        return Err(Status::invalid_argument(
-            "an artifact range has at least one byte",
-        ));
+    if range.is_empty() || range.end - range.start > BUDGET {
+        return Err(Status::invalid_argument(format!(
+            "an artifact range has at least one byte and at most {BUDGET}"
+        )));
     }
     get_range(client, sha256, range).await
 }
@@ -759,8 +805,9 @@ async fn retrieve(
             length: range.end - range.start,
         };
         let limit = deadline(range.end - range.start);
-        // ponytail: whole artifacts are buffered, as everywhere in the CDN, and a node that hangs holds the caller for
-        // up to DEADLINE before the next is tried; bound the first answer and each chunk apart if that shows.
+        // ponytail: answers are buffered, so at most BUDGET bytes, and a node that hangs holds the caller for up to its
+        // deadline before the next is tried; bound the first answer and each chunk apart if that shows. A streaming
+        // client for larger artifacts waits for a caller that needs one.
         let retrieve = async {
             let mut stream = client
                 .call_member_on(&member, Class::Bulk, limit, |channel| async move {
@@ -771,7 +818,19 @@ async fn retrieve(
                 .await?;
             let mut body = Vec::new();
             while let Some(chunk) = stream.message().await? {
+                // A node that ignores ranges sends the artifact from its start.
+                if body.is_empty() && chunk.offset != range.start {
+                    return Err(Status::data_loss(format!(
+                        "answered from byte {}, not {}",
+                        chunk.offset, range.start
+                    )));
+                }
                 body.extend_from_slice(&chunk.data);
+                if body.len() as u64 > BUDGET {
+                    return Err(Status::failed_precondition(format!(
+                        "artifact {sha256} is over the budget; read it in ranges"
+                    )));
+                }
             }
             Ok::<_, Status>(Bytes::from(body))
         };
@@ -795,7 +854,10 @@ async fn retrieve(
             }
             // The node's chain reached S3, which proved the artifact absent.
             Err(status) if status.code() == Code::NotFound => return Some(Ok(None)),
-            Err(status) if status.code() == Code::OutOfRange => return Some(Err(status)),
+            // Every node answers these alike.
+            Err(status) if matches!(status.code(), Code::OutOfRange | Code::FailedPrecondition) => {
+                return Some(Err(status));
+            }
             Err(status) => *last = status,
         }
         tracing::warn!(node = %member.node_id, %sha256, status = %last, "artifact retrieval failed");

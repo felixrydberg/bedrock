@@ -140,7 +140,8 @@ then reads the path row and the artifact from the CDN.
   chunk is checked against the manifest. A fill also checks the whole SHA-256 before the artifact is listed. Retrieval
   and peer fetches take an offset and a length. A range of an artifact the node does not hold reads only the chunks it
   covers, from holders' verified copies or S3. Only the filesystem cache holds large artifacts; Foyer keeps those within
-  the budget. Artifacts stored before manifests are read whole, so over the budget they cannot be read. Streaming
+  the budget. The filesystem cache builds each large artifact's manifest from the bytes it verifies, so a holder serves
+  ranges without S3. Artifacts stored before manifests are read whole, so over the budget they cannot be read. Streaming
   uploads are a follow-up.
 - Additional storage adapters.
 

@@ -289,6 +289,7 @@ impl ArtifactTransfer for Truncating {
     async fn fetch(&self, _: Request<pb::FetchRequest>) -> Result<Response<Chunks>, Status> {
         let half = pb::Chunk {
             data: self.0.slice(..self.0.len() / 2),
+            offset: 0,
         };
         Ok(Response::new(Box::pin(tokio_stream::iter([Ok(half)]))))
     }
@@ -635,7 +636,7 @@ impl Origin for Ranged {
         Ok(Some(crate::artifact_storage::body(bytes)))
     }
     async fn manifest(&self, hash: &Hash) -> StorageResult<Option<Manifest>> {
-        self.memory.manifest(hash).await
+        Origin::manifest(&self.memory, hash).await
     }
 }
 
@@ -654,7 +655,10 @@ impl ArtifactTransfer for Flipping {
             .slice(span.start as usize..span.end as usize)
             .to_vec();
         data[0] ^= 1;
-        let chunk = pb::Chunk { data: data.into() };
+        let chunk = pb::Chunk {
+            data: data.into(),
+            offset: span.start,
+        };
         Ok(Response::new(Box::pin(tokio_stream::iter([Ok(chunk)]))))
     }
 
@@ -770,7 +774,7 @@ async fn a_large_artifact_is_filled_in_chunks_and_served_by_its_holder() {
     let manifest = holder
         .transfer
         .artifacts
-        .manifest(&hash)
+        .manifest(&hash, false)
         .await
         .unwrap()
         .unwrap();
@@ -778,6 +782,7 @@ async fn a_large_artifact_is_filled_in_chunks_and_served_by_its_holder() {
         .transfer
         .fill_chunked("cell-a/warm", manifest, &[])
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(
         holder.cache.size(&hash).await.unwrap(),
@@ -837,4 +842,44 @@ async fn a_chunked_fill_that_fails_the_whole_hash_caches_nothing() {
         .await;
     assert!(matches!(got, Err(StorageError::Corruption(_))), "{got:?}");
     assert!(node.cache.size(&Hash::of(&real)).await.unwrap().is_none());
+}
+
+/// An artifact S3 lost though its manifest names it is not found in chunks, so callers do not retry it as an outage,
+/// and a fill of it reports it absent.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_artifact_missing_from_s3_is_not_found_in_chunks() {
+    let artifact = artifact((BUDGET + CHUNK) as usize);
+    let hash = Hash::of(&artifact);
+    let reader = node(Ranged::new(&[&artifact], false));
+    let retrieval = retrieval(&reader, &[("h1", DOWN)]);
+    let got = retrieve(&retrieval, &hash, CHUNK, 10).await.unwrap_err();
+    assert_eq!(got.code(), Code::NotFound, "{got}");
+
+    let artifacts = &reader.transfer.artifacts;
+    let manifest = artifacts.manifest(&hash, false).await.unwrap().unwrap();
+    let filled = reader.transfer.fill_chunked("cell-a/warm", manifest, &[]);
+    assert_eq!(filled.await.unwrap(), None);
+}
+
+/// A reader that drops a large artifact's stream stops its S3 reads, rather than leaving them running.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_stream_stops_reading_s3() {
+    use pb::retrieval_server::Retrieval as _;
+    let artifact = artifact((BUDGET + 4 * CHUNK) as usize);
+    let hash = Hash::of(&artifact);
+    let origin = Ranged::new(&[&artifact], true);
+    let reader = node(origin.clone());
+    let retrieval = retrieval(&reader, &[("h1", DOWN)]);
+    let request = Request::new(pb::RetrieveRequest {
+        hash: Bytes::copy_from_slice(&hash.0),
+        ..Default::default()
+    });
+    let mut stream = retrieval.retrieve(request).await.unwrap().into_inner();
+    stream.next().await.unwrap().unwrap();
+    drop(stream);
+    sleep(Duration::from_millis(100)).await;
+    let read = origin.ranged.load(Ordering::SeqCst);
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(origin.ranged.load(Ordering::SeqCst), read, "S3 reads go on");
+    assert!(read <= BUDGET, "{read} bytes read for one chunk");
 }
