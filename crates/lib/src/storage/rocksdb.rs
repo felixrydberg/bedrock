@@ -28,8 +28,8 @@ use ::rocksdb::{
 use serde::Deserialize;
 
 use super::{
-    ErrorContext, KeyRange, Scan, Snapshot, StorageEngine, StorageError, StorageResult,
-    StorageStats, WriteBatch, WriteOp,
+    ErrorContext, KeyRange, Scan, Snapshot, StorageEngine, StorageError, StorageResult, WriteBatch,
+    WriteOp,
 };
 
 const ENGINE: &str = "rocksdb";
@@ -210,14 +210,6 @@ impl RocksDbAdapter {
         let verified = verify_checkpoint(&path, &self.instance);
         let removed = std::fs::remove_dir_all(&path).map_err(io_error);
         verified.and(removed)
-    }
-
-    fn property(&self, name: &CStr) -> StorageResult<u64> {
-        let value = self
-            .db
-            .property_int_value_cf(&self.data(), name)
-            .map_err(|e| error(&self.instance, e))?;
-        Ok(value.unwrap_or(0))
     }
 }
 
@@ -425,14 +417,6 @@ impl StorageEngine for RocksDbAdapter {
             tracing::warn!(%error, "old revisions stay until the next open");
         }
         Ok(())
-    }
-
-    fn stats(&self) -> StorageResult<StorageStats> {
-        Ok(StorageStats {
-            keys: self.property(properties::ESTIMATE_NUM_KEYS)?,
-            live_bytes: self.property(properties::ESTIMATE_LIVE_DATA_SIZE)?
-                + self.property(properties::CUR_SIZE_ALL_MEM_TABLES)?,
-        })
     }
 
     #[allow(clippy::disallowed_methods)] // adapter code: sums the instance's files on disk

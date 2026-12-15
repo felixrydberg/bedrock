@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bedrock_gateway::GatewayConfig;
-use bedrock_lib::actors::{self, Dc, Topology, topology_key};
+use bedrock_lib::actors::{self, Dc, Kind, Topology, topology_key};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::Client;
 use bedrock_lib::kv::{self, Lifecycle, Record};
@@ -126,7 +126,7 @@ fn compute(ip: &'static str) -> NodeHandle {
     use bedrock_compute::actors::host::ActorHost;
     use bedrock_compute::actors::serve::Actors;
     use bedrock_compute::actors::volume::Host;
-    use bedrock_compute::builtin::KvExecutor;
+    use bedrock_compute::builtin::kv_handler;
     use bedrock_compute::runtime::RustExecutor;
     let name = format!("compute-{}", ip.rsplit('.').next().unwrap());
     Handle::current()
@@ -156,7 +156,10 @@ fn compute(ip: &'static str) -> NodeHandle {
                     DC,
                     Host::start(peers.clone(), holder.clone()),
                     Arc::new(Fixed),
-                    Arc::new(KvExecutor::new(&admin, directory.clone(), fallback.clone())),
+                    Arc::new(
+                        RustExecutor::new([(Kind::Kv, kv_handler(&admin, directory.clone()))])
+                            .with_fallback(fallback.clone()),
+                    ),
                     fallback,
                 );
                 let member = rpb::Member {

@@ -17,9 +17,7 @@ use bedrock_lib::replication::pb;
 use bedrock_lib::replication::writer::{Persistence, PersistenceMetrics, Write, Writer};
 use bedrock_lib::storage::memory::MemoryEngine;
 use bedrock_lib::storage::sim::MemoryFactory;
-use bedrock_lib::storage::{
-    KeyRange, Scan, Snapshot, StorageEngine, StorageResult, StorageStats, WriteBatch,
-};
+use bedrock_lib::storage::{KeyRange, Scan, Snapshot, StorageEngine, StorageResult, WriteBatch};
 use bedrock_lib::transport::Peers;
 use bedrock_sim::harness;
 use madsim::rand::{Rng, thread_rng};
@@ -74,9 +72,6 @@ impl StorageEngine for Recorded {
     }
     fn restore(&self, from: &dyn Snapshot) -> StorageResult<()> {
         self.engine.restore(from)
-    }
-    fn stats(&self) -> StorageResult<StorageStats> {
-        self.engine.stats()
     }
     fn disk_usage(&self) -> StorageResult<u64> {
         self.engine.disk_usage()

@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bedrock_lib::admin::Admin;
@@ -279,12 +280,6 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     let history = run.history.lock().unwrap();
     Ok(Outcome {
         acknowledged: history.streams().map(|s| history.head(s) as usize).sum(),
-        kills: run
-            .log
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|l| l.contains(" kill "))
-            .count(),
+        kills: run.kills.load(Ordering::Relaxed),
     })
 }

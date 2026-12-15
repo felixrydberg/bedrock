@@ -83,7 +83,6 @@ pub fn applied_ranges(
 
 /// The revision names of one consumer's progress.
 pub(super) struct Names {
-    pub(super) active_prefix: String,
     pub(super) active: String,
     pub(super) revision: String,
     pub(super) pending: String,
@@ -103,13 +102,11 @@ impl Names {
             hash.update(part);
         }
         let scope = format!("{:x}", hash.finalize());
-        let active_prefix = format!("relay:active:{scope}:");
         let selector = span
             .map(|(start, end)| format!("l2:{start:016x}-{end:016x}"))
             .unwrap_or_default();
         Names {
-            active: format!("{active_prefix}{selector}"),
-            active_prefix,
+            active: format!("relay:active:{scope}:{selector}"),
             revision: format!("relay:cursor:{scope}:{selector}"),
             pending: format!("relay:pending:{scope}:{selector}"),
             marker: span.map(|range| marker_prefix(dataset, range) + namespace),

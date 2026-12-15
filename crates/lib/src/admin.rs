@@ -3,15 +3,13 @@
 //!   low-cardinality dimensions (`feature-drafts.md` §4.8).
 //! - `/health`: the process is up.
 //! - `/ready`: 200 once the node has validated its state and serves traffic, 503 otherwise.
-//! - `/introspect/{view}?{query}`: read-only JSON from the handler a binary [`Admin::introspect`]s, e.g. relays (B-18b).
 //!
-//! The endpoint has no authentication. Introspection exposes topology (node IDs, addresses, namespace names), so
-//! bind `admin_listen` to a trusted management network only.
+//! The endpoint has no authentication; bind `admin_listen` to a trusted management network only.
 
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -26,13 +24,9 @@ use tokio::sync::Semaphore;
 
 const MAX_ADMIN_CONNECTIONS: usize = 128;
 
-/// Answers `(view, query)` with a JSON body, or `None` for an unknown view.
-type Introspect = dyn Fn(&str, &str) -> Option<String> + Send + Sync;
-
 pub struct Admin {
     registry: Mutex<Registry>,
     ready: AtomicBool,
-    introspect: OnceLock<Box<Introspect>>,
 }
 
 impl Admin {
@@ -40,7 +34,6 @@ impl Admin {
         Arc::new(Admin {
             registry: Mutex::new(Registry::with_prefix("bedrock")),
             ready: AtomicBool::new(false),
-            introspect: OnceLock::new(),
         })
     }
 
@@ -61,14 +54,6 @@ impl Admin {
                 .unwrap()
                 .sub_registry_with_labels(labels),
         );
-    }
-
-    /// Serves `/introspect/{view}`; the first handler set wins.
-    pub fn introspect(
-        &self,
-        handler: impl Fn(&str, &str) -> Option<String> + Send + Sync + 'static,
-    ) {
-        let _ = self.introspect.set(Box::new(handler));
     }
 
     pub fn set_ready(&self, ready: bool) {
@@ -100,7 +85,7 @@ impl Admin {
             };
             let admin = self.clone();
             let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
-                let rsp = admin.respond(req.uri().path(), req.uri().query().unwrap_or(""));
+                let rsp = admin.respond(req.uri().path());
                 async move { Ok::<_, Infallible>(rsp) }
             });
             tokio::spawn(async move {
@@ -116,21 +101,7 @@ impl Admin {
         }
     }
 
-    fn respond(&self, path: &str, query: &str) -> Response<Full<Bytes>> {
-        if let Some(view) = path.strip_prefix("/introspect/") {
-            let body = self
-                .introspect
-                .get()
-                .and_then(|handler| handler(view, query));
-            return match body {
-                Some(body) => Self::response(StatusCode::OK, "application/json", body),
-                None => Self::response(
-                    StatusCode::NOT_FOUND,
-                    "text/plain; charset=utf-8",
-                    "not found".into(),
-                ),
-            };
-        }
+    fn respond(&self, path: &str) -> Response<Full<Bytes>> {
         let (status, body) = match path {
             "/metrics" => (StatusCode::OK, self.render()),
             "/health" => (StatusCode::OK, "ok".into()),

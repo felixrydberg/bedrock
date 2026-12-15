@@ -219,26 +219,8 @@ impl Rates {
     }
 }
 
-impl Spread {
-    pub fn new(admin: &Admin) -> Self {
-        let reads = Family::default();
-        let extra = Gauge::default();
-        let top = Family::default();
-        admin.register(
-            "kv_spread_reads",
-            "Customer-KV reads by the cache chosen: the key's preferred one, or another its heat promoted it to",
-            reads.clone(),
-        );
-        admin.register(
-            "kv_spread_extra_copies",
-            "Cache copies of hot keys beyond their preferred cache, as last second's spreading would make them",
-            extra.clone(),
-        );
-        admin.register(
-            "kv_top_hot_key_reads_per_second",
-            "This caller's hottest customer-KV keys last second; the only per-key series",
-            top.clone(),
-        );
+impl Default for Spread {
+    fn default() -> Self {
         Self {
             state: Mutex::new(Rates {
                 started: crate::monotonic_now(),
@@ -247,10 +229,32 @@ impl Spread {
                 hot: BTreeMap::new(),
                 busy: BTreeMap::new(),
             }),
-            reads,
-            extra,
-            top,
+            reads: Family::default(),
+            extra: Gauge::default(),
+            top: Family::default(),
         }
+    }
+}
+
+impl Spread {
+    pub fn new(admin: &Admin) -> Self {
+        let spread = Self::default();
+        admin.register(
+            "kv_spread_reads",
+            "Customer-KV reads by the cache chosen: the key's preferred one, or another its heat promoted it to",
+            spread.reads.clone(),
+        );
+        admin.register(
+            "kv_spread_extra_copies",
+            "Cache copies of hot keys beyond their preferred cache, as last second's spreading would make them",
+            spread.extra.clone(),
+        );
+        admin.register(
+            "kv_top_hot_key_reads_per_second",
+            "This caller's hottest customer-KV keys last second; the only per-key series",
+            spread.top.clone(),
+        );
+        spread
     }
 
     /// Counts a read of `key` (`hash_of("kv", namespace, key)`) and returns `readers` ([`readers`], preferred first)

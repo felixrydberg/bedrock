@@ -272,7 +272,7 @@ impl Store {
                 {
                     alarms.push(key[..at].to_vec());
                 }
-                if claim.alarm_ms.is_none() && end(&claim).seq <= claim.committed {
+                if end(&claim).seq <= claim.committed {
                     cleared.push(key[..at].to_vec());
                 }
             }
@@ -308,15 +308,6 @@ impl Store {
             && let Some(was) = was
         {
             batch.delete(was);
-        }
-        // Older stores indexed the pending tail's alarm instead of the committed alarm.
-        if old.released
-            && let Some(at) = old.alarm_ms
-        {
-            let legacy = [b"alarm/".as_slice(), &at.to_be_bytes(), &actor.prefix[2..]].concat();
-            if Some(&legacy) != is.as_ref() {
-                batch.delete(legacy);
-            }
         }
         if let Some(is) = is {
             batch.put(is, Vec::new());
