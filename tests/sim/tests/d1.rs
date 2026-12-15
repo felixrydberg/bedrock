@@ -262,6 +262,8 @@ async fn scenario() -> Vec<String> {
             public_listen: format!("{GATEWAY}:7080").parse().unwrap(),
             public_limit: bedrock_gateway::PUBLIC_LIMIT,
             actor_cache: bedrock_gateway::actors::CACHE,
+            deployments_domain: None,
+            asset_cache_mb: bedrock_gateway::deployments::ASSET_CACHE_MB,
             sockets: Default::default(),
         })
     });
