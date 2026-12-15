@@ -11,8 +11,8 @@
 //! cell to the target DC's or region's Gateways ([`bedrock_lib::client::Client::get_in`]).
 //!
 //! The public listener (`public_listen`, plain HTTP) has its own connection limit, so a public flood cannot starve the
-//! internal listener. Public deployment traffic needs no API key; until B-51 serves assets and forwards to Workers
-//! (decision 17), every path answers 404.
+//! internal listener. Public deployment traffic needs no API key: a cell Gateway serves a deployment's assets and
+//! forwards to its Worker ([`deployments`], #98 / B-51, decision 17); an upper-tier Gateway answers 404.
 //!
 //! **Freshness.** A cell Gateway follows `auth/keys` and asks its relays every 5 seconds how current the writer's head
 //! is ([`bedrock_lib::relays::fresh`], `docs/spec/freshness.tla`). Without a proof younger than 30 seconds whose head
@@ -29,6 +29,7 @@
 
 pub mod actors;
 pub mod cells;
+pub mod deployments;
 pub mod sockets;
 
 use std::net::{IpAddr, SocketAddr};
@@ -101,6 +102,17 @@ pub struct GatewayConfig {
     /// Limits for live WebSocket transport and callbacks.
     #[serde(default)]
     pub sockets: bedrock_lib::websockets::Limits,
+    /// A Host `{worker_id}.{deployments_domain}` names its Worker directly; any other Host is looked up in its
+    /// `host/{hostname}` record (#98 / B-51).
+    #[serde(default)]
+    pub deployments_domain: Option<String>,
+    /// Megabytes of deployment assets a cell Gateway caches in memory.
+    #[serde(default = "asset_cache_mb")]
+    pub asset_cache_mb: usize,
+}
+
+fn asset_cache_mb() -> usize {
+    deployments::ASSET_CACHE_MB
 }
 
 fn internal_limit() -> usize {
@@ -648,7 +660,20 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
     };
     tracing::info!(role = role.label(), "gateway role");
     let mut gateway = Gateway::new(&admin, role, client.clone(), config.internal_limit);
+    let mut public_app =
+        axum::Router::new().fallback(|| async { axum::http::StatusCode::NOT_FOUND });
     if let Role::Cell(cell) = &gateway.role {
+        let deployments = Arc::new(deployments::Deployments::new(
+            &admin,
+            client.clone(),
+            peers.clone(),
+            config.deployments_domain.as_deref(),
+            config.asset_cache_mb,
+        ));
+        public_app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let deployments = deployments.clone();
+            async move { deployments.serve(request).await }
+        });
         let home = Location {
             region: config.node.location.region.clone(),
             dc: config.node.location.dc.clone(),
@@ -686,7 +711,7 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         .map_err(|e| ConfigError(format!("public_listen {}: {e}", config.public_listen)))?;
     let public = tokio::spawn(bedrock_lib::http::serve(
         public,
-        axum::Router::new().fallback(|| async { axum::http::StatusCode::NOT_FOUND }),
+        public_app,
         None,
         Some(bedrock_lib::http::Limit {
             permits: Arc::new(Semaphore::new(config.public_limit)),

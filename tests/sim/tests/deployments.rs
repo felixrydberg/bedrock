@@ -1,0 +1,485 @@
+//! #98 / B-51 acceptance: public deployment traffic through two cell Gateways over the real relay, API, Quicksilver and
+//! CDN entry points, with a compute host serving `Workers.Invoke` from the test sandbox (the compute binary runs no
+//! customer code under madsim).
+//!
+//! - An asset request resolves to the active deployment's file without reaching compute, by `{worker}.{domain}` and
+//!   by a `host/{hostname}` record; a matching ETag answers 304.
+//! - An asset miss on a deployment whose missing assets go to its Worker, and a `worker_first` route, reach `Invoke`.
+//! - Activating another deployment changes what both Gateways serve; its misses serve its fallback page, not the
+//!   Worker. `Invoke` pinned to the earlier deployment still runs its bundle, and refuses another Worker's.
+//! - With no compute host a Worker request answers 503 while assets are still served.
+//! - A warm asset is served with every CDN node down: the Gateway makes no CDN lookup for it.
+//!
+//! Replay one seed with `BEDROCK_DEPLOYMENTS_SEED=42` and the documented simulation flags.
+#![cfg(madsim)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bedrock_cdn::artifact_storage::Memory;
+use bedrock_compute::sandbox::test::TestSandbox;
+use bedrock_compute::sandbox::{ClientServices, SandboxExecutor, Workers};
+use bedrock_gateway::GatewayConfig;
+use bedrock_lib::admin::Admin;
+use bedrock_lib::cdn::{File, Hash, PathRow, Publisher, WriteApi};
+use bedrock_lib::client::{Client, Location};
+use bedrock_lib::datasets::capabilities::COMPUTE;
+use bedrock_lib::deploy::{Deploy, Deployer, Deployment, Missing};
+use bedrock_lib::replication::pb as rpb;
+use bedrock_lib::sim::{Hooks, install};
+use bedrock_lib::storage::StorageEngine;
+use bedrock_lib::storage::namespace::NamespaceFactory;
+use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
+use bedrock_lib::transport::Peers;
+use bedrock_lib::volume as pb;
+use bedrock_sim::harness::{self, spawn};
+use futures_util::FutureExt;
+use http_body_util::Full;
+use hyper::body::Bytes;
+use madsim::runtime::Handle;
+
+const API: &str = "10.0.9.1";
+const S3: &str = "http://10.0.9.99:9000";
+const RELAYS: [&str; 3] = ["10.0.9.11", "10.0.9.12", "10.0.9.13"];
+const QUICKSILVER: [&str; 2] = ["10.0.9.21", "10.0.9.22"];
+const CDN_NODES: [&str; 2] = ["10.0.9.31", "10.0.9.32"];
+const GATEWAYS: [&str; 2] = ["10.0.9.41", "10.0.9.42"];
+const COMPUTE_IP: &str = "10.0.9.51";
+const TOKEN: &str = "simulation-writer-token";
+const CELL: &str = "eu-1a";
+const GRACE: Duration = Duration::from_secs(20);
+const WORKER: &str = "w1";
+const DOMAIN: &str = "workers.test";
+const CUSTOM: &str = "shop.example.com";
+
+/// Worker invocations the test sandbox ran.
+static INVOKED: AtomicUsize = AtomicUsize::new(0);
+
+fn home() -> Location {
+    Location {
+        region: "eu".into(),
+        dc: "arn1".into(),
+        cell: CELL.into(),
+    }
+}
+
+fn client() -> Client {
+    let admin = Admin::new();
+    Client::new(
+        &admin,
+        Arc::new(Peers::new(&admin)),
+        harness::addresses(&RELAYS, 7000),
+        String::new(),
+    )
+    .with_home(home())
+}
+
+fn bundle(version: &str) -> Bytes {
+    Bytes::from(format!("export default {{}} // {version}"))
+}
+
+/// A deployment's files: its bundle first, then assets distinct per `version`.
+fn files(version: &str) -> Vec<File> {
+    let asset = |path: &str, content_type: &str| File {
+        path: Some(path.into()),
+        content_type: content_type.into(),
+        bytes: Bytes::from(format!("{version} {path}")),
+    };
+    vec![
+        File {
+            path: None,
+            content_type: "application/javascript".into(),
+            bytes: bundle(version),
+        },
+        asset("index.html", "text/html"),
+        asset("app.js", "text/javascript"),
+    ]
+}
+
+/// The compute host: a `compute` member of the cell serving `Workers` with the test sandbox and the platform's reads.
+async fn compute() {
+    let admin = Admin::new();
+    let peers = Arc::new(Peers::new(&admin));
+    let node = harness::node("compute-0", COMPUTE_IP, CELL);
+    let mut sandbox = TestSandbox::default();
+    for version in ["a", "b"] {
+        let answer = format!("worker {version}");
+        sandbox.code.insert(
+            bundle(version).to_vec(),
+            Arc::new(move |_, _, _| {
+                INVOKED.fetch_add(1, Ordering::SeqCst);
+                let body = answer.clone().into_bytes();
+                async move {
+                    Ok(pb::HttpResponse {
+                        status: 200,
+                        body,
+                        ..Default::default()
+                    })
+                }
+                .boxed()
+            }),
+        );
+    }
+    let executor = SandboxExecutor::new(
+        Arc::new(sandbox),
+        Arc::new(ClientServices(Arc::new(client()))),
+    );
+    let member = rpb::Member {
+        node_id: node.node_id.clone(),
+        service: COMPUTE.into(),
+        region: node.location.region.clone(),
+        dc: node.location.dc.clone(),
+        cell: CELL.into(),
+        roles: vec![COMPUTE.into()],
+        status: rpb::member::Status::Ready as i32,
+        address: node.advertised(),
+        ..Default::default()
+    };
+    let _session = bedrock_lib::relays::client::Session::join(
+        peers,
+        harness::addresses(&RELAYS, 7000),
+        Vec::new(),
+        member,
+        Default::default(),
+    )
+    .unwrap();
+    let router = bedrock_lib::transport::server(None).add_service(
+        pb::workers_server::WorkersServer::new(Workers::new(Arc::new(executor), CELL.into())),
+    );
+    bedrock_lib::transport::serve(router, node.listen, None)
+        .await
+        .unwrap();
+}
+
+fn gateway(i: usize, ip: &str) -> GatewayConfig {
+    GatewayConfig {
+        node: harness::node(&format!("gateway-{i}"), ip, CELL),
+        relays: harness::addresses(&RELAYS, 7000),
+        internal_limit: bedrock_gateway::INTERNAL_LIMIT,
+        public_listen: format!("{ip}:7080").parse().unwrap(),
+        public_limit: bedrock_gateway::PUBLIC_LIMIT,
+        actor_cache: bedrock_gateway::actors::CACHE,
+        sockets: Default::default(),
+        deployments_domain: Some(DOMAIN.into()),
+        asset_cache_mb: bedrock_gateway::deployments::ASSET_CACHE_MB,
+    }
+}
+
+/// One public request to `gateway` for `host` and `path`: its status and body, or `None` on a transport failure.
+async fn get(
+    gateway: &str,
+    method: &str,
+    host: &str,
+    path: &str,
+    etag: Option<&str>,
+) -> Option<(u16, Bytes)> {
+    let mut builder = hyper::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", host);
+    if let Some(etag) = etag {
+        builder = builder.header("if-none-match", etag);
+    }
+    let request = builder.body(Full::new(Bytes::new())).unwrap();
+    let (status, body) = bedrock_lib::http::send(
+        &format!("{gateway}:7080"),
+        None,
+        request,
+        Duration::from_secs(30),
+    )
+    .await
+    .ok()?;
+    Some((status.as_u16(), body))
+}
+
+/// The answer once `gateway` gives `status` and `body` for the request, while the services start and Quicksilver
+/// propagates.
+async fn until(gateway: &str, method: &str, host: &str, path: &str, status: u16, body: &str) {
+    harness::until_some(
+        &format!("{method} {host}{path} at {gateway} answering {status} {body}"),
+        Duration::from_secs(120),
+        Duration::from_secs(1),
+        || async {
+            let (got, bytes) = get(gateway, method, host, path, None).await?;
+            (got == status && bytes == body.as_bytes()).then_some(())
+        },
+    )
+    .await
+}
+
+fn deployer() -> Deployer {
+    Deployer {
+        client: client(),
+        publisher: Publisher {
+            origin: Memory::shared(),
+            bulks: Arc::new(WriteApi {
+                addresses: vec![format!("{API}:7002")],
+                token: TOKEN.into(),
+                tls: None,
+            }),
+            bulk_max_bytes: 1 << 20,
+        },
+    }
+}
+
+fn record(missing: Missing) -> Deployment {
+    Deployment {
+        worker_id: WORKER.into(),
+        worker_first: vec!["/api/*".into()],
+        missing: missing as i32,
+        fallback: "index.html".into(),
+        ..Default::default()
+    }
+}
+
+async fn deploy(deployer: &Deployer, id: &str, missing: Missing, files: &[File]) -> u64 {
+    harness::until_some(
+        &format!("deploy {id}"),
+        Duration::from_secs(120),
+        Duration::from_secs(1),
+        || async {
+            deployer
+                .deploy(Deploy {
+                    deployment_id: id,
+                    record: record(missing),
+                    files,
+                    wait: None,
+                    activate: true,
+                })
+                .await
+                .ok()
+        },
+    )
+    .await
+}
+
+/// `Invoke` on the compute host directly, pinned to `deployment` of `worker`.
+async fn pinned(worker: &str, deployment: &str, revision: u64) -> Result<String, tonic::Code> {
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{COMPUTE_IP}:7000"))
+        .unwrap()
+        .connect()
+        .await
+        .map_err(|_| tonic::Code::Unavailable)?;
+    let reply = pb::workers_client::WorkersClient::new(channel)
+        .invoke(pb::WorkerRequest {
+            worker: worker.into(),
+            deployment_id: deployment.into(),
+            min_revision: revision,
+            request: Some(pb::HttpRequest::default()),
+        })
+        .await
+        .map_err(|status| status.code())?
+        .into_inner();
+    Ok(String::from_utf8(reply.response.unwrap_or_default().body).unwrap())
+}
+
+async fn scenario() -> Vec<String> {
+    let disks = Arc::new(Disks::new(
+        Arc::new(|_| None),
+        None,
+        false,
+        Fingerprint::new(),
+    ));
+    let databases = Arc::new(MemoryFactory::default());
+    install(Hooks {
+        engine: Box::new(move |dir, name| disks.open(dir, name) as Arc<dyn StorageEngine>),
+        namespaces: Box::new(move || databases.clone() as Arc<dyn NamespaceFactory>),
+        rpc: Box::new(|_| Box::pin(async { Ok(None) })),
+    });
+    INVOKED.store(0, Ordering::SeqCst);
+    spawn("api", API, || {
+        bedrock_api::run(harness::api(API, TOKEN, S3))
+    });
+    for ip in RELAYS {
+        spawn(ip, ip, move || {
+            bedrock_relay::run(harness::cell_relay(ip, CELL, &[API], &RELAYS, TOKEN, GRACE))
+        });
+    }
+    for (i, ip) in QUICKSILVER.iter().enumerate() {
+        let config = harness::service(&format!("qs-{i}"), ip, CELL, &RELAYS, API, &["quicksilver"]);
+        spawn(&format!("qs-{i}"), ip, move || {
+            bedrock_quicksilver::run(config.clone())
+        });
+    }
+    let cdn: Vec<_> = CDN_NODES
+        .iter()
+        .enumerate()
+        .map(|(i, ip)| {
+            let config = harness::service(&format!("cdn-{i}"), ip, CELL, &RELAYS, API, &["cdn"]);
+            spawn(&format!("cdn-{i}"), ip, move || {
+                bedrock_cdn::run(config.clone())
+            })
+        })
+        .collect();
+    for (i, ip) in GATEWAYS.iter().enumerate() {
+        let config = gateway(i, ip);
+        spawn(&format!("gateway-{i}"), ip, move || {
+            bedrock_gateway::run(config.clone())
+        });
+    }
+    let compute = spawn("compute-0", COMPUTE_IP, || async {
+        compute().await;
+        Ok::<(), bedrock_lib::node::ConfigError>(())
+    });
+    let cdn = Arc::new(cdn);
+    Handle::current()
+        .create_node()
+        .name("caller")
+        .ip("10.0.9.90".parse().unwrap())
+        .build()
+        .spawn(Box::pin(check(cdn, compute)))
+        .await
+        .unwrap()
+}
+
+async fn check(
+    cdn: Arc<Vec<madsim::runtime::NodeHandle>>,
+    compute: madsim::runtime::NodeHandle,
+) -> Vec<String> {
+    let mut trace = Vec::new();
+    let deployer = deployer();
+    let (a, b) = (files("a"), files("b"));
+    let subdomain = format!("{WORKER}.{DOMAIN}");
+    let [first, second] = GATEWAYS;
+
+    // Assets by subdomain and by a host record, without compute.
+    let revision_a = deploy(&deployer, "a", Missing::Worker, &a).await;
+    deployer.route(CUSTOM, WORKER).await.unwrap();
+    assert!(matches!(
+        deployer.route(CUSTOM, "w2").await,
+        Err(bedrock_lib::cdn::Error::Invalid(_))
+    ));
+    until(first, "GET", &subdomain, "/", 200, "a index.html").await;
+    until(first, "GET", CUSTOM, "/app.js", 200, "a app.js").await;
+    until(
+        second,
+        "GET",
+        &format!("{subdomain}:7080"),
+        "/app.js",
+        200,
+        "a app.js",
+    )
+    .await;
+    assert_eq!(
+        INVOKED.load(Ordering::SeqCst),
+        0,
+        "an asset reached compute"
+    );
+    let etag = bedrock_gateway::deployments::etag(&PathRow {
+        sha256: Hash::of(b"a app.js"),
+        content_type: "text/javascript".into(),
+        size: 8,
+    });
+    for etag in [etag.clone(), format!("W/{etag}")] {
+        let (status, _) = get(first, "GET", CUSTOM, "/app.js", Some(&etag))
+            .await
+            .unwrap();
+        assert_eq!(status, 304);
+    }
+    let (status, _) = get(first, "GET", "nobody.example.com", "/", None)
+        .await
+        .unwrap();
+    assert_eq!(status, 404);
+    trace.push("assets served without compute".to_owned());
+
+    // A miss and a worker-first route run the Worker.
+    until(first, "GET", &subdomain, "/missing", 200, "worker a").await;
+    until(first, "POST", CUSTOM, "/api/users", 200, "worker a").await;
+    assert!(INVOKED.load(Ordering::SeqCst) >= 2);
+    trace.push("misses and worker routes reach Invoke".to_owned());
+
+    // Activating b changes what both Gateways serve; b's misses serve its fallback page.
+    let revision_b = deploy(&deployer, "b", Missing::Fallback, &b).await;
+    for gateway in GATEWAYS {
+        until(gateway, "GET", &subdomain, "/", 200, "b index.html").await;
+        until(gateway, "GET", CUSTOM, "/app.js", 200, "b app.js").await;
+    }
+    let invoked = INVOKED.load(Ordering::SeqCst);
+    until(first, "GET", &subdomain, "/missing", 200, "b index.html").await;
+    assert_eq!(
+        INVOKED.load(Ordering::SeqCst),
+        invoked,
+        "a fallback reached compute"
+    );
+    // A GET of a route that is no asset reaches the Worker only through `worker_first`; b's misses serve the fallback.
+    until(first, "GET", &subdomain, "/api/x", 200, "worker b").await;
+    trace.push("activation switched both gateways".to_owned());
+
+    // A pinned invocation runs its own deployment's bundle, and only for its own Worker.
+    assert_eq!(
+        pinned(WORKER, "a", revision_a).await.as_deref(),
+        Ok("worker a")
+    );
+    assert_eq!(
+        pinned(WORKER, "", revision_b).await.as_deref(),
+        Ok("worker b")
+    );
+    assert_eq!(
+        pinned("w2", "a", revision_b).await,
+        Err(tonic::Code::NotFound)
+    );
+    trace.push("invocations run the pinned deployment".to_owned());
+
+    // Without a compute host a Worker request is unavailable, while assets are still served.
+    Handle::current().kill(compute.id());
+    harness::until_some(
+        "a Worker request unavailable without compute",
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        || async {
+            let (status, _) = get(first, "PUT", &subdomain, "/api/x", None).await?;
+            (status == 503).then_some(())
+        },
+    )
+    .await;
+    until(first, "GET", CUSTOM, "/app.js", 200, "b app.js").await;
+    trace.push("no compute host answers 503".to_owned());
+
+    // Warm assets need no CDN.
+    for node in cdn.iter() {
+        Handle::current().kill(node.id());
+    }
+    let (status, body) = get(first, "GET", CUSTOM, "/app.js", None).await.unwrap();
+    assert_eq!((status, &body[..]), (200, &b"b app.js"[..]));
+    trace.push("warm assets served without the CDN".to_owned());
+    deployer.unroute(CUSTOM, WORKER).await.unwrap();
+    harness::until_some(
+        "the host record removed",
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        || async {
+            let (status, _) = get(first, "GET", CUSTOM, "/app.js", None).await?;
+            (status == 404).then_some(())
+        },
+    )
+    .await;
+    trace
+}
+
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // A fresh test thread, with room for the scenario's futures, resets the simulator's seeded std map hashing.
+fn run(seed: u64) -> Vec<String> {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || harness::run(seed, Box::pin(scenario())))
+        .unwrap()
+        .join()
+        .unwrap_or_else(|failure| {
+            eprintln!(
+                "Replay: BEDROCK_DEPLOYMENTS_SEED={seed} RUSTFLAGS=\"--cfg madsim\" cargo test -p bedrock-sim --test deployments -- --nocapture"
+            );
+            std::panic::resume_unwind(failure)
+        })
+}
+
+#[test]
+fn gateways_serve_assets_and_forward_misses_to_the_pinned_worker_per_seed() {
+    let seeds = std::env::var("BEDROCK_DEPLOYMENTS_SEED")
+        .map(|value| vec![value.parse::<u64>().unwrap()])
+        .unwrap_or_else(|_| vec![1, 2, 42]);
+    for seed in seeds {
+        let first = run(seed);
+        assert_eq!(first, run(seed), "seed {seed} changed its trace");
+        println!("deployments seed {seed}: {first:?}");
+    }
+}

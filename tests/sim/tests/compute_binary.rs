@@ -347,6 +347,8 @@ async fn scenario(multicell: bool) -> Vec<String> {
             public_limit: bedrock_gateway::PUBLIC_LIMIT,
             actor_cache: bedrock_gateway::actors::CACHE,
             sockets: Default::default(),
+            deployments_domain: None,
+            asset_cache_mb: bedrock_gateway::deployments::ASSET_CACHE_MB,
         })
     });
     let hosts: BTreeMap<String, NodeHandle> = COMPUTES

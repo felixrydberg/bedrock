@@ -4,7 +4,19 @@ use super::*;
 fn keys_have_one_parse() {
     assert_eq!(deployment_key("d1").unwrap(), b"deployment/d1");
     assert_eq!(active_key("w1").unwrap(), b"worker/w1/active");
+    assert_eq!(
+        host_key("shop.example.com").unwrap(),
+        b"host/shop.example.com"
+    );
+    for noncanonical in [
+        "Shop.example.com",
+        "shop.example.com.",
+        "shop.example.com:443",
+    ] {
+        assert!(matches!(host_key(noncanonical), Err(Error::Invalid(_))));
+    }
     for bad in ["", "a/b"] {
+        assert!(matches!(host_key(bad), Err(Error::Invalid(_))));
         assert!(matches!(deployment_key(bad), Err(Error::Invalid(_))));
         assert!(matches!(active_key(bad), Err(Error::Invalid(_))));
     }
