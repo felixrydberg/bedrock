@@ -7,6 +7,7 @@
 //! |---|---|
 //! | `deployment/{deployment_id}` | [`Deployment`] |
 //! | `worker/{worker_id}/active` | the active `deployment_id` |
+//! | `host/{hostname}` | the `worker_id` a custom hostname serves (#98 / B-51) |
 //!
 //! A record is [`State::Pending`] while its files may be publishing, [`State::Live`] once they all are, and
 //! [`State::Deleted`] before any of them is released. [`Deployer::deploy`] writes it pending, publishes to the CDN
@@ -155,6 +156,21 @@ pub fn active_key(worker_id: &str) -> Result<Vec<u8>, Error> {
     Ok(format!("worker/{worker_id}/active").into_bytes())
 }
 
+/// `host/{hostname}`. A hostname is canonical, as the Gateway looks it up: lowercase, without a port or a trailing dot.
+pub fn host_key(hostname: &str) -> Result<Vec<u8>, Error> {
+    id("host", hostname)?;
+    if hostname
+        .bytes()
+        .any(|b| b.is_ascii_uppercase() || b == b':')
+        || hostname.ends_with('.')
+    {
+        return Err(Error::Invalid(
+            "hostname is not lowercase, or has a port or a trailing dot".into(),
+        ));
+    }
+    Ok(format!("host/{hostname}").into_bytes())
+}
+
 fn id(kind: &str, id: &str) -> Result<(), Error> {
     if id.is_empty() || id.contains('/') {
         return Err(Error::Invalid(format!(
@@ -196,6 +212,12 @@ pub async fn active_at(
     let key = active_key(worker_id).map_err(|e| Status::invalid_argument(e.to_string()))?;
     let found = read(client, &key, min_revision).await?;
     Ok(utf8(found.value)?.map(|id| (id, found.revision)))
+}
+
+/// The `worker_id` that `hostname` serves, or `None` when no Worker claimed it.
+pub async fn host(client: &Client, hostname: &str) -> Result<Option<String>, Status> {
+    let key = host_key(hostname).map_err(|e| Status::invalid_argument(e.to_string()))?;
+    utf8(read(client, &key, 0).await?.value)
 }
 
 async fn read(client: &Client, key: &[u8], min_revision: u64) -> Result<Found, Status> {
@@ -464,6 +486,38 @@ impl Deployer {
         self.publisher
             .release(ASSETS, deployment_id, &paths, &artifacts)
             .await
+    }
+
+    /// Makes `hostname` serve `worker_id`, refused while it serves another Worker. Returns the revision from which the
+    /// record is readable.
+    pub async fn route(&self, hostname: &str, worker_id: &str) -> Result<u64, Error> {
+        let key = host_key(hostname)?;
+        active_key(worker_id)?;
+        self.transact(std::slice::from_ref(&key), |found| {
+            match found[0].as_deref() {
+                Some(other) if other != worker_id.as_bytes() => Err(Error::Invalid(format!(
+                    "host {hostname} serves another Worker"
+                ))),
+                Some(_) => Ok(Vec::new()),
+                None => Ok(vec![(key.clone(), Some(worker_id.into()))]),
+            }
+        })
+        .await
+    }
+
+    /// Stops `hostname` serving `worker_id`; a no-op when it serves none, refused when it serves another Worker.
+    pub async fn unroute(&self, hostname: &str, worker_id: &str) -> Result<u64, Error> {
+        let key = host_key(hostname)?;
+        self.transact(std::slice::from_ref(&key), |found| {
+            match found[0].as_deref() {
+                Some(other) if other != worker_id.as_bytes() => Err(Error::Invalid(format!(
+                    "host {hostname} serves another Worker"
+                ))),
+                Some(_) => Ok(vec![(key.clone(), None)]),
+                None => Ok(Vec::new()),
+            }
+        })
+        .await
     }
 
     /// Reads `keys` at one revision of the namespace and has `plan` decide from their values: changes to them, or an

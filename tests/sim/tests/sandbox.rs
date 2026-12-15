@@ -111,7 +111,7 @@ impl Services for Platform {
             kind: Kind::Do as i32,
         })
     }
-    async fn deployment(&self, worker: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, worker: &str, _: &str, _: u64) -> Result<Deployment, Error> {
         assert_eq!(worker, "w");
         Ok(Deployment {
             bundle: Hash::of(BUNDLE).0.to_vec(),
@@ -323,6 +323,7 @@ async fn scenario() -> u64 {
             let mut worker = executor
                 .start(ExecutionSpec::Worker {
                     worker: "w".into(),
+                    deployment: String::new(),
                     min_revision: 0,
                 })
                 .await
