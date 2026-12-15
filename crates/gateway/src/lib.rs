@@ -36,7 +36,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bedrock_lib::client::{CELL_HEADER, Client, Location, target_of, targeted};
+use bedrock_lib::client::{
+    CELL_HEADER, Client, Location, TIMEOUT, event_timeout, target_of, targeted,
+};
 use bedrock_lib::datasets::capabilities::{AUTH, CDN, COMPUTE, GATEWAY, SERVICES};
 use bedrock_lib::datasets::{CachePolicy, Dataset, Policy, ReplicationPolicy};
 use bedrock_lib::membership;
@@ -272,10 +274,11 @@ impl Gateway {
             .inc();
     }
 
-    /// Admits a forwarded request: under the limit, for a known service, and at a cell Gateway for its own cell.
+    /// Admits a forwarded request, whose next hop is bounded by `timeout`: under the limit, for a known service, and at a cell Gateway for its own cell.
     async fn serve<M, T, Local, LocalFut, Forward, ForwardFut>(
         &self,
         request: Request<M>,
+        timeout: Duration,
         local: Local,
         forward: Forward,
     ) -> Result<Response<T>, Status>
@@ -306,7 +309,7 @@ impl Gateway {
             Role::Cell(_) => local(service.clone(), message).await,
             Role::Upper(cells) => {
                 cells
-                    .forward(&cell, |channel| {
+                    .forward(&cell, timeout, |channel| {
                         let request = targeted(message.clone(), &service, &cell);
                         let forward = &forward;
                         async move { forward(channel, request?).await }
@@ -328,6 +331,7 @@ impl pb::reads_server::Reads for Gateway {
         let client = self.client.clone();
         self.serve(
             request,
+            TIMEOUT,
             |service, r: pb::GetRequest| async move {
                 let found = client
                     .get(&service, &r.dataset, &r.namespace, &r.key, r.min_revision)
@@ -354,6 +358,7 @@ impl pb::reads_server::Reads for Gateway {
         let client = self.client.clone();
         self.serve(
             request,
+            TIMEOUT,
             |service, r: pb::ListRequest| async move {
                 let page = client
                     .list(
@@ -397,6 +402,7 @@ impl bedrock_lib::cdn::pb::readiness_server::Readiness for Gateway {
         let client = self.client.clone();
         self.serve(
             request,
+            TIMEOUT,
             |service, r: bedrock_lib::cdn::pb::Hashes| async move {
                 if service != CDN {
                     return Err(Status::invalid_argument("readiness requests are for cdn"));
@@ -433,11 +439,13 @@ impl bedrock_lib::volume::actors_server::Actors for Gateway {
         }
         let router = self.router.as_ref();
         if request.metadata().get(CELL_HEADER).is_some() {
+            let timeout = event_timeout(body.actor.as_ref().map_or(0, |a| a.kind));
             let dispatch = actors::Dispatch::default();
             let dispatch = &dispatch;
             let result = self
                 .serve(
                     request,
+                    timeout,
                     |service, r| async move {
                         if service != COMPUTE {
                             return Err(Status::invalid_argument("actor requests are for compute"));

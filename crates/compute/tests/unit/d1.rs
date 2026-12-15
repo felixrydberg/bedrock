@@ -1,3 +1,6 @@
+use std::cell::Cell;
+use std::time::Duration;
+
 use rusqlite::Connection;
 
 use super::*;
@@ -21,9 +24,16 @@ fn query(sql: &str, params: Json) -> Query {
 /// Runs `queries` in one transaction, committing only when all succeed, as `Storage::sql` does.
 fn exec(connection: &mut Connection, queries: &[Query], raw: bool) -> Result<Vec<Json>, Refused> {
     let tx = connection.transaction().unwrap();
-    let results = run(&tx, queries, raw).map_err(|e| refusal(&e))?;
+    let statements =
+        run(&tx, queries, raw, &bedrock_lib::monotonic_now).map_err(|e| refusal(&e))?;
     tx.commit().unwrap();
-    Ok(results)
+    Ok(answered(statements))
+}
+
+/// Each statement's answer, as the envelope sends it.
+fn answered(statements: Vec<Statement>) -> Vec<Json> {
+    let mut body: Json = serde_json::from_slice(&envelope(Ok(statements))).unwrap();
+    serde_json::from_value(body["result"].take()).unwrap()
 }
 
 fn rows(connection: &Connection) -> i64 {
@@ -237,19 +247,106 @@ fn rows_read_counts_scanned_rows() {
     assert_eq!(results[1]["results"], json!([{"sum(v)": 6}]));
 }
 
-/// Each statement has its own duration, so a fast one does not report a slow one's.
+/// A row ID is reported only for a row the statement itself inserted: not for a table without row IDs or an UPSERT that
+/// updates, also when a trigger inserts elsewhere. A virtual table's is reported.
+#[test]
+fn row_ids_are_reported_only_for_rows_inserted() {
+    let mut connection = connection();
+    let batch: Vec<Query> = [
+        "CREATE TABLE w (k TEXT PRIMARY KEY) WITHOUT ROWID",
+        "CREATE TABLE w_audit (id INTEGER PRIMARY KEY)",
+        "CREATE TRIGGER wt AFTER INSERT ON w BEGIN INSERT INTO w_audit VALUES (NULL); END",
+        "CREATE TRIGGER tt AFTER UPDATE ON t BEGIN INSERT INTO w_audit VALUES (NULL); END",
+        "CREATE VIRTUAL TABLE docs USING fts5(body)",
+        "INSERT INTO t (id, v) VALUES (5, 'a')",
+        "INSERT INTO w VALUES ('a')",
+        "INSERT INTO t (id, v) VALUES (5, 'b') ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+        "INSERT INTO t (id, v) VALUES (5, 'c'), (6, 'd') ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+        "INSERT INTO docs (rowid, body) VALUES (8, 'text')",
+        "REPLACE INTO t (id, v) VALUES (5, 'e')",
+        "DELETE FROM docs",
+    ]
+    .into_iter()
+    .map(|sql| query(sql, json!([])))
+    .collect();
+    let ids: Vec<Json> = exec(&mut connection, &batch, false)
+        .unwrap()
+        .into_iter()
+        .map(|r| r["meta"]["last_row_id"].clone())
+        .collect();
+    assert_eq!(json!(ids), json!([0, 0, 0, 0, 0, 5, 0, 0, 6, 8, 5, 0]));
+}
+
+/// Each statement is timed on its own, not as the whole batch.
 #[test]
 fn durations_are_per_statement() {
     let mut connection = connection();
-    let slow = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 300000) SELECT count(*) FROM c";
-    let results = exec(
-        &mut connection,
-        &[query(slow, json!([])), query("SELECT 1", json!([]))],
-        false,
-    )
-    .unwrap();
-    let duration = |i: usize| results[i]["meta"]["duration"].as_f64().unwrap();
-    assert!(duration(1) < duration(0) / 2.0, "{results:?}");
+    let (base, calls) = (bedrock_lib::monotonic_now(), Cell::new(0u32));
+    // Reads of the clock come 0, 1, 4, 9, … ms after the start, so every interval differs.
+    let now = || {
+        let n = calls.replace(calls.get() + 1);
+        base + Duration::from_millis(1) * (n * n)
+    };
+    let tx = connection.transaction().unwrap();
+    let select = [query("SELECT 1; SELECT 2", json!([]))];
+    let results = answered(run(&tx, &select, false, &now).unwrap());
+    let durations: Vec<&Json> = results.iter().map(|r| &r["meta"]["duration"]).collect();
+    assert_eq!(durations, [&json!(1.0), &json!(5.0)]);
+}
+
+/// SQLite checks the deadline only within a long statement, so a batch of short ones checks it between them.
+#[test]
+fn a_passed_deadline_stops_a_batch_of_short_statements() {
+    let mut connection = connection();
+    let insert = [query("INSERT INTO t (v) VALUES (1)", json!([]))];
+    let past = bedrock_lib::monotonic_now();
+    let refused = storage::deadline(past, || exec(&mut connection, &insert, false)).unwrap_err();
+    assert_eq!(
+        refused.2,
+        "D1_ERROR: D1 DB exceeded its CPU time limit and was reset."
+    );
+    assert_eq!(rows(&connection), 0);
+}
+
+/// A temporary object lives on one connection, which closes on a page miss, so none may be created.
+#[test]
+fn temporary_objects_are_refused() {
+    let mut connection = connection();
+    for sql in [
+        "CREATE TEMP TABLE x (i)",
+        "CREATE TABLE temp.x (i)",
+        "CREATE TEMP TABLE x AS SELECT 1",
+        "CREATE TEMP VIEW x AS SELECT 1",
+        "CREATE TEMP TRIGGER x AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE VIRTUAL TABLE temp.x USING fts5(body)",
+    ] {
+        assert_eq!(
+            exec(&mut connection, &[query(sql, json!([]))], false)
+                .unwrap_err()
+                .2,
+            "D1_ERROR: not authorized: SQLITE_AUTH",
+            "{sql}"
+        );
+    }
+}
+
+/// Columns with one name collapse to the last in an object row, and only that one counts toward the size limit.
+#[test]
+fn duplicate_columns_are_answered_and_counted_once() {
+    let mut connection = connection();
+    let select = [query("SELECT 1 AS a, 2 AS b, 3 AS a", json!([]))];
+    let rows = exec(&mut connection, &select, false).unwrap();
+    assert_eq!(rows[0]["results"], json!([{"a": 3, "b": 2}]));
+    let raw = exec(&mut connection, &select, true).unwrap();
+    assert_eq!(
+        raw[0]["results"],
+        json!({"columns": ["a", "b", "a"], "rows": [[1, 2, 3]]})
+    );
+    // 30 values of 2 MB, of which one is answered.
+    let column = "hex(zeroblob(999000)) AS a";
+    let sql = format!("SELECT {}", [column; 30].join(", "));
+    assert!(exec(&mut connection, &[query(&sql, json!([]))], false).is_ok());
+    assert!(exec(&mut connection, &[query(&sql, json!([]))], true).is_err());
 }
 
 /// The 50 MB limit is per statement and counts the JSON that is sent; a request's results together must fit a message.
@@ -294,21 +391,13 @@ fn result_sizes_are_limited_per_statement_and_in_total() {
 }
 
 #[test]
-fn json_lengths_match_the_text_sent() {
-    for value in [
-        ValueRef::Null,
-        ValueRef::Integer(-12),
-        ValueRef::Real(1.5),
-        ValueRef::Text("a\"\n\u{1}å".as_bytes()),
-        ValueRef::Blob(&[]),
-        ValueRef::Blob(&[0, 9, 10, 99, 100, 255]),
-    ] {
-        assert_eq!(
-            json_len(value),
-            to_json(value).to_string().len(),
-            "{value:?}"
-        );
-    }
+fn values_are_answered_as_json() {
+    let mut connection = connection();
+    let select = "SELECT NULL AS n, -12 AS i, 1.5 AS r, 'a\"' || char(10, 1) || 'å' AS t, x'' AS e, x'0009FF' AS b";
+    assert_eq!(
+        exec(&mut connection, &[query(select, json!([]))], false).unwrap()[0]["results"],
+        json!([{"n": null, "i": -12, "r": 1.5, "t": "a\"\n\u{1}å", "e": [], "b": [0, 9, 255]}])
+    );
 }
 
 #[test]
@@ -398,12 +487,22 @@ fn interruptions_and_full_databases_answer_cloudflares_messages() {
 
 #[test]
 fn envelopes_carry_the_result_or_the_error() {
+    let parsed = |body: Vec<u8>| serde_json::from_slice::<Json>(&body).unwrap();
     assert_eq!(
-        envelope(Ok(json!([1]))),
-        json!({"result": [1], "success": true, "errors": [], "messages": []})
+        parsed(envelope(Ok(Vec::new()))),
+        json!({"result": [], "success": true, "errors": [], "messages": []})
+    );
+    let statement = || Statement {
+        results: b"[]".to_vec(),
+        meta: json!({}),
+    };
+    let one = json!({"results": [], "success": true, "meta": {}});
+    assert_eq!(
+        parsed(envelope(Ok(vec![statement(), statement()])))["result"],
+        json!([one, one])
     );
     assert_eq!(
-        envelope(Err(Refused(404, 7404, "gone".into()))),
+        parsed(envelope(Err(Refused(404, 7404, "gone".into())))),
         json!({"result": null, "success": false, "errors": [{"code": 7404, "message": "gone"}], "messages": []})
     );
 }

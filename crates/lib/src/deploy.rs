@@ -124,9 +124,21 @@ pub struct Binding {
 }
 
 impl Deployment {
-    /// The decoded [`Settings`].
+    /// The decoded [`Settings`], whose every binding names at most one target.
     pub fn settings(&self) -> Result<Settings, Status> {
-        Settings::decode(self.settings.as_slice()).map_err(|e| Status::data_loss(e.to_string()))
+        let settings = Settings::decode(self.settings.as_slice())
+            .map_err(|e| Status::data_loss(e.to_string()))?;
+        match settings
+            .bindings
+            .iter()
+            .find(|b| !b.durable_object.is_empty() && !b.d1.is_empty())
+        {
+            Some(b) => Err(Status::data_loss(format!(
+                "binding {} names both a Durable Object namespace and a D1 database",
+                b.name
+            ))),
+            None => Ok(settings),
+        }
     }
 
     pub fn bundle(&self) -> Option<Hash> {
@@ -300,6 +312,9 @@ impl Deployer {
             wait,
             activate,
         } = deploy;
+        record
+            .settings()
+            .map_err(|e| Error::Invalid(format!("settings: {}", e.message())))?;
         let mut bundles = files.iter().filter(|f| f.path.is_none());
         record.bundle = bundles
             .next()

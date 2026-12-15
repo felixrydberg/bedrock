@@ -284,7 +284,10 @@ impl Storage {
 thread_local! {
     static GUARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DEADLINE: std::cell::Cell<Option<tokio::time::Instant>> = const { std::cell::Cell::new(None) };
-    static INSERTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The table a top-level INSERT names, set by the authorizer; `None` while a statement is prepared, until it names one.
+    static TARGET: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(Some(String::new())) };
+    /// Whether a row with a row ID was inserted into [`TARGET`], set by the update hook.
+    static INSERTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// SQLite instructions between two checks of [`deadline`].
@@ -328,9 +331,21 @@ pub fn deadline<R>(at: tokio::time::Instant, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Fails as an interrupted statement once the [`deadline`] has passed. SQLite counts instructions per statement, so a
+/// run of short statements never reaches the progress handler.
+pub(crate) fn in_time() -> rusqlite::Result<()> {
+    if expired() {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+            None,
+        ));
+    }
+    Ok(())
+}
+
 /// Runs `f`, whose statements are customer SQL (#118 / S-10): while it runs, statements prepared on this thread may not
-/// name a table starting `_cf_` (the hidden tables), attach a database, control the transaction or run a pragma outside
-/// [`PRAGMAS`]. SQLite asks the authorizer while it prepares, on the calling thread.
+/// name a table starting `_cf_` (the hidden tables), attach a database, control the transaction, create a temporary object
+/// (it would live on this connection only, which closes on a page miss) or run a pragma outside [`PRAGMAS`]. SQLite asks the authorizer while it prepares, on the calling thread.
 pub fn guarded<R>(f: impl FnOnce() -> R) -> R {
     struct Reset;
     impl Drop for Reset {
@@ -343,16 +358,36 @@ pub fn guarded<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Runs `prepare` under [`guarded`] and returns whether a statement it prepared is itself an INSERT, not one whose
-/// triggers insert.
-pub(crate) fn inserting<R>(prepare: impl FnOnce() -> R) -> (R, bool) {
-    INSERTS.set(false);
+/// Prepares a statement under [`guarded`], so that [`inserted`] answers for it once it ran.
+pub(crate) fn inserting<R>(prepare: impl FnOnce() -> R) -> R {
+    INSERTED.set(false);
+    TARGET.set(None);
     let prepared = prepare();
-    (prepared, INSERTS.get())
+    // Statements a virtual table prepares while this one runs name no target.
+    TARGET.with_borrow_mut(|target| {
+        target.get_or_insert_default();
+    });
+    prepared
 }
 
-/// The pragmas customer SQL may run, as Cloudflare's.
+/// The last row ID the statement of the last [`inserting`] itself inserted: none for a table without row IDs, for an
+/// UPSERT that updated, or for rows only its triggers inserted.
+pub(crate) fn inserted(connection: &Connection) -> Option<i64> {
+    INSERTED.get().then(|| connection.last_insert_rowid())
+}
+
+/// Whether a row inserted into `table` is one of `target`'s: the table itself, or the shadow table that holds a virtual
+/// table's row IDs, as SQLite reports no insert into the virtual table itself.
+fn holds(target: &str, table: &str) -> bool {
+    !target.is_empty()
+        && table
+            .strip_prefix(target)
+            .is_some_and(|rest| matches!(rest, "" | "_content" | "_docsize" | "_rowid"))
+}
+
+/// The pragmas customer SQL may run, as Cloudflare's, and `data_version`, which FTS5 reads itself.
 const PRAGMAS: &[&str] = &[
+    "data_version",
     "table_list",
     "table_info",
     "table_xinfo",
@@ -373,24 +408,40 @@ const PRAGMAS: &[&str] = &[
     "reverse_unordered_selects",
 ];
 
-/// Installs the authorizer [`guarded`] relies on, and SQLite's defensive mode, which refuses writes to the schema
+/// Installs the authorizer [`guarded`] relies on, the hook behind [`inserted`], and SQLite's defensive mode, which refuses writes to the schema
 /// table.
 pub fn restrict(connection: &mut Connection) -> rusqlite::Result<()> {
     use rusqlite::config::DbConfig;
-    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use rusqlite::hooks::{Action, AuthAction, AuthContext, Authorization};
     connection.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    connection.update_hook(Some(|action, _: &str, table: &str, _| {
+        if action == Action::SQLITE_INSERT
+            && TARGET.with_borrow(|target| target.as_deref().is_some_and(|t| holds(t, table)))
+        {
+            INSERTED.set(true);
+        }
+    }))?;
     connection.authorizer(Some(|context: AuthContext<'_>| {
         if !GUARDED.get() {
             return Authorization::Allow;
         }
-        if matches!(context.action, AuthAction::Insert { .. }) && context.accessor.is_none() {
-            INSERTS.set(true);
+        if let AuthAction::Insert { table_name } = context.action
+            && context.accessor.is_none()
+        {
+            TARGET.with_borrow_mut(|target| {
+                target.get_or_insert_with(|| table_name.to_owned());
+            });
         }
         match context.action {
             AuthAction::Attach { .. }
             | AuthAction::Detach { .. }
             | AuthAction::Transaction { .. }
-            | AuthAction::Savepoint { .. } => Authorization::Deny,
+            | AuthAction::Savepoint { .. }
+            | AuthAction::CreateTempTrigger { .. } => Authorization::Deny,
+            // Creating any other temporary object inserts into that database's schema table, `temp.x` included.
+            AuthAction::Insert { .. } if context.database_name == Some("temp") => {
+                Authorization::Deny
+            }
             // Others could change the journal, locking or page size the VFS relies on, or the schema's protection.
             AuthAction::Pragma { pragma_name, .. }
                 if !PRAGMAS.iter().any(|p| pragma_name.eq_ignore_ascii_case(p)) =>

@@ -121,17 +121,18 @@ impl HostChannel for Memory {
                 });
                 let tx = connection.transaction().unwrap();
                 let raw = matches!(path, crate::sandbox::D1Path::Raw);
-                let (status, envelope) = match d1::run(&tx, &queries, raw) {
-                    Ok(results) => {
-                        tx.commit().unwrap();
-                        (200, d1::envelope(Ok(Json::Array(results))))
-                    }
-                    Err(error) => (400, d1::envelope(Err(d1::refusal(&error)))),
-                };
+                let (status, envelope) =
+                    match d1::run(&tx, &queries, raw, &bedrock_lib::monotonic_now) {
+                        Ok(results) => {
+                            tx.commit().unwrap();
+                            (200, d1::envelope(Ok(results)))
+                        }
+                        Err(error) => (400, d1::envelope(Err(d1::refusal(&error)))),
+                    };
                 return Ok(HostReply::Response(pb::HttpResponse {
                     status,
                     headers: Vec::new(),
-                    body: envelope.to_string().into_bytes(),
+                    body: envelope,
                 }));
             }
             HostOp::Fetch {

@@ -2,8 +2,11 @@
 //! namespace [`NAMESPACE_ID`], whose ID is the database ID. Its record is `d1/{id}` in Quicksilver's `infrastructure`
 //! namespace and holds the owner and name; read replicas and other settings come later.
 //!
-//! [`create`] writes a new record; [`delete`] marks it [`State::Deleting`], after which the actor refuses every
-//! request. Purging a deleted database's storage, and the management REST API, are follow-ups.
+//! [`create`] writes a new record; [`delete`] marks it [`State::Deleting`], after which the actor refuses every request
+//! once its Quicksilver replica has that record. Purging a deleted database's storage, and the management REST API, are
+//! follow-ups.
+
+use std::time::Duration;
 
 use prost::Message;
 use tonic::{Code, Status};
@@ -18,6 +21,8 @@ pub const NAMESPACE_ID: &str = "d1";
 const PREFIX: &str = "d1/";
 /// Records this code writes; any other version is refused rather than misread.
 pub const FORMAT_VERSION: u32 = 1;
+/// Cloudflare's SQL query duration limit; it covers the whole batch.
+pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// Conflicting writes tolerated before [`delete`] gives up.
 const PLANS: u32 = 16;
 
@@ -145,6 +150,10 @@ fn topology_error(error: actors::Error) -> cdn::Error {
 /// Marks database `id` deleting; `Ok(None)` when there is no such database. Returns the revision from which the
 /// deleting record is readable. `None` may come from a replica still behind the database's creation: the management
 /// endpoint must pass [`create`]'s revision, or read from the writer, before it answers "not found".
+///
+/// The record alone is no fence: until the holder's replica has it, the database still runs SQL. The endpoint must also
+/// delete the actor, as a KV purge does, before it answers success: its tombstone in the slots refuses every later claim
+/// and append.
 pub async fn delete(
     client: &Client,
     bulks: &dyn Bulks,

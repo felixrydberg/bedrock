@@ -3,9 +3,10 @@
 //!
 //! - Batches go to the database's actor through the Gateway as Cloudflare query requests. Each batch inserts ten rows
 //!   tagged with its number and increments a counter, in one transaction.
-//! - The holder named by the slots' claims is killed once a seeded batch's entry reached a slot, before any slot's
-//!   answer can return. The other host takes the actor over and serves the next batches.
-//! - Every batch is then present whole or absent whole, every acknowledged batch is present, and the counter equals
+//! - For a seeded batch, the links from the slots back to the holder named by their claims are cut first, so no slot's
+//!   answer can return. The holder is killed once a seeded number of slots hold the batch's entry. The other host takes
+//!   the actor over and serves the next batches.
+//! - Every batch is then present whole, with exactly its ten rows, or absent whole, every acknowledged batch is present, and the counter equals
 //!   the number of batches present: no batch is ever partly applied, across the kill included.
 //! - A batch whose last statement fails leaves nothing; a public request of another owner is refused; a deleted
 //!   database answers 404.
@@ -34,11 +35,11 @@ use bedrock_lib::transport::Peers;
 use bedrock_lib::volume as pb;
 use bedrock_sim::harness;
 use bedrock_volume::{VolumeConfig, store};
+use madsim::net::NetSim;
 use madsim::rand::{Rng, thread_rng};
 use madsim::runtime::{Handle, NodeHandle, Runtime};
 use prost::Message;
 use serde_json::{Value as Json, json};
-use tokio::time::sleep;
 
 const API: &str = "10.0.9.1";
 const TOKEN: &str = "simulation-writer-token";
@@ -201,10 +202,9 @@ fn claims(disks: &Disks, actor: &pb::Actor) -> Vec<pb::ClaimRecord> {
         .collect()
 }
 
-/// The highest entry any slot holds.
-fn end(claims: &[pb::ClaimRecord]) -> u64 {
-    let seq = |c: &pb::ClaimRecord| c.end.as_ref().map_or(0, |end| end.seq);
-    claims.iter().map(seq).max().unwrap_or(0)
+/// The last entry a slot holds.
+fn end(claim: &pb::ClaimRecord) -> u64 {
+    claim.end.as_ref().map_or(0, |end| end.seq)
 }
 
 async fn scenario() -> Vec<String> {
@@ -243,9 +243,10 @@ async fn scenario() -> Vec<String> {
             bedrock_quicksilver::run(service(&name, ip, &["quicksilver"]))
         });
     }
+    let mut volumes = Vec::new();
     for (i, ip) in VOLUMES.into_iter().enumerate() {
         let name = format!("volume-{i}");
-        spawn(&name.clone(), ip, move || {
+        let volume = spawn(&name.clone(), ip, move || {
             bedrock_volume::run(VolumeConfig {
                 service: service(&name, ip, &[]),
                 s3: None,
@@ -253,6 +254,7 @@ async fn scenario() -> Vec<String> {
                 cache_mb: 64,
             })
         });
+        volumes.push(volume.id());
     }
     spawn("gw", GATEWAY, || {
         bedrock_gateway::run(GatewayConfig {
@@ -277,11 +279,9 @@ async fn scenario() -> Vec<String> {
     let id = ActorId::from_name(&regions, "eu", d1::NAMESPACE_ID, "orders")
         .unwrap()
         .to_string();
-    // Under one network hop (madsim sends take 1 ms or more) with the barrier's 100 µs poll, so no slot's answer to
-    // the append has reached the holder when it dies.
-    let (killed_batch, delay_us) = (
+    let (killed_batch, held) = (
         thread_rng().gen_range(2..BATCHES - 2),
-        thread_rng().gen_range(0..900u64),
+        thread_rng().gen_range(1..=VOLUMES.len()),
     );
     let record = |state: d1::State| {
         d1::Database {
@@ -299,7 +299,7 @@ async fn scenario() -> Vec<String> {
         .ip("10.0.9.90".parse().unwrap())
         .build()
         .spawn(async move {
-            let mut trace = vec![format!("kill during batch {killed_batch} after {delay_us} µs")];
+            let mut trace = vec![format!("kill during batch {killed_batch} once {held} slots hold it")];
             let (topology_at, record_at) = (topology_key("eu"), d1::key(&id).unwrap());
             until("topology write", Duration::from_secs(60), || {
                 put(&topology_at, topology.encode_to_vec(), "1")
@@ -342,31 +342,27 @@ async fn scenario() -> Vec<String> {
             let mut acknowledged = Vec::new();
             for n in 1..=BATCHES {
                 let answer = if n == killed_batch {
-                    let before = end(&claims(&disk_view, &d1::actor(&id)));
+                    let actor = d1::actor(&id);
+                    let claimed = claims(&disk_view, &actor);
+                    let before = claimed.iter().map(end).max().unwrap();
+                    let newest = claimed.iter().max_by_key(|c| c.epoch).unwrap();
+                    let holder = newest.holder.clone().unwrap().host;
+                    for volume in &volumes {
+                        NetSim::current().clog_link(*volume, hosts[&holder].id());
+                    }
                     let in_flight = {
                         let (client, id) = (client.clone(), id.clone());
                         tokio::spawn(async move { query(&client, &id, batch(n), None).await })
                     };
-                    let appended = async {
-                        loop {
-                            let claims = claims(&disk_view, &d1::actor(&id));
-                            if end(&claims) > before {
-                                break claims;
-                            }
-                            sleep(Duration::from_micros(100)).await;
-                        }
-                    };
-                    let appended = tokio::time::timeout(Duration::from_secs(30), appended)
-                        .await
-                        .expect("the batch never reached its append");
-                    let holder = appended.iter().max_by_key(|c| c.epoch).unwrap();
-                    let holder = holder.holder.clone().unwrap().host;
-                    sleep(Duration::from_micros(delay_us)).await;
+                    let (within, poll) = (Duration::from_secs(3), Duration::from_micros(100));
+                    harness::until_some("the batch's append", within, poll, || async {
+                        let claims = claims(&disk_view, &actor);
+                        (claims.iter().filter(|c| end(c) > before).count() >= held).then_some(())
+                    })
+                    .await;
                     assert!(
                         !in_flight.is_finished()
-                            && claims(&disk_view, &d1::actor(&id))
-                                .iter()
-                                .all(|c| c.committed <= before),
+                            && claims(&disk_view, &actor).iter().all(|c| c.committed <= before),
                         "the append committed before its holder was killed"
                     );
                     Handle::current().kill(hosts[&holder].id());
@@ -402,21 +398,22 @@ async fn scenario() -> Vec<String> {
                     &client,
                     &id,
                     json!({"batch": [
-                        {"sql": "SELECT batch, count(*) AS rows FROM rows GROUP BY batch ORDER BY batch"},
+                        {"sql": "SELECT batch, i FROM rows ORDER BY batch, i"},
                         {"sql": "SELECT n FROM counter"},
                     ]}),
                     None,
                 )
             })
             .await;
-            let groups = read["result"][0]["results"].as_array().unwrap();
-            let present: Vec<u64> = groups
-                .iter()
-                .map(|g| {
-                    assert_eq!(g["rows"], json!(ROWS), "a partly applied batch: {g}");
-                    g["batch"].as_u64().unwrap()
-                })
-                .collect();
+            let mut batches: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+            for row in read["result"][0]["results"].as_array().unwrap() {
+                let column = |name: &str| row[name].as_u64().unwrap();
+                batches.entry(column("batch")).or_default().push(column("i"));
+            }
+            for (n, rows) in &batches {
+                assert!(rows.iter().copied().eq(0..ROWS), "batch {n} partly applied: {rows:?}");
+            }
+            let present: Vec<u64> = batches.into_keys().collect();
             for n in &acknowledged {
                 assert!(present.contains(n), "acknowledged batch {n} is missing");
             }

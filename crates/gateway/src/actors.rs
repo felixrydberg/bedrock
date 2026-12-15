@@ -24,9 +24,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use bedrock_lib::actors::{self, ActorId, Kind, Regions, Topology};
 use bedrock_lib::admin::Admin;
-use bedrock_lib::client::{Client, Location, targeted};
+use bedrock_lib::client::{Client, Location, event_timeout, targeted};
 use bedrock_lib::datasets::capabilities::COMPUTE;
-use bedrock_lib::transport::Peers;
+use bedrock_lib::transport::{Class, Peers};
 use bedrock_lib::volume as pb;
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
@@ -377,7 +377,7 @@ impl Router {
         let dispatch = Dispatch::default();
         let result = self
             .client
-            .through_gateways(&target, |channel| {
+            .through_gateways_within(&target, event_timeout(actor.kind), |channel| {
                 let request = targeted(request.clone(), COMPUTE, &target.cell);
                 dispatch.send(async move {
                     pb::actors_client::ActorsClient::new(channel)
@@ -433,12 +433,13 @@ impl Router {
                 }
             }
         };
+        let timeout = event_timeout(actor.kind);
         let request = pb::InvokeRequest {
             host: String::new(),
             ..request
         };
         self.client
-            .call_member(&member, |channel| async move {
+            .call_member_on(&member, Class::Control, timeout, |channel| async move {
                 pb::actors_client::ActorsClient::new(channel)
                     .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
                     .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
