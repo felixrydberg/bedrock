@@ -296,6 +296,7 @@ dependencies = [
  "object_store",
  "prometheus-client",
  "serde",
+ "sha2",
  "tempfile",
  "tokio-stream",
  "tracing",
