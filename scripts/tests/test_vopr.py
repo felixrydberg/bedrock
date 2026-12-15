@@ -92,6 +92,7 @@ class SweepTests(unittest.TestCase):
             fixtures = {
                 "xargs": (
                     '#!/bin/bash\n'
+                    'cat >/dev/null\n'
                     'logs="${!#}"\n'
                     'if [ "$FAILED_SEED" = 1 ]; then touch "$logs/1.failed"; "$TEST_BIN" > "$logs/1.log"; fi\n'
                     'exit 42\n'
@@ -117,6 +118,7 @@ class SweepTests(unittest.TestCase):
     def test_default_parallelism_capped_at_four_and_overridable(self):
         xargs_stub = (
             '#!/bin/bash\n'
+            'cat >/dev/null\n'
             'while [ $# -gt 0 ]; do\n'
             '  if [ "$1" = "-P" ]; then echo "$2" > "$JOBS_FILE"; shift 2; continue; fi\n'
             '  shift\n'
