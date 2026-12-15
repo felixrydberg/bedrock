@@ -144,7 +144,8 @@ then reads the path row and the artifact from the CDN.
   ranges without S3. When S3 cannot be read, a node asks the artifact's holders for the manifest (`Manifest` RPC), so
   ranges and repairs go on without S3. A fill still checks the whole SHA-256; a range is then checked only against that
   holder's manifest, which is never remembered. Artifacts stored before manifests are read whole, so over the budget
-  they cannot be read. Streaming uploads are a follow-up.
+  they cannot be read. Streaming uploads are
+  #200 / B-49b.
 - Additional storage adapters.
 
 ---

@@ -190,6 +190,7 @@ Rules this implies:
 | [B-46](https://github.com/felixrydberg/bedrock/issues/94) | Optional unreplicated L1 and popularity-based retention | CDN | `cdn/artifact_storage`, `cdn/retention` | B-44 |
 | [B-47](https://github.com/felixrydberg/bedrock/issues/95) | Filesystem `CacheStorage` adapter | CDN | `cdn/artifact_storage` | B-36 |
 | [B-49](https://github.com/felixrydberg/bedrock/issues/96) | Large-object and range transfers | CDN | `cdn/artifact_transfer` | B-36 |
+| [B-49b](https://github.com/felixrydberg/bedrock/issues/200) | Streaming uploads for large artifacts in `Publisher` | CDN | `lib/cdn` | B-49 |
 | **L — Compute and deploy control plane (future)** |||||
 | [B-50](https://github.com/felixrydberg/bedrock/issues/97) | Deploy control plane: publish, activate, roll back, delete | Compute | not decided | B-24, B-33, B-45 |
 | [B-51](https://github.com/felixrydberg/bedrock/issues/98) | Gateway: Worker and Pages request routing | Compute | `gateway` | B-35, B-50, B-57 |
