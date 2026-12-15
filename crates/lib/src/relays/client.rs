@@ -374,12 +374,19 @@ impl Session {
                         },
                     };
                     let held: BTreeSet<Scope> = resumed.iter().map(Consumer::scope).collect();
-                    resumed.extend(Consumer::missing(
+                    let missing = match Consumer::missing(
                         &dataset,
                         range,
                         &target.engine,
                         |scope| held.contains(scope),
-                    )?);
+                    ) {
+                        Err(error) if local(&error) => {
+                            tracing::warn!(%dataset, %error, "held range unreadable; waiting for the relays");
+                            continue;
+                        }
+                        missing => missing?,
+                    };
+                    resumed.extend(missing);
                     if groups.insert((dataset, range), target.engine).is_some() {
                         return Err(Status::invalid_argument("duplicate relay range"));
                     }
