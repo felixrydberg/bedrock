@@ -979,22 +979,50 @@ async fn finish(
             format!("{}: {status}", node.name)
         })?;
     }
+    let mut saw_kv_membership = false;
     for relay in cluster.of(Kind::Relay) {
         let address = format!("127.0.0.1:{}", relay.admin);
         let answer = request(None, &address, "GET", "/metrics", &[], Vec::new()).await;
-        // A complete /metrics page with no customer-KV dataset traffic on the relay.
-        let customer = answer.as_ref().and_then(|(status, body)| {
+        // A complete /metrics page proving no relay ever received a customer-KV follow and that
+        // bedrock-kv subscribed only to membership.
+        let check = answer.as_ref().and_then(|(status, body)| {
             let page = String::from_utf8_lossy(body);
             (*status == 200 && page.trim_end().ends_with("# EOF")).then(|| {
-                page.lines()
-                    .any(|line| !line.starts_with('#') && line.contains("dataset=\"kv\""))
+                let mut membership = false;
+                let mut forbidden = Vec::new();
+                for line in page
+                    .lines()
+                    .filter(|l| l.starts_with("bedrock_relay_follows_total{"))
+                {
+                    if line.contains(r#"service="kv""#) && line.contains(r#"dataset="membership""#)
+                    {
+                        membership = true;
+                    }
+                    if line.contains(r#"dataset="kv""#)
+                        || (line.contains(r#"service="kv""#)
+                            && !line.contains(r#"dataset="membership""#))
+                    {
+                        forbidden.push(line.to_owned());
+                    }
+                }
+                (membership, forbidden)
             })
         });
+        if let Some((true, _)) = &check {
+            saw_kv_membership = true;
+        }
         expect(
-            "no customer-KV relay subscription",
-            customer == Some(false),
-            || format!("{}: /metrics: {answer:?}", relay.name),
+            "no customer-KV or non-membership kv-service relay subscription",
+            matches!(&check, Some((_, forbidden)) if forbidden.is_empty()),
+            || format!("{}: /metrics: {check:?} {answer:?}", relay.name),
         )?;
     }
+    expect(
+        "at least one relay observed bedrock-kv following membership",
+        saw_kv_membership,
+        || {
+            "no relay reported bedrock_relay_follows_total for service=\"kv\", dataset=\"membership\"".into()
+        },
+    )?;
     Ok(())
 }

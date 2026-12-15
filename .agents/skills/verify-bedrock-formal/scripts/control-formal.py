@@ -29,7 +29,7 @@ SPEC_DIR = REPO_ROOT / "docs" / "spec"
 TLC_SH = REPO_ROOT / "scripts" / "tlc.sh"
 DEFAULT_EVIDENCE_ROOT = Path.home() / ".cache" / "bedrock-evidence"
 MAX_WORKERS = 4
-SYNC_COMMIT = "1990753732a113701987c76e8e2e8ad32710c5eb"
+SYNC_COMMIT = "53b7c5c9da36289bbfd23d3ce8d4dd95980c7349"
 
 # Maps path prefixes in crates/ or docs/spec/ to the TLC models in scripts/tlc.sh that cover them.
 COVERAGE_RULES: list[tuple[str, list[str]]] = [

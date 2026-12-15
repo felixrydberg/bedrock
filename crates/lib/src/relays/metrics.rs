@@ -22,6 +22,12 @@ struct Service {
     service: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
+struct ServiceDataset {
+    service: String,
+    dataset: String,
+}
+
 type Lag = Family<Dataset, Histogram, fn() -> Histogram>;
 
 pub(super) struct Stats {
@@ -29,6 +35,7 @@ pub(super) struct Stats {
     events_out: Family<Dataset, Counter>,
     lag: Lag,
     full: Family<Service, Counter>,
+    follows_by_service: Family<ServiceDataset, Counter>,
     #[cfg(any(test, feature = "test-support"))]
     follows: Family<Dataset, Counter>,
     #[cfg(any(test, feature = "test-support"))]
@@ -47,6 +54,7 @@ impl Default for Stats {
             events_out: Family::default(),
             lag: Family::new_with_constructor(lag_histogram),
             full: Family::default(),
+            follows_by_service: Family::default(),
             #[cfg(any(test, feature = "test-support"))]
             follows: Family::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -101,6 +109,28 @@ impl Hub {
         )
     }
 
+    /// Records a subscriber's live `Follow` by its service and dataset.
+    pub(super) fn followed(&self, id: u64, dataset: &str) {
+        let service = self
+            .0
+            .subscribers
+            .lock()
+            .unwrap()
+            .get(&id)
+            .and_then(|sub| sub.member.as_ref().map(|m| m.service.clone()))
+            .unwrap_or_else(|| NONE.into());
+        self.0
+            .stats
+            .follows_by_service
+            .get_or_create(&ServiceDataset {
+                service,
+                dataset: dataset.to_owned(),
+            })
+            .inc();
+        #[cfg(any(test, feature = "test-support"))]
+        self.0.stats.followed(dataset);
+    }
+
     /// Disconnects a subscriber whose queue stayed full, counting it by service.
     pub(super) fn drop_full(&self, id: u64) {
         let service = self.0.subscribers.lock().unwrap().get(&id).map(|sub| {
@@ -140,6 +170,11 @@ pub fn register(admin: &Admin, hub: &Hub, tier: &str, cell: &str) {
                 "relay_full_queue_disconnects",
                 "Subscribers disconnected because their queue stayed full",
                 stats.full.clone(),
+            );
+            registry.register(
+                "relay_follows",
+                "Live follow requests received, by subscriber service and dataset",
+                stats.follows_by_service.clone(),
             );
         },
     );

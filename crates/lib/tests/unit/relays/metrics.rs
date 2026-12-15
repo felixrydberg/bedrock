@@ -111,8 +111,15 @@ fn full_queue_disconnects_are_counted_by_service() {
             reported: BTreeMap::new(),
         },
     );
+    hub.followed(1, "cdn");
     hub.drop_full(1);
     let rendered = admin.render();
+    assert!(
+        rendered.contains(
+            r#"bedrock_relay_follows_total{tier="cell",cell="c1",service="cdn",dataset="cdn"} 1"#
+        ),
+        "{rendered}"
+    );
     assert!(
         rendered.contains(
             r#"bedrock_relay_full_queue_disconnects_total{tier="cell",cell="c1",service="cdn"} 1"#

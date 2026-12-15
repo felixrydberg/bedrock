@@ -259,9 +259,8 @@ impl pb::relay_server::Relay for Hub {
                             received = crate::monotonic_now();
                             match request.kind {
                                 Some(pb::relay_request::Kind::Follow(f)) => {
-                                    #[cfg(any(test, feature = "test-support"))]
                                     if selectable(&f) {
-                                        hub.0.stats.followed(&f.dataset);
+                                        hub.followed(id, &f.dataset);
                                     }
                                     hub.follow(id, f, Vec::new(), false).await
                                 }

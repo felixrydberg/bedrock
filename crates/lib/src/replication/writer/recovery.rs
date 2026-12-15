@@ -188,7 +188,14 @@ impl Writer {
         tokio::spawn(async move {
             loop {
                 let requested = ns.flow.lock().unwrap().requested;
-                let _ = writer.cleanup(&ns.dataset, &ns.name).await;
+                if let Err(error) = writer.cleanup(&ns.dataset, &ns.name).await {
+                    tracing::warn!(
+                        dataset = %ns.dataset,
+                        namespace = %ns.name,
+                        %error,
+                        "background retention cleanup failed"
+                    );
+                }
                 let mut flow = ns.flow.lock().unwrap();
                 if flow.requested <= requested {
                     flow.running = false;

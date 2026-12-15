@@ -283,6 +283,37 @@ fn a_join_guard_leaves_the_heartbeat_set_when_dropped() {
         fourth.claimed.push(9);
         drop(fourth);
         assert!(!host.lock().contains_key(""));
+
+        // Retiring an unreachable idle node past DEAD_NODE stops active polling, but preserves its
+        // unacknowledged endings so the first heartbeat after a later join still delivers them.
+        let now = bedrock_lib::monotonic_now();
+        assert_eq!(
+            host.active_slots(now + Duration::from_secs(1)).len(),
+            3,
+            "freshly queued endings still get a DEAD_NODE retry window"
+        );
+        assert!(
+            host.active_slots(now + Duration::from_secs(7)).is_empty(),
+            "idle dead nodes leave the active heartbeat set past DEAD_NODE"
+        );
+        assert!(host.lock().is_empty());
+
+        let fifth = host.join(&slots, &pb::Actor::default());
+        let restored = host.lock();
+        for slot in &slots {
+            let epochs: Vec<u64> = restored[&slot.address]
+                .ended
+                .iter()
+                .map(|e| e.epoch)
+                .collect();
+            assert!(
+                epochs.contains(&4) && epochs.contains(&7),
+                "rejoining {} must restore stashed endings, got {epochs:?}",
+                slot.address
+            );
+        }
+        drop(restored);
+        drop(fifth);
     });
 }
 

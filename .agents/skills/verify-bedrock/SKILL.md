@@ -49,7 +49,7 @@ Use the helper CLI `.agents/skills/verify-bedrock/scripts/control-bedrock.py`:
 - **Run VOPR quick regression or replay:** `control-bedrock.py vopr quick --evidence ~/.cache/bedrock-evidence/<run_id>` or `control-bedrock.py vopr replay <seed> --evidence ~/.cache/bedrock-evidence/<run_id>`
 - **Launch isolated real-binary stack:** `control-bedrock.py stack launch --run-id <id>`
 - **Write / delete through real `bedrock-api` HTTP:** `control-bedrock.py stack write --run-id <id> --dataset quicksilver --namespace infrastructure --key smoke/k1 --value v1 --idempotency-key req-1 --evidence ~/.cache/bedrock-evidence/<run_id>`
-- **Inspect real admin & introspection endpoints:** `control-bedrock.py stack admin --run-id <id> --node relay --path /introspect/namespaces --evidence ~/.cache/bedrock-evidence/<run_id>`
+- **Inspect real admin endpoints:** `control-bedrock.py stack admin --run-id <id> --node relay --path /metrics --evidence ~/.cache/bedrock-evidence/<run_id>` (admin exposes `/health`, `/ready`, and `/metrics`)
 - **Run real-binary crash scenarios:** `control-bedrock.py crash kv --evidence ~/.cache/bedrock-evidence/<run_id>` (or `run`, `volume`, `operations`, `cdn`)
 
 Every mutating or build command supports `--dry-run` to preview exact commands, environment variables, and paths before execution.
@@ -57,7 +57,7 @@ Every mutating or build command supports `--dry-run` to preview exact commands, 
 ## Evidence
 
 - Store proof artifacts in `~/.cache/bedrock-evidence/<run_id>/` (default; persists across WSL auto-idle restarts unlike `/tmp`, and stays outside the repo and `/tmp/bedrock-verify-*`).
-- Every proof must include: the exact command, exit code, git commit (`HEAD`), observed response/log output, and a read-only confirmation of the resulting state (for example, `/introspect/namespaces` or a reader query after a write, not just the HTTP 200 write acknowledgement).
+- Every proof must include: the exact command, exit code, git commit (`HEAD`), observed response/log output, and a read-only confirmation of the resulting state (for example, relay `/metrics` showing `bedrock_relay_events_in_total` / `bedrock_relay_events_out_total` incremented or a reader query after a write, not just the HTTP 200 write acknowledgement).
 - Exercise the real user/operator path (`PUT`/`DELETE` HTTP, `/client/v4/...` KV routes, real `bedrock_*::run()` handlers, or `scripts/crash.sh`), never internal test-only setters as a substitute.
 - When a real-binary path is blocked by an environment precondition (for example, Docker Desktop is stopped so SeaweedFS cannot start), report the exact unmet precondition and what ran instead — never claim the unrun real-binary check passed.
 

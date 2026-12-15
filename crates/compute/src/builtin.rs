@@ -1,6 +1,6 @@
 //! Built-in customer-KV namespace actor (#126 / S-18), over the shared execution and volume seams.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -170,38 +170,42 @@ impl Kv {
                 if get.keys.is_empty() || get.keys.len() > 100 {
                     return Err(Status::invalid_argument("GET requires 1 to 100 keys").into());
                 }
+                let mut counts: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
                 for key in &get.keys {
                     valid_key(key)?;
+                    *counts.entry(prefixed(DATA, key)).or_default() += 1;
                 }
-                let unique: Vec<Vec<u8>> = get
-                    .keys
-                    .iter()
-                    .map(|k| prefixed(DATA, k))
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                let mut rows = BTreeMap::new();
-                for batch in unique.chunks(32) {
+                let unique: Vec<Vec<u8>> = counts.keys().cloned().collect();
+                let mut rows: BTreeMap<Vec<u8>, Stored> = BTreeMap::new();
+                let mut size = 0usize;
+                for batch in unique.chunks(8) {
                     let keys = batch.to_vec();
-                    rows.extend(previous_rows(
-                        &keys,
-                        self.storage.get(keys.clone()).await?,
-                        &meta,
-                    )?);
+                    let fetched =
+                        previous_rows(&keys, self.storage.get(keys.clone()).await?, &meta)?;
+                    for (key, value) in fetched {
+                        let Some(value) = value.filter(|v| !v.expired(now / 1000)) else {
+                            continue;
+                        };
+                        let count = counts.get(&key).copied().unwrap_or(1);
+                        size = size.saturating_add(value.encoded_len().saturating_mul(count));
+                        if size > kv::MAX_REQUEST {
+                            return Err(
+                                Status::resource_exhausted("GET response exceeds 100 MiB").into()
+                            );
+                        }
+                        rows.insert(key, value);
+                    }
                 }
                 let mut reply = answer(&meta);
-                let mut size = 0;
                 for key in get.keys {
-                    let value = rows
-                        .get(&prefixed(DATA, &key))
-                        .and_then(|v| v.clone())
-                        .filter(|v| !v.expired(now / 1000));
-                    size += value.as_ref().map_or(0, Message::encoded_len);
-                    if size > kv::MAX_REQUEST {
-                        return Err(
-                            Status::resource_exhausted("GET response exceeds 100 MiB").into()
-                        );
-                    }
+                    let full = prefixed(DATA, &key);
+                    let remaining = counts.get_mut(&full).expect("key was counted");
+                    *remaining -= 1;
+                    let value = if *remaining == 0 {
+                        rows.remove(&full)
+                    } else {
+                        rows.get(&full).cloned()
+                    };
                     reply.items.push(Item { key, value });
                 }
                 Ok(reply)
