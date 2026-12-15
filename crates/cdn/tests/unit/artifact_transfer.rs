@@ -975,7 +975,8 @@ async fn with_s3_down_a_holders_manifest_serves_ranges_and_repairs() {
 }
 
 /// A holder whose manifest and bytes are forged under a real artifact's name: they agree chunk by chunk, but the fill
-/// fails the whole SHA-256, caches nothing, and its manifest is not passed on as this node's own.
+/// fails the whole SHA-256, caches nothing, and its manifest is not passed on as this node's own. A whole read ends in
+/// `DATA_LOSS`.
 struct Forging(Hash, Bytes);
 
 #[tonic::async_trait]
@@ -1039,4 +1040,10 @@ async fn a_forged_holder_manifest_fills_nothing_and_is_not_remembered() {
     assert!(reader.cache.size(&hash).await.unwrap().is_none());
     let artifacts = &reader.transfer.artifacts;
     assert!(artifacts.manifest(&hash, true).await.unwrap().is_none());
+
+    let retrieval = retrieval(&reader, &[("h1", &addr)]);
+    for length in [0, real.len() as u64] {
+        let got = retrieve(&retrieval, &hash, 0, length).await.unwrap_err();
+        assert_eq!(got.code(), Code::DataLoss, "{got}");
+    }
 }

@@ -49,6 +49,7 @@ use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
@@ -610,16 +611,20 @@ impl Feed {
 }
 
 /// `span` of an artifact from a stream of its chunks starting at byte `base`, as messages counted toward `flow`. It ends
-/// `NOT_FOUND` if S3 proved the artifact absent before any chunk came.
+/// `NOT_FOUND` if S3 proved the artifact absent before any chunk came. With `whole`, the artifact's SHA-256 when `span` is
+/// all of it, the bytes are hashed as they pass and a mismatch is `DATA_LOSS` in place of the last chunk: the manifest
+/// may be a holder's, which only that holder vouches for.
 fn cut(
     (body, outcome): (Body, Arc<Outcome>),
     base: u64,
     span: std::ops::Range<u64>,
+    whole: Option<Hash>,
     metrics: &Metrics,
     flow: &'static str,
 ) -> Chunks {
     let metrics = metrics.clone();
     let mut at = base;
+    let mut hasher = Sha256::new();
     Box::pin(body.map(move |chunk| {
         let chunk = chunk.map_err(|error| match outcome.absent() {
             true => Status::not_found(error.to_string()),
@@ -629,6 +634,14 @@ fn cut(
         let end = (span.end.min(at + chunk.len() as u64).max(at) - at) as usize;
         let offset = at + start as u64;
         at += chunk.len() as u64;
+        if let Some(hash) = whole {
+            hasher.update(&chunk);
+            if at == span.end && Hash(hasher.finalize_reset().into()) != hash {
+                return Err(Status::data_loss(format!(
+                    "the chunks of {hash} do not match its SHA-256"
+                )));
+            }
+        }
         let data = chunk.slice(start.min(end)..end);
         metrics.moved(flow, &data);
         Ok(pb::Chunk { data, offset })
@@ -730,6 +743,8 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
             body,
             base,
             span,
+            // The peer checks what it fetches.
+            None,
             &self.metrics,
             "to_peer",
         )))
@@ -944,11 +959,13 @@ impl pb::retrieval_server::Retrieval for Retrieval {
         sources.push(Source::S3);
         let chunks = manifest.covering(&span);
         let base = chunks.start * CHUNK;
+        let all = (span == (0..manifest.size)).then_some(hash);
         let body = self.transfer.feed().chunks(lane, manifest, chunks, sources);
         Ok(Response::new(cut(
             body,
             base,
             span,
+            all,
             &self.metrics,
             "to_caller",
         )))
