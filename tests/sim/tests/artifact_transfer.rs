@@ -92,7 +92,7 @@ async fn transfer(server: &str) {
         let mut client = ArtifactTransferClient::new(peers.channel(server, Class::Bulk).unwrap());
         let request = FetchRequest {
             hash: Bytes::copy_from_slice(&hash.0),
-            held_only: false,
+            ..Default::default()
         };
         let call = client.fetch(request);
         let response = peers.call(server, Class::Bulk, TIMEOUT, call).await;
@@ -196,6 +196,7 @@ impl bedrock_cdn::artifact_transfer::pb::artifact_transfer_server::ArtifactTrans
                 sleep(Duration::from_secs(9)).await;
                 let chunk = bedrock_cdn::artifact_transfer::pb::Chunk {
                     data: Bytes::from_static(b"x"),
+                    ..Default::default()
                 };
                 if tx.send(Ok(chunk)).await.is_err() {
                     return;
@@ -210,6 +211,13 @@ impl bedrock_cdn::artifact_transfer::pb::artifact_transfer_server::ArtifactTrans
         _: Request<bedrock_cdn::artifact_transfer::pb::Hashes>,
     ) -> Result<Response<bedrock_cdn::artifact_transfer::pb::Hashes>, Status> {
         Err(Status::unimplemented("held"))
+    }
+
+    async fn manifest(
+        &self,
+        _: Request<bedrock_cdn::artifact_transfer::pb::ManifestRequest>,
+    ) -> Result<Response<bedrock_cdn::artifact_transfer::pb::ManifestReply>, Status> {
+        Err(Status::unimplemented("manifest"))
     }
 }
 

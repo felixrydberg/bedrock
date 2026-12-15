@@ -85,6 +85,18 @@ fn read_error(path: &Path, error: object_store::Error) -> StorageError {
 /// A complete validated artifact, or an absent key. Native engine ranges bypass
 /// this helper and retain their own block integrity checks.
 pub async fn get_checked(store: &dyn ObjectStore, path: &Path) -> StorageResult<Option<Vec<u8>>> {
+    Ok(get_checked_within(store, path, u64::MAX)
+        .await?
+        .map(|body| body.to_vec()))
+}
+
+/// [`get_checked`] for an object of at most `max` bytes, without copying it; a larger one is `Unsupported`, refused
+/// before its body is read.
+pub async fn get_checked_within(
+    store: &dyn ObjectStore,
+    path: &Path,
+    max: u64,
+) -> StorageResult<Option<axum::body::Bytes>> {
     let result = match store.get(path).await {
         Ok(result) => result,
         Err(object_store::Error::NotFound { .. }) => {
@@ -97,6 +109,12 @@ pub async fn get_checked(store: &dyn ObjectStore, path: &Path) -> StorageResult<
         }
         Err(error) => return Err(read_error(path, error)),
     };
+    if result.meta.size > max {
+        return Err(StorageError::Unsupported(context(
+            path.as_ref(),
+            "object exceeds the whole-read limit",
+        )));
+    }
     let expected = result
         .attributes
         .get(&Attribute::Metadata("sha256".into()))
@@ -106,7 +124,7 @@ pub async fn get_checked(store: &dyn ObjectStore, path: &Path) -> StorageResult<
         .await
         .map_err(|error| read_error(path, error))?;
     verify_checksum(path.as_ref(), &body, expected.as_deref())?;
-    Ok(Some(body.to_vec()))
+    Ok(Some(body))
 }
 
 #[cfg(test)]

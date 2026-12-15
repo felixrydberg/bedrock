@@ -207,6 +207,7 @@ impl Side {
             let request = FetchRequest {
                 hash: Bytes::copy_from_slice(&sha256.0),
                 held_only: true,
+                ..Default::default()
             };
             let fetch = async {
                 let mut stream = ArtifactTransferClient::new(channel)
@@ -350,6 +351,7 @@ impl Side {
             .map_err(|e| e.to_string())?;
         let request = RetrieveRequest {
             hash: Bytes::copy_from_slice(&sha256.0),
+            ..Default::default()
         };
         let retrieve = async {
             let mut stream = RetrievalClient::new(channel)
