@@ -11,7 +11,7 @@ use bedrock_lib::relays::Hub;
 use bedrock_lib::relays::client::{Selection, Session, Target};
 use bedrock_lib::replication::pb;
 use bedrock_lib::storage::{
-    KeyRange, Scan, Snapshot, StorageEngine, StorageResult, StorageStats, WriteBatch, WriteOp,
+    KeyRange, Scan, Snapshot, StorageEngine, StorageResult, WriteBatch, WriteOp,
 };
 
 use bedrock_lib::storage::memory::MemoryEngine;
@@ -82,9 +82,6 @@ impl StorageEngine for Recorded {
     }
     fn restore(&self, from: &dyn Snapshot) -> StorageResult<()> {
         self.engine.restore(from)
-    }
-    fn stats(&self) -> StorageResult<StorageStats> {
-        self.engine.stats()
     }
     fn disk_usage(&self) -> StorageResult<u64> {
         self.engine.disk_usage()

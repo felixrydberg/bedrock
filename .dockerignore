@@ -1,2 +1,8 @@
 target
 .git
+docs
+tests
+scripts
+graphify-out
+.claude
+deploy/local-data

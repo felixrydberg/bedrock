@@ -4,11 +4,11 @@ use tokio::time::sleep;
 #[cfg_attr(madsim, tokio::test)]
 async fn cached_values_expire_and_never_answer_a_newer_minimum_revision() {
     let cache = ValueCache::new(&Admin::new(), 1 << 20);
-    cache.fill_at("a", b"k", b"v", 5, bedrock_lib::monotonic_now());
+    cache.fill_at("a", b"k", b"v", 0, 5, bedrock_lib::monotonic_now());
     assert_eq!(cache.get("a", b"k", 5), Some((b"v".to_vec(), 5)));
     assert_eq!(cache.get("a", b"k", 6), None);
     assert_eq!(cache.get("b", b"k", 0), None, "namespaces are separate");
-    cache.fill_at("a", b"k", b"older", 4, bedrock_lib::monotonic_now());
+    cache.fill_at("a", b"k", b"older", 0, 4, bedrock_lib::monotonic_now());
     assert_eq!(cache.get("a", b"k", 0), Some((b"v".to_vec(), 5)));
 
     sleep(Duration::from_secs(CACHE_TTL_SECONDS.into())).await;
@@ -19,27 +19,27 @@ async fn cached_values_expire_and_never_answer_a_newer_minimum_revision() {
 #[cfg_attr(not(madsim), tokio::test(start_paused = true))]
 #[cfg_attr(madsim, tokio::test)]
 async fn delayed_fills_keep_the_source_fetch_deadline_and_value_expiration() {
-    use prost::Message;
     let cache = ValueCache::new(&Admin::new(), 1 << 20);
     let started = bedrock_lib::monotonic_now();
     sleep(Duration::from_secs(59)).await;
-    cache.fill_at("a", b"late", b"v", 1, started);
+    cache.fill_at("a", b"late", b"v", 0, 1, started);
     assert!(cache.get("a", b"late", 0).is_some());
     sleep(Duration::from_secs(1)).await;
     assert!(cache.get("a", b"late", 0).is_none());
-    cache.fill_at("a", b"too-late", b"v", 1, started);
+    cache.fill_at("a", b"too-late", b"v", 0, 1, started);
     assert!(cache.get("a", b"too-late", 0).is_none());
 
     sleep(Duration::from_millis(250)).await;
-    let expiration = namespaces::wall_ms() / 1000 + 2;
-    let remaining = expiration * 1000 - namespaces::wall_ms();
-    let value = bedrock_lib::kv::Stored {
-        value: b"expires sooner".to_vec(),
-        metadata: None,
+    let expiration = bedrock_lib::wall_ms() / 1000 + 2;
+    let remaining = expiration * 1000 - bedrock_lib::wall_ms();
+    cache.fill_at(
+        "a",
+        b"expiring",
+        b"expires sooner",
         expiration,
-    }
-    .encode_to_vec();
-    cache.fill_at("a", b"expiring", &value, 2, bedrock_lib::monotonic_now());
+        2,
+        bedrock_lib::monotonic_now(),
+    );
     assert!(cache.get("a", b"expiring", 0).is_some());
     sleep(Duration::from_millis(remaining)).await;
     assert!(cache.get("a", b"expiring", 0).is_none());
@@ -55,12 +55,13 @@ async fn expired_values_free_their_namespace_share() {
             "hot",
             &n.to_be_bytes(),
             &[0; 100],
+            0,
             1,
             bedrock_lib::monotonic_now(),
         );
     }
     sleep(Duration::from_secs(CACHE_TTL_SECONDS.into())).await;
-    cache.fill_at("hot", b"new", &[0; 100], 2, bedrock_lib::monotonic_now());
+    cache.fill_at("hot", b"new", &[0; 100], 0, 2, bedrock_lib::monotonic_now());
     assert!(cache.get("hot", b"new", 0).is_some());
 }
 
@@ -68,12 +69,13 @@ async fn expired_values_free_their_namespace_share() {
 fn one_namespace_cannot_take_over_the_value_cache() {
     let budget = 8 * 1024;
     let cache = ValueCache::new(&Admin::new(), budget);
-    cache.fill_at("quiet", b"k", &[0; 100], 1, bedrock_lib::monotonic_now());
+    cache.fill_at("quiet", b"k", &[0; 100], 0, 1, bedrock_lib::monotonic_now());
     for n in 0..100u32 {
         cache.fill_at(
             "hot",
             &n.to_be_bytes(),
             &[0; 100],
+            0,
             1,
             bedrock_lib::monotonic_now(),
         );
@@ -92,7 +94,14 @@ fn read(cache: &ValueCache, namespace: &str, key: &[u8]) -> bool {
     if cache.get(namespace, key, 0).is_some() {
         return true;
     }
-    cache.fill_at(namespace, key, &[0; 100], 1, bedrock_lib::monotonic_now());
+    cache.fill_at(
+        namespace,
+        key,
+        &[0; 100],
+        0,
+        1,
+        bedrock_lib::monotonic_now(),
+    );
     false
 }
 
@@ -165,7 +174,7 @@ fn a_namespace_at_its_share_replaces_its_own_colder_values() {
 fn a_newer_revision_replaces_a_cached_key_only_when_it_fits_its_namespace_share() {
     let cache = ValueCache::new(&Admin::new(), 8 * 128);
     read(&cache, "a", b"k");
-    cache.fill_at("a", b"k", &[0; 127], 2, bedrock_lib::monotonic_now());
+    cache.fill_at("a", b"k", &[0; 127], 0, 2, bedrock_lib::monotonic_now());
     assert_eq!(cache.get("a", b"k", 1), Some((vec![0; 100], 1)));
     assert_eq!(cache.get("a", b"k", 2), None);
     {
@@ -183,7 +192,7 @@ fn a_newer_revision_replaces_a_cached_key_only_when_it_fits_its_namespace_share(
         1
     );
 
-    cache.fill_at("a", b"k", &[0; 126], 2, bedrock_lib::monotonic_now());
+    cache.fill_at("a", b"k", &[0; 126], 0, 2, bedrock_lib::monotonic_now());
     assert_eq!(cache.get("a", b"k", 2), Some((vec![0; 126], 2)));
     assert_eq!(cache.inner.lock().unwrap().total, 128);
 }
@@ -276,13 +285,20 @@ fn share_and_pressure_victims_commit_only_after_admission() {
         let cache = ValueCache::new(&Admin::new(), 800);
         for key in [b"0", b"1"] {
             let value = vec![0; if resident { 28 } else { 38 }];
-            cache.fill_at("a", key, &value, 1, bedrock_lib::monotonic_now());
+            cache.fill_at("a", key, &value, 0, 1, bedrock_lib::monotonic_now());
         }
         if resident {
-            cache.fill_at("a", b"2", &[0; 18], 1, bedrock_lib::monotonic_now());
+            cache.fill_at("a", b"2", &[0; 18], 0, 1, bedrock_lib::monotonic_now());
         }
         for namespace in ["b", "c", "d", "e", "f", "g", "h", "i"] {
-            cache.fill_at(namespace, b"0", &[0; 88], 1, bedrock_lib::monotonic_now());
+            cache.fill_at(
+                namespace,
+                b"0",
+                &[0; 88],
+                0,
+                1,
+                bedrock_lib::monotonic_now(),
+            );
             if rejection == Some("frequency") && namespace == "b" {
                 assert!(cache.get(namespace, b"0", 0).is_some());
             }
@@ -294,7 +310,7 @@ fn share_and_pressure_victims_commit_only_after_admission() {
         assert_eq!(cache.inner.lock().unwrap().total, 800);
         let previous = resident.then(|| (vec![0; 18], 1));
         assert_eq!(cache.get("a", b"2", 0), previous);
-        cache.fill_at("a", b"2", &[0; 98], 2, bedrock_lib::monotonic_now());
+        cache.fill_at("a", b"2", &[0; 98], 0, 2, bedrock_lib::monotonic_now());
         assert_eq!(
             cache.get("a", b"2", 0),
             if reject {
@@ -332,7 +348,7 @@ fn share_and_pressure_victims_commit_only_after_admission() {
 fn a_rejected_fill_evicts_nothing() {
     let cache = ValueCache::new(&Admin::new(), 8 * 1024);
     let cold = 0u32.to_be_bytes();
-    cache.fill_at("ns", &cold, &[0; 100], 1, bedrock_lib::monotonic_now());
+    cache.fill_at("ns", &cold, &[0; 100], 0, 1, bedrock_lib::monotonic_now());
     for n in 1..9u32 {
         for _ in 0..3 {
             read(&cache, "ns", &n.to_be_bytes());
@@ -341,7 +357,7 @@ fn a_rejected_fill_evicts_nothing() {
     // Needs three victims: the cold value would go, but the next is read more often than the fill.
     let key = 100u32.to_be_bytes();
     assert!(cache.get("ns", &key, 0).is_none());
-    cache.fill_at("ns", &key, &[0; 300], 1, bedrock_lib::monotonic_now());
+    cache.fill_at("ns", &key, &[0; 300], 0, 1, bedrock_lib::monotonic_now());
     assert!(cache.get("ns", &key, 0).is_none());
     assert_eq!(
         cache

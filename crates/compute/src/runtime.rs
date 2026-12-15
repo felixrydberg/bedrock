@@ -117,6 +117,7 @@ pub type Handler = Arc<dyn Fn(pb::Actor, Storage) -> Box<dyn Instance> + Send + 
 /// Runs built-in actor kinds as Rust handlers in the host, without a sandbox.
 pub struct RustExecutor {
     handlers: BTreeMap<i32, Handler>,
+    fallback: Option<Arc<dyn Executor>>,
 }
 
 impl RustExecutor {
@@ -127,7 +128,14 @@ impl RustExecutor {
                 .into_iter()
                 .map(|(kind, h)| (kind as i32, h))
                 .collect(),
+            fallback: None,
         }
+    }
+
+    /// Delegates specs with no handler registered here to `fallback`.
+    pub fn with_fallback(mut self, fallback: Arc<dyn Executor>) -> Self {
+        self.fallback = Some(fallback);
+        self
     }
 }
 
@@ -135,14 +143,23 @@ impl RustExecutor {
 impl Executor for RustExecutor {
     async fn start(&self, spec: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
         let kind = spec.builtin();
-        let ExecutionSpec::Actor { actor, storage } = spec else {
-            return Err(Error::Unsupported("a Worker runs in the sandbox".into()));
-        };
-        let handler = kind
-            .and_then(|kind| self.handlers.get(&(kind as i32)))
-            .ok_or_else(|| {
-                Error::Unsupported(format!("no built-in handler for kind {}", actor.kind))
-            })?;
-        Ok(handler(actor, storage))
+        if let Some(handler) = kind.and_then(|kind| self.handlers.get(&(kind as i32))) {
+            let ExecutionSpec::Actor { actor, storage } = spec else {
+                unreachable!("builtin identified an actor");
+            };
+            return Ok(handler(actor, storage));
+        }
+        if let Some(fallback) = &self.fallback {
+            return fallback.start(spec).await;
+        }
+        match spec {
+            ExecutionSpec::Worker { .. } => {
+                Err(Error::Unsupported("a Worker runs in the sandbox".into()))
+            }
+            ExecutionSpec::Actor { actor, .. } => Err(Error::Unsupported(format!(
+                "no built-in handler for kind {}",
+                actor.kind
+            ))),
+        }
     }
 }

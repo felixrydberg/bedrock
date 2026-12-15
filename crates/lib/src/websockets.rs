@@ -117,11 +117,7 @@ impl Limits {
 }
 
 pub fn id(value: &str) -> Result<(), Status> {
-    if value.len() != 32
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if !crate::kv::valid_hex_id(value) {
         return Err(Status::invalid_argument("invalid WebSocket connection ID"));
     }
     Ok(())

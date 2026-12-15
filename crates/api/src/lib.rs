@@ -89,8 +89,8 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
     #[cfg(madsim)]
     let factory = bedrock_lib::sim::namespaces();
     let peers = Arc::new(transport::Peers::new(&admin).with_tls(tls.clone()));
-    let engine =
-        raft_log(&config.node).map_err(|e| ConfigError(format!("opening the Raft log: {e}")))?;
+    let engine = bedrock_lib::storage::open_local(&config.node.data_dir, "raft")
+        .map_err(|e| ConfigError(format!("opening the Raft log: {e}")))?;
     if config.raft.join
         && quorum::fresh(&*engine).map_err(|e| ConfigError(format!("reading the Raft log: {e}")))?
         && !join(&config, voters.clone(), engine.clone(), tls.clone()).await?
@@ -118,15 +118,6 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
     )
     .await
     .map_err(|e| ConfigError(format!("opening durable state: {e}")))?;
-    let introspected = Arc::downgrade(&writer);
-    let limited = Arc::downgrade(&limits);
-    admin.introspect(move |view, _| -> Option<String> {
-        match view {
-            "writer" => Some(introspection(&*introspected.upgrade()?)),
-            "rate_limits" => Some(limited.upgrade()?.introspect().to_string()),
-            _ => None,
-        }
-    });
     let mut app = app(
         writer.clone(),
         config.write_token,
@@ -436,52 +427,6 @@ fn listed(members: &[pb::RaftMember]) -> serde_json::Value {
             })
         })
         .collect()
-}
-
-/// `/introspect/writer`: the Raft positions and every namespace's retained tail.
-fn introspection(writer: &Writer) -> String {
-    let positions = writer.positions();
-    let namespaces: Vec<_> = writer
-        .tails()
-        .into_iter()
-        .map(|t| {
-            serde_json::json!({
-                "dataset": t.dataset,
-                "namespace": t.namespace,
-                "head": t.head,
-                "durable": t.durable,
-                "tail": t.tail,
-            })
-        })
-        .collect();
-    serde_json::json!({
-        "serving": writer.serving(),
-        "committed": positions.committed,
-        "applied": positions.applied,
-        "truncated": positions.truncated,
-        "tail": positions.tail,
-        "namespaces": namespaces,
-    })
-    .to_string()
-}
-
-/// The local Raft log, beside this node's other state.
-fn raft_log(
-    node: &node::NodeConfig,
-) -> bedrock_lib::storage::StorageResult<Arc<dyn bedrock_lib::storage::StorageEngine>> {
-    #[cfg(not(madsim))]
-    {
-        bedrock_lib::storage::rocksdb::RocksDbAdapter::open(
-            &node.data_dir.join("raft"),
-            "raft",
-            &Default::default(),
-        )
-        .map(|engine| Arc::new(engine) as Arc<dyn bedrock_lib::storage::StorageEngine>)
-    }
-    #[cfg(madsim)]
-    {
-        Ok(bedrock_lib::sim::engine(&node.data_dir, "raft"))
-    }
 }
 
 #[cfg(test)]

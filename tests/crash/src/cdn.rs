@@ -19,7 +19,7 @@
 //! 6. kills `bedrock-cdn` on a machine: that machine's `bedrock-quicksilver` and `bedrock-kv` stay up and ready;
 //! 7. kills `bedrock-quicksilver` and `bedrock-kv` on a machine: that machine's `bedrock-cdn` stays ready and serves.
 //!
-//! Every scenario reads the nodes' `/metrics` too, the inputs of `deploy/dashboards/cdn.json`. Not deterministic, as the
+//! Every scenario reads the nodes' `/metrics` too. Not deterministic, as the
 //! other real-binary runs: a failure names its seed and keeps its logs.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
@@ -207,6 +207,7 @@ impl Side {
             let request = FetchRequest {
                 hash: Bytes::copy_from_slice(&sha256.0),
                 held_only: true,
+                ..Default::default()
             };
             let fetch = async {
                 let mut stream = ArtifactTransferClient::new(channel)
@@ -350,6 +351,7 @@ impl Side {
             .map_err(|e| e.to_string())?;
         let request = RetrieveRequest {
             hash: Bytes::copy_from_slice(&sha256.0),
+            ..Default::default()
         };
         let retrieve = async {
             let mut stream = RetrievalClient::new(channel)
@@ -422,10 +424,15 @@ type Pause = (
 impl Bulks for Signalling {
     async fn commit(
         &self,
+        dataset: &str,
         namespace: &str,
         changes: bedrock_lib::cdn::Changes,
+        expected: Option<u64>,
     ) -> Result<u64, bedrock_lib::cdn::Error> {
-        let revision = self.api.commit(namespace, changes).await?;
+        let revision = self
+            .api
+            .commit(dataset, namespace, changes, expected)
+            .await?;
         let first = self.first.lock().unwrap().take();
         if let Some((committed, resume)) = first {
             let _ = committed.send(revision);
@@ -1025,7 +1032,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     }
     run.record("killed quicksilver-us-2 and kv-us-2; cdn-us-2 stayed ready and served".into());
 
-    // The dashboards' inputs moved: tier hits, S3 reads, peer transfers and served bytes.
+    // Key CDN metrics moved: tier hits, S3 reads, peer transfers and served bytes.
     for (name, labels) in [
         (
             "bedrock_fallback_tier_reads_total",
