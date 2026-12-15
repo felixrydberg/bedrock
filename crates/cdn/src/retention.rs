@@ -32,9 +32,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use bedrock_lib::cdn::ref_prefix;
 use bedrock_lib::datasets::capabilities::{CDN, COMPUTE, GATEWAY};
 use bedrock_lib::placement::{self, Directory, State};
 use bedrock_lib::reconciliation::Reconcile;
@@ -46,9 +47,8 @@ use prometheus_client::metrics::gauge::Gauge;
 use tokio::time::Instant;
 use tonic::{Code, Request, Response, Status};
 
-use crate::artifact_storage::{Artifacts, Hash};
+use crate::artifact_storage::{Artifacts, BUDGET, Hash};
 use crate::artifact_transfer::{DEADLINE, Transfer, hashes_of, pb};
-use crate::paths::ref_prefix;
 
 /// Whether `engine` holds a ref key of `sha256` in any namespace. Only meaningful on a holder of the artifact's range.
 pub fn retained(engine: &dyn StorageEngine, sha256: &Hash) -> StorageResult<bool> {
@@ -226,8 +226,14 @@ impl Holdings for Holding {
             return Vec::new();
         };
         let excused = [
-            self.absent.lock().unwrap().clone(),
-            self.idle.lock().unwrap().clone(),
+            self.absent
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            self.idle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
         ];
         spans
             .iter()
@@ -319,6 +325,44 @@ pub struct Prewarm {
     /// Asks the relay session to acknowledge again with a fresh [`Holding`] report (`Session::reporter`).
     pub report: Box<dyn Fn() + Send + Sync>,
     pub state: Mutex<PrewarmState>,
+    /// Desired artifact hashes from the current pass, shared with [`Reconcile::actual`] to update [`Self::replicas`]
+    /// without calling `artifacts.inventory()` twice per pass.
+    desired: Mutex<BTreeSet<Hash>>,
+}
+
+impl Prewarm {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        engine: Arc<dyn StorageEngine>,
+        placement: Placement,
+        me: String,
+        lane: String,
+        artifacts: Arc<Artifacts>,
+        transfer: Arc<Transfer>,
+        replicas: Gauge,
+        absent: Absent,
+        idle: Absent,
+        window: Duration,
+        capacity: u64,
+        report: Box<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            engine,
+            placement,
+            me,
+            lane,
+            artifacts,
+            transfer,
+            replicas,
+            absent,
+            idle,
+            window,
+            capacity,
+            report,
+            state: Mutex::default(),
+            desired: Mutex::default(),
+        }
+    }
 }
 
 /// What a [`Prewarm`] remembers between passes.
@@ -543,21 +587,32 @@ impl Reconcile for Prewarm {
         // Evidence of an artifact no longer desired, or retained by other ref keys since, is dropped.
         self.absent
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .retain(|sha256, refs| desired.get(sha256).is_some_and(|s| s.refs == *refs));
-        // Each repair reports what it changed; this one covers ranges that need none, and evidence dropped above.
-        // ponytail: one acknowledgement per pass (1 s) whether or not anything changed; report on change if that shows.
-        (self.report)();
-        // An unavailable (quarantined) cache serves nothing, so it holds no replicas; `actual` reports the failure.
-        let replicas = self.artifacts.inventory().map_or(0, |held| {
-            desired.keys().filter(|hash| held.contains(hash)).count()
-        });
-        self.replicas.set(replicas as i64);
+        *self.desired.lock().unwrap_or_else(PoisonError::into_inner) =
+            desired.keys().copied().collect();
         Ok(desired)
     }
 
     async fn actual(&self) -> Result<BTreeMap<Hash, ()>, Error> {
-        let held: BTreeSet<Hash> = self.artifacts.inventory().map_err(failed)?;
+        let held = match self.artifacts.inventory() {
+            Ok(held) => held,
+            Err(error) => {
+                // An unavailable (quarantined) cache serves nothing, so it holds no replicas.
+                self.replicas.set(0);
+                (self.report)();
+                return Err(failed(error));
+            }
+        };
+        let replicas = self
+            .desired
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|hash| held.contains(hash))
+            .count();
+        self.replicas.set(replicas as i64);
+        (self.report)();
         Ok(held.into_iter().map(|hash| (hash, ())).collect())
     }
 
@@ -592,8 +647,17 @@ impl Prewarm {
     async fn fetch(&self, sha256: &Hash, sources: &Sources) -> Result<(), Error> {
         // Only this attempt's own answer counts: an S3 or holder error below leaves the artifact unheld. Dropped
         // evidence is reported before any of that can fail or be cancelled.
-        if self.absent.lock().unwrap().remove(sha256).is_some() {
+        if self
+            .absent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(sha256)
+            .is_some()
+        {
             (self.report)();
+        }
+        if self.artifacts.over_budget(sha256).await {
+            return self.fill_chunked(sha256, sources, None, true).await;
         }
         // Held-only asks never read S3 nor wait on another fetch, so asking holders behind this one cannot loop. They
         // share one transfer deadline, however many there are, so the rest of the repair's time is left for S3.
@@ -631,26 +695,66 @@ impl Prewarm {
             .filter(|peer| !timed_out && !down.contains(&&peer.node_id))
             .cloned()
             .collect();
+        let answered = down.is_empty() && !timed_out;
         match self.transfer.get(&self.lane, sha256, &ahead).await {
             Ok(Some(_)) => {
                 (self.report)();
                 Ok(())
             }
-            // Publishing uploads before it writes ref keys (B-33), so this is retried rather than trusted; meanwhile it
-            // does not hold the range back. A holder that could not answer may still have it, so then it does
-            // (user decision 2026-12-04: absent skips, outage blocks).
-            Ok(None) => {
-                if down.is_empty() && !timed_out && !sources.unresolved {
-                    self.absent
-                        .lock()
-                        .unwrap()
-                        .insert(*sha256, sources.refs.clone());
-                    (self.report)();
-                }
-                Err(Error::Failed(format!(
-                    "retained artifact {sha256} is not in S3"
-                )))
+            Ok(None) => self.missing(sha256, sources, answered),
+            Err(error @ StorageError::Overloaded(_)) => Err(Error::Busy(error.to_string())),
+            // Over the budget, so read whole nowhere: it moves in chunks (#96 / B-49).
+            Err(error) => {
+                self.fill_chunked(sha256, sources, Some(error), answered)
+                    .await
             }
+        }
+    }
+}
+
+impl Prewarm {
+    /// S3 proved the artifact absent. Publishing uploads before it writes ref keys (B-33), so this is retried rather than
+    /// trusted; meanwhile it does not hold the range back, unless some holder could not answer (`answered` false or an
+    /// unresolved holder), which may still have it (user decision 2026-12-04: absent skips, outage blocks).
+    fn missing(&self, sha256: &Hash, sources: &Sources, answered: bool) -> Result<(), Error> {
+        if answered && !sources.unresolved {
+            self.absent
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(*sha256, sources.refs.clone());
+            (self.report)();
+        }
+        Err(Error::Failed(format!(
+            "retained artifact {sha256} is not in S3"
+        )))
+    }
+
+    /// Fills the artifact chunk by chunk if its manifest puts it over the budget; otherwise fails with `whole`, the
+    /// error of reading it whole. `answered` is whether every holder asked before answered.
+    async fn fill_chunked(
+        &self,
+        sha256: &Hash,
+        sources: &Sources,
+        whole: Option<StorageError>,
+        answered: bool,
+    ) -> Result<(), Error> {
+        let manifest = self.transfer.manifest(sha256, &sources.holders).await;
+        let manifest = match (manifest, whole) {
+            (Ok(Some(manifest)), _) if manifest.size > BUDGET => manifest,
+            (_, Some(error)) | (Err(error), None) => return Err(failed(error)),
+            (Ok(_), None) => return Err(Error::Failed(format!("{sha256} has no manifest"))),
+        };
+        match self
+            .transfer
+            .fill_chunked(&self.lane, manifest, &sources.holders)
+            .await
+        {
+            Ok(Some(())) => {
+                (self.report)();
+                Ok(())
+            }
+            // Its holders were asked again, chunk by chunk.
+            Ok(None) => self.missing(sha256, sources, answered),
             Err(error @ StorageError::Overloaded(_)) => Err(Error::Busy(error.to_string())),
             Err(error) => Err(failed(error)),
         }

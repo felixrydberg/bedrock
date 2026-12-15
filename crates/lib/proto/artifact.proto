@@ -15,12 +15,17 @@ service ArtifactTransfer {
   // How long ago the node last used each of `hashes`, in the same order (#92 / B-44): served to a caller, or newly
   // retained while the node held its range. A holder asks its range's other owners before it evicts an idle artifact.
   rpc Used(Hashes) returns (Ages);
+  // The artifact's chunk manifest (#96 / B-49) as the node knows it, from its memo or cache and never from S3 or peers:
+  // `NOT_FOUND` when it has none. Asked of holders when S3 cannot be read.
+  rpc Manifest(ManifestRequest) returns (ManifestReply);
 }
 
 // Retrieval for the CDN's callers, e.g. Gateways and compute hosts (#83 / B-35, `bedrock_lib::cdn::get_artifact`).
 service Retrieval {
-  // The artifact as a stream of chunks, from the node's cache, the artifact's L2 holders, peers, then S3. `NOT_FOUND`
-  // only when S3 has no artifact by that hash; an unreachable source never proves it missing.
+  // The artifact, or the range asked for, as a stream of chunks, from the node's cache, the artifact's L2 holders, peers,
+  // then S3. `NOT_FOUND` only when S3 has no artifact by that hash; an unreachable source never proves it missing. The
+  // node verifies every byte before sending it; an artifact over the budget streams whole too. A range of one is checked
+  // against its chunk manifest, which comes from a holder when S3 cannot be read: then only that holder vouches for it.
   rpc Retrieve(RetrieveRequest) returns (stream Chunk);
 }
 
@@ -32,16 +37,33 @@ service Readiness {
   rpc Ready(Hashes) returns (ReadyReply);
 }
 
-// `hash` is the artifact's 32-byte SHA-256.
+// `hash` is the artifact's 32-byte SHA-256. `offset` and `length` ask for a range (#96 / B-49): `length` bytes from
+// `offset`, `0` meaning to the end, cut at the artifact's end; both `0` ask for the whole artifact. An offset past the
+// last byte is `OUT_OF_RANGE`. `Fetch` answers a whole artifact over the 8 MiB budget with `FAILED_PRECONDITION`:
+// ask for ranges.
 message FetchRequest {
   bytes hash = 1;
   bool held_only = 2;
+  uint64 offset = 3;
+  uint64 length = 4;
   // A caller's read, which keeps the artifact in use on the serving holder (#92 / B-44); repairs and prewarming leave it
   // unset.
-  bool read = 3;
+  bool read = 5;
 }
-message RetrieveRequest { bytes hash = 1; }
-message Chunk { bytes data = 1; }
+message RetrieveRequest {
+  bytes hash = 1;
+  uint64 offset = 2;
+  uint64 length = 3;
+}
+// `offset` is where `data` starts in the artifact, so a caller can tell a range from what a node that ignores ranges
+// sends (#96 / B-49).
+message Chunk {
+  bytes data = 1;
+  uint64 offset = 2;
+}
+message ManifestRequest { bytes hash = 1; }
+// `bedrock_lib::cdn::Manifest::encode`.
+message ManifestReply { bytes manifest = 1; }
 // 32-byte SHA-256s.
 message Hashes { repeated bytes hashes = 1; }
 message ReadyReply { bool ready = 1; }

@@ -92,7 +92,7 @@ fn setup(
 }
 
 fn state(health: &StorageHealth) -> State {
-    health.get(SOURCE.0, SOURCE.1).unwrap().state
+    health.state(SOURCE.0, SOURCE.1).unwrap()
 }
 
 #[cfg_attr(not(madsim), tokio::test(start_paused = true))]
@@ -134,7 +134,6 @@ async fn failed_rebuild_stays_quarantined_and_retries_until_validated() {
         Some(b"rebuilt".to_vec())
     );
     assert!(!scripted.served_while_rebuilding.load(Ordering::Relaxed));
-    assert_eq!(health.get(SOURCE.0, SOURCE.1).unwrap().recoveries, 2);
     let metrics = admin.render();
     assert!(
         metrics.contains(r#"storage_health{dataset="auth",state="Healthy"} 1"#),
@@ -242,9 +241,6 @@ impl StorageEngine for Unrestorable {
     fn restore(&self, _: &dyn crate::storage::Snapshot) -> StorageResult<()> {
         Ok(())
     }
-    fn stats(&self) -> StorageResult<crate::storage::StorageStats> {
-        self.0.stats()
-    }
     fn disk_usage(&self) -> StorageResult<u64> {
         self.0.disk_usage()
     }
@@ -295,9 +291,6 @@ impl StorageEngine for Gated {
         self.check();
         self.restored.store(true, Ordering::SeqCst);
         self.inner.restore(snapshot)
-    }
-    fn stats(&self) -> StorageResult<crate::storage::StorageStats> {
-        self.inner.stats()
     }
     fn disk_usage(&self) -> StorageResult<u64> {
         self.inner.disk_usage()
@@ -373,7 +366,7 @@ mod ranges {
     //! #103 / B-62: verify, then narrow the quarantine to the damaged ranges.
     use super::*;
     use crate::storage::sim::{Fault, SimEngine};
-    use crate::storage::{Scan, Snapshot, StorageStats, l2_key};
+    use crate::storage::{Scan, Snapshot, l2_key};
 
     const HALF: u64 = 1 << 63;
 
@@ -494,10 +487,7 @@ mod ranges {
         let source = (SOURCE.0.to_owned(), SOURCE.1);
         let rebuild = Rebuild::new(health.clone(), BTreeMap::from([(source.clone(), restore)]));
         rebuild.repair(&source, &()).await.unwrap();
-        assert_eq!(
-            health.get(SOURCE.0, SOURCE.1).unwrap().state,
-            State::Healthy
-        );
+        assert_eq!(health.state(SOURCE.0, SOURCE.1), Some(State::Healthy));
         assert_eq!(serving.get(&high()), Ok(Some(b"h".to_vec())));
     }
 
@@ -526,9 +516,6 @@ mod ranges {
         }
         fn restore(&self, from: &dyn Snapshot) -> StorageResult<()> {
             self.0.restore(from)
-        }
-        fn stats(&self) -> StorageResult<StorageStats> {
-            self.0.stats()
         }
         fn disk_usage(&self) -> StorageResult<u64> {
             self.0.disk_usage()

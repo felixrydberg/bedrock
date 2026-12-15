@@ -1,15 +1,11 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use prost::Message;
-use sha2::Digest;
 use tonic::Status;
 
 use super::{
-    Hub, IDLE, Interest, MAX_BYTES, MAX_EVENTS, PROGRESS, StreamKey, client, range, selectable,
-    selects, span,
+    Hub, IDLE, Interest, MAX_BYTES, MAX_EVENTS, PROGRESS, StreamKey, range, selectable, span,
 };
-use crate::placement::hash_of;
 use crate::replication::pb;
 use crate::replication::writer::RecoveryLease;
 
@@ -135,15 +131,10 @@ impl Hub {
     ) -> Result<(), Status> {
         let control = self.local_control(&key.0)?.cloned();
         let control_changes = control.as_ref().map(|control| control.changed());
-        let opened = crate::monotonic_now();
-        let Some((changes, mut moved)) =
-            self.0.subscribers.lock().unwrap().get(&id).and_then(|s| {
-                // A stream followed long after the session opened is new work, not failover.
-                let moved = s.moved.filter(|at| opened.duration_since(*at) < IDLE);
-                let interest = s.follows.get(&key).filter(|i| i.generation == generation)?;
-                Some((interest.woken.clone(), moved))
-            })
-        else {
+        let Some(changes) = self.0.subscribers.lock().unwrap().get(&id).and_then(|s| {
+            let interest = s.follows.get(&key).filter(|i| i.generation == generation)?;
+            Some(interest.woken.clone())
+        }) else {
             return Ok(());
         };
         let mut announced = false;
@@ -176,12 +167,6 @@ impl Hub {
             } else {
                 self.source_head(&key.0)
             };
-            if let Some(at) = moved
-                && h.is_some_and(|head| acked >= head)
-            {
-                self.0.stats.caught_up(&key.0.0, at);
-                moved = None;
-            }
             if !announced && let Some(head) = h {
                 let ranges = if control.is_some() {
                     Vec::new()
@@ -382,142 +367,12 @@ impl Hub {
                         }
                         if let Some(writer) = &self.0.writer {
                             recovery_permit = Some(self.recovery_permit().await?);
-                            let (mut view, pin) =
-                                writer
-                                    .begin_recovery(&key.0.0, &key.0.1)
-                                    .await
-                                    .map_err(|e| Status::unavailable(e.to_string()))?;
-                            let mut hash = client::bootstrap_digest(
-                                &key.0.0,
-                                &key.0.1,
-                                view.sequence,
-                                view.committed_at,
-                            );
-                            let base = pb::Bootstrap {
-                                dataset: key.0.0.clone(),
-                                namespace: key.0.1.clone(),
-                                boundary: view.sequence,
-                                committed_at: view.committed_at,
-                                begin: false,
-                                end: false,
-                                entries: Vec::new(),
-                                checksum: Vec::new(),
-                                span: span(key.1),
-                                ..Default::default()
+                            let Some((new_target, pin)) =
+                                self.writer_bootstrap(id, &key, generation, writer).await?
+                            else {
+                                return Ok(());
                             };
-                            if !self
-                                .send_scoped(
-                                    id,
-                                    &key,
-                                    generation,
-                                    pb::relay_frame::Kind::Bootstrap(pb::Bootstrap {
-                                        begin: true,
-                                        ..base.clone()
-                                    }),
-                                )
-                                .await
-                            {
-                                return Ok(());
-                            }
-                            loop {
-                                if self.current(id, &key, generation).is_none() {
-                                    return Ok(());
-                                }
-                                if !pin.valid() {
-                                    return Err(Status::deadline_exceeded(
-                                        "bootstrap lease expired during transfer",
-                                    ));
-                                }
-                                let page = tokio::time::timeout(IDLE, view.next_page())
-                                    .await
-                                    .map_err(|_| {
-                                        Status::deadline_exceeded("bootstrap scan stalled")
-                                    })?
-                                    .map_err(|e| Status::unavailable(e.to_string()))?;
-                                if !pin.valid() {
-                                    return Err(Status::deadline_exceeded(
-                                        "bootstrap lease expired during transfer",
-                                    ));
-                                }
-                                if page.is_empty() {
-                                    break;
-                                }
-                                let mut entries = Vec::new();
-                                for (k, v) in page {
-                                    if !selects(&key, hash_of(&key.0.0, &key.0.1, &k)) {
-                                        continue;
-                                    }
-                                    for part in [&k, &v] {
-                                        hash.update((part.len() as u64).to_be_bytes());
-                                        hash.update(part);
-                                    }
-                                    entries.push(pb::StateEntry { key: k, value: v });
-                                }
-                                // Empty filtered pages still make scan progress visible downstream.
-                                let chunk = pb::Bootstrap {
-                                    entries,
-                                    ..base.clone()
-                                };
-                                if chunk.encoded_len().saturating_add(16) > MAX_BYTES {
-                                    return Err(Status::resource_exhausted(
-                                        "state entry cannot fit bounded bootstrap frame",
-                                    ));
-                                }
-                                if !self
-                                    .send_scoped(
-                                        id,
-                                        &key,
-                                        generation,
-                                        pb::relay_frame::Kind::Bootstrap(chunk),
-                                    )
-                                    .await
-                                {
-                                    return Ok(());
-                                }
-                                pin.renew();
-                                tokio::task::yield_now().await;
-                            }
-                            if !pin.valid() {
-                                return Err(Status::deadline_exceeded(
-                                    "bootstrap lease expired during transfer",
-                                ));
-                            }
-                            if !self
-                                .send_scoped(
-                                    id,
-                                    &key,
-                                    generation,
-                                    pb::relay_frame::Kind::Bootstrap(pb::Bootstrap {
-                                        end: true,
-                                        checksum: hash.finalize().to_vec(),
-                                        ..base
-                                    }),
-                                )
-                                .await
-                            {
-                                return Ok(());
-                            }
-                            target = self
-                                .source_head(&key.0)
-                                .unwrap_or(view.sequence)
-                                .max(view.sequence);
-                            self.send_scoped(
-                                id,
-                                &key,
-                                generation,
-                                pb::relay_frame::Kind::Range(pb::ReplayRange {
-                                    dataset: key.0.0.clone(),
-                                    namespace: key.0.1.clone(),
-                                    first: 0,
-                                    last: 0,
-                                    head: target,
-                                    recovered: false,
-                                    span: span(key.1),
-                                }),
-                            )
-                            .await;
-                            self.advance(id, &key, generation, view.sequence);
-                            self.baseline(id, &key, generation, view.sequence);
+                            target = new_target;
                             lease = Some(pin);
                             forced = false;
                             continue;
