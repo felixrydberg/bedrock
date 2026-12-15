@@ -1,5 +1,5 @@
 use super::*;
-use crate::paths::{PathRow, path_key, ref_key};
+use bedrock_lib::cdn::{PathRow, path_key, ref_key};
 use bedrock_lib::placement::hash_of;
 use bedrock_lib::storage::memory::MemoryEngine;
 use bedrock_lib::storage::{WriteBatch, l2_key};
@@ -245,27 +245,27 @@ async fn repair_reports_dropped_absence_before_fetching() {
         assert_eq!(holding.held("cdn", &spans, &[1]), [(spans[0], 1)]);
         let reports = Arc::new(Mutex::new(Vec::new()));
         let reported = reports.clone();
-        let prewarm = Prewarm {
+        let prewarm = Prewarm::new(
             engine,
-            placement: Box::new(|| unreachable!()),
-            me: "a".into(),
-            lane: "cell/warm".into(),
-            artifacts: artifacts.clone(),
-            transfer: Arc::new(Transfer::new(
+            Box::new(|| unreachable!()),
+            "a".into(),
+            "cell/warm".into(),
+            artifacts.clone(),
+            Arc::new(Transfer::new(
                 artifacts,
                 Arc::new(Peers::new(&admin)),
                 &protection::Metrics::new(&admin),
                 &Metrics::new(&admin),
             )),
-            replicas: Gauge::default(),
+            Gauge::default(),
             absent,
-            report: Box::new(move || {
+            Box::new(move || {
                 reported
                     .lock()
                     .unwrap()
                     .push(holding.held("cdn", &spans, &[1]));
             }),
-        };
+        );
         let sources = Sources {
             holders: vec![],
             unresolved: false,

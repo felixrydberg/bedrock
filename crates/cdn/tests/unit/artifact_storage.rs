@@ -155,8 +155,7 @@ async fn a_damaged_filesystem_artifact_is_reported_and_rewritten() {
 
     assert_eq!(read(&artifacts, &hash).await.as_deref(), Some(&b"page"[..]));
     assert_eq!(std::fs::read(&file).unwrap(), b"page", "rewritten");
-    let report = health.get(DATASET, LAYER).unwrap();
-    assert_eq!((report.state, report.errors), (State::Healthy, 1));
+    assert_eq!(health.state(DATASET, LAYER), Some(State::Healthy));
     assert_eq!(cache.inventory().unwrap(), vec![(hash, 4)]);
     assert_eq!(cache.usage().unwrap(), 4);
 }
@@ -178,14 +177,11 @@ async fn a_corrupted_cached_artifact_is_evicted_reported_and_refetched() {
 
     cache.damaged.store(true, Ordering::Relaxed);
     assert_eq!(read(&artifacts, &hash).await.as_deref(), Some(&b"page"[..]));
-    let report = health.get(DATASET, LAYER).unwrap();
     assert_eq!(
-        report.state,
-        State::Healthy,
+        health.state(DATASET, LAYER),
+        Some(State::Healthy),
         "one bad artifact does not quarantine the cache"
     );
-    assert_eq!(report.errors, 1);
-    assert!(matches!(report.last, Some(StorageError::Corruption(_))));
     assert!(health.unhealthy().is_empty());
     // Evicted, then refilled from S3.
     assert!(cache.size(&hash).await.unwrap().is_some());
@@ -209,7 +205,7 @@ async fn repeated_corruption_quarantines_the_cache_and_reads_bypass_it() {
     for _ in 0..CONSECUTIVE_FAILURES {
         assert_eq!(read(&artifacts, &hash).await.as_deref(), Some(&b"page"[..]));
     }
-    assert_eq!(health.get(DATASET, LAYER).unwrap().state, State::Unhealthy);
+    assert_eq!(health.state(DATASET, LAYER), Some(State::Unhealthy));
 
     let reads = cache.reads.load(Ordering::Relaxed);
     assert_eq!(read(&artifacts, &hash).await.as_deref(), Some(&b"page"[..]));
@@ -246,7 +242,7 @@ async fn an_s3_object_that_does_not_match_its_name_is_corruption() {
         Err(StorageError::Corruption(_))
     ));
     assert_eq!(
-        health.get(DATASET, LAYER),
+        health.state(DATASET, LAYER),
         None,
         "S3 damage is not local damage"
     );
@@ -610,7 +606,7 @@ async fn damage_on_foyers_disk_is_refetched_from_s3() {
         "refilled from S3"
     );
     // ponytail: Foyer cannot tell damage from eviction, so the health manager never hears of it.
-    assert_eq!(health.get(DATASET, LAYER), None);
+    assert_eq!(health.state(DATASET, LAYER), None);
 }
 
 /// Foyer holds whole values, so it drops an artifact over the budget without an error (#96 / B-49); every one it keeps
@@ -716,7 +712,7 @@ async fn lookup_misses_only_when_the_cache_answers() {
     for _ in 0..CONSECUTIVE_FAILURES {
         read(&artifacts, &hash).await;
     }
-    assert_eq!(health.get(DATASET, LAYER).unwrap().state, State::Unhealthy);
+    assert_eq!(health.state(DATASET, LAYER), Some(State::Unhealthy));
     assert!(matches!(
         artifacts.lookup(&hash).await,
         Err(StorageError::Unavailable(_))

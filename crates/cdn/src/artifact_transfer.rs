@@ -258,7 +258,7 @@ impl Transfer {
     pub async fn held_of(&self, peer: &Member, hashes: &[Hash]) -> Result<BTreeSet<Hash>, Status> {
         let channel = self
             .peers
-            .pinned(&peer.address, Class::Control, identity(peer))
+            .pinned(&peer.address, Class::Control, Identity::from_member(peer))
             .map_err(|e| Status::unavailable(e.to_string()))?;
         let request = pb::Hashes {
             hashes: hashes
@@ -302,7 +302,7 @@ impl Transfer {
     async fn manifest_of(&self, peer: &Member, hash: &Hash) -> Result<Option<Manifest>, Status> {
         let channel = self
             .peers
-            .pinned(&peer.address, Class::Control, identity(peer))
+            .pinned(&peer.address, Class::Control, Identity::from_member(peer))
             .map_err(|e| Status::unavailable(e.to_string()))?;
         let request = pb::ManifestRequest {
             hash: Bytes::copy_from_slice(&hash.0),
@@ -380,7 +380,7 @@ async fn open(
     held_only: bool,
 ) -> Result<Option<Streaming<pb::Chunk>>, Status> {
     let channel = peers
-        .pinned(&peer.address, Class::Bulk, identity(peer))
+        .pinned(&peer.address, Class::Bulk, Identity::from_member(peer))
         .map_err(|e| Status::unavailable(e.to_string()))?;
     let request = pb::FetchRequest {
         hash: Bytes::copy_from_slice(&hash.0),
@@ -646,16 +646,6 @@ fn cut(
         metrics.moved(flow, &data);
         Ok(pb::Chunk { data, offset })
     }))
-}
-
-/// Under mutual TLS an unpinned channel accepts only relays and the API: a peer must be the member it names.
-fn identity(peer: &Member) -> Identity {
-    Identity {
-        service: peer.service.clone(),
-        cell: peer.cell.clone(),
-        node_id: peer.node_id.clone(),
-        host: bedrock_lib::transport::host_of(&peer.address).into(),
-    }
 }
 
 /// The SHA-256s of a [`pb::Hashes`], each 32 bytes.

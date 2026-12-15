@@ -9,10 +9,10 @@ use std::sync::Arc;
 use crate::client::{LIST_BYTES, LIST_LIMIT};
 use crate::membership;
 use crate::placement::{self, Directory};
-use crate::relays::client::applied_ranges;
+use crate::relays::client::{applied_at, applied_ranges};
 use crate::relays::ranges::Range;
 use crate::replication::pb;
-use crate::storage::{Snapshot, StorageEngine, l2_key, l2_span};
+use crate::storage::{Snapshot, StorageEngine, l2_key, l2_parts, l2_span};
 use crate::transport::Caller;
 use prost::Message;
 use tonic::{Request, Response, Status};
@@ -26,13 +26,12 @@ pub struct Reads {
 }
 
 impl Reads {
-    /// Runs `read` over one snapshot of `dataset`, with the ranges applied in it and this node's placement view.
-    fn read<T>(
+    /// Checks caller authorization and returns the dataset's engine, placement directory and engine snapshot.
+    fn open(
         &self,
         caller: Option<&Caller>,
         dataset: &str,
-        read: impl FnOnce(&View) -> Result<T, Status>,
-    ) -> Result<Response<T>, Status> {
+    ) -> Result<(Directory, Arc<dyn StorageEngine>), Status> {
         if let Some(caller) = caller {
             caller.require(&membership::SERVICES, Some(&self.cell))?;
         }
@@ -41,15 +40,7 @@ impl Reads {
             .get(dataset)
             .ok_or_else(|| Status::failed_precondition("dataset is not hosted here"))?;
         let directory = self.members.directory(dataset)?;
-        let snapshot = engine.snapshot().map_err(unavailable)?;
-        let applied = applied_ranges(&*snapshot, dataset).map_err(unavailable)?;
-        read(&View {
-            snapshot: &*snapshot,
-            applied: &applied,
-            directory: &directory,
-            node: &self.node_id,
-        })
-        .map(Response::new)
+        Ok((directory, engine.clone()))
     }
 }
 
@@ -60,9 +51,46 @@ impl pb::reads_server::Reads for Reads {
         request: Request<pb::GetRequest>,
     ) -> Result<Response<pb::GetReply>, Status> {
         let request_ref = request.get_ref();
-        self.read(Caller::of(&request), &request_ref.dataset, |view| {
-            get(view, request_ref)
-        })
+        let (directory, engine) = self.open(Caller::of(&request), &request_ref.dataset)?;
+        let hash = placement::hash_of(
+            &request_ref.dataset,
+            &request_ref.namespace,
+            &request_ref.key,
+        );
+        if !placement::serves(&directory, &self.node_id, hash) {
+            return Err(Status::failed_precondition("not an owner of the range"));
+        }
+        let snapshot = engine.snapshot().map_err(unavailable)?;
+        let start = placement::start_of(&directory, hash);
+        let placed = (start, placement::end_of(&directory, start));
+        // Fast path: check the single placed range marker without scanning every range in the engine.
+        let revision = match applied_at(
+            &*snapshot,
+            &request_ref.dataset,
+            &request_ref.namespace,
+            &[],
+            Some(placed),
+        )
+        .map_err(unavailable)?
+        {
+            Some(revision) if revision >= request_ref.min_revision => Some(revision),
+            // During a split or merge, the node may still hold a wider validated range covering `hash`.
+            _ => applied_ranges(&*snapshot, &request_ref.dataset)
+                .map_err(unavailable)?
+                .into_iter()
+                .find(|(ns, (s, e), _)| {
+                    ns == &request_ref.namespace && hash >= *s && (*e == 0 || hash < *e)
+                })
+                .map(|(_, _, revision)| revision),
+        };
+        let Some(revision) = revision.filter(|revision| *revision >= request_ref.min_revision)
+        else {
+            return Err(Status::aborted("range is behind the requested revision"));
+        };
+        let value = snapshot
+            .get(&l2_key(hash, &request_ref.namespace, &request_ref.key))
+            .map_err(unavailable)?;
+        Ok(Response::new(pb::GetReply { revision, value }))
     }
 
     async fn list(
@@ -70,9 +98,44 @@ impl pb::reads_server::Reads for Reads {
         request: Request<pb::ListRequest>,
     ) -> Result<Response<pb::ListReply>, Status> {
         let request_ref = request.get_ref();
-        self.read(Caller::of(&request), &request_ref.dataset, |view| {
-            list(view, request_ref)
-        })
+        let (directory, engine) = self.open(Caller::of(&request), &request_ref.dataset)?;
+        if !placement::serves(&directory, &self.node_id, request_ref.range_start) {
+            return Err(Status::failed_precondition("not an owner of the range"));
+        }
+        if !directory.contains_key(&request_ref.range_start) {
+            return Err(Status::failed_precondition("not a range start"));
+        }
+        let placed = (
+            request_ref.range_start,
+            placement::end_of(&directory, request_ref.range_start),
+        );
+        if placed.1 != request_ref.range_end {
+            return Err(Status::failed_precondition(
+                "the caller's placement ends the range elsewhere",
+            ));
+        }
+        let snapshot = engine.snapshot().map_err(unavailable)?;
+        let applied: Vec<Applied> = applied_at(
+            &*snapshot,
+            &request_ref.dataset,
+            &request_ref.namespace,
+            &[],
+            Some(placed),
+        )
+        .map_err(unavailable)?
+        .into_iter()
+        .map(|revision| (request_ref.namespace.clone(), placed, revision))
+        .collect();
+        list(
+            &View {
+                snapshot: &*snapshot,
+                applied: &applied,
+                directory: &directory,
+                node: &self.node_id,
+            },
+            request_ref,
+        )
+        .map(Response::new)
     }
 }
 
@@ -115,8 +178,7 @@ pub fn list(view: &View, request: &pb::ListRequest) -> Result<pb::ListReply, Sta
         0 => LIST_LIMIT,
         limit => limit.min(LIST_LIMIT),
     } as usize;
-    let mut marker = request.namespace.as_bytes().to_vec();
-    marker.push(0);
+    let namespace = request.namespace.as_bytes();
     // The smallest `limit + 1` matches; one more than a page tells whether there is more.
     let mut entries = BTreeMap::new();
     // ponytail: the span is hash-ordered, so it is scanned whole; a key-ordered index would stop at `limit`.
@@ -126,14 +188,13 @@ pub fn list(view: &View, request: &pb::ListRequest) -> Result<pb::ListReply, Sta
         .map_err(unavailable)?
     {
         let (key, value) = entry.map_err(unavailable)?;
-        // `l2/{8-byte hash}/{namespace}\0{key}`
-        let Some(key) = key
-            .get(12..)
-            .and_then(|rest| rest.strip_prefix(marker.as_slice()))
-        else {
+        let Some((ns, key)) = l2_parts(&key) else {
             continue;
         };
-        if key.starts_with(&request.prefix) && key > request.start_after.as_slice() {
+        if ns == namespace
+            && key.starts_with(&request.prefix)
+            && key > request.start_after.as_slice()
+        {
             entries.insert(key.to_vec(), value);
             if entries.len() > limit + 1 {
                 entries.pop_last();
