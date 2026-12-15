@@ -190,8 +190,9 @@ Rules this implies:
 | [B-46](https://github.com/felixrydberg/bedrock/issues/94) | Optional unreplicated L1 and popularity-based retention | CDN | `cdn/artifact_storage`, `cdn/retention` | B-44 |
 | [B-47](https://github.com/felixrydberg/bedrock/issues/95) | Filesystem `CacheStorage` adapter | CDN | `cdn/artifact_storage` | B-36 |
 | [B-49](https://github.com/felixrydberg/bedrock/issues/96) | Large-object and range transfers | CDN | `cdn/artifact_transfer` | B-36 |
+| [B-49b](https://github.com/felixrydberg/bedrock/issues/200) | Streaming uploads for large artifacts in `Publisher` | CDN | `lib/cdn` | B-49 |
 | **L — Compute and deploy control plane (future)** |||||
-| [B-50](https://github.com/felixrydberg/bedrock/issues/97) | Deploy control plane: publish, activate, roll back, delete | Compute | not decided | B-24, B-33, B-45 |
+| [B-50](https://github.com/felixrydberg/bedrock/issues/97) | Deploy control plane: publish, activate, roll back, delete | Compute | `lib/deploy` | B-24, B-33, B-45 |
 | [B-51](https://github.com/felixrydberg/bedrock/issues/98) | Gateway: Worker and Pages request routing | Compute | `gateway` | B-35, B-50, B-57 |
 | [B-48](https://github.com/felixrydberg/bedrock/issues/99) | Compiled Worker artifact caching | Compute | not decided | B-51 |
 | [B-52](https://github.com/felixrydberg/bedrock/issues/100) | Deploy end-to-end acceptance | Compute | not decided | B-29, B-36, B-50, B-51 |
@@ -235,6 +236,12 @@ Rules this implies:
 | [S-19](https://github.com/felixrydberg/bedrock/issues/127) | Load- and flush-lag-based range splitting for `volume` ranges (later, gated on measurements; bytes balancing is in S-03) | Actors | `lib/placement`, `volume` | S-03, S-16 |
 | [S-20](https://github.com/felixrydberg/bedrock/issues/147) | `bedrock-compute` binary: `run`, internal listener and relay membership | Actors | `compute` | S-08 |
 | [S-20b](https://github.com/felixrydberg/bedrock/issues/148) | `Relay.Routes` for compute callers and sibling cells' `volume` tables | Actors | `lib/relays`, `compute`, `volume` | S-20, B-62 |
+| [S-21](https://github.com/felixrydberg/bedrock/issues/188) | `ASSETS` binding for Workers | Compute | `compute/sandbox`, `compute/runtime` | S-10 |
+| [S-22](https://github.com/felixrydberg/bedrock/issues/189) | Restart awake Durable Objects when a new deployment goes active (TLA+ first) | Compute | `compute/actors`, `compute/sandbox` | S-10, B-50 |
+| [S-23](https://github.com/felixrydberg/bedrock/issues/190) | Customer WebSocket handlers in Durable Objects | Compute | `compute/sandbox`, `gateway/actors` | S-10, S-15 |
+| [S-24](https://github.com/felixrydberg/bedrock/issues/191) | KV `env` binding to the S-18 `kv` actors | Compute | `compute/sandbox`, `compute/builtin` | S-10, S-18 |
+| [S-25](https://github.com/felixrydberg/bedrock/issues/192) | JS RPC on Durable Object stubs | Compute | `compute/sandbox` | S-10 |
+| [S-26](https://github.com/felixrydberg/bedrock/issues/193) | CPU and wall-time limits per bundle; self and mutual call waits | Compute | `compute/sandbox`, `compute/runtime` | S-10 |
 
 ### Parallel work inside the shared core
 
@@ -814,8 +821,11 @@ Created: [#96](https://github.com/felixrydberg/bedrock/issues/96) — Feature �
 KV, CDN and (later) Compute are backing services. Everything that knows about Workers, deployments, assets or revisions lives
 here (decision 17: "Pages" is API wording only), as a client of those services. Nothing in tracks A-K depends on this track. Worker execution runs in `bedrock-compute`
 through S-10's shared execution layer: a Worker request is a stateless sandbox invocation of a CDN artifact, not an
-actor. B-51 routes it to a compute host, and B-52/B-60 exercise it. The deploy control plane's crate is decided when
-the track starts.
+actor. B-51 routes it to a compute host, and B-52/B-60 exercise it. The deploy control plane is `lib/deploy` (B-50, decided
+2026-12-08): its records live in Quicksilver's own `deployments` namespace, and activation, rollback and delete are
+transactions that commit only at the namespace revision they read (`If-Match`). A record is pending, live or deleted
+(decided 2026-12-09); delete marks it deleted before releasing and never removes it, so a deleted ID is never deployed
+again (`docs/spec/deploy.tla`).
 
 ---
 
