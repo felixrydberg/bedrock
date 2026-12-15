@@ -117,7 +117,7 @@ pub struct Binding {
     /// The region the binding's `idFromName` and `newUniqueId` IDs are in.
     #[prost(string, tag = "3")]
     pub region: String,
-    /// The database ID (`d1/{id}`) of a D1 binding (#119 / S-11).
+    /// The bare database ID of a D1 binding (#119 / S-11), whose record is at `d1/{id}` in Quicksilver.
     #[prost(string, tag = "4")]
     pub d1: String,
 }

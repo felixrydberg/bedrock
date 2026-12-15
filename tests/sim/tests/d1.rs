@@ -3,8 +3,8 @@
 //!
 //! - Batches go to the database's actor through the Gateway as Cloudflare query requests. Each batch inserts ten rows
 //!   tagged with its number and increments a counter, in one transaction.
-//! - The holder is killed while a seeded batch is in flight, after a seeded delay. The other host takes the actor
-//!   over and serves the next batches.
+//! - The holder named by the slots' claims is killed once a seeded batch's entry reached a slot, before any slot's
+//!   answer can return. The other host takes the actor over and serves the next batches.
 //! - Every batch is then present whole or absent whole, every acknowledged batch is present, and the counter equals
 //!   the number of batches present: no batch is ever partly applied, across the kill included.
 //! - A batch whose last statement fails leaves nothing; a public request of another owner is refused; a deleted
@@ -24,9 +24,8 @@ use bedrock_lib::actors::{self, ActorId, Dc, Regions, Topology, topology_key};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::Client;
 use bedrock_lib::d1;
-use bedrock_lib::datasets::capabilities::{COMPUTE, VOLUME};
+use bedrock_lib::datasets::capabilities::VOLUME;
 use bedrock_lib::node::{ApiConfig, NodeConfig, RelayConfig, ServiceConfig};
-use bedrock_lib::replication::pb as rpb;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::namespace::NamespaceFactory;
@@ -34,7 +33,7 @@ use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
 use bedrock_lib::transport::Peers;
 use bedrock_lib::volume as pb;
 use bedrock_sim::harness;
-use bedrock_volume::VolumeConfig;
+use bedrock_volume::{VolumeConfig, store};
 use madsim::rand::{Rng, thread_rng};
 use madsim::runtime::{Handle, NodeHandle, Runtime};
 use prost::Message;
@@ -188,6 +187,26 @@ fn batch(n: u64) -> Json {
     json!({ "batch": batch })
 }
 
+/// Each volume disk's claim record of `actor`.
+fn claims(disks: &Disks, actor: &pb::Actor) -> Vec<pb::ClaimRecord> {
+    let key = store::claim_key(&store::Actor::new(actor).unwrap());
+    (0..VOLUMES.len())
+        .filter_map(|i| {
+            let bytes = disks
+                .get(format!("/data/volume-{i}").as_ref(), "volume")?
+                .get(&key)
+                .unwrap()?;
+            Some(pb::ClaimRecord::decode(bytes.as_slice()).unwrap())
+        })
+        .collect()
+}
+
+/// The highest entry any slot holds.
+fn end(claims: &[pb::ClaimRecord]) -> u64 {
+    let seq = |c: &pb::ClaimRecord| c.end.as_ref().map_or(0, |end| end.seq);
+    claims.iter().map(seq).max().unwrap_or(0)
+}
+
 async fn scenario() -> Vec<String> {
     let handle = Handle::current();
     let disks = Arc::new(Disks::new(
@@ -196,6 +215,7 @@ async fn scenario() -> Vec<String> {
         false,
         Fingerprint::new(),
     ));
+    let disk_view = disks.clone();
     let databases = Arc::new(MemoryFactory::default());
     install(Hooks {
         engine: Box::new(move |dir, name| disks.open(dir, name) as Arc<dyn StorageEngine>),
@@ -255,29 +275,11 @@ async fn scenario() -> Vec<String> {
     let id = ActorId::from_name(&regions, "eu", d1::NAMESPACE_ID, "orders")
         .unwrap()
         .to_string();
-    let members: Vec<rpb::Member> = COMPUTES
-        .iter()
-        .map(|ip| rpb::Member {
-            node_id: compute_name(ip),
-            cell: CELL.into(),
-            roles: vec![COMPUTE.into()],
-            status: rpb::member::Status::Ready as i32,
-            ..Default::default()
-        })
-        .collect();
-    let wake = actors::wake_host(
-        &ActorId::parse(&regions, &id).unwrap(),
-        &topology,
-        &members,
-        |_| true,
-    )
-    .unwrap()
-    .unwrap()
-    .node_id
-    .clone();
-    let (killed_batch, delay_ms) = (
+    // Under one network hop (madsim sends take 1 ms or more) with the barrier's 100 µs poll, so no slot's answer to
+    // the append has reached the holder when it dies.
+    let (killed_batch, delay_us) = (
         thread_rng().gen_range(2..BATCHES - 2),
-        thread_rng().gen_range(0..30u64),
+        thread_rng().gen_range(0..900u64),
     );
     let record = |state: d1::State| {
         d1::Database {
@@ -295,7 +297,7 @@ async fn scenario() -> Vec<String> {
         .ip("10.0.9.90".parse().unwrap())
         .build()
         .spawn(async move {
-            let mut trace = vec![format!("kill during batch {killed_batch} after {delay_ms} ms")];
+            let mut trace = vec![format!("kill during batch {killed_batch} after {delay_us} µs")];
             let (topology_at, record_at) = (topology_key("eu"), d1::key(&id).unwrap());
             until("topology write", Duration::from_secs(60), || {
                 put(&topology_at, topology.encode_to_vec(), "1")
@@ -338,12 +340,35 @@ async fn scenario() -> Vec<String> {
             let mut acknowledged = Vec::new();
             for n in 1..=BATCHES {
                 let answer = if n == killed_batch {
+                    let before = end(&claims(&disk_view, &d1::actor(&id)));
                     let in_flight = {
                         let (client, id) = (client.clone(), id.clone());
                         tokio::spawn(async move { query(&client, &id, batch(n), None).await })
                     };
-                    sleep(Duration::from_millis(delay_ms)).await;
-                    Handle::current().kill(hosts[&wake].id());
+                    let appended = async {
+                        loop {
+                            let claims = claims(&disk_view, &d1::actor(&id));
+                            if end(&claims) > before {
+                                break claims;
+                            }
+                            sleep(Duration::from_micros(100)).await;
+                        }
+                    };
+                    let appended = tokio::time::timeout(Duration::from_secs(30), appended)
+                        .await
+                        .expect("the batch never reached its append");
+                    let holder = appended.iter().max_by_key(|c| c.epoch).unwrap();
+                    let holder = holder.holder.clone().unwrap().host;
+                    sleep(Duration::from_micros(delay_us)).await;
+                    assert!(
+                        !in_flight.is_finished()
+                            && claims(&disk_view, &d1::actor(&id))
+                                .iter()
+                                .all(|c| c.committed <= before),
+                        "the append committed before its holder was killed"
+                    );
+                    Handle::current().kill(hosts[&holder].id());
+                    trace.push(format!("killed {holder} mid-append"));
                     in_flight.await.unwrap()
                 } else {
                     // After the kill, the next batch waits for the other host to take the actor over.

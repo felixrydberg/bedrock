@@ -6,7 +6,7 @@
 //! request. Purging a deleted database's storage, and the management REST API, are follow-ups.
 
 use prost::Message;
-use tonic::Status;
+use tonic::{Code, Status};
 
 use crate::actors::{self, ActorId, Kind, Topology};
 use crate::cdn::{self, Bulks, retry};
@@ -114,7 +114,7 @@ pub async fn create(
     }
     let (topology, _) = Topology::read(client, region, 0)
         .await
-        .map_err(|e| cdn::Error::Invalid(e.to_string()))?;
+        .map_err(topology_error)?;
     let regions = [(region.to_owned(), topology)].into();
     let id = ActorId::unique(&regions, region)
         .map_err(|e| cdn::Error::Invalid(e.to_string()))?
@@ -132,8 +132,19 @@ pub async fn create(
     Ok((id, revision))
 }
 
+/// A failed topology read: a retryable one is unavailable, an unknown region or unreadable record is refused.
+fn topology_error(error: actors::Error) -> cdn::Error {
+    match error {
+        actors::Error::Read(Code::Unavailable | Code::DeadlineExceeded, _) => {
+            cdn::Error::Unavailable(error.to_string())
+        }
+        _ => cdn::Error::Invalid(error.to_string()),
+    }
+}
+
 /// Marks database `id` deleting; `Ok(None)` when there is no such database. Returns the revision from which the
-/// deleting record is readable.
+/// deleting record is readable. `None` may come from a replica still behind the database's creation: the management
+/// endpoint must pass [`create`]'s revision, or read from the writer, before it answers "not found".
 pub async fn delete(
     client: &Client,
     bulks: &dyn Bulks,

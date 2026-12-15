@@ -276,6 +276,20 @@ fn a_passed_deadline_interrupts_only_its_own_statements() {
     assert_eq!(query(&mut db, count).unwrap(), 100_000);
 }
 
+/// A query that never ends by itself is interrupted, also under madsim, whose clock stands still while it runs.
+#[tokio::test]
+async fn an_endless_query_ends_at_its_deadline() {
+    let mut db = Db::new(0);
+    let endless =
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c";
+    let soon = bedrock_lib::monotonic_now() + std::time::Duration::from_millis(50);
+    let interrupted = deadline(soon, || query(&mut db, endless)).unwrap_err();
+    assert_eq!(
+        interrupted.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::OperationInterrupted)
+    );
+}
+
 /// Foreign keys are enforced, as Cloudflare's are.
 #[test]
 fn foreign_keys_are_on() {

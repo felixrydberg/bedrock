@@ -284,10 +284,36 @@ impl Storage {
 thread_local! {
     static GUARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DEADLINE: std::cell::Cell<Option<tokio::time::Instant>> = const { std::cell::Cell::new(None) };
+    static INSERTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `f`, whose statements SQLite interrupts (`SQLITE_INTERRUPT`) once `at` has passed (#119 / S-11). Under madsim
-/// the clock does not advance during synchronous SQL, so the bound only applies in real time.
+/// SQLite instructions between two checks of [`deadline`].
+const CHECK_EVERY: i32 = 1000;
+
+/// Whether the statement running under [`deadline`] must stop.
+#[cfg(not(madsim))]
+fn expired() -> bool {
+    DEADLINE
+        .get()
+        .is_some_and(|at| bedrock_lib::monotonic_now() >= at)
+}
+
+#[cfg(madsim)]
+thread_local! {
+    /// The simulated clock stands still during synchronous SQL, so there a deadline is also a number of checks.
+    static CHECKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(madsim)]
+fn expired() -> bool {
+    DEADLINE.get().is_some_and(|at| {
+        CHECKS.set(CHECKS.get() + 1);
+        CHECKS.get() > 10_000 || bedrock_lib::monotonic_now() >= at
+    })
+}
+
+/// Runs `f`, whose statements SQLite interrupts (`SQLITE_INTERRUPT`) once `at` has passed (#119 / S-11), or under madsim
+/// after a fixed number of instructions.
 pub fn deadline<R>(at: tokio::time::Instant, f: impl FnOnce() -> R) -> R {
     struct Reset;
     impl Drop for Reset {
@@ -296,6 +322,8 @@ pub fn deadline<R>(at: tokio::time::Instant, f: impl FnOnce() -> R) -> R {
         }
     }
     DEADLINE.set(Some(at));
+    #[cfg(madsim)]
+    CHECKS.set(0);
     let _reset = Reset;
     f()
 }
@@ -313,6 +341,14 @@ pub fn guarded<R>(f: impl FnOnce() -> R) -> R {
     GUARDED.set(true);
     let _reset = Reset;
     f()
+}
+
+/// Runs `prepare` under [`guarded`] and returns whether a statement it prepared is itself an INSERT, not one whose
+/// triggers insert.
+pub(crate) fn inserting<R>(prepare: impl FnOnce() -> R) -> (R, bool) {
+    INSERTS.set(false);
+    let prepared = prepare();
+    (prepared, INSERTS.get())
 }
 
 /// The pragmas customer SQL may run, as Cloudflare's.
@@ -346,6 +382,9 @@ pub fn restrict(connection: &mut Connection) -> rusqlite::Result<()> {
     connection.authorizer(Some(|context: AuthContext<'_>| {
         if !GUARDED.get() {
             return Authorization::Allow;
+        }
+        if matches!(context.action, AuthAction::Insert { .. }) && context.accessor.is_none() {
+            INSERTS.set(true);
         }
         match context.action {
             AuthAction::Attach { .. }
@@ -425,14 +464,7 @@ impl Db {
                 "PRAGMA page_size = {PAGE}; PRAGMA journal_mode = MEMORY; PRAGMA temp_store = MEMORY;                  PRAGMA locking_mode = EXCLUSIVE; PRAGMA foreign_keys = ON;"
             ))?;
             restrict(&mut connection)?;
-            connection.progress_handler(
-                1000,
-                Some(|| {
-                    DEADLINE
-                        .get()
-                        .is_some_and(|at| bedrock_lib::monotonic_now() >= at)
-                }),
-            )?;
+            connection.progress_handler(CHECK_EVERY, Some(expired))?;
             self.connection = Some(connection);
         }
         Ok(self.connection.as_mut().expect("opened above"))

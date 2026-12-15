@@ -24,7 +24,7 @@ use prost::Message;
 use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::limits::Limit;
 use rusqlite::types::{Value, ValueRef};
-use rusqlite::{Batch, Transaction};
+use rusqlite::{Batch, StatementStatus, Transaction};
 use serde::Deserialize;
 use serde_json::{Map, Value as Json, json};
 
@@ -48,8 +48,12 @@ const LIMITS: [(Limit, i32); 7] = [
 ];
 /// 10 GB.
 const MAX_PAGES: u64 = 10_000_000_000 / PAGE as u64;
-/// A query result's size limit.
+/// One statement's result size limit, as JSON.
 pub const MAX_RESULT: usize = 50_000_000;
+/// All results of a request together, so that the answer still fits one message once its batch committed.
+const MAX_RESPONSE: usize = bedrock_lib::kv::MAX_MESSAGE_BYTES - (1 << 20);
+/// Room for a statement's `success`, `meta` and punctuation in the answer.
+const STATEMENT_BYTES: usize = 256;
 
 /// Adds D1 to an existing executor; every other execution spec keeps its original executor.
 pub struct D1Executor {
@@ -168,10 +172,9 @@ impl D1 {
         let owner = owner(&request)?;
         self.check(owner.as_deref()).await?;
         let deadline = bedrock_lib::monotonic_now() + TIMEOUT;
-        let started = bedrock_lib::monotonic_now();
         let ran = self
             .storage
-            .sql(|tx| storage::deadline(deadline, || run(tx, &queries, raw, started)))
+            .sql(|tx| storage::deadline(deadline, || run(tx, &queries, raw)))
             .await;
         match ran {
             Ok(Ok(results)) => Ok(Json::Array(results)),
@@ -297,7 +300,6 @@ pub(crate) fn run(
     tx: &Transaction<'_>,
     queries: &[Query],
     raw: bool,
-    started: tokio::time::Instant,
 ) -> rusqlite::Result<Vec<Json>> {
     for (limit, value) in LIMITS {
         tx.set_limit(limit, value)?;
@@ -306,22 +308,24 @@ pub(crate) fn run(
         Ok(())
     })?;
     let mut results = Vec::new();
-    let mut size = 0;
+    let mut total = 0;
     for query in queries {
         storage::guarded(|| {
             let mut statements = Batch::new(tx, &query.sql);
             let mut count = 0;
-            while let Some(mut statement) = statements.next()? {
+            loop {
+                let started = bedrock_lib::monotonic_now();
+                let (next, inserts) = storage::inserting(|| statements.next());
+                let Some(mut statement) = next? else {
+                    break;
+                };
                 count += 1;
                 // Parameters belong to a query of one statement.
                 let params: &[Json] = if count == 1 { &query.params } else { &[] };
-                results.push(statement_result(
-                    tx,
-                    &mut statement,
-                    params,
-                    raw,
-                    &mut size,
-                )?);
+                let mut result =
+                    statement_result(tx, &mut statement, inserts, params, raw, &mut total)?;
+                result["meta"]["duration"] = json!(started.elapsed().as_secs_f64() * 1000.0);
+                results.push(result);
             }
             if count == 0 {
                 return Err(fail("D1_ERROR: No SQL statements detected."));
@@ -336,10 +340,8 @@ pub(crate) fn run(
     }
     let size_after =
         tx.query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0))? * PAGE as i64;
-    let duration = started.elapsed().as_secs_f64() * 1000.0;
     for result in &mut results {
         result["meta"]["size_after"] = json!(size_after);
-        result["meta"]["duration"] = json!(duration);
     }
     Ok(results)
 }
@@ -347,9 +349,10 @@ pub(crate) fn run(
 fn statement_result(
     tx: &Transaction<'_>,
     statement: &mut rusqlite::Statement<'_>,
+    inserts: bool,
     params: &[Json],
     raw: bool,
-    size: &mut usize,
+    total: &mut usize,
 ) -> rusqlite::Result<Json> {
     if params.len() != statement.parameter_count() {
         return Err(fail(
@@ -362,21 +365,40 @@ fn statement_result(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let columns: Vec<String> = statement.column_names().map(String::from).collect();
     let readonly = statement.readonly();
-    let (changes, row_id) = (tx.total_changes(), tx.last_insert_rowid());
-    let mut rows = statement.query(rusqlite::params_from_iter(values))?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        let values = (0..columns.len())
-            .map(|i| row.get_ref(i).map(to_json))
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        *size += values
-            .iter()
-            .map(|v| v.to_string().len() + 1)
-            .sum::<usize>();
-        if *size > MAX_RESULT {
+    let changes = tx.total_changes();
+    // The result's size as JSON: `/raw` names the columns once, `/query` in every row.
+    let names: usize = columns
+        .iter()
+        .map(|c| json_len(ValueRef::Text(c.as_bytes())) + 1)
+        .sum();
+    let (once, each) = if raw { (names, 0) } else { (0, names) };
+    let mut size = 0;
+    let mut grow = |by: usize| {
+        size += by;
+        *total += by;
+        if size > MAX_RESULT {
             return Err(fail(
                 "D1_ERROR: D1 query result exceeded the maximum response size limit of 50 MB",
             ));
+        }
+        if *total > MAX_RESPONSE {
+            return Err(fail(format!(
+                "D1_ERROR: the query results together exceed the maximum response size of {MAX_RESPONSE} bytes"
+            )));
+        }
+        Ok(())
+    };
+    grow(STATEMENT_BYTES + once)?;
+    let mut rows = statement.query(rusqlite::params_from_iter(values))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        grow(each + 3)?;
+        let mut values = Vec::with_capacity(columns.len());
+        for i in 0..columns.len() {
+            let value = row.get_ref(i)?;
+            // Before the value is converted: a BLOB's JSON takes many times its size in memory.
+            grow(json_len(value) + 1)?;
+            values.push(to_json(value));
         }
         out.push(if raw {
             Json::Array(values)
@@ -386,12 +408,17 @@ fn statement_result(
     }
     drop(rows);
     let changes = tx.total_changes() - changes;
-    // An UPDATE or DELETE leaves the last inserted row ID as it was.
-    let last_row_id = match tx.last_insert_rowid() {
-        id if changes > 0 && id != row_id => id,
-        _ => 0,
+    // An UPDATE or DELETE leaves the last inserted row ID as it was, so only an INSERT reports it.
+    let last_row_id = if inserts && changes > 0 {
+        tx.last_insert_rowid()
+    } else {
+        0
     };
-    let rows_read = out.len();
+    // SQLite counts the steps of full table scans, one fewer than the rows visited. Rows visited through an index are
+    // counted only when returned: the bundled SQLite is built without per-loop scan statistics.
+    let steps = statement.get_status(StatementStatus::FullscanStep);
+    let scanned = usize::try_from(steps).map_or(0, |n| if n > 0 { n + 1 } else { 0 });
+    let rows_read = out.len().max(scanned);
     let results = if raw {
         json!({ "columns": columns, "rows": out })
     } else {
@@ -445,6 +472,21 @@ fn to_json(value: ValueRef<'_>) -> Json {
         ValueRef::Real(f) => json!(f),
         ValueRef::Text(t) => Json::String(String::from_utf8_lossy(t).into_owned()),
         ValueRef::Blob(b) => json!(b),
+    }
+}
+
+/// The length of [`to_json`]'s text, without building a BLOB's array.
+fn json_len(value: ValueRef<'_>) -> usize {
+    match value {
+        ValueRef::Blob(bytes) => {
+            let digits = |b: &u8| match b {
+                0..=9 => 1,
+                10..=99 => 2,
+                _ => 3,
+            };
+            bytes.iter().map(|b| digits(b) + 1).sum::<usize>().max(1) + 1
+        }
+        value => to_json(value).to_string().len(),
     }
 }
 
