@@ -8,10 +8,13 @@ fn keys_have_one_parse() {
         host_key("shop.example.com").unwrap(),
         b"host/shop.example.com"
     );
-    assert!(matches!(
-        host_key("Shop.example.com"),
-        Err(Error::Invalid(_))
-    ));
+    for noncanonical in [
+        "Shop.example.com",
+        "shop.example.com.",
+        "shop.example.com:443",
+    ] {
+        assert!(matches!(host_key(noncanonical), Err(Error::Invalid(_))));
+    }
     for bad in ["", "a/b"] {
         assert!(matches!(host_key(bad), Err(Error::Invalid(_))));
         assert!(matches!(deployment_key(bad), Err(Error::Invalid(_))));
@@ -29,9 +32,10 @@ fn a_record_round_trips_and_names_its_bundle() {
         worker_first: vec!["/api/*".into()],
         missing: Missing::Fallback as i32,
         fallback: "index.html".into(),
-        settings: b"opaque".to_vec(),
+        settings: Settings::default().encode_to_vec(),
         state: State::Live as i32,
         assets: Hash::of(b"assets").0.to_vec(),
+        owner: "tenant".into(),
     };
     let decoded = decode(Some(record.encode_to_vec())).unwrap().unwrap();
     assert_eq!(decoded, record);
@@ -49,6 +53,35 @@ fn a_record_round_trips_and_names_its_bundle() {
     assert!(decode(Some(vec![0xff])).is_err());
     let unknown = Deployment { state: 7, ..record };
     assert!(decode(Some(unknown.encode_to_vec())).is_err());
+}
+
+/// A binding names one target, so the host and the shim cannot disagree on what it is (#119 / S-11).
+#[test]
+fn a_binding_names_one_target() {
+    let with = |durable_object: &str, d1: &str| Deployment {
+        settings: Settings {
+            bindings: vec![Binding {
+                name: "B".into(),
+                durable_object: durable_object.into(),
+                d1: d1.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        owner: "tenant".into(),
+        ..Default::default()
+    };
+    assert!(with("ns", "").settings().is_ok());
+    assert!(with("", "db").settings().is_ok());
+    assert!(with("ns", "db").settings().is_err());
+    // Without an owner, a D1 binding could reach any tenant's database.
+    let unowned = |deployment| Deployment {
+        owner: String::new(),
+        ..deployment
+    };
+    assert!(unowned(with("ns", "")).settings().is_ok());
+    assert!(unowned(with("", "db")).settings().is_err());
 }
 
 #[test]

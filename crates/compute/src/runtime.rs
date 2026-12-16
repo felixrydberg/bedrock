@@ -21,9 +21,10 @@ pub enum Error {
     /// The actor's storage failed, or this holder stopped serving. A request that fails this way may be retried; a
     /// commit it made may still have committed.
     Volume(volume::Error),
-    /// No executor here runs this spec (no sandbox configured, an unknown kind, no active deployment), or the actor ID
-    /// does not place.
+    /// No executor here runs this spec (an unknown kind, no active deployment), or the actor ID does not place.
     Unsupported(String),
+    /// This host cannot run the spec, though another may: no sandbox is configured here. Nothing ran.
+    Refused(String),
     /// The handler failed; nothing it did is lost or sent.
     Handler(String),
 }
@@ -34,6 +35,7 @@ impl std::fmt::Display for Error {
             Self::Redirect(h) => write!(f, "held by {} in {}", h.host, h.cell),
             Self::Volume(error) => write!(f, "volume: {error}"),
             Self::Unsupported(detail) => write!(f, "unsupported: {detail}"),
+            Self::Refused(detail) => write!(f, "refused: {detail}"),
             Self::Handler(detail) => write!(f, "handler failed: {detail}"),
         }
     }
@@ -142,7 +144,7 @@ impl Executor for RustExecutor {
     async fn start(&self, spec: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
         let kind = spec.builtin();
         let ExecutionSpec::Actor { actor, storage } = spec else {
-            return Err(Error::Unsupported("a Worker runs in the sandbox".into()));
+            return Err(Error::Refused("a Worker runs in the sandbox".into()));
         };
         let handler = kind
             .and_then(|kind| self.handlers.get(&(kind as i32)))

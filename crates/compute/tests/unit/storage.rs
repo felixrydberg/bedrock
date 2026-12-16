@@ -241,3 +241,98 @@ fn read_only_sql_produces_no_changes_and_failed_updates_preserve_existing_rows()
     assert_eq!(query(&mut db, "SELECT sum(n) FROM t").unwrap(), 14);
     assert!(lock(&db.pages).sync().is_empty());
 }
+
+/// The cache keeps the most recently used pages between transactions (#119 / S-11), oldest and then lowest first.
+#[test]
+fn eviction_keeps_the_most_recently_used_pages() {
+    let mut pages = Pages::default();
+    for page in 0..5u32 {
+        pages.cached.insert(page, vec![page as u8]);
+    }
+    // Pages 3 and 1 were used, in that order; the others never were, so they go first, lowest first.
+    pages.touch(3);
+    pages.touch(1);
+    pages.evict(3);
+    assert_eq!(pages.cached.keys().copied().collect::<Vec<_>>(), [1, 3, 4]);
+    pages.evict(1);
+    assert_eq!(pages.cached.keys().copied().collect::<Vec<_>>(), [1]);
+    assert_eq!(pages.used.keys().copied().collect::<Vec<_>>(), [1]);
+    pages.evict(CACHE_PAGES);
+    assert_eq!(pages.cached.len(), 1);
+}
+
+/// A statement still running at its deadline is interrupted (#119 / S-11), and the next one on the same connection is
+/// not.
+#[test]
+fn a_passed_deadline_interrupts_only_its_own_statements() {
+    let mut db = Db::new(0);
+    let count = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 100000) SELECT count(*) FROM c";
+    let past = bedrock_lib::monotonic_now();
+    let interrupted = deadline(past, || query(&mut db, count)).unwrap_err();
+    assert_eq!(
+        interrupted.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::OperationInterrupted)
+    );
+    assert_eq!(query(&mut db, count).unwrap(), 100_000);
+}
+
+/// A query that never ends by itself is interrupted, also under madsim, whose clock stands still while it runs.
+#[tokio::test]
+async fn an_endless_query_ends_at_its_deadline() {
+    let mut db = Db::new(0);
+    let endless =
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c";
+    let soon = bedrock_lib::monotonic_now() + std::time::Duration::from_millis(50);
+    let interrupted = deadline(soon, || query(&mut db, endless)).unwrap_err();
+    assert_eq!(
+        interrupted.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::OperationInterrupted)
+    );
+}
+
+/// Foreign keys are enforced, as Cloudflare's are.
+#[test]
+fn foreign_keys_are_on() {
+    let mut db = Db::new(0);
+    let on = db
+        .connection()
+        .unwrap()
+        .query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))
+        .unwrap();
+    assert_eq!(on, 1);
+}
+
+/// FTS5 keeps new index entries in memory and writes them as SQLite commits, so the size is the committed one and the
+/// deadline covers the commit (#119 / S-11).
+#[test]
+fn a_commit_is_measured_and_held_to_the_deadline() {
+    let mut db = Db::new(0);
+    let create = |tx: &Transaction<'_>| tx.execute_batch("CREATE VIRTUAL TABLE d USING fts5(b)");
+    db.attempt(&create, None).unwrap().0.unwrap();
+    let insert = |tx: &Transaction<'_>| {
+        tx.execute_batch(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 20000)
+             INSERT INTO d SELECT hex(x * 7919) FROM c",
+        )?;
+        tx.query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0))
+    };
+    let soon = || Some(bedrock_lib::monotonic_now() + std::time::Duration::from_secs(60));
+    let late = |tx: &Transaction<'_>| {
+        insert(tx)?;
+        DEADLINE.set(Some(bedrock_lib::monotonic_now()));
+        Ok(())
+    };
+    let (interrupted, changes) = db.attempt(&late, soon()).unwrap();
+    assert_eq!(
+        interrupted.unwrap_err().sqlite_error_code(),
+        Some(rusqlite::ErrorCode::OperationInterrupted)
+    );
+    assert!(changes.is_empty());
+    assert_eq!(query(&mut db, "SELECT count(*) FROM d").unwrap(), 0);
+
+    let (committed, _) = db.attempt(&insert, soon()).unwrap();
+    let (before_commit, size) = committed.unwrap();
+    assert!(size > before_commit as u64 * PAGE as u64);
+    let pages = query(&mut db, "PRAGMA page_count").unwrap();
+    assert_eq!(size, pages as u64 * PAGE as u64);
+}

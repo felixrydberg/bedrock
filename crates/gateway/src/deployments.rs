@@ -7,7 +7,8 @@
 //! SHA-256. A warm asset request makes one Quicksilver read per lookup and no CDN read.
 //!
 //! - **Assets** are served here, never through compute: `path/{id}/{path}` read at the record's `cdn_revision`, then
-//!   the artifact from its holders. A path ending in `/` serves its `index.html`.
+//!   the artifact from its holders. A published path is the file's name; the request path is its percent-encoding,
+//!   decoded once. A path ending in `/` serves its `index.html`.
 //! - **The Worker** runs for a `worker_first` route, for a method other than GET or HEAD, and on an asset miss when the
 //!   record says so (`Missing::Worker`), through `Workers.Invoke` on a `compute` host of this cell, pinned to the
 //!   deployment resolved here. Hosts are tried in rendezvous order of the Worker, so its bundle stays warm on one.
@@ -17,6 +18,7 @@
 //! Public traffic needs no API key (decision 15), so nothing here waits on `auth/keys` being fresh.
 
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -94,6 +96,8 @@ pub struct Deployments {
     records: Mutex<LruCache<String, Arc<Deployment>>>,
     rows: Mutex<LruCache<(String, String), Option<PathRow>>>,
     artifacts: Mutex<Artifacts>,
+    /// A compute table revision whose hosts all failed a request, so the next request fetches a newer one; 0 is none.
+    stale: AtomicU64,
     requests: Family<Labels, Counter>,
 }
 
@@ -123,6 +127,7 @@ impl Deployments {
                 bytes: 0,
                 capacity: cache_mb << 20,
             }),
+            stale: AtomicU64::new(0),
             requests,
         }
     }
@@ -153,7 +158,13 @@ impl Deployments {
                 .or(request.uri().host())
                 .unwrap_or_default(),
         );
-        let path = request.uri().path().to_owned();
+        // Decoded once, for routes and rows alike, so an encoded alias of a route reaches the Worker too.
+        let Some(path) = decode_path(request.uri().path()) else {
+            return Ok((
+                "rejected",
+                plain(StatusCode::BAD_REQUEST, "path is not UTF-8"),
+            ));
+        };
         let readable = matches!(request.method().as_str(), "GET" | "HEAD");
         let if_none_match = request
             .headers()
@@ -245,9 +256,8 @@ impl Deployments {
     }
 
     async fn asset(&self, row: &PathRow, if_none_match: Option<&str>) -> Result<Answer, Status> {
-        let etag = format!("\"{}\"", row.sha256);
-        let matched = if_none_match
-            .is_some_and(|v| v.split(',').any(|t| t.trim() == etag || t.trim() == "*"));
+        let etag = etag(row);
+        let matched = if_none_match.is_some_and(|v| none_match(v, &etag));
         let headers = |status: StatusCode, body: Body| {
             let mut response = Response::new(body);
             *response.status_mut() = status;
@@ -338,13 +348,22 @@ impl Deployments {
         let hash = bedrock_lib::placement::hash_of(COMPUTE, "workers", worker.as_bytes());
         let dispatch = crate::actors::Dispatch::default();
         let mut last = Status::failed_precondition("no healthy compute host in this cell");
-        let mut stale = None;
+        // After every host failed a request, the next one fetches a newer table: a host may have joined. A hint is kept
+        // until a fetch succeeds; the newest of concurrent hints wins.
+        let hint = self.stale.swap(0, Ordering::Relaxed);
+        let mut stale = Some(hint).filter(|r| *r != 0);
         // ponytail: one rendezvous host per Worker per cell takes all its traffic; spread hot Workers over the next
         // hosts once one host's load shows.
         // A cached table may lack a host that joined: only an empty one is fetched again, so a bundle that fails to
         // start costs one launch per host, not two.
         'tables: for _ in 0..2 {
-            let table = self.client.routes(COMPUTE, stale).await?;
+            let table = match self.client.routes(COMPUTE, stale).await {
+                Ok(table) => table,
+                Err(status) => {
+                    self.stale.fetch_max(hint, Ordering::Relaxed);
+                    return Err(status);
+                }
+            };
             stale = Some(table.revision);
             let hosts: Vec<_> = bedrock_lib::relays::sources::readers(
                 table.members.values(),
@@ -384,6 +403,9 @@ impl Deployments {
                 break;
             }
         }
+        if let Some(revision) = stale {
+            self.stale.fetch_max(revision, Ordering::Relaxed);
+        }
         let status = dispatch.finish::<()>(Err(last)).unwrap_err();
         tracing::warn!(%status, "worker request failed");
         Ok(match status.code() {
@@ -415,6 +437,13 @@ fn worker_reply(reply: pb::WorkerReply) -> Answer {
         }
     }
     ("worker", response)
+}
+
+/// An asset's validator: its bytes and its content type, so a new type with the same bytes is a new response.
+pub fn etag(row: &PathRow) -> String {
+    let mut validated = row.sha256.0.to_vec();
+    validated.extend_from_slice(row.content_type.as_bytes());
+    format!("\"{}\"", Hash::of(&validated))
 }
 
 fn plain(status: StatusCode, body: &'static str) -> Response {
@@ -449,7 +478,15 @@ pub fn route_matches(pattern: &str, path: &str) -> bool {
     }
 }
 
-/// The path row a request path is served from: the path without its leading `/`, and a directory's `index.html`.
+/// A request path percent-decoded once; an escape that is not one stays as written. `None` when it is not UTF-8.
+pub fn decode_path(path: &str) -> Option<String> {
+    percent_encoding::percent_decode_str(path)
+        .decode_utf8()
+        .ok()
+        .map(Into::into)
+}
+
+/// The path row a decoded request path is served from: without its leading `/`, and a directory's `index.html`.
 pub fn asset_path(path: &str) -> String {
     let path = path.strip_prefix('/').unwrap_or(path);
     if path.is_empty() || path.ends_with('/') {
@@ -457,4 +494,34 @@ pub fn asset_path(path: &str) -> String {
     } else {
         path.to_owned()
     }
+}
+
+/// Whether an `If-None-Match` value matches `etag`: `*`, or a listed entity tag by weak comparison (RFC 9110
+/// §13.1.2), where a `W/` prefix is ignored. Quoted tags may hold commas; empty list elements are skipped (RFC 9110
+/// §5.6.1), and a malformed list matches nothing further.
+pub fn none_match(value: &str, etag: &str) -> bool {
+    if value.trim() == "*" {
+        return true;
+    }
+    let mut rest = skip_separators(value);
+    while !rest.is_empty() {
+        let tag = rest.strip_prefix("W/").unwrap_or(rest);
+        let Some(end) = tag
+            .strip_prefix('"')
+            .and_then(|t| t.find('"'))
+            .map(|i| i + 2)
+        else {
+            return false;
+        };
+        if &tag[..end] == etag {
+            return true;
+        }
+        rest = skip_separators(&tag[end..]);
+    }
+    false
+}
+
+/// `s` without its leading commas and whitespace: empty list elements.
+fn skip_separators(s: &str) -> &str {
+    s.trim_start_matches(|c: char| c == ',' || c.is_ascii_whitespace())
 }

@@ -162,7 +162,7 @@ fn member(node: &NodeConfig) -> rpb::Member {
     }
 }
 
-/// Runs the host until Ctrl-C or SIGTERM; built-in actor kinds run in `builtin`. `main` and the simulation both start
+/// Runs the host until Ctrl-C or SIGTERM. KV and D1 actors run here; other built-in kinds run in `builtin`. `main` and the simulation both start
 /// here.
 // ponytail: awake actors are not released on shutdown; their slots' 5 s lease lets another host claim them. Events
 // accepted before shutdown get [`bedrock_lib::transport::DRAIN`] to finish.
@@ -200,7 +200,10 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
         dc,
         volume::Host::start(peers.clone(), holder.clone()),
         Arc::new(placement),
-        Arc::new(builtin::KvExecutor::new(&admin, directory.clone(), builtin)),
+        Arc::new(builtin::D1Executor::new(
+            client.clone(),
+            Arc::new(builtin::KvExecutor::new(&admin, directory.clone(), builtin)),
+        )),
         customer.clone(),
     )
     .with_sockets(&admin, client.clone(), config.sockets.clone())

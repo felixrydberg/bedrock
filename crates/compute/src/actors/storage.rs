@@ -15,8 +15,8 @@
 //! - **Pending pages.** A transaction's pages enter the cache before their entry commits. A commit that fails drops the
 //!   database (cache and connection). A commit whose caller is cancelled may still commit later, so it fences the
 //!   storage instead: every later call fails and the actor host claims the actor again, recovering from the slots.
-// ponytail: the page cache is unbounded while the actor is awake and dropped when it sleeps; evict when a large
-// database's working set must fit (S-11 measurements).
+//! - **Cache bound** (#119 / S-11). Once a transaction has ended (and its commit answered), the least recently used
+//!   pages are evicted down to [`CACHE_PAGES`]. Never during one: a transaction touching more pages still finishes.
 //!
 //! An actor uses either the key/value calls or SQLite: a page key is 4 bytes, so a customer key could alias it.
 
@@ -183,7 +183,18 @@ impl Storage {
         &self,
         f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
     ) -> Result<rusqlite::Result<R>, Error> {
-        self.transaction(f, None).await
+        let committed = self.transaction(f, None, None).await?;
+        Ok(committed.map(|(result, _)| result))
+    }
+
+    /// [`Storage::sql`] under a [`deadline`] that covers SQLite's own commit too, but not the wait for the quorum; also
+    /// returns the database's size in bytes as committed (#119 / S-11).
+    pub async fn sql_until<R>(
+        &self,
+        at: tokio::time::Instant,
+        f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
+    ) -> Result<rusqlite::Result<(R, u64)>, Error> {
+        self.transaction(f, None, Some(at)).await
     }
 
     /// Commits SQLite pages and the alarm atomically; a failed transaction changes neither.
@@ -192,14 +203,17 @@ impl Storage {
         f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
         at_ms: Option<u64>,
     ) -> Result<rusqlite::Result<R>, Error> {
-        self.transaction(f, Some(pb::Alarm { at_ms })).await
+        let alarm = Some(pb::Alarm { at_ms });
+        let committed = self.transaction(f, alarm, None).await?;
+        Ok(committed.map(|(result, _)| result))
     }
 
     async fn transaction<R>(
         &self,
         f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
         alarm: Option<pb::Alarm>,
-    ) -> Result<rusqlite::Result<R>, Error> {
+        at: Option<tokio::time::Instant>,
+    ) -> Result<rusqlite::Result<(R, u64)>, Error> {
         self.check()?;
         let _serial = self.0.sql.lock().await;
         // The transaction before may have fenced the storage while this one waited.
@@ -221,24 +235,7 @@ impl Storage {
             let (outcome, pages) = {
                 let mut guard = self.lock();
                 let db = guard.as_mut().expect("opened above");
-                let result = db.connection().and_then(|c| run(c, &f));
-                let mut pages = lock(&db.pages);
-                let outcome = match (pages.missing.take(), result) {
-                    // Whatever the transaction did, SQLite's state may have used the page it could not read: start
-                    // again from a new connection over the synced pages.
-                    (Some(page), _) => {
-                        pages.discard();
-                        drop(pages);
-                        db.connection = None;
-                        Err(page)
-                    }
-                    (None, Err(error)) => {
-                        pages.discard();
-                        Ok((Err(error), Vec::new()))
-                    }
-                    (None, Ok(result)) => Ok((Ok(result), pages.sync())),
-                };
-                (outcome, db.pages.clone())
+                (db.attempt(&f, at), db.pages.clone())
             };
             match outcome {
                 Err(page) => {
@@ -248,7 +245,9 @@ impl Storage {
                         if let (Ok(n), Some(bytes)) =
                             (<[u8; 4]>::try_from(value.key.as_slice()), value.value)
                         {
-                            pages.cached.entry(u32::from_be_bytes(n)).or_insert(bytes);
+                            let n = u32::from_be_bytes(n);
+                            pages.cached.entry(n).or_insert(bytes);
+                            pages.touch(n);
                         }
                     }
                     if !pages.cached.contains_key(&page) {
@@ -267,6 +266,7 @@ impl Storage {
                         *self.lock() = None;
                         return Err(error);
                     }
+                    lock(&pages).evict(CACHE_PAGES);
                     return Ok(result);
                 }
             }
@@ -280,11 +280,70 @@ impl Storage {
 
 thread_local! {
     static GUARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DEADLINE: std::cell::Cell<Option<tokio::time::Instant>> = const { std::cell::Cell::new(None) };
+    /// The table a top-level INSERT names, set by the authorizer; `None` while a statement is prepared, until it names one.
+    static TARGET: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(Some(String::new())) };
+    /// Whether a row with a row ID was inserted into [`TARGET`], set by the update hook.
+    static INSERTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// SQLite instructions between two checks of [`deadline`].
+const CHECK_EVERY: i32 = 1000;
+
+/// Whether the statement running under [`deadline`] must stop.
+#[cfg(not(madsim))]
+fn expired() -> bool {
+    DEADLINE
+        .get()
+        .is_some_and(|at| bedrock_lib::monotonic_now() >= at)
+}
+
+#[cfg(madsim)]
+thread_local! {
+    /// The simulated clock stands still during synchronous SQL, so there a deadline is also a number of checks.
+    static CHECKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(madsim)]
+fn expired() -> bool {
+    DEADLINE.get().is_some_and(|at| {
+        CHECKS.set(CHECKS.get() + 1);
+        CHECKS.get() > 10_000 || bedrock_lib::monotonic_now() >= at
+    })
+}
+
+/// Runs `f`, whose statements SQLite interrupts (`SQLITE_INTERRUPT`) once `at` has passed (#119 / S-11), or under madsim
+/// after a fixed number of instructions.
+pub fn deadline<R>(at: tokio::time::Instant, f: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DEADLINE.set(None);
+        }
+    }
+    DEADLINE.set(Some(at));
+    #[cfg(madsim)]
+    CHECKS.set(0);
+    let _reset = Reset;
+    f()
+}
+
+/// Fails as an interrupted statement once the [`deadline`] has passed. SQLite counts instructions per statement, so a
+/// run of short statements never reaches the progress handler.
+pub(crate) fn in_time() -> rusqlite::Result<()> {
+    if expired() {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+            None,
+        ));
+    }
+    Ok(())
 }
 
 /// Runs `f`, whose statements are customer SQL (#118 / S-10): while it runs, statements prepared on this thread may not
-/// name a table starting `_cf_` (the hidden tables), attach a database, control the transaction or run a pragma outside
-/// [`PRAGMAS`]. SQLite asks the authorizer while it prepares, on the calling thread.
+/// name a table starting `_cf_` (the hidden tables), attach a database, control the transaction, create a temporary object
+/// (it would live on this connection only, which closes on a page miss) or run a pragma outside [`PRAGMAS`]. SQLite asks
+/// the authorizer while it prepares, on the calling thread.
 pub fn guarded<R>(f: impl FnOnce() -> R) -> R {
     struct Reset;
     impl Drop for Reset {
@@ -297,8 +356,38 @@ pub fn guarded<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// The pragmas customer SQL may run, as Cloudflare's.
+/// Prepares a statement under [`guarded`], so that [`inserted`] answers for it once it ran.
+pub(crate) fn inserting<R>(prepare: impl FnOnce() -> R) -> R {
+    INSERTED.set(false);
+    TARGET.set(None);
+    let prepared = prepare();
+    // Statements a virtual table prepares while this one runs name no target.
+    TARGET.with_borrow_mut(|target| {
+        target.get_or_insert_default();
+    });
+    prepared
+}
+
+/// The last row ID the statement of the last [`inserting`] itself inserted: none for a table without row IDs, for an
+/// UPSERT that updated, or for rows only its triggers inserted.
+pub(crate) fn inserted(connection: &Connection) -> rusqlite::Result<Option<i64>> {
+    let target = TARGET.with_borrow(|target| target.clone().unwrap_or_default());
+    // The hook reports no insert into a virtual table, which has no root page. Such a table takes no UPSERT, so any row
+    // it changed was inserted.
+    let inserted = INSERTED.get()
+        || !target.is_empty()
+            && connection.changes() > 0
+            && connection
+                .prepare(
+                    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND rootpage = 0 AND name = ?",
+                )?
+                .exists([target])?;
+    Ok(inserted.then(|| connection.last_insert_rowid()))
+}
+
+/// The pragmas customer SQL may run, as Cloudflare's, and `data_version`, which FTS5 reads itself.
 const PRAGMAS: &[&str] = &[
+    "data_version",
     "table_list",
     "table_info",
     "table_xinfo",
@@ -319,21 +408,40 @@ const PRAGMAS: &[&str] = &[
     "reverse_unordered_selects",
 ];
 
-/// Installs the authorizer [`guarded`] relies on, and SQLite's defensive mode, which refuses writes to the schema
-/// table.
+/// Installs the authorizer [`guarded`] relies on, the hook behind [`inserted`], and SQLite's defensive mode, which
+/// refuses writes to the schema table.
 pub fn restrict(connection: &mut Connection) -> rusqlite::Result<()> {
     use rusqlite::config::DbConfig;
-    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use rusqlite::hooks::{Action, AuthAction, AuthContext, Authorization};
     connection.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    connection.update_hook(Some(|action, _: &str, table: &str, _| {
+        if action == Action::SQLITE_INSERT
+            && TARGET.with_borrow(|target| target.as_deref() == Some(table))
+        {
+            INSERTED.set(true);
+        }
+    }))?;
     connection.authorizer(Some(|context: AuthContext<'_>| {
         if !GUARDED.get() {
             return Authorization::Allow;
+        }
+        if let AuthAction::Insert { table_name } = context.action
+            && context.accessor.is_none()
+        {
+            TARGET.with_borrow_mut(|target| {
+                target.get_or_insert_with(|| table_name.to_owned());
+            });
         }
         match context.action {
             AuthAction::Attach { .. }
             | AuthAction::Detach { .. }
             | AuthAction::Transaction { .. }
-            | AuthAction::Savepoint { .. } => Authorization::Deny,
+            | AuthAction::Savepoint { .. }
+            | AuthAction::CreateTempTrigger { .. } => Authorization::Deny,
+            // Creating any other temporary object inserts into that database's schema table, `temp.x` included.
+            AuthAction::Insert { .. } if context.database_name == Some("temp") => {
+                Authorization::Deny
+            }
             // Others could change the journal, locking or page size the VFS relies on, or the schema's protection.
             AuthAction::Pragma { pragma_name, .. }
                 if !PRAGMAS.iter().any(|p| pragma_name.eq_ignore_ascii_case(p)) =>
@@ -404,14 +512,50 @@ impl Db {
             // Only the main database touches the VFS: the journal and temporary tables stay in memory, and one
             // connection holds the file.
             connection.execute_batch(&format!(
-                "PRAGMA page_size = {PAGE}; PRAGMA journal_mode = MEMORY; PRAGMA temp_store = MEMORY;                  PRAGMA locking_mode = EXCLUSIVE;"
+                "PRAGMA page_size = {PAGE}; PRAGMA journal_mode = MEMORY; PRAGMA temp_store = MEMORY;                  PRAGMA locking_mode = EXCLUSIVE; PRAGMA foreign_keys = ON;"
             ))?;
             restrict(&mut connection)?;
+            connection.progress_handler(CHECK_EVERY, Some(expired))?;
             self.connection = Some(connection);
         }
         Ok(self.connection.as_mut().expect("opened above"))
     }
+
+    /// Runs `f` in a transaction and commits it, both within the deadline `at`: its result and the committed size, with
+    /// the changes to append, or the page it missed.
+    fn attempt<R>(
+        &mut self,
+        f: &impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
+        at: Option<tokio::time::Instant>,
+    ) -> Result<Attempt<R>, u32> {
+        let result = self.connection().and_then(|c| match at {
+            Some(at) => deadline(at, || run(c, f)),
+            None => run(c, f),
+        });
+        let mut pages = lock(&self.pages);
+        match (pages.missing.take(), result) {
+            // Whatever the transaction did, SQLite's state may have used the page it could not read: start again from
+            // a new connection over the synced pages.
+            (Some(page), _) => {
+                pages.discard();
+                drop(pages);
+                self.connection = None;
+                Err(page)
+            }
+            (None, Err(error)) => {
+                pages.discard();
+                Ok((Err(error), Vec::new()))
+            }
+            (None, Ok(result)) => {
+                let changes = pages.sync();
+                Ok((Ok((result, pages.size)), changes))
+            }
+        }
+    }
 }
+
+/// A finished transaction: its result and the database's size, and the changes to append.
+type Attempt<R> = (rusqlite::Result<(R, u64)>, Vec<pb::Change>);
 
 impl Drop for Db {
     fn drop(&mut self) {
@@ -454,9 +598,39 @@ struct Pages {
     synced_size: u64,
     /// A page read that missed the cache, for [`Storage::sql`] to fetch.
     missing: Option<u32>,
+    /// When each cached page was last read or stored, by [`Pages::tick`].
+    used: BTreeMap<u32, u64>,
+    tick: u64,
 }
 
+/// Cached pages kept between transactions: 64 MiB per awake actor.
+pub const CACHE_PAGES: usize = 16_384;
+
 impl Pages {
+    fn touch(&mut self, page: u32) {
+        self.tick += 1;
+        self.used.insert(page, self.tick);
+    }
+
+    /// Drops the least recently used pages until at most `cap` remain; ties go to the lower page, so the order is
+    /// deterministic.
+    fn evict(&mut self, cap: usize) {
+        let excess = self.cached.len().saturating_sub(cap);
+        if excess == 0 {
+            return;
+        }
+        let mut order: Vec<(u64, u32)> = self
+            .cached
+            .keys()
+            .map(|p| (self.used.get(p).copied().unwrap_or(0), *p))
+            .collect();
+        order.sort_unstable();
+        for (_, page) in order.into_iter().take(excess) {
+            self.cached.remove(&page);
+            self.used.remove(&page);
+        }
+    }
+
     /// Drops the writes since the last sync.
     fn discard(&mut self) {
         self.dirty.clear();
@@ -468,9 +642,15 @@ impl Pages {
         let mut changes = Vec::with_capacity(self.dirty.len() + 1);
         for (page, bytes) in std::mem::take(&mut self.dirty) {
             match &bytes {
-                Some(bytes) => self.cached.insert(page, bytes.clone()),
-                None => self.cached.remove(&page),
-            };
+                Some(bytes) => {
+                    self.cached.insert(page, bytes.clone());
+                    self.touch(page);
+                }
+                None => {
+                    self.cached.remove(&page);
+                    self.used.remove(&page);
+                }
+            }
             changes.push(pb::Change {
                 key: page.to_be_bytes().to_vec(),
                 value: bytes,
@@ -561,6 +741,9 @@ impl Vfs for PagesVfs {
             return Ok(0);
         }
         let (page, within) = page_of(offset, data.len()).ok_or(vars::SQLITE_IOERR_READ)?;
+        if !pages.dirty.contains_key(&page) && pages.cached.contains_key(&page) {
+            pages.touch(page);
+        }
         let bytes = match pages.dirty.get(&page) {
             Some(Some(bytes)) => bytes,
             Some(None) => return Ok(0),
