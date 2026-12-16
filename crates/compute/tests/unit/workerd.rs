@@ -6,6 +6,7 @@ use bedrock_lib::deploy::{Binding, Settings};
 use rusqlite::Connection;
 
 use super::*;
+use crate::builtin::d1;
 use crate::sandbox::{execute, kv};
 
 const BUNDLE: &str = r#"
@@ -18,6 +19,20 @@ export default {
       return new Response(`${id}|${reply.status}|${reply.headers.get("x-object")}|${await reply.text()}`);
     }
     if (url.pathname === "/throw") throw new Error("boom");
+    if (url.pathname === "/d1") {
+      await env.DB.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v)");
+      const insert = env.DB.prepare("INSERT INTO t (v) VALUES (?)");
+      const [a, b] = await env.DB.batch([insert.bind("x"), insert.bind(new Uint8Array([1, 2]))]);
+      const first = await env.DB.prepare("SELECT v FROM t WHERE id = ?").bind(1).first("v");
+      const raw = await env.DB.prepare("SELECT id FROM t ORDER BY id").raw({ columnNames: true });
+      const none = await env.DB.prepare("SELECT v FROM t WHERE id = 9").first();
+      const blob = (await env.DB.prepare("SELECT v FROM t WHERE id = 2").all()).results[0].v;
+      let error;
+      try { await env.DB.prepare("SELECT * FROM missing").all(); } catch (e) { error = e.message; }
+      let type;
+      try { insert.bind({}); } catch (e) { type = e.message.split(":")[0]; }
+      return Response.json([a.meta.last_row_id, b.meta.last_row_id, first, raw, none, blob, error, type]);
+    }
     return new Response(`${request.method} ${url.pathname} ${env.GREETING} ${await request.text()}`, {
       status: 201, headers: { "x-worker": "yes" },
     });
@@ -84,6 +99,7 @@ export class Deep {
 #[derive(Default)]
 struct Memory {
     db: Mutex<Option<Connection>>,
+    d1: Mutex<Option<Connection>>,
     alarm: Mutex<Option<u64>>,
 }
 
@@ -93,6 +109,32 @@ impl HostChannel for Memory {
         // Slow enough that an unawaited op is still running when the code answers.
         tokio::time::sleep(Duration::from_millis(20)).await;
         let json = match op {
+            // A D1 binding: the database's own handler over a second in-memory database.
+            HostOp::D1 { binding, path } => {
+                assert_eq!(binding, "DB");
+                let queries = d1::parse(&body).unwrap();
+                let mut db = self.d1.lock().unwrap();
+                let connection = db.get_or_insert_with(|| {
+                    let mut connection = Connection::open_in_memory().unwrap();
+                    crate::actors::storage::restrict(&mut connection).unwrap();
+                    connection
+                });
+                let tx = connection.transaction().unwrap();
+                let raw = matches!(path, crate::sandbox::D1Path::Raw);
+                let (status, envelope) =
+                    match d1::run(&tx, &queries, raw, &bedrock_lib::monotonic_now) {
+                        Ok(results) => {
+                            tx.commit().unwrap();
+                            (200, d1::envelope(Ok(results)))
+                        }
+                        Err(error) => (400, d1::envelope(Err(d1::refusal(&error)))),
+                    };
+                return Ok(HostReply::Response(pb::HttpResponse {
+                    status,
+                    headers: Vec::new(),
+                    body: envelope,
+                }));
+            }
             HostOp::Fetch {
                 binding,
                 id,
@@ -186,11 +228,19 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         compatibility_date: "2025-09-01".into(),
     });
     let settings = Settings {
-        bindings: vec![Binding {
-            name: "OBJ".into(),
-            durable_object: "ns1".into(),
-            region: "eu".into(),
-        }],
+        bindings: vec![
+            Binding {
+                name: "OBJ".into(),
+                durable_object: "ns1".into(),
+                region: "eu".into(),
+                ..Default::default()
+            },
+            Binding {
+                name: "DB".into(),
+                d1: format!("eu_{}", "a".repeat(26)),
+                ..Default::default()
+            },
+        ],
         vars: [("GREETING".to_owned(), "hello".to_owned())].into(),
         compatibility_date: String::new(),
     };
@@ -236,6 +286,29 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
     assert_eq!(
         text(&reply),
         format!("{id}|202|1|OBJ {id} POST http://object/hi ping")
+    );
+
+    // The D1 binding through the shim: batches, bound blobs, `first`, `raw`, and Cloudflare's errors.
+    let reply = loaded
+        .call(
+            &Target::Worker,
+            request("GET", "https://example.com/d1", ""),
+            channel.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Json>(&reply.body).unwrap(),
+        json!([
+            1,
+            2,
+            "x",
+            [["id"], [1], [2]],
+            null,
+            [1, 2],
+            "D1_ERROR: no such table: missing: SQLITE_ERROR",
+            "D1_TYPE_ERROR"
+        ])
     );
 
     match loaded

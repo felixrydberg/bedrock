@@ -225,6 +225,7 @@ Rules this implies:
 | [S-09](https://github.com/felixrydberg/bedrock/issues/117) | Alarms: holder timers and volume index wake | Actors | `compute/actors`, `volume/alarms` | S-07, S-08 |
 | [S-10](https://github.com/felixrydberg/bedrock/issues/118) | Shared execution layer: Sandbox contract + one adapter, Worker runtime and Durable Objects API | Actors | `compute/runtime`, `compute/sandbox`, `compute` | S-07 … S-09, sandbox adapter choice |
 | [S-11](https://github.com/felixrydberg/bedrock/issues/119) | D1 | Compute | `compute/builtin` | S-10 |
+| [S-11b](https://github.com/felixrydberg/bedrock/issues/203) | D1 public query route, management API and purge | Compute | `gateway`, `lib/d1`, `compute/actors` | S-11, B-51, S-05b |
 | [S-12](https://github.com/felixrydberg/bedrock/issues/120) | Queues | Compute | `compute/builtin` | S-09, S-10 |
 | [S-13](https://github.com/felixrydberg/bedrock/issues/121) | Cron Triggers | Compute | `compute/builtin` | S-09, B-50 |
 | [S-14](https://github.com/felixrydberg/bedrock/issues/122) | Workflows | Compute | `compute` (runtime library) | S-10 |
@@ -235,6 +236,12 @@ Rules this implies:
 | [S-19](https://github.com/felixrydberg/bedrock/issues/127) | Load- and flush-lag-based range splitting for `volume` ranges (later, gated on measurements; bytes balancing is in S-03) | Actors | `lib/placement`, `volume` | S-03, S-16 |
 | [S-20](https://github.com/felixrydberg/bedrock/issues/147) | `bedrock-compute` binary: `run`, internal listener and relay membership | Actors | `compute` | S-08 |
 | [S-20b](https://github.com/felixrydberg/bedrock/issues/148) | `Relay.Routes` for compute callers and sibling cells' `volume` tables | Actors | `lib/relays`, `compute`, `volume` | S-20, B-62 |
+| [S-21](https://github.com/felixrydberg/bedrock/issues/188) | `ASSETS` binding for Workers | Compute | `compute/sandbox`, `compute/runtime` | S-10 |
+| [S-22](https://github.com/felixrydberg/bedrock/issues/189) | Restart awake Durable Objects when a new deployment goes active (TLA+ first) | Compute | `compute/actors`, `compute/sandbox` | S-10, B-50 |
+| [S-23](https://github.com/felixrydberg/bedrock/issues/190) | Customer WebSocket handlers in Durable Objects | Compute | `compute/sandbox`, `gateway/actors` | S-10, S-15 |
+| [S-24](https://github.com/felixrydberg/bedrock/issues/191) | KV `env` binding to the S-18 `kv` actors | Compute | `compute/sandbox`, `compute/builtin` | S-10, S-18 |
+| [S-25](https://github.com/felixrydberg/bedrock/issues/192) | JS RPC on Durable Object stubs | Compute | `compute/sandbox` | S-10 |
+| [S-26](https://github.com/felixrydberg/bedrock/issues/193) | CPU and wall-time limits per bundle; self and mutual call waits | Compute | `compute/sandbox`, `compute/runtime` | S-10 |
 
 ### Parallel work inside the shared core
 
@@ -981,6 +988,7 @@ issue, its body is written from those sections in the usual template. All are cr
 - S-09: [#117](https://github.com/felixrydberg/bedrock/issues/117) — Feature 🚀: Actor alarms: holder timers and volume index wake
 - S-10: [#118](https://github.com/felixrydberg/bedrock/issues/118) — Feature 🚀: Durable Objects API on the actor host
 - S-11: [#119](https://github.com/felixrydberg/bedrock/issues/119) — Feature 🚀: D1 on actors
+- S-11b: [#203](https://github.com/felixrydberg/bedrock/issues/203) — Feature 🚀: D1 public query route, management API and purge
 - S-12: [#120](https://github.com/felixrydberg/bedrock/issues/120) — Feature 🚀: Queues on actors
 - S-13: [#121](https://github.com/felixrydberg/bedrock/issues/121) — Feature 🚀: Cron Triggers on actors
 - S-14: [#122](https://github.com/felixrydberg/bedrock/issues/122) — Feature 🚀: Workflows on actors

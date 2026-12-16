@@ -91,6 +91,10 @@ pub struct Deployment {
     /// refused. Filled in by [`Deployer::deploy`].
     #[prost(bytes = "vec", tag = "9")]
     pub assets: Vec<u8>,
+    /// The tenant the Worker runs for (#119 / S-11), needed for a D1 binding: its queries reach only this tenant's
+    /// databases. The publisher sets it from the caller it authenticated, never from the caller's settings.
+    #[prost(string, tag = "10")]
+    pub owner: String,
 }
 
 /// A Worker's runtime settings (#118 / S-10): what its `env` holds. Bindings are checked by the host, outside the
@@ -107,7 +111,7 @@ pub struct Settings {
     pub compatibility_date: String,
 }
 
-/// An `env` binding. Only Durable Object namespaces so far; KV and `ASSETS` add their own fields.
+/// An `env` binding: a Durable Object namespace or a D1 database; KV and `ASSETS` add their own fields.
 #[derive(Clone, PartialEq, Message)]
 pub struct Binding {
     #[prost(string, tag = "1")]
@@ -118,12 +122,32 @@ pub struct Binding {
     /// The region the binding's `idFromName` and `newUniqueId` IDs are in.
     #[prost(string, tag = "3")]
     pub region: String,
+    /// The bare database ID of a D1 binding (#119 / S-11), whose record is at `d1/{id}` in Quicksilver.
+    #[prost(string, tag = "4")]
+    pub d1: String,
 }
 
 impl Deployment {
-    /// The decoded [`Settings`].
+    /// The decoded [`Settings`], whose every binding names at most one target, with an owner for a D1 one.
     pub fn settings(&self) -> Result<Settings, Status> {
-        Settings::decode(self.settings.as_slice()).map_err(|e| Status::data_loss(e.to_string()))
+        let settings = Settings::decode(self.settings.as_slice())
+            .map_err(|e| Status::data_loss(e.to_string()))?;
+        if self.owner.is_empty() && settings.bindings.iter().any(|b| !b.d1.is_empty()) {
+            return Err(Status::data_loss(
+                "a D1 binding needs the deployment's owner",
+            ));
+        }
+        match settings
+            .bindings
+            .iter()
+            .find(|b| !b.durable_object.is_empty() && !b.d1.is_empty())
+        {
+            Some(b) => Err(Status::data_loss(format!(
+                "binding {} names both a Durable Object namespace and a D1 database",
+                b.name
+            ))),
+            None => Ok(settings),
+        }
     }
 
     pub fn bundle(&self) -> Option<Hash> {
@@ -161,11 +185,17 @@ pub fn active_key(worker_id: &str) -> Result<Vec<u8>, Error> {
     Ok(format!("worker/{worker_id}/active").into_bytes())
 }
 
-/// `host/{hostname}`. A hostname is lowercase, as the Gateway looks it up.
+/// `host/{hostname}`. A hostname is canonical, as the Gateway looks it up: lowercase, without a port or a trailing dot.
 pub fn host_key(hostname: &str) -> Result<Vec<u8>, Error> {
     id("host", hostname)?;
-    if hostname.bytes().any(|b| b.is_ascii_uppercase()) {
-        return Err(Error::Invalid("hostname is not lowercase".into()));
+    if hostname
+        .bytes()
+        .any(|b| b.is_ascii_uppercase() || b == b':')
+        || hostname.ends_with('.')
+    {
+        return Err(Error::Invalid(
+            "hostname is not lowercase, or has a port or a trailing dot".into(),
+        ));
     }
     Ok(format!("host/{hostname}").into_bytes())
 }
@@ -277,6 +307,9 @@ const PLANS: u32 = 16;
 
 /// Publishes, activates, rolls back and deletes deployments. Any of these may run concurrently, from any number of
 /// callers, also on the same deployment.
+///
+/// A D1 binding reaches only databases of [`Deployment::owner`], checked by the database on every query. A Durable Object
+/// namespace has no owner to check: a caller that takes [`Settings`] from a tenant must check those bindings itself.
 pub struct Deployer {
     pub client: Client,
     /// Its bulks also commit the Quicksilver transactions.
@@ -296,6 +329,9 @@ impl Deployer {
             wait,
             activate,
         } = deploy;
+        record
+            .settings()
+            .map_err(|e| Error::Invalid(format!("settings: {}", e.message())))?;
         let mut bundles = files.iter().filter(|f| f.path.is_none());
         record.bundle = bundles
             .next()

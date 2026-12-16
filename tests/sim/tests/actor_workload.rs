@@ -314,7 +314,7 @@ fn compute_name(ip: &str) -> String {
     format!("compute-{}", ip.rsplit('.').next().unwrap())
 }
 
-/// A `bedrock-compute` process running [`Counter`] as the built-in `d1` kind.
+/// A `bedrock-compute` process running [`Counter`] as the built-in `queue` kind.
 fn compute(ip: &'static str, shared: Arc<Shared>, bug: Option<Bug>) -> NodeHandle {
     let name = compute_name(ip);
     spawn(&name.clone(), ip, move || {
@@ -351,7 +351,7 @@ fn compute(ip: &'static str, shared: Arc<Shared>, bug: Option<Bug>) -> NodeHandl
                 workerd: None,
                 compiled: None,
             },
-            Arc::new(RustExecutor::new([(Kind::D1, counter)])),
+            Arc::new(RustExecutor::new([(Kind::Queue, counter)])),
         )
     })
 }
@@ -487,7 +487,7 @@ fn actor(name: &str) -> pb::Actor {
         id: ActorId::from_name(&regions, "eu", "ns", name)
             .unwrap()
             .to_string(),
-        kind: Kind::D1 as i32,
+        kind: Kind::Queue as i32,
     }
 }
 

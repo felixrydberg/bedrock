@@ -22,7 +22,7 @@ use bedrock_compute::sandbox::test::TestSandbox;
 use bedrock_compute::sandbox::{ClientServices, SandboxExecutor, Workers};
 use bedrock_gateway::GatewayConfig;
 use bedrock_lib::admin::Admin;
-use bedrock_lib::cdn::{File, Hash, Publisher, WriteApi};
+use bedrock_lib::cdn::{File, Hash, PathRow, Publisher, WriteApi};
 use bedrock_lib::client::{Client, Location};
 use bedrock_lib::datasets::capabilities::COMPUTE;
 use bedrock_lib::deploy::{Deploy, Deployer, Deployment, Missing};
@@ -369,11 +369,17 @@ async fn check(
         0,
         "an asset reached compute"
     );
-    let etag = format!("\"{}\"", Hash::of(b"a app.js"));
-    let (status, _) = get(first, "GET", CUSTOM, "/app.js", Some(&etag))
-        .await
-        .unwrap();
-    assert_eq!(status, 304);
+    let etag = bedrock_gateway::deployments::etag(&PathRow {
+        sha256: Hash::of(b"a app.js"),
+        content_type: "text/javascript".into(),
+        size: 8,
+    });
+    for etag in [etag.clone(), format!("W/{etag}")] {
+        let (status, _) = get(first, "GET", CUSTOM, "/app.js", Some(&etag))
+            .await
+            .unwrap();
+        assert_eq!(status, 304);
+    }
     let (status, _) = get(first, "GET", "nobody.example.com", "/", None)
         .await
         .unwrap();
@@ -399,7 +405,8 @@ async fn check(
         invoked,
         "a fallback reached compute"
     );
-    until(first, "PUT", &subdomain, "/api/x", 200, "worker b").await;
+    // A GET of a route that is no asset reaches the Worker only through `worker_first`; b's misses serve the fallback.
+    until(first, "GET", &subdomain, "/api/x", 200, "worker b").await;
     trace.push("activation switched both gateways".to_owned());
 
     // A pinned invocation runs its own deployment's bundle, and only for its own Worker.

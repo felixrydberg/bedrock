@@ -70,7 +70,7 @@ fn workers_never_start_a_registered_rust_handler() {
             };
             assert_eq!(spec.builtin(), None);
             match executor.start(spec).await {
-                Err(Error::Unsupported(detail)) => assert!(detail.contains("sandbox")),
+                Err(Error::Refused(detail)) => assert!(detail.contains("sandbox")),
                 _ => panic!("a Worker must be rejected by the Rust executor"),
             }
         }

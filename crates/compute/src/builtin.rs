@@ -1,4 +1,5 @@
-//! Built-in customer-KV namespace actor (#126 / S-18), over the shared execution and volume seams.
+//! Built-in actors over the shared execution and volume seams: the customer-KV namespace (#126 / S-18) here, and D1
+//! (#119 / S-11) in [`d1`].
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -14,6 +15,9 @@ use tonic::Status;
 use crate::actors::storage::{Storage, now_ms};
 use crate::actors::volume;
 use crate::runtime::{self, ExecutionSpec, Instance};
+
+pub(crate) mod d1;
+pub use d1::D1Executor;
 
 const META: &[u8] = b"m";
 const DATA: &[u8] = b"d/";

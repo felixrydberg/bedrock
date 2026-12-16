@@ -90,7 +90,7 @@ impl Sandbox for Workerd {
         let env = json!({
             "vars": settings.vars,
             "bindings": settings.bindings.iter().map(|b| json!({
-                "name": b.name, "durable_object": b.durable_object, "region": b.region,
+                "name": b.name, "durable_object": b.durable_object, "region": b.region, "d1": b.d1,
             })).collect::<Vec<_>>(),
         });
         for (name, contents) in [
