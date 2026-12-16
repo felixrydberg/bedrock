@@ -998,3 +998,42 @@ async fn a_fence_from_its_own_reopen_does_not_stop_a_single_voter() {
     ns.discard(&writer, &new, &late).await;
     assert!(ns.state.lock().unwrap().fenced);
 }
+
+// Another writer's open fences the last handle this one opened, and stops it even where a storage error dropped that
+// handle first: reopening would displace the replacement (#85 / B-59).
+#[tokio::test]
+async fn a_takeover_seen_on_a_dropped_handle_stops_a_single_voter() {
+    let writer = open(Factory::default()).await;
+    assert_eq!(writer.commit(set("a", "x", "1", None)).await, Ok(1));
+    let leader = writer.current().unwrap();
+    let ns = leader.namespaces.lock().unwrap()[&("kv".to_owned(), "a".to_owned())].clone();
+    let old = ns.source(&writer, &leader).await.unwrap();
+    ns.discard(&writer, &old, &failed()).await;
+    let late = fenced("kv", "a", "newer writer or crash".into());
+    ns.discard(&writer, &old, &late).await;
+    assert!(ns.source(&writer, &leader).await.is_err());
+}
+
+// With no fence to see, the old writer's reopen displaces its replacement, but in durable mode everything the
+// replacement acknowledged is in the store, so the old one finds it and neither loses nor contradicts it (#85 / B-59).
+#[tokio::test]
+async fn an_old_writer_that_reopens_finds_what_its_replacement_acknowledged() {
+    let factory = Factory::default();
+    let old = open(factory.clone()).await;
+    assert_eq!(old.commit(set("a", "x", "1", None)).await, Ok(1));
+    let leader = old.current().unwrap();
+    let ns = leader.namespaces.lock().unwrap()[&("kv".to_owned(), "a".to_owned())].clone();
+    let handle = ns.source(&old, &leader).await.unwrap();
+    ns.discard(&old, &handle, &failed()).await;
+
+    let new = open(factory.clone()).await;
+    assert_eq!(new.commit(set("a", "x", "new", None)).await, Ok(2));
+    assert_eq!(
+        old.commit(set("a", "x", "old", None)).await,
+        Err(CommitError::Fenced)
+    );
+    let store = Materialized::open(&factory, "kv", "a").await.unwrap();
+    let events = store.events().await.unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].event.operation, Operation::Set(b"new".to_vec()));
+}
