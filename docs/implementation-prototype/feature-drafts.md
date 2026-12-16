@@ -225,6 +225,7 @@ Rules this implies:
 | [S-09](https://github.com/felixrydberg/bedrock/issues/117) | Alarms: holder timers and volume index wake | Actors | `compute/actors`, `volume/alarms` | S-07, S-08 |
 | [S-10](https://github.com/felixrydberg/bedrock/issues/118) | Shared execution layer: Sandbox contract + one adapter, Worker runtime and Durable Objects API | Actors | `compute/runtime`, `compute/sandbox`, `compute` | S-07 … S-09, sandbox adapter choice |
 | [S-11](https://github.com/felixrydberg/bedrock/issues/119) | D1 | Compute | `compute/builtin` | S-10 |
+| [S-11b](https://github.com/felixrydberg/bedrock/issues/203) | D1 public query route, management API and purge | Compute | `gateway`, `lib/d1`, `compute/actors` | S-11, B-51, S-05b |
 | [S-12](https://github.com/felixrydberg/bedrock/issues/120) | Queues | Compute | `compute/builtin` | S-09, S-10 |
 | [S-13](https://github.com/felixrydberg/bedrock/issues/121) | Cron Triggers | Compute | `compute/builtin` | S-09, B-50 |
 | [S-14](https://github.com/felixrydberg/bedrock/issues/122) | Workflows | Compute | `compute` (runtime library) | S-10 |
@@ -987,6 +988,7 @@ issue, its body is written from those sections in the usual template. All are cr
 - S-09: [#117](https://github.com/felixrydberg/bedrock/issues/117) — Feature 🚀: Actor alarms: holder timers and volume index wake
 - S-10: [#118](https://github.com/felixrydberg/bedrock/issues/118) — Feature 🚀: Durable Objects API on the actor host
 - S-11: [#119](https://github.com/felixrydberg/bedrock/issues/119) — Feature 🚀: D1 on actors
+- S-11b: [#203](https://github.com/felixrydberg/bedrock/issues/203) — Feature 🚀: D1 public query route, management API and purge
 - S-12: [#120](https://github.com/felixrydberg/bedrock/issues/120) — Feature 🚀: Queues on actors
 - S-13: [#121](https://github.com/felixrydberg/bedrock/issues/121) — Feature 🚀: Cron Triggers on actors
 - S-14: [#122](https://github.com/felixrydberg/bedrock/issues/122) — Feature 🚀: Workflows on actors
