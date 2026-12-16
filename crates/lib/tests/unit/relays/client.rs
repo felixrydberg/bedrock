@@ -2037,13 +2037,19 @@ fn a_range_holds_a_never_written_namespace_at_revision_zero() {
     let scopes: Vec<_> = opened.iter().map(Consumer::scope).collect();
     assert_eq!(
         scopes,
-        [("quicksilver".into(), "infrastructure".into(), Some(range))]
+        [
+            ("quicksilver".into(), "infrastructure".into(), Some(range)),
+            ("quicksilver".into(), "deployments".into(), Some(range)),
+        ]
     );
-    assert!(opened[0].validated());
+    assert!(opened.iter().all(Consumer::validated));
     let snapshot = engine.snapshot().unwrap();
     assert_eq!(
         applied_ranges(&*snapshot, "quicksilver").unwrap(),
-        [("infrastructure".to_owned(), range, 0)]
+        [
+            ("deployments".to_owned(), range, 0),
+            ("infrastructure".to_owned(), range, 0)
+        ]
     );
     // A restart resumes it from the first revision; a namespace already open is not opened twice.
     let group = Target {
@@ -2058,7 +2064,7 @@ fn a_range_holds_a_never_written_namespace_at_revision_zero() {
     let resumed = Consumer::resumed(&group, range).unwrap();
     assert_eq!(
         (resumed.len(), resumed[0].applied, resumed[0].resume()),
-        (1, 0, 1)
+        (2, 0, 1)
     );
     let held: BTreeSet<Scope> = resumed.iter().map(Consumer::scope).collect();
     assert!(

@@ -11,10 +11,10 @@ use async_trait::async_trait;
 use bedrock_compute::actors::host::{ActorHost, IDLE, Placement};
 use bedrock_compute::actors::serve::Actors;
 use bedrock_compute::actors::volume::{Host, Slot};
-use bedrock_compute::builtin::KvExecutor;
+use bedrock_compute::builtin::kv_handler;
 use bedrock_compute::runtime::{Error, RustExecutor};
 use bedrock_gateway::GatewayConfig;
-use bedrock_lib::actors::{self, ActorId, Dc, Topology, topology_key};
+use bedrock_lib::actors::{self, ActorId, Dc, Kind, Topology, topology_key};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::Client;
 use bedrock_lib::kv::{
@@ -322,7 +322,10 @@ fn compute(ip: &'static str) -> NodeHandle {
                     DC,
                     Host::start(peers.clone(), holder.clone()),
                     Arc::new(Fixed),
-                    Arc::new(KvExecutor::new(&admin, directory.clone(), fallback.clone())),
+                    Arc::new(
+                        RustExecutor::new([(Kind::Kv, kv_handler(&admin, directory.clone()))])
+                            .with_fallback(fallback.clone()),
+                    ),
                     fallback,
                 );
                 let member = rpb::Member {

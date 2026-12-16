@@ -30,9 +30,13 @@ pub fn bearer(router: Router, token: &str) -> Result<Router, ConfigError> {
     )))
 }
 
-async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
-    let mut credentials = request.headers().get_all(header::AUTHORIZATION).iter();
-    let authorized = match (credentials.next(), credentials.next()) {
+/// Whether `headers` carries a single `Authorization: Bearer <token>` matching `token` in constant time.
+pub fn verify_bearer(headers: &axum::http::HeaderMap, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let mut credentials = headers.get_all(header::AUTHORIZATION).iter();
+    match (credentials.next(), credentials.next()) {
         (Some(value), None) => value
             .to_str()
             .ok()
@@ -42,8 +46,11 @@ async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) 
                     && bool::from(presented.as_bytes().ct_eq(token.as_bytes()))
             }),
         _ => false,
-    };
-    if !authorized {
+    }
+}
+
+async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
+    if !verify_bearer(request.headers(), &token) {
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],

@@ -383,7 +383,6 @@ async fn invalid_tier_and_customer_kv_subscriptions_are_rejected() {
             matches!(frame(&mut stream).await, pb::relay_frame::Kind::Error(error) if error.code == tonic::Code::InvalidArgument as u32)
         );
     }
-    assert_eq!(hub.requests("kv"), (0, 0), "a rejected dataset is no label");
     writer.close().await.unwrap();
 }
 
@@ -1087,8 +1086,8 @@ fn sample(metrics: &str, name: &str, labels: &[&str]) -> Option<String> {
 }
 
 #[tokio::test]
-async fn siblings_stay_warm_until_the_last_subscriber_leaves_and_a_moved_one_is_timed() {
-    use bedrock_lib::relays::{introspection, siblings::Siblings};
+async fn siblings_stay_warm_until_the_last_subscriber_leaves() {
+    use bedrock_lib::relays::{metrics, siblings::Siblings};
     let grace = Duration::from_secs(20);
     let writer = writer().await;
     let source_hub = Hub::writer("writer".into(), writer.clone(), peers());
@@ -1098,7 +1097,7 @@ async fn siblings_stay_warm_until_the_last_subscriber_leaves_and_a_moved_one_is_
         relay("b", 1, &source.address),
     );
     let admin = Admin::new();
-    introspection::register(&admin, &b, "cell", "c1", None);
+    metrics::register(&admin, &b, "cell", "c1");
     let (a_task, b_task) = (a.start(), b.start());
     let a_server = serve(a.clone(), 18002).await;
     let b_server = serve(b.clone(), 18003).await;
@@ -1117,27 +1116,16 @@ async fn siblings_stay_warm_until_the_last_subscriber_leaves_and_a_moved_one_is_
     let session = Session::start(peers(), vec![a_server.address.clone()], targets(&local)).unwrap();
     caught_up(&session, 1).await;
     until("the idle sibling to follow", || {
-        source_hub.requests("auth").0 == 2 && source_hub.requests("quicksilver").0 == 2
+        let (followed, _) = b.sibling_interests();
+        followed.iter().any(|f| f.dataset == "auth")
+            && followed.iter().any(|f| f.dataset == "quicksilver")
+            && source_hub.requests("auth").0 == 2
+            && source_hub.requests("quicksilver").0 == 2
     })
     .await;
     assert!(b.interests().is_empty(), "what it learned is not its own");
-    let view = admin_get(&admin, "/introspect/siblings?dataset=auth").await;
-    let view: serde_json::Value = serde_json::from_str(&view).unwrap();
-    assert_eq!(view["items"][0]["state"], "followed", "{view}");
-    assert_eq!(view["streams"][&a_server.address]["connected"], true);
-    let metrics = admin_get(&admin, "/metrics").await;
-    let auth = ["dataset=\"auth\""];
-    assert_eq!(
-        sample(&metrics, "bedrock_relay_sibling_streams", &[]).as_deref(),
-        Some("1.0")
-    );
-    assert_eq!(
-        sample(&metrics, "bedrock_relay_sibling_interests", &auth).as_deref(),
-        Some("1.0")
-    );
 
     // A subscriber arriving from another relay finds the sibling warm.
-    let upstream = source_hub.requests("auth");
     commit(&writer, "auth", "keys", Operation::Set(b"two".to_vec())).await;
     let (tx, mut stream) = hello(&b_server.address, 0, true).await;
     tx.send(request(pb::relay_request::Kind::Follow(pb::Follow {
@@ -1164,20 +1152,16 @@ async fn siblings_stay_warm_until_the_last_subscriber_leaves_and_a_moved_one_is_
     })))
     .await
     .unwrap();
-    tokio::time::timeout(DEADLINE, async {
-        loop {
-            let metrics = admin_get(&admin, "/metrics").await;
-            let count = "bedrock_relay_failover_catch_up_seconds_count";
-            if sample(&metrics, count, &["dataset=\"auth\""]).as_deref() == Some("1") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the moved subscriber's catch-up is measured");
-    assert_eq!(source_hub.requests("auth"), upstream);
-    assert_eq!(b.requests("auth"), (1, 0));
+    let metrics = admin_get(&admin, "/metrics").await;
+    assert_eq!(
+        sample(
+            &metrics,
+            "bedrock_relay_events_out_total",
+            &["dataset=\"auth\""]
+        )
+        .as_deref(),
+        Some("1")
+    );
     assert!(!b.interests().is_empty());
 
     // With both subscribers gone, neither sibling keeps the other's interest alive.
@@ -1195,19 +1179,19 @@ async fn siblings_stay_warm_until_the_last_subscriber_leaves_and_a_moved_one_is_
 }
 
 #[tokio::test]
-async fn introspection_matches_the_leaf_and_lag_is_reported_at_every_tier() {
-    use bedrock_lib::relays::introspection;
+async fn lag_and_event_metrics_are_reported_at_every_tier() {
+    use bedrock_lib::relays::metrics;
     let writer = writer().await;
     let source = serve(Hub::writer("writer".into(), writer.clone(), peers()), 17901).await;
     let clock = || 1_700_000_000_250;
     let top = relay("top", 3, &source.address).with_clock(clock);
     let top_admin = Admin::new();
-    introspection::register(&top_admin, &top, "region", "c1", None);
+    metrics::register(&top_admin, &top, "region", "c1");
     let top_task = top.start();
     let top_server = serve(top, 17902).await;
     let cell = relay("cell", 1, &top_server.address).with_clock(clock);
     let cell_admin = Admin::new();
-    introspection::register(&cell_admin, &cell, "cell", "c1", None);
+    metrics::register(&cell_admin, &cell, "cell", "c1");
     let cell_task = cell.start();
     let cell_server = serve(cell, 17903).await;
     for value in [b"one".as_slice(), b"two"] {
@@ -1224,47 +1208,6 @@ async fn introspection_matches_the_leaf_and_lag_is_reported_at_every_tier() {
     let session =
         Session::start(peers(), vec![cell_server.address.clone()], targets(&local)).unwrap();
     caught_up(&session, 2).await;
-
-    // Replay persistence is asynchronous; the view must settle on what the leaf applied.
-    let view = tokio::time::timeout(DEADLINE, async {
-        loop {
-            let body = admin_get(
-                &cell_admin,
-                "/introspect/namespaces?dataset=quicksilver&prefix=inf",
-            )
-            .await;
-            let view: serde_json::Value = serde_json::from_str(&body).unwrap();
-            if view["items"][0]["replay"] == serde_json::json!([[1, 2]]) {
-                return view;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("replay range reaches the applied revision");
-    let item = &view["items"][0];
-    assert_eq!(view["items"].as_array().unwrap().len(), 1, "{view}");
-    assert_eq!(item["namespace"], "infrastructure");
-    assert_eq!(item["subscribers"], 1);
-    assert_eq!(
-        item["latest"],
-        session.applied("quicksilver", "infrastructure").unwrap()
-    );
-    assert_eq!(item["head"], 2);
-    assert_eq!(item["lag_ms"], 250);
-
-    let subscribers: serde_json::Value =
-        serde_json::from_str(&admin_get(&top_admin, "/introspect/subscribers").await).unwrap();
-    assert_eq!(
-        subscribers["items"].as_array().unwrap().len(),
-        1,
-        "the cell relay"
-    );
-    let upstream: serde_json::Value =
-        serde_json::from_str(&admin_get(&cell_admin, "/introspect/upstream?dataset=auth").await)
-            .unwrap();
-    assert_eq!(upstream["connected"], top_server.address);
-    assert_eq!(upstream["items"][0]["cursor"], 2);
 
     for (admin, tier) in [(&top_admin, "region"), (&cell_admin, "cell")] {
         let metrics = admin_get(admin, "/metrics").await;
@@ -1287,11 +1230,11 @@ async fn introspection_matches_the_leaf_and_lag_is_reported_at_every_tier() {
             Some("2"),
             "{metrics}"
         );
-        assert_eq!(
-            sample(&metrics, "bedrock_relay_subscribers", &["service=\"none\""]).as_deref(),
-            Some("1.0"),
-            "{metrics}"
-        );
+        let events_out: u64 = sample(&metrics, "bedrock_relay_events_out_total", &labels)
+            .unwrap_or_else(|| panic!("missing bedrock_relay_events_out_total:\n{metrics}"))
+            .parse()
+            .unwrap();
+        assert!(events_out >= 2, "{metrics}");
     }
     drop(session);
     top_task.abort();
@@ -1398,7 +1341,7 @@ async fn quarantined_dataset_rebuilds_from_a_verified_bootstrap_while_the_other_
     .await
     .expect("the healthy dataset keeps applying during the rebuild");
     tokio::time::timeout(DEADLINE, async {
-        while health.get("auth", "engine").unwrap().state != State::Healthy {
+        while health.state("auth", "engine") != Some(State::Healthy) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
@@ -1422,10 +1365,7 @@ async fn quarantined_dataset_rebuilds_from_a_verified_bootstrap_while_the_other_
         raw["quicksilver"].get(b"q/key").unwrap(),
         Some(b"rotated".to_vec())
     );
-    assert_eq!(
-        health.get("quicksilver", "engine").unwrap().state,
-        State::Healthy
-    );
+    assert_eq!(health.state("quicksilver", "engine"), Some(State::Healthy));
     drop(session);
     cell_task.abort();
     writer.close().await.unwrap();

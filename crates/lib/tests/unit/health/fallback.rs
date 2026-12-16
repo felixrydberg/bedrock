@@ -244,7 +244,7 @@ async fn damaged_cache_revision_fails_verification_instead_of_looking_fresh() {
         tier.read("k", 20).await,
         Err(StorageError::Corruption(_))
     ));
-    assert_eq!(health.get("cdn", "l1").unwrap().state, State::Unhealthy);
+    assert_eq!(health.state("cdn", "l1"), Some(State::Unhealthy));
 }
 
 #[cfg_attr(not(madsim), tokio::test(start_paused = true))]
@@ -272,7 +272,7 @@ async fn corrupted_cache_entry_is_quarantined_refetched_and_rebuilt_before_use()
         Some(&b"x"[..]),
         "refetched from the next tier"
     );
-    assert_eq!(health.get("cdn", "l1").unwrap().state, State::Unhealthy);
+    assert_eq!(health.state("cdn", "l1"), Some(State::Unhealthy));
     // The quarantined cache refuses reads and fills without touching its storage.
     assert!(matches!(
         tier.read("k", 0).await,
@@ -306,7 +306,7 @@ async fn corrupted_cache_entry_is_quarantined_refetched_and_rebuilt_before_use()
         &ReconcileMetrics::new(&admin),
     );
     assert_eq!(reconciler.pass().await.unwrap().repaired, 1);
-    assert_eq!(health.get("cdn", "l1").unwrap().state, State::Healthy);
+    assert_eq!(health.state("cdn", "l1"), Some(State::Healthy));
     assert_eq!(
         raw.get(b"k").unwrap(),
         None,

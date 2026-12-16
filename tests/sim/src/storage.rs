@@ -20,7 +20,7 @@ use super::namespace::{
 };
 use super::{
     Entry, ErrorContext, KeyRange, Scan, Snapshot, StorageEngine, StorageError, StorageResult,
-    StorageStats, WriteBatch, WriteOp,
+    WriteBatch, WriteOp,
 };
 
 /// A running hash of everything a simulation decided and did, each with its simulated time. Two runs match only if every
@@ -1367,10 +1367,6 @@ impl StorageEngine for SimEngine {
         Ok(())
     }
 
-    fn stats(&self) -> StorageResult<StorageStats> {
-        self.inner.stats()
-    }
-
     fn disk_usage(&self) -> StorageResult<u64> {
         self.inner.disk_usage()
     }
@@ -1489,7 +1485,8 @@ pub type ArtifactFaults = Arc<dyn Fn(ArtifactAccess) -> Option<ArtifactFault> + 
 /// Artifacts by SHA-256 in memory with faults: the simulation's S3, or one CDN node's artifact cache (#85 / B-59).
 /// `bedrock-cdn` adapts it to its `CacheStorage`, which this crate cannot name.
 pub struct SimArtifacts {
-    objects: Mutex<BTreeMap<crate::cdn::Hash, axum::body::Bytes>>,
+    /// Each with the manifest of the bytes as stored, which later damage does not change.
+    objects: Mutex<BTreeMap<crate::cdn::Hash, (axum::body::Bytes, crate::cdn::Manifest)>>,
     faults: ArtifactFaults,
 }
 
@@ -1520,11 +1517,24 @@ impl SimArtifacts {
             Some(ArtifactFault::Delay(delay)) => tokio::time::sleep(delay).await,
             _ => {}
         }
-        self.objects.lock().unwrap().insert(*hash, bytes);
+        let manifest = crate::cdn::Manifest::of(&bytes);
+        self.objects
+            .lock()
+            .unwrap()
+            .insert(*hash, (bytes, manifest));
         Ok(())
     }
 
     pub async fn get(&self, hash: &crate::cdn::Hash) -> StorageResult<Option<axum::body::Bytes>> {
+        self.get_range(hash, 0..u64::MAX).await
+    }
+
+    /// `range` of the artifact, cut at its end. Damage lands on the range's first byte.
+    pub async fn get_range(
+        &self,
+        hash: &crate::cdn::Hash,
+        range: std::ops::Range<u64>,
+    ) -> StorageResult<Option<axum::body::Bytes>> {
         let fault = (self.faults)(ArtifactAccess::Read);
         match fault {
             Some(ArtifactFault::Unavailable) => return Err(Self::unavailable(hash)),
@@ -1537,17 +1547,41 @@ impl SimArtifacts {
                 objects.remove(hash);
             }
             Some(ArtifactFault::Damaged) => {
-                if let Some(bytes) = objects.get_mut(hash) {
-                    *bytes = flipped(bytes);
+                if let Some((bytes, _)) = objects.get_mut(hash) {
+                    *bytes = flipped(bytes, range.start as usize);
                 }
             }
             _ => {}
         }
-        let found = objects.get(hash).cloned();
+        let found = objects.get(hash).map(|(bytes, _)| {
+            let end = range.end.min(bytes.len() as u64) as usize;
+            bytes.slice((range.start as usize).min(end)..end)
+        });
         if fault == Some(ArtifactFault::Garbled) {
-            return Ok(found.map(|bytes| flipped(&bytes)));
+            return Ok(found.map(|bytes| flipped(&bytes, 0)));
         }
         Ok(found)
+    }
+
+    /// The artifact's manifest (#96 / B-49). It is checked as it is read, so one damaged on its way is an error.
+    pub async fn manifest(
+        &self,
+        hash: &crate::cdn::Hash,
+    ) -> StorageResult<Option<crate::cdn::Manifest>> {
+        match (self.faults)(ArtifactAccess::Read) {
+            Some(ArtifactFault::Unavailable) => return Err(Self::unavailable(hash)),
+            Some(ArtifactFault::Garbled) => {
+                return Err(StorageError::Corruption(crate::cdn::error_context(
+                    "artifact-memory",
+                    hash,
+                    "injected manifest damage",
+                )));
+            }
+            Some(ArtifactFault::Delay(delay)) => tokio::time::sleep(delay).await,
+            _ => {}
+        }
+        let objects = self.objects.lock().unwrap();
+        Ok(objects.get(hash).map(|(_, manifest)| manifest.clone()))
     }
 
     /// Whether it holds `hash` with exactly `bytes`, decided without faults.
@@ -1556,11 +1590,15 @@ impl SimArtifacts {
             .lock()
             .unwrap()
             .get(hash)
-            .is_some_and(|held| held[..] == *bytes)
+            .is_some_and(|(held, _)| held[..] == *bytes)
     }
 
-    pub fn contains(&self, hash: &crate::cdn::Hash) -> bool {
-        self.objects.lock().unwrap().contains_key(hash)
+    pub fn size(&self, hash: &crate::cdn::Hash) -> Option<u64> {
+        self.objects
+            .lock()
+            .unwrap()
+            .get(hash)
+            .map(|(b, _)| b.len() as u64)
     }
 
     pub fn delete(&self, hash: &crate::cdn::Hash) {
@@ -1570,14 +1608,17 @@ impl SimArtifacts {
     /// Every artifact with its size, in hash order.
     pub fn inventory(&self) -> Vec<(crate::cdn::Hash, u64)> {
         let objects = self.objects.lock().unwrap();
-        objects.iter().map(|(h, b)| (*h, b.len() as u64)).collect()
+        objects
+            .iter()
+            .map(|(h, (b, _))| (*h, b.len() as u64))
+            .collect()
     }
 }
 
-fn flipped(bytes: &[u8]) -> axum::body::Bytes {
+fn flipped(bytes: &[u8], at: usize) -> axum::body::Bytes {
     let mut flipped = bytes.to_vec();
-    if let Some(first) = flipped.first_mut() {
-        *first ^= 1;
+    if let Some(byte) = flipped.get_mut(at) {
+        *byte ^= 1;
     }
     flipped.into()
 }
@@ -1587,8 +1628,26 @@ impl crate::cdn::Origin for SimArtifacts {
     async fn put(&self, hash: &crate::cdn::Hash, bytes: axum::body::Bytes) -> StorageResult<()> {
         SimArtifacts::put(self, hash, bytes).await
     }
+    /// Refuses an artifact over the budget, as S3 does.
     async fn get(&self, hash: &crate::cdn::Hash) -> StorageResult<Option<axum::body::Bytes>> {
+        if self.size(hash) > Some(crate::cdn::BUDGET) {
+            return Err(crate::cdn::over_budget(hash));
+        }
         SimArtifacts::get(self, hash).await
+    }
+    async fn get_range(
+        &self,
+        hash: &crate::cdn::Hash,
+        range: std::ops::Range<u64>,
+    ) -> StorageResult<Option<crate::cdn::Body>> {
+        let found = SimArtifacts::get_range(self, hash, range).await?;
+        Ok(found.map(|bytes| Box::pin(tokio_stream::once(Ok(bytes))) as crate::cdn::Body))
+    }
+    async fn manifest(
+        &self,
+        hash: &crate::cdn::Hash,
+    ) -> StorageResult<Option<crate::cdn::Manifest>> {
+        SimArtifacts::manifest(self, hash).await
     }
 }
 

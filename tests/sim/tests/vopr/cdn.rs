@@ -5,7 +5,8 @@
 //!
 //! Each lifecycle keeps one deployment at a time: it publishes it, sends [`COLD`] concurrent first requests for its own
 //! new artifact, reads its rows and artifacts [`READS`] times, releases it, and checks its rows are gone. Deployments
-//! share artifacts from a [`POOL`], so a release leaves artifacts another deployment still references. Once faults stop,
+//! share artifacts from a [`POOL`], so a release leaves artifacts another deployment still references. Each also has the
+//! one [`LARGE`] artifact, which moves only in checked chunks (#96 / B-49) and is read in ranges. Once faults stop,
 //! S3 and every owner of each referenced artifact's range hold it. The seed decides only arrival, hot artifacts and sizes.
 //!
 //! B-44 (#180) deletes released artifacts from caches and S3; what remains referenced must still pass [`converge`].
@@ -13,7 +14,8 @@
 use super::*;
 
 use bedrock_lib::cdn::{
-    Bulks, Changes, Error, File, Hash, PathRow, Publisher, get_artifact, path_key, ref_key,
+    BUDGET, Bulks, CHUNK, Changes, Error, File, Hash, PathRow, Publisher, get_artifact,
+    get_artifact_range, path_key, ref_key,
 };
 use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::CDN;
@@ -32,6 +34,11 @@ const READS: u64 = 20;
 /// Concurrent first requests for each deployment's new artifact.
 const COLD: usize = 8;
 const SIZES: std::ops::RangeInclusive<usize> = 1..=16 * 1024;
+/// Over the budget, so no transfer may hold it whole, with a short last chunk.
+// ponytail: one shared artifact; every copy hashes all of it, so more of them slow every seed.
+const LARGE: usize = (BUDGET + CHUNK / 2) as usize;
+/// The longest range read, which spans up to three chunks.
+const RANGE: u64 = CHUNK + CHUNK / 2;
 /// Small, so a deployment takes several bulks.
 const BULK_MAX_BYTES: usize = 512;
 
@@ -43,6 +50,7 @@ pub struct Load {
     /// Tasks still sending; each finishes what it started.
     pub tasks: AtomicUsize,
     pool: Mutex<Vec<Bytes>>,
+    large: Mutex<Bytes>,
     /// Every artifact handed to the publisher, by SHA-256.
     published: Mutex<BTreeMap<Hash, Bytes>>,
     /// Answers by request type, so a seed shows what it exercised.
@@ -132,7 +140,15 @@ struct Api {
 
 #[async_trait::async_trait]
 impl Bulks for Api {
-    async fn commit(&self, namespace: &str, changes: Changes) -> Result<u64, Error> {
+    async fn commit(
+        &self,
+        dataset: &str,
+        namespace: &str,
+        changes: Changes,
+        expected: Option<u64>,
+    ) -> Result<u64, Error> {
+        assert_eq!(dataset, CDN);
+        assert!(expected.is_none());
         let n = self.next.fetch_add(1, Ordering::SeqCst);
         let operation = format!("{}-{n}", self.deployment);
         let stream = (CDN.to_owned(), namespace.to_owned());
@@ -189,6 +205,9 @@ pub fn start(run: &Arc<Run>) {
         .map(|i| padded(format!("asset {i}"), rng.gen_range(SIZES)))
         .collect();
     *run.cdn.pool.lock().unwrap() = pool;
+    // Every chunk differs, so one served in another's place does not verify.
+    let large: Vec<u8> = (0..LARGE).map(|i| (i / CHUNK as usize + i) as u8).collect();
+    *run.cdn.large.lock().unwrap() = large.into();
     run.cdn.running.store(true, Ordering::SeqCst);
     for n in 0..LIFECYCLES {
         spawn(run, lifecycle_of(run.clone(), n));
@@ -225,7 +244,8 @@ fn client() -> Arc<Client> {
     Arc::new(Client::new(&admin, peers, relay_addresses(), String::new()))
 }
 
-/// A deployment's files: pool assets, the hot ones more often, its own new page, and a Worker bundle from the pool.
+/// A deployment's files: pool assets, the hot ones more often, its own new page, the large asset, and a Worker bundle
+/// from the pool.
 fn files(run: &Run, id: &str) -> Vec<File> {
     let pool = run.cdn.pool.lock().unwrap().clone();
     let hot = run.chaos.profile.arrival.hot;
@@ -248,6 +268,8 @@ fn files(run: &Run, id: &str) -> Vec<File> {
         Some("index.html".into()),
         padded(format!("index of {id}"), size),
     ));
+    let large = run.cdn.large.lock().unwrap().clone();
+    files.push(file(Some("large.bin".into()), large));
     files.push(file(None, bundle));
     files
 }
@@ -291,7 +313,10 @@ async fn lifecycle_of(run: Arc<Run>, n: usize) {
             if file.path.is_some() {
                 read(&run, &client, &id, file, published, Some(row(file))).await;
             }
-            retrieve(&run, &client, file, "artifact").await;
+            if file.bytes.len() as u64 <= BUDGET {
+                retrieve(&run, &client, file, "artifact").await;
+            }
+            range(&run, &client, file).await;
             pause().await;
         }
         let Some(released) = release(&run, &client, &publisher, &id, &files).await else {
@@ -326,6 +351,9 @@ async fn publish(run: &Run, publisher: &Publisher, id: &str, files: &[File]) -> 
                 return Some(revision);
             }
             Err(Error::Invalid(reason)) => panic!("the CDN load published {id} invalid: {reason}"),
+            Err(Error::Conflict(head)) => {
+                panic!("the CDN load published {id} with unexpected conflict at {head}")
+            }
             Err(Error::Unavailable(_)) => pause().await,
         }
     }
@@ -424,6 +452,33 @@ async fn retrieve(run: &Run, client: &Client, file: &File, request: &'static str
     run.check(check_artifact(
         &sha256.to_string(),
         &file.bytes,
+        observed.as_deref(),
+    ));
+}
+
+/// Retrieves a range of `file`'s artifact, which may pass its end: those published bytes.
+async fn range(run: &Run, client: &Client, file: &File) {
+    let sha256 = Hash::of(&file.bytes);
+    let size = file.bytes.len() as u64;
+    let (start, length) = {
+        let mut rng = thread_rng();
+        (rng.gen_range(0..size), rng.gen_range(1..=RANGE))
+    };
+    let Ok(found) = get_artifact_range(client, &sha256, start..start + length).await else {
+        return;
+    };
+    let large = size > BUDGET;
+    answered(run, if large { "large-range" } else { "range" });
+    let mut observed = found.map(|bytes| bytes.to_vec());
+    if run.garbles(Garble::Range)
+        && let Some(observed) = &mut observed
+    {
+        observed.push(b'!');
+    }
+    let expected = &file.bytes[start as usize..(start + length).min(size) as usize];
+    run.check(check_artifact(
+        &format!("{sha256} from byte {start}"),
+        expected,
         observed.as_deref(),
     ));
 }
