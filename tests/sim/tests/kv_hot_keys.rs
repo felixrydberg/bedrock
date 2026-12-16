@@ -1,8 +1,10 @@
-//! #88 / B-41: a skewed customer-KV read load on a real cell's value caches. Each cache serves one read at a time and
-//! takes `SERVICE` per read, modelled by the simulation's RPC hook in front of every call to it. The same Zipf load runs
-//! twice from one Worker-like caller: once sent to each key's preferred cache only, as before B-41, and once to the
-//! cache `Client::kv_caches` picks, the selection `kv::get` uses, which spreads hot keys over their first ranked caches
-//! by load. Spreading must cut p99 latency by at least a quarter and lower the busiest cache's share of reads.
+//! #88 / B-41: hot customer-KV keys on a real cell's value caches. Each cache serves one read at a time and takes
+//! `SERVICE` per read, an assumed cost modelled by the simulation's RPC hook in front of every call to it, so latency
+//! and load figures hold for that cache only. The same Zipf load runs twice from one Worker-like caller: once sent to
+//! each key's preferred cache, as before B-41, and once to the cache `Client::kv_caches` picks. Both start with only
+//! the preferred caches filled, so spreading pays for its own copies. It must cut p99 latency by at least a quarter,
+//! lower the busiest cache's share of reads, and fetch each promoted copy at most once. Then, through `kv::get`, a hot
+//! key must spread and a missing key must stay on one cache, and the REST route must spread too.
 //! Replay one seed with `BEDROCK_KV_HOT_KEYS_SEED=42` and `--cfg madsim`.
 #![cfg(madsim)]
 
@@ -275,7 +277,7 @@ async fn bulk_write(body: String) -> u16 {
     .map_or(0, |(status, _)| status.as_u16())
 }
 
-/// Reads served per cache address, counted by the service model.
+/// Calls per destination address, counted by the service model: a cache's reads, or the Gateway's actor fetches.
 type Served = Arc<Mutex<BTreeMap<String, u64>>>;
 
 /// Each cache takes one read at a time for `SERVICE`; other calls pass through.
@@ -291,8 +293,8 @@ fn service_model(served: Served) -> impl Fn(&str) -> bedrock_lib::sim::RpcFuture
             if let Some(queue) = queue {
                 let _serving = queue.acquire_owned().await.unwrap();
                 sleep(SERVICE).await;
-                *served.lock().unwrap().entry(addr).or_default() += 1;
             }
+            *served.lock().unwrap().entry(addr).or_default() += 1;
             Ok(None)
         })
     }
@@ -319,31 +321,50 @@ fn zipf(n: usize) -> Vec<usize> {
         .collect()
 }
 
-/// One read of `key`: from its preferred cache only, as before B-41, or from the cache the caller's `Spread` picks,
-/// as `kv::get` does. Both skip `kv::get`'s per-read directory lookup, whose simulated throughput would otherwise
-/// bound the load before the caches do, and make one attempt, so a slow cache shows in the tail.
-async fn read(client: &Client, key: &[u8], spread: bool) -> Result<rpb::GetReply, tonic::Status> {
-    let table = client.routes("kv", None).await?;
-    let member = if spread {
-        client.kv_caches(table.members.values(), NS, key)[0].clone()
-    } else {
-        let hash = bedrock_lib::placement::hash_of("kv", NS, key);
-        bedrock_lib::placement::rank(hash, table.members.values())[0].clone()
-    };
-    let _busy = client.spread().busy(&member.address);
-    get(client, &member, key).await
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Route {
+    /// The key's preferred cache, as before B-41.
+    Preferred,
+    /// The cache `kv::get` would ask first, without its per-read directory lookup, whose simulated throughput would
+    /// otherwise bound the load before the caches do.
+    Spread,
+    /// `kv::get` itself.
+    Binding,
 }
 
-/// A read of `key` from its `n`th ranked cache.
-async fn nth(client: &Client, key: &[u8], n: usize) -> Result<rpb::GetReply, tonic::Status> {
+/// One read of `key`. `Preferred` and `Spread` make one attempt, so a slow cache shows in the tail.
+async fn read(
+    directory: &kv::DirectoryView,
+    key: &[u8],
+    route: Route,
+) -> Result<Option<Vec<u8>>, tonic::Status> {
+    let client = &directory.client;
+    let reply = match route {
+        Route::Binding => {
+            let (value, _) = kv::get(directory, &record(), key, 0).await?;
+            return Ok(value.map(|stored| stored.value));
+        }
+        Route::Preferred => preferred(client, key).await?,
+        Route::Spread => {
+            let table = client.routes("kv", None).await?;
+            let member = client.kv_caches(table.members.values(), NS, key)[0].clone();
+            let _busy = client.spread().busy(&member.address);
+            let reply = get(client, &member, key).await?;
+            client.kv_found(NS, key);
+            reply
+        }
+    };
+    Ok(reply
+        .value
+        .map(|bytes| kv::Stored::decode(bytes.as_slice()).unwrap().value))
+}
+
+/// A read of `key` from its preferred cache.
+async fn preferred(client: &Client, key: &[u8]) -> Result<rpb::GetReply, tonic::Status> {
     let table = client.routes("kv", None).await?;
     let hash = bedrock_lib::placement::hash_of("kv", NS, key);
-    get(
-        client,
-        &bedrock_lib::placement::rank(hash, table.members.values())[n].clone(),
-        key,
-    )
-    .await
+    let member = bedrock_lib::placement::rank(hash, table.members.values())[0].clone();
+    get(client, &member, key).await
 }
 
 async fn get(
@@ -366,61 +387,58 @@ async fn get(
         .await
 }
 
-/// Fills every cache with every key, so a phase measures steady state rather than cold actor fetches, and returns when
-/// the fill started: the caches' 60-second windows all end soon after it, and a phase must finish before then.
+/// Fills each key's preferred cache, and returns when the fill started: those 60-second windows all end soon after it,
+/// and the phases that read the keys must finish before then.
 async fn warm(client: &Client) -> tokio::time::Instant {
     let started = bedrock_lib::monotonic_now();
     for i in 0..KEYS {
         let key = format!("key-{i}");
-        for n in 0..CACHES.len() {
-            until("warm-up read", || async {
-                nth(client, key.as_bytes(), n).await.ok()
-            })
-            .await;
-        }
+        until("warm-up read", || async {
+            preferred(client, key.as_bytes()).await.ok()
+        })
+        .await;
     }
     started
 }
 
+#[derive(Debug)]
 struct Phase {
     p99: Duration,
     /// The busiest cache's reads over the mean.
     peak: f64,
+    /// Caches that served a read.
+    caches: usize,
     /// Reads that timed out, waiting on an overloaded cache.
     timeouts: usize,
+    /// Fetches from the namespace actor, through the Gateway.
+    fetches: u64,
 }
 
-/// Runs the skewed load open loop and returns its p99 latency and node-load peak.
+/// Reads `keys` open loop, `arrival` apart on average. A `key-` key holds its own name; any other is missing.
 async fn phase(
-    directory: Arc<kv::DirectoryView>,
+    directory: &Arc<kv::DirectoryView>,
     served: &Served,
-    spread: bool,
-    keys: &[usize],
+    route: Route,
+    arrival: Duration,
+    keys: &[String],
 ) -> Phase {
     served.lock().unwrap().clear();
     let latencies = Arc::new(Mutex::new(Vec::with_capacity(keys.len())));
     let mut reads = Vec::with_capacity(keys.len());
     let mut rng = thread_rng();
-    for &key in keys {
-        let (directory, latencies) = (directory.clone(), latencies.clone());
+    for key in keys {
+        let (directory, latencies, key) = (directory.clone(), latencies.clone(), key.clone());
         reads.push(tokio::spawn(async move {
-            let key = format!("key-{key}");
             let started = bedrock_lib::monotonic_now();
-            let value = read(&directory.client, key.as_bytes(), spread)
-                .await
-                .map(|reply| {
-                    reply
-                        .value
-                        .map(|bytes| kv::Stored::decode(bytes.as_slice()).unwrap().value)
-                });
             // An overloaded cache times reads out; their wait still counts in the tail.
-            let ok = match value {
+            let ok = match read(&directory, key.as_bytes(), route).await {
                 Ok(value) => {
-                    assert_eq!(value, Some(key.into_bytes()), "spread={spread}");
+                    let expected = key.starts_with("key-").then(|| key.into_bytes());
+                    assert_eq!(value, expected, "{route:?}");
                     true
                 }
                 Err(status) if status.code() == tonic::Code::DeadlineExceeded => false,
-                Err(status) => panic!("spread={spread}: {status}"),
+                Err(status) => panic!("{route:?}: {status}"),
             };
             latencies
                 .lock()
@@ -428,7 +446,7 @@ async fn phase(
                 .push((bedrock_lib::monotonic_now() - started, ok));
         }));
         // Exponential gaps: a Poisson arrival stream.
-        let gap = -ARRIVAL.as_secs_f64() * (1.0 - rng.gen_range(0.0..1.0f64)).ln();
+        let gap = -arrival.as_secs_f64() * (1.0 - rng.gen_range(0.0..1.0f64)).ln();
         sleep(Duration::from_secs_f64(gap)).await;
     }
     for read in reads {
@@ -436,16 +454,36 @@ async fn phase(
     }
     let mut latencies = latencies.lock().unwrap().clone();
     latencies.sort();
-    let p99 = latencies[latencies.len() * 99 / 100].0;
-    let timeouts = latencies.iter().filter(|(_, ok)| !ok).count();
     let served = served.lock().unwrap();
-    let total: u64 = served.values().sum();
-    let peak = *served.values().max().unwrap() as f64 / (total as f64 / CACHES.len() as f64);
+    let caches: Vec<u64> = addresses(&CACHES)
+        .iter()
+        .filter_map(|address| served.get(address).copied())
+        .collect();
+    let mean = caches.iter().sum::<u64>() as f64 / CACHES.len() as f64;
     Phase {
-        p99,
-        peak,
-        timeouts,
+        p99: latencies[latencies.len() * 99 / 100].0,
+        peak: *caches.iter().max().unwrap() as f64 / mean,
+        caches: caches.len(),
+        timeouts: latencies.iter().filter(|(_, ok)| !ok).count(),
+        fetches: served.get(&format!("{GATEWAY}:7000")).copied().unwrap_or(0),
     }
+}
+
+/// `GET path` from the first cache's node.
+async fn http_get(port: u16, path: &str) -> String {
+    let (status, body) = harness::http_send(
+        &format!("{}:{port}", CACHES[0]),
+        "GET",
+        path,
+        Some(TOKEN),
+        None,
+        Bytes::new(),
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200, "{path}: {body:?}");
+    String::from_utf8(body.to_vec()).unwrap()
 }
 
 async fn scenario() -> Vec<String> {
@@ -569,22 +607,50 @@ async fn scenario() -> Vec<String> {
             })
             .await;
 
-            let keys = zipf(READS);
+            let keys: Vec<String> = zipf(READS).iter().map(|key| format!("key-{key}")).collect();
             let warmed = warm(&directory.client).await;
-            let before = phase(directory.clone(), &served, false, &keys).await;
+            let before = phase(&directory, &served, Route::Preferred, ARRIVAL, &keys).await;
             // Wait out the cache window, so the second phase starts as warm as the first.
             sleep((warmed + Duration::from_secs(61)).saturating_duration_since(bedrock_lib::monotonic_now())).await;
             warm(&directory.client).await;
-            let after = phase(directory.clone(), &served, true, &keys).await;
-            let trace = vec![
-                format!("preferred only: p99 {:?}, busiest cache {:.2}x the mean, {} timeouts", before.p99, before.peak, before.timeouts),
-                format!("spread: p99 {:?}, busiest cache {:.2}x the mean, {} timeouts", after.p99, after.peak, after.timeouts),
-            ];
-            println!("{trace:?}");
-            assert_eq!(after.timeouts, 0, "{trace:?}");
-            assert!(after.p99 * 4 < before.p99 * 3, "{trace:?}");
-            assert!(after.peak < before.peak, "{trace:?}");
+            let after = phase(&directory, &served, Route::Spread, ARRIVAL, &keys).await;
+            // 125 reads per second of one key, then of one missing key: hot enough for three caches, but no cache can
+            // hold an absence.
+            let hot = vec!["key-0".to_owned(); 500];
+            let hottest = phase(&directory, &served, Route::Binding, 2 * ARRIVAL, &hot).await;
+            let absent = vec!["missing".to_owned(); 500];
+            let missing = phase(&directory, &served, Route::Binding, 2 * ARRIVAL, &absent).await;
+            let trace = [("preferred only", &before), ("spread", &after), ("one hot key", &hottest), ("one missing key", &missing)];
+            println!("{trace:#?}");
+            assert_eq!(after.timeouts, 0, "{trace:#?}");
+            assert!(after.p99 * 4 < before.p99 * 3, "{trace:#?}");
+            assert!(after.peak < before.peak, "{trace:#?}");
+            assert!(after.fetches <= (KEYS * (CACHES.len() - 1)) as u64, "{trace:#?}");
+            assert!(hottest.caches >= 3 && hottest.timeouts == 0, "{trace:#?}");
+            assert_eq!(missing.caches, 1, "{trace:#?}");
+
+            // The REST front spreads through its own read path.
+            let path = format!("/client/v4/accounts/tenant/storage/kv/namespaces/{NS}/values/key-0");
+            let reads: Vec<_> = (0..200)
+                .map(|i| {
+                    let path = path.clone();
+                    tokio::spawn(async move {
+                        sleep(i * Duration::from_millis(10)).await;
+                        assert_eq!(http_get(7003, &path).await, "key-0");
+                    })
+                })
+                .collect();
+            for read in reads {
+                read.await.unwrap();
+            }
+            let metrics = http_get(7001, "/metrics").await;
+            assert!(metrics.contains("kv_spread_reads_total{cache=\"promoted\"}"), "{metrics}");
+            // Counts only: Tokio's `watch`, under the coalescer, wakes waiters in an order seeded by a process-wide
+            // counter, so a second run in one process hands the same reply latencies to different readers.
             trace
+                .iter()
+                .map(|(name, p)| format!("{name}: {} {} {} {}", p.peak, p.caches, p.timeouts, p.fetches))
+                .collect()
         })
         .await
         .unwrap()
@@ -606,7 +672,7 @@ fn run(seed: u64) -> Vec<String> {
 fn skewed_reads_spread_lowers_p99_and_evens_cache_load() {
     let seeds = std::env::var("BEDROCK_KV_HOT_KEYS_SEED")
         .map(|s| vec![s.parse::<u64>().unwrap()])
-        .unwrap_or_else(|_| vec![1]);
+        .unwrap_or_else(|_| vec![1, 2, 3]);
     for seed in seeds {
         let first = run(seed);
         assert_eq!(first, run(seed), "seed {seed} changed its trace");

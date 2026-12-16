@@ -294,24 +294,32 @@ async fn hot_kv_keys_spread_over_their_first_ranked_caches_by_load() {
     ]);
     let hash = hash_of("kv", "ns", b"hot");
     let ranked = placement::rank(hash, members.values());
-    let first = |spread: &Spread, key: &[u8]| {
-        let hash = hash_of("kv", "ns", key);
-        let order = spread.order("ns", key, hash, placement::rank(hash, members.values()));
+    let first = || {
+        let order = spread.order(hash, ranked.clone());
         assert_eq!(order.len(), members.len(), "every reader stays a fallback");
         order[0].node_id.clone()
     };
+    let read = || {
+        let chosen = first();
+        spread.found("ns", b"hot", hash);
+        chosen
+    };
 
+    // Reads that find nothing never promote a key, however many there are: caches hold no absences.
+    for _ in 0..10 * HOT_READS_PER_SECOND {
+        assert_eq!(first(), ranked[0].node_id);
+    }
     // A cold key keeps its preferred cache.
-    for _ in 0..HOT_READS_PER_SECOND - 1 {
-        assert_eq!(first(&spread, b"hot"), ranked[0].node_id);
+    for _ in 0..HOT_READS_PER_SECOND {
+        assert_eq!(read(), ranked[0].node_id);
     }
     // Hot, it spreads evenly over its first SPREAD_MAX ranked caches and no further.
     for _ in 0..2 * HOT_READS_PER_SECOND {
-        first(&spread, b"hot");
+        read();
     }
     let mut served = BTreeMap::<String, u32>::new();
     for _ in 0..4 * HOT_READS_PER_SECOND {
-        *served.entry(first(&spread, b"hot")).or_default() += 1;
+        *served.entry(read()).or_default() += 1;
     }
     let expected: BTreeSet<String> = ranked[..SPREAD_MAX]
         .iter()
@@ -329,23 +337,44 @@ async fn hot_kv_keys_spread_over_their_first_ranked_caches_by_load() {
         .iter()
         .map(|m| spread.busy(&m.address))
         .collect();
-    assert_eq!(first(&spread, b"hot"), ranked[SPREAD_MAX - 1].node_id);
+    assert_eq!(first(), ranked[SPREAD_MAX - 1].node_id);
     drop(busy);
 
-    // The heat lasts into the next second, then decays.
+    // More hot keys than the top-N gauge holds still count as copies: one extra cache each.
+    for key in 0..2 * TOP as u64 {
+        let key = format!("warm-{key}");
+        for _ in 0..HOT_READS_PER_SECOND {
+            spread.found("ns", key.as_bytes(), hash_of("kv", "ns", key.as_bytes()));
+        }
+    }
+    let copies = SPREAD_MAX - 1 + 2 * TOP;
+    assert!(
+        admin
+            .render()
+            .contains(&format!("kv_spread_extra_copy_seconds_total {copies}\n")),
+        "{}",
+        admin.render()
+    );
+
+    // The heat lasts into the next second, then decays, and the gauge empties without further reads.
     sleep(Duration::from_millis(1_500)).await;
-    assert_ne!(
+    let gauge = "kv_top_hot_key_reads_per_second{";
+    let metrics = admin.render();
+    assert_eq!(metrics.matches(gauge).count(), TOP, "{metrics}");
+    assert!(metrics.contains("key=\"hot\"} 350"), "{metrics}");
+    assert!(
         (0..SPREAD_MAX)
-            .map(|_| first(&spread, b"hot"))
+            .map(|_| read())
             .collect::<BTreeSet<_>>()
-            .len(),
-        1
+            .len()
+            > 1
     );
     sleep(Duration::from_secs(3)).await;
-    assert_eq!(first(&spread, b"hot"), ranked[0].node_id);
     let metrics = admin.render();
+    assert!(!metrics.contains(gauge), "{metrics}");
     assert!(
         metrics.contains("kv_spread_reads_total{cache=\"promoted\"}"),
         "{metrics}"
     );
+    assert_eq!(first(), ranked[0].node_id);
 }

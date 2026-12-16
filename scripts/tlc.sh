@@ -170,6 +170,7 @@ kv_actor-review minimum ReadMinimum
 kv_actor-review expired ReadVisibility
 kv_actor-spread cache-regress CacheMonotonic
 kv_actor-spread cache-ttl CacheLifetime
+kv_actor-spread cache-copy CacheAge
 kv_actor-spread minimum ReadMinimum
 kv_actor-spread expired ReadVisibility
 kv_actor-spread none SpreadAgree

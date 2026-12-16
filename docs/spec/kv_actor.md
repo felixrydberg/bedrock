@@ -52,11 +52,14 @@ response tuples, keeping observations from multiplying the reachable state space
 `Spread` is the number of cell value caches a key may be read from (#88 / B-41). Each cache keeps its own revision
 high-water mark and window, and caches never copy from each other. The four original configurations keep one cache.
 `kv_actor-spread` checks two caches with two revisions, two time units and one holder (holder moves do not touch the
-caches), and only the four cache bugs (stale overwrite, extended TTL, unproved minimum, expired read): the other
-thirteen are writer bugs the original configurations already catch. Its `SpreadAgree` entry is a reachability check, not a safety property: TLC must find two live caches
-holding different revisions of one key, the accepted non-monotonic read across a spread key.
+caches), and only the cache bugs: the other thirteen are writer bugs the original configurations already catch. Four
+(stale overwrite, extended TTL, unproved minimum, expired read) need one cache. The fifth, `cache-copy`, needs two: it
+fills a cache from another cache's answer, which restarts the window. `CacheAge` catches it by bounding each entry by
+the actor fetch it came from (`born`), where `CacheLifetime` uses the entry's own window. This configuration alone has
+a cache window of two, so that a copy can start after the fetch. Its `SpreadAgree` entry is a reachability check, not
+a safety property: TLC must find two live caches holding different revisions of one key, the accepted non-monotonic read across a spread key.
 
-All configurations use the same safety invariants; all but `kv_actor-spread` check the seventeen deliberate bugs:
+All configurations use the same safety invariants, plus `CacheAge` with two caches; all but `kv_actor-spread` check the seventeen deliberate bugs:
 
 | Configuration | Revisions | Time | Holders | Quota |
 | --- | ---: | ---: | ---: | ---: |
@@ -86,8 +89,8 @@ Every deliberate bug is registered in `scripts/tlc.sh`: partial bulk application
 torn commit, early acknowledgement, claim-induced revision, double-counted bytes,
 quota bypass, lost/renewed retry, retry returning the latest revision, early event
 cleanup, stale cache overwrite, extended cache TTL, unproved minimum reads,
-expired-value reads, missing staged retry/event records, and a retry reporting a
-later commit time while retaining the original expiry. Each bug checks its named
+expired-value reads, one cache copying another, missing staged retry/event records,
+and a retry reporting a later commit time while retaining the original expiry. Each bug checks its named
 invariant alone.
 
 Historical validation before these model changes: on 2026-11-23 the local command
@@ -121,3 +124,9 @@ invariants. `kv_actor-spread` passed 14,971,400 distinct states, depth 15, in 1,
 its four cache bugs broke their invariants and `SpreadAgree` was violated as required. A first `kv_actor-spread`
 draft with three time units was stopped past 17.5 million distinct states with 10 million queued, hence its bound of
 two. The three-revision configurations were not run for this change.
+
+On 2026-12-16 (#88 / B-41), after adding `born`, `CacheAge` and `cache-copy` and widening its cache window to two,
+`kv_actor-spread` passed 14,971,400 distinct states, depth 15, in 2,094 seconds with the same settings. The count is
+unchanged because `born` and `until` follow from the fetch time and the row. Its five cache bugs broke their invariants
+and `SpreadAgree` was violated as required. `kv_actor-local` again passed 10,188,440 distinct states, depth 16,
+in 857 seconds, and all seventeen bugs broke their named invariants. The three-revision configurations were not run.

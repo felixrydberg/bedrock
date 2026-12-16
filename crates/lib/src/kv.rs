@@ -201,11 +201,12 @@ pub async fn get(
                             Stored::decode(bytes.as_slice())
                                 .map_err(|e| tonic::Status::data_loss(e.to_string()))
                         })
-                        .transpose()?;
-                    return Ok((
-                        value.filter(|value| !value.expired(crate::wall_ms() / 1000)),
-                        reply.revision,
-                    ));
+                        .transpose()?
+                        .filter(|value: &Stored| !value.expired(crate::wall_ms() / 1000));
+                    if value.is_some() {
+                        client.kv_found(&record.id, key);
+                    }
+                    return Ok((value, reply.revision));
                 }
                 Err(error) if terminal_read_error(&error) => return Err(error),
                 Err(error) => last = error,

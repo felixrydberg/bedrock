@@ -13,7 +13,8 @@ EmptyRetry == [revision |-> 0, expiry |-> 0]
 EmptyDB == [revision |-> 0, rows |-> EmptyRows, bytes |-> 0,
             retries |-> [id \in Ids |-> EmptyRetry], events |-> [s \in {} |-> s]]
 EmptyFill == [cache |-> 1, key |-> 1, row |-> EmptyRow, revision |-> 0, at |-> 0]
-EmptyCache == [row |-> EmptyRow, revision |-> 0, until |-> 0, at |-> 0]
+\* at starts the entry's window; born is the actor fetch its row came from. They differ only if caches copy.
+EmptyCache == [row |-> EmptyRow, revision |-> 0, until |-> 0, at |-> 0, born |-> 0]
 VARIABLES history, buffered, durable, pending, acknowledged, now, holder,
           flight, cache, highWater, minimumOK, visibilityOK, retryOK
 vars == <<history, buffered, durable, pending, acknowledged, now, holder,
@@ -122,11 +123,22 @@ Fill(response) == /\ (response.revision >= highWater[response.cache][response.ke
                         ELSE IF deadline < response.row.expiry THEN deadline ELSE response.row.expiry
            IN cache' = [cache EXCEPT ![response.cache][response.key] =
                  [row |-> response.row, revision |-> response.revision,
-                  until |-> until, at |-> response.at]]
+                  until |-> until, at |-> response.at, born |-> response.at]]
         /\ highWater' = [highWater EXCEPT ![response.cache][response.key] =
              IF @ > response.revision THEN @ ELSE response.revision]
         /\ UNCHANGED <<history, buffered, durable, pending, acknowledged, now,
                         holder, flight, minimumOK, visibilityOK, retryOK>>
+\* Never enabled in the protocol: filling a cache from another cache's answer restarts the window (bug cache-copy).
+Copy(from, to, k) ==
+    /\ Bug = "cache-copy" /\ cache[from][k].until > now
+    /\ cache[from][k].revision >= highWater[to][k]
+    /\ LET row == cache[from][k].row
+           until == IF row.value # 0 /\ row.expiry < now + CacheWindow THEN row.expiry
+                    ELSE now + CacheWindow
+       IN cache' = [cache EXCEPT ![to][k] = [cache[from][k] EXCEPT !.at = now, !.until = until]]
+    /\ highWater' = [highWater EXCEPT ![to][k] = cache[from][k].revision]
+    /\ UNCHANGED <<history, buffered, durable, pending, acknowledged, now,
+                    holder, flight, minimumOK, visibilityOK, retryOK>>
 HolderRead(k, minimum) ==
     /\ durable.revision >= minimum
     /\ minimumOK' = (minimumOK /\ durable.revision >= minimum)
@@ -155,6 +167,7 @@ Next == \/ \E id \in Ids, mode \in {"put", "bulk", "delete"} : Stage(id, mode)
                                   revision |-> durable.revision, at |-> now])
         \/ \E k \in Keys, minimum \in 0..MaxSeq : HolderRead(k, minimum)
         \/ \E c \in Caches, k \in Keys, minimum \in 0..MaxSeq : CacheRead(c, k, minimum)
+        \/ \E from, to \in Caches, k \in Keys : Copy(from, to, k)
 Spec == Init /\ [][Next]_vars
 
 Consistent(db) == /\ db.revision \in 0..Len(history)
@@ -185,6 +198,8 @@ CacheMonotonic == \A c \in Caches, k \in Keys : cache[c][k].revision = highWater
 CacheLifetime == \A c \in Caches, k \in Keys :
     /\ cache[c][k].until <= cache[c][k].at + CacheWindow
     /\ cache[c][k].row.value # 0 => cache[c][k].until <= cache[c][k].row.expiry
+\* No cache serves a row for longer than one window after the actor fetch it came from, however it got there.
+CacheAge == \A c \in Caches, k \in Keys : cache[c][k].until <= cache[c][k].born + CacheWindow
 ReadMinimum == minimumOK
 \* Reachability, not safety: TLC must find two live caches holding different revisions of a key, the accepted
 \* non-monotonic read across a spread key (kv.md §16). Checked only with Spread > 1.

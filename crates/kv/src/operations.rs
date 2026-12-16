@@ -243,6 +243,9 @@ impl Values {
                             ..reply
                         });
                     }
+                    if reply.value.is_some() {
+                        self.client.kv_found(&record.id, key);
+                    }
                     // Do not cache a peer answer: it would reset the source cache's TTL.
                     return Ok(reply);
                 }

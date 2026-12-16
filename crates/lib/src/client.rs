@@ -175,7 +175,8 @@ impl Client {
         self.peers.health()
     }
 
-    /// Hot-key spreading for customer-KV reads (#88 / B-41): hold [`Spread::busy`] across each call to a cache.
+    /// Hot-key spreading for customer-KV reads (#88 / B-41): hold [`Spread::busy`] across each call to a cache, and
+    /// report every value returned with [`Client::kv_found`].
     pub fn spread(&self) -> &Spread {
         &self.spread
     }
@@ -190,7 +191,13 @@ impl Client {
     ) -> Vec<&'a pb::Member> {
         let hash = placement::hash_of("kv", namespace, key);
         let readers = readers(members, self.peers.health(), hash);
-        self.spread.order(namespace, key, hash, readers)
+        self.spread.order(hash, readers)
+    }
+
+    /// A read of `key` of `namespace` returned a value ([`Spread::found`]).
+    pub fn kv_found(&self, namespace: &str, key: &[u8]) {
+        let hash = placement::hash_of("kv", namespace, key);
+        self.spread.found(namespace, key, hash);
     }
 
     /// Adds sibling cells' relays, by cell, for [`Client::routes_in`].
