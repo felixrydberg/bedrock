@@ -16,8 +16,6 @@ use object_store::ObjectStore;
 use object_store::path::Path;
 use slatedb::admin::Admin;
 use slatedb::config::{CheckpointOptions, DbReaderOptions, FlushOptions, FlushType};
-use slatedb::db_cache::DbCache;
-use slatedb::db_cache::moka::{MokaCache, MokaCacheOptions};
 use slatedb::{CloseReason, Db, DbReader, DbReaderMode, ErrorKind, Settings, WriteBatch};
 use tokio_stream::StreamExt;
 
@@ -26,47 +24,17 @@ use super::namespace::{
 };
 use super::{Entry, ErrorContext, KeyRange, StorageError, StorageResult};
 
-/// How often an open reader looks for newly published manifests and WAL objects. Each poll is a LIST and a GET, so this
-/// is the steady cost of an open reader (#57 / B-39).
-pub const READER_POLL: Duration = Duration::from_secs(1);
-/// How long a reader's managed checkpoint protects its view's files from GC; refreshed while the reader is open.
-pub const READER_CHECKPOINT_LIFETIME: Duration = Duration::from_secs(5 * 60);
-/// WAL a reader buffers in memory before it waits for the writer's L0 flush.
-const READER_MEMTABLE_BYTES: u64 = 16 * 1024 * 1024;
 /// The writer's memtable size before it flushes to L0. Smaller than SlateDB's 64 MiB default so readers stay small.
 const WRITER_L0_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct SlateFactory {
     store: Arc<dyn ObjectStore>,
-    /// Blocks, indexes and filters of every reader in the process, under one budget.
-    reader_cache: Arc<dyn DbCache>,
 }
-
-/// The shared reader block cache's default budget. Entries are allocated as they are filled.
-pub const DEFAULT_READER_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
 impl SlateFactory {
     pub fn new(store: Arc<dyn ObjectStore>) -> Self {
-        Self {
-            store,
-            reader_cache: reader_cache(DEFAULT_READER_CACHE_BYTES),
-        }
+        Self { store }
     }
-}
-
-fn reader_cache(bytes: u64) -> Arc<dyn DbCache> {
-    Arc::new(MokaCache::new_with_opts(MokaCacheOptions {
-        max_capacity: bytes,
-        ..MokaCacheOptions::default()
-    }))
-}
-
-/// One database's scope in the shared cache: stable across reopens, so a reopened reader finds its blocks again.
-fn cache_scope(instance: &str) -> u64 {
-    // FNV-1a. Cache keys also carry each SST's random ULID, so a scope collision cannot mix namespaces' blocks.
-    instance.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    })
 }
 
 fn invalid_scope() -> StorageError {
@@ -250,18 +218,13 @@ impl NamespaceFactory for SlateFactory {
         }
         let instance = format!("{dataset}/{namespace}");
         let options = DbReaderOptions {
-            manifest_poll_interval: READER_POLL,
-            checkpoint_lifetime: READER_CHECKPOINT_LIFETIME,
-            max_memtable_bytes: READER_MEMTABLE_BYTES,
             // The object store client retries already; a second layer would hide outages from callers.
             object_store_max_retries: Some(0),
             ..DbReaderOptions::default()
         };
-        // The managed checkpoint keeps GC away from the files this reader's view references.
-        let opened = DbReader::builder(format!("{instance}/state"), self.store.clone())
+        let opened = DbReader::builder(state_path(&instance), self.store.clone())
             .with_reader_mode(DbReaderMode::ManagedCheckpoint)
             .with_options(options)
-            .with_db_cache(self.reader_cache.clone(), cache_scope(&instance))
             .build()
             .await;
         let error = match opened {

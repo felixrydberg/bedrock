@@ -1,5 +1,5 @@
 use super::*;
-use crate::paths::{PathRow, path_key, ref_key};
+use bedrock_lib::cdn::{PathRow, path_key, ref_key};
 use bedrock_lib::placement::hash_of;
 use bedrock_lib::storage::memory::MemoryEngine;
 use bedrock_lib::storage::{WriteBatch, l2_key};
@@ -246,31 +246,30 @@ async fn repair_reports_dropped_absence_before_fetching() {
         assert_eq!(holding.held("cdn", &spans, &[1]), [(spans[0], 1)]);
         let reports = Arc::new(Mutex::new(Vec::new()));
         let reported = reports.clone();
-        let prewarm = Prewarm {
+        let prewarm = Prewarm::new(
             engine,
-            placement: Box::new(|| unreachable!()),
-            me: "a".into(),
-            lane: "cell/warm".into(),
-            artifacts: artifacts.clone(),
-            transfer: Arc::new(Transfer::new(
+            Box::new(|| unreachable!()),
+            "a".into(),
+            "cell/warm".into(),
+            artifacts.clone(),
+            Arc::new(Transfer::new(
                 artifacts,
                 Arc::new(Peers::new(&admin)),
                 &protection::Metrics::new(&admin),
                 &Metrics::new(&admin),
             )),
-            replicas: Gauge::default(),
+            Gauge::default(),
             absent,
-            idle: Absent::default(),
-            window: Duration::from_secs(3600),
-            capacity: 0,
-            state: Default::default(),
-            report: Box::new(move || {
+            Absent::default(),
+            Duration::from_secs(3600),
+            0,
+            Box::new(move || {
                 reported
                     .lock()
                     .unwrap()
                     .push(holding.held("cdn", &spans, &[1]));
             }),
-        };
+        );
         let sources = Sources {
             holders: vec![],
             unresolved: false,
@@ -441,6 +440,7 @@ async fn eviction_takes_the_undesired_and_under_pressure_the_least_recently_used
         capacity,
         report: Box::new(|| ()),
         state: Default::default(),
+        desired: Default::default(),
     };
     let all = || hashes.iter().copied();
     assert_eq!(
@@ -518,6 +518,7 @@ async fn pressure_evicts_the_least_popular_first() {
         artifacts,
         transfer: transfer.clone(),
         replicas: Gauge::default(),
+        desired: Default::default(),
         absent: Absent::default(),
         idle: Absent::default(),
         window: Duration::from_secs(3600),
@@ -599,6 +600,7 @@ async fn a_pressure_eviction_holds_until_the_next_use() {
         capacity: 300,
         report: Box::new(|| ()),
         state: Default::default(),
+        desired: Default::default(),
     };
     let first: BTreeSet<Hash> = prewarm.desired().await.unwrap().into_keys().collect();
     assert_eq!(first.len(), 2, "pressure evicts down to the low water mark");

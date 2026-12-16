@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{
-    ErrorContext, KeyRange, Scan, Snapshot, StorageEngine, StorageError, StorageResult,
-    StorageStats, WriteBatch, WriteOp,
+    ErrorContext, KeyRange, Scan, Snapshot, StorageEngine, StorageError, StorageResult, WriteBatch,
+    WriteOp,
 };
 
 const ENGINE: &str = "memory";
@@ -153,19 +153,6 @@ impl StorageEngine for MemoryEngine {
         view.data = Arc::new(data);
         view.revisions = Arc::new(revisions);
         Ok(())
-    }
-
-    fn stats(&self) -> StorageResult<StorageStats> {
-        let view = self.lock();
-        let live_bytes = view
-            .data
-            .iter()
-            .map(|(key, value)| key.len() + value.as_ref().map_or(0, Vec::len))
-            .sum::<usize>();
-        Ok(StorageStats {
-            keys: view.data.len() as u64,
-            live_bytes: live_bytes as u64,
-        })
     }
 
     fn disk_usage(&self) -> StorageResult<u64> {

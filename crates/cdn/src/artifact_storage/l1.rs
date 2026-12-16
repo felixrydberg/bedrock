@@ -8,8 +8,9 @@ use async_trait::async_trait;
 use bedrock_lib::storage::StorageResult;
 use bytes::Bytes;
 use lru::LruCache;
+use tokio_stream::StreamExt;
 
-use super::{Body, CacheStorage, Hash, body, collect};
+use super::{Body, CacheStorage, Hash, body};
 
 /// At most `capacity` bytes of artifacts. An artifact larger than the whole capacity is not kept, and evicts nothing.
 pub struct L1 {
@@ -29,12 +30,18 @@ impl L1 {
 
 #[async_trait]
 impl CacheStorage for L1 {
-    async fn put(&self, hash: &Hash, body: Body) -> StorageResult<()> {
-        let bytes = collect(body).await?;
-        let size = bytes.len() as u64;
-        if size > self.capacity {
-            return Ok(());
+    async fn put(&self, hash: &Hash, mut body: Body) -> StorageResult<()> {
+        let mut bytes = Vec::new();
+        while let Some(piece) = body.next().await {
+            let piece = piece?;
+            // Checked as it streams, so a body too large to keep is never buffered.
+            if (bytes.len() + piece.len()) as u64 > self.capacity {
+                return Ok(());
+            }
+            bytes.extend_from_slice(&piece);
         }
+        let bytes = Bytes::from(bytes);
+        let size = bytes.len() as u64;
         let mut entries = self.entries.lock().unwrap();
         let (cache, used) = &mut *entries;
         // Content-addressed: a repeated put only counts as a use.
@@ -56,8 +63,13 @@ impl CacheStorage for L1 {
         Ok(self.entries.lock().unwrap().0.get(hash).cloned().map(body))
     }
 
-    async fn contains(&self, hash: &Hash) -> StorageResult<bool> {
-        Ok(self.entries.lock().unwrap().0.contains(hash))
+    async fn size(&self, hash: &Hash) -> StorageResult<Option<u64>> {
+        let entries = self.entries.lock().unwrap();
+        Ok(entries.0.peek(hash).map(|bytes| bytes.len() as u64))
+    }
+
+    fn largest(&self) -> u64 {
+        self.capacity
     }
 
     async fn delete(&self, hash: &Hash) -> StorageResult<()> {

@@ -190,8 +190,9 @@ Rules this implies:
 | [B-46](https://github.com/felixrydberg/bedrock/issues/94) | Optional unreplicated L1 and popularity-based retention | CDN | `cdn/artifact_storage`, `cdn/retention` | B-44 |
 | [B-47](https://github.com/felixrydberg/bedrock/issues/95) | Filesystem `CacheStorage` adapter | CDN | `cdn/artifact_storage` | B-36 |
 | [B-49](https://github.com/felixrydberg/bedrock/issues/96) | Large-object and range transfers | CDN | `cdn/artifact_transfer` | B-36 |
+| [B-49b](https://github.com/felixrydberg/bedrock/issues/200) | Streaming uploads for large artifacts in `Publisher` | CDN | `lib/cdn` | B-49 |
 | **L — Compute and deploy control plane (future)** |||||
-| [B-50](https://github.com/felixrydberg/bedrock/issues/97) | Deploy control plane: publish, activate, roll back, delete | Compute | not decided | B-24, B-33, B-45 |
+| [B-50](https://github.com/felixrydberg/bedrock/issues/97) | Deploy control plane: publish, activate, roll back, delete | Compute | `lib/deploy` | B-24, B-33, B-45 |
 | [B-51](https://github.com/felixrydberg/bedrock/issues/98) | Gateway: Worker and Pages request routing | Compute | `gateway` | B-35, B-50, B-57 |
 | [B-48](https://github.com/felixrydberg/bedrock/issues/99) | Compiled Worker artifact caching | Compute | not decided | B-51 |
 | [B-52](https://github.com/felixrydberg/bedrock/issues/100) | Deploy end-to-end acceptance | Compute | not decided | B-29, B-36, B-50, B-51 |
@@ -235,6 +236,12 @@ Rules this implies:
 | [S-19](https://github.com/felixrydberg/bedrock/issues/127) | Load- and flush-lag-based range splitting for `volume` ranges (later, gated on measurements; bytes balancing is in S-03) | Actors | `lib/placement`, `volume` | S-03, S-16 |
 | [S-20](https://github.com/felixrydberg/bedrock/issues/147) | `bedrock-compute` binary: `run`, internal listener and relay membership | Actors | `compute` | S-08 |
 | [S-20b](https://github.com/felixrydberg/bedrock/issues/148) | `Relay.Routes` for compute callers and sibling cells' `volume` tables | Actors | `lib/relays`, `compute`, `volume` | S-20, B-62 |
+| [S-21](https://github.com/felixrydberg/bedrock/issues/188) | `ASSETS` binding for Workers | Compute | `compute/sandbox`, `compute/runtime` | S-10 |
+| [S-22](https://github.com/felixrydberg/bedrock/issues/189) | Restart awake Durable Objects when a new deployment goes active (TLA+ first) | Compute | `compute/actors`, `compute/sandbox` | S-10, B-50 |
+| [S-23](https://github.com/felixrydberg/bedrock/issues/190) | Customer WebSocket handlers in Durable Objects | Compute | `compute/sandbox`, `gateway/actors` | S-10, S-15 |
+| [S-24](https://github.com/felixrydberg/bedrock/issues/191) | KV `env` binding to the S-18 `kv` actors | Compute | `compute/sandbox`, `compute/builtin` | S-10, S-18 |
+| [S-25](https://github.com/felixrydberg/bedrock/issues/192) | JS RPC on Durable Object stubs | Compute | `compute/sandbox` | S-10 |
+| [S-26](https://github.com/felixrydberg/bedrock/issues/193) | CPU and wall-time limits per bundle; self and mutual call waits | Compute | `compute/sandbox`, `compute/runtime` | S-10 |
 
 ### Parallel work inside the shared core
 
@@ -814,8 +821,11 @@ Created: [#96](https://github.com/felixrydberg/bedrock/issues/96) — Feature �
 KV, CDN and (later) Compute are backing services. Everything that knows about Workers, deployments, assets or revisions lives
 here (decision 17: "Pages" is API wording only), as a client of those services. Nothing in tracks A-K depends on this track. Worker execution runs in `bedrock-compute`
 through S-10's shared execution layer: a Worker request is a stateless sandbox invocation of a CDN artifact, not an
-actor. B-51 routes it to a compute host, and B-52/B-60 exercise it. The deploy control plane's crate is decided when
-the track starts.
+actor. B-51 routes it to a compute host, and B-52/B-60 exercise it. The deploy control plane is `lib/deploy` (B-50, decided
+2026-12-08): its records live in Quicksilver's own `deployments` namespace, and activation, rollback and delete are
+transactions that commit only at the namespace revision they read (`If-Match`). A record is pending, live or deleted
+(decided 2026-12-09); delete marks it deleted before releasing and never removes it, so a deleted ID is never deployed
+again (`docs/spec/deploy.tla`).
 
 ---
 
@@ -1311,137 +1321,3 @@ issue, its body is written from those sections in the usual template. All are cr
    page or chunk granularity, DC choice, a KV
    durability option, large KV values and heartbeat volume: see `statefull/v2.md` §12. An unavailable source is an
    error, never proof that a key is missing.
-
----
-
-## 5. GitHub issue compatibility audit — 2026-10-29
-
-Scope consolidation, 2026-10-30: descriptions for #8/#9/#10/#11/#14/#16/#25 now incorporate the approved persistence,
-single-session and recovery contracts. #9/#11 titles match that scope; issue states, labels and discussion remain.
-Drafts B-09b/B-32/B-33 assign reuse and removal ownership, and B-23 reuses the existing validation stack without reducing
-its gate. See [the scope follow-through](temporary-paths-audit.md#scope-follow-through--2026-10-30).
-
-The explicit user decision in B-11 and decision 11 above supersedes older linked comments requiring a separate raw
-S3 journal or asynchronous standalone commit materialization. The audit counts, preserved-body statements and table
-below describe the historical 2026-10-29 review; current descriptions contain the 2026-10-30 consolidation.
-
-Fetched all **26 issues (14 open, 12 closed)** and all issue comments with the GitHub CLI. Each open issue was also fetched
-with `gh issue view <number> --repo felixrydberg/bedrock --json number,title,state,body,comments,url`.
-The initial audit was read only. The user-authorized follow-up below records the amendments as GitHub comments;
-original issue descriptions, titles, labels and states are preserved.
-
-The initial result was **eight required narrow amendments and six compatible open issues**. The shared mechanisms remain
-useful; the old customer-KV origin requirements cannot be implemented unchanged or silently waived by a new adapter.
-The dated comments below now supersede those specific clauses for affected work. Read each original issue together with
-its amendment; unrelated shared-core work can continue. The table below incorporates the second materialized-state scope
-review; original issue descriptions and prior customer-KV amendment comments remain preserved.
-
-| Issue / plan ID | Result | Required clarification or retained scope |
-|---|---|---|
-| [#9 / B-09](https://github.com/felixrydberg/bedrock/issues/9) (closed) | Follow-up | Preserve S3-durable acknowledgement and completed issue state. B-11 adds generic materialization, separate positions, atomic retry/state records and committed-tail retry lookup; future Raft reuses its seam. |
-| [#10 / B-10](https://github.com/felixrydberg/bedrock/issues/10) (closed) | Follow-up | Preserve exact stream boundaries and completed issue state. B-11 adds consistent materialized-state bootstrap/resume when a cursor predates retained authoritative history, with view/tail GC protection. |
-| [#11 / B-11](https://github.com/felixrydberg/bedrock/issues/11) | Amend | Own generic SlateDB API materialization across datasets, atomic event/state/revision/retry records, direct remote-durable SlateDB commits, time-based retention and durable-database recovery. Future Raft keeps its own committed tail. Replace mandatory portable snapshots/segment compactor with optional separate export. Real engine precedes B-23; no B-39 dependency. |
-| [#13 / B-14](https://github.com/felixrydberg/bedrock/issues/13) | Compatible | Keep local `StorageEngine`/CDN health reporting and failure isolation. B-11 adds generic async namespace errors/health integration; B-39 later integrates KV readers without changing completed local-engine contracts. |
-| [#14 / B-17](https://github.com/felixrydberg/bedrock/issues/14) | Amend | Remove the clause that a cached KV namespace is followed by its origin cell and the requirement to deliver customer `kv` through relays. The KV process still connects for Quicksilver/Auth, so one connection per process and relay-based membership remain valid. |
-| [#15 / B-12](https://github.com/felixrydberg/bedrock/issues/15) | Compatible | Keep membership from existing subscriber streams and service-local views. No additional heartbeat or customer-KV subscription is needed. |
-| [#16 / B-18](https://github.com/felixrydberg/bedrock/issues/16) | Amend | Bounded replay remains for pushed datasets. Beyond retained authoritative history, bootstrap B-11 consistent materialized state then resume after its boundary; do not assume all old events remain. Customer KV has no relay replay queue. |
-| [#17 / B-18b](https://github.com/felixrydberg/bedrock/issues/17) | Compatible | Retain generic relay introspection, `committed_at` and low-cardinality metrics for streams that exist. Customer-KV storage lag is added by B-39/B-27. |
-| [#18 / B-15](https://github.com/felixrydberg/bedrock/issues/18) | Compatible | The pure HRW selector and failure-domain checks still serve replicated data and cache affinity. They do not require customer-KV persistent replicas. |
-| [#19 / B-16](https://github.com/felixrydberg/bedrock/issues/19) | Amend | Scope relay subscribe/unsubscribe handoff, owner-only serving and population readiness to replicated buckets. Customer-KV buckets are cache affinity only; any eligible reader can serve without loading a complete bucket. Keep the shared bucket count/table algorithms. |
-| [#20 / B-19](https://github.com/felixrydberg/bedrock/issues/20) | Amend | Replace mandatory regional-tier/origin-cell resolution and its acceptance test with eligible cache-reader routing plus S3/recent-state fallback. Do not treat cache readers as full namespace replicas. Retain shared locality/health/freshness discovery. |
-| [#21 / B-20](https://github.com/felixrydberg/bedrock/issues/21) | Amend | Remove the required first KV user that moves origins, unsubscribes and deletes an authoritative local range. Retain generic reconciliation, idempotent repair, pushed-data and CDN users. Customer-KV drain only releases local readers/caches. |
-| [#22 / B-21](https://github.com/felixrydberg/bedrock/issues/22) | Amend | Remove mandatory complete customer-KV bucket repopulation/redundancy and origin readiness. New cache targets fetch on demand. Retained-data rebuilding uses B-11 consistent materialized state plus committed tail, with integrity/revision validation before readiness. Keep CDN's existing requirements. |
-| [#23 / B-22](https://github.com/felixrydberg/bedrock/issues/23) | Amend | Replace customer-KV origins with namespace reader/S3 fallback and publication-lag handling. B-11 durable-database recovery and consistent state bootstrap replace mandatory portable-snapshot recovery; B-39 integrates KV readers. Keep generic source-chain and local `StorageEngine` contracts. |
-| [#24 / B-22b](https://github.com/felixrydberg/bedrock/issues/24) | Amend | Protect cache-reader opens, S3 fetches and recent-state reads instead of an origin cell. Preserve bounded queues, per-cell fairness and coalescing; specify its scope per coalescer rather than promising global cross-node deduplication. |
-| [#25 / B-23](https://github.com/felixrydberg/bedrock/issues/25) | Amend | Replace origin moves/`CompleteOrigin` with coherent-view rules. Gate the real B-11 engine, atomic state/revision/retry expiry, committed-tail recovery, safe time-based GC and fencing before product tracks; no B-39 dependency. Later B-39 reader/cache integration reruns applicable layers and nightly history. Preserve retained ownership/redundancy, TLC, DST, mutation/crash checks and #26's local-simulation decision. |
-
-Closed issues [#1–#10 / B-01–B-10](https://github.com/felixrydberg/bedrock/issues?q=is%3Aissue+is%3Aclosed),
-[#12 / B-13](https://github.com/felixrydberg/bedrock/issues/12) and
-[#26 / B-23a](https://github.com/felixrydberg/bedrock/issues/26) were reviewed as prerequisites, not rewritten as new scope.
-In particular, B-11 now owns follow-up to #4/B-04 (generic async materialization contract), #6/B-06 (API per-namespace handles),
-#7/B-07 (engine range/conditional I/O) and #9/B-09 (direct atomic namespace persistence and durable retry lookup).
-B-39 later integrates customer-KV read-only handles/cache policy on those contracts. Closed #9/B-09 and #10/B-10 receive
-narrow follow-up comments without reopening or rewriting their original descriptions; seven materialized-state amendments
-are posted for #9/#10/#11/#16/#22/#23/#25 and linked below. They supersede only changed clauses and preserve the prior customer-KV amendments.
-The #26 simulation seam and runtime rules remain mandatory; upstream SlateDB tests are not a substitute for them.
-Its final discussion comment supersedes the earlier CI simulation requirement. The existing #3/B-03 stream-liveness
-question (simulated HTTP/2 keepalive versus progress/idle handling) remains for #14/B-17 and #15/B-12; removing customer-KV
-subscriptions does not solve or authorize a separate heartbeat protocol for the remaining pushed datasets.
-
-### Amendments recorded in comments — 2026-10-29
-
-Posted through `gh issue comment --body-file` and read back to verify the exact text, one amendment per issue, and unchanged
-original descriptions/titles/states. No implementation or hardening gate is claimed complete by these comments.
-
-| Issue / plan ID | Amendment comment |
-|---|---|
-| #14 / B-17 | [Relay delivery scope](https://github.com/felixrydberg/bedrock/issues/14#issuecomment-6494996597) |
-| #19 / B-16 | [Replicated ownership versus cache affinity](https://github.com/felixrydberg/bedrock/issues/19#issuecomment-6494997449) |
-| #20 / B-19 | [Reader discovery and freshness](https://github.com/felixrydberg/bedrock/issues/20#issuecomment-6494998291) |
-| #21 / B-20 | [Reconciliation and cache drains](https://github.com/felixrydberg/bedrock/issues/21#issuecomment-6494999081) |
-| #22 / B-21 | [Retained-data repair and demand-driven KV fills](https://github.com/felixrydberg/bedrock/issues/22#issuecomment-6495003564) |
-| #23 / B-22 | [S3 reader fallback and revision guarantees](https://github.com/felixrydberg/bedrock/issues/23#issuecomment-6495004223) |
-| #24 / B-22b | [Coalescing and shared read-capacity protection](https://github.com/felixrydberg/bedrock/issues/24#issuecomment-6495004948) |
-| #25 / B-23 | [Protocol invariants and staged hardening gates](https://github.com/felixrydberg/bedrock/issues/25#issuecomment-6495005633) |
-
-### Materialized-state amendments recorded in comments — 2026-10-29
-
-The authorized follow-up adds these comments while preserving the original issue descriptions, states and earlier
-customer-KV amendments. This records the changed scope and acceptance checks; it does not claim implementation or gate completion.
-
-| Issue / plan ID | Amendment comment |
-|---|---|
-| #9 / B-09 (closed) | [Generic writer materialization and committed-tail retries](https://github.com/felixrydberg/bedrock/issues/9#issuecomment-6507616173) |
-| #10 / B-10 (closed) | [Retained-history bootstrap and stream boundary](https://github.com/felixrydberg/bedrock/issues/10#issuecomment-6507616930) |
-| #11 / B-11 | [Generic materialized store, retention and recovery](https://github.com/felixrydberg/bedrock/issues/11#issuecomment-6507617950) |
-| #16 / B-18 | [Relay fallback beyond retained history](https://github.com/felixrydberg/bedrock/issues/16#issuecomment-6507618650) |
-| #22 / B-21 | [Verified materialized-state recovery sources](https://github.com/felixrydberg/bedrock/issues/22#issuecomment-6507619378) |
-| #23 / B-22 | [Materialized recovery and reader integration](https://github.com/felixrydberg/bedrock/issues/23#issuecomment-6507620366) |
-| #25 / B-23 | [Real B-11 engine before the initial hardening gate](https://github.com/felixrydberg/bedrock/issues/25#issuecomment-6507621085) |
-
-### Binary-split amendments recorded in comments — 2026-10-31
-
-§4 decision 12 (separate `bedrock-quicksilver` and `bedrock-kv`, no virtual buckets for customer KV) was posted to the
-affected open issues only; closed issues (#1/#2 four-binary wording, #15 membership services) keep their history. Each
-comment was read back and matched the posted text. Original descriptions and earlier amendments are preserved.
-#13, #17, #24 and #41 are unaffected: they name no binary split or customer-KV bucket behavior that changes.
-
-| Issue / plan ID | Amendment comment |
-|---|---|
-| #18 / B-15 | [Customer-KV routing hashes `(namespace, key)` directly](https://github.com/felixrydberg/bedrock/issues/18#issuecomment-6545940022) |
-| #19 / B-16 | [Buckets serve Quicksilver/Auth and CDN only](https://github.com/felixrydberg/bedrock/issues/19#issuecomment-6545940212) |
-| #20 / B-19 | [Directory per bucketed service](https://github.com/felixrydberg/bedrock/issues/20#issuecomment-6545940438) |
-| #21 / B-20 | [Reconciliation users per binary](https://github.com/felixrydberg/bedrock/issues/21#issuecomment-6545940614) |
-| #22 / B-21 | [Reassignment for Quicksilver/Auth and CDN buckets](https://github.com/felixrydberg/bedrock/issues/22#issuecomment-6545940809) |
-| #23 / B-22 | [Preferred reader without buckets](https://github.com/felixrydberg/bedrock/issues/23#issuecomment-6545941037) |
-| #25 / B-23 | [Five binaries in the hardening gate](https://github.com/felixrydberg/bedrock/issues/25#issuecomment-6545941217) |
-
-### L2 placement amendments recorded in comments — 2026-10-31
-
-§4 decision 13 (relay-assigned hash-space ranges, placement directory in the membership namespace, relay-driven handoffs)
-was posted to the affected open issues; closed issues keep their history. Each comment was read back and matched the posted
-text. Original descriptions and earlier amendments are preserved. #44 is unaffected. The comments name
-`bedrock-quicksilver` and decision 12; read them as the Quicksilver/Auth side of the binary split.
-
-| Issue / plan ID | Amendment comment |
-|---|---|
-| #13 / B-14 | [Storage health reaches relay assignment](https://github.com/felixrydberg/bedrock/issues/13#issuecomment-6546264337) |
-| #17 / B-18b | [Placement and handoff introspection](https://github.com/felixrydberg/bedrock/issues/17#issuecomment-6546264612) |
-| #18 / B-15 | [Relay range assignment](https://github.com/felixrydberg/bedrock/issues/18#issuecomment-6546264830) |
-| #19 / B-16 | [Hash ranges and the placement directory](https://github.com/felixrydberg/bedrock/issues/19#issuecomment-6546265100) |
-| #20 / B-19 | [Sources from the placement directory](https://github.com/felixrydberg/bedrock/issues/20#issuecomment-6546265354) |
-| #21 / B-20 | [Handoff reconciliation in the relays](https://github.com/felixrydberg/bedrock/issues/21#issuecomment-6546265598) |
-| #22 / B-21 | [Relay-driven range handoff](https://github.com/felixrydberg/bedrock/issues/22#issuecomment-6546265819) |
-| #23 / B-22 | [Range-level rebuilds](https://github.com/felixrydberg/bedrock/issues/23#issuecomment-6546266055) |
-| #24 / B-22b | [Bounded range moves](https://github.com/felixrydberg/bedrock/issues/24#issuecomment-6546266248) |
-| #25 / B-23 | [Placement and handoff invariants](https://github.com/felixrydberg/bedrock/issues/25#issuecomment-6546266463) |
-| #41 / B-12b | [Hash-range interest selectors](https://github.com/felixrydberg/bedrock/issues/41#issuecomment-6546266677) |
-
-### CDN placement amendment recorded in comments — 2026-11-02
-
-§4 decision 14 (path rows and ref keys instead of manifests; the CDN follows pushed `cdn` ranges) was posted to the one
-affected open issue and read back. B-32 to B-36, B-44 to B-46, B-50, B-51 and the new B-09c are still drafts and were edited here.
-
-| Issue / plan ID | Amendment comment |
-|---|---|
-| #22 / B-21 | [CDN follows pushed `cdn` ranges](https://github.com/felixrydberg/bedrock/issues/22#issuecomment-6588674643) |

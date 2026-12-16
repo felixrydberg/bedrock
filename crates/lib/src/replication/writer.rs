@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{mpsc, oneshot};
 
 use super::log::{MemoryLog, Watched};
-use super::materialized::{Materialized, Reader, represented};
+use super::materialized::{Materialized, represented, state};
 use super::quorum::{self, Command};
 use super::raft::{Input, Machine, Store};
 use super::{Operation, pb};
@@ -36,10 +36,12 @@ use types::{unavailable, validate};
 
 pub use super::quorum::{MemberCommand, MemberError};
 pub use leadership::RaftService;
+#[cfg(test)]
+pub use types::Positions;
 pub(crate) use types::encoded_change_len;
 pub use types::{
-    Ack, CommitError, Group, MAX_BULK_BYTES, NamespacePosition, Persistence, PersistenceMetrics,
-    Positions, RecoveryLease, Settings, Write,
+    Ack, CommitError, Group, MAX_BULK_BYTES, Persistence, PersistenceMetrics, RecoveryLease,
+    Settings, Write,
 };
 
 pub struct Writer {
@@ -249,6 +251,7 @@ impl Writer {
         quorum::grouped(&self.store.0.read().unwrap())
     }
 
+    #[cfg(test)]
     pub fn positions(&self) -> Positions {
         let saved = self.store.0.read().unwrap();
         let (committed, truncated) = (saved.hard.commit, saved.disk.truncated().0);
@@ -262,33 +265,6 @@ impl Writer {
             truncated,
             tail: leader.map_or(0, |l| l.tail_entries.load(Ordering::SeqCst)),
         }
-    }
-
-    /// Every namespace with a retained tail, for introspection.
-    pub fn tails(&self) -> Vec<NamespacePosition> {
-        let Some(leader) = self.current() else {
-            return Vec::new();
-        };
-        let namespaces: Vec<_> = leader
-            .namespaces
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect();
-        namespaces
-            .into_iter()
-            .filter_map(|ns| {
-                let state = ns.state.lock().unwrap();
-                (!state.tail.is_empty()).then(|| NamespacePosition {
-                    dataset: ns.dataset.clone(),
-                    namespace: ns.name.clone(),
-                    head: state.head,
-                    durable: state.durable,
-                    tail: state.tail.len(),
-                })
-            })
-            .collect()
     }
 
     /// Returns a freshness head only while this leader still owns the namespace in storage (#140 / B-57b). Ownership is
@@ -312,15 +288,12 @@ impl Writer {
         }
         let open = ns.source.try_lock().ok()?.clone();
         let Some(source) = open else {
-            if let Some(reader) =
-                Reader::open(self.persistence.factory.as_ref(), dataset, namespace)
-                    .await
-                    .ok()?
+            if let Some(stored) = state(self.persistence.factory.as_ref(), dataset, namespace)
+                .await
+                .ok()?
             {
-                let position = reader.position().await;
-                let _ = reader.close().await;
                 let mut state = ns.state.lock().unwrap();
-                if position.ok()?.sequence > state.head {
+                if stored.sequence > state.head {
                     state.fenced = true;
                     return None;
                 }
@@ -448,7 +421,7 @@ use crate::storage::namespace::NamespaceFactory;
 #[cfg(test)]
 use namespace::Namespace;
 #[cfg(test)]
-use types::{PersistenceLabel, RECOVERY_LEASE, fenced};
+use types::{RECOVERY_LEASE, fenced};
 
 #[cfg(test)]
 #[path = "../../tests/unit/replication/materialized_writer.rs"]

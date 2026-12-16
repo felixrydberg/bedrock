@@ -69,7 +69,7 @@ Reuse the shared L2 range placement (`kv.md` §9–10, `feature-drafts.md` §4 d
   and its next read comes from S3 (#91 / B-43, [membership.md](../spec/membership.md)).
 - An optional L1 (`l1_mb`, off by default) keeps artifact bytes by sha256 in memory, least recently used evicted first,
   apart from L2: retrieval reads it first and fills it, nothing else sees it, and its evictions never touch L2
-  (#94 / B-46). Path rows are cached by the Gateway (B-51), not here.
+  (#94 / B-46). Artifacts over the 8 MiB transfer budget (#96 / B-49) are read in chunks and never enter it. Path rows are cached by the Gateway (B-51), not here.
 
 ### Declarative Retention
 
@@ -87,8 +87,10 @@ Reuse KV's replication and sequencing system (§8).
 - Reconcile desired replica counts against local inventories.
 - Recover rows and ref keys through range bootstrap; there is no derived state.
 - Garbage-collect S3 from one designated cell (#92 / B-44, `docs/spec/cdn_gc.tla`). The bucket is versioned and every
-  upload makes a version. When an artifact's last ref key leaves, the first ready owner of its range records the version
-  current then, and after the grace deletes that version alone, while its copy is proven fresh and names no ref key.
+  upload makes a version, of the artifact and of its chunk manifest. When an artifact's last ref key leaves, the first
+  ready owner of its range records the version of each current then, and after the grace deletes those versions alone,
+  while its copy is proven fresh and names no ref key. The two objects are collected independently, so one left without
+  the other still goes.
   Uploads nothing retained are swept after a much longer orphan grace. The collector keeps the artifacts it saw retained
   and its pending releases in a local store, so a restart, or a release while it was down, still collects within the
   grace of its restart.
@@ -146,7 +148,18 @@ then reads the path row and the artifact from the CDN.
 - Prewarming and artifact-set readiness.
 - Popularity-based retention.
 - Compiled Worker artifact caching moves to Compute; it uses the CDN as ordinary artifacts.
-- Large-object and range transfer optimization.
+- Large-object and range transfers (#96 / B-49). Every artifact is stored with a chunk manifest,
+  `artifacts/{sha256}.chunks`, holding one SHA-256 per 1 MiB chunk. A transfer holds at most an 8 MiB budget of one
+  artifact. A larger artifact is never read whole. It is fetched, cached, served and prewarmed chunk by chunk, and each
+  chunk is checked against the manifest. A fill also checks the whole SHA-256 before the artifact is listed. Retrieval
+  and peer fetches take an offset and a length. A range of an artifact the node does not hold reads only the chunks it
+  covers, from holders' verified copies or S3. Only the filesystem cache holds large artifacts; Foyer keeps those within
+  the budget. The filesystem cache builds each large artifact's manifest from the bytes it verifies, so a holder serves
+  ranges without S3. When S3 cannot be read, a node asks the artifact's holders for the manifest (`Manifest` RPC), so
+  ranges and repairs go on without S3. A fill still checks the whole SHA-256; a range is then checked only against that
+  holder's manifest, which is never remembered. Artifacts stored before manifests are read whole, so over the budget
+  they cannot be read. Streaming uploads are
+  #200 / B-49b.
 - Additional storage adapters.
 
 ---

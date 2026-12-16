@@ -363,7 +363,7 @@ fn writer(state: State) -> Writer {
             version: 0,
             deleting: false,
             state: Mutex::new(state),
-            changed: Notify::new(),
+            changed: Arc::new(Notify::new()),
         }),
         tasks: Vec::new(),
     }

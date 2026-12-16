@@ -16,6 +16,10 @@
 //!
 //! - **Availability.** [`Transfer::held`] asks a holder for its verified local copy only, never S3 (#82 / B-34): a
 //!   holder that answers `None` lacks the bytes, and its caller reports that to `Sources::missing`.
+//! - **Large objects and ranges** (#96 / B-49). An artifact over [`BUDGET`] is never moved whole: whole fetches refuse
+//!   it (`FAILED_PRECONDITION` between peers), and it moves as a stream of [`CHUNK`]s, each checked against the
+//!   artifact's [`Manifest`] before it is passed on, read from the cache, holders' verified copies, then S3 in
+//!   budget-sized ranged reads. A range of any artifact the node does not hold reads only the chunks it covers.
 //!
 //! Which peers to name (`retention::sources`, B-34), what to prewarm and what to retain (B-32) are the caller's.
 //!
@@ -26,9 +30,11 @@
 use std::collections::BTreeSet;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bedrock_lib::admin::Admin;
+use bedrock_lib::cdn::{BUDGET, CHUNK, Manifest, deadline, span};
 use bedrock_lib::datasets::capabilities::{CDN, COMPUTE, GATEWAY};
 use bedrock_lib::health::fallback::{self, Found, Read, ReadKey, SourceChain, Tier};
 use bedrock_lib::health::protection::{self, Coalescer, Limiter, S3_FETCHES};
@@ -43,10 +49,13 @@ use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
-use tokio_stream::Stream;
-use tonic::{Code, Request, Response, Status};
+use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{Stream, StreamExt};
+use tonic::{Code, Request, Response, Status, Streaming};
 
-use crate::artifact_storage::{Artifacts, CacheStorage, Hash, collect};
+use crate::artifact_storage::{self, Artifacts, Body, CacheStorage, Hash, collect};
 use crate::retention::{Placement, Usage};
 
 pub use bedrock_lib::cdn::{DEADLINE, pb};
@@ -57,8 +66,10 @@ pub use pb::retrieval_server::RetrievalServer;
 
 /// Bounds each peer call and each chunk read. A peer's first answer may wait on its own S3 fetch.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
-/// Well under gRPC's 4 MiB message limit.
-const CHUNK: usize = 256 << 10;
+/// Message size of a whole artifact's stream; well under gRPC's 4 MiB message limit, as [`CHUNK`] is.
+const MESSAGE: usize = 256 << 10;
+/// Chunks of one ranged S3 read: [`BUDGET`] bytes.
+const WINDOW: u64 = BUDGET / CHUNK;
 /// The limiter lane of a peer's request when TLS does not name its cell.
 const PEER_LANE: &str = "peer";
 
@@ -113,7 +124,7 @@ pub struct Transfer {
     /// Fetches from the cache, then S3: every peer request, local requests naming no peers, and the last stage of
     /// those that do.
     from_s3: Coalescer<Hash, Landed>,
-    s3: Limiter,
+    s3: Arc<Limiter>,
     /// When this node last used each artifact (#92 / B-44).
     pub usage: Usage,
 }
@@ -131,7 +142,7 @@ impl Transfer {
             metrics: metrics.clone(),
             from_peers: Coalescer::new("artifact_peers", protection),
             from_s3: Coalescer::new("artifact", protection),
-            s3: Limiter::new("artifact_s3", S3_FETCHES, protection),
+            s3: Arc::new(Limiter::new("artifact_s3", S3_FETCHES, protection)),
             usage: Usage::default(),
         }
     }
@@ -202,6 +213,46 @@ impl Transfer {
         coalesced(&self.from_s3, *hash, lane, fetch).await
     }
 
+    /// Fills the cache with an artifact over the budget (#96 / B-49), chunk by chunk from `holders`' verified copies,
+    /// then S3, within the [`deadline`] for its size. Nothing is cached unless its whole SHA-256 matches, and nothing
+    /// is fetched for a cache that cannot hold it. `Ok(None)` when S3 proved it absent and no holder failed.
+    pub async fn fill_chunked(
+        &self,
+        lane: &str,
+        manifest: Arc<Manifest>,
+        holders: &[Member],
+    ) -> StorageResult<Option<()>> {
+        let (hash, size) = (manifest.sha256, manifest.size);
+        self.artifacts.fillable(&hash, size)?;
+        let sources = holders.iter().map(|h| Source::Holder(Box::new(h.clone())));
+        let sources = sources.chain([Source::S3]).collect();
+        let all = 0..manifest.chunks.len() as u64;
+        let (body, outcome) = self
+            .feed()
+            .chunks(lane.into(), manifest, all, sources, false);
+        let fill = self.artifacts.fill_stream(&hash, body);
+        match tokio::time::timeout(deadline(size), fill).await {
+            Ok(Ok(())) => Ok(Some(())),
+            Ok(Err(_)) if outcome.absent() && !outcome.holder_failed.load(Ordering::Relaxed) => {
+                Ok(None)
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(unavailable(format!(
+                "filling {hash} took over {:?}",
+                deadline(size)
+            ))),
+        }
+    }
+
+    fn feed(&self) -> Feed {
+        Feed {
+            artifacts: self.artifacts.clone(),
+            peers: self.peers.clone(),
+            metrics: self.metrics.clone(),
+            s3: self.s3.clone(),
+        }
+    }
+
     /// `peer`'s verified copy of the artifact, or `None` when it holds none; it never reads S3 for this. Nothing is
     /// cached here. `read` marks a caller's read, which keeps the artifact in use on `peer` (#92 / B-44).
     pub async fn held(
@@ -221,7 +272,7 @@ impl Transfer {
     ) -> Result<Vec<Option<Duration>>, Status> {
         let channel = self
             .peers
-            .pinned(&peer.address, Class::Control, identity(peer))
+            .pinned(&peer.address, Class::Control, Identity::from_member(peer))
             .map_err(|e| Status::unavailable(e.to_string()))?;
         let request = pb::Hashes {
             hashes: hashes
@@ -250,7 +301,7 @@ impl Transfer {
     pub async fn held_of(&self, peer: &Member, hashes: &[Hash]) -> Result<BTreeSet<Hash>, Status> {
         let channel = self
             .peers
-            .pinned(&peer.address, Class::Control, identity(peer))
+            .pinned(&peer.address, Class::Control, Identity::from_member(peer))
             .map_err(|e| Status::unavailable(e.to_string()))?;
         let request = pb::Hashes {
             hashes: hashes
@@ -266,7 +317,63 @@ impl Transfer {
         hashes_of(&reply.into_inner())
     }
 
-    /// The artifact streamed from `peer` and verified, or `None` when the peer could not find it.
+    /// The artifact's manifest (#96 / B-49) from this node or S3, or when S3 fails, from the first of `holders` that has
+    /// one: the S3 error stands if none has. A holder's manifest is checked only for naming the artifact, so it is not
+    /// remembered: a fill still checks the whole SHA-256, but a range read with it trusts that holder.
+    pub async fn manifest(
+        &self,
+        hash: &Hash,
+        holders: &[Member],
+    ) -> StorageResult<Option<Arc<Manifest>>> {
+        let error = match self.artifacts.manifest(hash, false).await {
+            Err(error) => error,
+            got => return got,
+        };
+        for holder in holders {
+            match self.manifest_of(holder, hash).await {
+                Ok(Some(manifest)) => return Ok(Some(Arc::new(manifest))),
+                Ok(None) => {}
+                Err(status) => {
+                    tracing::warn!(%hash, holder = %holder.node_id, %status, "manifest unavailable")
+                }
+            }
+        }
+        Err(error)
+    }
+
+    /// `peer`'s manifest of the artifact, or `None` when it has none or predates the call.
+    async fn manifest_of(&self, peer: &Member, hash: &Hash) -> Result<Option<Manifest>, Status> {
+        let channel = self
+            .peers
+            .pinned(&peer.address, Class::Control, Identity::from_member(peer))
+            .map_err(|e| Status::unavailable(e.to_string()))?;
+        let request = pb::ManifestRequest {
+            hash: Bytes::copy_from_slice(&hash.0),
+        };
+        let mut client = ArtifactTransferClient::new(channel);
+        let call = client.manifest(request);
+        match self
+            .peers
+            .call(&peer.address, Class::Control, TIMEOUT, call)
+            .await
+        {
+            Ok(reply) => Manifest::decode(hash, &reply.into_inner().manifest)
+                .map(Some)
+                .map_err(|e| Status::data_loss(e.to_string())),
+            Err(status)
+                if matches!(
+                    status.code(),
+                    tonic::Code::NotFound | tonic::Code::Unimplemented
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(status) => Err(status),
+        }
+    }
+
+    /// The artifact streamed from `peer` and verified, or `None` when the peer could not find it. An artifact over the
+    /// budget is `FAILED_PRECONDITION`, from the peer or once more than the budget arrived.
     async fn fetch_peer(
         &self,
         peer: &Member,
@@ -274,24 +381,10 @@ impl Transfer {
         held_only: bool,
         read: bool,
     ) -> Result<Option<Bytes>, Status> {
-        let channel = self
-            .peers
-            .pinned(&peer.address, Class::Bulk, identity(peer))
-            .map_err(|e| Status::unavailable(e.to_string()))?;
+        let Some(mut stream) = open(&self.peers, peer, hash, 0..0, held_only, read).await? else {
+            return Ok(None);
+        };
         let peer = peer.address.as_str();
-        let request = pb::FetchRequest {
-            hash: Bytes::copy_from_slice(&hash.0),
-            held_only,
-            read,
-        };
-        let mut client = ArtifactTransferClient::new(channel);
-        let call = client.fetch(request);
-        let mut stream = match self.peers.call(peer, Class::Bulk, TIMEOUT, call).await {
-            Ok(response) => response.into_inner(),
-            Err(status) if status.code() == Code::NotFound => return Ok(None),
-            Err(status) => return Err(status),
-        };
-        // ponytail: whole artifacts are buffered, as in `artifact_storage::collect`.
         let read = async {
             let mut body = BytesMut::new();
             while let Some(chunk) = self
@@ -300,6 +393,11 @@ impl Transfer {
                 .await?
             {
                 body.extend_from_slice(&chunk.data);
+                if body.len() as u64 > BUDGET {
+                    return Err(Status::failed_precondition(format!(
+                        "artifact {hash} is over the budget"
+                    )));
+                }
             }
             Ok::<_, Status>(body.freeze())
         };
@@ -317,14 +415,295 @@ impl Transfer {
     }
 }
 
-/// Under mutual TLS an unpinned channel accepts only relays and the API: a peer must be the member it names.
-fn identity(peer: &Member) -> Identity {
-    Identity {
-        service: peer.service.clone(),
-        cell: peer.cell.clone(),
-        node_id: peer.node_id.clone(),
-        host: bedrock_lib::transport::host_of(&peer.address).into(),
+/// `range` of the artifact from `peer` (both ends `0` for the whole), or `None` when it has none.
+async fn open(
+    peers: &Peers,
+    peer: &Member,
+    hash: &Hash,
+    range: std::ops::Range<u64>,
+    held_only: bool,
+    read: bool,
+) -> Result<Option<Streaming<pb::Chunk>>, Status> {
+    let channel = peers
+        .pinned(&peer.address, Class::Bulk, Identity::from_member(peer))
+        .map_err(|e| Status::unavailable(e.to_string()))?;
+    let request = pb::FetchRequest {
+        hash: Bytes::copy_from_slice(&hash.0),
+        held_only,
+        offset: range.start,
+        length: range.end - range.start,
+        read,
+    };
+    let mut client = ArtifactTransferClient::new(channel);
+    let call = client.fetch(request);
+    match peers.call(&peer.address, Class::Bulk, TIMEOUT, call).await {
+        Ok(response) => Ok(Some(response.into_inner())),
+        Err(status) if status.code() == Code::NotFound => Ok(None),
+        Err(status) => Err(status),
     }
+}
+
+/// Where a chunk stream reads from.
+enum Source {
+    Cache,
+    /// A holder's verified copy, never its S3 reads.
+    Holder(Box<Member>),
+    S3,
+}
+
+/// What a chunk stream found, read once it ends.
+#[derive(Default)]
+struct Outcome {
+    /// S3 had no artifact before any chunk was sent, though the manifest named it.
+    absent: AtomicBool,
+    /// A holder failed rather than lacked a copy, so it may hold the only one.
+    holder_failed: AtomicBool,
+}
+
+impl Outcome {
+    fn absent(&self) -> bool {
+        self.absent.load(Ordering::Relaxed)
+    }
+}
+
+/// What a chunk stream needs, apart from the [`Transfer`] that started it.
+struct Feed {
+    artifacts: Arc<Artifacts>,
+    peers: Arc<Peers>,
+    metrics: Metrics,
+    s3: Arc<Limiter>,
+}
+
+/// Pieces of a range as they arrive.
+enum Pieces<'a> {
+    Body(Body),
+    Peer(&'a Peers, &'a str, Box<Streaming<pb::Chunk>>),
+}
+
+impl Pieces<'_> {
+    async fn next(&mut self) -> Result<Option<Bytes>, String> {
+        match self {
+            Pieces::Body(body) => body.next().await.transpose().map_err(|e| e.to_string()),
+            Pieces::Peer(peers, peer, stream) => peers
+                .call(peer, Class::Bulk, TIMEOUT, stream.message())
+                .await
+                .map(|chunk| chunk.map(|c| c.data))
+                .map_err(|status| status.to_string()),
+        }
+    }
+}
+
+impl Feed {
+    /// Chunks `chunks` of the artifact `manifest` describes, in order, each checked against it (#96 / B-49): from the
+    /// first of `sources` that has them, the next one taking over from the chunk where one fails. Read as the stream
+    /// is polled, a chunk ahead, so it holds a few chunks however long it is. It ends in an error unless every chunk
+    /// came. A source that sends nothing for [`TIMEOUT`] is dropped, and a dropped stream stops reading at once.
+    fn chunks(
+        self,
+        lane: String,
+        manifest: Arc<Manifest>,
+        chunks: std::ops::Range<u64>,
+        sources: Vec<Source>,
+        read: bool,
+    ) -> (Body, Arc<Outcome>) {
+        let (tx, rx) = mpsc::channel(1);
+        let outcome = Arc::new(Outcome::default());
+        let seen = outcome.clone();
+        tokio::spawn(async move {
+            let feed = self.run(lane, manifest, chunks, sources, read, &tx, &seen);
+            // Wherever the feed waits, a dropped reader ends it, releasing any S3 permit.
+            tokio::select! {
+                biased;
+                _ = tx.closed() => {}
+                _ = feed => {}
+            }
+        });
+        (Box::pin(ReceiverStream::new(rx)), outcome)
+    }
+
+    /// The body of [`Feed::chunks`].
+    #[allow(clippy::too_many_arguments)]
+    async fn run(
+        &self,
+        lane: String,
+        manifest: Arc<Manifest>,
+        chunks: std::ops::Range<u64>,
+        sources: Vec<Source>,
+        read: bool,
+        tx: &mpsc::Sender<StorageResult<Bytes>>,
+        seen: &Outcome,
+    ) {
+        let hash = manifest.sha256;
+        let mut next = chunks.start;
+        let mut last = String::from("no source");
+        for source in sources {
+            if next == chunks.end || tx.is_closed() {
+                break;
+            }
+            let bytes = |from: u64, to: u64| manifest.chunk(from).start..manifest.chunk(to - 1).end;
+            let relayed = match &source {
+                Source::Cache => {
+                    while next < chunks.end {
+                        let Some(chunk) = self.artifacts.cached_chunk(&manifest, next).await else {
+                            break;
+                        };
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            return;
+                        }
+                        next += 1;
+                    }
+                    Ok(())
+                }
+                Source::Holder(holder) => {
+                    match open(
+                        &self.peers,
+                        holder,
+                        &hash,
+                        bytes(next, chunks.end),
+                        true,
+                        read,
+                    )
+                    .await
+                    {
+                        Ok(Some(stream)) => {
+                            let pieces =
+                                Pieces::Peer(&self.peers, &holder.address, Box::new(stream));
+                            let relayed = self
+                                .relay(pieces, &manifest, &mut next, chunks.end, tx, "from_peer")
+                                .await;
+                            seen.holder_failed
+                                .fetch_or(relayed.is_err(), Ordering::Relaxed);
+                            relayed
+                        }
+                        Ok(None) => Err(format!("{} holds no copy", holder.node_id)),
+                        Err(status) => {
+                            seen.holder_failed.store(true, Ordering::Relaxed);
+                            Err(format!("{}: {status}", holder.node_id))
+                        }
+                    }
+                }
+                // One permit for the whole stage, so a long artifact queues once.
+                // ponytail: unlike whole reads, concurrent feeds of one artifact read S3 apart, costing one read per
+                // reader of a cold large artifact until its holders have it; coalesce windows if S3 cost shows.
+                Source::S3 => match self.s3.acquire(&lane).await {
+                    Err(error) => {
+                        let _ = tx.send(Err(error)).await;
+                        return;
+                    }
+                    Ok(_permit) => {
+                        let mut relayed = Ok(());
+                        while next < chunks.end && relayed.is_ok() && !tx.is_closed() {
+                            let end = chunks.end.min(next + WINDOW);
+                            relayed =
+                                match self.artifacts.origin_range(&hash, bytes(next, end)).await {
+                                    Ok(Some(body)) => {
+                                        self.relay(
+                                            Pieces::Body(body),
+                                            &manifest,
+                                            &mut next,
+                                            end,
+                                            tx,
+                                            "from_s3",
+                                        )
+                                        .await
+                                    }
+                                    Ok(None) => {
+                                        seen.absent.store(next == chunks.start, Ordering::Relaxed);
+                                        Err("not in S3".into())
+                                    }
+                                    Err(error) => Err(error.to_string()),
+                                };
+                        }
+                        relayed
+                    }
+                },
+            };
+            if let Err(detail) = relayed {
+                tracing::warn!(%hash, chunk = next, %detail, "artifact chunk source failed");
+                last = detail;
+            }
+        }
+        if next < chunks.end {
+            let detail = format!("chunk {next} of {hash} unavailable: {last}");
+            let _ = tx.send(Err(unavailable(detail))).await;
+        }
+    }
+
+    /// Passes on chunks `*next..end` cut from `pieces`, each checked; stops at the first failure.
+    async fn relay(
+        &self,
+        mut pieces: Pieces<'_>,
+        manifest: &Manifest,
+        next: &mut u64,
+        end: u64,
+        tx: &mpsc::Sender<StorageResult<Bytes>>,
+        flow: &'static str,
+    ) -> Result<(), String> {
+        let mut buffer = BytesMut::new();
+        while *next < end {
+            let want = (manifest.chunk(*next).end - manifest.chunk(*next).start) as usize;
+            let fill = async {
+                while buffer.len() < want {
+                    match pieces.next().await? {
+                        Some(piece) => buffer.extend_from_slice(&piece),
+                        None => return Err("the source ended early".to_string()),
+                    }
+                }
+                Ok(())
+            };
+            tokio::time::timeout(TIMEOUT, fill)
+                .await
+                .map_err(|_| format!("no chunk within {TIMEOUT:?}"))??;
+            let chunk = buffer.split_to(want).freeze();
+            if !manifest.verify(*next, &chunk) {
+                return Err(format!("chunk {next} failed SHA-256 verification"));
+            }
+            self.metrics.moved(flow, &chunk);
+            if tx.send(Ok(chunk)).await.is_err() {
+                return Ok(());
+            }
+            *next += 1;
+        }
+        Ok(())
+    }
+}
+
+/// `span` of an artifact from a stream of its chunks starting at byte `base`, as messages counted toward `flow`. It ends
+/// `NOT_FOUND` if S3 proved the artifact absent before any chunk came. With `whole`, the artifact's SHA-256 when `span` is
+/// all of it, the bytes are hashed as they pass and a mismatch is `DATA_LOSS` in place of the last chunk: the manifest
+/// may be a holder's, which only that holder vouches for.
+fn cut(
+    (body, outcome): (Body, Arc<Outcome>),
+    base: u64,
+    span: std::ops::Range<u64>,
+    whole: Option<Hash>,
+    metrics: &Metrics,
+    flow: &'static str,
+) -> Chunks {
+    let metrics = metrics.clone();
+    let mut at = base;
+    let mut hasher = Sha256::new();
+    Box::pin(body.map(move |chunk| {
+        let chunk = chunk.map_err(|error| match outcome.absent() {
+            true => Status::not_found(error.to_string()),
+            false => status_of(error),
+        })?;
+        let start = (span.start.max(at) - at) as usize;
+        let end = (span.end.min(at + chunk.len() as u64).max(at) - at) as usize;
+        let offset = at + start as u64;
+        at += chunk.len() as u64;
+        if let Some(hash) = whole {
+            hasher.update(&chunk);
+            if at == span.end && Hash(hasher.finalize_reset().into()) != hash {
+                return Err(Status::data_loss(format!(
+                    "the chunks of {hash} do not match its SHA-256"
+                )));
+            }
+        }
+        let data = chunk.slice(start.min(end)..end);
+        metrics.moved(flow, &data);
+        Ok(pb::Chunk { data, offset })
+    }))
 }
 
 /// The SHA-256s of a [`pb::Hashes`], each 32 bytes.
@@ -368,18 +747,68 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
             }
             None => PEER_LANE.to_owned(),
         };
-        let hash = <[u8; 32]>::try_from(&request.get_ref().hash[..])
+        let ask = request.get_ref();
+        let hash = <[u8; 32]>::try_from(&ask.hash[..])
             .map(Hash)
             .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))?;
-        let got = if request.get_ref().held_only {
-            self.artifacts.lookup(&hash).await
-        } else {
-            self.get(&lane, &hash, &[]).await
+        let whole = |got| answer(&hash, got, ask.offset, ask.length, &self.metrics, "to_peer");
+        if ask.offset == 0 && ask.length == 0 {
+            let got = match ask.held_only {
+                true => self.artifacts.lookup(&hash).await,
+                false => self.get(&lane, &hash, &[]).await,
+            };
+            if ask.read && matches!(got, Ok(Some(_))) {
+                self.usage.read(&hash);
+            }
+            return whole(got);
+        }
+        // A range: from the cache, or for a peer that is not asking a holder, the cache and then S3. A holder never asks
+        // S3, for the manifest either.
+        if ask.held_only
+            && self
+                .artifacts
+                .held_size(&hash)
+                .await
+                .map_err(status_of)?
+                .is_none()
+        {
+            return Err(Status::not_found(format!("no artifact {hash} held")));
+        }
+        let manifest = self.artifacts.manifest(&hash, ask.held_only);
+        let Some(manifest) = manifest.await.map_err(status_of)? else {
+            // No manifest, as for one stored before them: a held copy within the budget is sliced, and otherwise S3 read
+            // whole.
+            let got = match ask.held_only {
+                true => self.artifacts.lookup(&hash).await,
+                false => self.get(&lane, &hash, &[]).await,
+            };
+            if ask.read && matches!(got, Ok(Some(_))) {
+                self.usage.read(&hash);
+            }
+            return whole(got);
         };
-        if request.get_ref().read && matches!(got, Ok(Some(_))) {
+        let span = span(ask.offset, ask.length, manifest.size)?;
+        if ask.read {
             self.usage.read(&hash);
         }
-        answer(&hash, got, &self.metrics, "to_peer")
+        let sources = match ask.held_only {
+            true => vec![Source::Cache],
+            false => vec![Source::Cache, Source::S3],
+        };
+        let chunks = manifest.covering(&span);
+        let base = chunks.start * CHUNK;
+        let body = self
+            .feed()
+            .chunks(lane, manifest, chunks, sources, ask.read);
+        Ok(Response::new(cut(
+            body,
+            base,
+            span,
+            // The peer checks what it fetches.
+            None,
+            &self.metrics,
+            "to_peer",
+        )))
     }
 
     async fn used(&self, request: Request<pb::Hashes>) -> Result<Response<pb::Ages>, Status> {
@@ -418,32 +847,67 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
             hashes: held.iter().map(|h| Bytes::copy_from_slice(&h.0)).collect(),
         }))
     }
+
+    async fn manifest(
+        &self,
+        request: Request<pb::ManifestRequest>,
+    ) -> Result<Response<pb::ManifestReply>, Status> {
+        if let Some(caller) = Caller::of(&request) {
+            caller.require(&["cdn"], None)?;
+        }
+        let hash = <[u8; 32]>::try_from(&request.get_ref().hash[..])
+            .map(Hash)
+            .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))?;
+        // Only what this node knows: asking S3 or peers here could loop between holders.
+        match self
+            .artifacts
+            .manifest(&hash, true)
+            .await
+            .map_err(status_of)?
+        {
+            Some(manifest) => Ok(Response::new(pb::ManifestReply {
+                manifest: manifest.encode().into(),
+            })),
+            None => Err(Status::not_found(format!("no manifest of {hash}"))),
+        }
+    }
 }
 
-/// The artifact streamed in chunks, or the status of a failed lookup. Each chunk counts toward `flow` as it is
-/// emitted, so an abandoned stream counts only what was sent.
+/// The artifact, or the range `offset` and `length` ask for, streamed in messages, or the status of a failed lookup.
+/// Each message counts toward `flow` as it is emitted, so an abandoned stream counts only what was sent.
 fn answer(
     hash: &Hash,
     got: StorageResult<Option<Bytes>>,
+    offset: u64,
+    length: u64,
     metrics: &Metrics,
     flow: &'static str,
 ) -> Result<Response<Chunks>, Status> {
     match got {
         // The stream is polled only as the bulk connection's flow control allows.
         Ok(Some(bytes)) => {
+            let span = span(offset, length, bytes.len() as u64)?;
+            let bytes = bytes.slice(span.start as usize..span.end as usize);
             let metrics = metrics.clone();
-            let chunks = (0..bytes.len()).step_by(CHUNK).map(move |at| {
-                let data = bytes.slice(at..bytes.len().min(at + CHUNK));
+            let chunks = (0..bytes.len()).step_by(MESSAGE).map(move |at| {
+                let data = bytes.slice(at..bytes.len().min(at + MESSAGE));
                 metrics.moved(flow, &data);
-                Ok(pb::Chunk { data })
+                let offset = span.start + at as u64;
+                Ok(pb::Chunk { data, offset })
             });
             Ok(Response::new(Box::pin(tokio_stream::iter(chunks))))
         }
         Ok(None) => Err(Status::not_found(format!("no artifact {hash}"))),
-        Err(error @ StorageError::Overloaded(_)) => {
-            Err(Status::resource_exhausted(error.to_string()))
-        }
-        Err(error) => Err(Status::unavailable(error.to_string())),
+        Err(error) => Err(status_of(error)),
+    }
+}
+
+fn status_of(error: StorageError) -> Status {
+    match error {
+        StorageError::Overloaded(_) => Status::resource_exhausted(error.to_string()),
+        // Over the budget: not a failure of this node, so it opens no breaker. Ask for ranges.
+        StorageError::Unsupported(_) => Status::failed_precondition(error.to_string()),
+        error => Status::unavailable(error.to_string()),
     }
 }
 
@@ -466,14 +930,17 @@ impl ReadKey for Get {
 /// Retrieval by SHA-256 for the CDN's callers (#83 / B-35): the B-22 [`SourceChain`] over this node's optional L1
 /// (#94 / B-46), its cache, the artifact's L2 holders ([`Transfer::held`]), the holders again as peers that read S3 for
 /// it, then S3 itself. Every tier below L1 verifies what it returns, and L1 holds only what they returned; only S3 proves
-/// an artifact absent. Holders and peers fill this node's cache, and every answer fills L1.
+/// an artifact absent. Holders and peers fill this node's cache, and every answer fills L1. An artifact over [`BUDGET`] is
+/// read in chunks beside the chain, so it never enters L1; a range of one L1 holds is cut from that copy.
 // ponytail: on a node that does not hold the artifact, an L1 miss still fills its L2 cache, which the next prewarm pass
 // evicts. Skip L2 fills for ranges this node does not own when L1 is on, if that churn shows.
 pub struct Retrieval {
     cell: String,
-    transfer: Arc<Transfer>,
     chain: SourceChain<Get>,
     metrics: Metrics,
+    transfer: Arc<Transfer>,
+    holders: Arc<Holders>,
+    l1: Option<Arc<dyn CacheStorage>>,
 }
 
 impl Retrieval {
@@ -491,31 +958,33 @@ impl Retrieval {
         protection: &protection::Metrics,
     ) -> Self {
         let metrics = transfer.metrics.clone();
-        let serving = transfer.clone();
         let placed = Arc::new(Placed {
             transfer: transfer.clone(),
             placement,
             me,
         });
+        let holders = Arc::new(Holders {
+            placed: placed.clone(),
+            domain,
+            sources: Sources::default(),
+        });
         let mut tiers: Vec<Arc<dyn Tier<Get>>> = Vec::new();
-        if let Some(l1) = l1 {
-            tiers.push(Arc::new(L1(l1)));
+        if let Some(l1) = &l1 {
+            tiers.push(Arc::new(L1(l1.clone())));
         }
         tiers.extend::<[Arc<dyn Tier<Get>>; 4]>([
             Arc::new(Cache(transfer.clone())),
-            Arc::new(Holders {
-                placed: placed.clone(),
-                domain,
-                sources: Sources::default(),
-            }),
+            holders.clone(),
             Arc::new(AsPeers(placed)),
-            Arc::new(FromS3(transfer)),
+            Arc::new(FromS3(transfer.clone())),
         ]);
         Retrieval {
             cell,
-            transfer: serving,
             chain: SourceChain::new(CDN, tiers, metrics_of_tiers, protection),
             metrics,
+            transfer,
+            holders,
+            l1,
         }
     }
 
@@ -552,15 +1021,68 @@ impl pb::retrieval_server::Retrieval for Retrieval {
             }
             None => self.cell.clone(),
         };
-        let hash = <[u8; 32]>::try_from(&request.get_ref().hash[..])
+        let ask = request.get_ref();
+        let hash = <[u8; 32]>::try_from(&ask.hash[..])
             .map(Hash)
             .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))?;
-        answer(
-            &hash,
-            self.get_artifact(&lane, &hash).await,
+        let (offset, length) = (ask.offset, ask.length);
+        let artifacts = &self.transfer.artifacts;
+        let in_l1 = match &self.l1 {
+            Some(l1) => l1.size(&hash).await.ok().flatten(),
+            None => None,
+        };
+        let held = match in_l1 {
+            Some(size) => Some(size),
+            None => artifacts.held_size(&hash).await.ok().flatten(),
+        };
+        let whole = offset == 0 && length == 0;
+        // Read whole only within the budget, and for a range only from a copy held here (#96 / B-49).
+        let mut failed = None;
+        if (whole || held.is_some()) && !artifacts.over_budget(&hash).await {
+            match self.get_artifact(&lane, &hash).await {
+                Err(error) => failed = Some(error),
+                got => return answer(&hash, got, offset, length, &self.metrics, "to_caller"),
+            }
+        }
+        // Without a placement view no holder is asked; the cache and S3 still are.
+        let holders = self.holders.members(&hash).unwrap_or_else(|error| {
+            tracing::warn!(%hash, %error, "artifact holders unknown");
+            Vec::new()
+        });
+        let me = &self.holders.placed.me;
+        let holders: Vec<_> = holders.into_iter().filter(|h| &h.node_id != me).collect();
+        let manifest = match self.transfer.manifest(&hash, &holders).await {
+            Ok(Some(manifest)) if !whole || manifest.size > BUDGET => manifest,
+            // Stored before manifests, or within the budget and not readable whole.
+            Ok(_) => {
+                let got = match failed {
+                    Some(error) => Err(error),
+                    None => self.get_artifact(&lane, &hash).await,
+                };
+                return answer(&hash, got, offset, length, &self.metrics, "to_caller");
+            }
+            Err(error) => return Err(status_of(failed.unwrap_or(error))),
+        };
+        let span = span(offset, length, manifest.size)?;
+        let mut sources = vec![Source::Cache];
+        sources.extend(holders.into_iter().map(|h| Source::Holder(Box::new(h))));
+        sources.push(Source::S3);
+        let chunks = manifest.covering(&span);
+        let base = chunks.start * CHUNK;
+        let all = (span == (0..manifest.size)).then_some(hash);
+        self.transfer.usage.read(&hash);
+        let body = self
+            .transfer
+            .feed()
+            .chunks(lane, manifest, chunks, sources, true);
+        Ok(Response::new(cut(
+            body,
+            base,
+            span,
+            all,
             &self.metrics,
             "to_caller",
-        )
+        )))
     }
 }
 
@@ -609,9 +1131,7 @@ impl Tier<Get> for L1 {
         match &found.value {
             Some(bytes) => {
                 let bytes = Bytes::copy_from_slice(bytes);
-                self.0
-                    .put(&key.hash, crate::artifact_storage::body(bytes))
-                    .await
+                self.0.put(&key.hash, artifact_storage::body(bytes)).await
             }
             None => Ok(()),
         }
@@ -650,19 +1170,9 @@ impl Tier<Get> for Holders {
     }
 
     async fn read(&self, key: &Get, _: u64) -> StorageResult<Read> {
-        let (members, directory) = (self.placed.placement)().map_err(unavailable)?;
         let content = placement::content(&key.hash.0);
         let transfer = &self.placed.transfer;
-        let holders = self.sources.select(
-            &members,
-            &directory,
-            transfer.peers.health(),
-            &self.domain,
-            CDN,
-            "",
-            content,
-            0,
-        );
+        let holders = self.members(&key.hash)?;
         let mut failed = None;
         for holder in holders.iter().filter(|m| m.node_id != self.placed.me) {
             match transfer.held(holder, &key.hash, true).await {
@@ -678,6 +1188,28 @@ impl Tier<Get> for Holders {
             }
         }
         failed.map_or(Ok(Read::Miss), |detail| Err(unavailable(detail)))
+    }
+}
+
+impl Holders {
+    /// The artifact's L2 holders, in the order reads try them.
+    fn members(&self, hash: &Hash) -> StorageResult<Vec<Member>> {
+        let (members, directory) = (self.placed.placement)().map_err(unavailable)?;
+        Ok(self
+            .sources
+            .select(
+                &members,
+                &directory,
+                self.placed.transfer.peers.health(),
+                &self.domain,
+                CDN,
+                "",
+                placement::content(&hash.0),
+                0,
+            )
+            .into_iter()
+            .cloned()
+            .collect())
     }
 }
 

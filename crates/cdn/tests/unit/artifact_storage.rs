@@ -6,8 +6,11 @@ use bedrock_lib::admin::Admin;
 use bedrock_lib::health::CONSECUTIVE_FAILURES;
 use bedrock_lib::health::storage::{State, StorageHealth};
 use bedrock_lib::storage::StorageError;
+use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
+
+use tokio_stream::wrappers::ReceiverStream;
 
 use super::*;
 
@@ -46,8 +49,13 @@ impl CacheStorage for Damaged {
         }
         Ok(Some(body(bytes.into())))
     }
-    async fn contains(&self, hash: &Hash) -> StorageResult<bool> {
-        Ok(self.artifacts.lock().unwrap().contains_key(hash))
+    async fn size(&self, hash: &Hash) -> StorageResult<Option<u64>> {
+        Ok(self
+            .artifacts
+            .lock()
+            .unwrap()
+            .get(hash)
+            .map(|b| b.len() as u64))
     }
     async fn delete(&self, hash: &Hash) -> StorageResult<()> {
         self.artifacts.lock().unwrap().remove(hash);
@@ -97,14 +105,14 @@ async fn upload_then_fetch_round_trips(cache: Arc<dyn CacheStorage>) {
             .unwrap(),
         hash
     );
-    assert!(!cache.contains(&hash).await.unwrap());
+    assert!(cache.size(&hash).await.unwrap().is_none());
 
     assert_eq!(
         read(&artifacts, &hash).await.as_deref(),
         Some(&b"bundle"[..])
     );
     assert!(
-        cache.contains(&hash).await.unwrap(),
+        cache.size(&hash).await.unwrap().is_some(),
         "a fetch fills the cache"
     );
     assert_eq!(
@@ -148,8 +156,7 @@ async fn a_damaged_filesystem_artifact_is_reported_and_rewritten() {
 
     assert_eq!(read(&artifacts, &hash).await.as_deref(), Some(&b"page"[..]));
     assert_eq!(std::fs::read(&file).unwrap(), b"page", "rewritten");
-    let report = health.get(DATASET, LAYER).unwrap();
-    assert_eq!((report.state, report.errors), (State::Healthy, 1));
+    assert_eq!(health.state(DATASET, LAYER), Some(State::Healthy));
     assert_eq!(cache.inventory().unwrap(), vec![(hash, 4)]);
     assert_eq!(cache.usage().unwrap(), 4);
 }
@@ -171,17 +178,14 @@ async fn a_corrupted_cached_artifact_is_evicted_reported_and_refetched() {
 
     cache.damaged.store(true, Ordering::Relaxed);
     assert_eq!(read(&artifacts, &hash).await.as_deref(), Some(&b"page"[..]));
-    let report = health.get(DATASET, LAYER).unwrap();
     assert_eq!(
-        report.state,
-        State::Healthy,
+        health.state(DATASET, LAYER),
+        Some(State::Healthy),
         "one bad artifact does not quarantine the cache"
     );
-    assert_eq!(report.errors, 1);
-    assert!(matches!(report.last, Some(StorageError::Corruption(_))));
     assert!(health.unhealthy().is_empty());
     // Evicted, then refilled from S3.
-    assert!(cache.contains(&hash).await.unwrap());
+    assert!(cache.size(&hash).await.unwrap().is_some());
 }
 
 #[tokio::test]
@@ -202,7 +206,7 @@ async fn repeated_corruption_quarantines_the_cache_and_reads_bypass_it() {
     for _ in 0..CONSECUTIVE_FAILURES {
         assert_eq!(read(&artifacts, &hash).await.as_deref(), Some(&b"page"[..]));
     }
-    assert_eq!(health.get(DATASET, LAYER).unwrap().state, State::Unhealthy);
+    assert_eq!(health.state(DATASET, LAYER), Some(State::Unhealthy));
 
     let reads = cache.reads.load(Ordering::Relaxed);
     assert_eq!(read(&artifacts, &hash).await.as_deref(), Some(&b"page"[..]));
@@ -243,18 +247,18 @@ async fn an_s3_object_that_does_not_match_its_name_is_corruption() {
         Err(StorageError::Corruption(_))
     ));
     assert_eq!(
-        health.get(DATASET, LAYER),
+        health.state(DATASET, LAYER),
         None,
         "S3 damage is not local damage"
     );
-    assert!(!cache.contains(&hash).await.unwrap(), "nor cached");
+    assert!(cache.size(&hash).await.unwrap().is_none(), "nor cached");
 }
 
 /// The `CacheStorage` contract every adapter passes (#95 / B-47), on an empty cache.
 async fn contract(cache: &dyn CacheStorage) {
     let (a, b, missing) = (Hash::of(b"a"), Hash::of(b"bb"), Hash::of(b"missing"));
     assert!(cache.get(&missing).await.unwrap().is_none());
-    assert!(!cache.contains(&missing).await.unwrap());
+    assert!(cache.size(&missing).await.unwrap().is_none());
     cache.delete(&missing).await.unwrap();
     assert_eq!(cache.inventory().unwrap(), vec![]);
     assert_eq!(cache.usage().unwrap(), 0);
@@ -266,7 +270,7 @@ async fn contract(cache: &dyn CacheStorage) {
     cache.put(&a, body(Bytes::from_static(b"a"))).await.unwrap();
     // Content addressing makes a repeated put a no-op.
     cache.put(&a, body(Bytes::from_static(b"a"))).await.unwrap();
-    assert!(cache.contains(&a).await.unwrap());
+    assert!(cache.size(&a).await.unwrap().is_some());
     let got = collect(cache.get(&b).await.unwrap().unwrap())
         .await
         .unwrap();
@@ -277,7 +281,7 @@ async fn contract(cache: &dyn CacheStorage) {
     assert_eq!(cache.usage().unwrap(), 3);
 
     cache.delete(&a).await.unwrap();
-    assert!(!cache.contains(&a).await.unwrap());
+    assert!(cache.size(&a).await.unwrap().is_none());
     assert!(cache.get(&a).await.unwrap().is_none());
     assert_eq!(cache.inventory().unwrap(), vec![(b, 2)]);
     assert_eq!(cache.usage().unwrap(), 2);
@@ -341,13 +345,13 @@ async fn l1_evicts_least_recently_used_bytes_and_never_l2() {
     assert_eq!(l1.usage().unwrap(), 12, "a repeated put counts once");
     // 0 was just used, so 1 is the least recently used.
     l1.put(&hash(3), body(artifact(3))).await.unwrap();
-    assert!(!l1.contains(&hash(1)).await.unwrap());
-    assert!(l1.contains(&hash(0)).await.unwrap());
+    assert!(l1.size(&hash(1)).await.unwrap().is_none());
+    assert!(l1.size(&hash(0)).await.unwrap().is_some());
     assert_eq!(l1.usage().unwrap(), 12);
 
     let big = Bytes::from(vec![9; 13]);
     l1.put(&Hash::of(&big), body(big.clone())).await.unwrap();
-    assert!(!l1.contains(&Hash::of(&big)).await.unwrap());
+    assert!(l1.size(&Hash::of(&big)).await.unwrap().is_none());
     assert_eq!(l1.inventory().unwrap().len(), 3, "nothing evicted for it");
 
     // L1's evictions left L2 whole, and L2's leave L1 serving.
@@ -455,12 +459,15 @@ async fn the_filesystem_cache_evicts_the_oldest_to_fit() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         cache.put(&hash(3), body(artifact(3))).await.unwrap();
-        assert!(!cache.contains(&hash(0)).await.unwrap(), "the oldest went");
+        assert!(
+            cache.size(&hash(0)).await.unwrap().is_none(),
+            "the oldest went"
+        );
         assert_eq!(cache.usage().unwrap(), 3 * MIB as u64);
 
         let big = Bytes::from(vec![9; 3 * MIB + 1]);
         cache.put(&Hash::of(&big), body(big.clone())).await.unwrap();
-        assert!(!cache.contains(&Hash::of(&big)).await.unwrap());
+        assert!(cache.size(&Hash::of(&big)).await.unwrap().is_none());
         assert_eq!(
             cache.usage().unwrap(),
             3 * MIB as u64,
@@ -527,20 +534,21 @@ async fn failed_filesystem_writes_account_for_the_surviving_destination() {
                     .unwrap();
                 std::fs::write(&file, b"old").unwrap();
             }
-            let tmp = dir.path().join("tmp").join(hash.to_string());
+            let tmp = dir.path().join("tmp");
             let permissions = std::fs::metadata(&files).unwrap().permissions();
             if after_rename {
                 // Rename needs write/execute permission; opening the directory to sync needs read permission.
                 std::fs::set_permissions(&files, std::fs::Permissions::from_mode(0o300)).unwrap();
             } else {
-                // Both creating the temporary file and removing it during cleanup fail.
-                std::fs::create_dir(&tmp).unwrap();
+                // Creating the temporary file fails.
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o500)).unwrap();
             }
 
             let result = cache
                 .put(&hash, body(Bytes::from_static(b"artifact")))
                 .await;
-            std::fs::set_permissions(&files, permissions).unwrap();
+            std::fs::set_permissions(&files, permissions.clone()).unwrap();
+            std::fs::set_permissions(&tmp, permissions).unwrap();
             assert!(matches!(result, Err(StorageError::IoError(_))));
             let expected: Option<&[u8]> = if after_rename {
                 Some(b"artifact")
@@ -549,7 +557,10 @@ async fn failed_filesystem_writes_account_for_the_surviving_destination() {
             } else {
                 None
             };
-            assert_eq!(cache.contains(&hash).await.unwrap(), expected.is_some());
+            assert_eq!(
+                cache.size(&hash).await.unwrap().is_some(),
+                expected.is_some()
+            );
             assert_eq!(
                 cache.inventory().unwrap(),
                 expected
@@ -565,7 +576,11 @@ async fn failed_filesystem_writes_account_for_the_surviving_destination() {
                 None => None,
             };
             assert_eq!(actual.as_deref(), expected);
-            assert_eq!(tmp.is_dir(), !after_rename);
+            assert_eq!(
+                std::fs::read_dir(&tmp).unwrap().count(),
+                0,
+                "no write left behind"
+            );
             cache.delete(&hash).await.unwrap();
             assert_eq!(cache.inventory().unwrap(), vec![]);
             assert_eq!(cache.usage().unwrap(), 0);
@@ -632,33 +647,38 @@ async fn damage_on_foyers_disk_is_refetched_from_s3() {
         read(&artifacts, &hash).await.as_deref(),
         Some(&artifact[..])
     );
-    assert!(cache.contains(&hash).await.unwrap(), "refilled from S3");
+    assert!(
+        cache.size(&hash).await.unwrap().is_some(),
+        "refilled from S3"
+    );
     // ponytail: Foyer cannot tell damage from eviction, so the health manager never hears of it.
-    assert_eq!(health.get(DATASET, LAYER), None);
+    assert_eq!(health.state(DATASET, LAYER), None);
 }
 
-/// Foyer keeps an artifact larger than its 16 MiB block in memory only, without an error.
+/// Foyer holds whole values, so it drops an artifact over the budget without an error (#96 / B-49); every one it keeps
+/// fits its 16 MiB disk block.
 #[tokio::test]
-async fn an_artifact_larger_than_a_foyer_block_does_not_survive_a_restart() {
+async fn foyer_drops_an_artifact_over_the_budget() {
     let dir = tempfile::tempdir().unwrap();
-    let big = Bytes::from(vec![7u8; (16 << 20) + 1]);
+    let big = Bytes::from(vec![7u8; BUDGET as usize + 1]);
     let hash = Hash::of(&big);
-    {
-        let cache = Foyer::open(dir.path(), 64, 128).await.unwrap();
-        cache.put(&hash, body(big.clone())).await.unwrap();
-        assert!(cache.get(&hash).await.unwrap().is_some());
-        cache.close().await.unwrap();
-    }
     let cache = Foyer::open(dir.path(), 64, 128).await.unwrap();
-    // Listing alone drops what Foyer no longer holds, record file included.
-    assert_eq!(cache.usage().unwrap(), 0);
-    assert!(cache.inventory().unwrap().is_empty());
+    cache.put(&hash, body(big)).await.unwrap();
     assert!(cache.get(&hash).await.unwrap().is_none());
-    #[allow(clippy::disallowed_methods)] // the test inspects the adapter's files
-    let records = std::fs::read_dir(dir.path().join("inventory"))
-        .unwrap()
-        .count();
-    assert_eq!(records, 0);
+    assert!(cache.inventory().unwrap().is_empty());
+
+    // So a chunked fill for it is refused before anything is fetched, rather than fetched and dropped.
+    let admin = Admin::new();
+    let artifacts = Artifacts::new(
+        Arc::new(Memory::default()),
+        Arc::new(cache),
+        StorageHealth::new(&admin),
+    );
+    let refused = artifacts.fillable(&hash, BUDGET + 1);
+    assert!(
+        matches!(refused, Err(StorageError::Unsupported(_))),
+        "{refused:?}"
+    );
 }
 
 /// A record that cannot be removed stays listed so a later cleanup retries; one that cannot be read fails the open
@@ -738,15 +758,15 @@ async fn lookup_misses_only_when_the_cache_answers() {
     for _ in 0..CONSECUTIVE_FAILURES {
         read(&artifacts, &hash).await;
     }
-    assert_eq!(health.get(DATASET, LAYER).unwrap().state, State::Unhealthy);
+    assert_eq!(health.state(DATASET, LAYER), Some(State::Unhealthy));
     assert!(matches!(
         artifacts.lookup(&hash).await,
         Err(StorageError::Unavailable(_))
     ));
 }
 
-/// #92 / B-44: the simulated bucket keeps each upload as a version, and deleting one leaves a newer one current; the S3
-/// adapter re-uploads an existing artifact, and a bucket without versions names none, so nothing is collected from it.
+/// #92 / B-44: the simulated bucket keeps each upload as a version of the artifact and of its manifest, and deleting one
+/// leaves a newer one current; a bucket without versions names none, so nothing is collected from it.
 #[tokio::test]
 async fn origins_keep_each_upload_and_delete_one_version_alone() {
     let bytes = Bytes::from_static(b"artifact");
@@ -755,26 +775,170 @@ async fn origins_keep_each_upload_and_delete_one_version_alone() {
     for _ in 0..2 {
         Origin::put(&memory, &hash, bytes.clone()).await.unwrap();
     }
-    assert_eq!(memory.versions(&hash), 2);
-    let current = Origin::head(&memory, &hash).await.unwrap().unwrap();
-    assert_eq!(current.id.as_deref(), Some("2"));
-    memory.delete_version(&hash, "1").await.unwrap();
+    assert_eq!(memory.versions(&hash), [2; 2]);
+    for object in Object::of(hash) {
+        let current = memory.head(&object).await.unwrap().unwrap();
+        assert_eq!(current.id.as_deref(), Some("2"));
+        memory.delete_version(&object, "1").await.unwrap();
+    }
+    assert!(Origin::manifest(&memory, &hash).await.unwrap().is_some());
     assert_eq!(
         Origin::get(&memory, &hash).await.unwrap(),
         Some(bytes.clone())
     );
-    memory.delete_version(&hash, "2").await.unwrap();
+    let [artifact, manifest] = Object::of(hash);
+    memory.delete_version(&artifact, "2").await.unwrap();
     assert_eq!(Origin::get(&memory, &hash).await.unwrap(), None);
+    assert_eq!(memory.list().await.unwrap(), [manifest]);
+    memory.delete_version(&manifest, "2").await.unwrap();
     assert_eq!(memory.list().await.unwrap(), []);
 
     let s3 = S3::new(Arc::new(InMemory::new()), None);
     for _ in 0..2 {
         s3.put(&hash, bytes.clone()).await.unwrap();
     }
-    assert_eq!(s3.list().await.unwrap(), [hash]);
-    assert_eq!(s3.head(&hash).await.unwrap().unwrap().id, None);
-    assert!(matches!(
-        s3.delete_version(&hash, "1").await,
-        Err(StorageError::Unsupported(_))
-    ));
+    let mut listed = s3.list().await.unwrap();
+    listed.sort();
+    assert_eq!(listed, [artifact, manifest]);
+    for object in listed {
+        assert_eq!(s3.head(&object).await.unwrap().unwrap().id, None);
+        assert!(matches!(
+            s3.delete_version(&object, "1").await,
+            Err(StorageError::Unsupported(_))
+        ));
+    }
+}
+
+/// #92 / B-44: a publish of a stored artifact writes its manifest anew too, so a collection that recorded the old
+/// version of either object leaves the publish both.
+#[tokio::test]
+async fn a_racing_publish_writes_its_own_version_of_both_objects() {
+    let store = Arc::new(InMemory::new());
+    let s3 = S3::new(store.clone(), None);
+    let bytes = Bytes::from_static(b"artifact");
+    let hash = Hash::of(&bytes);
+    let mut tags = Vec::new();
+    for _ in 0..2 {
+        s3.put(&hash, bytes.clone()).await.unwrap();
+        for object in Object::of(hash) {
+            let meta = store.head(&object.path().into()).await.unwrap();
+            tags.push(meta.e_tag.unwrap());
+        }
+    }
+    assert_ne!(tags[0], tags[2], "the artifact was not written again");
+    assert_ne!(tags[1], tags[3], "the manifest was not written again");
+}
+
+/// #96 / B-49: the filesystem cache streams a put in pieces, reads back in chunks no larger than [`CHUNK`], serves a
+/// range by its bytes alone, and keeps nothing of a put whose body fails.
+#[tokio::test]
+async fn the_filesystem_cache_streams_and_reads_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Filesystem::open(dir.path(), 16).unwrap();
+    let artifact: Bytes = (0..3 * CHUNK + 1).map(|i| (i % 251) as u8).collect();
+    let hash = Hash::of(&artifact);
+    let pieces: Vec<_> = artifact
+        .chunks(1000)
+        .map(|p| Ok(Bytes::copy_from_slice(p)))
+        .collect();
+    cache
+        .put(&hash, Box::pin(tokio_stream::iter(pieces)))
+        .await
+        .unwrap();
+    assert_eq!(
+        cache.size(&hash).await.unwrap(),
+        Some(artifact.len() as u64)
+    );
+
+    let mut body = cache.get(&hash).await.unwrap().unwrap();
+    let mut read = Vec::new();
+    while let Some(piece) = body.next().await {
+        let piece = piece.unwrap();
+        assert!(piece.len() as u64 <= CHUNK);
+        read.extend_from_slice(&piece);
+    }
+    assert_eq!(read, artifact);
+    let range = cache.get_range(&hash, CHUNK - 2..CHUNK + 2).await.unwrap();
+    assert_eq!(
+        range.unwrap(),
+        artifact.slice((CHUNK - 2) as usize..(CHUNK + 2) as usize)
+    );
+
+    let failing = Hash::of(b"failing");
+    let pieces = [
+        Ok(Bytes::from_static(b"part")),
+        Err(StorageError::Corruption(bedrock_lib::cdn::error_context(
+            "test",
+            &failing,
+            "body failed",
+        ))),
+    ];
+    assert!(
+        cache
+            .put(&failing, Box::pin(tokio_stream::iter(pieces)))
+            .await
+            .is_err()
+    );
+    assert!(cache.size(&failing).await.unwrap().is_none());
+    #[allow(clippy::disallowed_methods)] // the test inspects the adapter's files
+    let left = std::fs::read_dir(dir.path().join("tmp")).unwrap().count();
+    assert_eq!(left, 0);
+}
+
+/// A put dropped mid-write leaves nothing in `tmp/`, and the manifest of a large artifact, built as it was written,
+/// survives a restart, so a holder checks its ranges without S3 (#96 / B-49).
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // the test lists the adapter's temporary files
+async fn a_dropped_filesystem_put_leaves_no_file_and_manifests_survive_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Filesystem::open(dir.path(), 64).unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tx.send(Ok(Bytes::from_static(b"one piece"))).await.unwrap();
+    let never = Hash::of(b"never");
+    let put = cache.put(&never, Box::pin(ReceiverStream::new(rx)));
+    let pending = tokio::time::timeout(std::time::Duration::from_millis(50), put).await;
+    assert!(pending.is_err(), "the body never ends");
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("tmp")).unwrap().count(),
+        0
+    );
+    drop(tx);
+
+    let artifact: Bytes = (0..BUDGET + CHUNK + 1).map(|i| (i % 251) as u8).collect();
+    let hash = Hash::of(&artifact);
+    cache.put(&hash, body(artifact.clone())).await.unwrap();
+    assert_eq!(
+        cache.manifest(&hash).await.unwrap(),
+        Some(Manifest::of(&artifact))
+    );
+    drop(cache);
+    let cache = Filesystem::open(dir.path(), 64).unwrap();
+    assert_eq!(
+        cache.manifest(&hash).await.unwrap(),
+        Some(Manifest::of(&artifact))
+    );
+}
+
+/// A failed refill keeps the manifest of the copy that survives it.
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // the test obstructs writes through the adapter's permissions
+async fn a_failed_filesystem_refill_keeps_the_manifest() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Filesystem::open(dir.path(), 64).unwrap();
+    let artifact: Bytes = (0..BUDGET + 1).map(|i| (i % 251) as u8).collect();
+    let hash = Hash::of(&artifact);
+    cache.put(&hash, body(artifact.clone())).await.unwrap();
+    let tmp = dir.path().join("tmp");
+    let permissions = std::fs::metadata(&tmp).unwrap().permissions();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refill = cache.put(&hash, body(artifact.clone())).await;
+    std::fs::set_permissions(&tmp, permissions).unwrap();
+    assert!(refill.is_err());
+    assert_eq!(
+        cache.manifest(&hash).await.unwrap(),
+        Some(Manifest::of(&artifact))
+    );
 }

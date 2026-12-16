@@ -94,7 +94,6 @@ fn subscriber(hub: &Hub, id: u64, capacity: usize) -> (Frames, Arc<Watched<bool>
             pushed: BTreeMap::new(),
             ranges_acked: BTreeMap::new(),
             reported: BTreeMap::new(),
-            moved: None,
         },
     );
     (
@@ -1036,6 +1035,21 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
         .unwrap()
         .follows
         .insert(site.clone(), interest(3));
+    // Quicksilver's other namespace, which no write has reached yet.
+    hub.0
+        .subscribers
+        .lock()
+        .unwrap()
+        .get_mut(&1)
+        .unwrap()
+        .follows
+        .insert(
+            (
+                ("quicksilver".to_string(), "deployments".to_string()),
+                Some(whole),
+            ),
+            interest(0),
+        );
     assert!(hub.ready().is_empty(), "behind the head");
     // The target is the head when the stream first could be ready; later writes do not move it.
     hub.observe_head(&site.0, 9);

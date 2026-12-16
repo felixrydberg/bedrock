@@ -235,8 +235,8 @@ B-44's eviction, and a `ready` holder that loses an artifact so is not modeled: 
 after such a loss, and the artifact is fetched again from another holder or S3.
 Idle eviction (#92 / B-44) is left out the same way as absence: an artifact no owner of its range used within the idle
 window is not in use, its holders evict it, a new owner does not fetch it, and it is owed nowhere. Under storage
-pressure a holder treats its least popular artifacts (fewest recent reads, #94 / B-46) as idle on its own. `Evict` stands for evicting what is not
-in use, which leaves `bytes` unchanged; becoming in use again is like a newly retained artifact, which the CDN
+pressure a holder treats its least popular artifacts (fewest recent reads, #94 / B-46) as idle on its own. `Evict`
+stands for evicting what is not in use, which leaves `bytes` unchanged; becoming in use again is like a newly retained artifact, which the CDN
 prewarms outside the model. S3 garbage collection is `cdn_gc.tla` (see below).
 
 | `Bug` | Breaks | What it does |
