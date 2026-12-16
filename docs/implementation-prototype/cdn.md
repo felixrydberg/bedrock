@@ -133,7 +133,8 @@ then reads the path row and the artifact from the CDN.
 - Optional unreplicated L1 caching.
 - Prewarming and artifact-set readiness.
 - Popularity-based retention.
-- Compiled Worker artifact caching moves to Compute; it uses the CDN as ordinary artifacts.
+- Compiled Worker artifact caching moves to Compute; it uses the CDN as ordinary artifacts (#99 / B-48: one path row
+  per bundle, runtime and compatibility date, under a reserved retention ID `c{key}` in `deployments`).
 - Large-object and range transfer optimization.
 - Additional storage adapters.
 

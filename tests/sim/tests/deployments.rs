@@ -123,7 +123,10 @@ async fn compute() {
     }
     let executor = SandboxExecutor::new(
         Arc::new(sandbox),
-        Arc::new(ClientServices(Arc::new(client()))),
+        Arc::new(ClientServices {
+            client: Arc::new(client()),
+            publisher: None,
+        }),
     );
     let member = rpb::Member {
         node_id: node.node_id.clone(),

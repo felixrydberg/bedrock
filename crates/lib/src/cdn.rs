@@ -36,6 +36,18 @@ use crate::storage::{ErrorContext, StorageResult};
 use crate::transport::Class;
 use crate::transport::tls::Tls;
 
+/// The retention ID of compiled Worker output cached under `key` (#99 / B-48), `c` and 64 hex digits: Compute publishes
+/// and reads it as ordinary artifacts in the deployments' namespace. [`crate::deploy`] refuses it as a deployment ID, so
+/// no deployment names an entry and no Gateway serves one.
+pub fn compiled_id(key: &Hash) -> String {
+    format!("c{key}")
+}
+
+/// Whether `id` is a [`compiled_id`].
+pub fn is_compiled_id(id: &str) -> bool {
+    id.strip_prefix('c').and_then(Hash::parse).is_some()
+}
+
 /// An artifact's name: the SHA-256 of its bytes.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Hash(pub [u8; 32]);

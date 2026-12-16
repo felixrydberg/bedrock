@@ -96,6 +96,7 @@ fn compute(ip: &'static str) -> NodeHandle {
                 sockets: Default::default(),
                 sibling_relays: BTreeMap::new(),
                 workerd: None,
+                compiled: None,
             },
             Arc::new(RustExecutor::new([])),
         )

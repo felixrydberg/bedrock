@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bedrock_lib::deploy::Binding;
@@ -472,4 +472,217 @@ fn op_json_names_d1_paths() {
             ..
         }
     ));
+}
+
+/// One Worker `w` whose bundle is `code`, and an in-memory compiled cache shared by every host built on it (#99 / B-48).
+#[derive(Default)]
+struct Cache {
+    entries: Mutex<BTreeMap<Hash, Bytes>>,
+    date: Mutex<String>,
+    unreadable: AtomicBool,
+    stalled: AtomicBool,
+    reads: AtomicUsize,
+    published: tokio::sync::Notify,
+}
+
+const CODE: &[u8] = b"cached";
+
+#[async_trait]
+impl Services for Cache {
+    async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
+        unreachable!()
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+        let settings = Settings {
+            compatibility_date: self.date.lock().unwrap().clone(),
+            ..Default::default()
+        };
+        Ok(Deployment {
+            bundle: Hash::of(CODE).0.to_vec(),
+            settings: settings.encode_to_vec(),
+            ..Default::default()
+        })
+    }
+    async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
+        Ok(Bytes::from_static(CODE))
+    }
+    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+        unreachable!()
+    }
+    async fn compiled(&self, key: &Hash) -> Result<Option<Bytes>, Error> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.stalled.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        if self.unreadable.load(Ordering::SeqCst) {
+            return Err(Error::Handler("the CDN is unavailable".into()));
+        }
+        Ok(self.entries.lock().unwrap().get(key).cloned())
+    }
+    async fn publish_compiled(&self, key: &Hash, compiled: Bytes) -> Result<u64, Error> {
+        self.entries.lock().unwrap().insert(*key, compiled);
+        self.published.notify_one();
+        Ok(1)
+    }
+}
+
+/// A new host: its own sandbox and warm set, the shared cache.
+fn host(
+    cache: &Arc<Cache>,
+    runtime: Option<&str>,
+    compile_fails: bool,
+) -> (Arc<TestSandbox>, SandboxExecutor) {
+    let mut sandbox = TestSandbox {
+        runtime: runtime.map(String::from),
+        compile_fails,
+        ..Default::default()
+    };
+    sandbox.code.insert(
+        CODE.to_vec(),
+        Arc::new(|_, _, _| {
+            async {
+                Ok(pb::HttpResponse {
+                    status: 200,
+                    ..Default::default()
+                })
+            }
+            .boxed()
+        }),
+    );
+    let sandbox = Arc::new(sandbox);
+    let executor = SandboxExecutor::new(sandbox.clone(), cache.clone());
+    (sandbox, executor)
+}
+
+async fn request(executor: &SandboxExecutor) {
+    let spec = ExecutionSpec::Worker {
+        worker: "w".into(),
+        deployment: String::new(),
+        min_revision: 0,
+    };
+    let reply = executor
+        .start(spec)
+        .await
+        .unwrap()
+        .invoke(pb::HttpRequest::default().encode_to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        pb::HttpResponse::decode(reply.as_slice()).unwrap().status,
+        200
+    );
+}
+
+fn compiles(sandbox: &TestSandbox) -> usize {
+    sandbox.compiles.load(Ordering::SeqCst)
+}
+
+fn outcome(executor: &SandboxExecutor, outcome: &'static str) -> u64 {
+    executor.cache.get_or_create(&Outcome { outcome }).get()
+}
+
+/// The acceptance of #99 / B-48: a cold host whose sandbox has a compiled form compiles once and publishes; a new host
+/// then loads the cached output without compiling; another runtime version, or another compatibility date, misses.
+#[tokio::test]
+async fn a_cached_compile_is_skipped_and_a_new_runtime_or_date_misses() {
+    let cache = Arc::new(Cache::default());
+    let (first, a) = host(&cache, Some("test-1/x86_64"), false);
+    request(&a).await;
+    request(&a).await;
+    cache.published.notified().await;
+    assert_eq!(compiles(&first), 1, "a warm host compiled again");
+    assert_eq!(outcome(&a, "miss"), 1);
+
+    let (second, b) = host(&cache, Some("test-1/x86_64"), false);
+    request(&b).await;
+    assert_eq!(compiles(&second), 0, "a cache hit compiled");
+    assert_eq!(second.launches.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome(&b, "hit"), 1);
+
+    let (upgraded, c) = host(&cache, Some("test-2/x86_64"), false);
+    request(&c).await;
+    cache.published.notified().await;
+    assert_eq!(
+        compiles(&upgraded),
+        1,
+        "another runtime version used the entry"
+    );
+
+    *cache.date.lock().unwrap() = "2026-01-01".into();
+    let (dated, d) = host(&cache, Some("test-1/x86_64"), false);
+    request(&d).await;
+    cache.published.notified().await;
+    assert_eq!(
+        compiles(&dated),
+        1,
+        "another compatibility date used the entry"
+    );
+    assert_eq!(cache.entries.lock().unwrap().len(), 3);
+}
+
+/// None of the cache's failures fails a request: an entry the sandbox refuses is compiled again and replaced, an
+/// unreadable or stalled cache compiles, a failed compile or a refused fresh output launches from source, and a sandbox
+/// without a compiled form never reads the cache.
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn refused_entries_unreadable_caches_and_failed_compiles_still_serve() {
+    let cache = Arc::new(Cache::default());
+    let key = compiled_key(&Hash::of(CODE), "test-1", "");
+    cache
+        .entries
+        .lock()
+        .unwrap()
+        .insert(key, Bytes::from_static(b"junk"));
+    let (sandbox, executor) = host(&cache, Some("test-1"), false);
+    request(&executor).await;
+    cache.published.notified().await;
+    assert_eq!(compiles(&sandbox), 1);
+    assert_eq!(outcome(&executor, "rejected"), 1);
+    assert_eq!(
+        cache.entries.lock().unwrap()[&key],
+        super::test::compiled(CODE),
+        "the refused entry was not replaced"
+    );
+
+    cache.unreadable.store(true, Ordering::SeqCst);
+    let (sandbox, executor) = host(&cache, Some("test-1"), false);
+    request(&executor).await;
+    cache.published.notified().await;
+    assert_eq!(compiles(&sandbox), 1);
+    cache.unreadable.store(false, Ordering::SeqCst);
+
+    cache.stalled.store(true, Ordering::SeqCst);
+    let (sandbox, executor) = host(&cache, Some("test-1"), false);
+    tokio::time::timeout(COMPILED_BUDGET * 2, request(&executor))
+        .await
+        .expect("a stalled cache held the request");
+    cache.published.notified().await;
+    assert_eq!(compiles(&sandbox), 1);
+    assert_eq!(outcome(&executor, "miss"), 1);
+    cache.stalled.store(false, Ordering::SeqCst);
+
+    let (sandbox, executor) = host(&cache, Some("test-8"), false);
+    sandbox.refuses_compiled.store(true, Ordering::SeqCst);
+    request(&executor).await;
+    assert_eq!(compiles(&sandbox), 1);
+    assert_eq!(sandbox.launches.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome(&executor, "compile_failed"), 1);
+
+    let (sandbox, executor) = host(&cache, Some("test-9"), true);
+    request(&executor).await;
+    assert_eq!(compiles(&sandbox), 0);
+    assert_eq!(outcome(&executor, "compile_failed"), 1);
+
+    let reads = cache.reads.load(Ordering::SeqCst);
+    for runtime in [None, Some("")] {
+        let (sandbox, executor) = host(&cache, runtime, false);
+        request(&executor).await;
+        assert_eq!(compiles(&sandbox), 0);
+    }
+    assert_eq!(
+        cache.reads.load(Ordering::SeqCst),
+        reads,
+        "no compiled form read the cache"
+    );
+    assert_eq!(cache.entries.lock().unwrap().len(), 1);
 }
