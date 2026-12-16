@@ -314,6 +314,8 @@ pub enum Garble {
     Range,
     /// An owner's copy of a referenced artifact, once faults stop, reported missing.
     Held,
+    /// Answers to artifact retrievals, once faults stop, reported failed.
+    Served,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2618,6 +2620,7 @@ fn deliberate_bugs_break_their_invariants() {
         (Deliberate::Garble(Garble::Artifact), "ArtifactIntact"),
         (Deliberate::Garble(Garble::Range), "ArtifactIntact"),
         (Deliberate::Garble(Garble::Held), "Retained"),
+        (Deliberate::Garble(Garble::Served), "Converged"),
         (Deliberate::LostArtifact, "Retained"),
     ] {
         let options = Options {

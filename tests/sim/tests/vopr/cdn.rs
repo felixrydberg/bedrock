@@ -7,7 +7,8 @@
 //! new artifact, reads its rows and artifacts [`READS`] times, releases it, and checks its rows are gone. Deployments
 //! share artifacts from a [`POOL`], so a release leaves artifacts another deployment still references. Each also has the
 //! one [`LARGE`] artifact, which moves only in checked chunks (#96 / B-49) and is read in ranges. Once faults stop,
-//! S3 and every owner of each referenced artifact's range hold it. The seed decides only arrival, hot artifacts and sizes.
+//! S3 and every owner of each referenced artifact's range hold it, and the CDN nodes serve it. The seed decides only
+//! arrival, hot artifacts and sizes.
 //!
 //! B-44 (#180) deletes released artifacts from caches and S3; what remains referenced must still pass [`converge`].
 
@@ -483,7 +484,8 @@ async fn range(run: &Run, client: &Client, file: &File) {
     ));
 }
 
-/// [`COLD`] first requests for a just-published artifact at once, which its holders and S3 serve as one fetch each.
+/// [`COLD`] first requests for a just-published artifact at once. That they share one fetch is checked in
+/// `crates/cdn/tests/unit/artifact_transfer.rs`, where no fault repeats it.
 async fn cold(run: &Arc<Run>, client: &Arc<Client>, file: &File) {
     let requests: Vec<_> = (0..COLD)
         .map(|_| {
@@ -515,7 +517,8 @@ pub async fn drain(run: &Arc<Run>, processes: &[Process]) -> Result<(), Violatio
     Ok(())
 }
 
-/// After the faults, S3 and every owner of its range hold each artifact a ref key references at the head, as published.
+/// After the faults, S3 and every owner of its range hold each artifact a ref key references at the head, as published,
+/// and a client retrieves it: a large one's last bytes, across its last chunks.
 pub async fn converge(run: &Arc<Run>) -> Result<(), Violation> {
     let referenced: Vec<(Hash, Bytes)> = {
         let history = run.history.lock().unwrap();
@@ -530,6 +533,7 @@ pub async fn converge(run: &Arc<Run>) -> Result<(), Violation> {
             .collect()
     };
     let views = run.views().expect("the observer runs");
+    let client = client();
     let deadline = bedrock_lib::monotonic_now() + LIVENESS_BOUND;
     for (sha256, bytes) in referenced {
         let name = sha256.to_string();
@@ -560,6 +564,31 @@ pub async fn converge(run: &Arc<Run>) -> Result<(), Violation> {
                     None,
                 ));
                 break;
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
+        let size = bytes.len() as u64;
+        let start = if size > BUDGET { size - RANGE } else { 0 };
+        while !run.failed() {
+            let answer = if size > BUDGET {
+                get_artifact_range(&client, &sha256, start..size).await
+            } else {
+                get_artifact(&client, &sha256).await
+            };
+            let error = match answer {
+                Ok(_) if run.garbles(Garble::Served) => "garbled".to_owned(),
+                Ok(found) => {
+                    let expected = &bytes[start as usize..];
+                    run.check(check_artifact(&name, expected, found.as_deref()));
+                    break;
+                }
+                Err(status) => status.to_string(),
+            };
+            if bedrock_lib::monotonic_now() >= deadline {
+                run.check(Err(Violation {
+                    invariant: "Converged",
+                    detail: format!("no CDN node serves {name}: {error}"),
+                }));
             }
             sleep(Duration::from_secs(1)).await;
         }
