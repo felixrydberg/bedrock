@@ -73,7 +73,6 @@ impl Writer {
 
     /// Rebuilds every namespace from its database and replays the log through `handed`. False if a database failed.
     async fn lead(self: &Arc<Self>, term: u64, handed: u64) -> bool {
-        let started = crate::monotonic_now();
         let leader = Arc::new(Leader::new(
             term,
             self.clock,
@@ -121,10 +120,6 @@ impl Writer {
         }
         for entry in &entries {
             leader.apply(self, entry, None).await;
-        }
-        self.persistence.metrics.leaderships.inc();
-        if let Some(histogram) = &self.persistence.metrics.recovery {
-            histogram.observe(started.elapsed().as_secs_f64());
         }
         *self.failed.lock().unwrap() = None;
         self.started.update(|v| *v += 1);

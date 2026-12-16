@@ -5,14 +5,13 @@
 #   scripts/vopr.sh sweep 500 [first] [jobs]     Runs seeds (default min(nproc, 4) jobs) and lists failures: minutes, before merging.
 #   scripts/vopr.sh soak 3600 8 [first] [jobs]   Runs 8 seeds for 3600 simulated seconds each, for what only shows over time.
 #   scripts/vopr.sh replay 42 [more seeds]       Runs each seed in two processes and requires the same result, failures included.
-#   scripts/vopr.sh watch [branch]               Forever: tests the branch's latest commit with fresh seeds and writes failure reports.
 #
 # BEDROCK_VOPR_FAULTS=storage,rpc restricts the fault classes. BEDROCK_VOPR_SECONDS sets the simulated run length; a seed
 # only reproduces at the commit and length it ran with. VOPR_TIMEOUT caps one seed in wall-clock seconds, 0 for no limit.
 # VOPR_JOBS overrides the default parallelism cap (min(nproc, 4)).
 # Each failing seed is rerun with logs and a stack trace, and a report goes to VOPR_REPORTS, by default ~/bedrock-vopr/reports
 # (written only on failure and bounded to VOPR_MAX_REPORTS, default 20, 0 for no limit).
-# Each command builds what it runs. soak and watch use the `sim` profile, whose link-time optimisation runs seeds about 16%
+# Each command builds what it runs. soak uses the `sim` profile, whose link-time optimisation runs seeds about 16%
 # faster but takes about a minute longer to build; the rest use `release`. VOPR_PROFILE overrides the choice. Builds go to
 # CARGO_TARGET_DIR, by default ~/bedrock-vopr-target-<checkout folder>: off the Windows drive, apart from normal builds,
 # and never shared between checkouts, which would link another checkout's crates (AGENTS.md "Builds and disk hygiene").
@@ -169,27 +168,8 @@ replay() {
     return "$status"
 }
 
-# A dedicated clone, so it never touches a working checkout.
-watch() {
-    local branch="${1:-main}" url home first jobs
-    url="$(git remote get-url origin)"
-    home="${VOPR_WATCH_DIR:-$HOME/bedrock-vopr}"
-    mkdir -p "$home"
-    [ -d "$home/repo" ] || git clone -q "$url" "$home/repo"
-    jobs="${VOPR_JOBS:-$(default_jobs)}"
-    export VOPR_REPORTS="$home/reports" CARGO_TARGET_DIR="$home/target" VOPR_PROFILE="${VOPR_PROFILE:-sim}"
-    while true; do
-        git -C "$home/repo" fetch -q origin "$branch"
-        git -C "$home/repo" checkout -q --detach FETCH_HEAD
-        first="$(shuf -i 1-4000000000 -n 1)"
-        bash "$home/repo/scripts/vopr.sh" sweep "${VOPR_WATCH_SEEDS:-500}" "$first" "$jobs" || true
-        bash "$home/repo/scripts/vopr.sh" soak "${VOPR_WATCH_SECONDS:-3600}" "$jobs" "$first" "$jobs" || true
-    done
-}
-
 case "${1:-}" in
     quick) "$(binary)" ;;
-    watch) shift; watch "$@" ;;
     sweep) shift; sweep "$@" ;;
     soak)
         export BEDROCK_VOPR_SECONDS="$2" VOPR_TIMEOUT="${VOPR_TIMEOUT:-0}" VOPR_PROFILE="${VOPR_PROFILE:-sim}"
@@ -197,5 +177,5 @@ case "${1:-}" in
         sweep "$@"
         ;;
     replay) shift; replay "$@" ;;
-    *) sed -n '2,14p' "$0"; exit 2 ;;
+    *) sed -n '2,13p' "$0"; exit 2 ;;
 esac

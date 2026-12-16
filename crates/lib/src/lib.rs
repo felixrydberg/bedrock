@@ -6,6 +6,7 @@ pub mod auth;
 pub mod cdn;
 pub mod client;
 pub mod datasets;
+pub mod deploy;
 pub mod health;
 pub mod http;
 pub mod kv;

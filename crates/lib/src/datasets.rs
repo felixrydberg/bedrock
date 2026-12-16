@@ -1,6 +1,6 @@
-//! Dataset → namespace model, policy resolution and per-dataset engine instances (B-06, `kv.md` §2–§4, §7).
+//! Per-dataset engine instances (B-06, `kv.md` §2–§4, §7).
 //!
-//! Each binary declares the datasets it hosts with their default policies; `lib` stays generic over datasets.
+//! Each binary declares the datasets it hosts; `lib` stays generic over datasets.
 //! `bedrock-quicksilver` hosts `quicksilver`, `bedrock-cdn` hosts `cdn`, and neither opens the other's.
 //! `bedrock-kv` (customer KV) hosts no relay-fed dataset.
 
@@ -10,85 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::node::{Budget, ConfigError};
+use crate::node::ConfigError;
 use crate::storage::{StorageEngine, StorageResult};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReplicationPolicy {
-    /// Every eligible datacenter receives updates; L2 holds the working set and may evict.
-    Global,
-    /// Every eligible datacenter retains the complete namespace.
-    FullReplica,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CachePolicy {
-    /// How long L1 keeps recent updates; 0 disables the window.
-    pub l1_recent_window_seconds: u64,
-    pub l2_eviction: bool,
-    /// Keys with these prefixes are protected from normal eviction.
-    pub pinned_prefixes: Vec<String>,
-}
-
-/// The policy a dataset defaults to, and after [`resolve`] the policy in effect for one namespace on this node.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Policy {
-    pub replication: ReplicationPolicy,
-    pub cache: CachePolicy,
-    /// Budget of the dataset's engine instance; unset means no limit.
-    pub budget: Budget,
-}
-
-/// What a namespace may change about its dataset's policy. The instance budget belongs to the dataset.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PolicyOverrides {
-    pub replication: Option<ReplicationPolicy>,
-    pub l1_recent_window_seconds: Option<u64>,
-    pub l2_eviction: Option<bool>,
-    pub pinned_prefixes: Option<Vec<String>>,
-}
-
-/// Effective policy: dataset defaults, then namespace overrides, then the node's resource budget, which caps the
-/// dataset budget.
-/// `full_replica` forbids L2 eviction whatever the overrides say (#87 / B-40).
-pub fn resolve(defaults: &Policy, overrides: &PolicyOverrides, node: &Budget) -> Policy {
-    let o = overrides;
-    let d = &defaults.cache;
-    let replication = o.replication.unwrap_or(defaults.replication);
-    Policy {
-        replication,
-        cache: CachePolicy {
-            l1_recent_window_seconds: o
-                .l1_recent_window_seconds
-                .unwrap_or(d.l1_recent_window_seconds),
-            l2_eviction: replication != ReplicationPolicy::FullReplica
-                && o.l2_eviction.unwrap_or(d.l2_eviction),
-            pinned_prefixes: o
-                .pinned_prefixes
-                .clone()
-                .unwrap_or_else(|| d.pinned_prefixes.clone()),
-        },
-        budget: Budget {
-            cpus: cap(defaults.budget.cpus, node.cpus),
-            memory_mb: cap(defaults.budget.memory_mb, node.memory_mb),
-            disk_mb: cap(defaults.budget.disk_mb, node.disk_mb),
-        },
-    }
-}
-
-/// The smaller limit; `None` is no limit.
-fn cap<T: PartialOrd>(a: Option<T>, b: Option<T>) -> Option<T> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(if b < a { b } else { a }),
-        (a, b) => a.or(b),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Dataset {
-    pub name: &'static str,
-    pub defaults: Policy,
-}
 
 /// One engine instance per enabled dataset hosted by this process. The relay's replay instance is not in here.
 pub struct Registry {
@@ -96,7 +19,7 @@ pub struct Registry {
 }
 
 pub struct Instance {
-    pub dataset: Dataset,
+    pub dataset: &'static str,
     /// A dataset whose engine failed to open keeps its error here; the other datasets still open.
     pub engine: StorageResult<Arc<dyn StorageEngine>>,
 }
@@ -105,9 +28,9 @@ impl Registry {
     /// Opens `enabled` datasets, each of which must be in `hosted`. An empty list, or a dataset hosted by another
     /// binary, is a config error and nothing is opened.
     pub fn open(
-        hosted: &[Dataset],
+        hosted: &[&'static str],
         enabled: &[String],
-        mut open: impl FnMut(&Dataset) -> StorageResult<Arc<dyn StorageEngine>>,
+        mut open: impl FnMut(&'static str) -> StorageResult<Arc<dyn StorageEngine>>,
     ) -> Result<Registry, ConfigError> {
         if enabled.is_empty() {
             return Err(ConfigError("datasets must not be empty".into()));
@@ -115,25 +38,21 @@ impl Registry {
         let datasets = enabled
             .iter()
             .map(|name| {
-                hosted.iter().find(|d| d.name == name).ok_or_else(|| {
-                    let names: Vec<_> = hosted.iter().map(|d| d.name).collect();
+                hosted.iter().copied().find(|d| *d == name).ok_or_else(|| {
                     ConfigError(format!(
-                        "dataset {name:?} is not hosted by this binary (hosted: {names:?})"
+                        "dataset {name:?} is not hosted by this binary (hosted: {hosted:?})"
                     ))
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut instances = BTreeMap::new();
         for dataset in datasets {
-            instances.entry(dataset.name).or_insert_with(|| {
+            instances.entry(dataset).or_insert_with(|| {
                 let engine = open(dataset);
                 if let Err(error) = &engine {
-                    tracing::error!(dataset = dataset.name, %error, "storage engine failed to open");
+                    tracing::error!(dataset, %error, "storage engine failed to open");
                 }
-                Instance {
-                    dataset: dataset.clone(),
-                    engine,
-                }
+                Instance { dataset, engine }
             });
         }
         Ok(Registry { instances })
@@ -154,7 +73,7 @@ impl Registry {
     pub fn is_healthy(&self, quarantined: &BTreeSet<String>) -> bool {
         self.iter().all(|instance| {
             instance.engine.as_ref().is_ok_and(|engine| {
-                quarantined.contains(instance.dataset.name) || engine.health().is_ok()
+                quarantined.contains(instance.dataset) || engine.health().is_ok()
             })
         })
     }
@@ -167,16 +86,16 @@ impl Registry {
 /// and a rebuild replaces all of them, so the instance is deleted and starts empty and quarantined, and B-22 rebuilds it.
 #[cfg(not(madsim))]
 #[allow(clippy::disallowed_methods)] // deletes the unopenable instance's directory
-pub fn open_engine(data_dir: &Path, dataset: &Dataset) -> StorageResult<Arc<dyn StorageEngine>> {
+pub fn open_engine(data_dir: &Path, dataset: &str) -> StorageResult<Arc<dyn StorageEngine>> {
     use crate::storage::rocksdb::RocksDbAdapter;
     use crate::storage::{ErrorContext, StorageError};
-    let path = data_dir.join(dataset.name);
+    let path = data_dir.join(dataset);
     // ponytail: RocksDB defaults; map the resolved dataset budget onto `RocksDbOptions` when budgets are enforced.
-    let open = || RocksDbAdapter::open(&path, dataset.name, &Default::default());
+    let open = || RocksDbAdapter::open(&path, dataset, &Default::default());
     match open() {
         Err(StorageError::Corruption(damage)) => {
             tracing::error!(
-                dataset = dataset.name,
+                dataset,
                 ?damage,
                 "storage cannot open; deleting it to rebuild"
             );
@@ -195,8 +114,8 @@ pub fn open_engine(data_dir: &Path, dataset: &Dataset) -> StorageResult<Arc<dyn 
 }
 
 #[cfg(madsim)]
-pub fn open_engine(data_dir: &Path, dataset: &Dataset) -> StorageResult<Arc<dyn StorageEngine>> {
-    Ok(crate::sim::engine(data_dir, dataset.name))
+pub fn open_engine(data_dir: &Path, dataset: &str) -> StorageResult<Arc<dyn StorageEngine>> {
+    Ok(crate::sim::engine(data_dir, dataset))
 }
 
 #[cfg(test)]

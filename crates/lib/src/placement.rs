@@ -75,6 +75,15 @@ fn ref_hash(key: &[u8]) -> Option<u64> {
     u64::from_str_radix(std::str::from_utf8(&hex[..16]).ok()?, 16).ok()
 }
 
+/// Exclusive upper bound of a half-open hash span, where 0 means 2⁶⁴.
+pub fn span_end(end: u64) -> u128 {
+    if end == 0 {
+        1u128 << 64
+    } else {
+        u128::from(end)
+    }
+}
+
 /// Whether `hash` lies in `span`: `[start, end)`, where `end` 0 means 2⁶⁴.
 pub fn in_span(span: &pb::Span, hash: u64) -> bool {
     hash >= span.start && (span.end == 0 || hash < span.end)

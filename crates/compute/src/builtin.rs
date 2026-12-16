@@ -1,19 +1,19 @@
 //! Built-in customer-KV namespace actor (#126 / S-18), over the shared execution and volume seams.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bedrock_lib::actors::{Kind, Topology};
+use bedrock_lib::actors::Topology;
 use bedrock_lib::kv::{self, Item, Lifecycle, Reply, Request, Stored, Write, request::Operation};
 use bedrock_lib::volume as pb;
 use prometheus_client::metrics::counter::Counter;
 use prost::Message;
 use tonic::Status;
 
-use crate::actors::storage::{Storage, now_ms};
+use crate::actors::storage::Storage;
 use crate::actors::volume;
-use crate::runtime::{self, ExecutionSpec, Instance};
+use crate::runtime::{self, Instance};
 
 const META: &[u8] = b"m";
 const DATA: &[u8] = b"d/";
@@ -21,53 +21,27 @@ const RETRY: &[u8] = b"r/";
 const EVENT: &[u8] = b"e/";
 const CLEAN_PAGE: u32 = 32;
 
-/// Adds KV to an existing executor; every other execution spec keeps its original executor.
-pub struct KvExecutor {
+/// Built-in handler for `Kind::Kv`, registered on [`runtime::RustExecutor`].
+pub fn kv_handler(
+    admin: &bedrock_lib::admin::Admin,
     directory: Arc<kv::DirectoryView>,
-    fallback: Arc<dyn runtime::Executor>,
-    quota_rejections: Counter,
-}
-
-impl KvExecutor {
-    pub fn new(
-        admin: &bedrock_lib::admin::Admin,
-        directory: Arc<kv::DirectoryView>,
-        fallback: Arc<dyn runtime::Executor>,
-    ) -> Self {
-        let quota_rejections = Counter::default();
-        admin.register(
-            "kv_quota_rejections",
-            "KV actor writes refused by the storage quota",
-            quota_rejections.clone(),
-        );
-        Self {
-            directory,
-            fallback,
-            quota_rejections,
-        }
-    }
-}
-
-#[async_trait]
-impl runtime::Executor for KvExecutor {
-    async fn start(
-        &self,
-        spec: ExecutionSpec,
-    ) -> std::result::Result<Box<dyn Instance>, runtime::Error> {
-        if spec.builtin() != Some(Kind::Kv) {
-            return self.fallback.start(spec).await;
-        }
-        let ExecutionSpec::Actor { actor, storage } = spec else {
-            unreachable!("builtin identified an actor")
-        };
-        Ok(Box::new(Kv {
-            directory: self.directory.clone(),
+) -> runtime::Handler {
+    let quota_rejections = Counter::default();
+    admin.register(
+        "kv_quota_rejections",
+        "KV actor writes refused by the storage quota",
+        quota_rejections.clone(),
+    );
+    Arc::new(move |actor, storage| {
+        Box::new(Kv {
+            directory: directory.clone(),
             actor,
             storage,
-            quota_rejections: self.quota_rejections.clone(),
+            quota_rejections: quota_rejections.clone(),
             cleanup: [DATA.to_vec(), EVENT.to_vec(), RETRY.to_vec()],
-        }))
-    }
+            verified_region: None,
+        })
+    })
 }
 
 struct Kv {
@@ -76,6 +50,8 @@ struct Kv {
     storage: Storage,
     quota_rejections: Counter,
     cleanup: [Vec<u8>; 3],
+    /// Home region for which `self.actor` was already verified canonical against topology.
+    verified_region: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -170,17 +146,20 @@ impl Kv {
         if record.state != Lifecycle::Active as i32 {
             return Err(Status::failed_precondition("namespace is deleting").into());
         }
-        let (topology, _) = Topology::read(&self.directory.client, &record.home_region, 0)
-            .await
-            .map_err(|e| Status::unavailable(e.to_string()))?;
-        let regions = BTreeMap::from([(record.home_region.clone(), topology)]);
-        let canonical = kv::actor(&regions, &record.home_region, &record.id)
-            .map_err(|e| Status::data_loss(e.to_string()))?;
-        if self.actor != canonical {
-            return Err(Status::permission_denied("noncanonical KV actor identity").into());
+        if self.verified_region.as_deref() != Some(record.home_region.as_str()) {
+            let (topology, _) = Topology::read(&self.directory.client, &record.home_region, 0)
+                .await
+                .map_err(|e| Status::unavailable(e.to_string()))?;
+            let regions = BTreeMap::from([(record.home_region.clone(), topology)]);
+            let canonical = kv::actor(&regions, &record.home_region, &record.id)
+                .map_err(|e| Status::data_loss(e.to_string()))?;
+            if self.actor != canonical {
+                return Err(Status::permission_denied("noncanonical KV actor identity").into());
+            }
+            self.verified_region = Some(record.home_region.clone());
         }
         let meta = self.meta().await?;
-        let now = now_ms();
+        let now = bedrock_lib::wall_ms();
         match request
             .operation
             .ok_or_else(|| Status::invalid_argument("missing KV operation"))?
@@ -191,13 +170,31 @@ impl Kv {
                 if get.keys.is_empty() || get.keys.len() > 100 {
                     return Err(Status::invalid_argument("GET requires 1 to 100 keys").into());
                 }
+                for key in &get.keys {
+                    valid_key(key)?;
+                }
+                let unique: Vec<Vec<u8>> = get
+                    .keys
+                    .iter()
+                    .map(|k| prefixed(DATA, k))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let mut rows = BTreeMap::new();
+                for batch in unique.chunks(32) {
+                    let keys = batch.to_vec();
+                    rows.extend(previous_rows(
+                        &keys,
+                        self.storage.get(keys.clone()).await?,
+                        &meta,
+                    )?);
+                }
                 let mut reply = answer(&meta);
                 let mut size = 0;
                 for key in get.keys {
-                    valid_key(&key)?;
-                    let value = self
-                        .row(&key, &meta)
-                        .await?
+                    let value = rows
+                        .get(&prefixed(DATA, &key))
+                        .and_then(|v| v.clone())
                         .filter(|v| !v.expired(now / 1000));
                     size += value.as_ref().map_or(0, Message::encoded_len);
                     if size > kv::MAX_REQUEST {
@@ -248,14 +245,6 @@ impl Kv {
                 Ok(meta)
             }
         }
-    }
-
-    async fn row(&self, key: &[u8], meta: &Meta) -> Result<Option<Stored>> {
-        Ok(self
-            .bytes(prefixed(DATA, key))
-            .await?
-            .map(|bytes| decode_row(&bytes, meta))
-            .transpose()?)
     }
 
     async fn write(
