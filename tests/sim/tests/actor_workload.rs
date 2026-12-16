@@ -349,6 +349,7 @@ fn compute(ip: &'static str, shared: Arc<Shared>, bug: Option<Bug>) -> NodeHandl
                 sockets: Default::default(),
                 sibling_relays: BTreeMap::new(),
                 workerd: None,
+                compiled: None,
             },
             Arc::new(RustExecutor::new([(Kind::Queue, counter)])),
         )

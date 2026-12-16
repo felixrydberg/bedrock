@@ -25,20 +25,35 @@
 //! CDN (B-35), and its calls have no storage. Customer WebSocket handlers, `ASSETS`, KV bindings, JS RPC on stubs, and
 //! restarting an awake object on a newly active deployment are follow-ups (user decision 2026-12-13).
 //!
+//! Compiled bundles (#99 / B-48): an adapter whose [`Sandbox::runtime`] names one compiles a bundle's code with
+//! [`Sandbox::compile`], and the executor caches the output as an ordinary CDN artifact under a reserved retention ID
+//! ([`cdn::compiled_id`]) in the deployments' namespace, keyed by the bundle's hash, the runtime (version and target)
+//! and the compatibility date. A cold load reads the cache beside the bundle; a hit launches without compiling, and a
+//! miss, an entry unreadable within [`COMPILED_BUDGET`] or one the adapter rejects compiles and, once that output
+//! launched, publishes it (B-33) in the background. Output that does not compile or launch falls back to the source, so
+//! none of it ever fails a request. workerd names no runtime yet, as it cannot export compiled code (user decision
+//! 2026-12-13). Entries are never released yet, and every compute host that publishes holds the write API's token, so
+//! hosts trust each other's compiled bytes.
+//!
 //! Limits: a bundle has no CPU or wall-time limit yet, and an object calling itself, or two objects calling each other,
 //! wait on their own input gates.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bedrock_lib::actors::{ActorId, ActorNamespace, Kind};
-use bedrock_lib::cdn::Hash;
+use bedrock_lib::admin::Admin;
+use bedrock_lib::cdn::{self, File, Hash, Publisher};
 use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::GATEWAY;
 use bedrock_lib::deploy::{self, Deployment, Settings};
 use bedrock_lib::volume as pb;
+use prometheus_client::encoding::EncodeLabelSet;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
 use prost::Message;
 use prost::bytes::Bytes;
 use rusqlite::types::{Value, ValueRef};
@@ -78,6 +93,9 @@ pub struct Bundle {
     pub hash: Hash,
     pub code: Bytes,
     pub settings: Settings,
+    /// [`Sandbox::compile`]'s output for this code, runtime and compatibility date, from the cache or just compiled.
+    /// An adapter refuses output it cannot load, and the executor then compiles afresh.
+    pub compiled: Option<Bytes>,
 }
 
 /// Whom a call runs.
@@ -106,6 +124,21 @@ pub enum Call {
 pub trait Sandbox: Send + Sync {
     /// Loads a bundle. The executor keeps the result warm and calls it for every target of the bundle.
     async fn launch(&self, bundle: Arc<Bundle>) -> Result<Arc<dyn Loaded>, Error>;
+
+    /// The runtime version and target compiled output belongs to, such as `test-1/x86_64-linux`; `None` or empty when
+    /// the adapter has no compiled form, as workerd has none yet (#99 / B-48).
+    fn runtime(&self) -> Option<String> {
+        None
+    }
+
+    /// Compiles a bundle's code for `compatibility_date` (the deployment's; empty takes the adapter's default). It
+    /// sees only what the cache key holds, never `vars` or bindings: deployments and tenants with the same code share
+    /// the output.
+    async fn compile(&self, _code: &Bytes, _compatibility_date: &str) -> Result<Bytes, Error> {
+        Err(Error::Unsupported(
+            "this sandbox has no compiled form".into(),
+        ))
+    }
 }
 
 /// A loaded bundle; dropping it stops it.
@@ -241,9 +274,42 @@ pub trait Services: Send + Sync {
     async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error>;
     /// A binding's event for another actor, through this cell's Gateway; answers the actor's payload.
     async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error>;
+    /// The compiled output cached under `key` (#99 / B-48), or `None`.
+    async fn compiled(&self, _key: &Hash) -> Result<Option<Bytes>, Error> {
+        Ok(None)
+    }
+    /// Caches `compiled` under `key`; answers the CDN revision from which it is readable.
+    async fn publish_compiled(&self, _key: &Hash, _compiled: Bytes) -> Result<u64, Error> {
+        Ok(0)
+    }
 }
 
-pub struct ClientServices(pub Arc<Client>);
+pub struct ClientServices {
+    pub client: Arc<Client>,
+    /// Publishes compiled output; without it the host only reads the cache.
+    pub publisher: Option<Arc<Publisher>>,
+}
+
+/// The path of a compiled-cache entry's one row, under [`cdn::compiled_id`].
+const COMPILED_PATH: &str = "compiled";
+
+/// How long a cold load waits for the compiled cache. The Gateway gives a whole invocation 60 s, and one hung CDN node
+/// may hold a read for [`cdn::DEADLINE`].
+const COMPILED_BUDGET: Duration = Duration::from_secs(5);
+
+/// The cache key: the bundle's hash, the runtime and the compatibility date, each length-prefixed.
+pub fn compiled_key(bundle: &Hash, runtime: &str, compatibility_date: &str) -> Hash {
+    let mut input = Vec::new();
+    for part in [
+        &bundle.0[..],
+        runtime.as_bytes(),
+        compatibility_date.as_bytes(),
+    ] {
+        input.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        input.extend_from_slice(part);
+    }
+    Hash::of(&input)
+}
 
 fn unavailable(status: Status) -> Error {
     Error::Handler(format!("{}: {}", status.code(), status.message()))
@@ -252,7 +318,7 @@ fn unavailable(status: Status) -> Error {
 #[async_trait]
 impl Services for ClientServices {
     async fn namespace(&self, id: &str) -> Result<ActorNamespace, Error> {
-        ActorNamespace::read(&self.0, id, 0)
+        ActorNamespace::read(&self.client, id, 0)
             .await
             .map_err(|e| Error::Handler(format!("actor namespace {id}: {e}")))?
             .0
@@ -267,7 +333,7 @@ impl Services for ClientServices {
     ) -> Result<Deployment, Error> {
         // A pinned id comes with the revision its caller saw it active at, so `min_revision` already reads its live record.
         let (id, revision) = if deployment.is_empty() {
-            deploy::active_at(&self.0, worker, min_revision)
+            deploy::active_at(&self.client, worker, min_revision)
                 .await
                 .map_err(unavailable)?
                 .ok_or_else(|| {
@@ -276,7 +342,7 @@ impl Services for ClientServices {
         } else {
             (deployment.to_owned(), min_revision)
         };
-        deploy::get(&self.0, &id, revision)
+        deploy::get(&self.client, &id, revision)
             .await
             .map_err(unavailable)?
             .filter(|record| record.worker_id == worker)
@@ -286,16 +352,49 @@ impl Services for ClientServices {
     }
 
     async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
-        bedrock_lib::cdn::get_artifact(&self.0, hash)
+        cdn::get_artifact(&self.client, hash)
             .await
             .map_err(unavailable)?
             .ok_or_else(|| Error::Handler("the CDN has no such bundle".into()))
     }
 
     async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
-        crate::bindings::call(&self.0, actor, payload)
+        crate::bindings::call(&self.client, actor, payload)
             .await
             .map_err(unavailable)
+    }
+
+    async fn compiled(&self, key: &Hash) -> Result<Option<Bytes>, Error> {
+        let row = cdn::get_path(
+            &self.client,
+            deploy::ASSETS,
+            &cdn::compiled_id(key),
+            COMPILED_PATH,
+            0,
+        )
+        .await
+        .map_err(unavailable)?;
+        match row {
+            Some(row) => cdn::get_artifact(&self.client, &row.sha256)
+                .await
+                .map_err(unavailable),
+            None => Ok(None),
+        }
+    }
+
+    async fn publish_compiled(&self, key: &Hash, compiled: Bytes) -> Result<u64, Error> {
+        let Some(publisher) = &self.publisher else {
+            return Ok(0);
+        };
+        let file = File {
+            path: Some(COMPILED_PATH.into()),
+            content_type: "application/octet-stream".into(),
+            bytes: compiled,
+        };
+        publisher
+            .publish(deploy::ASSETS, &cdn::compiled_id(key), &[file])
+            .await
+            .map_err(|e| Error::Handler(format!("publishing compiled output: {e}")))
     }
 }
 
@@ -304,10 +403,17 @@ type Load = (Arc<dyn Loaded>, Arc<Settings>);
 /// and awake objects keep their own reference until they end.
 type Warm = BTreeMap<String, ((Vec<u8>, Vec<u8>), Arc<OnceCell<Load>>)>;
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct Outcome {
+    outcome: &'static str,
+}
+
 /// Runs customer code: Durable Objects (kind `do`) and stateless Workers.
 pub struct SandboxExecutor {
     sandbox: Arc<dyn Sandbox>,
     services: Arc<dyn Services>,
+    /// Compiled-cache lookups by outcome.
+    cache: Family<Outcome, Counter>,
     // ponytail: every Worker this host ran stays warm until the process ends; evict the least recently used once a
     // host runs more Workers than fit.
     warm: Mutex<Warm>,
@@ -319,9 +425,93 @@ impl SandboxExecutor {
         Self {
             sandbox,
             services,
+            cache: Family::default(),
             warm: Mutex::default(),
             instances: Default::default(),
         }
+    }
+
+    /// Exports the compiled-cache counter, labelled by `cell`.
+    pub fn register(&self, admin: &Admin, cell: &str) {
+        admin.register_labelled(vec![("cell", cell.to_owned())], |registry| {
+            registry.register(
+                "compute_compiled_cache",
+                "Compiled Worker cache lookups by outcome: hit, miss, rejected, compile_failed, publish_failed",
+                self.cache.clone(),
+            );
+        });
+    }
+
+    fn count(&self, outcome: &'static str) {
+        self.cache.get_or_create(&Outcome { outcome }).inc();
+    }
+
+    /// Launches `hash`'s bundle, through the compiled cache when the sandbox has a compiled form.
+    async fn launch(&self, hash: Hash, settings: Settings) -> Result<Arc<dyn Loaded>, Error> {
+        let bundle = |code: &Bytes, compiled| {
+            Arc::new(Bundle {
+                hash,
+                code: code.clone(),
+                settings: settings.clone(),
+                compiled,
+            })
+        };
+        let Some(runtime) = self.sandbox.runtime().filter(|r| !r.is_empty()) else {
+            let code = self.services.bundle(&hash).await?;
+            return self.sandbox.launch(bundle(&code, None)).await;
+        };
+        let date = &settings.compatibility_date;
+        let key = compiled_key(&hash, &runtime, date);
+        let (code, cached) = tokio::join!(
+            self.services.bundle(&hash),
+            tokio::time::timeout(COMPILED_BUDGET, self.services.compiled(&key))
+        );
+        let code = code?;
+        let cached =
+            cached.unwrap_or_else(|_| Err(Error::Handler("the compiled cache timed out".into())));
+        match cached {
+            Ok(Some(compiled)) => match self.sandbox.launch(bundle(&code, Some(compiled))).await {
+                Ok(loaded) => {
+                    self.count("hit");
+                    return Ok(loaded);
+                }
+                Err(error) => {
+                    tracing::warn!(%key, %error, "cached compiled output refused; compiling");
+                    self.count("rejected");
+                }
+            },
+            Ok(None) => self.count("miss"),
+            Err(error) => {
+                tracing::debug!(%key, %error, "compiled cache unreadable; compiling");
+                self.count("miss");
+            }
+        }
+        let fresh = async {
+            let compiled = self.sandbox.compile(&code, date).await?;
+            let bundle = bundle(&code, Some(compiled.clone()));
+            Ok::<_, Error>((self.sandbox.launch(bundle).await?, compiled))
+        };
+        let (loaded, compiled) = match fresh.await {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                tracing::warn!(%hash, %error, "compiled output failed; launching from source");
+                self.count("compile_failed");
+                return self.sandbox.launch(bundle(&code, None)).await;
+            }
+        };
+        // Only output that launched is published; it replaces an entry that was refused.
+        let (services, cache) = (self.services.clone(), self.cache.clone());
+        tokio::spawn(async move {
+            if let Err(error) = services.publish_compiled(&key, compiled).await {
+                tracing::warn!(%key, %error, "publishing compiled output failed");
+                cache
+                    .get_or_create(&Outcome {
+                        outcome: "publish_failed",
+                    })
+                    .inc();
+            }
+        });
+        Ok(loaded)
     }
 
     /// The warm load of `worker`'s `deployment`, or of its active one when that is empty, and that deployment's owner.
@@ -357,13 +547,8 @@ impl SandboxExecutor {
         let loaded = cell
             .get_or_try_init(|| async {
                 let settings = deployment.settings().map_err(unavailable)?;
-                let code = self.services.bundle(&hash).await?;
-                let bundle = Arc::new(Bundle {
-                    hash,
-                    code,
-                    settings: settings.clone(),
-                });
-                Ok::<_, Error>((self.sandbox.launch(bundle).await?, Arc::new(settings)))
+                let loaded = self.launch(hash, settings.clone()).await?;
+                Ok::<_, Error>((loaded, Arc::new(settings)))
             })
             .await?;
         Ok((loaded.clone(), deployment.owner))

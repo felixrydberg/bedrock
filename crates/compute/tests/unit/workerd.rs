@@ -249,6 +249,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
             hash: Hash::of(BUNDLE.as_bytes()),
             code: Bytes::from_static(BUNDLE.as_bytes()),
             settings,
+            compiled: None,
         }))
         .await
         .unwrap();
@@ -453,6 +454,7 @@ fn workerd_dies_with_its_host() {
                 hash: Hash::of(BUNDLE.as_bytes()),
                 code: Bytes::from_static(BUNDLE.as_bytes()),
                 settings: Settings::default(),
+                compiled: None,
             });
             // Never dropped: only the kernel can stop it.
             std::mem::forget(sandbox.launch(bundle).await.unwrap());
