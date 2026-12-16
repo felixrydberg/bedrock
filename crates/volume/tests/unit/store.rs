@@ -1829,6 +1829,36 @@ fn a_copy_finished_after_a_set_forgot_it_is_not_held_and_reports_forget_nothing(
     );
 }
 
+/// Two owners that both lost a range's trust this way waited for each other's repair pages for good (#85 / B-59).
+#[test]
+fn a_hold_that_did_not_go_through_keeps_the_span_trusted_unless_a_copy_began() {
+    let store = store();
+    store.initialize(true).unwrap();
+    store.hold(0, 10, 1).unwrap();
+    // A pushed set forgets another span while this one, which needs no copy, is about to be held.
+    let forgotten = store.start_copy(10, 20, 1);
+    store.keep(&[(10, 20, 1)], &[(0, 10, 0)]).unwrap();
+    assert!(!store.finish_copy(10, 20, 1, forgotten, true).unwrap());
+    assert!(store.trusts(10, 20));
+    assert!(!store.trusts(0, 10), "the forgotten span needs a repair");
+
+    let forgotten = store.start_copy(10, 20, 1);
+    store.clear(10, 20).unwrap();
+    assert!(!store.finish_copy(10, 20, 1, forgotten, false).unwrap());
+    assert!(!store.trusts(10, 20), "a copy cut short is not trusted");
+}
+
+#[test]
+fn a_span_copied_again_stays_untrusted_when_another_is_forgotten() {
+    let store = store();
+    store.initialize(true).unwrap();
+    store.clear(0, 10).unwrap();
+    store.hold(0, 10, 2).unwrap();
+    store.hold(10, 20, 1).unwrap();
+    store.keep(&[(0, 10, 2)], &[(10, 20, 1)]).unwrap();
+    assert!(!store.trusts(0, 10) && !store.trusts(10, 20));
+}
+
 #[test]
 fn a_sealed_slot_does_not_skip_to_s3() {
     let store = store();

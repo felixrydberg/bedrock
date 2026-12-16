@@ -176,7 +176,7 @@ pub(super) struct Marks {
     pub(super) held: Spans,
     pub(super) sealed: Spans,
     pub(super) repaired: Spans,
-    /// Spans a fresh store no longer trusts: it held or copied into them, then forgot or cleared them (seed 16, #85 /
+    /// Spans a fresh store no longer trusts: it forgot or cleared them, and every copy clears first (seed 16, #85 /
     /// B-59). Grow-only.
     pub(super) stale: Spans,
     pub(super) initialized: bool,
@@ -220,9 +220,9 @@ impl Store {
         marks.initialized.then_some(marks.fresh)
     }
 
-    /// Whether a range given `ready` may be held without a copy: the store started fresh and never forgot, failed a copy
-    /// into or cleared any of `[start, end)`, so it holds every promise it gave there. A forget elsewhere leaves it
-    /// trusted (seed 16, #85 / B-59).
+    /// Whether a range given `ready` may be held without a copy: the store started fresh and never forgot or cleared any
+    /// of `[start, end)`, so it holds every promise it gave there. A forget elsewhere, or a hold that did not go through
+    /// before anything was cleared, leaves it trusted (seed 16, #85 / B-59).
     pub fn trusts(&self, start: u64, end: u64) -> bool {
         let marks = self.marks();
         marks.initialized && marks.fresh && !marks.stale.overlaps(start, end)
@@ -284,8 +284,8 @@ impl Store {
 
     /// Ends the copy of `[start, end)` that [`Store::start_copy`] began, and holds it for `generation` if it `copied` and
     /// no held span or copy was forgotten since `start_copy` returned `forgotten`: the copy may then be stale. Both happen
-    /// under the marks lock, so a [`Store::keep`] either sees the copy being made or the span held. A copy it does not
-    /// hold may have left part of a stale copy behind, so the span is no longer trusted. Returns whether it holds.
+    /// under the marks lock, so a [`Store::keep`] either sees the copy being made or the span held. Returns whether it
+    /// holds. A copy cut short needs no mark here: [`Store::clear`] ended the span's trust before the first record.
     pub fn finish_copy(
         &self,
         start: u64,
@@ -300,8 +300,6 @@ impl Store {
             if copied && m.forgotten == forgotten {
                 m.held.add_generation(start, end, generation);
                 held = true;
-            } else {
-                m.stale.add(start, end);
             }
         })?;
         Ok(held)
@@ -345,11 +343,12 @@ impl Store {
                 m.forgotten += 1;
             }
             if stays != m.held {
-                for (s, e) in m.held.list() {
-                    m.stale.add(s, e);
-                }
+                let mut lost = m.held.clone();
                 for (s, e) in stays.list() {
-                    m.stale.remove(s, e);
+                    lost.remove(s, e);
+                }
+                for (s, e) in lost.list() {
+                    m.stale.add(s, e);
                 }
                 m.held = stays.clone();
                 m.forgotten += 1;
