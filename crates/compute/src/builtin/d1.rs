@@ -4,7 +4,7 @@
 //! - **Requests** are encoded [`pb::HttpRequest`]s of Cloudflare's query API: `POST …/query` or `POST …/raw` with
 //!   `{"sql", "params"}` or `{"batch": [{"sql", "params"}, …]}`. A Worker binding sends the same requests through the
 //!   cell Gateway; the public route (API key → `bedrock-owner`) is a follow-up on the Gateway.
-//! - **Atomicity.** Every statement of a request runs in one [`Storage::sql`] transaction, so one failure rolls them all
+//! - **Atomicity.** Every statement of a request runs in one [`Storage::sql_until`] transaction, so one failure rolls them all
 //!   back, and the transaction is one volume entry that commits whole or not at all, also across a holder kill.
 //! - **Answers** use Cloudflare's v4 envelope (`result`, `success`, `errors`, `messages`). A statement's error is
 //!   `D1_ERROR: <SQLite message>: SQLITE_<CODE>` with code 7500; Cloudflare's documented limits (Workers Paid) are set on
@@ -206,14 +206,12 @@ impl D1 {
         let deadline = bedrock_lib::monotonic_now() + d1::TIMEOUT;
         let ran = self
             .storage
-            .sql(|tx| {
-                storage::deadline(deadline, || {
-                    run(tx, &queries, raw, &bedrock_lib::monotonic_now)
-                })
+            .sql_until(deadline, |tx| {
+                run(tx, &queries, raw, &bedrock_lib::monotonic_now)
             })
             .await;
         match ran {
-            Ok(Ok(statements)) => Ok(statements),
+            Ok(Ok((statements, size))) => Ok(sized(statements, size)),
             Ok(Err(error)) => Err(refusal(&error).into()),
             // Nothing was appended: the writer still serves, so the batch is refused like any other.
             Err(volume::Error::TooLarge(bytes)) => Err(sql_error(format!(
@@ -377,14 +375,17 @@ pub(crate) fn run(
             Ok(())
         })?;
     }
-    let size_after =
-        tx.query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0))? * PAGE as i64;
-    for result in &mut results {
-        result.meta["size_after"] = json!(size_after);
-    }
     // The last statement may have ended past the deadline without reaching a check.
     storage::in_time()?;
     Ok(results)
+}
+
+/// The statements with the database's committed size: FTS5 writes part of its index only as SQLite commits.
+pub(crate) fn sized(mut statements: Vec<Statement>, size: u64) -> Vec<Statement> {
+    for statement in &mut statements {
+        statement.meta["size_after"] = json!(size);
+    }
+    statements
 }
 
 fn statement_result(
@@ -463,7 +464,7 @@ fn statement_result(
     }
     grow(STATEMENT_BYTES + out.len())?;
     let changes = tx.total_changes() - changes;
-    let last_row_id = storage::inserted(tx).unwrap_or(0);
+    let last_row_id = storage::inserted(tx)?.unwrap_or(0);
     // SQLite counts the steps of full table scans, one fewer than the rows visited. Rows visited through an index are
     // counted only when returned: the bundled SQLite is built without per-loop scan statistics.
     let steps = statement.get_status(StatementStatus::FullscanStep);

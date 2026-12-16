@@ -301,3 +301,38 @@ fn foreign_keys_are_on() {
         .unwrap();
     assert_eq!(on, 1);
 }
+
+/// FTS5 keeps new index entries in memory and writes them as SQLite commits, so the size is the committed one and the
+/// deadline covers the commit (#119 / S-11).
+#[test]
+fn a_commit_is_measured_and_held_to_the_deadline() {
+    let mut db = Db::new(0);
+    let create = |tx: &Transaction<'_>| tx.execute_batch("CREATE VIRTUAL TABLE d USING fts5(b)");
+    db.attempt(&create, None).unwrap().0.unwrap();
+    let insert = |tx: &Transaction<'_>| {
+        tx.execute_batch(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 20000)
+             INSERT INTO d SELECT hex(x * 7919) FROM c",
+        )?;
+        tx.query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0))
+    };
+    let soon = || Some(bedrock_lib::monotonic_now() + std::time::Duration::from_secs(60));
+    let late = |tx: &Transaction<'_>| {
+        insert(tx)?;
+        DEADLINE.set(Some(bedrock_lib::monotonic_now()));
+        Ok(())
+    };
+    let (interrupted, changes) = db.attempt(&late, soon()).unwrap();
+    assert_eq!(
+        interrupted.unwrap_err().sqlite_error_code(),
+        Some(rusqlite::ErrorCode::OperationInterrupted)
+    );
+    assert!(changes.is_empty());
+    assert_eq!(query(&mut db, "SELECT count(*) FROM d").unwrap(), 0);
+
+    let (committed, _) = db.attempt(&insert, soon()).unwrap();
+    let (before_commit, size) = committed.unwrap();
+    assert!(size > before_commit as u64 * PAGE as u64);
+    let pages = query(&mut db, "PRAGMA page_count").unwrap();
+    assert_eq!(size, pages as u64 * PAGE as u64);
+}

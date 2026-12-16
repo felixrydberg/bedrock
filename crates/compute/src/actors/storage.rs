@@ -183,7 +183,18 @@ impl Storage {
         &self,
         f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
     ) -> Result<rusqlite::Result<R>, Error> {
-        self.transaction(f, None).await
+        let committed = self.transaction(f, None, None).await?;
+        Ok(committed.map(|(result, _)| result))
+    }
+
+    /// [`Storage::sql`] under a [`deadline`] that covers SQLite's own commit too, but not the wait for the quorum; also
+    /// returns the database's size in bytes as committed (#119 / S-11).
+    pub async fn sql_until<R>(
+        &self,
+        at: tokio::time::Instant,
+        f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
+    ) -> Result<rusqlite::Result<(R, u64)>, Error> {
+        self.transaction(f, None, Some(at)).await
     }
 
     /// Commits SQLite pages and the alarm atomically; a failed transaction changes neither.
@@ -192,14 +203,17 @@ impl Storage {
         f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
         at_ms: Option<u64>,
     ) -> Result<rusqlite::Result<R>, Error> {
-        self.transaction(f, Some(pb::Alarm { at_ms })).await
+        let alarm = Some(pb::Alarm { at_ms });
+        let committed = self.transaction(f, alarm, None).await?;
+        Ok(committed.map(|(result, _)| result))
     }
 
     async fn transaction<R>(
         &self,
         f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
         alarm: Option<pb::Alarm>,
-    ) -> Result<rusqlite::Result<R>, Error> {
+        at: Option<tokio::time::Instant>,
+    ) -> Result<rusqlite::Result<(R, u64)>, Error> {
         self.check()?;
         let _serial = self.0.sql.lock().await;
         // The transaction before may have fenced the storage while this one waited.
@@ -221,24 +235,7 @@ impl Storage {
             let (outcome, pages) = {
                 let mut guard = self.lock();
                 let db = guard.as_mut().expect("opened above");
-                let result = db.connection().and_then(|c| run(c, &f));
-                let mut pages = lock(&db.pages);
-                let outcome = match (pages.missing.take(), result) {
-                    // Whatever the transaction did, SQLite's state may have used the page it could not read: start
-                    // again from a new connection over the synced pages.
-                    (Some(page), _) => {
-                        pages.discard();
-                        drop(pages);
-                        db.connection = None;
-                        Err(page)
-                    }
-                    (None, Err(error)) => {
-                        pages.discard();
-                        Ok((Err(error), Vec::new()))
-                    }
-                    (None, Ok(result)) => Ok((Ok(result), pages.sync())),
-                };
-                (outcome, db.pages.clone())
+                (db.attempt(&f, at), db.pages.clone())
             };
             match outcome {
                 Err(page) => {
@@ -345,7 +342,8 @@ pub(crate) fn in_time() -> rusqlite::Result<()> {
 
 /// Runs `f`, whose statements are customer SQL (#118 / S-10): while it runs, statements prepared on this thread may not
 /// name a table starting `_cf_` (the hidden tables), attach a database, control the transaction, create a temporary object
-/// (it would live on this connection only, which closes on a page miss) or run a pragma outside [`PRAGMAS`]. SQLite asks the authorizer while it prepares, on the calling thread.
+/// (it would live on this connection only, which closes on a page miss) or run a pragma outside [`PRAGMAS`]. SQLite asks
+/// the authorizer while it prepares, on the calling thread.
 pub fn guarded<R>(f: impl FnOnce() -> R) -> R {
     struct Reset;
     impl Drop for Reset {
@@ -372,17 +370,19 @@ pub(crate) fn inserting<R>(prepare: impl FnOnce() -> R) -> R {
 
 /// The last row ID the statement of the last [`inserting`] itself inserted: none for a table without row IDs, for an
 /// UPSERT that updated, or for rows only its triggers inserted.
-pub(crate) fn inserted(connection: &Connection) -> Option<i64> {
-    INSERTED.get().then(|| connection.last_insert_rowid())
-}
-
-/// Whether a row inserted into `table` is one of `target`'s: the table itself, or the shadow table that holds a virtual
-/// table's row IDs, as SQLite reports no insert into the virtual table itself.
-fn holds(target: &str, table: &str) -> bool {
-    !target.is_empty()
-        && table
-            .strip_prefix(target)
-            .is_some_and(|rest| matches!(rest, "" | "_content" | "_docsize" | "_rowid"))
+pub(crate) fn inserted(connection: &Connection) -> rusqlite::Result<Option<i64>> {
+    let target = TARGET.with_borrow(|target| target.clone().unwrap_or_default());
+    // The hook reports no insert into a virtual table, which has no root page. Such a table takes no UPSERT, so any row
+    // it changed was inserted.
+    let inserted = INSERTED.get()
+        || !target.is_empty()
+            && connection.changes() > 0
+            && connection
+                .prepare(
+                    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND rootpage = 0 AND name = ?",
+                )?
+                .exists([target])?;
+    Ok(inserted.then(|| connection.last_insert_rowid()))
 }
 
 /// The pragmas customer SQL may run, as Cloudflare's, and `data_version`, which FTS5 reads itself.
@@ -408,15 +408,15 @@ const PRAGMAS: &[&str] = &[
     "reverse_unordered_selects",
 ];
 
-/// Installs the authorizer [`guarded`] relies on, the hook behind [`inserted`], and SQLite's defensive mode, which refuses writes to the schema
-/// table.
+/// Installs the authorizer [`guarded`] relies on, the hook behind [`inserted`], and SQLite's defensive mode, which
+/// refuses writes to the schema table.
 pub fn restrict(connection: &mut Connection) -> rusqlite::Result<()> {
     use rusqlite::config::DbConfig;
     use rusqlite::hooks::{Action, AuthAction, AuthContext, Authorization};
     connection.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     connection.update_hook(Some(|action, _: &str, table: &str, _| {
         if action == Action::SQLITE_INSERT
-            && TARGET.with_borrow(|target| target.as_deref().is_some_and(|t| holds(t, table)))
+            && TARGET.with_borrow(|target| target.as_deref() == Some(table))
         {
             INSERTED.set(true);
         }
@@ -520,7 +520,42 @@ impl Db {
         }
         Ok(self.connection.as_mut().expect("opened above"))
     }
+
+    /// Runs `f` in a transaction and commits it, both within the deadline `at`: its result and the committed size, with
+    /// the changes to append, or the page it missed.
+    fn attempt<R>(
+        &mut self,
+        f: &impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
+        at: Option<tokio::time::Instant>,
+    ) -> Result<Attempt<R>, u32> {
+        let result = self.connection().and_then(|c| match at {
+            Some(at) => deadline(at, || run(c, f)),
+            None => run(c, f),
+        });
+        let mut pages = lock(&self.pages);
+        match (pages.missing.take(), result) {
+            // Whatever the transaction did, SQLite's state may have used the page it could not read: start again from
+            // a new connection over the synced pages.
+            (Some(page), _) => {
+                pages.discard();
+                drop(pages);
+                self.connection = None;
+                Err(page)
+            }
+            (None, Err(error)) => {
+                pages.discard();
+                Ok((Err(error), Vec::new()))
+            }
+            (None, Ok(result)) => {
+                let changes = pages.sync();
+                Ok((Ok((result, pages.size)), changes))
+            }
+        }
+    }
 }
+
+/// A finished transaction: its result and the database's size, and the changes to append.
+type Attempt<R> = (rusqlite::Result<(R, u64)>, Vec<pb::Change>);
 
 impl Drop for Db {
     fn drop(&mut self) {

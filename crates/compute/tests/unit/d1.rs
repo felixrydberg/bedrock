@@ -150,7 +150,7 @@ fn results_and_meta_have_cloudflares_shape() {
         (&json!(2), &json!(2), &json!(2))
     );
     assert_eq!(meta["changed_db"], json!(true));
-    assert!(meta["size_after"].is_u64() && meta["duration"].is_f64());
+    assert!(meta["duration"].is_f64());
     // An UPDATE keeps the earlier insert's row ID in SQLite, but reports none.
     let updated = exec(
         &mut connection,
@@ -258,6 +258,7 @@ fn row_ids_are_reported_only_for_rows_inserted() {
         "CREATE TRIGGER wt AFTER INSERT ON w BEGIN INSERT INTO w_audit VALUES (NULL); END",
         "CREATE TRIGGER tt AFTER UPDATE ON t BEGIN INSERT INTO w_audit VALUES (NULL); END",
         "CREATE VIRTUAL TABLE docs USING fts5(body)",
+        "CREATE VIRTUAL TABLE bare USING fts5(body, content='', columnsize=0)",
         "INSERT INTO t (id, v) VALUES (5, 'a')",
         "INSERT INTO w VALUES ('a')",
         "INSERT INTO t (id, v) VALUES (5, 'b') ON CONFLICT (id) DO UPDATE SET v = excluded.v",
@@ -265,6 +266,7 @@ fn row_ids_are_reported_only_for_rows_inserted() {
         "INSERT INTO docs (rowid, body) VALUES (8, 'text')",
         "REPLACE INTO t (id, v) VALUES (5, 'e')",
         "DELETE FROM docs",
+        "INSERT INTO bare (rowid, body) VALUES (11, 'text')",
     ]
     .into_iter()
     .map(|sql| query(sql, json!([])))
@@ -274,7 +276,10 @@ fn row_ids_are_reported_only_for_rows_inserted() {
         .into_iter()
         .map(|r| r["meta"]["last_row_id"].clone())
         .collect();
-    assert_eq!(json!(ids), json!([0, 0, 0, 0, 0, 5, 0, 0, 6, 8, 5, 0]));
+    assert_eq!(
+        json!(ids),
+        json!([0, 0, 0, 0, 0, 0, 5, 0, 0, 6, 8, 5, 0, 11])
+    );
 }
 
 /// Each statement is timed on its own, not as the whole batch.
@@ -496,9 +501,9 @@ fn envelopes_carry_the_result_or_the_error() {
         results: b"[]".to_vec(),
         meta: json!({}),
     };
-    let one = json!({"results": [], "success": true, "meta": {}});
+    let one = json!({"results": [], "success": true, "meta": {"size_after": 4096}});
     assert_eq!(
-        parsed(envelope(Ok(vec![statement(), statement()])))["result"],
+        parsed(envelope(Ok(sized(vec![statement(), statement()], 4096))))["result"],
         json!([one, one])
     );
     assert_eq!(
