@@ -220,11 +220,13 @@ handoff-cdn streams-only BytesHeld
 handoff-cdn vacuous BytesHeld
 handoff-cdn evict-in-use BytesHeld
 cdn_gc create Kept
+cdn_gc create-manifest ManifestKept
 cdn_gc unversioned Kept
 cdn_gc no-grace Kept
 cdn_gc stale Kept
 cdn_gc none Reclaims
 cdn_gc none Sweeps
+cdn_gc none Strands
 follows untagged NoFalseGap
 follows ahead HeldBeforeNext
 merge lower GapFreeApply

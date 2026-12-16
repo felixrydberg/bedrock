@@ -39,7 +39,7 @@ mod filesystem;
 #[cfg(not(madsim))]
 pub use self::filesystem::Filesystem;
 
-pub use bedrock_lib::cdn::{BUDGET, Body, CHUNK, Hash, Manifest, Origin};
+pub use bedrock_lib::cdn::{BUDGET, Body, CHUNK, Hash, Manifest, Object, Origin};
 use bedrock_lib::cdn::{error_context, over_budget};
 
 /// A body of one chunk.

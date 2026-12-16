@@ -6,6 +6,7 @@ use bedrock_lib::admin::Admin;
 use bedrock_lib::health::CONSECUTIVE_FAILURES;
 use bedrock_lib::health::storage::{State, StorageHealth};
 use bedrock_lib::storage::StorageError;
+use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 
@@ -723,8 +724,8 @@ async fn lookup_misses_only_when_the_cache_answers() {
     ));
 }
 
-/// #92 / B-44: the simulated bucket keeps each upload as a version, and deleting one leaves a newer one current; the S3
-/// adapter re-uploads an existing artifact, and a bucket without versions names none, so nothing is collected from it.
+/// #92 / B-44: the simulated bucket keeps each upload as a version of the artifact and of its manifest, and deleting one
+/// leaves a newer one current; a bucket without versions names none, so nothing is collected from it.
 #[tokio::test]
 async fn origins_keep_each_upload_and_delete_one_version_alone() {
     let bytes = Bytes::from_static(b"artifact");
@@ -733,28 +734,58 @@ async fn origins_keep_each_upload_and_delete_one_version_alone() {
     for _ in 0..2 {
         Origin::put(&memory, &hash, bytes.clone()).await.unwrap();
     }
-    assert_eq!(memory.versions(&hash), 2);
-    let current = Origin::head(&memory, &hash).await.unwrap().unwrap();
-    assert_eq!(current.id.as_deref(), Some("2"));
-    memory.delete_version(&hash, "1").await.unwrap();
+    assert_eq!(memory.versions(&hash), [2; 2]);
+    for object in Object::of(hash) {
+        let current = memory.head(&object).await.unwrap().unwrap();
+        assert_eq!(current.id.as_deref(), Some("2"));
+        memory.delete_version(&object, "1").await.unwrap();
+    }
+    assert!(Origin::manifest(&memory, &hash).await.unwrap().is_some());
     assert_eq!(
         Origin::get(&memory, &hash).await.unwrap(),
         Some(bytes.clone())
     );
-    memory.delete_version(&hash, "2").await.unwrap();
+    let [artifact, manifest] = Object::of(hash);
+    memory.delete_version(&artifact, "2").await.unwrap();
     assert_eq!(Origin::get(&memory, &hash).await.unwrap(), None);
+    assert_eq!(memory.list().await.unwrap(), [manifest]);
+    memory.delete_version(&manifest, "2").await.unwrap();
     assert_eq!(memory.list().await.unwrap(), []);
 
     let s3 = S3::new(Arc::new(InMemory::new()), None);
     for _ in 0..2 {
         s3.put(&hash, bytes.clone()).await.unwrap();
     }
-    assert_eq!(s3.list().await.unwrap(), [hash]);
-    assert_eq!(s3.head(&hash).await.unwrap().unwrap().id, None);
-    assert!(matches!(
-        s3.delete_version(&hash, "1").await,
-        Err(StorageError::Unsupported(_))
-    ));
+    let mut listed = s3.list().await.unwrap();
+    listed.sort();
+    assert_eq!(listed, [artifact, manifest]);
+    for object in listed {
+        assert_eq!(s3.head(&object).await.unwrap().unwrap().id, None);
+        assert!(matches!(
+            s3.delete_version(&object, "1").await,
+            Err(StorageError::Unsupported(_))
+        ));
+    }
+}
+
+/// #92 / B-44: a publish of a stored artifact writes its manifest anew too, so a collection that recorded the old
+/// version of either object leaves the publish both.
+#[tokio::test]
+async fn a_racing_publish_writes_its_own_version_of_both_objects() {
+    let store = Arc::new(InMemory::new());
+    let s3 = S3::new(store.clone(), None);
+    let bytes = Bytes::from_static(b"artifact");
+    let hash = Hash::of(&bytes);
+    let mut tags = Vec::new();
+    for _ in 0..2 {
+        s3.put(&hash, bytes.clone()).await.unwrap();
+        for object in Object::of(hash) {
+            let meta = store.head(&object.path().into()).await.unwrap();
+            tags.push(meta.e_tag.unwrap());
+        }
+    }
+    assert_ne!(tags[0], tags[2], "the artifact was not written again");
+    assert_ne!(tags[1], tags[3], "the manifest was not written again");
 }
 
 /// #96 / B-49: the filesystem cache streams a put in pieces, reads back in chunks no larger than [`CHUNK`], serves a

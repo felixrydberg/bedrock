@@ -127,14 +127,17 @@ with two points, which has not finished and is left out of the default run, and 
 and faulty revokes.
 `handoff-cdn` checks `cdn` ranges, whose streams carry ref keys and whose node also reports holding the artifacts' bytes
 (#91 / B-43, [membership.md](membership.md#streamed-data-and-reported-bytes-cdn-91--b-43)).
-`cdn_gc` checks S3 garbage collection of one artifact (#92 / B-44): deployments upload and then retain or give up,
-release, and upload again, while the designated cell's collector, following the ref keys with lag, records the version
-current when it sees none and deletes that version alone after the grace, with its copy proven fresh. `Kept` holds that
-an artifact a ref key retains, or a publish has uploaded and not yet retained, keeps a version in S3. Its bugs upload
-without a new version (`create`), delete every version (`unversioned`), skip the grace (`no-grace`) or the freshness
-proof (`stale`). Two reachability checks show the collector does reclaim: `Reclaims` a released artifact, with no failed
-publish so the orphan sweep cannot satisfy it, and `Sweeps` an orphan nothing ever retained. It passed on 2026-12-09 with
-34,891 distinct states in about a second.
+`cdn_gc` checks S3 garbage collection of one artifact (#92 / B-44), which is two S3 objects, its bytes and its chunk
+manifest (#96 / B-49): deployments put the manifest, then the bytes, and then retain or give up, release, and upload
+again, while the designated cell's collector, following the ref keys with lag, takes each object on its own: it records
+the version current when it sees none and deletes that version alone after the grace, with its copy proven fresh. `Kept`
+holds that an artifact a ref key retains, or a publish has uploaded and not yet retained, keeps a version in S3, and
+`ManifestKept` the same of its manifest from the moment it is put. Its bugs put the bytes (`create`) or the manifest
+(`create-manifest`) without a new version, delete every version (`unversioned`), skip the grace (`no-grace`) or the
+freshness proof (`stale`). Three reachability checks show the collector does reclaim: `Reclaims` both objects of a
+released artifact, with no failed publish so the orphan sweep cannot satisfy it, `Sweeps` both of an orphan nothing ever
+retained, and `Strands` the manifest of a publish that died before its bytes. It passed on 2026-12-16 with 672,815
+distinct states in 6 seconds.
 
 On 2026-11-09, `service_isolation` passed 2,640,649 generated states / 182,408 distinct states; its six deliberate
 fault checks also detected their intended violations. The model checks independent enabling, not eventual progress.

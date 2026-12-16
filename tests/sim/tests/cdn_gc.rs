@@ -1,11 +1,13 @@
 //! #92 / B-44 acceptance over the real relay, API and CDN entry points, in one designated cell whose four `bedrock-cdn`
 //! nodes collect garbage:
 //!
-//! - a released artifact leaves both its holders and, within the grace, S3;
+//! - a released artifact leaves both its holders and, within the grace, S3, with its chunk manifest;
 //! - one released by a deployment and retained by another during the grace is kept;
-//! - a publish that uploads after a release keeps its version when the old one is collected, and retains it after;
+//! - a publish that uploads after a release keeps its versions of the artifact and its manifest when the old ones are
+//!   collected, and retains them after;
 //! - an artifact uploaded by a publish that has not written its ref keys yet is kept until it does;
-//! - an orphan nothing ever retained leaves S3 only after the orphan grace;
+//! - an orphan nothing ever retained leaves S3 only after the orphan grace, as does the manifest of a publish that died
+//!   before its artifact;
 //! - an idle retained artifact leaves both holders after the idle window and is served from S3 on the next request;
 //! - with a relay down, a release and a new retention still converge;
 //! - a release while every collector is down is still collected within the grace of their restart, not the orphan
@@ -19,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bedrock_cdn::CdnConfig;
-use bedrock_cdn::artifact_storage::{Artifacts, Hash, Memory, Origin};
+use bedrock_cdn::artifact_storage::{Artifacts, Hash, Memory, Object, Origin};
 use bedrock_cdn::artifact_transfer::Transfer;
 use bedrock_cdn::gc::{self, GcConfig};
 use bedrock_lib::admin::Admin;
@@ -195,14 +197,14 @@ impl Check {
         self.note(what);
     }
 
-    /// Waits for `sha256` to have `want` versions in S3, observed by `deadline`: a match seen after it fails too, so the
+    /// Waits for `sha256` and its manifest to have `want` versions each in S3, observed by `deadline`: a match seen after it fails too, so the
     /// caller polls this alongside any other wait.
     async fn versions_become(&self, sha256: &Hash, want: usize, deadline: Instant, what: &str) {
         loop {
-            let matched = self.s3.versions(sha256) == want;
+            let matched = self.s3.versions(sha256) == [want; 2];
             assert!(
                 bedrock_lib::monotonic_now() < deadline,
-                "{what} by its deadline ({:?} late; {} versions)",
+                "{what} by its deadline ({:?} late; {:?} versions)",
                 bedrock_lib::monotonic_now() - deadline,
                 self.s3.versions(sha256)
             );
@@ -265,6 +267,9 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
     for (name, sha256) in [released, shared, raced, pending, orphan, idle, outage] {
         s3.put(&sha256, artifact(name)).await.unwrap();
     }
+    // And a publish died after its manifest.
+    let stranded = Hash::of(&artifact("stranded"));
+    s3.put_manifest(&stranded);
     for (_, sha256) in [released, shared, raced, idle, outage] {
         reference(&sha256, "d1", true).await;
     }
@@ -288,7 +293,7 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
         );
         check.held_by(&idle.1, 0, "idle evicted").await;
         assert!(read.elapsed() >= IDLE, "idle evicted within its window");
-        assert_eq!(s3.versions(&idle.1), 1, "an idle artifact stays in S3");
+        assert_eq!(s3.versions(&idle.1), [1; 2], "an idle artifact stays in S3");
         assert_eq!(check.read(&idle.1).await, Some(artifact("idle")));
         check.held_by(&idle.1, 2, "idle in use again").await;
     };
@@ -312,8 +317,11 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
         check.held_by(&raced.1, 0, "raced evicted").await;
         sleep(2 * gc::PASS).await;
         s3.put(&raced.1, artifact("raced")).await.unwrap();
-        assert_eq!(s3.versions(&raced.1), 2);
-        let newer = s3.head(&raced.1).await.unwrap().unwrap().id;
+        assert_eq!(s3.versions(&raced.1), [2; 2]);
+        let mut newer = Vec::new();
+        for object in Object::of(raced.1) {
+            newer.push((object, s3.head(&object).await.unwrap()));
+        }
         check
             .versions_become(
                 &raced.1,
@@ -322,16 +330,18 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
                 "raced: the released version alone is deleted",
             )
             .await;
-        assert_eq!(
-            s3.head(&raced.1).await.unwrap().unwrap().id,
-            newer,
-            "raced lost the version uploaded after its release"
-        );
+        for (object, newer) in newer {
+            assert_eq!(
+                s3.head(&object).await.unwrap().unwrap().id,
+                newer.unwrap().id,
+                "{object} lost the version uploaded after its release"
+            );
+        }
         reference(&raced.1, "d2", true).await;
         check.held_by(&raced.1, 2, "raced retained again").await;
         assert_eq!(
             s3.versions(&shared.1),
-            2,
+            [2; 2],
             "shared lost a version it still needs"
         );
         check.held_by(&shared.1, 2, "shared still held").await;
@@ -342,7 +352,7 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
     // The in-progress publish writes its ref keys at last: its upload is still there.
     assert_eq!(
         s3.versions(&pending.1),
-        1,
+        [1; 2],
         "an in-progress publish lost its upload"
     );
     reference(&pending.1, "d3", true).await;
@@ -406,7 +416,11 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
     let remaining = ORPHAN_GRACE.saturating_sub(check.started.elapsed());
     if remaining > Duration::from_secs(5) {
         sleep(remaining - Duration::from_secs(5)).await;
-        assert_eq!(s3.versions(&orphan.1), 1, "orphan deleted before its grace");
+        assert_eq!(
+            (s3.versions(&orphan.1), s3.versions(&stranded)),
+            ([1; 2], [0, 1]),
+            "orphan deleted before its grace"
+        );
     }
     check
         .versions_become(
@@ -416,12 +430,20 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
             "orphan swept",
         )
         .await;
-    check.mark("orphan swept");
+    check
+        .versions_become(
+            &stranded,
+            0,
+            bedrock_lib::monotonic_now() + Duration::from_secs(120),
+            "stranded manifest swept",
+        )
+        .await;
+    check.mark("orphans swept");
 
     // Nothing still retained left S3.
     for (name, sha256) in [shared, raced, pending, idle, late] {
         assert!(
-            s3.versions(&sha256) >= 1,
+            s3.versions(&sha256).iter().all(|versions| *versions >= 1),
             "{name} is retained and gone from S3"
         );
     }

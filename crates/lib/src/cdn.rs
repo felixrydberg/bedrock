@@ -214,12 +214,14 @@ pub fn span(offset: u64, length: u64, size: u64) -> Result<Range<u64>, Status> {
 /// Where artifacts live for good: S3, or a model of it in simulation. It returns what it holds; readers check that the
 /// bytes match their name.
 ///
-/// The bucket is versioned (#92 / B-44): every [`Origin::put`] makes a new version, even of an artifact that exists, and
-/// garbage collection deletes only the version it found released ([`Origin::delete_version`]), so a publish racing it
-/// keeps its own. Origins without versions answer the GC methods with `Unsupported`, and nothing is collected.
+/// The bucket is versioned (#92 / B-44): every [`Origin::put`] makes a new version of both the artifact's objects
+/// ([`Object`]), even of an artifact that exists, and garbage collection deletes only the version of each it found
+/// released ([`Origin::delete_version`]), so a publish racing it keeps its own. Origins without versions answer the GC
+/// methods with `Unsupported`, and nothing is collected.
 #[async_trait]
 pub trait Origin: Send + Sync {
-    /// Stores `bytes` under `hash`, with its [`Manifest`] as a new version; storing an artifact that exists succeeds.
+    /// Stores `bytes` under `hash`, and its [`Manifest`], each as a new version; storing an artifact that exists
+    /// succeeds.
     async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()>;
     /// The bytes stored under `hash`, or `Ok(None)`. An artifact over [`BUDGET`] is `Unsupported`: read it in ranges.
     async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>>;
@@ -236,22 +238,68 @@ pub trait Origin: Send + Sync {
     async fn manifest(&self, _hash: &Hash) -> StorageResult<Option<Manifest>> {
         Ok(None)
     }
-    /// The current version of `hash`, or `Ok(None)` when there is none.
-    async fn head(&self, hash: &Hash) -> StorageResult<Option<Version>> {
-        Err(unsupported(hash, "this origin has no versions"))
+    /// The current version of `object`, or `Ok(None)` when there is none.
+    async fn head(&self, object: &Object) -> StorageResult<Option<Version>> {
+        Err(unsupported(object.hash(), "this origin has no versions"))
     }
-    /// Deletes version `id` of `hash` alone; a newer version stays current. Deleting an absent version succeeds.
-    async fn delete_version(&self, hash: &Hash, id: &str) -> StorageResult<()> {
+    /// Deletes version `id` of `object` alone; a newer version stays current. Deleting an absent version succeeds.
+    async fn delete_version(&self, object: &Object, id: &str) -> StorageResult<()> {
         let _ = id;
-        Err(unsupported(hash, "this origin has no versions"))
+        Err(unsupported(object.hash(), "this origin has no versions"))
     }
-    /// Every artifact stored, in no particular order.
-    async fn list(&self) -> StorageResult<Vec<Hash>> {
+    /// Every object stored, in no particular order: a manifest is listed even without its artifact.
+    async fn list(&self) -> StorageResult<Vec<Object>> {
         Err(unsupported(&Hash([0; 32]), "this origin cannot list"))
     }
 }
 
-/// One version of an artifact in its origin.
+/// One of the two objects S3 keeps of an artifact. Garbage collection takes each on its own, so one left without the
+/// other (a publish that died between its puts, a crash between two deletes) is collected all the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Object {
+    /// The artifact's bytes.
+    Artifact(Hash),
+    /// Its [`Manifest`].
+    Manifest(Hash),
+}
+
+impl Object {
+    /// Both objects of `hash`.
+    pub fn of(hash: Hash) -> [Object; 2] {
+        [Object::Artifact(hash), Object::Manifest(hash)]
+    }
+
+    /// The artifact it belongs to.
+    pub fn hash(&self) -> &Hash {
+        match self {
+            Object::Artifact(hash) | Object::Manifest(hash) => hash,
+        }
+    }
+
+    /// Its name in S3.
+    pub fn path(&self) -> String {
+        match self {
+            Object::Artifact(hash) => object_path(hash),
+            Object::Manifest(hash) => manifest_path(hash),
+        }
+    }
+
+    /// The object whose [`Object::path`] ends in `name`.
+    fn named(name: &str) -> Option<Object> {
+        match name.strip_suffix(".chunks") {
+            Some(hash) => Hash::parse(hash).map(Object::Manifest),
+            None => Hash::parse(name).map(Object::Artifact),
+        }
+    }
+}
+
+impl fmt::Display for Object {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.path())
+    }
+}
+
+/// One version of an [`Object`] in its origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Version {
     /// The bucket's version ID; `None` when the bucket is not versioned, which garbage collection refuses.
@@ -313,8 +361,8 @@ mod s3 {
     use tokio_stream::StreamExt;
 
     use super::{
-        BUDGET, Body, Hash, Manifest, Origin, Version, error_context, manifest_path, object_path,
-        over_budget,
+        BUDGET, Body, Hash, Manifest, Object, Origin, Version, error_context, manifest_path,
+        object_path, over_budget,
     };
     use crate::s3::{get_checked, get_checked_within, put_checked};
     use crate::storage::{StorageError, StorageResult};
@@ -348,25 +396,18 @@ mod s3 {
     #[async_trait]
     impl Origin for S3 {
         async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()> {
-            // The manifest first, so every artifact stored from now on has one.
+            // The manifest first, so every artifact stored from now on has one. Both overwrite, so each publish makes
+            // versions a concurrent GC never deletes (#92 / B-44).
             let manifest = Manifest::of(&bytes).encode();
-            match put_checked(
-                &*self.store,
-                &manifest_path(hash).into(),
-                manifest,
-                PutMode::Create,
-            )
-            .await
-            {
-                Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => {}
-                Err(_) => return Err(unavailable(hash, "artifact upload failed")),
+            for (path, body) in [
+                (manifest_path(hash), manifest),
+                (object_path(hash), bytes.into()),
+            ] {
+                put_checked(&*self.store, &path.into(), body, PutMode::Overwrite)
+                    .await
+                    .map_err(|_| unavailable(hash, "artifact upload failed"))?;
             }
-            // Overwrite, so each publish makes a version a concurrent GC never deletes (#92 / B-44).
-            let path = object_path(hash).into();
-            put_checked(&*self.store, &path, bytes.into(), PutMode::Overwrite)
-                .await
-                .map(|_| ())
-                .map_err(|_| unavailable(hash, "artifact upload failed"))
+            Ok(())
         }
 
         async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>> {
@@ -414,8 +455,9 @@ mod s3 {
         }
 
         #[allow(clippy::disallowed_methods)] // adapter code: S3 dates objects by wall time
-        async fn head(&self, hash: &Hash) -> StorageResult<Option<Version>> {
-            match self.store.head(&object_path(hash).into()).await {
+        async fn head(&self, object: &Object) -> StorageResult<Option<Version>> {
+            let (hash, path) = (object.hash(), object.path().into());
+            match self.store.head(&path).await {
                 Ok(meta) => {
                     let stored = std::time::SystemTime::from(meta.last_modified);
                     let age = std::time::SystemTime::now()
@@ -429,7 +471,6 @@ mod s3 {
                 // S3 maps missing buckets and keys to the same error: a successful LIST confirms the bucket, as in
                 // `get_checked`.
                 Err(object_store::Error::NotFound { .. }) => {
-                    let path = object_path(hash).into();
                     match self.store.list(Some(&path)).next().await {
                         Some(Err(_)) => Err(unavailable(hash, "artifact bucket unavailable")),
                         _ => Ok(None),
@@ -439,7 +480,8 @@ mod s3 {
             }
         }
 
-        async fn delete_version(&self, hash: &Hash, id: &str) -> StorageResult<()> {
+        async fn delete_version(&self, object: &Object, id: &str) -> StorageResult<()> {
+            let hash = object.hash();
             // object_store deletes only current objects, which on a versioned bucket writes a delete marker over every
             // version; S3's DeleteObject with `versionId` removes that version alone.
             let Some(signer) = &self.signer else {
@@ -451,7 +493,7 @@ mod s3 {
             };
             let options = SignedUrlOptions::default().with_query([("versionId", id)]);
             let url = signer
-                .signed_url_opts(Method::DELETE, &object_path(hash).into(), SIGNED, &options)
+                .signed_url_opts(Method::DELETE, &object.path().into(), SIGNED, &options)
                 .await
                 .map_err(|_| unavailable(hash, "signing a version delete failed"))?;
             match tokio::time::timeout(SIGNED, self.http.delete(url).send()).await {
@@ -460,17 +502,15 @@ mod s3 {
             }
         }
 
-        async fn list(&self) -> StorageResult<Vec<Hash>> {
-            let mut hashes = Vec::new();
+        async fn list(&self) -> StorageResult<Vec<Object>> {
+            let mut objects = Vec::new();
             let mut listing = self.store.list(Some(&"artifacts".into()));
             while let Some(meta) = listing.next().await {
                 let meta =
                     meta.map_err(|_| unavailable(&Hash([0; 32]), "artifact listing failed"))?;
-                if let Some(hash) = meta.location.filename().and_then(Hash::parse) {
-                    hashes.push(hash);
-                }
+                objects.extend(meta.location.filename().and_then(Object::named));
             }
-            Ok(hashes)
+            Ok(objects)
         }
     }
 }

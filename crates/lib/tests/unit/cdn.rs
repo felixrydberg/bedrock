@@ -408,3 +408,48 @@ fn a_manifest_checks_chunks_and_spans_cut_at_the_end() {
     assert_eq!(span(4, u64::MAX, 10).unwrap(), 4..10);
     assert_eq!(span(10, 1, 10).unwrap_err().code(), Code::OutOfRange);
 }
+
+/// #92 / B-44: the S3 adapter deletes the version it is given, of the object it is given: an artifact or its manifest.
+#[cfg(not(madsim))] // the S3 adapter stays outside simulation
+#[tokio::test]
+async fn s3_deletes_one_version_of_an_artifact_or_its_manifest() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let store = crate::s3::amazon_s3(&crate::s3::S3Config {
+        endpoint: format!("http://{}", listener.local_addr().unwrap()),
+        bucket: "bucket".into(),
+        region: "us-east-1".into(),
+        access_key_id: "test".into(),
+        secret_access_key: "test".into(),
+        max_attempts: 1,
+        attempt_timeout_ms: 1000,
+    })
+    .unwrap();
+    let s3 = S3::new(store.clone(), Some(store));
+    let hash = Hash::of(b"artifact");
+    for (object, path) in Object::of(hash).into_iter().zip([
+        format!("/bucket/artifacts/{hash}"),
+        format!("/bucket/artifacts/{hash}.chunks"),
+    ]) {
+        // A bucket that answers one request and returns it.
+        let bucket = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8(request).unwrap()
+        };
+        let (deleted, request) = tokio::join!(s3.delete_version(&object, "v1"), bucket);
+        deleted.unwrap();
+        let target = request.strip_prefix("DELETE ").unwrap();
+        let (requested, query) = target.split(' ').next().unwrap().split_once('?').unwrap();
+        assert_eq!(requested, path);
+        assert!(query.split('&').any(|part| part == "versionId=v1"));
+    }
+}
