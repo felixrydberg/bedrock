@@ -987,6 +987,12 @@ async fn a_fence_from_its_own_reopen_does_not_stop_a_single_voter() {
     let late = fenced("kv", "a", "newer writer or crash".into());
     ns.discard(&writer, &old, &late).await;
     assert!(!ns.state.lock().unwrap().fenced);
+
+    // The reopened handle may be gone too by the time that fence arrives (#85 / B-59, VOPR seed 161).
+    ns.discard(&writer, &new, &failed()).await;
+    ns.discard(&writer, &old, &late).await;
+    assert!(!ns.state.lock().unwrap().fenced);
+    let new = ns.source(&writer, &leader).await.unwrap();
     assert_eq!(writer.commit(set("a", "x", "2", None)).await, Ok(2));
 
     ns.discard(&writer, &new, &late).await;

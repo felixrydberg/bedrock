@@ -90,6 +90,10 @@ const REGRESSIONS: &[(u64, &str)] = &[
     // source, so the range had one holder and KV actors there no quorum. Trust is now per span.
     // `a_forgotten_range_leaves_a_never_held_range_trusted`.
     (16, ALL),
+    // replication/writer (#85 / B-59): the writer reopened a namespace and lost the new handle too, so a late fence on the
+    // first handle passed for another writer's. The namespace then refused every write while the API stayed ready.
+    // `a_fence_from_its_own_reopen_does_not_stop_a_single_voter`.
+    (161, ALL),
     // replication/quorum.rs (#169 / B-09b): failed write log write stopped writer without exiting.
     // `a_failed_write_log_write_stops_the_writer`.
     (5, ALL),

@@ -163,8 +163,8 @@ impl Namespace {
     /// cause. So a failed handle is dropped, and the next use reopens it, which fences the old handle.
     ///
     /// A fenced handle: in a group of one nothing else may write, so another writer opened the store and this one
-    /// stops, unless this leader's own reopen fenced it, as it does an operation still in flight on the handle it
-    /// replaced. In a larger group a deposed leader that reopened fenced it, so it is dropped too, and reopening lets
+    /// stops, unless this leader's own reopen fenced it, as it does an operation still in flight on a handle it has
+    /// since dropped, whether or not the reopened one is still held. In a larger group a deposed leader that reopened fenced it, so it is dropped too, and reopening lets
     /// [`Self::source`] decide which of the two is stale.
     pub(super) async fn discard(
         &self,
@@ -173,14 +173,15 @@ impl Namespace {
         error: &StorageError,
     ) {
         let mut slot = self.source.lock().await;
-        let replaced = slot
+        if !slot
             .as_ref()
-            .is_some_and(|source| !Arc::ptr_eq(source, failed));
-        if matches!(error, StorageError::Fenced(_)) && !writer.grouped() && !replaced {
+            .is_some_and(|source| Arc::ptr_eq(source, failed))
+        {
+            return;
+        }
+        if matches!(error, StorageError::Fenced(_)) && !writer.grouped() {
             self.state.lock().unwrap().fenced = true;
         }
-        if !replaced {
-            *slot = None;
-        }
+        *slot = None;
     }
 }
