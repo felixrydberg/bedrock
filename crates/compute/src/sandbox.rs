@@ -29,10 +29,11 @@
 //! [`Sandbox::compile`], and the executor caches the output as an ordinary CDN artifact under a reserved retention ID
 //! ([`cdn::compiled_id`]) in the deployments' namespace, keyed by the bundle's hash, the runtime (version and target)
 //! and the compatibility date. A cold load reads the cache beside the bundle; a hit launches without compiling, and a
-//! miss, an unreadable entry or one the adapter rejects compiles and, once that output launched, publishes it (B-33) in
-//! the background. None of it ever fails a request. workerd names no runtime yet, as it cannot export compiled code (user decision 2026-12-13). Entries are
-//! never released yet, and every compute host that publishes holds the write API's token, so hosts trust each other's
-//! compiled bytes.
+//! miss, an entry unreadable within [`COMPILED_BUDGET`] or one the adapter rejects compiles and, once that output
+//! launched, publishes it (B-33) in the background. Output that does not compile or launch falls back to the source, so
+//! none of it ever fails a request. workerd names no runtime yet, as it cannot export compiled code (user decision
+//! 2026-12-13). Entries are never released yet, and every compute host that publishes holds the write API's token, so
+//! hosts trust each other's compiled bytes.
 //!
 //! Limits: a bundle has no CPU or wall-time limit yet, and an object calling itself, or two objects calling each other,
 //! wait on their own input gates.
@@ -40,6 +41,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bedrock_lib::actors::{ActorId, ActorNamespace, Kind};
@@ -291,6 +293,10 @@ pub struct ClientServices {
 /// The path of a compiled-cache entry's one row, under [`cdn::compiled_id`].
 const COMPILED_PATH: &str = "compiled";
 
+/// How long a cold load waits for the compiled cache. The Gateway gives a whole invocation 60 s, and one hung CDN node
+/// may hold a read for [`cdn::DEADLINE`].
+const COMPILED_BUDGET: Duration = Duration::from_secs(5);
+
 /// The cache key: the bundle's hash, the runtime and the compatibility date, each length-prefixed.
 pub fn compiled_key(bundle: &Hash, runtime: &str, compatibility_date: &str) -> Hash {
     let mut input = Vec::new();
@@ -456,9 +462,13 @@ impl SandboxExecutor {
         };
         let date = &settings.compatibility_date;
         let key = compiled_key(&hash, &runtime, date);
-        let (code, cached) =
-            tokio::join!(self.services.bundle(&hash), self.services.compiled(&key));
+        let (code, cached) = tokio::join!(
+            self.services.bundle(&hash),
+            tokio::time::timeout(COMPILED_BUDGET, self.services.compiled(&key))
+        );
         let code = code?;
+        let cached =
+            cached.unwrap_or_else(|_| Err(Error::Handler("the compiled cache timed out".into())));
         match cached {
             Ok(Some(compiled)) => match self.sandbox.launch(bundle(&code, Some(compiled))).await {
                 Ok(loaded) => {
@@ -476,18 +486,19 @@ impl SandboxExecutor {
                 self.count("miss");
             }
         }
-        let compiled = match self.sandbox.compile(&code, date).await {
-            Ok(compiled) => compiled,
+        let fresh = async {
+            let compiled = self.sandbox.compile(&code, date).await?;
+            let bundle = bundle(&code, Some(compiled.clone()));
+            Ok::<_, Error>((self.sandbox.launch(bundle).await?, compiled))
+        };
+        let (loaded, compiled) = match fresh.await {
+            Ok(fresh) => fresh,
             Err(error) => {
-                tracing::warn!(%hash, %error, "compiling failed; launching from source");
+                tracing::warn!(%hash, %error, "compiled output failed; launching from source");
                 self.count("compile_failed");
                 return self.sandbox.launch(bundle(&code, None)).await;
             }
         };
-        let loaded = self
-            .sandbox
-            .launch(bundle(&code, Some(compiled.clone())))
-            .await?;
         // Only output that launched is published; it replaces an entry that was refused.
         let (services, cache) = (self.services.clone(), self.cache.clone());
         tokio::spawn(async move {

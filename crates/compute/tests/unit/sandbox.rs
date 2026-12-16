@@ -480,6 +480,7 @@ struct Cache {
     entries: Mutex<BTreeMap<Hash, Bytes>>,
     date: Mutex<String>,
     unreadable: AtomicBool,
+    stalled: AtomicBool,
     reads: AtomicUsize,
     published: tokio::sync::Notify,
 }
@@ -510,6 +511,9 @@ impl Services for Cache {
     }
     async fn compiled(&self, key: &Hash) -> Result<Option<Bytes>, Error> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.stalled.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if self.unreadable.load(Ordering::SeqCst) {
             return Err(Error::Handler("the CDN is unavailable".into()));
         }
@@ -617,9 +621,10 @@ async fn a_cached_compile_is_skipped_and_a_new_runtime_or_date_misses() {
 }
 
 /// None of the cache's failures fails a request: an entry the sandbox refuses is compiled again and replaced, an
-/// unreadable cache compiles, a failed compile launches from source, and a sandbox without a compiled form never reads
-/// the cache.
-#[tokio::test]
+/// unreadable or stalled cache compiles, a failed compile or a refused fresh output launches from source, and a sandbox
+/// without a compiled form never reads the cache.
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
 async fn refused_entries_unreadable_caches_and_failed_compiles_still_serve() {
     let cache = Arc::new(Cache::default());
     let key = compiled_key(&Hash::of(CODE), "test-1", "");
@@ -645,6 +650,23 @@ async fn refused_entries_unreadable_caches_and_failed_compiles_still_serve() {
     cache.published.notified().await;
     assert_eq!(compiles(&sandbox), 1);
     cache.unreadable.store(false, Ordering::SeqCst);
+
+    cache.stalled.store(true, Ordering::SeqCst);
+    let (sandbox, executor) = host(&cache, Some("test-1"), false);
+    tokio::time::timeout(COMPILED_BUDGET * 2, request(&executor))
+        .await
+        .expect("a stalled cache held the request");
+    cache.published.notified().await;
+    assert_eq!(compiles(&sandbox), 1);
+    assert_eq!(outcome(&executor, "miss"), 1);
+    cache.stalled.store(false, Ordering::SeqCst);
+
+    let (sandbox, executor) = host(&cache, Some("test-8"), false);
+    sandbox.refuses_compiled.store(true, Ordering::SeqCst);
+    request(&executor).await;
+    assert_eq!(compiles(&sandbox), 1);
+    assert_eq!(sandbox.launches.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome(&executor, "compile_failed"), 1);
 
     let (sandbox, executor) = host(&cache, Some("test-9"), true);
     request(&executor).await;

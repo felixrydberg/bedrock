@@ -36,6 +36,8 @@ pub struct TestSandbox {
     pub compiles: AtomicUsize,
     /// Every compile fails.
     pub compile_fails: bool,
+    /// Every launch with compiled output fails, even this sandbox's own.
+    pub refuses_compiled: AtomicBool,
     /// Whether the launched bundles' process has died.
     pub dead: Arc<AtomicBool>,
 }
@@ -60,11 +62,9 @@ impl Sandbox for TestSandbox {
     }
 
     async fn launch(&self, bundle: Arc<Bundle>) -> Result<Arc<dyn Loaded>, Error> {
-        if bundle
-            .compiled
-            .as_ref()
-            .is_some_and(|c| *c != compiled(&bundle.code))
-        {
+        if bundle.compiled.as_ref().is_some_and(|c| {
+            self.refuses_compiled.load(Ordering::SeqCst) || *c != compiled(&bundle.code)
+        }) {
             return Err(Error::Handler("not this bundle's compiled output".into()));
         }
         let code = self
