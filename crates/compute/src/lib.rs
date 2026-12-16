@@ -72,7 +72,14 @@ impl std::fmt::Debug for CompiledConfig {
 }
 
 impl CompiledConfig {
-    fn validate(&self) -> Result<(), ConfigError> {
+    /// `runtime` is the configured sandbox's: without one nothing is ever published, and the host would hold the token
+    /// for nothing.
+    fn validate(&self, runtime: Option<sandbox::Runtime>) -> Result<(), ConfigError> {
+        if runtime.is_none() {
+            return Err(ConfigError(
+                "compiled is set, but this host's sandbox has no compiled form; remove it".into(),
+            ));
+        }
         if self.write_api.is_empty() || self.token.is_empty() {
             return Err(ConfigError(
                 "compiled needs write_api addresses and a token".into(),
@@ -170,6 +177,10 @@ fn sandbox_executor(
 ) -> Result<Arc<dyn Executor>, ConfigError> {
     #[cfg(all(unix, not(madsim)))]
     if let Some(workerd) = config.workerd.clone() {
+        let workerd = sandbox::workerd::Workerd::new(workerd);
+        if let Some(compiled) = &config.compiled {
+            compiled.validate(sandbox::Sandbox::runtime(&workerd))?;
+        }
         let publisher = match &config.compiled {
             Some(compiled) => Some(Arc::new(bedrock_lib::cdn::Publisher {
                 origin: Arc::new(bedrock_lib::cdn::S3(
@@ -186,7 +197,7 @@ fn sandbox_executor(
             None => None,
         };
         let executor = sandbox::SandboxExecutor::new(
-            Arc::new(sandbox::workerd::Workerd::new(workerd)),
+            Arc::new(workerd),
             Arc::new(sandbox::ClientServices {
                 client: client.clone(),
                 publisher,
@@ -195,7 +206,10 @@ fn sandbox_executor(
         executor.register(admin, &config.node.location.cell);
         return Ok(Arc::new(executor));
     }
-    let _ = (config, client, tls, admin);
+    let _ = (client, tls, admin);
+    if let Some(compiled) = &config.compiled {
+        compiled.validate(None)?;
+    }
     Ok(Arc::new(RustExecutor::new([])))
 }
 
@@ -225,9 +239,6 @@ fn member(node: &NodeConfig) -> rpb::Member {
 pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<(), ConfigError> {
     if config.relays.is_empty() {
         return Err(ConfigError("relays must not be empty".into()));
-    }
-    if let Some(compiled) = &config.compiled {
-        compiled.validate()?;
     }
     let node = &config.node;
     let (cell, dc) = (&node.location.cell, &node.location.dc);
@@ -310,3 +321,7 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
     tracing::info!("shutting down");
     result
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/config.rs"]
+mod tests;

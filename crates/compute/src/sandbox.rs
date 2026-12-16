@@ -25,15 +25,18 @@
 //! CDN (B-35), and its calls have no storage. Customer WebSocket handlers, `ASSETS`, KV bindings, JS RPC on stubs, and
 //! restarting an awake object on a newly active deployment are follow-ups (user decision 2026-12-13).
 //!
-//! Compiled bundles (#99 / B-48): an adapter whose [`Sandbox::runtime`] names one compiles a bundle's code with
-//! [`Sandbox::compile`], and the executor caches the output as an ordinary CDN artifact under a reserved retention ID
-//! ([`cdn::compiled_id`]) in the deployments' namespace, keyed by the bundle's hash, the runtime (version and target)
-//! and the compatibility date. A cold load reads the cache beside the bundle; a hit launches without compiling, and a
-//! miss, an entry unreadable within [`COMPILED_BUDGET`] or one the adapter rejects compiles and, once that output
-//! launched, publishes it (B-33) in the background. Output that does not compile or launch falls back to the source, so
-//! none of it ever fails a request. workerd names no runtime yet, as it cannot export compiled code (user decision
-//! 2026-12-13). Entries are never released yet, and every compute host that publishes holds the write API's token, so
-//! hosts trust each other's compiled bytes.
+//! Compiled bundles (#99 / B-48): an adapter with a compiled form ([`Sandbox::runtime`]) launches [`Sandbox::compile`]'s
+//! output in place of compiling. The executor caches that output as an ordinary CDN artifact under a reserved retention
+//! ID ([`cdn::compiled_id`]) in the deployments' namespace, keyed by the bundle's hash, the runtime and the
+//! compatibility date. A cold load reads the cache beside the bundle, for at most [`COMPILED_BUDGET`], and a hit launches
+//! without compiling. Anything else launches from source, so no request waits for a compile or fails by one; a miss or a
+//! refused entry then compiles, launches once as a check and publishes (B-33) in the background. workerd names no
+//! runtime yet, as it cannot export compiled code (user decision 2026-12-13).
+//!
+//! Tenants with the same code share an entry, so a faster cold start can reveal that someone ran it before: an accepted
+//! exception to the rule that publishes hide stored bytes. Entries are never released yet. Their release must scan
+//! `ref/*/c{key}`, as replacing an entry leaves the old output's ref key and its path row names only the new one. Every
+//! compute host that publishes holds the write API's token, so hosts trust each other's compiled bytes.
 //!
 //! Limits: a bundle has no CPU or wall-time limit yet, and an object calling itself, or two objects calling each other,
 //! wait on their own input gates.
@@ -60,7 +63,7 @@ use rusqlite::types::{Value, ValueRef};
 use rusqlite::{OptionalExtension, Transaction};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
-use tokio::sync::{OnceCell, RwLock};
+use tokio::sync::{OnceCell, RwLock, Semaphore};
 use tonic::{Request, Response, Status};
 
 use crate::actors::storage::{self, Storage};
@@ -89,13 +92,33 @@ fn default_date() -> String {
 }
 
 /// A Worker bundle as the sandbox loads it: one ES module, and the settings its `env` is built from.
+#[derive(Clone)]
 pub struct Bundle {
     pub hash: Hash,
     pub code: Bytes,
     pub settings: Settings,
     /// [`Sandbox::compile`]'s output for this code, runtime and compatibility date, from the cache or just compiled.
-    /// An adapter refuses output it cannot load, and the executor then compiles afresh.
+    /// An adapter refuses output it cannot load, and the executor then launches from source.
     pub compiled: Option<Bytes>,
+}
+
+impl Bundle {
+    fn with(&self, compiled: Bytes) -> Arc<Self> {
+        Arc::new(Self {
+            compiled: Some(compiled),
+            ..self.clone()
+        })
+    }
+}
+
+/// What an adapter's compiled output depends on besides the code (#99 / B-48).
+#[derive(Clone, Debug)]
+pub struct Runtime {
+    /// Everything but the code and the date that changes the output: the version, the target and its CPU features, the
+    /// compatibility flags and any shim compiled in, such as `test-1/x86_64-linux`. Empty is no compiled form.
+    pub id: String,
+    /// This host's date for deployments that name none.
+    pub compatibility_date: String,
 }
 
 /// Whom a call runs.
@@ -125,13 +148,13 @@ pub trait Sandbox: Send + Sync {
     /// Loads a bundle. The executor keeps the result warm and calls it for every target of the bundle.
     async fn launch(&self, bundle: Arc<Bundle>) -> Result<Arc<dyn Loaded>, Error>;
 
-    /// The runtime version and target compiled output belongs to, such as `test-1/x86_64-linux`; `None` or empty when
-    /// the adapter has no compiled form, as workerd has none yet (#99 / B-48).
-    fn runtime(&self) -> Option<String> {
+    /// The runtime compiled output belongs to; `None` when the adapter has no compiled form, as workerd has none yet
+    /// (#99 / B-48).
+    fn runtime(&self) -> Option<Runtime> {
         None
     }
 
-    /// Compiles a bundle's code for `compatibility_date` (the deployment's; empty takes the adapter's default). It
+    /// Compiles a bundle's code for `compatibility_date` (the deployment's, or else [`Runtime::compatibility_date`]). It
     /// sees only what the cache key holds, never `vars` or bindings: deployments and tenants with the same code share
     /// the output.
     async fn compile(&self, _code: &Bytes, _compatibility_date: &str) -> Result<Bytes, Error> {
@@ -297,6 +320,12 @@ const COMPILED_PATH: &str = "compiled";
 /// may hold a read for [`cdn::DEADLINE`].
 const COMPILED_BUDGET: Duration = Duration::from_secs(5);
 
+/// How long one background compile and its publish may take.
+const COMPILE_LIMIT: Duration = Duration::from_secs(300);
+
+/// Background compiles at once, each holding its whole output. One over this is skipped until another cold load misses.
+const COMPILES: usize = 4;
+
 /// The cache key: the bundle's hash, the runtime and the compatibility date, each length-prefixed.
 pub fn compiled_key(bundle: &Hash, runtime: &str, compatibility_date: &str) -> Hash {
     let mut input = Vec::new();
@@ -412,8 +441,9 @@ struct Outcome {
 pub struct SandboxExecutor {
     sandbox: Arc<dyn Sandbox>,
     services: Arc<dyn Services>,
-    /// Compiled-cache lookups by outcome.
+    /// Compiled-cache lookups and background compiles by outcome.
     cache: Family<Outcome, Counter>,
+    compiles: Arc<Semaphore>,
     // ponytail: every Worker this host ran stays warm until the process ends; evict the least recently used once a
     // host runs more Workers than fit.
     warm: Mutex<Warm>,
@@ -426,6 +456,7 @@ impl SandboxExecutor {
             sandbox,
             services,
             cache: Family::default(),
+            compiles: Arc::new(Semaphore::new(COMPILES)),
             warm: Mutex::default(),
             instances: Default::default(),
         }
@@ -436,7 +467,7 @@ impl SandboxExecutor {
         admin.register_labelled(vec![("cell", cell.to_owned())], |registry| {
             registry.register(
                 "compute_compiled_cache",
-                "Compiled Worker cache lookups by outcome: hit, miss, rejected, compile_failed, publish_failed",
+                "Compiled Worker cache lookups (hit, miss, rejected, unreadable) and background compiles that cached nothing (skipped, compile_failed, publish_failed, timed_out)",
                 self.cache.clone(),
             );
         });
@@ -446,72 +477,94 @@ impl SandboxExecutor {
         self.cache.get_or_create(&Outcome { outcome }).inc();
     }
 
-    /// Launches `hash`'s bundle, through the compiled cache when the sandbox has a compiled form.
-    async fn launch(&self, hash: Hash, settings: Settings) -> Result<Arc<dyn Loaded>, Error> {
-        let bundle = |code: &Bytes, compiled| {
-            Arc::new(Bundle {
-                hash,
-                code: code.clone(),
-                settings: settings.clone(),
-                compiled,
-            })
-        };
-        let Some(runtime) = self.sandbox.runtime().filter(|r| !r.is_empty()) else {
+    /// Launches `hash`'s bundle: the cached compiled output, or else the source.
+    async fn launch(&self, hash: Hash, mut settings: Settings) -> Result<Arc<dyn Loaded>, Error> {
+        let Some(runtime) = self.sandbox.runtime().filter(|r| !r.id.is_empty()) else {
             let code = self.services.bundle(&hash).await?;
-            return self.sandbox.launch(bundle(&code, None)).await;
+            let bundle = Bundle {
+                hash,
+                code,
+                settings,
+                compiled: None,
+            };
+            return self.sandbox.launch(Arc::new(bundle)).await;
         };
-        let date = &settings.compatibility_date;
-        let key = compiled_key(&hash, &runtime, date);
+        // The key, the compile and every launch see the date that applies, never "this host's default".
+        if settings.compatibility_date.is_empty() {
+            settings.compatibility_date = runtime.compatibility_date;
+        }
+        let key = compiled_key(&hash, &runtime.id, &settings.compatibility_date);
         let (code, cached) = tokio::join!(
             self.services.bundle(&hash),
             tokio::time::timeout(COMPILED_BUDGET, self.services.compiled(&key))
         );
-        let code = code?;
-        let cached =
-            cached.unwrap_or_else(|_| Err(Error::Handler("the compiled cache timed out".into())));
-        match cached {
-            Ok(Some(compiled)) => match self.sandbox.launch(bundle(&code, Some(compiled))).await {
+        let source = Arc::new(Bundle {
+            hash,
+            code: code?,
+            settings,
+            compiled: None,
+        });
+        let outcome = match cached {
+            Ok(Ok(Some(compiled))) => match self.sandbox.launch(source.with(compiled)).await {
                 Ok(loaded) => {
                     self.count("hit");
                     return Ok(loaded);
                 }
                 Err(error) => {
-                    tracing::warn!(%key, %error, "cached compiled output refused; compiling");
-                    self.count("rejected");
+                    tracing::warn!(%key, %error, "cached compiled output refused");
+                    "rejected"
                 }
             },
-            Ok(None) => self.count("miss"),
-            Err(error) => {
-                tracing::debug!(%key, %error, "compiled cache unreadable; compiling");
-                self.count("miss");
+            Ok(Ok(None)) => "miss",
+            // The entry may well exist, so it is not compiled again.
+            Ok(Err(error)) => {
+                tracing::debug!(%key, %error, "compiled cache unreadable");
+                "unreadable"
             }
+            Err(_) => "unreadable",
+        };
+        // A Worker that cannot start in any form fails here: it is neither compiled nor blamed on the cache.
+        let loaded = self.sandbox.launch(source.clone()).await?;
+        self.count(outcome);
+        if outcome != "unreadable" {
+            self.compile(key, source);
         }
-        let fresh = async {
-            let compiled = self.sandbox.compile(&code, date).await?;
-            let bundle = bundle(&code, Some(compiled.clone()));
-            Ok::<_, Error>((self.sandbox.launch(bundle).await?, compiled))
+        Ok(loaded)
+    }
+
+    /// Compiles `source` and caches the output under `key`, in the background. Only output that launches is published.
+    fn compile(&self, key: Hash, source: Arc<Bundle>) {
+        let Ok(permit) = self.compiles.clone().try_acquire_owned() else {
+            self.count("skipped");
+            return;
         };
-        let (loaded, compiled) = match fresh.await {
-            Ok(fresh) => fresh,
-            Err(error) => {
-                tracing::warn!(%hash, %error, "compiled output failed; launching from source");
-                self.count("compile_failed");
-                return self.sandbox.launch(bundle(&code, None)).await;
-            }
-        };
-        // Only output that launched is published; it replaces an entry that was refused.
-        let (services, cache) = (self.services.clone(), self.cache.clone());
+        let (sandbox, services) = (self.sandbox.clone(), self.services.clone());
+        let cache = self.cache.clone();
         tokio::spawn(async move {
-            if let Err(error) = services.publish_compiled(&key, compiled).await {
-                tracing::warn!(%key, %error, "publishing compiled output failed");
-                cache
-                    .get_or_create(&Outcome {
-                        outcome: "publish_failed",
-                    })
-                    .inc();
+            let _permit = permit;
+            let work = async {
+                let failed = |error| ("compile_failed", error);
+                let compiled = sandbox
+                    .compile(&source.code, &source.settings.compatibility_date)
+                    .await
+                    .map_err(failed)?;
+                sandbox
+                    .launch(source.with(compiled.clone()))
+                    .await
+                    .map_err(failed)?;
+                services
+                    .publish_compiled(&key, compiled)
+                    .await
+                    .map_err(|error| ("publish_failed", error))
+            };
+            let result = tokio::time::timeout(COMPILE_LIMIT, work).await;
+            if let Err((outcome, error)) = result.unwrap_or_else(|_| {
+                Err(("timed_out", Error::Handler("the time limit passed".into())))
+            }) {
+                tracing::warn!(%key, %error, outcome, "caching compiled output failed");
+                cache.get_or_create(&Outcome { outcome }).inc();
             }
         });
-        Ok(loaded)
     }
 
     /// The warm load of `worker`'s `deployment`, or of its active one when that is empty, and that deployment's owner.
