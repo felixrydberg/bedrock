@@ -9,8 +9,8 @@
 //! - **Answers** use Cloudflare's v4 envelope (`result`, `success`, `errors`, `messages`). A statement's error is
 //!   `D1_ERROR: <SQLite message>: SQLITE_<CODE>` with code 7500; Cloudflare's documented limits (Workers Paid) are set on
 //!   the connection, so SQLite raises them itself.
-//! - **Record.** Each request reads `d1/{id}`: a missing or deleting database answers 404, and a public request whose
-//!   owner differs answers 403.
+//! - **Record.** Each request reads `d1/{id}`: a missing or deleting database answers 404, and a request whose
+//!   `bedrock-owner` is not the database's owner answers 403.
 
 use std::sync::Arc;
 
@@ -32,7 +32,7 @@ use crate::actors::storage::{self, PAGE, Storage};
 use crate::actors::volume;
 use crate::runtime::{self, ExecutionSpec, Instance};
 
-/// The header a public request's owner (the API key's tenant) travels in.
+/// The header a request's owner travels in: the tenant of a binding's deployment, or of a public request's API key.
 pub const OWNER: &str = "bedrock-owner";
 /// Cloudflare's D1 limits (Workers Paid), from its D1 limits page.
 const LIMITS: [(Limit, i32); 7] = [
@@ -202,7 +202,7 @@ impl D1 {
         let raw = route(&request)?;
         let queries = parse(&request.body)?;
         let owner = owner(&request)?;
-        self.check(owner.as_deref()).await?;
+        self.check(&owner).await?;
         let deadline = bedrock_lib::monotonic_now() + d1::TIMEOUT;
         let ran = self
             .storage
@@ -222,8 +222,8 @@ impl D1 {
         }
     }
 
-    /// The database exists, is active and, for a public request, belongs to `owner`.
-    async fn check(&mut self, owner: Option<&str>) -> Result<(), Refused> {
+    /// The database exists, is active and belongs to `owner`.
+    async fn check(&mut self, owner: &str) -> Result<(), Refused> {
         let record = match d1::read(&self.client, &self.actor.id, self.record_at).await {
             Ok((record, revision)) => {
                 self.record_at = revision;
@@ -249,7 +249,7 @@ impl D1 {
         let record = record
             .filter(d1::Database::active)
             .ok_or_else(|| Refused(404, 7404, "D1_ERROR: database not found".into()))?;
-        if owner.is_some_and(|owner| owner != record.owner) {
+        if owner != record.owner {
             return Err(Refused(
                 403,
                 7403,
@@ -303,17 +303,20 @@ pub(crate) fn parse(body: &[u8]) -> Result<Vec<Query>, Refused> {
     Ok(queries)
 }
 
-/// The public owner, at most one non-empty `bedrock-owner` header; `None` for a binding call.
-fn owner(request: &pb::HttpRequest) -> Result<Option<String>, Refused> {
+/// The request's owner: exactly one non-empty `bedrock-owner` header.
+fn owner(request: &pb::HttpRequest) -> Result<String, Refused> {
     let mut owners = request
         .headers
         .iter()
         .filter(|h| h.name.eq_ignore_ascii_case(OWNER));
-    let owner = owners.next().map(|h| h.value.clone());
-    if owners.next().is_some() || owner.as_deref() == Some("") {
-        return Err(Refused(400, 7400, format!("invalid {OWNER} header")));
+    match (owners.next(), owners.next()) {
+        (Some(owner), None) if !owner.value.is_empty() => Ok(owner.value.clone()),
+        _ => Err(Refused(
+            400,
+            7400,
+            format!("missing or invalid {OWNER} header"),
+        )),
     }
-    Ok(owner)
 }
 
 /// A refusal raised inside the transaction, so that it rolls back.

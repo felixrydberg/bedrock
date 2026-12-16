@@ -279,6 +279,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
     let host = Host {
         storage: None,
         settings: Arc::new(Settings::default()),
+        owner: String::new(),
         services: Arc::new(Slow(Arc::default())),
         alarm_written: AtomicBool::new(false),
     };
@@ -403,6 +404,7 @@ async fn d1_bindings_send_query_requests_and_a_call_has_at_most_1000() {
                 bindings: vec![binding("DB", &id), binding("BAD", "not-an-id")],
                 ..Default::default()
             }),
+            owner: "tenant".into(),
             services: services.clone(),
             alarm_written: AtomicBool::new(false),
         }),
@@ -428,6 +430,10 @@ async fn d1_bindings_send_query_requests_and_a_call_has_at_most_1000() {
             ("POST", "/raw")
         );
         assert_eq!(request.body, body.to_vec());
+        // The database refuses a binding to another tenant's by the owner it carries.
+        let owner = |h: &&pb::Header| h.name == crate::builtin::d1::OWNER;
+        let owners: Vec<_> = request.headers.iter().filter(owner).collect();
+        assert_eq!((owners.len(), owners[0].value.as_str()), (1, "tenant"));
     }
     for name in ["OTHER", "BAD"] {
         assert!(matches!(

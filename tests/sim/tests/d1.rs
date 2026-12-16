@@ -8,7 +8,7 @@
 //!   the actor over and serves the next batches.
 //! - Every batch is then present whole, with exactly its ten rows, or absent whole, every acknowledged batch is present, and the counter equals
 //!   the number of batches present: no batch is ever partly applied, across the kill included.
-//! - A batch whose last statement fails leaves nothing; a public request of another owner is refused; a deleted
+//! - A batch whose last statement fails leaves nothing; a request of another owner is refused; a deleted
 //!   database answers 404.
 //!
 //! Replay one seed with `BEDROCK_D1_SEED=42` and the documented simulation flags.
@@ -50,6 +50,7 @@ const QUICKSILVERS: [&str; 2] = ["10.0.9.21", "10.0.9.22"];
 const VOLUMES: [&str; 3] = ["10.0.9.31", "10.0.9.32", "10.0.9.33"];
 const GATEWAY: &str = "10.0.9.41";
 const COMPUTES: [&str; 2] = ["10.0.9.51", "10.0.9.52"];
+const OWNER: &str = "tenant";
 const BATCHES: u64 = 12;
 const ROWS: u64 = 10;
 
@@ -153,16 +154,13 @@ fn topology() -> Topology {
     }
 }
 
-/// One query request to database `id` through the Gateway: `Some((status, envelope))`, or `None` when the call failed
+/// One query request of `owner` to database `id` through the Gateway: `Some((status, envelope))`, or `None` when the call failed
 /// on the way and may or may not have run.
-async fn query(client: &Client, id: &str, body: Json, owner: Option<&str>) -> Option<(u32, Json)> {
-    let mut headers = Vec::new();
-    if let Some(owner) = owner {
-        headers.push(pb::Header {
-            name: "bedrock-owner".into(),
-            value: owner.into(),
-        });
-    }
+async fn query(client: &Client, id: &str, body: Json, owner: &str) -> Option<(u32, Json)> {
+    let headers = vec![pb::Header {
+        name: "bedrock-owner".into(),
+        value: owner.into(),
+    }];
     let request = pb::HttpRequest {
         method: "POST".into(),
         url: "/query".into(),
@@ -286,7 +284,7 @@ async fn scenario() -> Vec<String> {
     let record = |state: d1::State| {
         d1::Database {
             version: d1::FORMAT_VERSION,
-            owner: "tenant".into(),
+            owner: OWNER.into(),
             name: "orders".into(),
             state: state as i32,
         }
@@ -314,7 +312,7 @@ async fn scenario() -> Vec<String> {
                 CREATE TABLE counter (n INTEGER); INSERT INTO counter VALUES (0);"});
             // Until the holder's Quicksilver copy has the record, the database answers 404.
             let (status, created) = until("schema", Duration::from_secs(240), || async {
-                query(&client, &id, schema.clone(), None)
+                query(&client, &id, schema.clone(), OWNER)
                     .await
                     .filter(|(status, _)| *status != 404)
             })
@@ -329,7 +327,7 @@ async fn scenario() -> Vec<String> {
                     {"sql": "INSERT INTO rows (batch, i) VALUES (999, 0)"},
                     {"sql": "INSERT INTO missing (x) VALUES (1)"},
                 ]}),
-                None,
+                OWNER,
             )
             .await
             .expect("the awake database answers");
@@ -352,7 +350,7 @@ async fn scenario() -> Vec<String> {
                     }
                     let in_flight = {
                         let (client, id) = (client.clone(), id.clone());
-                        tokio::spawn(async move { query(&client, &id, batch(n), None).await })
+                        tokio::spawn(async move { query(&client, &id, batch(n), OWNER).await })
                     };
                     let (within, poll) = (Duration::from_secs(3), Duration::from_micros(100));
                     harness::until_some("the batch's append", within, poll, || async {
@@ -371,7 +369,7 @@ async fn scenario() -> Vec<String> {
                 } else {
                     // After the kill, the next batch waits for the other host to take the actor over.
                     until("a batch answer", Duration::from_secs(60), || {
-                        query(&client, &id, batch(n), None)
+                        query(&client, &id, batch(n), OWNER)
                     })
                     .await
                     .into()
@@ -401,7 +399,7 @@ async fn scenario() -> Vec<String> {
                         {"sql": "SELECT batch, i FROM rows ORDER BY batch, i"},
                         {"sql": "SELECT n FROM counter"},
                     ]}),
-                    None,
+                    OWNER,
                 )
             })
             .await;
@@ -425,11 +423,11 @@ async fn scenario() -> Vec<String> {
             );
             trace.push(format!("present {present:?}, acknowledged {acknowledged:?}"));
 
-            // A public request of another owner is refused; the owner's own is served.
+            // A request of another owner is refused; the owner's own is served.
             let select = json!({"sql": "SELECT count(*) AS n FROM counter"});
-            let (status, _) = query(&client, &id, select.clone(), Some("intruder")).await.unwrap();
+            let (status, _) = query(&client, &id, select.clone(), "intruder").await.unwrap();
             assert_eq!(status, 403);
-            let (status, _) = query(&client, &id, select.clone(), Some("tenant")).await.unwrap();
+            let (status, _) = query(&client, &id, select.clone(), OWNER).await.unwrap();
             assert_eq!(status, 200);
 
             // A deleted database answers 404 once its record says so.
@@ -439,7 +437,7 @@ async fn scenario() -> Vec<String> {
             .await;
             trace.push(format!("deleted at {deleted}"));
             let (status, gone) = until("deletion observed", Duration::from_secs(60), || async {
-                query(&client, &id, select.clone(), None)
+                query(&client, &id, select.clone(), OWNER)
                     .await
                     .filter(|(status, _)| *status == 404)
             })

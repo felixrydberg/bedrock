@@ -35,6 +35,7 @@ fn a_record_round_trips_and_names_its_bundle() {
         settings: Settings::default().encode_to_vec(),
         state: State::Live as i32,
         assets: Hash::of(b"assets").0.to_vec(),
+        owner: "tenant".into(),
     };
     let decoded = decode(Some(record.encode_to_vec())).unwrap().unwrap();
     assert_eq!(decoded, record);
@@ -68,11 +69,19 @@ fn a_binding_names_one_target() {
             ..Default::default()
         }
         .encode_to_vec(),
+        owner: "tenant".into(),
         ..Default::default()
     };
     assert!(with("ns", "").settings().is_ok());
     assert!(with("", "db").settings().is_ok());
     assert!(with("ns", "db").settings().is_err());
+    // Without an owner, a D1 binding could reach any tenant's database.
+    let unowned = |deployment| Deployment {
+        owner: String::new(),
+        ..deployment
+    };
+    assert!(unowned(with("ns", "")).settings().is_ok());
+    assert!(unowned(with("", "db")).settings().is_err());
 }
 
 #[test]

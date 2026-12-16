@@ -324,8 +324,13 @@ impl SandboxExecutor {
         }
     }
 
-    /// The warm load of `worker`'s `deployment`, or of its active one when that is empty.
-    async fn load(&self, worker: &str, deployment: &str, min_revision: u64) -> Result<Load, Error> {
+    /// The warm load of `worker`'s `deployment`, or of its active one when that is empty, and that deployment's owner.
+    async fn load(
+        &self,
+        worker: &str,
+        deployment: &str,
+        min_revision: u64,
+    ) -> Result<(Load, String), Error> {
         let deployment = self
             .services
             .deployment(worker, deployment, min_revision)
@@ -361,7 +366,7 @@ impl SandboxExecutor {
                 Ok::<_, Error>((self.sandbox.launch(bundle).await?, Arc::new(settings)))
             })
             .await?;
-        Ok(loaded.clone())
+        Ok((loaded.clone(), deployment.owner))
     }
 }
 
@@ -396,13 +401,14 @@ impl Executor for SandboxExecutor {
                 (target, namespace.worker, String::new(), 0, Some(storage))
             }
         };
-        let (loaded, settings) = self.load(&worker, &deployment, min_revision).await?;
+        let ((loaded, settings), owner) = self.load(&worker, &deployment, min_revision).await?;
         Ok(Box::new(Running {
             loaded,
             target,
             host: Arc::new(Host {
                 storage,
                 settings,
+                owner,
                 services: self.services.clone(),
                 alarm_written: AtomicBool::new(false),
             }),
@@ -522,6 +528,8 @@ struct Host {
     /// `None` for a Worker.
     storage: Option<Storage>,
     settings: Arc<Settings>,
+    /// The deployment's owner, whose databases the D1 bindings reach. The sandbox never sees it.
+    owner: String,
     services: Arc<dyn Services>,
     /// Set by an alarm write, so an alarm handler that set one is not cleared after it.
     alarm_written: AtomicBool,
@@ -603,10 +611,16 @@ impl Host {
                 D1Path::Raw => "/raw",
             }
             .into(),
-            headers: vec![pb::Header {
-                name: "content-type".into(),
-                value: "application/json".into(),
-            }],
+            headers: vec![
+                pb::Header {
+                    name: "content-type".into(),
+                    value: "application/json".into(),
+                },
+                pb::Header {
+                    name: crate::builtin::d1::OWNER.into(),
+                    value: self.owner.clone(),
+                },
+            ],
             body: body.to_vec(),
         };
         let reply = self

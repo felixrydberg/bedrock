@@ -91,6 +91,10 @@ pub struct Deployment {
     /// refused. Filled in by [`Deployer::deploy`].
     #[prost(bytes = "vec", tag = "9")]
     pub assets: Vec<u8>,
+    /// The tenant the Worker runs for (#119 / S-11), needed for a D1 binding: its queries reach only this tenant's
+    /// databases. The publisher sets it from the caller it authenticated, never from the caller's settings.
+    #[prost(string, tag = "10")]
+    pub owner: String,
 }
 
 /// A Worker's runtime settings (#118 / S-10): what its `env` holds. Bindings are checked by the host, outside the
@@ -124,10 +128,15 @@ pub struct Binding {
 }
 
 impl Deployment {
-    /// The decoded [`Settings`], whose every binding names at most one target.
+    /// The decoded [`Settings`], whose every binding names at most one target, with an owner for a D1 one.
     pub fn settings(&self) -> Result<Settings, Status> {
         let settings = Settings::decode(self.settings.as_slice())
             .map_err(|e| Status::data_loss(e.to_string()))?;
+        if self.owner.is_empty() && settings.bindings.iter().any(|b| !b.d1.is_empty()) {
+            return Err(Status::data_loss(
+                "a D1 binding needs the deployment's owner",
+            ));
+        }
         match settings
             .bindings
             .iter()
@@ -293,6 +302,9 @@ const PLANS: u32 = 16;
 
 /// Publishes, activates, rolls back and deletes deployments. Any of these may run concurrently, from any number of
 /// callers, also on the same deployment.
+///
+/// A D1 binding reaches only databases of [`Deployment::owner`], checked by the database on every query. A Durable Object
+/// namespace has no owner to check: a caller that takes [`Settings`] from a tenant must check those bindings itself.
 pub struct Deployer {
     pub client: Client,
     /// Its bulks also commit the Quicksilver transactions.

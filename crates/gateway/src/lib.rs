@@ -36,6 +36,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bedrock_lib::actors::Kind;
 use bedrock_lib::client::{
     CELL_HEADER, Client, Location, TIMEOUT, event_timeout, target_of, targeted,
 };
@@ -88,8 +89,8 @@ pub struct GatewayConfig {
     pub node: NodeConfig,
     /// Relays of this Gateway's tier, tried in order: cell relays for a cell Gateway, DC or region relays above.
     pub relays: Vec<String>,
-    /// Requests the internal listener serves at once; more are refused with `RESOURCE_EXHAUSTED`. Its own limit, so the
-    /// public listener cannot starve internal reads.
+    /// Requests the internal listener serves at once, at most half of them D1 events; more are refused with
+    /// `RESOURCE_EXHAUSTED`. Its own limit, so the public listener cannot starve internal reads.
     #[serde(default = "internal_limit")]
     pub internal_limit: usize,
     /// The public listener, plain HTTP.
@@ -166,6 +167,9 @@ pub struct Gateway {
     role: Role,
     client: Arc<Client>,
     limit: Semaphore,
+    /// The part of `limit` D1 events may hold: one may wait 45 s where others wait 5 s, so without it slow queries could
+    /// refuse every other request.
+    d1: Semaphore,
     requests: Family<Labels, Counter>,
     /// A cell Gateway's actor routing.
     router: Option<Arc<actors::Router>>,
@@ -191,6 +195,7 @@ impl Gateway {
             role,
             client,
             limit: Semaphore::new(limit),
+            d1: Semaphore::new(limit.div_ceil(2)),
             requests,
             router: None,
             sockets: None,
@@ -437,9 +442,21 @@ impl bedrock_lib::volume::actors_server::Actors for Gateway {
         {
             return Err(Status::invalid_argument("conflicting actor event fields"));
         }
+        let kind = body.actor.as_ref().map_or(0, |a| a.kind);
+        let _d1 = if kind == Kind::D1 as i32 {
+            let Ok(permit) = self.d1.try_acquire() else {
+                self.count(COMPUTE, "limited");
+                return Err(Status::resource_exhausted(
+                    "internal listener at its D1 limit",
+                ));
+            };
+            Some(permit)
+        } else {
+            None
+        };
         let router = self.router.as_ref();
         if request.metadata().get(CELL_HEADER).is_some() {
-            let timeout = event_timeout(body.actor.as_ref().map_or(0, |a| a.kind));
+            let timeout = event_timeout(kind);
             let dispatch = actors::Dispatch::default();
             let dispatch = &dispatch;
             let result = self
