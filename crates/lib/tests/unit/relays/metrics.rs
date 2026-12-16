@@ -112,11 +112,25 @@ fn full_queue_disconnects_are_counted_by_service() {
         },
     );
     hub.followed(1, "cdn");
+    hub.followed(1, "kv");
+    hub.followed(1, "unrecognized-custom");
     hub.drop_full(1);
     let rendered = admin.render();
     assert!(
         rendered.contains(
             r#"bedrock_relay_follows_total{tier="cell",cell="c1",service="cdn",dataset="cdn"} 1"#
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            r#"bedrock_relay_follows_total{tier="cell",cell="c1",service="cdn",dataset="kv"} 1"#
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            r#"bedrock_relay_follows_total{tier="cell",cell="c1",service="cdn",dataset="other"} 1"#
         ),
         "{rendered}"
     );

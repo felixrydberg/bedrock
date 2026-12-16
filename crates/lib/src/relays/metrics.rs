@@ -95,21 +95,23 @@ impl Stats {
     }
 }
 
-impl Hub {
-    /// The live follow and recovery requests subscribers have made of this hub for `dataset`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn requests(&self, dataset: &str) -> (u64, u64) {
-        let labels = Dataset {
-            dataset: dataset.to_owned(),
-        };
-        let stats = &self.0.stats;
-        (
-            stats.follows.get_or_create(&labels).get(),
-            stats.recoveries.get_or_create(&labels).get(),
-        )
+/// Clamps requested dataset names to a bounded label set so counting unfiltered subscription attempts
+/// cannot introduce unbounded Prometheus cardinality.
+fn dataset_label(dataset: &str) -> &'static str {
+    match dataset {
+        "membership" => "membership",
+        "quicksilver" => "quicksilver",
+        "cdn" => "cdn",
+        "auth" => "auth",
+        "kv" => "kv",
+        "volume" => "volume",
+        _ => "other",
     }
+}
 
-    /// Records a subscriber's live `Follow` by its service and dataset.
+/// Records a subscriber's `Follow` or leaf `Recover` subscription attempt by its service and dataset,
+/// independently of admission filtering (`selectable`), so rejected attempts remain observable.
+impl Hub {
     pub(super) fn followed(&self, id: u64, dataset: &str) {
         let service = self
             .0
@@ -124,11 +126,22 @@ impl Hub {
             .follows_by_service
             .get_or_create(&ServiceDataset {
                 service,
-                dataset: dataset.to_owned(),
+                dataset: dataset_label(dataset).into(),
             })
             .inc();
-        #[cfg(any(test, feature = "test-support"))]
-        self.0.stats.followed(dataset);
+    }
+
+    /// The live follow and recovery requests subscribers have made of this hub for `dataset`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn requests(&self, dataset: &str) -> (u64, u64) {
+        let labels = Dataset {
+            dataset: dataset.to_owned(),
+        };
+        let stats = &self.0.stats;
+        (
+            stats.follows.get_or_create(&labels).get(),
+            stats.recoveries.get_or_create(&labels).get(),
+        )
     }
 
     /// Disconnects a subscriber whose queue stayed full, counting it by service.

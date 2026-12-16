@@ -57,7 +57,7 @@ Every mutating or build command supports `--dry-run` to preview exact commands, 
 ## Evidence
 
 - Store proof artifacts in `~/.cache/bedrock-evidence/<run_id>/` (default; persists across WSL auto-idle restarts unlike `/tmp`, and stays outside the repo and `/tmp/bedrock-verify-*`).
-- Every proof must include: the exact command, exit code, git commit (`HEAD`), observed response/log output, and a read-only confirmation of the resulting state (for example, relay `/metrics` showing `bedrock_relay_events_in_total` / `bedrock_relay_events_out_total` incremented or a reader query after a write, not just the HTTP 200 write acknowledgement).
+- Every proof must include: the exact command, exit code, git commit (`HEAD`), observed response/log output, and a read-only confirmation of the resulting state at a reader or subscriber (observing the written key and committed revision — never treat dataset-wide relay `/metrics` counters as proof that a specific write replicated or applied).
 - Exercise the real user/operator path (`PUT`/`DELETE` HTTP, `/client/v4/...` KV routes, real `bedrock_*::run()` handlers, or `scripts/crash.sh`), never internal test-only setters as a substitute.
 - When a real-binary path is blocked by an environment precondition (for example, Docker Desktop is stopped so SeaweedFS cannot start), report the exact unmet precondition and what ran instead — never claim the unrun real-binary check passed.
 
