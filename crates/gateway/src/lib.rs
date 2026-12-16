@@ -36,7 +36,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bedrock_lib::client::{CELL_HEADER, Client, Location, target_of, targeted};
+use bedrock_lib::actors::Kind;
+use bedrock_lib::client::{
+    CELL_HEADER, Client, Location, TIMEOUT, event_timeout, target_of, targeted,
+};
 use bedrock_lib::datasets::capabilities::{AUTH, CDN, COMPUTE, GATEWAY, SERVICES};
 use bedrock_lib::datasets::{CachePolicy, Dataset, Policy, ReplicationPolicy};
 use bedrock_lib::membership;
@@ -86,8 +89,8 @@ pub struct GatewayConfig {
     pub node: NodeConfig,
     /// Relays of this Gateway's tier, tried in order: cell relays for a cell Gateway, DC or region relays above.
     pub relays: Vec<String>,
-    /// Requests the internal listener serves at once; more are refused with `RESOURCE_EXHAUSTED`. Its own limit, so the
-    /// public listener cannot starve internal reads.
+    /// Requests the internal listener serves at once, at most half of them D1 events; more are refused with
+    /// `RESOURCE_EXHAUSTED`. Its own limit, so the public listener cannot starve internal reads.
     #[serde(default = "internal_limit")]
     pub internal_limit: usize,
     /// The public listener, plain HTTP.
@@ -164,6 +167,9 @@ pub struct Gateway {
     role: Role,
     client: Arc<Client>,
     limit: Semaphore,
+    /// The part of `limit` D1 events may hold: one may wait 45 s where others wait 5 s, so without it slow queries could
+    /// refuse every other request.
+    d1: Semaphore,
     requests: Family<Labels, Counter>,
     /// A cell Gateway's actor routing.
     router: Option<Arc<actors::Router>>,
@@ -189,6 +195,7 @@ impl Gateway {
             role,
             client,
             limit: Semaphore::new(limit),
+            d1: Semaphore::new(limit.div_ceil(2)),
             requests,
             router: None,
             sockets: None,
@@ -272,10 +279,11 @@ impl Gateway {
             .inc();
     }
 
-    /// Admits a forwarded request: under the limit, for a known service, and at a cell Gateway for its own cell.
+    /// Admits a forwarded request, whose next hop is bounded by `timeout`: under the limit, for a known service, and at a cell Gateway for its own cell.
     async fn serve<M, T, Local, LocalFut, Forward, ForwardFut>(
         &self,
         request: Request<M>,
+        timeout: Duration,
         local: Local,
         forward: Forward,
     ) -> Result<Response<T>, Status>
@@ -306,7 +314,7 @@ impl Gateway {
             Role::Cell(_) => local(service.clone(), message).await,
             Role::Upper(cells) => {
                 cells
-                    .forward(&cell, |channel| {
+                    .forward(&cell, timeout, |channel| {
                         let request = targeted(message.clone(), &service, &cell);
                         let forward = &forward;
                         async move { forward(channel, request?).await }
@@ -328,6 +336,7 @@ impl pb::reads_server::Reads for Gateway {
         let client = self.client.clone();
         self.serve(
             request,
+            TIMEOUT,
             |service, r: pb::GetRequest| async move {
                 let found = client
                     .get(&service, &r.dataset, &r.namespace, &r.key, r.min_revision)
@@ -354,6 +363,7 @@ impl pb::reads_server::Reads for Gateway {
         let client = self.client.clone();
         self.serve(
             request,
+            TIMEOUT,
             |service, r: pb::ListRequest| async move {
                 let page = client
                     .list(
@@ -397,6 +407,7 @@ impl bedrock_lib::cdn::pb::readiness_server::Readiness for Gateway {
         let client = self.client.clone();
         self.serve(
             request,
+            TIMEOUT,
             |service, r: bedrock_lib::cdn::pb::Hashes| async move {
                 if service != CDN {
                     return Err(Status::invalid_argument("readiness requests are for cdn"));
@@ -431,13 +442,27 @@ impl bedrock_lib::volume::actors_server::Actors for Gateway {
         {
             return Err(Status::invalid_argument("conflicting actor event fields"));
         }
+        let kind = body.actor.as_ref().map_or(0, |a| a.kind);
+        let _d1 = if kind == Kind::D1 as i32 {
+            let Ok(permit) = self.d1.try_acquire() else {
+                self.count(COMPUTE, "limited");
+                return Err(Status::resource_exhausted(
+                    "internal listener at its D1 limit",
+                ));
+            };
+            Some(permit)
+        } else {
+            None
+        };
         let router = self.router.as_ref();
         if request.metadata().get(CELL_HEADER).is_some() {
+            let timeout = event_timeout(kind);
             let dispatch = actors::Dispatch::default();
             let dispatch = &dispatch;
             let result = self
                 .serve(
                     request,
+                    timeout,
                     |service, r| async move {
                         if service != COMPUTE {
                             return Err(Status::invalid_argument("actor requests are for compute"));
