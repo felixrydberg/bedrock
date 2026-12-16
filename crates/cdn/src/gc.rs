@@ -4,26 +4,29 @@
 //! lies in its range, so the range's holders see whether anything retains it. Each artifact is collected by the first
 //! ready owner of its range in that cell's directory, while its stream for the range is validated.
 //!
-//! An artifact is two S3 objects, its bytes and its chunk manifest ([`Object`], #96 / B-49), and each is collected on its
-//! own by the same rules: no delete depends on the other's, so whichever a crash or a half-done publish leaves behind
+//! An artifact is two S3 objects, its bytes and its chunk manifest ([`Object`], #96 / B-49), each collected on its own
+//! by the same rules: no delete depends on the other's, so whichever a crash or a half-done publish leaves behind
 //! still goes.
 //!
 //! - **Released.** When an artifact's last ref key leaves between two passes, each owner of its range records the S3
 //!   version of each object current at that moment; only the first ready owner deletes it. Once [`GcConfig::grace_s`]
 //!   and a freshness bound have passed, and its copy of the range is proven fresh (#140 / B-57b) and still holds no ref
 //!   key, it deletes that version alone. A publish uploads before it writes its ref keys and every upload makes new
-//!   versions (`bedrock_lib::cdn::Origin`), so a publish that started after the release keeps its own, and one that
-//!   started before has written its ref keys within the grace.
+//!   versions (`bedrock_lib::cdn::Origin`), so a publish that started after the release keeps its own. One that started
+//!   before either writes its ref keys within the grace, or finds that it took too long and uploads again once they are
+//!   written (`bedrock_lib::cdn::RETAIN_WITHIN`, which the grace must exceed).
 //!   A ref key that reappears cancels the deletion. The retained artifacts and pending releases are kept in a local
 //!   store ([`Collector::open`]) and written with each pass, so a restart keeps them, and a release while the node was
 //!   down shows as a retained artifact gone. A restart starts a pending release's grace again: it waits longer, never
-//!   less.
+//!   less. The other owners drop their record once S3 no longer has that version as the current one. Whichever version
+//!   is current after that, such as an older one the delete uncovered, waits out a grace of its own.
 //! - **Orphans.** Uploads no ref key ever retained (a failed publish), and releases the collector missed, are swept once
-//!   per grace: an object of an artifact with no ref key whose current version is older than
-//!   [`GcConfig::orphan_grace_s`], which is far longer than any publish takes, loses that version. An older version it
-//!   uncovers goes in a later sweep.
+//!   per grace, alongside the passes: an object of an artifact with no ref key whose current version is older than
+//!   [`GcConfig::orphan_grace_s`] loses that version. An older version it uncovers goes in a later sweep.
 //!
-//! A bucket without versions gives no version IDs, and nothing is deleted from it.
+//! **The bucket** must be versioned, and needs a lifecycle rule that expires noncurrent versions: every publish writes a
+//! new version of every file, and the collector removes only current ones. Nothing is deleted from a bucket whose
+//! versioning is off or suspended, nor uploads made while it was.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -33,9 +36,10 @@ use bedrock_lib::datasets::capabilities::CDN;
 use bedrock_lib::placement::{self, Directory, State};
 use bedrock_lib::relays::client::Proven;
 use bedrock_lib::relays::fresh::BOUND;
-use bedrock_lib::storage::{KeyRange, StorageEngine, WriteBatch, l2_parts, l2_span};
+use bedrock_lib::storage::{KeyRange, StorageEngine, StorageResult, WriteBatch, l2_parts, l2_span};
 use serde::Deserialize;
 use tokio::time::Instant;
+use tokio_stream::StreamExt;
 
 use crate::artifact_storage::{Hash, Object, Origin};
 use crate::retention::{Placement, ref_hash, retained};
@@ -46,17 +50,38 @@ const NAMESPACE: &str = "deployments";
 /// the orphan sweep.
 // ponytail: scans every key each pass, as prewarming does; share prewarming's scan if that shows.
 pub const PASS: Duration = Duration::from_secs(1);
+/// How long a release that could not be settled, or a sweep that failed, waits before it is tried again.
+const RETRY: Duration = Duration::from_secs(60);
+const UNVERSIONED: &str =
+    "upload has no version of its own; enable bucket versioning for it to be collected";
+/// The most artifacts a pass records as released, and the most objects it settles; the rest wait for the next pass, so
+/// a large release delays no other.
+const PER_PASS: usize = 100;
 
-/// Garbage collection settings, set only on the designated cell's CDN nodes.
+/// Garbage collection settings, set only on the designated cell's CDN nodes. The bucket must be versioned and have a
+/// lifecycle rule that expires noncurrent versions; Bedrock does not check that it does.
 #[derive(Clone, Debug, Deserialize)]
 pub struct GcConfig {
-    /// How long after its release an artifact's version may be deleted. It must exceed the longest publish, from
-    /// upload to its last ref key, plus replication lag.
+    /// How long after its release an artifact's version may be deleted. It must exceed
+    /// [`bedrock_lib::cdn::RETAIN_WITHIN`].
     #[serde(default = "default_grace_s")]
     pub grace_s: u64,
     /// How old an object of an artifact nothing retains must be before the sweep deletes it.
     #[serde(default = "default_orphan_grace_s")]
     pub orphan_grace_s: u64,
+}
+
+impl GcConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        let bound = bedrock_lib::cdn::RETAIN_WITHIN.as_secs();
+        if self.grace_s <= bound {
+            return Err(format!("gc.grace_s must exceed {bound}"));
+        }
+        if self.orphan_grace_s <= self.grace_s {
+            return Err("gc.orphan_grace_s must exceed gc.grace_s".into());
+        }
+        Ok(())
+    }
 }
 
 fn default_grace_s() -> u64 {
@@ -86,10 +111,10 @@ fn release_key(object: &Object) -> Vec<u8> {
     }
 }
 
-/// A release waiting out its grace: the version current when it was seen.
+/// A release waiting out its grace: the version current when it was seen, and when it may be deleted, or is next tried.
 struct Release {
     version: String,
-    at: Instant,
+    due: Instant,
 }
 
 #[derive(Default)]
@@ -97,7 +122,6 @@ struct Seen {
     /// Artifacts retained in this node's ranges on the last pass.
     retained: BTreeSet<Hash>,
     releases: BTreeMap<Object, Release>,
-    swept: Option<Instant>,
 }
 
 pub struct Collector {
@@ -126,7 +150,8 @@ impl Collector {
         config: &GcConfig,
     ) -> Result<Self, String> {
         let mut seen = Seen::default();
-        let now = bedrock_lib::monotonic_now();
+        let grace = Duration::from_secs(config.grace_s);
+        let due = bedrock_lib::monotonic_now() + grace + BOUND;
         for entry in store.scan(&KeyRange::all()).map_err(|e| e.to_string())? {
             let (key, value) = entry.map_err(|e| e.to_string())?;
             let hash = key
@@ -145,7 +170,7 @@ impl Collector {
                     };
                     let version = String::from_utf8(value.to_vec())
                         .map_err(|_| "malformed gc store version")?;
-                    seen.releases.insert(object, Release { version, at: now });
+                    seen.releases.insert(object, Release { version, due });
                 }
                 _ => return Err("malformed gc store key".into()),
             }
@@ -157,7 +182,7 @@ impl Collector {
             me,
             origin,
             proven,
-            grace: Duration::from_secs(config.grace_s),
+            grace,
             orphan_grace: Duration::from_secs(config.orphan_grace_s),
             state: Mutex::new(seen),
         })
@@ -196,7 +221,21 @@ impl Collector {
             && (self.placement)().is_ok_and(|(_, directory)| self.collects(&directory, hash))
     }
 
-    /// One pass: records new releases, deletes those past their grace, and sweeps orphans once per grace.
+    /// The release of `object`'s current version as of now, or `None` when there is none that could be collected.
+    async fn release(&self, object: &Object) -> StorageResult<Option<Release>> {
+        let Some(version) = self.origin.head(object).await? else {
+            return Ok(None);
+        };
+        // Sampled after the head, so the grace never starts before the upload it saw.
+        let due = bedrock_lib::monotonic_now() + self.grace + BOUND;
+        let Some(version) = version.id else {
+            tracing::warn!(%object, "{UNVERSIONED}");
+            return Ok(None);
+        };
+        Ok(Some(Release { version, due }))
+    }
+
+    /// One pass: records new releases and settles those past their grace.
     pub async fn pass(&self) -> Result<(), String> {
         let (_, directory) = (self.placement)()?;
         // Before membership bootstrap the directory is empty and this node owns nothing in it: a pass would drop every
@@ -215,28 +254,27 @@ impl Collector {
                 retained.insert(hash);
             }
         }
-        let now = bedrock_lib::monotonic_now();
+        // The ref keys of a range handed to another node leave too; those releases are its new owners' to see.
         let released: Vec<Hash> = {
             let state = self.state.lock().unwrap();
-            state.retained.difference(&retained).copied().collect()
+            state
+                .retained
+                .difference(&retained)
+                .filter(|hash| self.owns(&directory, hash))
+                .copied()
+                .collect()
         };
+        // Counted as retained still, so the next pass sees the release anew.
+        retained.extend(released.iter().skip(PER_PASS));
         let mut recorded = BTreeMap::new();
-        for object in released.into_iter().flat_map(Object::of) {
-            let head = self.origin.head(&object).await;
-            // Sampled after the head, so the grace never starts before the upload it saw.
-            let at = bedrock_lib::monotonic_now();
-            match head {
-                Ok(Some(version)) => match version.id {
-                    Some(version) => {
-                        tracing::info!(%object, %version, "artifact released");
-                        recorded.insert(object, Release { version, at });
-                    }
-                    None => {
-                        tracing::warn!(%object, "the artifact bucket is not versioned; nothing is collected")
-                    }
-                },
+        for object in released.into_iter().take(PER_PASS).flat_map(Object::of) {
+            match self.release(&object).await {
+                Ok(Some(release)) => {
+                    tracing::info!(%object, version = %release.version, "artifact released");
+                    recorded.insert(object, release);
+                }
                 Ok(None) => {}
-                // Counted as retained still, so the next pass sees the release anew and records both objects again.
+                // As above, and then both objects are recorded again.
                 Err(error) => {
                     tracing::warn!(%object, %error, "released artifact unreadable");
                     retained.insert(*object.hash());
@@ -276,58 +314,97 @@ impl Collector {
             state.releases.extend(recorded);
             state.retained = retained;
         }
+        let now = bedrock_lib::monotonic_now();
         let due: Vec<(Object, String)> = self
             .state
             .lock()
             .unwrap()
             .releases
             .iter()
-            .filter(|(_, release)| now.saturating_duration_since(release.at) >= self.grace + BOUND)
+            .filter(|(_, release)| release.due <= now)
             .map(|(object, release)| (*object, release.version.clone()))
             .collect();
+        let mut settled = 0;
         for (object, version) in due {
-            if !self.releasable(object.hash()) {
-                continue;
+            // The checks scan without awaiting.
+            tokio::task::yield_now().await;
+            settled += usize::from(self.settle(&object, &version).await?);
+            if settled == PER_PASS {
+                break;
             }
-            match self.origin.delete_version(&object, &version).await {
-                Ok(()) => {
-                    tracing::info!(%object, %version, "released artifact deleted");
-                    let mut batch = WriteBatch::default();
-                    batch.delete(release_key(&object));
-                    // Kept until the store forgets it, so a failed write retries the (harmless) delete.
-                    self.store.write(batch).map_err(|e| e.to_string())?;
-                    self.state.lock().unwrap().releases.remove(&object);
-                }
-                Err(error) => tracing::warn!(%object, %error, "released artifact not deleted"),
-            }
-        }
-        let sweep = self
-            .state
-            .lock()
-            .unwrap()
-            .swept
-            .is_none_or(|at| now.saturating_duration_since(at) >= self.grace);
-        if sweep {
-            self.sweep().await?;
-            self.state.lock().unwrap().swept = Some(now);
         }
         Ok(())
+    }
+
+    /// Settles a release past its grace: the collector deletes `version`, and every owner then records whichever
+    /// version is current now, if any, in its place. Returns whether S3 was asked anything.
+    async fn settle(&self, object: &Object, version: &str) -> Result<bool, String> {
+        let (_, directory) = (self.placement)()?;
+        if self.collects(&directory, object.hash()) {
+            if !self.releasable(object.hash()) {
+                return Ok(false);
+            }
+            if let Err(error) = self.origin.delete_version(object, version).await {
+                tracing::warn!(%object, %error, "released artifact not deleted");
+                self.postpone(object);
+                return Ok(true);
+            }
+            tracing::info!(%object, %version, "released artifact deleted");
+        }
+        let next = match self.release(object).await {
+            // The collector has not deleted it yet, and this node may become the collector.
+            Ok(Some(next)) if next.version == version => {
+                self.postpone(object);
+                return Ok(true);
+            }
+            Ok(next) => next,
+            // Deleting the version again is harmless.
+            Err(error) => {
+                tracing::warn!(%object, %error, "released artifact unreadable");
+                self.postpone(object);
+                return Ok(true);
+            }
+        };
+        let mut batch = WriteBatch::default();
+        match &next {
+            Some(next) => batch.put(release_key(object), next.version.as_bytes().to_vec()),
+            None => batch.delete(release_key(object)),
+        };
+        self.store.write(batch).map_err(|e| e.to_string())?;
+        let mut state = self.state.lock().unwrap();
+        match next {
+            Some(next) => state.releases.insert(*object, next),
+            None => state.releases.remove(object),
+        };
+        Ok(true)
+    }
+
+    fn postpone(&self, object: &Object) {
+        if let Some(release) = self.state.lock().unwrap().releases.get_mut(object) {
+            release.due = bedrock_lib::monotonic_now() + RETRY;
+        }
     }
 
     /// Deletes the current version of every object of an artifact this node collects that nothing retains, once that
     /// version is older than the orphan grace.
     // ponytail: every collector lists the whole bucket once per grace; list by hash prefix per range if buckets grow.
-    async fn sweep(&self) -> Result<(), String> {
-        let releases: BTreeSet<Object> = self
-            .state
-            .lock()
-            .unwrap()
-            .releases
-            .keys()
-            .copied()
-            .collect();
-        for object in self.origin.list().await.map_err(|e| e.to_string())? {
-            if releases.contains(&object) || !self.releasable(object.hash()) {
+    pub async fn sweep(&self) -> Result<(), String> {
+        let (_, directory) = (self.placement)()?;
+        if directory.is_empty() {
+            return Err("no placement directory yet".into());
+        }
+        let mut listing = self.origin.list();
+        while let Some(listed) = listing.next().await {
+            let (object, age) = listed.map_err(|e| e.to_string())?;
+            if age < self.orphan_grace
+                || !self.collects(&directory, object.hash())
+                || self.state.lock().unwrap().releases.contains_key(&object)
+            {
+                continue;
+            }
+            // The checks scan without awaiting.
+            tokio::task::yield_now().await;
+            if !self.releasable(object.hash()) {
                 continue;
             }
             let version = match self.origin.head(&object).await {
@@ -343,7 +420,7 @@ impl Collector {
                 continue;
             }
             let Some(id) = version.id else {
-                tracing::warn!(%object, "the artifact bucket is not versioned; nothing is collected");
+                tracing::warn!(%object, "{UNVERSIONED}");
                 continue;
             };
             match self.origin.delete_version(&object, &id).await {
@@ -354,15 +431,31 @@ impl Collector {
         Ok(())
     }
 
-    /// Runs a pass every [`PASS`].
+    /// Runs a pass every [`PASS`], and beside them a sweep once per grace, so a long sweep delays no release.
     pub async fn run(self) {
-        let mut every = tokio::time::interval(PASS);
-        loop {
-            every.tick().await;
-            if let Err(error) = self.pass().await {
-                tracing::warn!(%error, "garbage collection pass failed");
+        let passes = async {
+            let mut every = tokio::time::interval(PASS);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                if let Err(error) = self.pass().await {
+                    tracing::warn!(%error, "garbage collection pass failed");
+                }
             }
-        }
+        };
+        let sweeps = async {
+            loop {
+                let wait = match self.sweep().await {
+                    Ok(()) => self.grace,
+                    Err(error) => {
+                        tracing::warn!(%error, "orphan sweep failed");
+                        RETRY
+                    }
+                };
+                tokio::time::sleep(wait).await;
+            }
+        };
+        tokio::join!(passes, sweeps);
     }
 }
 

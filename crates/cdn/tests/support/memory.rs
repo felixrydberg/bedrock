@@ -11,7 +11,7 @@ use bedrock_lib::storage::StorageResult;
 use bytes::Bytes;
 
 use super::{BUDGET, Body, CacheStorage, Hash, Manifest, Object, Origin, body, collect};
-use bedrock_lib::cdn::Version;
+use bedrock_lib::cdn::{Listing, Version};
 use tokio::time::Instant;
 
 #[derive(Default)]
@@ -120,8 +120,17 @@ impl Origin for Memory {
         }
         Ok(())
     }
-    async fn list(&self) -> StorageResult<Vec<Object>> {
-        Ok(self.1.lock().unwrap().0.keys().copied().collect())
+    fn list(&self) -> Listing<'_> {
+        let now = bedrock_lib::monotonic_now();
+        let versions = self.1.lock().unwrap();
+        let listed: Vec<_> = versions
+            .0
+            .iter()
+            .filter_map(|(object, all)| {
+                Some(Ok((*object, now.saturating_duration_since(all.last()?.1))))
+            })
+            .collect();
+        Box::pin(tokio_stream::iter(listed))
     }
 }
 

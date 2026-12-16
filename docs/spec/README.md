@@ -128,16 +128,25 @@ and faulty revokes.
 `handoff-cdn` checks `cdn` ranges, whose streams carry ref keys and whose node also reports holding the artifacts' bytes
 (#91 / B-43, [membership.md](membership.md#streamed-data-and-reported-bytes-cdn-91--b-43)).
 `cdn_gc` checks S3 garbage collection of one artifact (#92 / B-44), which is two S3 objects, its bytes and its chunk
-manifest (#96 / B-49): deployments put the manifest, then the bytes, and then retain or give up, release, and upload
-again, while the designated cell's collector, following the ref keys with lag, takes each object on its own: it records
-the version current when it sees none and deletes that version alone after the grace, with its copy proven fresh. `Kept`
-holds that an artifact a ref key retains, or a publish has uploaded and not yet retained, keeps a version in S3, and
-`ManifestKept` the same of its manifest from the moment it is put. Its bugs put the bytes (`create`) or the manifest
-(`create-manifest`) without a new version, delete every version (`unversioned`), skip the grace (`no-grace`) or the
-freshness proof (`stale`). Three reachability checks show the collector does reclaim: `Reclaims` both objects of a
-released artifact, with no failed publish so the orphan sweep cannot satisfy it, `Sweeps` both of an orphan nothing ever
-retained, and `Strands` the manifest of a publish that died before its bytes. It passed on 2026-12-16 with 672,815
-distinct states in 6 seconds.
+manifest (#96 / B-49). Deployments put the manifest, then the bytes, and then retain or give up, and release. The
+designated cell's collector follows the ref keys with lag and takes each object on its own: it records the version
+current when it sees none and deletes that version alone after the grace, with its copy proven fresh, readable and its
+own. A publish may outlast the grace; it is then late, and puts both objects again once its ref key is written. `Kept`
+holds that S3 has a version of an artifact that a finished publish retains, or one that is not late has uploaded;
+`ManifestKept` says the same of its manifest. Its bugs put the bytes (`create`) or the manifest (`create-manifest`)
+without a new version, delete every version (`unversioned`), end the grace before the publisher's own bound
+(`no-grace`), never put a late artifact again (`no-refresh`), or skip the freshness proof (`stale`), the quarantine of a
+rebuilding copy (`ungated`) or the ownership check (`unowned`). Four reachability checks show the model is not vacuous:
+`Reclaims` both objects of a released artifact, with no failed publish so the orphan sweep cannot satisfy it, `Sweeps`
+both of an orphan nothing ever retained, `Strands` the manifest of a publish that died before its bytes, and `Outlasts`
+a late publish finishing after its first upload was collected. The deployments are interchangeable, so TLC checks them up to symmetry. It passed
+on 2026-12-16 with 18,007,133 distinct states in 5 minutes 27 seconds.
+`cdn_idle` checks when the holders of a retained artifact drop it as idle and when they fetch it again (#92 / B-44).
+`InUse` holds that none drops an artifact another holder used within the window, even when a restart lost that use, and
+`StaysOut` that one found idle is not fetched again before a use or a restart of that holder. Its bugs drop without asking (`no-ask`), take an
+unreachable holder (`silent`) or one that just restarted (`forget`) for agreement, or fetch again because of either
+(`refetch`); `Settles` shows the artifact idle everywhere again after a restart. It passed on
+2026-12-16 with 6,272 distinct states in a second.
 
 On 2026-11-09, `service_isolation` passed 2,640,649 generated states / 182,408 distinct states; its six deliberate
 fault checks also detected their intended violations. The model checks independent enabling, not eventual progress.

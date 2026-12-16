@@ -237,7 +237,8 @@ Idle eviction (#92 / B-44) is left out the same way as absence: an artifact no o
 window is not in use, its holders evict it, a new owner does not fetch it, and it is owed nowhere. Under storage
 pressure a holder treats its least recently used artifacts as idle on its own. `Evict` stands for evicting what is not
 in use, which leaves `bytes` unchanged; becoming in use again is like a newly retained artifact, which the CDN
-prewarms outside the model. S3 garbage collection is `cdn_gc.tla` (see below).
+prewarms outside the model. The bug `evict-in-use` therefore only shows that `BytesHeld` notices such a loss; whether the
+holders agree that an artifact is idle is `cdn_idle.tla`. S3 garbage collection is `cdn_gc.tla` (see below).
 
 | `Bug` | Breaks | What it does |
 | --- | --- | --- |

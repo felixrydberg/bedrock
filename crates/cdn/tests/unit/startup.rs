@@ -96,3 +96,46 @@ fn cdn_config_takes_s3_and_the_cache_size() {
         Ok(())
     });
 }
+
+/// #92 / B-44: the collector's store is only bookkeeping, so a damaged one stops collection and not the node.
+#[cfg(not(madsim))] // the simulated store cannot fail to open
+#[test]
+#[allow(clippy::result_large_err, clippy::disallowed_methods)] // as above, and the test damages the store's directory
+fn a_damaged_gc_store_does_not_stop_the_node() {
+    figment::Jail::expect_with(|jail| {
+        jail.create_file(
+            "bedrock.toml",
+            r#"
+            node_id = "cdn-1"
+            listen = "127.0.0.1:0"
+            admin_listen = "127.0.0.1:0"
+            data_dir = "data"
+            roles = ["l2"]
+            datasets = ["cdn"]
+            relays = ["127.0.0.1:1"]
+            cache_mb = 64
+            cache_engine = "filesystem"
+            gc = {}
+            [location]
+            region = "eu"
+            dc = "arn1"
+            cell = "eu-1a"
+            [s3]
+            endpoint = "http://127.0.0.1:1"
+            bucket = "bedrock"
+            access_key_id = "local"
+            secret_access_key = "local"
+            "#,
+        )?;
+        let config: CdnConfig = node::load().map_err(|e| e.0)?;
+        let store = config.service.node.data_dir.join("cdn-gc");
+        std::fs::create_dir_all(&config.service.node.data_dir).unwrap();
+        std::fs::write(&store, b"not a store").unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ended = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), run(config)).await
+        });
+        assert!(ended.is_err(), "the node stopped: {ended:?}");
+        Ok(())
+    });
+}

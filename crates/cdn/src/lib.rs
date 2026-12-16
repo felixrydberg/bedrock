@@ -170,12 +170,8 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
         gc,
     } = config.into();
     config.validate()?;
-    if let Some(gc) = &gc
-        && gc.orphan_grace_s <= gc.grace_s
-    {
-        return Err(ConfigError(
-            "gc.orphan_grace_s must exceed gc.grace_s".into(),
-        ));
+    if let Some(gc) = &gc {
+        gc.validate().map_err(ConfigError)?;
     }
     tracing::info!(node_id = %config.node.node_id, datasets = ?config.datasets, "starting bedrock-cdn");
     let admin = node::start_admin(&config.node).await?;
@@ -329,9 +325,15 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
                         session.proven(),
                         gc,
                     )
-                })
-                .map_err(|e| ConfigError(format!("opening the gc store: {e}")))?;
-            Some(tokio::spawn(collector.run()))
+                });
+            // The store is only bookkeeping: without it nothing is collected here, and the node serves on.
+            match collector {
+                Ok(collector) => Some(tokio::spawn(collector.run())),
+                Err(error) => {
+                    tracing::error!(%error, "gc store unusable; not collecting until it is removed or repaired");
+                    None
+                }
+            }
         }
         _ => None,
     };
