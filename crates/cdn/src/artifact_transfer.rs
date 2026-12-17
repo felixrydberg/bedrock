@@ -56,7 +56,7 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming};
 
 use crate::artifact_storage::{Artifacts, Body, Hash};
-use crate::retention::Placement;
+use crate::retention::{Placement, Usage, Used};
 
 pub use bedrock_lib::cdn::{DEADLINE, pb};
 use pb::artifact_transfer_client::ArtifactTransferClient;
@@ -66,6 +66,8 @@ pub use pb::retrieval_server::RetrievalServer;
 
 /// Bounds each peer call and each chunk read. A peer's first answer may wait on its own S3 fetch.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+/// The most artifacts one `Used` request names: about a quarter of tonic's 4 MiB message limit.
+const USED_BATCH: usize = 1 << 15;
 /// Message size of a whole artifact's stream; well under gRPC's 4 MiB message limit, as [`CHUNK`] is.
 const MESSAGE: usize = 256 << 10;
 /// Chunks of one ranged S3 read: [`BUDGET`] bytes.
@@ -125,6 +127,8 @@ pub struct Transfer {
     /// those that do.
     from_s3: Coalescer<Hash, Landed>,
     s3: Arc<Limiter>,
+    /// When this node last used each artifact (#92 / B-44).
+    pub usage: Usage,
 }
 
 impl Transfer {
@@ -141,6 +145,7 @@ impl Transfer {
             from_peers: Coalescer::new("artifact_peers", protection),
             from_s3: Coalescer::new("artifact", protection),
             s3: Arc::new(Limiter::new("artifact_s3", S3_FETCHES, protection)),
+            usage: Usage::default(),
         }
     }
 
@@ -164,7 +169,7 @@ impl Transfer {
             if let Some(bytes) = self.artifacts.cached(hash).await {
                 return Ok(Some(bytes));
             }
-            if let Some(bytes) = self.via_peers(hash, sources).await {
+            if let Some(bytes) = self.via_peers(hash, sources, false).await {
                 return Ok(Some(bytes));
             }
             self.fetch_s3(lane, hash).await
@@ -174,14 +179,14 @@ impl Transfer {
     }
 
     /// The verified artifact from the first of `sources` (peers, in order) that has it or reads it from S3,
-    /// then cached here; `None` when none could serve it. Not coalesced: callers coalesce.
-    async fn via_peers(&self, hash: &Hash, sources: &[Member]) -> Option<Bytes> {
+    /// then cached here; `None` when none could serve it. Not coalesced: callers coalesce. `read` marks a caller's read.
+    async fn via_peers(&self, hash: &Hash, sources: &[Member], read: bool) -> Option<Bytes> {
         let addresses: Vec<&str> = sources.iter().map(|peer| peer.address.as_str()).collect();
         for &address in self.peers.health().route(&addresses) {
             let Some(peer) = sources.iter().find(|peer| peer.address == address) else {
                 continue;
             };
-            match self.fetch_peer(peer, hash, false).await {
+            match self.fetch_peer(peer, hash, false, read).await {
                 Ok(Some(bytes)) => {
                     self.artifacts.fill(hash, bytes.clone()).await;
                     return Some(bytes);
@@ -224,7 +229,9 @@ impl Transfer {
         let sources = holders.iter().map(|h| Source::Holder(Box::new(h.clone())));
         let sources = sources.chain([Source::S3]).collect();
         let all = 0..manifest.chunks.len() as u64;
-        let (body, outcome) = self.feed().chunks(lane.into(), manifest, all, sources);
+        let (body, outcome) = self
+            .feed()
+            .chunks(lane.into(), manifest, all, sources, false);
         let fill = self.artifacts.fill_stream(&hash, body);
         match tokio::time::timeout(deadline(size), fill).await {
             Ok(Ok(())) => Ok(Some(())),
@@ -249,9 +256,56 @@ impl Transfer {
     }
 
     /// `peer`'s verified copy of the artifact, or `None` when it holds none; it never reads S3 for this. Nothing is
-    /// cached here.
-    pub async fn held(&self, peer: &Member, hash: &Hash) -> Result<Option<Bytes>, Status> {
-        self.fetch_peer(peer, hash, true).await
+    /// cached here. `read` marks a caller's read, which keeps the artifact in use on `peer` (#92 / B-44).
+    pub async fn held(
+        &self,
+        peer: &Member,
+        hash: &Hash,
+        read: bool,
+    ) -> Result<Option<Bytes>, Status> {
+        self.fetch_peer(peer, hash, true, read).await
+    }
+
+    /// How long ago `peer` last used each of `hashes` (#92 / B-44), `None` where it has no record.
+    pub async fn used_of(&self, peer: &Member, hashes: &[Hash]) -> Result<Vec<Used>, Status> {
+        let mut used = Vec::new();
+        for batch in hashes.chunks(USED_BATCH) {
+            used.extend(self.used_batch(peer, batch).await?);
+        }
+        Ok(used)
+    }
+
+    async fn used_batch(&self, peer: &Member, hashes: &[Hash]) -> Result<Vec<Used>, Status> {
+        let channel = self
+            .peers
+            .pinned(&peer.address, Class::Control, Identity::from_member(peer))
+            .map_err(|e| Status::unavailable(e.to_string()))?;
+        let request = pb::Hashes {
+            hashes: hashes
+                .iter()
+                .map(|h| Bytes::copy_from_slice(&h.0))
+                .collect(),
+        };
+        let mut client = ArtifactTransferClient::new(channel);
+        let reply = self
+            .peers
+            .call(&peer.address, Class::Control, TIMEOUT, client.used(request))
+            .await?
+            .into_inner();
+        if reply.millis.len() != hashes.len() || reply.known.len() != hashes.len() {
+            return Err(Status::data_loss("ages do not match the hashes asked"));
+        }
+        Ok(reply
+            .millis
+            .iter()
+            .zip(&reply.known)
+            .map(|(&millis, &known)| match known {
+                true => Used::Ago(Duration::from_millis(millis)),
+                false => Used::Unrecorded {
+                    uptime: Duration::from_millis(reply.uptime_millis),
+                },
+            })
+            .collect())
     }
 
     /// Which of `hashes` `peer` holds verified (#93 / B-45). One control-class call, answered from its inventory.
@@ -336,8 +390,9 @@ impl Transfer {
         peer: &Member,
         hash: &Hash,
         held_only: bool,
+        read: bool,
     ) -> Result<Option<Bytes>, Status> {
-        let Some(mut stream) = open(&self.peers, peer, hash, 0..0, held_only).await? else {
+        let Some(mut stream) = open(&self.peers, peer, hash, 0..0, held_only, read).await? else {
             return Ok(None);
         };
         let peer = peer.address.as_str();
@@ -378,6 +433,7 @@ async fn open(
     hash: &Hash,
     range: std::ops::Range<u64>,
     held_only: bool,
+    read: bool,
 ) -> Result<Option<Streaming<pb::Chunk>>, Status> {
     let channel = peers
         .pinned(&peer.address, Class::Bulk, Identity::from_member(peer))
@@ -387,6 +443,7 @@ async fn open(
         held_only,
         offset: range.start,
         length: range.end - range.start,
+        read,
     };
     let mut client = ArtifactTransferClient::new(channel);
     let call = client.fetch(request);
@@ -458,12 +515,13 @@ impl Feed {
         manifest: Arc<Manifest>,
         chunks: std::ops::Range<u64>,
         sources: Vec<Source>,
+        read: bool,
     ) -> (Body, Arc<Outcome>) {
         let (tx, rx) = mpsc::channel(1);
         let outcome = Arc::new(Outcome::default());
         let seen = outcome.clone();
         tokio::spawn(async move {
-            let feed = self.run(lane, manifest, chunks, sources, &tx, &seen);
+            let feed = self.run(lane, manifest, chunks, sources, read, &tx, &seen);
             // Wherever the feed waits, a dropped reader ends it, releasing any S3 permit.
             tokio::select! {
                 biased;
@@ -475,12 +533,14 @@ impl Feed {
     }
 
     /// The body of [`Feed::chunks`].
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         &self,
         lane: String,
         manifest: Arc<Manifest>,
         chunks: std::ops::Range<u64>,
         sources: Vec<Source>,
+        read: bool,
         tx: &mpsc::Sender<StorageResult<Bytes>>,
         seen: &Outcome,
     ) {
@@ -506,7 +566,16 @@ impl Feed {
                     Ok(())
                 }
                 Source::Holder(holder) => {
-                    match open(&self.peers, holder, &hash, bytes(next, chunks.end), true).await {
+                    match open(
+                        &self.peers,
+                        holder,
+                        &hash,
+                        bytes(next, chunks.end),
+                        true,
+                        read,
+                    )
+                    .await
+                    {
                         Ok(Some(stream)) => {
                             let pieces =
                                 Pieces::Peer(&self.peers, &holder.address, Box::new(stream));
@@ -695,10 +764,14 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
             .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))?;
         let whole = |got| answer(&hash, got, ask.offset, ask.length, &self.metrics, "to_peer");
         if ask.offset == 0 && ask.length == 0 {
-            return whole(match ask.held_only {
+            let got = match ask.held_only {
                 true => self.artifacts.lookup(&hash).await,
                 false => self.get(&lane, &hash, &[]).await,
-            });
+            };
+            if ask.read && matches!(got, Ok(Some(_))) {
+                self.usage.used(&hash);
+            }
+            return whole(got);
         }
         // A range: from the cache, or for a peer that is not asking a holder, the cache and then S3. A holder never asks
         // S3, for the manifest either.
@@ -716,19 +789,28 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
         let Some(manifest) = manifest.await.map_err(status_of)? else {
             // No manifest, as for one stored before them: a held copy within the budget is sliced, and otherwise S3 read
             // whole.
-            return whole(match ask.held_only {
+            let got = match ask.held_only {
                 true => self.artifacts.lookup(&hash).await,
                 false => self.get(&lane, &hash, &[]).await,
-            });
+            };
+            if ask.read && matches!(got, Ok(Some(_))) {
+                self.usage.used(&hash);
+            }
+            return whole(got);
         };
         let span = span(ask.offset, ask.length, manifest.size)?;
+        if ask.read {
+            self.usage.used(&hash);
+        }
         let sources = match ask.held_only {
             true => vec![Source::Cache],
             false => vec![Source::Cache, Source::S3],
         };
         let chunks = manifest.covering(&span);
         let base = chunks.start * CHUNK;
-        let body = self.feed().chunks(lane, manifest, chunks, sources);
+        let body = self
+            .feed()
+            .chunks(lane, manifest, chunks, sources, ask.read);
         Ok(Response::new(cut(
             body,
             base,
@@ -738,6 +820,30 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
             &self.metrics,
             "to_peer",
         )))
+    }
+
+    async fn used(&self, request: Request<pb::Hashes>) -> Result<Response<pb::Ages>, Status> {
+        if let Some(caller) = Caller::of(&request) {
+            caller.require(&["cdn"], None)?;
+        }
+        let ages: Vec<Option<Duration>> = request
+            .get_ref()
+            .hashes
+            .iter()
+            .map(|hash| {
+                <[u8; 32]>::try_from(&hash[..])
+                    .map(|hash| self.usage.reported(&Hash(hash)))
+                    .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Response::new(pb::Ages {
+            millis: ages
+                .iter()
+                .map(|age| age.map_or(0, |age| age.as_millis() as u64))
+                .collect(),
+            known: ages.iter().map(Option::is_some).collect(),
+            uptime_millis: self.usage.uptime().as_millis() as u64,
+        }))
     }
 
     async fn held(&self, request: Request<pb::Hashes>) -> Result<Response<pb::Hashes>, Status> {
@@ -889,7 +995,12 @@ impl Retrieval {
             hash: *hash,
         };
         // ponytail: `Found` holds a `Vec`, so each retrieval copies the artifact once; make it `Bytes` if that shows.
-        Ok(self.chain.read(&get, 0).await?.value.map(Bytes::from))
+        let found = self.chain.read(&get, 0).await?.value.map(Bytes::from);
+        // A read keeps the artifact in use here; the holders it came from recorded it too (#92 / B-44).
+        if found.is_some() {
+            self.transfer.usage.used(hash);
+        }
+        Ok(found)
     }
 }
 
@@ -950,7 +1061,11 @@ impl pb::retrieval_server::Retrieval for Retrieval {
         let chunks = manifest.covering(&span);
         let base = chunks.start * CHUNK;
         let all = (span == (0..manifest.size)).then_some(hash);
-        let body = self.transfer.feed().chunks(lane, manifest, chunks, sources);
+        self.transfer.usage.used(&hash);
+        let body = self
+            .transfer
+            .feed()
+            .chunks(lane, manifest, chunks, sources, true);
         Ok(Response::new(cut(
             body,
             base,
@@ -1023,7 +1138,7 @@ impl Tier<Get> for Holders {
         let holders = self.members(&key.hash)?;
         let mut failed = None;
         for holder in holders.iter().filter(|m| m.node_id != self.placed.me) {
-            match transfer.held(holder, &key.hash).await {
+            match transfer.held(holder, &key.hash, true).await {
                 Ok(Some(bytes)) => {
                     transfer.artifacts.fill(&key.hash, bytes.clone()).await;
                     return Ok(found(bytes));
@@ -1078,10 +1193,12 @@ impl Tier<Get> for AsPeers {
             .filter(|owner| owner.node != self.0.me)
             .filter_map(|owner| members.get(&owner.node).cloned())
             .collect();
-        Ok(match self.0.transfer.via_peers(&key.hash, &sources).await {
-            Some(bytes) => found(bytes),
-            None => Read::Miss,
-        })
+        Ok(
+            match self.0.transfer.via_peers(&key.hash, &sources, true).await {
+                Some(bytes) => found(bytes),
+                None => Read::Miss,
+            },
+        )
     }
 }
 

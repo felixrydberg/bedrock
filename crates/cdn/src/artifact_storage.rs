@@ -39,7 +39,7 @@ mod filesystem;
 #[cfg(not(madsim))]
 pub use self::filesystem::Filesystem;
 
-pub use bedrock_lib::cdn::{BUDGET, Body, CHUNK, Hash, Manifest, Origin};
+pub use bedrock_lib::cdn::{BUDGET, Body, CHUNK, Hash, Manifest, Object, Origin};
 use bedrock_lib::cdn::{error_context, over_budget};
 
 /// A body of one chunk.
@@ -178,6 +178,24 @@ impl Artifacts {
             .collect())
     }
 
+    /// The cached artifacts with their sizes, as [`Artifacts::inventory`] has them (#92 / B-44's storage pressure).
+    pub fn sizes(&self) -> StorageResult<std::collections::BTreeMap<Hash, u64>> {
+        if !self.healthy() {
+            return Err(quarantined());
+        }
+        Ok(self.cache.inventory()?.into_iter().collect())
+    }
+
+    /// Removes the cached copy (#92 / B-44); S3 keeps the artifact.
+    pub async fn evict(&self, hash: &Hash) -> StorageResult<()> {
+        self.cache.delete(hash).await
+    }
+
+    /// The origin, for garbage collection (#92 / B-44).
+    pub fn origin(&self) -> &Arc<dyn Origin> {
+        &self.origin
+    }
+
     /// The verified artifact, or `Ok(None)` when the origin has no artifact by that hash.
     pub async fn fetch(&self, hash: &Hash) -> StorageResult<Option<Body>> {
         if let Some(bytes) = self.cached(hash).await {
@@ -294,7 +312,7 @@ impl Artifacts {
             )),
             Err(error) => error,
         };
-        self.evict(hash, &error).await;
+        self.evict_damaged(hash, &error).await;
         None
     }
 
@@ -433,12 +451,12 @@ impl Artifacts {
             },
             Err(error) => (error, true),
         };
-        self.evict(hash, &error).await;
+        self.evict_damaged(hash, &error).await;
         if failed { Err(error) } else { Ok(None) }
     }
 
     /// Evicts and reports a damaged or unreadable cached artifact.
-    async fn evict(&self, hash: &Hash, error: &StorageError) {
+    async fn evict_damaged(&self, hash: &Hash, error: &StorageError) {
         tracing::warn!(%hash, %error, "evicting a damaged cached artifact");
         self.health.report_contained(DATASET, LAYER, error);
         if let Err(error) = self.cache.delete(hash).await {
