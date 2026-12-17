@@ -9,8 +9,12 @@ B-09b starts with one Raft group for the core region. A future multi-group API c
 materialization across API nodes while keeping KV nodes focused on reads. This is a scaling direction to evaluate after
 the single-group protocol is implemented and hardened, not a prerequisite for the current B-11 or B-23 work.
 
-Use a bounded number of writer shards, each backed by a Raft group, and assign each `(dataset, namespace)` to one shard.
-Different groups can have leaders on different API nodes, and each namespace keeps its own SlateDB database. A group
+Use a bounded number of writer shards and assign each `(dataset, namespace)` to one shard. The shard design was
+decided in #105 / B-64 ([`appointed_writer.md`](../spec/appointed_writer.md)): each shard's log has an appointed
+sequencer and no election of its own, and the B-09b group is the root that appoints sequencers, fails them over,
+changes replica sets and owns the namespace-to-shard assignment. Nothing is built until a measured need; since S-18,
+customer-KV writers run as kv actors on `bedrock-volume`, leaving the B-09b group only the system datasets.
+Different shards can have sequencers on different API nodes, and each namespace keeps its own SlateDB database. A group
 can serve many namespaces, avoiding the cost of a separate consensus group for every idle namespace. Group count,
 placement and the need for dedicated groups for hot namespaces require measurement. One hot namespace still has a
 single ordered writer; splitting a namespace is a separate design.
