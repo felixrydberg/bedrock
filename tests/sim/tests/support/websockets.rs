@@ -16,7 +16,7 @@ use bedrock_lib::client::{Client, Location};
 use bedrock_lib::placement::{Owner, State};
 use bedrock_lib::replication::pb as rp;
 use bedrock_lib::storage::{
-    KeyRange, Scan, Snapshot, StorageEngine, StorageResult, StorageStats, WriteBatch, WriteOp,
+    KeyRange, Scan, Snapshot, StorageEngine, StorageResult, WriteBatch, WriteOp,
 };
 use bedrock_lib::transport::{Peers, tls};
 use bedrock_lib::volume as pb;
@@ -133,9 +133,6 @@ impl StorageEngine for ObservedEngine {
     }
     fn restore(&self, from: &dyn Snapshot) -> StorageResult<()> {
         self.inner.restore(from)
-    }
-    fn stats(&self) -> StorageResult<StorageStats> {
-        self.inner.stats()
     }
     fn disk_usage(&self) -> StorageResult<u64> {
         self.inner.disk_usage()

@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bedrock_cdn::artifact_storage::Hash;
-use bedrock_cdn::paths::{PathRow, path_key, ref_key};
 use bedrock_cdn::retention::retained;
 use bedrock_lib::admin::Admin;
+use bedrock_lib::cdn::{PathRow, path_key, ref_key};
 use bedrock_lib::placement::{content, hash_of, in_span};
 use bedrock_lib::relays::Hub;
 use bedrock_lib::relays::client::{Selection, Session, Target};

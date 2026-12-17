@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bedrock_lib::actors::{SLOTS, cells::Cells};
+use bedrock_lib::actors::{Kind, SLOTS, cells::Cells};
 use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::COMPUTE;
 use bedrock_lib::membership;
@@ -259,10 +259,13 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
         dc,
         volume::Host::start(peers.clone(), holder.clone()),
         Arc::new(placement),
-        Arc::new(builtin::D1Executor::new(
-            client.clone(),
-            Arc::new(builtin::KvExecutor::new(&admin, directory.clone(), builtin)),
-        )),
+        Arc::new(
+            RustExecutor::new([
+                (Kind::Kv, builtin::kv_handler(&admin, directory.clone())),
+                (Kind::D1, builtin::d1_handler(client.clone())),
+            ])
+            .with_fallback(builtin),
+        ),
         customer.clone(),
     )
     .with_sockets(&admin, client.clone(), config.sockets.clone())

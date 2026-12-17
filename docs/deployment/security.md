@@ -24,7 +24,7 @@ are deployment choices; this guide covers Kubernetes, Docker hosts and bare meta
   than 24 hours, but without a grace limit calls still running, such as relay sessions, are not cut off; the HTTP
   write listener has no age limit. A long-lived session can therefore outlive its peer's certificate. Cut a machine off
   at the network layer when that matters.
-- **Not covered:** the admin endpoint (`/metrics`, `/health`, `/ready`, `/introspect`) stays plain HTTP without
+- **Not covered:** the admin endpoint (`/metrics`, `/health`, `/ready`) stays plain HTTP without
   authentication. Bind `admin_listen` to loopback or a private interface. S3 traffic uses the provider's HTTPS.
 
 ```toml
@@ -38,7 +38,7 @@ ca = "/etc/bedrock/tls/ca.crt"      # the shared trust bundle; see CA rotation
 
 Any CA works if each process's certificate has:
 
-- the URI SAN `bedrock://{service}/{cell}/{node_id}`, where `service` is `quicksilver`, `kv`, `cdn`, `relay` or `api`
+- the URI SAN `bedrock://{service}/{cell}/{node_id}`, where `service` is `quicksilver`, `kv`, `cdn`, `volume`, `compute`, `gateway`, `relay` or `api`
   and `cell` and `node_id` match the node's config (letters, digits, `-`, `_`, `.`);
 - a DNS or IP SAN for the host in `advertise` (or `listen` when `advertise` is unset), because peers verify the
   address they dial;
@@ -62,7 +62,7 @@ Servers then authorize by the certificate, never by request fields:
 | Server | Accepts |
 |---|---|
 | `bedrock-api` relay port (`listen`) | `relay` |
-| `bedrock-relay`, leaf sessions | `quicksilver`, `kv`, `cdn` of the relay's own cell; the announced member must be the caller itself, at one of its SANs |
+| `bedrock-relay`, leaf sessions | `quicksilver`, `kv`, `cdn`, `volume`, `compute`, `gateway` of the relay's own cell (plus foreign `compute` querying `volume` routes); the announced member must be the caller itself, at one of its SANs |
 | `bedrock-relay`, sessions from lower relays, leaf sessions without a member, and sibling watches | `relay` (sibling watches: the same cell only) |
 | `bedrock-api` write port (`write_listen`) | TLS with an optional client certificate; every caller still sends the bearer token |
 
@@ -200,7 +200,7 @@ bao secrets enable -path=pki_bedrock pki
 bao secrets tune -max-lease-ttl=8760h pki_bedrock
 # ... generate or import the intermediate CA for pki_bedrock ...
 
-for service in quicksilver kv cdn api; do
+for service in quicksilver kv cdn volume compute gateway api; do
   bao write pki_bedrock/roles/$service \
     allowed_uri_sans="bedrock://$service/{{identity.entity.metadata.cell}}/{{identity.entity.metadata.node_id}}" \
     allowed_uri_sans_template=true \

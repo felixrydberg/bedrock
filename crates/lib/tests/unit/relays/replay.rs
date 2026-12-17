@@ -306,9 +306,6 @@ impl StorageEngine for RebuildFault {
     fn restore(&self, from: &dyn crate::storage::Snapshot) -> StorageResult<()> {
         self.inner.restore(from)
     }
-    fn stats(&self) -> StorageResult<crate::storage::StorageStats> {
-        self.inner.stats()
-    }
     fn disk_usage(&self) -> StorageResult<u64> {
         match self.disk.load(std::sync::atomic::Ordering::Relaxed) {
             0 => self.inner.disk_usage(),

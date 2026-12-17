@@ -292,7 +292,6 @@ impl Hub {
                 interest.woken.update(|v| *v = v.wrapping_add(1));
             }
             if let Some(mut member) = sub.member {
-                self.0.stats.disconnected(&member);
                 if member.status == pb::member::Status::Draining as i32 {
                     member.status = pb::member::Status::Left as i32;
                     self.0.departed.lock().unwrap().insert(
@@ -464,7 +463,7 @@ impl Hub {
         match sub.tx.try_send(Ok(frame)) {
             Ok(()) => {
                 if let Some(dataset) = delivery {
-                    self.0.stats.sent(dataset, events, len);
+                    self.0.stats.sent(dataset, events);
                 }
                 // Published under the lock, so no acknowledgement can observe the frame first.
                 if let Some((key, _)) = scope

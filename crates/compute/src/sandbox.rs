@@ -352,7 +352,7 @@ impl Services for ClientServices {
     }
 
     async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
-        cdn::get_artifact(&self.client, hash)
+        cdn::get_artifact_whole(&self.client, hash)
             .await
             .map_err(unavailable)?
             .ok_or_else(|| Error::Handler("the CDN has no such bundle".into()))
@@ -375,7 +375,7 @@ impl Services for ClientServices {
         .await
         .map_err(unavailable)?;
         match row {
-            Some(row) => cdn::get_artifact(&self.client, &row.sha256)
+            Some(row) => cdn::get_artifact_whole(&self.client, &row.sha256)
                 .await
                 .map_err(unavailable),
             None => Ok(None),

@@ -50,7 +50,7 @@ struct Inner {
     db: Mutex<Option<Db>>,
     /// Set once a commit's outcome is unknown to this storage (its caller was cancelled).
     fenced: AtomicBool,
-    fenced_changed: Notify,
+    fenced_changed: Arc<Notify>,
     /// Held by a SQLite transaction until its commit answered: a later transaction never builds on pages that may
     /// not commit.
     sql: tokio::sync::Mutex<()>,
@@ -72,7 +72,7 @@ impl Storage {
             writer,
             db: Mutex::new(None),
             fenced: AtomicBool::new(false),
-            fenced_changed: Notify::new(),
+            fenced_changed: Arc::new(Notify::new()),
             sql: tokio::sync::Mutex::new(()),
         }))
     }
@@ -94,6 +94,11 @@ impl Storage {
             () = changed => {},
             () = self.0.writer.wait_stopped() => {},
         }
+    }
+
+    /// Notifiers fired on writer state/alarm changes and local storage fencing, without holding a `Storage` clone.
+    pub(crate) fn notifiers(&self) -> (Arc<Notify>, Arc<Notify>) {
+        (self.0.writer.changed(), self.0.fenced_changed.clone())
     }
 
     fn check(&self) -> Result<(), Error> {
@@ -135,7 +140,7 @@ impl Storage {
     /// Commits `changes` as one entry; returns its sequence once two voting slots hold it.
     /// If the caller is cancelled before the answer, the storage fences: the entry may still commit.
     pub async fn commit(&self, changes: Vec<pb::Change>) -> Result<u64, Error> {
-        self.commit_at(changes, now_ms()).await
+        self.commit_at(changes, bedrock_lib::wall_ms()).await
     }
 
     /// A built-in event's timestamp is sampled once and preserved in both the log and its stored records.
@@ -161,7 +166,7 @@ impl Storage {
         changes: Vec<pb::Change>,
         alarm: Option<pb::Alarm>,
     ) -> Result<u64, Error> {
-        self.write_at(changes, alarm, now_ms()).await
+        self.write_at(changes, alarm, bedrock_lib::wall_ms()).await
     }
 
     async fn write_at(
@@ -471,8 +476,6 @@ fn run<R>(
     tx.commit()?;
     Ok(result)
 }
-
-pub(crate) use bedrock_lib::wall_ms as now_ms;
 
 /// One actor's SQLite file and its connection, opened on first use and again after a miss.
 struct Db {

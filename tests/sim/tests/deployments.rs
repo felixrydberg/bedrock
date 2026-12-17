@@ -4,6 +4,7 @@
 //!
 //! - An asset request resolves to the active deployment's file without reaching compute, by `{worker}.{domain}` and
 //!   by a `host/{hostname}` record; a matching ETag answers 304.
+//! - An asset and a bundle over the CDN's 8 MiB whole-read budget (#96 / B-49) are served and run.
 //! - An asset miss on a deployment whose missing assets go to its Worker, and a `worker_first` route, reach `Invoke`.
 //! - Activating another deployment changes what both Gateways serve; its misses serve its fallback page, not the
 //!   Worker. `Invoke` pinned to the earlier deployment still runs its bundle, and refuses another Worker's.
@@ -22,7 +23,7 @@ use bedrock_compute::sandbox::test::TestSandbox;
 use bedrock_compute::sandbox::{ClientServices, SandboxExecutor, Workers};
 use bedrock_gateway::GatewayConfig;
 use bedrock_lib::admin::Admin;
-use bedrock_lib::cdn::{File, Hash, PathRow, Publisher, WriteApi};
+use bedrock_lib::cdn::{self, File, Hash, PathRow, Publisher, WriteApi};
 use bedrock_lib::client::{Client, Location};
 use bedrock_lib::datasets::capabilities::COMPUTE;
 use bedrock_lib::deploy::{Deploy, Deployer, Deployment, Missing};
@@ -75,8 +76,17 @@ fn client() -> Client {
     .with_home(home())
 }
 
+/// `version`'s text, over the CDN's whole-read budget (#96 / B-49): a bundle or asset this large is read in ranges.
+fn large(version: &str) -> Bytes {
+    Bytes::from(version.repeat(cdn::BUDGET as usize + 1))
+}
+
+/// Version `a`'s bundle is over the budget.
 fn bundle(version: &str) -> Bytes {
-    Bytes::from(format!("export default {{}} // {version}"))
+    match version {
+        "a" => large("/"),
+        _ => Bytes::from(format!("export default {{}} // {version}")),
+    }
 }
 
 /// A deployment's files: its bundle first, then assets distinct per `version`.
@@ -94,6 +104,11 @@ fn files(version: &str) -> Vec<File> {
         },
         asset("index.html", "text/html"),
         asset("app.js", "text/javascript"),
+        File {
+            path: Some("large.bin".into()),
+            content_type: "application/octet-stream".into(),
+            bytes: large(version),
+        },
     ]
 }
 
@@ -380,6 +395,8 @@ async fn check(
             .unwrap();
         assert_eq!(status, 304);
     }
+    let (status, body) = get(first, "GET", CUSTOM, "/large.bin", None).await.unwrap();
+    assert!(status == 200 && body == large("a"), "{status}");
     let (status, _) = get(first, "GET", "nobody.example.com", "/", None)
         .await
         .unwrap();

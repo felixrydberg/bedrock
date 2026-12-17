@@ -30,6 +30,8 @@ const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// TLS servers begin a graceful close of older connections, so peers whose calls finish handshake again with current
 /// certificates. Without a grace limit, long-lived streams such as relay sessions keep running.
 const MAX_CONNECTION_AGE: Duration = Duration::from_secs(24 * 3600);
+/// Idle cached channels older than this are evicted on next lookup so pod/IP churn cannot leak channels indefinitely.
+const CHANNEL_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// Traffic class. Each class has its own connection per peer, so bulk transfers fill their own HTTP/2 flow-control
 /// windows instead of delaying control and replication messages (`cdn.md`, Artifact Transfer).
@@ -52,7 +54,7 @@ enum Outcome {
     Timeout,
 }
 
-type Pinned = (Channel, Option<tls::Identity>);
+type Pinned = (Channel, Option<tls::Identity>, tokio::time::Instant);
 
 /// Outbound connections, one per `(peer, class)`, shared by every caller on the node.
 pub struct Peers {
@@ -123,10 +125,13 @@ impl Peers {
         class: Class,
         expected: Option<tls::Identity>,
     ) -> Result<Channel, tonic::transport::Error> {
+        let now = crate::monotonic_now();
         let mut channels = self.channels.lock().unwrap();
-        if let Some((channel, pinned)) = channels.get(&(addr.to_owned(), class))
+        channels.retain(|_, (_, _, used)| now.duration_since(*used) < CHANNEL_IDLE_TTL);
+        if let Some((channel, pinned, used)) = channels.get_mut(&(addr.to_owned(), class))
             && *pinned == expected
         {
+            *used = now;
             return Ok(channel.clone());
         }
         // The scheme only labels requests; with TLS the connector encrypts.
@@ -138,7 +143,7 @@ impl Peers {
             Some(tls) => tls.channel(endpoint, expected.clone()),
             None => endpoint.connect_lazy(),
         };
-        channels.insert((addr.to_owned(), class), (channel.clone(), expected));
+        channels.insert((addr.to_owned(), class), (channel.clone(), expected, now));
         Ok(channel)
     }
 
@@ -332,13 +337,11 @@ impl Caller {
 pub fn parse_identity(uri: &str) -> Option<(&str, &str, &str)> {
     let mut parts = uri.strip_prefix("bedrock://")?.split('/');
     let identity = (parts.next()?, parts.next()?, parts.next()?);
-    let plain = |s: &str| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-    };
-    (parts.next().is_none() && plain(identity.0) && plain(identity.1) && plain(identity.2))
-        .then_some(identity)
+    (parts.next().is_none()
+        && crate::membership::token(identity.0)
+        && crate::membership::token(identity.1)
+        && crate::membership::token(identity.2))
+    .then_some(identity)
 }
 
 /// The host of `host:port`, without IPv6 brackets.
