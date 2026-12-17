@@ -143,3 +143,5 @@ more time unit. Earlier counts therefore no longer apply; every committed bound 
 | `kv_actor-spread` | 511,016 | 15 | 39 |
 | `kv_actor-local` | 1,055,432 | 17 | 51 |
 | `kv_actor-review` | 3,529,140 | 19 | 208 |
+| `kv_actor` | 4,459,564 | 20 | 244 |
+| `kv_actor-overwrite` | 19,939,680 | 20 | 1,162 |
