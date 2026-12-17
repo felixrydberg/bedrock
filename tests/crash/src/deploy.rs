@@ -5,29 +5,32 @@
 //! In turn, the run:
 //!
 //! 1. deploys an assets-only site, a Worker-only API and a Worker with assets (decision 17), and both Gateways serve
-//!    each: assets and fallbacks never reach compute (the Gateways count exactly those requests as assets and none as
-//!    Worker requests), while misses and `worker_first` routes run the Worker's code in workerd;
+//!    each: assets and fallbacks are served from cold while Compute refuses connections, and no Gateway dials it; then
+//!    misses and `worker_first` routes, also one that names an asset, run the Worker's code in workerd;
 //! 2. activates a second deployment and rolls back to the first, each switching assets and Worker in both regions,
 //!    then deletes the second: its record, path rows and ref keys are gone in both cells, and the active one cannot be
 //!    deleted;
-//! 3. kills the control plane after a seeded commit of a deploy (the commit lands, its caller never hears back): both
-//!    regions keep serving the deployment that was active, and the rerun converges and is served;
-//! 4. kills a cell relay in each cell and a region relay between a deploy's CDN bulks: the deploy completes and is
-//!    served in both regions;
-//! 5. kills `bedrock-quicksilver` on a machine in each cell: served deployments keep answering, and one activated
-//!    afterwards is served in both regions from the other Quicksilver nodes and the CDN.
+//! 3. kills the control plane after a seeded commit of a deploy (the commit lands, its caller never hears back): once
+//!    every landed commit is readable in both cells, the deployment that was active still is, and answers every request;
+//!    the rerun converges and is served;
+//! 4. kills a cell relay in each cell and a region relay between a deploy's CDN bulks: that deploy itself completes,
+//!    without a rerun, and is served in both regions with the relays still down. How soon the cells follow again is
+//!    bounded only by `LIVENESS_BOUND`;
+//! 5. kills, in each cell, the Quicksilver node asked first for the active deployment: served deployments answer every
+//!    request, with no retry, until well after the cell dropped the node, and one activated afterwards is served in both
+//!    regions from the other Quicksilver nodes and the CDN. One of three nodes dies, so this shows failover between
+//!    holders, not the loss of the service.
 //!
 //! Not deterministic, as the other real-binary runs: a failure names its seed and keeps its logs.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use bedrock_lib::admin::Admin;
 use bedrock_lib::cdn::{self, Bulks, Changes, Error, File, Hash, Origin, Publisher, S3, WriteApi};
-use bedrock_lib::client::{Client, Location};
-use bedrock_lib::datasets::capabilities::CDN;
+use bedrock_lib::client::Location;
+use bedrock_lib::datasets::capabilities::{CDN, QUICKSILVER};
 use bedrock_lib::deploy::{self, ASSETS, Deploy, Deployer, Deployment, Missing, Wait};
+use bedrock_lib::placement;
 use bedrock_lib::replication::pb;
 use bedrock_lib::s3::S3Config;
 use bedrock_sim::history::Violation;
@@ -38,8 +41,9 @@ use rand::{Rng, SeedableRng};
 use tokio::sync::{Notify, oneshot};
 
 use super::cdn::{Attempt, Side, US, back, broke, eventually, metric, named, waiting};
+use super::proxy::Mode;
 use super::{
-    CELL, Cluster, DEPLOYMENTS_DOMAIN, Kind, Node, Outcome, Run, TOKEN, run_with, submit,
+    CELL, Cluster, DEPLOYMENTS_DOMAIN, GRACE_MS, Kind, Node, Outcome, Run, TOKEN, run_with, submit,
     supervisor, workerd,
 };
 
@@ -64,6 +68,8 @@ const US_LAYOUT: [(Kind, &str, usize); 6] = [
 const BULK_MAX_BYTES: usize = 256;
 /// A public request's bound: a Worker's first request starts its workerd.
 const PUBLIC_TIMEOUT: Duration = Duration::from_secs(60);
+/// The bound of a request to a deployment already served, also while a node it would ask is down.
+const SERVING_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn run(options: super::Options) -> Result<Outcome, Violation> {
     if workerd().is_none() {
@@ -125,6 +131,20 @@ fn app(id: &str) -> Vec<File> {
         asset(id, "app.js"),
         asset(id, "style.css"),
         asset(id, "img/logo.svg"),
+        // Hidden by the `worker_first` route.
+        asset(id, "api/x"),
+    ]
+}
+
+/// A public request and the body that answers it: Worker, method, path, body.
+type Check = (&'static str, &'static str, &'static str, Bytes);
+
+/// `id`'s assets for `app`, and its Worker on the `worker_first` route that also names an asset.
+fn app_checks(id: &str) -> [Check; 3] {
+    [
+        ("app", "GET", "/", asset_body(id, "index.html")),
+        ("app", "GET", "/app.js", asset_body(id, "app.js")),
+        ("app", "GET", "/api/x", format!("{id} /api/x").into()),
     ]
 }
 
@@ -143,16 +163,25 @@ fn record(worker: &str) -> Deployment {
     }
 }
 
-/// The write API, counting landed commits. With `pause`, the commit it selects lands, then its caller hears nothing
-/// until `resume` is notified: `pause` gets the number of commits landed so far.
+/// The write API, recording landed commits. With `at`, the commit it selects lands, then its caller hears nothing until
+/// `resume` is notified; `pause` is told.
 struct Counting {
     api: Arc<dyn Bulks>,
-    landed: AtomicUsize,
-    cdn: AtomicUsize,
+    /// The dataset and revision of every landed commit.
+    landed: std::sync::Mutex<Vec<(String, u64)>>,
     /// Pauses after this commit (from 1), or, with `0`, after the first CDN bulk.
     at: Option<usize>,
-    pause: std::sync::Mutex<Option<oneshot::Sender<usize>>>,
+    pause: std::sync::Mutex<Option<oneshot::Sender<()>>>,
     resume: Notify,
+}
+
+impl Counting {
+    /// The revisions landed in `dataset`.
+    fn revisions(&self, dataset: &str) -> Vec<u64> {
+        let landed = self.landed.lock().unwrap();
+        let of = landed.iter().filter(|(d, _)| d == dataset);
+        of.map(|(_, revision)| *revision).collect()
+    }
 }
 
 #[async_trait::async_trait]
@@ -168,14 +197,13 @@ impl Bulks for Counting {
             .api
             .commit(dataset, namespace, changes, expected)
             .await?;
-        let landed = self.landed.fetch_add(1, Ordering::SeqCst) + 1;
-        let cdn = if dataset == CDN {
-            self.cdn.fetch_add(1, Ordering::SeqCst) + 1
-        } else {
-            0
+        let landed = {
+            let mut landed = self.landed.lock().unwrap();
+            landed.push((dataset.into(), revision));
+            landed.len()
         };
         let paused = match self.at {
-            Some(0) => cdn == 1,
+            Some(0) => dataset == CDN,
             Some(at) => landed == at,
             None => false,
         };
@@ -185,7 +213,7 @@ impl Bulks for Counting {
             None
         };
         if let Some(pause) = pause {
-            let _ = pause.send(landed);
+            let _ = pause.send(());
             self.resume.notified().await;
         }
         Ok(revision)
@@ -203,15 +231,8 @@ struct Deploys<'a> {
 
 impl Deploys<'_> {
     fn deployer(&self, bulks: Arc<dyn Bulks>) -> Deployer {
-        let side = &self.sides[0];
         Deployer {
-            client: Client::new(
-                &Admin::new(),
-                side.gateway.clone(),
-                side.relays.clone(),
-                String::new(),
-            )
-            .with_home(location(CELL)),
+            client: self.sides[0].fresh().with_home(location(CELL)),
             publisher: Publisher {
                 origin: self.origin.clone(),
                 bulks,
@@ -220,12 +241,11 @@ impl Deploys<'_> {
         }
     }
 
-    fn counting(&self, at: Option<usize>) -> (Arc<Counting>, oneshot::Receiver<usize>) {
+    fn counting(&self, at: Option<usize>) -> (Arc<Counting>, oneshot::Receiver<()>) {
         let (pause, paused) = oneshot::channel();
         let counting = Arc::new(Counting {
             api: self.api.clone(),
-            landed: AtomicUsize::new(0),
-            cdn: AtomicUsize::new(0),
+            landed: std::sync::Mutex::default(),
             at,
             pause: std::sync::Mutex::new(Some(pause)),
             resume: Notify::new(),
@@ -233,88 +253,65 @@ impl Deploys<'_> {
         (counting, paused)
     }
 
-    /// Deploys and activates `id` of `worker`, waiting until it is ready in both cells, and retrying while the services
-    /// start or recover. A refusal breaks the run.
+    /// Deploys and activates `id` of `worker` once, waiting until it is ready in both cells.
     async fn deploy(
         &self,
         deployer: &Deployer,
         worker: &str,
         id: &str,
         files: &[File],
-    ) -> Result<u64, Violation> {
-        let mut revision = 0;
-        eventually(self.run, async || {
-            match deployer.deploy(request(worker, id, files)).await {
-                Ok(at) => {
-                    revision = at;
-                    Ok(())
-                }
-                Err(Error::Invalid(why)) => Err(Attempt::Broke(broke(
-                    "Deployed",
-                    format!("{id} refused: {why}"),
-                ))),
-                Err(error) => Err(waiting("Deployed", format!("{id}: {error}"))),
-            }
-        })
-        .await?;
+    ) -> Result<(), Violation> {
+        let revision = deployer
+            .deploy(request(worker, id, files))
+            .await
+            .map_err(|e| broke("Deployed", format!("{id}: {e}")))?;
         self.run.record(format!("{id} deployed at {revision}"));
-        Ok(revision)
+        Ok(())
     }
 
-    /// Waits until both Gateways answer `method path` for `worker` with `status` and `body`.
-    async fn served(
-        &self,
-        worker: &str,
-        method: &str,
-        path: &str,
-        status: u16,
-        body: &[u8],
-    ) -> Result<(), Violation> {
+    /// Waits until both Gateways answer every check.
+    async fn served(&self, checks: &[Check]) -> Result<(), Violation> {
         for gateway in &self.gateways {
-            eventually(self.run, async || {
-                let got = public(gateway, method, worker, path).await;
-                match &got {
-                    Some((s, b)) if *s == status && b == body => Ok(()),
-                    _ => Err(waiting(
-                        "Served",
-                        format!(
-                            "{} {method} {worker}{path}: {got:?}, want {status} {:?}",
-                            gateway.name,
-                            String::from_utf8_lossy(body)
-                        ),
-                    )),
-                }
-            })
-            .await?;
+            for check in checks {
+                eventually(self.run, async || {
+                    answers(gateway, check, PUBLIC_TIMEOUT)
+                        .await
+                        .map_err(Attempt::Waiting)
+                })
+                .await?;
+            }
         }
         Ok(())
     }
 
-    /// Both Gateways answer `id`'s assets for `worker` and its Worker for `/api/x`.
-    async fn serves_app(&self, id: &str) -> Result<(), Violation> {
-        self.served("app", "GET", "/", 200, &asset_body(id, "index.html"))
-            .await?;
-        self.served("app", "GET", "/app.js", 200, &asset_body(id, "app.js"))
-            .await?;
-        self.served(
-            "app",
-            "POST",
-            "/api/x",
-            200,
-            format!("{id} /api/x").as_bytes(),
-        )
-        .await
+    /// Both Gateways answer every check the first time, within [`SERVING_TIMEOUT`].
+    async fn keeps_serving(&self, checks: &[Check]) -> Result<(), Violation> {
+        for gateway in &self.gateways {
+            for check in checks {
+                answers(gateway, check, SERVING_TIMEOUT).await?;
+            }
+        }
+        Ok(())
     }
+}
 
-    /// Every Gateway's request count with `outcome`.
-    async fn outcomes(&self, outcome: &str) -> Result<f64, Violation> {
-        metric(
-            &self.gateways,
-            "bedrock_gateway_deployment_requests_total",
-            &[&format!("outcome=\"{outcome}\"")],
-        )
+/// One request to `gateway`: anything but a 200 with the check's body breaks `Served`.
+async fn answers(gateway: &Node, check: &Check, timeout: Duration) -> Result<(), Violation> {
+    let (worker, method, path, body) = check;
+    let got = tokio::time::timeout(timeout, public(gateway, method, worker, path))
         .await
+        .ok()
+        .flatten();
+    if got.as_ref().is_some_and(|(s, b)| *s == 200 && b == body) {
+        return Ok(());
     }
+    Err(broke(
+        "Served",
+        format!(
+            "{} {method} {worker}{path}: {got:?}, want {body:?}",
+            gateway.name
+        ),
+    ))
 }
 
 fn request<'a>(worker: &str, id: &'a str, files: &'a [File]) -> Deploy<'a> {
@@ -334,32 +331,26 @@ fn request<'a>(worker: &str, id: &'a str, files: &'a [File]) -> Deploy<'a> {
 /// One public request to `gateway` for Worker `worker`'s subdomain; `None` when there is no answer.
 async fn public(gateway: &Node, method: &str, worker: &str, path: &str) -> Option<(u16, Bytes)> {
     use http_body_util::{BodyExt, Full};
-    let attempt = async {
-        let stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", gateway.write))
+    let stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", gateway.write))
+        .await
+        .ok()?;
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
             .await
             .ok()?;
-        let (mut sender, connection) =
-            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
-                .await
-                .ok()?;
-        tokio::spawn(connection);
-        let request = hyper::Request::builder()
-            .method(method)
-            .uri(path)
-            .header("host", format!("{worker}.{DEPLOYMENTS_DOMAIN}"))
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-        let response = sender.send_request(request).await.ok()?;
-        let status = response.status().as_u16();
-        Some((
-            status,
-            response.into_body().collect().await.ok()?.to_bytes(),
-        ))
-    };
-    tokio::time::timeout(PUBLIC_TIMEOUT, attempt)
-        .await
-        .ok()
-        .flatten()
+    tokio::spawn(connection);
+    let request = hyper::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("{worker}.{DEPLOYMENTS_DOMAIN}"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = sender.send_request(request).await.ok()?;
+    let status = response.status().as_u16();
+    Some((
+        status,
+        response.into_body().collect().await.ok()?.to_bytes(),
+    ))
 }
 
 /// Lists each cell's Gateway in Quicksilver, as an operator does, so callers reach the other region (#89 / B-57).
@@ -441,77 +432,78 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
 
     // 1. Three shapes, served in both regions; assets never reach compute.
     let (site1, api1, app1) = (site("site-1"), api("api-1"), app("app-1"));
-    d.deploy(&full, "site", "site-1", &site1).await?;
+    // The services may still be starting; from here on a deploy succeeds the first time.
+    eventually(run, async || {
+        let deploy = d.deploy(&full, "site", "site-1", &site1);
+        deploy.await.map_err(Attempt::Waiting)
+    })
+    .await?;
     d.deploy(&full, "api", "api-1", &api1).await?;
     d.deploy(&full, "app", "app-1", &app1).await?;
     deployed += 3;
-    let assets = [
-        ("site", "/", asset_body("site-1", "index.html")),
-        ("site", "/app.css", asset_body("site-1", "app.css")),
-        // A miss serves the fallback page.
-        ("site", "/missing", asset_body("site-1", "index.html")),
-        ("app", "/", asset_body("app-1", "index.html")),
-        ("app", "/app.js", asset_body("app-1", "app.js")),
-    ];
-    let workers = [
-        ("app", "GET", "/missing"),
-        ("app", "POST", "/api/x"),
-        ("api", "GET", "/"),
-        ("api", "GET", "/anything"),
-    ];
-    let id_of = |worker: &str| format!("{worker}-1");
-    // Wait until everything is served, so the counted round below has no retries.
-    for (worker, path, body) in &assets {
-        d.served(worker, "GET", path, 200, body).await?;
+    let computes: Vec<_> = cluster.of(Kind::Compute).collect();
+    let dialed = || {
+        computes
+            .iter()
+            .map(|c| c.proxy.refused())
+            .collect::<Vec<_>>()
+    };
+    for compute in &computes {
+        compute.proxy.set(Mode::Refuse);
     }
-    for (worker, method, path) in workers {
-        let body = format!("{} {path}", id_of(worker));
-        d.served(worker, method, path, 200, body.as_bytes()).await?;
-    }
-    let others = ["worker", "failed", "unavailable", "not_found"];
-    let before_assets = d.outcomes("asset").await?;
-    // The warm-up above served assets and Workers, so a scrape that finds none reads the wrong metric.
-    if before_assets == 0.0 || d.outcomes("worker").await? == 0.0 {
-        return Err(broke(
-            "Metrics",
-            "the Gateways count no asset or Worker requests".into(),
-        ));
-    }
-    let mut before = Vec::new();
-    for outcome in others {
-        before.push(d.outcomes(outcome).await?);
-    }
-    for gateway in &d.gateways {
-        for (worker, path, body) in &assets {
-            let got = public(gateway, "GET", worker, path).await;
-            if got.as_ref().is_none_or(|(s, b)| *s != 200 || b != body) {
-                return Err(broke(
-                    "Served",
-                    format!("{} GET {worker}{path}: {got:?}", gateway.name),
-                ));
-            }
+    // Every Gateway knows its Compute host and dials it for a Worker, so the count below can catch an asset that does.
+    eventually(run, async || {
+        for gateway in &d.gateways {
+            tokio::time::timeout(PUBLIC_TIMEOUT, public(gateway, "GET", "api", "/"))
+                .await
+                .ok();
         }
-    }
-    let counted = d.outcomes("asset").await? - before_assets;
-    let expected = (assets.len() * d.gateways.len()) as f64;
-    for (outcome, was) in others.iter().zip(&before) {
-        let now = d.outcomes(outcome).await?;
-        if now != *was {
-            return Err(broke(
+        if dialed().contains(&0) {
+            return Err(waiting(
                 "AssetsWithoutCompute",
-                format!("asset requests changed {outcome} from {was} to {now}"),
+                format!("Worker requests dialed {:?} times", dialed()),
             ));
         }
-    }
-    if counted != expected {
+        Ok(())
+    })
+    .await?;
+    let before = dialed();
+    // The first request of each asset, then its cached answer.
+    let assets = [
+        ("site", "GET", "/", asset_body("site-1", "index.html")),
+        ("site", "GET", "/app.css", asset_body("site-1", "app.css")),
+        // A miss serves the fallback page.
+        (
+            "site",
+            "GET",
+            "/missing",
+            asset_body("site-1", "index.html"),
+        ),
+        ("app", "GET", "/", asset_body("app-1", "index.html")),
+        ("app", "GET", "/app.js", asset_body("app-1", "app.js")),
+    ];
+    d.served(&assets).await?;
+    d.keeps_serving(&assets).await?;
+    let after = dialed();
+    if after != before {
         return Err(broke(
             "AssetsWithoutCompute",
-            format!("{expected} asset requests counted as {counted} assets"),
+            format!("asset requests took the dials of Compute from {before:?} to {after:?}"),
         ));
     }
-    run.record(format!(
-        "three shapes served in both regions, {counted} assets without compute"
-    ));
+    for compute in &computes {
+        compute.proxy.set(Mode::Open);
+    }
+    let api_check = ("api", "GET", "/", Bytes::from("api-1 /"));
+    d.served(&[
+        ("app", "GET", "/missing", "app-1 /missing".into()),
+        ("app", "POST", "/app.js", "app-1 /app.js".into()),
+        ("api", "GET", "/anything", "api-1 /anything".into()),
+        api_check.clone(),
+    ])
+    .await?;
+    d.served(&app_checks("app-1")).await?;
+    run.record("three shapes served in both regions, assets without compute".into());
 
     // 2. Activate a second deployment, roll back, delete the second.
     let app2 = app("app-2");
@@ -519,20 +511,20 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     d.deploy(&d.deployer(measured.clone()), "app", "app-2", &app2)
         .await?;
     deployed += 1;
-    let total = measured.landed.load(Ordering::SeqCst);
-    let bulks = measured.cdn.load(Ordering::SeqCst);
+    let bulks = measured.revisions(CDN).len();
+    let total = bulks + measured.revisions(QUICKSILVER).len();
     run.record(format!(
         "app-2 took {total} commits, {bulks} of them CDN bulks"
     ));
     if bulks < 2 {
         return Err(broke("Bulks", format!("app-2 took {bulks} CDN bulks")));
     }
-    d.serves_app("app-2").await?;
+    d.served(&app_checks("app-2")).await?;
     let rolled_back = full
         .activate("app", "app-1")
         .await
         .map_err(|e| broke("RolledBack", e.to_string()))?;
-    d.serves_app("app-1").await?;
+    d.served(&app_checks("app-1")).await?;
     run.record(format!("rolled back to app-1 at {rolled_back}"));
     let released = full
         .delete("app", "app-2", &app2)
@@ -540,7 +532,8 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         .map_err(|e| broke("Deleted", e.to_string()))?;
     for side in &d.sides {
         eventually(run, async || {
-            if deploy::get(&side.client, "app-2", 0)
+            // `app-2` was live before the rollback, and its delete is the next commit, so none from there on is deleted.
+            if deploy::get(&side.client, "app-2", rolled_back + 1)
                 .await
                 .map_err(|e| waiting("Deleted", e.to_string()))?
                 .is_some()
@@ -585,7 +578,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     ) {
         return Err(broke("Deleted", "the active app-1 was deleted".into()));
     }
-    d.serves_app("app-1").await?;
+    d.served(&app_checks("app-1")).await?;
     run.record(format!("app-2 deleted at {released}; app-1 kept"));
 
     // 3. The control plane killed after a seeded commit, before the finalize, then rerun.
@@ -613,10 +606,39 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         ));
     }
     kills += 1;
-    d.serves_app("app-1").await?;
+    // Nothing commits until the rerun, so what each cell reads at the last landed revisions stays.
+    let last = |dataset| counting.revisions(dataset).last().copied();
+    let records = last(QUICKSILVER).ok_or_else(|| broke("Killed", "no record landed".into()))?;
+    for side in &d.sides {
+        eventually(run, async || {
+            let unread = |status| waiting("Killed", format!("{}: {status}", side.cell));
+            let active = deploy::active(&side.client, "app", records)
+                .await
+                .map_err(unread)?;
+            let live = deploy::get(&side.client, "app-3", records)
+                .await
+                .map_err(unread)?;
+            if active.as_deref() != Some("app-1") || live.is_some() {
+                return Err(Attempt::Broke(broke(
+                    "Killed",
+                    format!("{}: {active:?} active, app-3 {live:?}", side.cell),
+                )));
+            }
+            if let Some(rows) = last(CDN) {
+                let key = cdn::ref_key(&Hash::of(&app3[0].bytes), "app-3").unwrap();
+                side.client
+                    .get(CDN, CDN, ASSETS, &key, rows)
+                    .await
+                    .map_err(unread)?;
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    d.keeps_serving(&app_checks("app-1")).await?;
     d.deploy(&full, "app", "app-3", &app3).await?;
     deployed += 1;
-    d.serves_app("app-3").await?;
+    d.served(&app_checks("app-3")).await?;
     run.record(format!(
         "control plane killed after commit {kill_at} of {total}; the rerun converged"
     ));
@@ -641,24 +663,20 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         kills += 1;
     }
     counting.resume.notify_one();
-    let outcome = deploying
+    // Its own retries and readiness wait outlast the relays' failover: a rerun would hide a deploy that does not.
+    deploying
         .await
-        .map_err(|e| broke("RelayKilled", e.to_string()))?;
-    if let Err(error) = outcome {
-        run.record(format!(
-            "app-4 failed while relays were down ({error}); rerunning"
-        ));
-        d.deploy(&full, "app", "app-4", &app4).await?;
-    }
+        .map_err(|e| broke("RelayKilled", e.to_string()))?
+        .map_err(|e| broke("RelayKilled", format!("app-4: {e}")))?;
     deployed += 1;
-    let bulks = counting.cdn.load(Ordering::SeqCst);
+    let bulks = counting.revisions(CDN).len();
     if bulks < 2 {
         return Err(broke(
             "RelayKilled",
             format!("app-4 committed {bulks} CDN bulks around the kill"),
         ));
     }
-    d.serves_app("app-4").await?;
+    d.served(&app_checks("app-4")).await?;
     for relay in relays {
         cluster.start(relay);
         back(run, relay).await?;
@@ -667,34 +685,68 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         "relays killed after app-4's first of {bulks} CDN bulks"
     ));
 
-    // 5. Quicksilver killed on a machine of each cell.
-    let quicksilver = [
-        named(run, "quicksilver-eu-1"),
-        named(run, "quicksilver-us-1"),
-    ];
-    for node in quicksilver {
+    // 5. The Quicksilver node asked first for the active deployment killed in each cell.
+    let active = deploy::active_key("app").unwrap();
+    let hash = placement::hash_of(QUICKSILVER, deploy::NAMESPACE, &active);
+    let mut quicksilver = Vec::new();
+    for side in &d.sides {
+        let table = side
+            .fresh()
+            .routes(QUICKSILVER, None)
+            .await
+            .map_err(|e| broke("Placed", format!("{}: {e}", side.cell)))?;
+        let owners = table
+            .directories
+            .get(QUICKSILVER)
+            .map(|directory| placement::owners(directory, hash))
+            .unwrap_or_default();
+        let first = owners
+            .first()
+            .ok_or_else(|| broke("Placed", format!("{}: no Quicksilver owner", side.cell)))?;
+        quicksilver.push(named(run, &first.node));
+    }
+    let failed = async |gateway| -> Result<f64, Violation> {
+        let calls = "bedrock_transport_calls_total";
+        Ok(metric(&[gateway], calls, &["outcome=\"Error\""]).await?
+            + metric(&[gateway], calls, &["outcome=\"Timeout\""]).await?)
+    };
+    let mut before = Vec::new();
+    for gateway in &d.gateways {
+        before.push(failed(gateway).await?);
+    }
+    for node in &quicksilver {
         cluster.kill(node);
         kills += 1;
     }
-    d.serves_app("app-4").await?;
-    d.served(
-        "site",
-        "GET",
-        "/app.css",
-        200,
-        &asset_body("site-1", "app.css"),
-    )
-    .await?;
-    d.served("api", "GET", "/", 200, b"api-1 /").await?;
+    let mut live = app_checks("app-4").to_vec();
+    live.extend([assets[1].clone(), api_check]);
+    let dropped = Instant::now() + 2 * Duration::from_millis(GRACE_MS);
+    let mut rounds = 0;
+    while Instant::now() < dropped {
+        d.keeps_serving(&live).await?;
+        rounds += 1;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // A Gateway none of whose calls failed never asked the dead node, so the rounds above showed no failover.
+    for (gateway, before) in d.gateways.iter().zip(before) {
+        if failed(gateway).await? <= before {
+            return Err(broke(
+                "QuicksilverKilled",
+                format!("{} made no call that failed", gateway.name),
+            ));
+        }
+    }
     let app5 = app("app-5");
     d.deploy(&full, "app", "app-5", &app5).await?;
     deployed += 1;
-    d.serves_app("app-5").await?;
+    d.served(&app_checks("app-5")).await?;
     for node in quicksilver {
         cluster.start(node);
         back(run, node).await?;
     }
-    run.record("served with a Quicksilver machine down in each cell".into());
+    run.record(format!(
+        "{rounds} rounds and app-5 served with a Quicksilver node down in each cell"
+    ));
 
     if let Some(violation) = run.failure.lock().unwrap().clone() {
         return Err(violation);

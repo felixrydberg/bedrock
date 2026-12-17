@@ -114,9 +114,9 @@ pub(crate) fn waiting(invariant: &'static str, detail: String) -> Attempt {
 /// One region's view of the CDN, as a Gateway and a CDN peer of its cell see it.
 pub(crate) struct Side {
     pub(crate) cell: &'static str,
-    pub(crate) relays: Vec<String>,
+    relays: Vec<String>,
     /// A Gateway's connections: `Retrieve`, `Reads` and routing tables.
-    pub(crate) gateway: Arc<Peers>,
+    gateway: Arc<Peers>,
     /// A `cdn` peer's connections: held-only `Fetch` asks.
     probe: Arc<Peers>,
     pub(crate) client: Arc<Client>,
@@ -159,17 +159,22 @@ impl Side {
         }
     }
 
-    /// The cell's `cdn` table, fetched afresh: a client keeps a table until told it is stale.
-    async fn table(&self) -> Result<Arc<bedrock_lib::client::Table>, Attempt> {
+    /// A client with no tables yet: a client keeps a table until told it is stale.
+    pub(crate) fn fresh(&self) -> Client {
         Client::new(
             &Admin::new(),
             self.gateway.clone(),
             self.relays.clone(),
             String::new(),
         )
-        .routes("cdn", None)
-        .await
-        .map_err(|status| waiting("Placed", format!("{}: no cdn table: {status}", self.cell)))
+    }
+
+    /// The cell's `cdn` table, fetched afresh.
+    async fn table(&self) -> Result<Arc<bedrock_lib::client::Table>, Attempt> {
+        self.fresh()
+            .routes("cdn", None)
+            .await
+            .map_err(|status| waiting("Placed", format!("{}: no cdn table: {status}", self.cell)))
     }
 
     /// Every `cdn` range has two ready owners.

@@ -50,8 +50,8 @@ run_test() {
     if [ "$status" -eq 0 ] && [ "${KEEP_CRASH_DIRS:-0}" != "1" ] && [ -z "${BEDROCK_CRASH_DIR:-}" ]; then
         rm -rf "${TMPDIR:-/tmp}/bedrock-crash-$seed"
     fi
-    # Workerd directories of the Compute hosts (#100 / B-52); short, so always under /tmp.
-    if [ "${KEEP_CRASH_DIRS:-0}" != "1" ]; then
+    # Workerd directories and logs of the Compute hosts (#100 / B-52); short, so always under /tmp.
+    if [ "$status" -eq 0 ] && [ "${KEEP_CRASH_DIRS:-0}" != "1" ]; then
         rm -rf "/tmp/bw-$seed"
     fi
     return "$status"
