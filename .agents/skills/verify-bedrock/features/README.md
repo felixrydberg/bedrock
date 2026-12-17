@@ -19,7 +19,7 @@ This directory is the maintained source for verifying user-facing and operator-f
 
 ## Proof and skip reporting
 
-- Capture both the action and the resulting observable state at a reader or subscriber (for example, write response plus a reader query confirming the written key and committed revision, not only the write status code or dataset-wide relay counters).
+- Capture both the action and the resulting observable state. For write/replication proofs, confirm the specific written key and committed revision at a reader or subscriber — never treat the write status code or dataset-wide relay counters as proof of replication. (VOPR replay proofs establish deterministic trace equality without a written key or revision.)
 - CLI/test proof includes the exact command, exit code, git commit, and saved log + JSON summary under `--evidence`.
 - Record the feature ID and entry point used with every artifact.
 - Report an unreachable path (such as Docker Desktop stopped) with the attempted command and the unmet precondition. Never report a skipped real-binary path as verified through a simulation-only path.

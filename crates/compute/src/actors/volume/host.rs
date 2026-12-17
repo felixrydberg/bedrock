@@ -29,8 +29,7 @@ pub(super) struct Node {
     pub(super) users: usize,
     /// When the newest acknowledged heartbeat was sent.
     pub(super) acked: Option<Instant>,
-    /// When this node entry was added or last had a claim ending queued, giving at least [`DEAD_NODE`] of retries
-    /// before retiring to `dormant_ended`.
+    /// When this node entry was added, used to bound eviction when it has never answered a heartbeat.
     since: Instant,
     /// Claims this host stopped running, sent with each heartbeat until one is acknowledged.
     pub(super) ended: Vec<pb::Ended>,
@@ -75,8 +74,7 @@ impl Host {
         let mut nodes = self.lock();
         let mut retired = Vec::new();
         nodes.retain(|addr, n| {
-            let last = n.acked.map_or(n.since, |acked| acked.max(n.since));
-            let keep = n.users > 0 || now.duration_since(last) < DEAD_NODE;
+            let keep = n.users > 0 || now.duration_since(n.acked.unwrap_or(n.since)) < DEAD_NODE;
             if !keep && !n.ended.is_empty() {
                 retired.push((addr.clone(), std::mem::take(&mut n.ended)));
             }
@@ -217,14 +215,10 @@ pub(super) struct Joined {
 
 impl Drop for Joined {
     fn drop(&mut self) {
-        let now = bedrock_lib::monotonic_now();
         let mut nodes = self.host.lock();
         // An unreachable slot's placeholder (no address) can never record an ending; queued, it would never leave.
         for slot in self.slots.iter().filter(|s| !s.address.is_empty()) {
             let node = self.host.node(&mut nodes, slot);
-            if !self.claimed.is_empty() {
-                node.since = now;
-            }
             for &epoch in &self.claimed {
                 node.ended.push(pb::Ended {
                     actor: Some(self.actor.clone()),
