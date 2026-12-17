@@ -289,6 +289,27 @@ pub struct Wait {
     pub timeout: Duration,
 }
 
+/// The largest Worker bundle, uncompressed: Cloudflare's Worker size limit. Compute holds a bundle whole to load it.
+pub const MAX_BUNDLE: usize = 64 << 20;
+
+/// The Worker bundle among `files`, the one without a path: at most one, of at most [`MAX_BUNDLE`] bytes.
+pub fn bundle_of(files: &[File]) -> Result<Option<&[u8]>, Error> {
+    let mut bundles = files.iter().filter(|f| f.path.is_none());
+    let bundle = bundles.next();
+    if bundles.next().is_some() {
+        return Err(Error::Invalid(
+            "a deployment has at most one Worker bundle".into(),
+        ));
+    }
+    match bundle {
+        Some(f) if f.bytes.len() > MAX_BUNDLE => Err(Error::Invalid(format!(
+            "the Worker bundle is {} bytes, over the {MAX_BUNDLE}-byte limit",
+            f.bytes.len()
+        ))),
+        bundle => Ok(bundle.map(|f| &f.bytes[..])),
+    }
+}
+
 /// One deploy.
 pub struct Deploy<'a> {
     /// A new UUID per deployment; a rerun passes the same one.
@@ -332,15 +353,7 @@ impl Deployer {
         record
             .settings()
             .map_err(|e| Error::Invalid(format!("settings: {}", e.message())))?;
-        let mut bundles = files.iter().filter(|f| f.path.is_none());
-        record.bundle = bundles
-            .next()
-            .map_or_else(Vec::new, |f| Hash::of(&f.bytes).0.to_vec());
-        if bundles.next().is_some() {
-            return Err(Error::Invalid(
-                "a deployment has at most one Worker bundle".into(),
-            ));
-        }
+        record.bundle = bundle_of(files)?.map_or_else(Vec::new, |b| Hash::of(b).0.to_vec());
         let mut assets: Vec<_> = files
             .iter()
             .filter_map(|f| Some((f.path.as_deref()?, &f.content_type, Hash::of(&f.bytes))))
