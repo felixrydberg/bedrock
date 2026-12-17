@@ -537,6 +537,101 @@ async fn a_pressure_eviction_holds_until_the_next_use() {
     assert!(third.contains_key(&evicted), "a read makes it in use again");
 }
 
+/// A cache in which an artifact is read while it is listed the second time, which is when pressure picks what to evict.
+struct ReadWhileListed {
+    memory: crate::artifact_storage::Memory,
+    listed: std::sync::atomic::AtomicUsize,
+    read: std::sync::OnceLock<(Arc<Transfer>, Hash)>,
+}
+
+#[async_trait::async_trait]
+impl crate::artifact_storage::CacheStorage for ReadWhileListed {
+    async fn put(&self, hash: &Hash, body: crate::artifact_storage::Body) -> StorageResult<()> {
+        crate::artifact_storage::CacheStorage::put(&self.memory, hash, body).await
+    }
+    async fn get(&self, hash: &Hash) -> StorageResult<Option<crate::artifact_storage::Body>> {
+        crate::artifact_storage::CacheStorage::get(&self.memory, hash).await
+    }
+    async fn size(&self, hash: &Hash) -> StorageResult<Option<u64>> {
+        self.memory.size(hash).await
+    }
+    async fn delete(&self, hash: &Hash) -> StorageResult<()> {
+        self.memory.delete(hash).await
+    }
+    fn inventory(&self) -> StorageResult<Vec<(Hash, u64)>> {
+        let listed = self
+            .listed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if listed == 1 {
+            let (transfer, hash) = self.read.get().unwrap();
+            transfer.usage.used(hash);
+        }
+        self.memory.inventory()
+    }
+    fn usage(&self) -> StorageResult<u64> {
+        self.memory.usage()
+    }
+}
+
+/// #92 / B-44: a read while pressure picks what to evict counts as after the eviction: it brings the artifact back.
+#[tokio::test]
+async fn a_read_during_a_pressure_eviction_brings_the_artifact_back() {
+    use crate::artifact_transfer::Metrics;
+    use bedrock_lib::admin::Admin;
+    use bedrock_lib::health::{protection, storage::StorageHealth};
+    use bedrock_lib::placement::Owner;
+    use bedrock_lib::transport::Peers;
+
+    let admin = Admin::new();
+    let engine = Arc::new(MemoryEngine::new("cdn"));
+    let cache = Arc::new(ReadWhileListed {
+        memory: Default::default(),
+        listed: Default::default(),
+        read: Default::default(),
+    });
+    let artifacts = Arc::new(Artifacts::new(
+        Arc::new(crate::artifact_storage::Memory::default()),
+        cache.clone(),
+        StorageHealth::new(&admin),
+    ));
+    let transfer = Arc::new(Transfer::new(
+        artifacts.clone(),
+        Arc::new(Peers::new(&admin)),
+        &protection::Metrics::new(&admin),
+        &Metrics::new(&admin),
+    ));
+    let bytes = bytes::Bytes::from(vec![0; 100]);
+    let hash = Hash::of(&bytes);
+    cache.memory.0.lock().unwrap().insert(hash, bytes);
+    let key = ref_key(&hash, "d1").unwrap();
+    apply(&engine, "deployments", &key, Some(b"".as_slice()));
+    cache.read.set((transfer.clone(), hash)).ok().unwrap();
+    let mut prewarm = Prewarm::new(
+        engine,
+        Box::new(|| {
+            let owner = Owner {
+                node: "a".into(),
+                state: State::Ready,
+            };
+            Ok((BTreeMap::new(), Directory::from([(0, vec![owner])])))
+        }),
+        "a".into(),
+        "cell/warm".into(),
+        artifacts,
+        transfer,
+        Gauge::default(),
+        Absent::default(),
+        Absent::default(),
+        Duration::from_secs(3600),
+        50,
+        Box::new(|| ()),
+    );
+    assert!(prewarm.desired().await.unwrap().is_empty(), "evicted");
+    prewarm.capacity = 0;
+    let second = prewarm.desired().await.unwrap();
+    assert!(second.contains_key(&hash), "the read was lost");
+}
+
 /// #92 / B-44: a holder that cannot answer keeps what is held from going idle, and does not bring back what is.
 #[tokio::test(start_paused = true)]
 async fn an_unreachable_holder_neither_evicts_nor_brings_back() {

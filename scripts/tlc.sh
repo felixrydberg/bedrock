@@ -231,6 +231,9 @@ cdn_gc none Reclaims
 cdn_gc none Sweeps
 cdn_gc none Strands
 cdn_gc none Outlasts
+cdn_gc-split slow Own
+cdn_gc-split one-read Own
+cdn_gc-split none Deletes
 cdn_idle no-ask InUse
 cdn_idle silent InUse
 cdn_idle forget InUse
@@ -339,7 +342,7 @@ bug() {
     fi
 }
 
-models="websocket_transport websockets websockets-local alarms relays cells freshness follows merge materialized raft_writer raft_writer-durable raft_writer-small raft_members raft_members-small raft_members-two raft_members-four kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher deploy membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty handoff-cdn cdn_gc cdn_idle cell volume-base volume-handoff volume-wipe volume-rewipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small placement placement-single"
+models="websocket_transport websockets websockets-local alarms relays cells freshness follows merge materialized raft_writer raft_writer-durable raft_writer-small raft_members raft_members-small raft_members-two raft_members-four kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher deploy membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty handoff-cdn cdn_gc cdn_gc-split cdn_idle cell volume-base volume-handoff volume-wipe volume-rewipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small placement placement-single"
 case "${1:-}" in
     bugs) ;;
     "") for model in $models; do pass "$model"; done ;;

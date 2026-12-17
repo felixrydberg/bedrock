@@ -63,7 +63,8 @@ const ORPHAN: Duration = Duration::from_secs(600);
 
 type OnHead = Box<dyn Fn() + Send + Sync>;
 
-/// A bucket that counts version requests, refuses deletes while `refuse` is set, and runs `on_head` in each head.
+/// A bucket that counts version requests, refuses deletes while `refuse` is set and heads of `unreadable` objects, runs
+/// `on_head` in each head, and lists every object `ahead` older than it is.
 #[derive(Default)]
 struct Bucket {
     memory: Memory,
@@ -71,6 +72,8 @@ struct Bucket {
     deletes: AtomicUsize,
     refuse: AtomicBool,
     on_head: Mutex<Option<OnHead>>,
+    unreadable: Mutex<BTreeSet<Object>>,
+    ahead: Mutex<Duration>,
 }
 
 #[async_trait::async_trait]
@@ -86,6 +89,10 @@ impl Origin for Bucket {
         if let Some(on_head) = &*self.on_head.lock().unwrap() {
             on_head();
         }
+        if self.unreadable.lock().unwrap().contains(object) {
+            let context = bedrock_lib::cdn::error_context("origin", object.hash(), "unreadable");
+            return Err(bedrock_lib::storage::StorageError::Unavailable(context));
+        }
         self.memory.head(object).await
     }
     async fn delete_version(&self, object: &Object, id: &str) -> StorageResult<()> {
@@ -97,7 +104,12 @@ impl Origin for Bucket {
         self.memory.delete_version(object, id).await
     }
     fn list(&self) -> bedrock_lib::cdn::Listing<'_> {
-        self.memory.list()
+        let ahead = *self.ahead.lock().unwrap();
+        Box::pin(
+            self.memory
+                .list()
+                .map(move |listed| listed.map(|(object, age)| (object, age + ahead))),
+        )
     }
 }
 
@@ -289,8 +301,27 @@ async fn a_release_is_deleted_only_while_every_check_passes() {
     assert!(!a.releasable(&hash), "a quarantined copy");
 }
 
-/// #92 / B-44: a sweep deletes an orphan past its grace, and keeps one that a ref key retained while it asked S3.
-/// Younger uploads cost no request.
+/// #92 / B-44: a check that stalls proves nothing: the range may have been dropped, read as empty, and handed back.
+#[tokio::test(start_paused = true)]
+async fn a_check_that_stalls_does_not_count() {
+    let world = World::new(&["a"]);
+    let mut a = world.collector("a");
+    let hash = world.put(b"artifact").await;
+    a.proven = Proven::with(CDN, NAMESPACE, 5, 5, true);
+    assert!(a.releasable(&hash));
+    let owners = world.owners.clone();
+    a.placement = Box::new(move || {
+        // One poll moves the paused clock.
+        let mut stall = std::pin::pin!(tokio::time::advance(CHECKS));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let _ = stall.as_mut().poll(&mut context);
+        Ok((BTreeMap::new(), owners.lock().unwrap().clone()))
+    });
+    assert!(!a.releasable(&hash));
+}
+
+/// #92 / B-44: a sweep releases an orphan past its grace, which then waits out a release's grace, and keeps one that a ref
+/// key retained while it asked S3. Younger uploads cost no request.
 #[tokio::test(start_paused = true)]
 async fn a_sweep_checks_again_after_asking_s3_and_asks_nothing_about_young_uploads() {
     let world = World::new(&["a"]);
@@ -306,8 +337,56 @@ async fn a_sweep_checks_again_after_asking_s3_and_asks_nothing_about_young_uploa
     *world.bucket.on_head.lock().unwrap() =
         Some(Box::new(move || reference(&engine, &raced, true)));
     a.sweep().await.unwrap();
+    pass(&mut a).await;
+    assert_eq!(world.versions(&orphan), [1; 2], "deleted without a grace");
+    tokio::time::advance(GRACE + BOUND).await;
+    pass(&mut a).await;
     assert_eq!(world.versions(&orphan), [0; 2]);
     assert_eq!(world.versions(&raced), [1; 2]);
+}
+
+/// #92 / B-44: a publish that retains its upload just within [`bedrock_lib::cdn::RETAIN_WITHIN`], and so does not upload
+/// again, keeps it, although the sweep sees it past the shortest orphan grace with a proof from before the ref key.
+#[tokio::test(start_paused = true)]
+async fn a_sweep_keeps_an_upload_retained_after_its_proof() {
+    let bound = bedrock_lib::cdn::RETAIN_WITHIN;
+    let config = GcConfig {
+        grace_s: bound.as_secs() + 1,
+        orphan_grace_s: bound.as_secs() + 2,
+    };
+    config.validate().unwrap();
+    let world = World::new(&["a"]);
+    let mut a = world.collector("a");
+    a.grace = Duration::from_secs(config.grace_s);
+    a.orphan_grace = Duration::from_secs(config.orphan_grace_s);
+    let hash = world.put(b"artifact").await;
+    tokio::time::advance(bound - Duration::from_secs(5)).await;
+    a.proven = Proven::with(CDN, NAMESPACE, 5, 5, true);
+    // The ref key commits at the writer 4 s later, and has not reached this node when it sweeps.
+    tokio::time::advance(Duration::from_secs(7)).await;
+    a.sweep().await.unwrap();
+    a.pass().await.unwrap();
+    assert_eq!(world.versions(&hash), [1; 2], "a live upload was deleted");
+    world.retain(&hash, true);
+    for _ in 0..2 {
+        pass(&mut a).await;
+        tokio::time::advance(a.grace + BOUND).await;
+    }
+    assert_eq!(world.versions(&hash), [1; 2]);
+}
+
+/// #92 / B-44: S3's clock and this node's may disagree by any amount: an upload that looks old is still given a grace.
+#[tokio::test(start_paused = true)]
+async fn a_clock_ahead_of_s3_deletes_no_young_upload() {
+    let world = World::new(&["a"]);
+    let mut a = world.collector("a");
+    *world.bucket.ahead.lock().unwrap() = 10 * ORPHAN;
+    let hash = world.put(b"artifact").await;
+    pass(&mut a).await;
+    a.sweep().await.unwrap();
+    tokio::time::advance(GRACE + BOUND - PASS).await;
+    pass(&mut a).await;
+    assert_eq!(world.versions(&hash), [1; 2], "deleted within the grace");
 }
 
 /// #92 / B-44: ref keys that leave with a range this node hands off are not releases: nothing is asked of S3.
@@ -346,6 +425,63 @@ async fn a_refused_delete_backs_off() {
     tokio::time::advance(RETRY).await;
     pass(&mut a).await;
     assert_eq!(world.versions(&hash), [0; 2]);
+}
+
+/// #92 / B-44: a release S3 cannot answer about is asked about again after [`RETRY`], not on every pass, and does not hold
+/// back the artifact's other object.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_release_backs_off_alone() {
+    let world = World::new(&["a"]);
+    let mut a = world.collector("a");
+    let hash = world.put(b"artifact").await;
+    world.retain(&hash, true);
+    pass(&mut a).await;
+    world.retain(&hash, false);
+    let manifest = Object::Manifest(hash);
+    world.bucket.unreadable.lock().unwrap().insert(manifest);
+    for _ in 0..5 {
+        pass(&mut a).await;
+        tokio::time::advance(PASS).await;
+    }
+    assert_eq!(world.bucket.heads.load(Ordering::Relaxed), 2);
+    tokio::time::advance(GRACE + BOUND).await;
+    pass(&mut a).await;
+    assert_eq!(world.versions(&hash), [0, 1]);
+    world.bucket.unreadable.lock().unwrap().clear();
+    tokio::time::advance(RETRY).await;
+    pass(&mut a).await;
+    assert_eq!(world.versions(&hash), [0, 1], "deleted without a grace");
+    tokio::time::advance(GRACE + BOUND).await;
+    pass(&mut a).await;
+    assert_eq!(world.versions(&hash), [0; 2]);
+    assert!(a.state.lock().unwrap().releases.is_empty());
+}
+
+/// #92 / B-44: without a proof, a pass checks at most [`PER_PASS`] of the releases due, and the next one others.
+#[tokio::test(start_paused = true)]
+async fn releases_without_a_proof_are_checked_a_few_at_a_time() {
+    let world = World::new(&["a"]);
+    let mut a = world.collector("a");
+    let due = bedrock_lib::monotonic_now();
+    for i in 0..PER_PASS as u32 + 10 {
+        let release = Release {
+            version: "1".into(),
+            due,
+        };
+        let object = Object::Artifact(Hash::of(&i.to_be_bytes()));
+        a.record(&object, Some(release)).unwrap();
+    }
+    let checks = Arc::new(AtomicUsize::new(0));
+    let (owners, counted) = (world.owners.clone(), checks.clone());
+    a.placement = Box::new(move || {
+        counted.fetch_add(1, Ordering::Relaxed);
+        Ok((BTreeMap::new(), owners.lock().unwrap().clone()))
+    });
+    // Each pass reads the directory once itself.
+    for checked in [PER_PASS, 10, 0] {
+        a.pass().await.unwrap();
+        assert_eq!(checks.swap(0, Ordering::Relaxed), 1 + checked);
+    }
 }
 
 /// #92 / B-44: a release of many artifacts is spread over passes, and all of it is recorded.

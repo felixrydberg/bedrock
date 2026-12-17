@@ -150,8 +150,9 @@ pub enum Used {
 
 impl Usage {
     pub fn used(&self, hash: &Hash) {
-        let now = bedrock_lib::monotonic_now();
-        self.uses.lock().unwrap().insert(*hash, Some(now));
+        let mut uses = self.uses.lock().unwrap();
+        // Sampled under the lock, so a use that a check of `uses` missed is dated after that check began.
+        uses.insert(*hash, Some(bedrock_lib::monotonic_now()));
     }
 
     /// Takes a use `age` ago, as another owner reported it, unless this node used it later.
@@ -612,13 +613,14 @@ impl Reconcile for Prewarm {
                 .retain(|sha256, at| desired.contains_key(sha256) && !usage.since(sha256, *at));
             state.pressed.keys().copied().collect()
         };
+        // Sampled first, so a read while the cache is listed below counts as after the eviction.
+        let now = bedrock_lib::monotonic_now();
         let pressed = self.pressed(
             desired
                 .keys()
                 .filter(|h| !idle.contains(h) && !earlier.contains(h))
                 .copied(),
         );
-        let now = bedrock_lib::monotonic_now();
         self.state
             .lock()
             .unwrap()

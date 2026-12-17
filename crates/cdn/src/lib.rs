@@ -173,6 +173,9 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
     if let Some(gc) = &gc {
         gc.validate().map_err(ConfigError)?;
     }
+    if idle_window_s == 0 {
+        return Err(ConfigError("idle_window_s must be positive".into()));
+    }
     tracing::info!(node_id = %config.node.node_id, datasets = ?config.datasets, "starting bedrock-cdn");
     let admin = node::start_admin(&config.node).await?;
     let storage = StorageHealth::new(&admin);

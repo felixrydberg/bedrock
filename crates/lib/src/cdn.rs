@@ -312,8 +312,6 @@ pub struct Version {
     /// The version's own ID; `None` when the bucket gave it none that later uploads leave alone, which garbage
     /// collection refuses: it is not versioned, or versioning was off or suspended for this upload.
     pub id: Option<String>,
-    /// How long ago it was stored.
-    pub age: Duration,
 }
 
 fn unsupported(hash: &Hash, detail: &str) -> crate::storage::StorageError {
@@ -478,7 +476,6 @@ mod s3 {
             match self.store.head(&path).await {
                 Ok(meta) => Ok(Some(Version {
                     id: meta.version.filter(|id| id != UNVERSIONED),
-                    age: age(meta.last_modified.into()),
                 })),
                 // S3 maps missing buckets and keys to the same error: a successful LIST confirms the bucket, as in
                 // `get_checked`.

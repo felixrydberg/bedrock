@@ -91,7 +91,8 @@ Reuse KV's replication and sequencing system (§8).
   ready owner of its range records the version of each current then, and after the grace deletes those versions alone,
   while its copy is proven fresh and names no ref key. The two objects are collected independently, so one left without
   the other still goes. A publish may outlast the grace: artifacts whose ref keys took more than 10 minutes to commit
-  are uploaded again once they have, before the path rows, so the grace must be longer than that. Uploads nothing retained are swept after a much longer orphan grace. The collector keeps the artifacts it saw retained
+  are uploaded again once they have, before the path rows, so the grace must be longer than that. A sweep records uploads nothing
+  retained as released after a much longer orphan grace, and they then wait out the grace too. The collector keeps the artifacts it saw retained
   and its pending releases in a local store, so a restart, or a release while it was down, still collects within the
   grace of its restart.
 - The artifact bucket must have versioning enabled and a lifecycle rule that expires noncurrent versions, for example after

@@ -20,9 +20,10 @@
 //!   down shows as a retained artifact gone. A restart starts a pending release's grace again: it waits longer, never
 //!   less. The other owners drop their record once S3 no longer has that version as the current one. Whichever version
 //!   is current after that, such as an older one the delete uncovered, waits out a grace of its own.
-//! - **Orphans.** Uploads no ref key ever retained (a failed publish), and releases the collector missed, are swept once
-//!   per grace, alongside the passes: an object of an artifact with no ref key whose current version is older than
-//!   [`GcConfig::orphan_grace_s`] loses that version. An older version it uncovers goes in a later sweep.
+//! - **Orphans.** Uploads no ref key ever retained (a failed publish), and releases the collector missed, are found by a
+//!   sweep once per grace, alongside the passes: an object of an artifact with no ref key, stored longer than
+//!   [`GcConfig::orphan_grace_s`] ago, is recorded as a release and goes like any other. S3 dates objects by its own
+//!   clock, so that age only picks what to record; the grace before a delete is always this node's monotonic time.
 //!
 //! **The bucket** must be versioned, and needs a lifecycle rule that expires noncurrent versions: every publish writes a
 //! new version of every file, and the collector removes only current ones. Nothing is deleted from a bucket whose
@@ -50,8 +51,10 @@ const NAMESPACE: &str = "deployments";
 /// the orphan sweep.
 // ponytail: scans every key each pass, as prewarming does; share prewarming's scan if that shows.
 pub const PASS: Duration = Duration::from_secs(1);
-/// How long a release that could not be settled, or a sweep that failed, waits before it is tried again.
+/// How long a release that could not be recorded or settled, or a sweep that failed, waits before it is tried again.
 const RETRY: Duration = Duration::from_secs(60);
+/// How long the checks before a delete may take and still count ([`Collector::releasable`]).
+const CHECKS: Duration = Duration::from_millis(100);
 const UNVERSIONED: &str =
     "upload has no version of its own; enable bucket versioning for it to be collected";
 /// The most artifacts a pass records as released, and the most objects it settles; the rest wait for the next pass, so
@@ -66,7 +69,7 @@ pub struct GcConfig {
     /// [`bedrock_lib::cdn::RETAIN_WITHIN`].
     #[serde(default = "default_grace_s")]
     pub grace_s: u64,
-    /// How old an object of an artifact nothing retains must be before the sweep deletes it.
+    /// How old an object of an artifact nothing retains must be before the sweep records it as released.
     #[serde(default = "default_orphan_grace_s")]
     pub orphan_grace_s: u64,
 }
@@ -112,6 +115,7 @@ fn release_key(object: &Object) -> Vec<u8> {
 }
 
 /// A release waiting out its grace: the version current when it was seen, and when it may be deleted, or is next tried.
+/// An empty version is one S3 could not name yet: the release is recorded again, with a whole grace, once it can.
 struct Release {
     version: String,
     due: Instant,
@@ -212,13 +216,20 @@ impl Collector {
     /// read. A read can still pass the gate just before a quarantine and see the discard; the second read, gated again,
     /// succeeds only if no quarantine had begun by then, so none had discarded anything before the first. A quarantine
     /// after that cannot change what the reads saw.
+    ///
+    /// Were this thread to stall between the checks, the range could be dropped or discarded before a read and whole again
+    /// by the next check. That takes far longer than [`CHECKS`], so checks that took longer do not count: a range comes
+    /// back only after a membership change, a bootstrap and two commits by the cell's control group, and rebuilds are a
+    /// second apart.
     fn releasable(&self, hash: &Hash) -> bool {
+        let began = bedrock_lib::monotonic_now();
         let absent = || retained(&*self.engine, hash).is_ok_and(|retained| !retained);
         self.proven
             .fresh_at(CDN, NAMESPACE, placement::content(&hash.0))
             && absent()
             && absent()
             && (self.placement)().is_ok_and(|(_, directory)| self.collects(&directory, hash))
+            && began.elapsed() < CHECKS
     }
 
     /// The release of `object`'s current version as of now, or `None` when there is none that could be collected.
@@ -268,18 +279,19 @@ impl Collector {
         retained.extend(released.iter().skip(PER_PASS));
         let mut recorded = BTreeMap::new();
         for object in released.into_iter().take(PER_PASS).flat_map(Object::of) {
-            match self.release(&object).await {
-                Ok(Some(release)) => {
-                    tracing::info!(%object, version = %release.version, "artifact released");
-                    recorded.insert(object, release);
-                }
-                Ok(None) => {}
-                // As above, and then both objects are recorded again.
+            let release = match self.release(&object).await {
+                Ok(Some(release)) => release,
+                Ok(None) => continue,
                 Err(error) => {
                     tracing::warn!(%object, %error, "released artifact unreadable");
-                    retained.insert(*object.hash());
+                    Release {
+                        version: String::new(),
+                        due: bedrock_lib::monotonic_now() + RETRY,
+                    }
                 }
-            }
+            };
+            tracing::info!(%object, version = %release.version, "artifact released");
+            recorded.insert(object, release);
         }
         {
             let mut state = self.state.lock().unwrap();
@@ -322,61 +334,60 @@ impl Collector {
             .releases
             .iter()
             .filter(|(_, release)| release.due <= now)
+            .take(PER_PASS)
             .map(|(object, release)| (*object, release.version.clone()))
             .collect();
-        let mut settled = 0;
         for (object, version) in due {
             // The checks scan without awaiting.
             tokio::task::yield_now().await;
-            settled += usize::from(self.settle(&object, &version).await?);
-            if settled == PER_PASS {
-                break;
-            }
+            self.settle(&object, &version).await?;
         }
         Ok(())
     }
 
     /// Settles a release past its grace: the collector deletes `version`, and every owner then records whichever
-    /// version is current now, if any, in its place. Returns whether S3 was asked anything.
-    async fn settle(&self, object: &Object, version: &str) -> Result<bool, String> {
+    /// version is current now, if any, in its place. One that cannot be settled waits [`RETRY`].
+    async fn settle(&self, object: &Object, version: &str) -> Result<(), String> {
         let (_, directory) = (self.placement)()?;
-        if self.collects(&directory, object.hash()) {
+        if !version.is_empty() && self.collects(&directory, object.hash()) {
             if !self.releasable(object.hash()) {
-                return Ok(false);
+                self.postpone(object);
+                return Ok(());
             }
             if let Err(error) = self.origin.delete_version(object, version).await {
                 tracing::warn!(%object, %error, "released artifact not deleted");
                 self.postpone(object);
-                return Ok(true);
+                return Ok(());
             }
             tracing::info!(%object, %version, "released artifact deleted");
         }
-        let next = match self.release(object).await {
+        match self.release(object).await {
             // The collector has not deleted it yet, and this node may become the collector.
-            Ok(Some(next)) if next.version == version => {
-                self.postpone(object);
-                return Ok(true);
-            }
-            Ok(next) => next,
+            Ok(Some(next)) if next.version == version => self.postpone(object),
+            Ok(next) => self.record(object, next)?,
             // Deleting the version again is harmless.
             Err(error) => {
                 tracing::warn!(%object, %error, "released artifact unreadable");
                 self.postpone(object);
-                return Ok(true);
             }
-        };
+        }
+        Ok(())
+    }
+
+    /// Replaces the pending release of `object`, in the store and then in memory.
+    fn record(&self, object: &Object, next: Option<Release>) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
         let mut batch = WriteBatch::default();
         match &next {
             Some(next) => batch.put(release_key(object), next.version.as_bytes().to_vec()),
             None => batch.delete(release_key(object)),
         };
         self.store.write(batch).map_err(|e| e.to_string())?;
-        let mut state = self.state.lock().unwrap();
         match next {
             Some(next) => state.releases.insert(*object, next),
             None => state.releases.remove(object),
         };
-        Ok(true)
+        Ok(())
     }
 
     fn postpone(&self, object: &Object) {
@@ -385,8 +396,8 @@ impl Collector {
         }
     }
 
-    /// Deletes the current version of every object of an artifact this node collects that nothing retains, once that
-    /// version is older than the orphan grace.
+    /// Records a release of every object of an artifact this node collects that nothing retains, once S3 has stored it for
+    /// the orphan grace. The passes settle it.
     // ponytail: every collector lists the whole bucket once per grace; list by hash prefix per range if buckets grow.
     pub async fn sweep(&self) -> Result<(), String> {
         let (_, directory) = (self.placement)()?;
@@ -407,25 +418,13 @@ impl Collector {
             if !self.releasable(object.hash()) {
                 continue;
             }
-            let version = match self.origin.head(&object).await {
-                Ok(Some(version)) if version.age >= self.orphan_grace => version,
-                Ok(_) => continue,
-                Err(error) => {
-                    tracing::warn!(%object, %error, "orphan unreadable");
-                    continue;
+            match self.release(&object).await {
+                Ok(Some(release)) => {
+                    tracing::info!(%object, version = %release.version, "orphaned artifact released");
+                    self.record(&object, Some(release))?;
                 }
-            };
-            // A ref key applied while the head was in flight keeps it.
-            if !self.releasable(object.hash()) {
-                continue;
-            }
-            let Some(id) = version.id else {
-                tracing::warn!(%object, "{UNVERSIONED}");
-                continue;
-            };
-            match self.origin.delete_version(&object, &id).await {
-                Ok(()) => tracing::info!(%object, version = %id, "orphaned artifact deleted"),
-                Err(error) => tracing::warn!(%object, %error, "orphaned artifact not deleted"),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%object, %error, "orphan unreadable"),
             }
         }
         Ok(())

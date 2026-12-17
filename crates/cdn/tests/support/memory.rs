@@ -102,9 +102,8 @@ impl Origin for Memory {
             .0
             .get(object)
             .and_then(|all| all.last())
-            .map(|(id, at)| Version {
+            .map(|(id, _)| Version {
                 id: Some(id.to_string()),
-                age: bedrock_lib::monotonic_now().saturating_duration_since(*at),
             }))
     }
     async fn delete_version(&self, object: &Object, id: &str) -> StorageResult<()> {

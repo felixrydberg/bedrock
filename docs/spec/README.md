@@ -141,6 +141,11 @@ rebuilding copy (`ungated`) or the ownership check (`unowned`). Four reachabilit
 both of an orphan nothing ever retained, `Strands` the manifest of a publish that died before its bytes, and `Outlasts`
 a late publish finishing after its first upload was collected. The deployments are interchangeable, so TLC checks them up to symmetry. It passed
 on 2026-12-16 with 18,007,133 distinct states in 5 minutes 27 seconds.
+`cdn_gc-split` takes the checks before a delete one at a time, as the collector does (the proof, two gated reads of the
+ref keys, ownership), and adds a second holder that takes any version no publish needs. `Own` holds that no delete takes a
+version a publish still needs. The collector discards checks that took over 100 ms, so a copy cannot be lost and whole
+again during them; the bug `slow` allows it, `one-read` reads the ref keys once, and `Deletes` shows every check can
+pass. It has two deployments and collects the bytes only, and passed on 2026-12-17 with 324,305 distinct states.
 `cdn_idle` checks when the holders of a retained artifact drop it as idle and when they fetch it again (#92 / B-44).
 `InUse` holds that none drops an artifact another holder used within the window, even when a restart lost that use, and
 `StaysOut` that one found idle is not fetched again before a use or a restart of that holder. Its bugs drop without asking (`no-ask`), take an
