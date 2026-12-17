@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use async_trait::async_trait;
 use bedrock_lib::storage::{ErrorContext, StorageError, StorageResult};
@@ -19,7 +19,9 @@ use foyer::{
     HybridCachePolicy, PsyncIoEngineConfig, RecoverMode,
 };
 
-use super::{Body, CacheStorage, Hash, body, collect};
+use tokio_stream::StreamExt;
+
+use super::{BUDGET, Body, CacheStorage, Hash, body};
 
 pub struct Foyer {
     cache: HybridCache<Vec<u8>, Bytes>,
@@ -39,8 +41,7 @@ fn failed(hash: Option<&Hash>, error: impl std::fmt::Display) -> StorageError {
 
 impl Foyer {
     /// Opens the cache under `dir`, with `memory_mb` MiB in memory and `disk_mb` MiB on disk.
-    // ponytail: Foyer's 16 MiB default block size bounds what reaches disk. Larger artifacts silently stay in memory
-    // only, so they are refetched after eviction or a restart; raise the block size with the largest artifact.
+    // Foyer's 16 MiB default block size bounds what reaches disk; `put` keeps only artifacts within the 8 MiB budget.
     pub async fn open(dir: &Path, memory_mb: u64, disk_mb: u64) -> StorageResult<Self> {
         let inventory = dir.join("inventory");
         let data = dir.join("foyer");
@@ -100,7 +101,10 @@ impl Foyer {
     /// Drops the artifact's record, and its entry if `remove`; otherwise only while Foyer still lacks it, since `put`
     /// publishes under the same lock. The entry stays listed until its file is gone, so a failed removal is retried.
     fn forget(&self, hash: &Hash, remove: bool) -> StorageResult<()> {
-        let mut inventory = self.inventory.lock().unwrap();
+        let mut inventory = self
+            .inventory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if !remove && self.cache.contains(&hash.0[..]) {
             return Ok(());
         }
@@ -123,7 +127,11 @@ impl Foyer {
     /// The listed artifacts Foyer still holds. Foyer reports no disk evictions, so records of artifacts it dropped
     /// are forgotten here.
     fn held(&self) -> StorageResult<BTreeMap<Hash, u64>> {
-        let listed = self.inventory.lock().unwrap().clone();
+        let listed = self
+            .inventory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let mut held = BTreeMap::new();
         for (hash, size) in listed {
             if self.cache.contains(&hash.0[..]) {
@@ -138,11 +146,22 @@ impl Foyer {
 
 #[async_trait]
 impl CacheStorage for Foyer {
-    async fn put(&self, hash: &Hash, body: Body) -> StorageResult<()> {
-        let bytes = collect(body).await?;
+    /// Foyer holds whole values, so an artifact over [`BUDGET`] is dropped, as any cache may drop one (#96 / B-49).
+    async fn put(&self, hash: &Hash, mut body: Body) -> StorageResult<()> {
+        let mut all = Vec::new();
+        while let Some(piece) = body.next().await {
+            all.extend_from_slice(&piece?);
+            if all.len() as u64 > BUDGET {
+                return Ok(());
+            }
+        }
+        let bytes = Bytes::from(all);
         let size = bytes.len() as u64;
         // ponytail: one lock serializes puts and record cleanup; per-hash locks if put throughput matters.
-        let mut inventory = self.inventory.lock().unwrap();
+        let mut inventory = self
+            .inventory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.cache.insert(hash.0.to_vec(), bytes);
         // ponytail: not fsynced; a crash loses only the listing, and Foyer may lose the bytes anyway.
         fs::write(self.dir.join(hash.to_string()), size.to_string())
@@ -152,7 +171,12 @@ impl CacheStorage for Foyer {
     }
 
     async fn get(&self, hash: &Hash) -> StorageResult<Option<Body>> {
-        if !self.inventory.lock().unwrap().contains_key(hash) {
+        if !self
+            .inventory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(hash)
+        {
             return Ok(None);
         }
         match self.cache.get(&hash.0[..]).await {
@@ -166,9 +190,19 @@ impl CacheStorage for Foyer {
     }
 
     /// Listed and still in Foyer, as `get` serves.
-    async fn contains(&self, hash: &Hash) -> StorageResult<bool> {
-        let inventory = self.inventory.lock().unwrap();
-        Ok(inventory.contains_key(hash) && self.cache.contains(&hash.0[..]))
+    async fn size(&self, hash: &Hash) -> StorageResult<Option<u64>> {
+        let inventory = self
+            .inventory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(inventory
+            .get(hash)
+            .copied()
+            .filter(|_| self.cache.contains(&hash.0[..])))
+    }
+
+    fn largest(&self) -> u64 {
+        BUDGET
     }
 
     async fn delete(&self, hash: &Hash) -> StorageResult<()> {

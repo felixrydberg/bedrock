@@ -188,11 +188,7 @@ impl Writer {
         tokio::spawn(async move {
             loop {
                 let requested = ns.flow.lock().unwrap().requested;
-                let result = writer.cleanup(&ns.dataset, &ns.name).await;
-                writer
-                    .persistence
-                    .metrics
-                    .record(&ns.dataset, result.is_err());
+                let _ = writer.cleanup(&ns.dataset, &ns.name).await;
                 let mut flow = ns.flow.lock().unwrap();
                 if flow.requested <= requested {
                     flow.running = false;

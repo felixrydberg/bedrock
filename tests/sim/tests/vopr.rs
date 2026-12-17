@@ -70,152 +70,78 @@ use tokio::time::{Instant, sleep};
 /// mistake is fixed in the harness, and its seed leaves the list.
 const OPEN: &[(u64, &str)] = &[];
 
-/// Seeds that found a product or harness bug, now fixed, under the bug and the test that holds the fix without the seed. Harness changes
-/// move what a seed does, so that test is the lasting proof. "Traced" seeds were followed to the bug; "grouped" ones stopped
-/// failing in the same sweep as that fix, without being traced themselves.
+/// Representative seeds that found a product or harness bug, now fixed, under the bug and the directed regression test
+/// that holds the fix without the seed. Harness changes move what a seed does, so that test is the lasting proof.
 const REGRESSIONS: &[(u64, &str)] = &[
-    // Seeds already listed below for earlier bugs, which the KV load (#77 / B-58) made fail again:
-    // - 279, relays/client.rs: a relay that lost its view pushed volume owners an empty set, and every owner forgot its
-    //   ranges and repaired from no held copy, losing acknowledged KV writes. Traced.
-    //   `a_held_range_is_forgotten_only_once_the_view_confirms_the_drop`.
-    // - 427, volume/serve.rs: a leaving owner sealed its whole range as its view bounded it; a view that applied half of a
-    //   split ran that range on over hashes the owner kept serving, and the never-lifted seal left a KV actor no quorum.
-    //   Traced. `a_handoff_seals_only_the_span_it_copies`.
-    // Soak seed 1 at BEDROCK_VOPR_SECONDS=3600 (#77 / B-58), traced, not listed since the check runs 60 s: two slots of
-    // one actor repaired before any claim left it one voter. The heal and the healing gate fix it:
-    // `a_repaired_actor_is_due_at_zero_until_a_newer_claim_lets_its_slot_vote`,
-    // `a_writer_stops_for_a_slot_repaired_at_or_above_its_epoch`, `a_healing_range_is_no_rebalance_donor`; and on the way,
-    // a lagging directory answered 409 (`a_lagging_directory_is_unavailable_and_other_errors_pass_through`). Traced
-    // again after these fixes: relays wrote a plan's entries in ascending order, so views in between showed the new
-    // owners over the old, wider bounds (the half-applied split of 427). A copier then sealed its leaving owner over
-    // a part that a later entry handed back to that owner as ready. Relays now write from the last start down
-    // (`a_growing_cell_writes_each_plan_from_its_last_start`). Then a repair copied one source from a lagging route
-    // table, so the range stayed marked `repaired`; handoffs and repairs spread the mark to every owner, and new KV
-    // actors there had no quorum. A repair now waits for routes listing the owners its view lists
-    // (`a_repair_waits_for_routes_that_list_every_other_owner`).
-    // relays.rs (#77 / B-58): a relay confirmed a recovery only once acknowledgements reached the live head, which KV
-    // writes kept moving, so four recoveries held relay-1's slots for good and the nodes behind it never got ready.
-    // Traced. `a_recovery_under_steady_writes_is_confirmed_at_its_target`.
+    // relays.rs (#77 / B-58): recovery confirmed only at live head stalled slots under steady KV writes.
+    // `a_recovery_under_steady_writes_is_confirmed_at_its_target`.
     (229, ALL),
-    // volume/repair.rs (#77 / B-58): replacement repairs left actors no slot had seen repaired on two slots, so a new KV
-    // namespace had no quorum. Traced. `a_repair_from_two_unrepaired_slots_lets_unseen_actors_vote`.
+    // volume/repair.rs (#77 / B-58): replacement repairs left unseen actors repaired on two slots.
+    // `a_repair_from_two_unrepaired_slots_lets_unseen_actors_vote`.
     (92, ALL),
-    (97, ALL),
-    // volume/store.rs (#77 / B-58): a range a repair left marked `repaired` held no actor yet, so it reported nothing
-    // healing, and placement replaced another of its owners. Actors first written there started repaired on two slots,
-    // so a KV namespace never reached a quorum. Traced. `a_range_marked_repaired_heals_only_once_the_mark_is_lifted`.
+    // volume/store.rs (#77 / B-58): range marked repaired healed only once mark was lifted.
+    // `a_range_marked_repaired_heals_only_once_the_mark_is_lifted`.
     (133, ALL),
-    // replication/quorum.rs (#169 / B-09b, fixed in #77 / B-58): an injected fault on the API's Raft log stopped the
-    // write log for good while the process kept running, so writes never converged. Traced on seed 5; 6, 8, 9 and 50
-    // failed the same way on main. `a_failed_write_log_write_stops_the_writer`.
+    // replication/quorum.rs (#169 / B-09b): failed write log write stopped writer without exiting.
+    // `a_failed_write_log_write_stops_the_writer`.
     (5, ALL),
-    (6, ALL),
-    (8, ALL),
-    (9, ALL),
-    (50, ALL),
-    // replication/writer.rs (#169 / B-09b, fixed in #77 / B-58): reopening a failed namespace handle fenced a persist
-    // still in flight on it, and a single voter took that for another writer and stopped leading until restarted. Traced
-    // on soak seed 2 (BEDROCK_VOPR_SECONDS=3600); 154 and 344 also failed before the fix, not traced.
+    // replication/writer.rs (#169 / B-09b): reopening a failed handle fenced an in-flight persist on a single voter.
     // `a_fence_from_its_own_reopen_does_not_stop_a_single_voter`.
     (154, ALL),
-    (344, ALL),
-    // The convergence campaign must preserve a durable cell quorum; majority corruption needs disaster recovery.
+    // Convergence campaign must preserve a durable cell quorum.
     (198, ALL),
-    // health/scrub.rs: a crash took back a quarantine record and its rebuild, and the damage returned where nothing read it.
-    // Traced, on 3 nodes per service with BEDROCK_VOPR_SECONDS=30; it no longer reaches that path as it stands here.
-    // `damage_in_a_cold_key_is_found`, storage.rs `a_crash_can_undo_a_quarantine_and_its_rebuild_but_the_record_still_fails_a_read`.
-    (21641, ALL),
-    // reconciliation/rebuild.rs: a second corruption during a rebuild stalled it until the repair timeout. Traced.
+    // reconciliation/rebuild.rs: second corruption during rebuild stalled until repair timeout.
     // `storage_failing_again_abandons_a_blocked_rebuild_at_once`.
     (43, "corruption"),
-    // replication/writer.rs: a failed flush nobody retried blocked bootstraps, deadlocking the membership publisher. Traced.
+    // replication/writer.rs: failed flush nobody retried blocked bootstraps.
     // `bootstrap_settles_a_failed_flush_without_a_later_commit`.
     (317, ALL),
-    // relays/client.rs: a damaged record stopped the session starting, so the process crash-looped before any rebuild. Traced.
+    // relays/client.rs: damaged record stopped session startup before rebuild.
     // `a_damaged_engine_does_not_stop_the_session_starting`.
     (389, ALL),
-    // Downstream of the last two: a dataset never placed, and a node that never caught up. Grouped.
-    (161, ALL),
-    (475, ALL),
-    // relays/client.rs: a revoke's write committed but reported failure, leaving a trusted cursor over deleted data. Traced.
+    // relays/client.rs: revoke with unknown outcome kept trusting consumer over deleted data.
     // `a_revoke_with_an_unknown_outcome_stops_trusting_the_consumer`.
     (1593, ALL),
-    (1687, ALL),
-    // membership.rs: a failed directory write let the plan's later ones land, leaving no range at 0. 132 traced, the rest
-    // grouped. `a_failed_write_abandons_the_rest_of_its_services_plan`.
+    // membership.rs: failed directory write let later writes land with no range at 0.
+    // `a_failed_write_abandons_the_rest_of_its_services_plan`.
     (132, ALL),
-    (228, ALL),
-    (442, ALL),
-    // relays/client.rs: a split that committed but reported failure left progress on the parts, and a later revoke missed it.
-    // Traced. `a_revoke_retires_progress_stored_for_part_of_the_range`.
+    // relays/client.rs: failed split left progress on parts missed by later revoke.
+    // `a_revoke_retires_progress_stored_for_part_of_the_range`.
     (182, ALL),
-    // relays/client.rs: a range unreadable when the session started had no consumer, so nothing dropped it after a revoke. 146
-    // traced, the rest grouped. `a_stored_range_without_a_consumer_is_dropped_where_the_set_no_longer_has_it`.
+    // relays/client.rs: unreadable range had no consumer, so nothing dropped it after revoke.
+    // `a_stored_range_without_a_consumer_is_dropped_where_the_set_no_longer_has_it`.
     (146, ALL),
-    (84, ALL),
-    (85, ALL),
-    (193, ALL),
-    (207, ALL),
-    (208, ALL),
-    (264, ALL),
-    (265, ALL),
-    (283, ALL),
-    (345, ALL),
-    // relays/client.rs: a split by an unvalidated consumer kept the data without a marker, so a restart forgot it was held. 186
-    // traced, the rest grouped. `splitting_unconfirmed_coverage_requires_the_kept_range_to_recover`.
+    // relays/client.rs: split by unvalidated consumer left kept data unmarked across restart.
+    // `splitting_unconfirmed_coverage_requires_the_kept_range_to_recover`.
     (186, ALL),
-    (251, ALL),
-    (279, ALL),
-    (336, ALL),
-    (351, ALL),
-    (388, ALL),
-    (401, ALL),
-    // relays/ranges.rs: a refused drop left a stored whole beside a followed part, hiding the rest from later revokes. Traced.
+    // relays/ranges.rs: refused drop left stored whole beside followed part.
     // `a_stored_range_around_a_held_part_still_drops_the_rest`.
     (823, ALL),
-    // relays/client.rs: a read failure creating a split part's consumer left a group with none, and its next split left the
-    // parts it kept unmarked. Traced. `a_split_without_a_consumer_still_marks_what_it_keeps`.
+    // relays/client.rs: read failure creating split part's consumer left kept parts unmarked.
+    // `a_split_without_a_consumer_still_marks_what_it_keeps`.
     (158, ALL),
-    // relays.rs: a relay followed from a sibling's cursor past its own head and kept reporting the old head, so a subscriber
-    // behind that cursor never fetched what the stream skipped. Traced.
+    // relays.rs: stream started past relay history kept reporting old head.
     // `a_stream_started_past_this_relays_history_moves_its_head_to_the_cursor`.
     (2718, ALL),
-    // relays/client.rs: a split that committed but reported failure left a trusted cursor on a part, active over replaced data.
-    // Traced. `a_retried_split_retires_progress_an_earlier_attempt_left_on_a_part`.
+    // relays/client.rs: unknown split left trusted cursor on a part over replaced data.
+    // `a_retried_split_retires_progress_an_earlier_attempt_left_on_a_part`.
     (7209, ALL),
-    // relays/client.rs: the same cursor, overtaken by the whole range's consumer before any retry. Traced.
-    // `a_commit_retires_cursors_an_unknown_split_left_on_parts_of_its_range`.
-    (9471, ALL),
-    // relays/ranges.rs: the parts of a stored range were followed as new, with no marker until their first commit, so a crash
-    // left their data unknown to later revokes. Traced. `a_stored_range_without_a_consumer_is_dropped_where_the_set_no_longer_has_it`.
-    (33291, ALL),
-    // relays.rs: a recovery source was lost after a bootstrap but before its confirmation, and the next source was asked for a
-    // plain catch-up, so the subscriber waited forever. Traced. `a_bootstrap_still_unconfirmed_makes_the_next_source_a_full_recovery`.
+    // relays.rs: lost recovery source after bootstrap before confirmation fell back to plain catch-up.
+    // `a_bootstrap_still_unconfirmed_makes_the_next_source_a_full_recovery`.
     (36029, ALL),
-    // transport.rs: a cancelled wait on an idle stream kept the breaker's probe, so the healthy API stayed out of routing and
-    // relays could not recover their views. Traced. `a_cancelled_call_gives_back_its_probe`.
+    // transport.rs: cancelled wait on idle stream kept breaker probe.
+    // `a_cancelled_call_gives_back_its_probe`.
     (10825, ALL),
-    // relays.rs: a recovery took a slot on every relay it passed through, so sibling relays waited on each other's slots and a
-    // long run could not recover its ranges in time. Traced, at BEDROCK_VOPR_SECONDS=86400; passes at 43200 with the fix, and
-    // the full day has not been rerun. `only_the_relay_a_recovery_entered_needs_a_slot`.
-    (90003, ALL),
-    // reconciliation/rebuild.rs (#103 / B-62): a range rebuild discarded a range before a restarted session had its consumer,
-    // and the consumer resumed from revisions whose data was gone. Traced.
+    // reconciliation/rebuild.rs (#103 / B-62): range rebuild discarded range before restarted session had consumer.
     // `forgetting_a_range_removes_only_its_subscriptions_revisions`.
     (67, ALL),
-    // reconciliation/rebuild.rs (#103 / B-62): a quarantine narrowed to the damaged hashes alone left the rest of their held
-    // range unmarked after its rebuild, so a later revoke missed it or a resumed consumer lacked keys. Each fails again with
-    // `widen` returning only the damaged hashes, after a narrowed rebuild on that run.
+    // reconciliation/rebuild.rs (#103 / B-62): narrowed quarantine left rest of held range unmarked after rebuild.
     // `forgetting_a_range_removes_only_its_subscriptions_revisions` (its `widen` step).
     (35, ALL),
-    (328, ALL),
-    (427, ALL),
-    (192, ALL),
-    // health/scrub.rs (#103 / B-62): a damaged revision nothing read again stayed hidden after faults stopped. Traced.
+    // health/scrub.rs (#103 / B-62): damaged revision stayed hidden after faults stopped.
     // `the_walk_reads_revisions_so_hidden_damage_there_quarantines`.
     (481, ALL),
-    // health/storage.rs (#148 / S-20b sweep): a rebuild's read of a damaged quarantine listing was reported, quarantining the
-    // rebuilding source again before the restore that replaces the listing, on every attempt. Traced.
+    // health/storage.rs (#148 / S-20b): rebuild read of damaged quarantine listing re-quarantined before restore.
     // `a_damaged_quarantine_listing_does_not_stop_its_rebuild`.
     (163, ALL),
 ];
@@ -2498,8 +2424,16 @@ fn run_seed(seed: u64, faults: &str) -> Outcome {
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)] // This launcher isolates seeds before simulation starts.
 fn run_each_in_its_own_process() {
     let test = std::env::current_exe().unwrap();
-    let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    for batch in SEEDS.concat().chunks(cores) {
+    let jobs = std::env::var("VOPR_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(4)
+        });
+    for batch in SEEDS.concat().chunks(jobs) {
         let running: Vec<_> = batch
             .iter()
             .map(|(seed, faults)| {

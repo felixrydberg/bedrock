@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use bedrock_lib::admin::Admin;
@@ -17,7 +17,7 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use tokio::time::Instant;
 
-use crate::namespaces::{self, CACHE_TTL_SECONDS};
+use crate::namespaces::CACHE_TTL_SECONDS;
 
 /// A namespace may fill at most this fraction of the process value cache.
 const SHARE: u64 = 8;
@@ -78,6 +78,7 @@ impl Sketch {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct Reason {
     reason: &'static str,
@@ -94,11 +95,11 @@ pub struct ValueCache {
     inner: Mutex<CacheState>,
     bytes: Gauge,
     lookups: Family<Lookup, Counter>,
-    /// WARM or COLD → HOT.
+    #[cfg(test)]
     admitted: Counter,
-    /// Stayed out: `frequency` (colder than the entry it would displace) or `share` (colder than its namespace's).
+    #[cfg(test)]
     rejected: Family<Reason, Counter>,
-    /// HOT → WARM: `expired`, `pressure` (process budget) or `share` (namespace share).
+    #[cfg(test)]
     evicted: Family<Reason, Counter>,
 }
 
@@ -142,24 +143,6 @@ impl ValueCache {
             "Value cache lookups by result",
             lookups.clone(),
         );
-        let admitted = Counter::default();
-        admin.register(
-            "kv_value_cache_admitted",
-            "Values admitted to the value cache",
-            admitted.clone(),
-        );
-        let rejected = Family::default();
-        admin.register(
-            "kv_value_cache_rejected",
-            "Values kept out of the value cache, by reason",
-            rejected.clone(),
-        );
-        let evicted = Family::default();
-        admin.register(
-            "kv_value_cache_evicted",
-            "Values evicted from the value cache, by reason",
-            evicted.clone(),
-        );
         ValueCache {
             budget,
             inner: Mutex::new(CacheState {
@@ -173,21 +156,34 @@ impl ValueCache {
             }),
             bytes,
             lookups,
-            admitted,
-            rejected,
-            evicted,
+            #[cfg(test)]
+            admitted: Counter::default(),
+            #[cfg(test)]
+            rejected: Family::default(),
+            #[cfg(test)]
+            evicted: Family::default(),
         }
     }
 
     fn evict(&self, state: &mut CacheState, key: &Id, reason: &'static str) {
         state.remove(key);
+        #[cfg(test)]
         self.evicted.get_or_create(&Reason { reason }).inc();
+        #[cfg(not(test))]
+        let _ = reason;
+    }
+
+    fn reject(&self, reason: &'static str) {
+        #[cfg(test)]
+        self.rejected.get_or_create(&Reason { reason }).inc();
+        #[cfg(not(test))]
+        let _ = reason;
     }
 
     /// The cached value of `key` in `namespace` and its revision, if one is cached, unexpired and at least at
     /// `min_revision`. Absences are never cached, so a miss proves nothing. Every lookup counts as a read for admission.
     pub fn get(&self, namespace: &str, key: &[u8], min_revision: u64) -> Option<(Vec<u8>, u64)> {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let id = (namespace.to_owned(), key.to_vec());
         state.sketch.touch(&id);
         let expired = state
@@ -217,18 +213,16 @@ impl ValueCache {
         namespace: &str,
         key: &[u8],
         value: &[u8],
+        expiration: u64,
         revision: u64,
         started: Instant,
     ) {
         let now = bedrock_lib::monotonic_now();
         let mut expires = started + Duration::from_secs(CACHE_TTL_SECONDS.into());
-        if let Ok(stored) = <bedrock_lib::kv::Stored as prost::Message>::decode(value)
-            && stored.expiration != 0
-        {
-            let remaining = stored
-                .expiration
+        if expiration != 0 {
+            let remaining = expiration
                 .saturating_mul(1000)
-                .saturating_sub(namespaces::wall_ms());
+                .saturating_sub(bedrock_lib::wall_ms());
             expires = expires.min(now + Duration::from_millis(remaining));
         }
         if expires <= now {
@@ -237,7 +231,7 @@ impl ValueCache {
         let id = (namespace.to_owned(), key.to_vec());
         let size = Cached::bytes(&id, value);
         let share = self.budget / SHARE;
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if state
             .entries
             .peek(&id)
@@ -246,9 +240,7 @@ impl ValueCache {
             return;
         }
         if size > share {
-            self.rejected
-                .get_or_create(&Reason { reason: "share" })
-                .inc();
+            self.reject("share");
             return;
         }
         // Credit the resident's bytes during planning, but replace it only after admission succeeds.
@@ -319,7 +311,7 @@ impl ValueCache {
             }
         }
         if let Some(reason) = reject {
-            self.rejected.get_or_create(&Reason { reason }).inc();
+            self.reject(reason);
             return;
         }
         state.remove(&id);
@@ -336,6 +328,7 @@ impl ValueCache {
                 expires,
             },
         );
+        #[cfg(test)]
         self.admitted.inc();
         self.bytes.set(state.total as i64);
     }

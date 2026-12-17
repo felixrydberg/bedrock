@@ -62,10 +62,12 @@ impl Actors {
                 "namespace-management purge grant required",
             ));
         }
-        const GRACE_MS: u64 = 20 * 60 * 1000;
         if record.state != kv::Lifecycle::Deleting as i32
             || record.deleting_at == 0
-            || record.deleting_at.saturating_add(GRACE_MS) > super::storage::now_ms()
+            || record
+                .deleting_at
+                .saturating_add(kv::PURGE_GRACE.as_millis() as u64)
+                > bedrock_lib::wall_ms()
         {
             return Err(Status::failed_precondition(
                 "namespace purge grace has not elapsed",

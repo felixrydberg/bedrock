@@ -5,7 +5,6 @@ use std::time::Duration;
 use protobuf::Message as RaftMessage;
 use raft::RawNode;
 use raft::eraftpb::{Message, MessageType};
-use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot};
 use tonic::{Request, Response, Status};
 
@@ -445,16 +444,8 @@ impl pb::cell_control_server::CellControl for Server {
             .operator_token
             .as_deref()
             .ok_or_else(|| Status::permission_denied("operator writes disabled"))?;
-        let authorized = request
-            .metadata()
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|value| value.split_once(' '))
-            .is_some_and(|(scheme, supplied)| {
-                scheme.eq_ignore_ascii_case("Bearer")
-                    && !token.is_empty()
-                    && bool::from(supplied.as_bytes().ct_eq(token.as_bytes()))
-            });
+        let authorized = !token.is_empty()
+            && bedrock_lib::http::verify_bearer(&request.metadata().clone().into_headers(), token);
         if !authorized {
             return Err(Status::unauthenticated("invalid cell operator credential"));
         }

@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use bedrock_cdn::artifact_storage::{Artifacts, Hash, Memory, Origin};
 use bedrock_cdn::artifact_transfer::Transfer;
-use bedrock_cdn::paths::ref_key;
 use bedrock_lib::admin::Admin;
+use bedrock_lib::cdn::ref_key;
 use bedrock_lib::client::Client;
 use bedrock_lib::health::protection;
 use bedrock_lib::health::storage::StorageHealth;
