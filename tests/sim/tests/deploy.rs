@@ -346,7 +346,7 @@ async fn compiled_cache(revision: u64) -> String {
         .unwrap();
     let code = ok(|| cdn::get_artifact(&client, &bundle)).await.unwrap();
     let (sent, mut published) = tokio::sync::mpsc::unbounded_channel();
-    // One host: a fresh sandbox on `runtime` and a fresh warm set; answers its compile count.
+    // One host: a fresh sandbox on `runtime` and a fresh warm set; answers the sandbox.
     let serve = |runtime: &'static str| {
         let (code, sent) = (code.clone(), sent.clone());
         async move {
@@ -386,13 +386,15 @@ async fn compiled_cache(revision: u64) -> String {
                 .unwrap()
                 .into_inner();
             assert_eq!(reply.code, 0, "{}", reply.message);
-            sandbox.compiles.load(Ordering::SeqCst)
+            sandbox
         }
     };
+    let compiles = |sandbox: &TestSandbox| sandbox.compiles.load(Ordering::SeqCst);
 
-    assert_eq!(serve("test-1").await, 1, "a cold host did not compile");
+    let a = serve("test-1").await;
     let at = published.recv().await.unwrap();
     assert!(at > 0, "host A's publish failed");
+    assert_eq!(compiles(&a), 1);
     // Both owners of the entry's row are at its revision, so B reads it from either.
     let key = bedrock_compute::sandbox::compiled_key(&bundle, "test-1", "");
     let row = cdn::path_key(&cdn::compiled_id(&key), "compiled").unwrap();
@@ -421,9 +423,12 @@ async fn compiled_cache(revision: u64) -> String {
         },
     )
     .await;
-    assert_eq!(serve("test-1").await, 0, "a cached compile ran again");
-    assert_eq!(serve("test-2").await, 1, "another runtime used the entry");
+    let b = serve("test-1").await;
+    assert_eq!(b.compiled_launches.load(Ordering::SeqCst), 1);
+    let c = serve("test-2").await;
     assert!(published.recv().await.unwrap() > 0);
+    assert_eq!(compiles(&c), 1, "another runtime used the entry");
+    assert_eq!(compiles(&b), 0, "a cached compile ran again");
     format!("compiled once at {at}, then loaded from the CDN")
 }
 

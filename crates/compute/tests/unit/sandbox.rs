@@ -481,6 +481,7 @@ struct Cache {
     date: Mutex<String>,
     unreadable: AtomicBool,
     stalled: AtomicBool,
+    publish_fails: AtomicBool,
     reads: AtomicUsize,
     published: tokio::sync::Notify,
 }
@@ -520,21 +521,32 @@ impl Services for Cache {
         Ok(self.entries.lock().unwrap().get(key).cloned())
     }
     async fn publish_compiled(&self, key: &Hash, compiled: Bytes) -> Result<u64, Error> {
+        if self.publish_fails.load(Ordering::SeqCst) {
+            return Err(Error::Handler("the write API is unavailable".into()));
+        }
         self.entries.lock().unwrap().insert(*key, compiled);
         self.published.notify_one();
         Ok(1)
     }
 }
 
-/// A new host: its own sandbox and warm set, the shared cache.
+impl Cache {
+    /// Waits for a background publish, and fails instead of hanging when none comes.
+    async fn wait_published(&self) {
+        tokio::time::timeout(Duration::from_secs(30), self.published.notified())
+            .await
+            .expect("nothing was published");
+    }
+}
+
+/// A new host: its own sandbox on `runtime`, changed by `with`, and its own warm set, on the shared cache.
 fn host(
     cache: &Arc<Cache>,
-    runtime: Option<&str>,
-    compile_fails: bool,
+    runtime: &str,
+    with: impl FnOnce(&mut TestSandbox),
 ) -> (Arc<TestSandbox>, SandboxExecutor) {
     let mut sandbox = TestSandbox {
-        runtime: runtime.map(String::from),
-        compile_fails,
+        runtime: Some(runtime.into()),
         ..Default::default()
     };
     sandbox.code.insert(
@@ -549,6 +561,7 @@ fn host(
             .boxed()
         }),
     );
+    with(&mut sandbox);
     let sandbox = Arc::new(sandbox);
     let executor = SandboxExecutor::new(sandbox.clone(), cache.clone());
     (sandbox, executor)
@@ -581,101 +594,178 @@ fn outcome(executor: &SandboxExecutor, outcome: &'static str) -> u64 {
     executor.cache.get_or_create(&Outcome { outcome }).get()
 }
 
+/// Waits for a background compile to count `name`.
+async fn counted(executor: &SandboxExecutor, name: &'static str) {
+    tokio::time::timeout(COMPILE_LIMIT * 2, async {
+        while outcome(executor, name) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {name}"));
+}
+
 /// The acceptance of #99 / B-48: a cold host whose sandbox has a compiled form compiles once and publishes; a new host
 /// then loads the cached output without compiling; another runtime version, or another compatibility date, misses.
 #[tokio::test]
 async fn a_cached_compile_is_skipped_and_a_new_runtime_or_date_misses() {
     let cache = Arc::new(Cache::default());
-    let (first, a) = host(&cache, Some("test-1/x86_64"), false);
+    let (first, a) = host(&cache, "test-1/x86_64", |_| {});
     request(&a).await;
     request(&a).await;
-    cache.published.notified().await;
+    cache.wait_published().await;
     assert_eq!(compiles(&first), 1, "a warm host compiled again");
     assert_eq!(outcome(&a, "miss"), 1);
 
-    let (second, b) = host(&cache, Some("test-1/x86_64"), false);
+    let (second, b) = host(&cache, "test-1/x86_64", |_| {});
     request(&b).await;
-    assert_eq!(compiles(&second), 0, "a cache hit compiled");
+    assert_eq!(second.compiled_launches.load(Ordering::SeqCst), 1);
     assert_eq!(second.launches.load(Ordering::SeqCst), 1);
     assert_eq!(outcome(&b, "hit"), 1);
 
-    let (upgraded, c) = host(&cache, Some("test-2/x86_64"), false);
+    let (upgraded, c) = host(&cache, "test-2/x86_64", |_| {});
     request(&c).await;
-    cache.published.notified().await;
-    assert_eq!(
-        compiles(&upgraded),
-        1,
-        "another runtime version used the entry"
-    );
+    cache.wait_published().await;
+    assert_eq!(compiles(&upgraded), 1, "another runtime used the entry");
 
     *cache.date.lock().unwrap() = "2026-01-01".into();
-    let (dated, d) = host(&cache, Some("test-1/x86_64"), false);
+    let (dated, d) = host(&cache, "test-1/x86_64", |_| {});
     request(&d).await;
-    cache.published.notified().await;
-    assert_eq!(
-        compiles(&dated),
-        1,
-        "another compatibility date used the entry"
-    );
+    cache.wait_published().await;
+    assert_eq!(compiles(&dated), 1, "another date used the entry");
+    assert_eq!(compiles(&second), 0, "a cache hit compiled");
     assert_eq!(cache.entries.lock().unwrap().len(), 3);
 }
 
-/// None of the cache's failures fails a request: an entry the sandbox refuses is compiled again and replaced, an
-/// unreadable or stalled cache compiles, a failed compile or a refused fresh output launches from source, and a sandbox
-/// without a compiled form never reads the cache.
+/// A deployment without a compatibility date runs on its host's default, so hosts with different defaults never share
+/// an entry, and one with that date set does.
+#[tokio::test]
+async fn hosts_with_different_default_dates_do_not_share_an_entry() {
+    let cache = Arc::new(Cache::default());
+    let on = |date: &'static str| host(&cache, "test-1", move |s| s.default_date = date.into());
+    let (_, old) = on("2025-09-01");
+    request(&old).await;
+    cache.wait_published().await;
+
+    let (_, new) = on("2026-06-01");
+    request(&new).await;
+    cache.wait_published().await;
+    assert_eq!(outcome(&new, "miss"), 1, "the key left out the date");
+    let expected: BTreeMap<_, _> = ["2025-09-01", "2026-06-01"]
+        .map(|date| {
+            let key = compiled_key(&Hash::of(CODE), "test-1", date);
+            (key, super::test::compiled(CODE, date))
+        })
+        .into();
+    assert_eq!(*cache.entries.lock().unwrap(), expected);
+
+    *cache.date.lock().unwrap() = "2025-09-01".into();
+    let (_, named) = on("2026-06-01");
+    request(&named).await;
+    assert_eq!(outcome(&named, "hit"), 1);
+}
+
+/// Every part of the key changes it, and bytes cannot move from one part to the next.
+#[test]
+fn every_part_of_the_compiled_key_counts() {
+    let (a, b) = (Hash::of(b"a"), Hash::of(b"b"));
+    let keys = [
+        compiled_key(&a, "r1", "d1"),
+        compiled_key(&b, "r1", "d1"),
+        compiled_key(&a, "r2", "d1"),
+        compiled_key(&a, "r1", "d2"),
+        compiled_key(&a, "r1d", "1"),
+    ];
+    let distinct: std::collections::BTreeSet<_> = keys.iter().collect();
+    assert_eq!(distinct.len(), keys.len());
+}
+
+/// A hung compiler never holds a request, which runs from source meanwhile, and is stopped at the limit. Only
+/// [`COMPILES`] run at once.
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn a_hung_compile_holds_no_request() {
+    let cache = Arc::new(Cache::default());
+    let (sandbox, executor) = host(&cache, "test-1", |s| s.compile_hangs = true.into());
+    tokio::time::timeout(Duration::from_secs(60), request(&executor))
+        .await
+        .expect("a hung compile held the request");
+    assert_eq!(sandbox.compiled_launches.load(Ordering::SeqCst), 0);
+
+    let source = Arc::new(Bundle {
+        hash: Hash::of(CODE),
+        code: Bytes::from_static(CODE),
+        settings: Settings::default(),
+        compiled: None,
+    });
+    for _ in 0..COMPILES {
+        executor.compile(Hash::of(CODE), source.clone());
+    }
+    assert_eq!(outcome(&executor, "skipped"), 1);
+    counted(&executor, "timed_out").await;
+    assert!(cache.entries.lock().unwrap().is_empty());
+}
+
+/// None of the cache's failures fails a request: a refused entry is replaced, an unreadable or stalled cache launches
+/// from source and compiles nothing, and output that fails to compile, launch or publish leaves the source running. A
+/// Worker that cannot start is never compiled, and a sandbox without a compiled form never reads the cache.
 #[cfg_attr(not(madsim), tokio::test(start_paused = true))]
 #[cfg_attr(madsim, tokio::test)]
 async fn refused_entries_unreadable_caches_and_failed_compiles_still_serve() {
     let cache = Arc::new(Cache::default());
     let key = compiled_key(&Hash::of(CODE), "test-1", "");
-    cache
-        .entries
-        .lock()
-        .unwrap()
-        .insert(key, Bytes::from_static(b"junk"));
-    let (sandbox, executor) = host(&cache, Some("test-1"), false);
+    let junk = || Bytes::from_static(b"junk");
+    cache.entries.lock().unwrap().insert(key, junk());
+    let (sandbox, executor) = host(&cache, "test-1", |_| {});
     request(&executor).await;
-    cache.published.notified().await;
+    cache.wait_published().await;
     assert_eq!(compiles(&sandbox), 1);
     assert_eq!(outcome(&executor, "rejected"), 1);
     assert_eq!(
         cache.entries.lock().unwrap()[&key],
-        super::test::compiled(CODE),
+        super::test::compiled(CODE, ""),
         "the refused entry was not replaced"
     );
 
-    cache.unreadable.store(true, Ordering::SeqCst);
-    let (sandbox, executor) = host(&cache, Some("test-1"), false);
-    request(&executor).await;
-    cache.published.notified().await;
-    assert_eq!(compiles(&sandbox), 1);
-    cache.unreadable.store(false, Ordering::SeqCst);
+    for fault in [&cache.unreadable, &cache.stalled] {
+        fault.store(true, Ordering::SeqCst);
+        let (sandbox, executor) = host(&cache, "test-1", |_| {});
+        tokio::time::timeout(COMPILED_BUDGET * 2, request(&executor))
+            .await
+            .expect("the cache held the request");
+        assert_eq!(outcome(&executor, "unreadable"), 1);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(compiles(&sandbox), 0);
+        fault.store(false, Ordering::SeqCst);
+    }
 
-    cache.stalled.store(true, Ordering::SeqCst);
-    let (sandbox, executor) = host(&cache, Some("test-1"), false);
-    tokio::time::timeout(COMPILED_BUDGET * 2, request(&executor))
-        .await
-        .expect("a stalled cache held the request");
-    cache.published.notified().await;
-    assert_eq!(compiles(&sandbox), 1);
-    assert_eq!(outcome(&executor, "miss"), 1);
-    cache.stalled.store(false, Ordering::SeqCst);
-
-    let (sandbox, executor) = host(&cache, Some("test-8"), false);
-    sandbox.refuses_compiled.store(true, Ordering::SeqCst);
+    let (_, executor) = host(&cache, "test-8", |s| s.refuses_compiled = true.into());
     request(&executor).await;
-    assert_eq!(compiles(&sandbox), 1);
-    assert_eq!(sandbox.launches.load(Ordering::SeqCst), 1);
-    assert_eq!(outcome(&executor, "compile_failed"), 1);
+    counted(&executor, "compile_failed").await;
 
-    let (sandbox, executor) = host(&cache, Some("test-9"), true);
+    let (_, executor) = host(&cache, "test-9", |s| s.compile_fails = true);
     request(&executor).await;
-    assert_eq!(compiles(&sandbox), 0);
-    assert_eq!(outcome(&executor, "compile_failed"), 1);
+    counted(&executor, "compile_failed").await;
+
+    cache.publish_fails.store(true, Ordering::SeqCst);
+    let (_, executor) = host(&cache, "test-10", |_| {});
+    request(&executor).await;
+    counted(&executor, "publish_failed").await;
+    cache.publish_fails.store(false, Ordering::SeqCst);
+
+    let (sandbox, executor) = host(&cache, "test-11", |s| s.code.clear());
+    let spec = ExecutionSpec::Worker {
+        worker: "w".into(),
+        deployment: String::new(),
+        min_revision: 0,
+    };
+    assert!(executor.start(spec).await.is_err());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(compiles(&sandbox), 0, "a Worker that cannot start compiled");
 
     let reads = cache.reads.load(Ordering::SeqCst);
-    for runtime in [None, Some("")] {
-        let (sandbox, executor) = host(&cache, runtime, false);
+    for runtime in [None, Some(String::new())] {
+        let (sandbox, executor) = host(&cache, "", |s| s.runtime = runtime);
         request(&executor).await;
         assert_eq!(compiles(&sandbox), 0);
     }

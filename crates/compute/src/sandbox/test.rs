@@ -11,7 +11,7 @@ use bedrock_lib::volume as pb;
 use futures_util::future::BoxFuture;
 use prost::bytes::Bytes;
 
-use super::{Bundle, Call, HostChannel, Loaded, Sandbox, Target};
+use super::{Bundle, Call, HostChannel, Loaded, Runtime, Sandbox, Target};
 use crate::runtime::Error;
 
 pub type Code = Arc<
@@ -32,38 +32,51 @@ pub struct TestSandbox {
     pub launches: AtomicUsize,
     /// The compiled form's runtime (#99 / B-48); `None` has no compiled form.
     pub runtime: Option<String>,
+    /// This host's date for deployments that name none.
+    pub default_date: String,
+    /// Launches from compiled output, also counted in `launches`.
+    pub compiled_launches: AtomicUsize,
     /// Bundles compiled, which a compiled-cache hit skips.
     pub compiles: AtomicUsize,
     /// Every compile fails.
     pub compile_fails: bool,
+    /// Every compile hangs.
+    pub compile_hangs: AtomicBool,
     /// Every launch with compiled output fails, even this sandbox's own.
     pub refuses_compiled: AtomicBool,
     /// Whether the launched bundles' process has died.
     pub dead: Arc<AtomicBool>,
 }
 
-/// What [`TestSandbox`] compiles `code` to; it launches no other compiled bytes.
-pub fn compiled(code: &[u8]) -> Bytes {
-    [b"compiled:".as_slice(), code].concat().into()
+/// What [`TestSandbox`] compiles `code` to for `date`; it launches no other compiled bytes.
+pub fn compiled(code: &[u8], date: &str) -> Bytes {
+    [b"compiled:", date.as_bytes(), b":", code].concat().into()
 }
 
 #[async_trait]
 impl Sandbox for TestSandbox {
-    fn runtime(&self) -> Option<String> {
-        self.runtime.clone()
+    fn runtime(&self) -> Option<Runtime> {
+        self.runtime.clone().map(|id| Runtime {
+            id,
+            compatibility_date: self.default_date.clone(),
+        })
     }
 
-    async fn compile(&self, code: &Bytes, _compatibility_date: &str) -> Result<Bytes, Error> {
+    async fn compile(&self, code: &Bytes, compatibility_date: &str) -> Result<Bytes, Error> {
         if self.compile_fails {
             return Err(Error::Handler("the test compiler fails".into()));
         }
         self.compiles.fetch_add(1, Ordering::SeqCst);
-        Ok(compiled(code))
+        if self.compile_hangs.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        Ok(compiled(code, compatibility_date))
     }
 
     async fn launch(&self, bundle: Arc<Bundle>) -> Result<Arc<dyn Loaded>, Error> {
         if bundle.compiled.as_ref().is_some_and(|c| {
-            self.refuses_compiled.load(Ordering::SeqCst) || *c != compiled(&bundle.code)
+            self.refuses_compiled.load(Ordering::SeqCst)
+                || *c != compiled(&bundle.code, &bundle.settings.compatibility_date)
         }) {
             return Err(Error::Handler("not this bundle's compiled output".into()));
         }
@@ -73,6 +86,9 @@ impl Sandbox for TestSandbox {
             .ok_or_else(|| Error::Handler("unknown test bundle".into()))?
             .clone();
         self.launches.fetch_add(1, Ordering::SeqCst);
+        if bundle.compiled.is_some() {
+            self.compiled_launches.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(Arc::new(Launched(code, self.dead.clone())))
     }
 }

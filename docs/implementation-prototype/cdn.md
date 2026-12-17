@@ -134,7 +134,8 @@ then reads the path row and the artifact from the CDN.
 - Prewarming and artifact-set readiness.
 - Popularity-based retention.
 - Compiled Worker artifact caching moves to Compute; it uses the CDN as ordinary artifacts (#99 / B-48: one path row
-  per bundle, runtime and compatibility date, under a reserved retention ID `c{key}` in `deployments`).
+  per bundle, runtime and compatibility date, under a reserved retention ID `c{key}` in `deployments`). Unlike a
+  deployment's, this path row can be replaced, so a row cache must not keep it.
 - Large-object and range transfers (#96 / B-49). Every artifact is stored with a chunk manifest,
   `artifacts/{sha256}.chunks`, holding one SHA-256 per 1 MiB chunk. A transfer holds at most an 8 MiB budget of one
   artifact. A larger artifact is never read whole. It is fetched, cached, served and prewarmed chunk by chunk, and each
