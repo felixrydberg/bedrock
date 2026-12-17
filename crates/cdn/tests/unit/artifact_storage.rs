@@ -324,8 +324,9 @@ async fn l1_meets_the_cache_contract() {
     contract(&L1::new(1 << 20)).await;
 }
 
-/// #94 acceptance: L1 evicts its least recently used artifacts by bytes, keeps no artifact larger than itself and
-/// evicts nothing for one, counts a repeated put once, and never touches the L2 cache beside it.
+/// #94 acceptance: L1 evicts its least recently used artifacts by bytes, a read or a repeated put counting as a use,
+/// keeps no artifact larger than itself and evicts nothing for one, counts a repeated put once, and never touches the L2
+/// cache beside it.
 #[tokio::test]
 async fn l1_evicts_least_recently_used_bytes_and_never_l2() {
     let artifact = |n: u8| Bytes::from(vec![n; 4]);
@@ -336,20 +337,22 @@ async fn l1_evicts_least_recently_used_bytes_and_never_l2() {
         l2.clone(),
         StorageHealth::new(&Admin::new()),
     );
-    let l1 = L1::new(12);
+    let l1 = L1::new(3 * (4 + L1::ENTRY));
     for n in 0..3 {
         artifacts.fill(&hash(n), artifact(n)).await;
         l1.put(&hash(n), body(artifact(n))).await.unwrap();
     }
-    l1.put(&hash(0), body(artifact(0))).await.unwrap();
+    l1.put(&hash(1), body(artifact(1))).await.unwrap();
     assert_eq!(l1.usage().unwrap(), 12, "a repeated put counts once");
-    // 0 was just used, so 1 is the least recently used.
+    assert!(l1.get(&hash(0)).await.unwrap().is_some());
+    // 1 was put again and 0 read since, so 2 is the least recently used.
     l1.put(&hash(3), body(artifact(3))).await.unwrap();
-    assert!(l1.size(&hash(1)).await.unwrap().is_none());
+    assert!(l1.size(&hash(2)).await.unwrap().is_none());
     assert!(l1.size(&hash(0)).await.unwrap().is_some());
+    assert!(l1.size(&hash(1)).await.unwrap().is_some());
     assert_eq!(l1.usage().unwrap(), 12);
 
-    let big = Bytes::from(vec![9; 13]);
+    let big = Bytes::from(vec![9; l1.largest() as usize + 1]);
     l1.put(&Hash::of(&big), body(big.clone())).await.unwrap();
     assert!(l1.size(&Hash::of(&big)).await.unwrap().is_none());
     assert_eq!(l1.inventory().unwrap().len(), 3, "nothing evicted for it");
@@ -358,6 +361,24 @@ async fn l1_evicts_least_recently_used_bytes_and_never_l2() {
     assert_eq!(artifacts.inventory().unwrap().len(), 3);
     artifacts.evict(&hash(0)).await.unwrap();
     assert!(l1.get(&hash(0)).await.unwrap().is_some());
+}
+
+/// #94: many tiny artifacts are charged for their entries too, so they cannot hold far more memory than `l1_mb`.
+#[tokio::test]
+async fn l1_charges_each_entry_beyond_its_bytes() {
+    let l1 = L1::new(1024);
+    for n in 0..100u8 {
+        l1.put(&Hash::of(&[n]), body(Bytes::from(vec![n])))
+            .await
+            .unwrap();
+    }
+    let held = l1.inventory().unwrap().len() as u64;
+    assert_eq!(held, 1024 / (1 + L1::ENTRY));
+    assert_eq!(
+        l1.usage().unwrap(),
+        held,
+        "usage counts the artifacts' own bytes"
+    );
 }
 
 #[tokio::test]

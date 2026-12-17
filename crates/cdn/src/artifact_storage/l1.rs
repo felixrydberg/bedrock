@@ -16,14 +16,18 @@ use tokio_stream::StreamExt;
 
 use super::{Body, CacheStorage, Hash, body};
 
-/// At most `capacity` bytes of artifacts. An artifact larger than the whole capacity is not kept, and evicts nothing.
+/// At most `capacity` bytes, each artifact charged its size plus [`L1::ENTRY`], so many tiny artifacts cannot hold more
+/// memory than that. An artifact that cannot fit in the whole capacity is not kept, and evicts nothing.
 pub struct L1 {
     capacity: u64,
-    /// The artifacts, most recently used first, and their total size.
+    /// The artifacts, most recently used first, and the bytes charged for them.
     entries: Mutex<(LruCache<Hash, Bytes>, u64)>,
 }
 
 impl L1 {
+    /// What each artifact is charged beyond its bytes: about what its key, list links and index slot take.
+    pub const ENTRY: u64 = 128;
+
     pub fn new(capacity: u64) -> Self {
         L1 {
             capacity,
@@ -39,13 +43,13 @@ impl CacheStorage for L1 {
         while let Some(piece) = body.next().await {
             let piece = piece?;
             // Checked as it streams, so a body too large to keep is never buffered.
-            if (bytes.len() + piece.len()) as u64 > self.capacity {
+            if (bytes.len() + piece.len()) as u64 + Self::ENTRY > self.capacity {
                 return Ok(());
             }
             bytes.extend_from_slice(&piece);
         }
         let bytes = Bytes::from(bytes);
-        let size = bytes.len() as u64;
+        let size = bytes.len() as u64 + Self::ENTRY;
         let mut entries = self.entries.lock().unwrap();
         let (cache, used) = &mut *entries;
         // Content-addressed: a repeated put only counts as a use.
@@ -56,7 +60,7 @@ impl CacheStorage for L1 {
             let Some((_, evicted)) = cache.pop_lru() else {
                 break;
             };
-            *used -= evicted.len() as u64;
+            *used -= evicted.len() as u64 + Self::ENTRY;
         }
         cache.put(*hash, bytes);
         *used += size;
@@ -73,14 +77,14 @@ impl CacheStorage for L1 {
     }
 
     fn largest(&self) -> u64 {
-        self.capacity
+        self.capacity.saturating_sub(Self::ENTRY)
     }
 
     async fn delete(&self, hash: &Hash) -> StorageResult<()> {
         let mut entries = self.entries.lock().unwrap();
         let (cache, used) = &mut *entries;
         if let Some(bytes) = cache.pop(hash) {
-            *used -= bytes.len() as u64;
+            *used -= bytes.len() as u64 + Self::ENTRY;
         }
         Ok(())
     }
@@ -100,6 +104,8 @@ impl CacheStorage for L1 {
     }
 
     fn usage(&self) -> StorageResult<u64> {
-        Ok(self.entries.lock().unwrap().1)
+        // The artifacts' own bytes, as the contract counts them.
+        let entries = self.entries.lock().unwrap();
+        Ok(entries.1 - entries.0.len() as u64 * Self::ENTRY)
     }
 }
