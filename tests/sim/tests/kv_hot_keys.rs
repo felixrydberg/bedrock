@@ -625,8 +625,11 @@ async fn scenario() -> Vec<String> {
             assert_eq!(after.timeouts, 0, "{trace:#?}");
             assert!(after.p99 * 4 < before.p99 * 3, "{trace:#?}");
             assert!(after.peak < before.peak, "{trace:#?}");
-            assert!(after.fetches <= (KEYS * (CACHES.len() - 1)) as u64, "{trace:#?}");
+            // Only key-0 is hot enough to spread, so the actor sees at most one fetch per extra copy of that one key.
+            let copies = (CACHES.len() - 1) as u64;
+            assert!(after.fetches <= copies, "{trace:#?}");
             assert!(hottest.caches >= 3 && hottest.timeouts == 0, "{trace:#?}");
+            assert!(hottest.fetches <= copies, "{trace:#?}");
             assert_eq!(missing.caches, 1, "{trace:#?}");
 
             // The REST front spreads through its own read path.

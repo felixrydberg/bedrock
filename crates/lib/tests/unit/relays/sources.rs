@@ -301,7 +301,7 @@ async fn hot_kv_keys_spread_over_their_first_ranked_caches_by_load() {
     };
     let read = || {
         let chosen = first();
-        spread.found("ns", b"hot", hash);
+        spread.found(hash);
         chosen
     };
 
@@ -340,14 +340,14 @@ async fn hot_kv_keys_spread_over_their_first_ranked_caches_by_load() {
     assert_eq!(first(), ranked[SPREAD_MAX - 1].node_id);
     drop(busy);
 
-    // More hot keys than the top-N gauge holds still count as copies: one extra cache each.
-    for key in 0..2 * TOP as u64 {
+    // Every other hot key counts as a copy too: one extra cache each.
+    for key in 0..40 {
         let key = format!("warm-{key}");
         for _ in 0..HOT_READS_PER_SECOND {
-            spread.found("ns", key.as_bytes(), hash_of("kv", "ns", key.as_bytes()));
+            spread.found(hash_of("kv", "ns", key.as_bytes()));
         }
     }
-    let copies = SPREAD_MAX - 1 + 2 * TOP;
+    let copies = SPREAD_MAX - 1 + 40;
     assert!(
         admin
             .render()
@@ -356,12 +356,8 @@ async fn hot_kv_keys_spread_over_their_first_ranked_caches_by_load() {
         admin.render()
     );
 
-    // The heat lasts into the next second, then decays, and the gauge empties without further reads.
+    // The heat lasts into the next second, then decays.
     sleep(Duration::from_millis(1_500)).await;
-    let gauge = "kv_top_hot_key_reads_per_second{";
-    let metrics = admin.render();
-    assert_eq!(metrics.matches(gauge).count(), TOP, "{metrics}");
-    assert!(metrics.contains("key=\"hot\"} 350"), "{metrics}");
     assert!(
         (0..SPREAD_MAX)
             .map(|_| read())
@@ -371,10 +367,35 @@ async fn hot_kv_keys_spread_over_their_first_ranked_caches_by_load() {
     );
     sleep(Duration::from_secs(3)).await;
     let metrics = admin.render();
-    assert!(!metrics.contains(gauge), "{metrics}");
     assert!(
         metrics.contains("kv_spread_reads_total{cache=\"promoted\"}"),
         "{metrics}"
     );
     assert_eq!(first(), ranked[0].node_id);
+}
+
+/// Many keys read once each are not one hot key: the sketch must hold a busy caller's whole second (#88 / B-41).
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn reads_of_many_cold_kv_keys_heat_none() {
+    let admin = Admin::new();
+    let spread = Spread::new(&admin);
+    let members = members(&[("a", ""), ("b", ""), ("c", ""), ("d", "")]);
+    let hash = |key: u32| hash_of("kv", "ns", &key.to_be_bytes());
+    let reads = 200_000;
+    for key in 0..reads {
+        spread.found(hash(key));
+    }
+    let promoted = (reads..reads + 1_000)
+        .filter(|&absent| {
+            let ranked = placement::rank(hash(absent), members.values());
+            spread.order(hash(absent), ranked.clone())[0].node_id != ranked[0].node_id
+        })
+        .count();
+    assert_eq!(promoted, 0, "absent keys spread");
+    let metrics = admin.render();
+    assert!(
+        metrics.contains("kv_spread_extra_copy_seconds_total 0\n"),
+        "{metrics}"
+    );
 }

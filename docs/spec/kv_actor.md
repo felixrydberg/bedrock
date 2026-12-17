@@ -56,8 +56,11 @@ caches), and only the cache bugs: the other thirteen are writer bugs the origina
 (stale overwrite, extended TTL, unproved minimum, expired read) need one cache. The fifth, `cache-copy`, needs two: it
 fills a cache from another cache's answer, which restarts the window. `CacheAge` catches it by bounding each entry by
 the actor fetch it came from (`born`), where `CacheLifetime` uses the entry's own window. This configuration alone has
-a cache window of two, so that a copy can start after the fetch. Its `SpreadAgree` entry is a reachability check, not
-a safety property: TLC must find two live caches holding different revisions of one key, the accepted non-monotonic read across a spread key.
+a cache window of two, so that a copy can start after the fetch. Key 2's rows live one unit longer than `ValueWindow`, so
+a cached value can outlive the window and both window bugs break their invariants on values. Caches never store
+absences, as in `bedrock-kv`: after a delete, a cache keeps its older row until its window or the row's expiry ends. Its
+`SpreadAgree` entry is a reachability check, not a safety property: TLC must find two live caches holding different
+revisions of one key, the accepted non-monotonic read across a spread key.
 
 All configurations use the same safety invariants, plus `CacheAge` with two caches; all but `kv_actor-spread` check the seventeen deliberate bugs:
 
@@ -130,3 +133,13 @@ On 2026-12-16 (#88 / B-41), after adding `born`, `CacheAge` and `cache-copy` and
 unchanged because `born` and `until` follow from the fetch time and the row. Its five cache bugs broke their invariants
 and `SpreadAgree` was violated as required. `kv_actor-local` again passed 10,188,440 distinct states, depth 16,
 in 857 seconds, and all seventeen bugs broke their named invariants. The three-revision configurations were not run.
+
+On 2026-12-17 (#88 / B-41) the model stopped caching absences, which `bedrock-kv` never does, and key 2's rows got one
+more time unit. Earlier counts therefore no longer apply; every committed bound is unchanged. With two workers and a
+4 GiB heap, all invariants passed and every registered bug broke its invariant:
+
+| Configuration | Distinct states | Depth | Seconds |
+| --- | ---: | ---: | ---: |
+| `kv_actor-spread` | 511,016 | 15 | 39 |
+| `kv_actor-local` | 1,055,432 | 17 | 51 |
+| `kv_actor-review` | 3,529,140 | 19 | 208 |

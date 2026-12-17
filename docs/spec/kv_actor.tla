@@ -32,7 +32,8 @@ RetryAt(id, s) == LET i == Latest(id, s)
 OriginalResult(id, s) == LET i == Latest(id, s)
                         IN [revision |-> i, committedAt |-> history[i].at]
 LiveRetry(id) == durable.retries[id].revision > 0 /\ durable.retries[id].expiry > now
-NewRow(k, s) == [value |-> s, expiry |-> now + ValueWindow, bytes |-> k + s]
+\* Key 2 lives one unit longer, so a cached row's end can come from its own expiry or from the cache window.
+NewRow(k, s) == [value |-> s, expiry |-> now + ValueWindow + k - 1, bytes |-> k + s]
 Mutate(rows, mode, s) == CASE mode = "put" -> [rows EXCEPT ![1] = NewRow(1, s)]
                            [] mode = "bulk" -> [k \in Keys |-> NewRow(k, s)]
                            [] OTHER -> [rows EXCEPT ![1] = EmptyRow]
@@ -116,11 +117,12 @@ Fetch(c, k) == /\ flight' = [cache |-> c, key |-> k, row |-> durable.rows[k],
             /\ UNCHANGED <<history, buffered, durable, pending, acknowledged,
                             now, holder, cache, highWater, minimumOK, visibilityOK, retryOK>>
 \* Each cache keeps its own revision high-water mark; caches never copy from each other, since a copy would restart
-\* the window. Reads across caches may therefore return an older live version after a newer one.
-Fill(response) == /\ (response.revision >= highWater[response.cache][response.key] \/ Bug = "cache-regress")
+\* the window. Reads across caches may therefore return an older live version after a newer one. Absences are never
+\* cached: after a delete, a cache keeps its older row until its window or the row's expiry ends.
+Fill(response) == /\ response.row.value # 0
+        /\ (response.revision >= highWater[response.cache][response.key] \/ Bug = "cache-regress")
         /\ LET deadline == response.at + CacheWindow + (IF Bug = "cache-ttl" THEN 1 ELSE 0)
-               until == IF response.row.value = 0 THEN deadline
-                        ELSE IF deadline < response.row.expiry THEN deadline ELSE response.row.expiry
+               until == IF deadline < response.row.expiry THEN deadline ELSE response.row.expiry
            IN cache' = [cache EXCEPT ![response.cache][response.key] =
                  [row |-> response.row, revision |-> response.revision,
                   until |-> until, at |-> response.at, born |-> response.at]]
@@ -133,8 +135,7 @@ Copy(from, to, k) ==
     /\ Bug = "cache-copy" /\ cache[from][k].until > now
     /\ cache[from][k].revision >= highWater[to][k]
     /\ LET row == cache[from][k].row
-           until == IF row.value # 0 /\ row.expiry < now + CacheWindow THEN row.expiry
-                    ELSE now + CacheWindow
+           until == IF row.expiry < now + CacheWindow THEN row.expiry ELSE now + CacheWindow
        IN cache' = [cache EXCEPT ![to][k] = [cache[from][k] EXCEPT !.at = now, !.until = until]]
     /\ highWater' = [highWater EXCEPT ![to][k] = cache[from][k].revision]
     /\ UNCHANGED <<history, buffered, durable, pending, acknowledged, now,

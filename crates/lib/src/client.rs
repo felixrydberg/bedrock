@@ -170,11 +170,6 @@ impl Client {
         }
     }
 
-    /// Real-traffic peer reachability tracker shared with this client's transport pool.
-    pub fn health(&self) -> &crate::health::Health {
-        self.peers.health()
-    }
-
     /// Hot-key spreading for customer-KV reads (#88 / B-41): hold [`Spread::busy`] across each call to a cache, and
     /// report every value returned with [`Client::kv_found`].
     pub fn spread(&self) -> &Spread {
@@ -197,7 +192,7 @@ impl Client {
     /// A read of `key` of `namespace` returned a value ([`Spread::found`]).
     pub fn kv_found(&self, namespace: &str, key: &[u8]) {
         let hash = placement::hash_of("kv", namespace, key);
-        self.spread.found(namespace, key, hash);
+        self.spread.found(hash);
     }
 
     /// Adds sibling cells' relays, by cell, for [`Client::routes_in`].

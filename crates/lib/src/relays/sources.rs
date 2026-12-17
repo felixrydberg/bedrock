@@ -8,15 +8,12 @@
 //! only saves later callers that round trip and never proves a holder fresh. Customer KV has no ranges: [`readers`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
-use prometheus_client::collector::Collector;
-use prometheus_client::encoding::{DescriptorEncoder, EncodeLabelSet, EncodeMetric};
-use prometheus_client::metrics::MetricType;
+use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
-use prometheus_client::metrics::gauge::ConstGauge;
 use tokio::time::Instant;
 
 use super::ranges::hits;
@@ -163,17 +160,9 @@ pub const SPREAD_MAX: usize = 4;
 /// Reads per second of one key, at one caller, that earn it one more cache.
 // ponytail: a starting value, not a measurement; raise it if real caches serve far more reads than this before they strain.
 pub const HOT_READS_PER_SECOND: u32 = 50;
-/// Hot keys in the `kv_top_hot_key_reads_per_second` gauge.
-pub const TOP: usize = 20;
 const SECOND: Duration = Duration::from_secs(1);
 /// Counters in each of the read-rate sketch's four rows.
-const ROW: usize = 1 << 10;
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-struct HotKey {
-    namespace: String,
-    key: String,
-}
+const ROW: usize = 1 << 14;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct Choice {
@@ -192,13 +181,10 @@ struct Choice {
 /// reads, not the writer's capacity.
 #[derive(Default)]
 pub struct Spread {
-    state: Arc<Mutex<Rates>>,
+    state: Mutex<Rates>,
     reads: Family<Choice, Counter>,
     extra: Counter,
 }
-
-/// (namespace, key) → reads that returned a value, at most [`TOP`].
-type Hot = BTreeMap<(String, Vec<u8>), u32>;
 
 #[derive(Debug)]
 struct Rates {
@@ -206,9 +192,6 @@ struct Rates {
     /// Reads per key this second and last second, in count-min sketches of four rows.
     current: Vec<u32>,
     previous: Vec<u32>,
-    /// The hottest keys this second and last second.
-    hot: Hot,
-    last_hot: Hot,
     /// Calls this caller has in flight, by peer address.
     busy: BTreeMap<String, u32>,
     /// Most caches a key can have: [`SPREAD_MAX`], or fewer when fewer were ready at the last read.
@@ -221,8 +204,6 @@ impl Default for Rates {
             started: crate::monotonic_now(),
             current: vec![0; 4 * ROW],
             previous: vec![0; 4 * ROW],
-            hot: Hot::new(),
-            last_hot: Hot::new(),
             busy: BTreeMap::new(),
             limit: SPREAD_MAX,
         }
@@ -252,10 +233,8 @@ impl Rates {
             return;
         }
         self.previous = std::mem::replace(&mut self.current, vec![0; 4 * ROW]);
-        self.last_hot = std::mem::take(&mut self.hot);
         if elapsed >= 2 * SECOND {
             self.previous.fill(0);
-            self.last_hot.clear();
         }
         self.started = now;
     }
@@ -274,10 +253,6 @@ impl Spread {
             "Extra caches hot keys were spread over, added up every second; its rate is the extra copies in use",
             spread.extra.clone(),
         );
-        let top = Top(spread.state.clone());
-        admin.register_labelled(Vec::new(), |registry| {
-            registry.register_collector(Box::new(top));
-        });
         spread
     }
 
@@ -306,8 +281,9 @@ impl Spread {
         readers
     }
 
-    /// A read of `key` (`hash_of("kv", namespace, key)`) returned a value: the only thing that heats a key.
-    pub fn found(&self, namespace: &str, key: &[u8], hash: u64) {
+    /// A read of the key hashed to `hash` (`hash_of("kv", namespace, key)`) returned a value: the only thing that heats
+    /// a key.
+    pub fn found(&self, hash: u64) {
         let mut state = self.state.lock().unwrap();
         state.roll();
         let slots = Rates::slots(hash);
@@ -315,25 +291,12 @@ impl Spread {
             state.current[slot] = state.current[slot].saturating_add(1);
         }
         let rate = Rates::estimate(&state.current, &slots);
-        if rate < HOT_READS_PER_SECOND {
-            return;
-        }
         // The read that earns the key another cache this second.
         if rate.is_multiple_of(HOT_READS_PER_SECOND)
             && ((rate / HOT_READS_PER_SECOND) as usize) < state.limit
         {
             self.extra.inc();
         }
-        let id = (namespace.to_owned(), key.to_vec());
-        if state.hot.len() >= TOP && !state.hot.contains_key(&id) {
-            let coolest = state.hot.iter().min_by_key(|(_, reads)| **reads);
-            let Some((coolest, _)) = coolest.filter(|(_, reads)| **reads < rate) else {
-                return;
-            };
-            let coolest = coolest.clone();
-            state.hot.remove(&coolest);
-        }
-        state.hot.insert(id, rate);
     }
 
     /// A call to `address` is in flight until the returned guard drops.
@@ -349,31 +312,6 @@ impl Spread {
             spread: self,
             address: address.to_owned(),
         }
-    }
-}
-
-/// The hottest keys of the last full second, read at scrape time so they vanish once reads stop.
-#[derive(Debug)]
-struct Top(Arc<Mutex<Rates>>);
-
-impl Collector for Top {
-    fn encode(&self, mut encoder: DescriptorEncoder) -> std::fmt::Result {
-        let mut state = self.0.lock().unwrap();
-        state.roll();
-        let mut metric = encoder.encode_descriptor(
-            "kv_top_hot_key_reads_per_second",
-            "This caller's hottest customer-KV keys last second; the only per-key series",
-            None,
-            MetricType::Gauge,
-        )?;
-        for ((namespace, key), reads) in &state.last_hot {
-            let labels = HotKey {
-                namespace: namespace.clone(),
-                key: String::from_utf8_lossy(key).into_owned(),
-            };
-            ConstGauge::new(f64::from(*reads)).encode(metric.encode_family(&labels)?)?;
-        }
-        Ok(())
     }
 }
 

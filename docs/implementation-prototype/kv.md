@@ -846,6 +846,10 @@ key that is hot only across many callers is not spread (user decision 2026-12-12
 value, not a measurement. The benchmark (`tests/sim/tests/kv_hot_keys.rs`) assumes a cache that serves about 143 reads
 per second; real caches are still to be measured.
 
+The sketch takes 512 KiB per process (four rows of 16,384 counters for this second and the last; user decision
+2026-12-17). It only overestimates, by about the caller's reads per second divided by 16,384, so cold keys start to look
+hot at about 800,000 reads per second at one caller.
+
 Reads that find nothing earn no heat. Caches do not hold absences, so a missing, deleted or expired key stays on its
 preferred cache, or returns there within two seconds, and that one cache coalesces its actor fetches.
 
@@ -864,11 +868,10 @@ accepted (user decision 2026-12-12). After a hot key is deleted, such reads can 
 serves a value longer than one window after its actor fetch. Spreading spreads reads; it adds no write capacity to the
 namespace's one writer.
 
-Metrics: `kv_spread_reads{cache=preferred|promoted}`, `kv_spread_extra_copy_seconds` (caches beyond each hot key's
-preferred one, added up every second over all keys, so its rate is the extra copies in use) and the top-N
-`kv_top_hot_key_reads_per_second{namespace,key}`, the only per-key series, capped at 20 keys and computed at scrape
-time for the last full second. Per-cache hit distribution is `kv_value_cache_lookups` per node, actor load is
-`read_limit_running` and `read_coalesced` for source `kv_holder`, and latency is `kv_read_seconds`.
+Metrics: `kv_spread_reads{cache=preferred|promoted}` and `kv_spread_extra_copy_seconds` (caches beyond each hot key's
+preferred one, added up every second over all keys, so its rate is the extra copies in use). No series names a
+namespace or key, and nothing lists the hot keys yet. Per-cache hit distribution is `kv_value_cache_lookups` per node,
+actor load is `read_limit_running` and `read_coalesced` for source `kv_holder`, and latency is `kv_read_seconds`.
 
 The L1 recent-update window (`l1_recent_window_seconds`) is for pushed datasets and belongs in `quicksilver/storage`.
 Nothing evicts pushed data yet (Quicksilver is `full_replica`), so the window takes effect when pushed-data eviction
