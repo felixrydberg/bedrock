@@ -57,8 +57,11 @@ Reuse the shared L2 range placement (`kv.md` §9–10, `feature-drafts.md` §4 d
 - L2 owners keep path rows and ref keys on disk and never evict them.
 - Maintain two verified replicas per retained artifact while it is in use. Artifacts no owner of their range used (served
   or newly retained) within a configurable idle window are evicted from L2 and fetched from S3 again on the next miss; a
-  holder asks the other holders before it evicts, so both agree. Under storage pressure the least popular go first: those
-  with the fewest reads on this node, older reads counting less (#94 / B-46).
+  holder asks the other holders before it evicts, so both agree. One that cannot answer, or that restarted within the
+  window and lost its record, keeps the artifact where it is held and brings it back nowhere: an idle artifact stays out
+  until a use. A restarted holder asks before it fetches what it misses, and fetches it at once when another cannot
+  answer, as it may have lost its cache (`docs/spec/cdn_idle.tla`). Under storage pressure the least popular go
+  first: those with the fewest reads on this node, older reads counting less (#94 / B-46).
   Released artifacts, and those of ranges a node no longer owns, are evicted by each holder from its own copy (#92 / B-44).
 - Health reaches the relays' range assignment, so unhealthy nodes get no new ranges.
 - Track local artifact availability independently of range ownership.
@@ -69,7 +72,9 @@ Reuse the shared L2 range placement (`kv.md` §9–10, `feature-drafts.md` §4 d
   and its next read comes from S3 (#91 / B-43, [membership.md](../spec/membership.md)).
 - An optional L1 (`l1_mb`, off by default) keeps artifact bytes by sha256 in memory, least recently used evicted first,
   apart from L2: retrieval reads it first and fills it, nothing else sees it, and its evictions never touch L2
-  (#94 / B-46). Artifacts over the 8 MiB transfer budget (#96 / B-49) are read in chunks and never enter it. Path rows are cached by the Gateway (B-51), not here.
+  (#94 / B-46). Artifacts over the 8 MiB transfer budget (#96 / B-49) are read in chunks and never enter it. It knows no ref
+  keys, so it may serve a released artifact by hash, even one collected from S3, until it evicts it or the node restarts;
+  it never refills L2 or S3 from its copy. Path rows are cached by the Gateway (B-51), not here.
 
 ### Declarative Retention
 
@@ -90,10 +95,15 @@ Reuse KV's replication and sequencing system (§8).
   upload makes a version, of the artifact and of its chunk manifest. When an artifact's last ref key leaves, the first
   ready owner of its range records the version of each current then, and after the grace deletes those versions alone,
   while its copy is proven fresh and names no ref key. The two objects are collected independently, so one left without
-  the other still goes.
-  Uploads nothing retained are swept after a much longer orphan grace. The collector keeps the artifacts it saw retained
+  the other still goes. A publish may outlast the grace: artifacts whose ref keys took more than 10 minutes to commit
+  are uploaded again once they have, before the path rows, so the grace must be longer than that. A sweep records uploads nothing
+  retained as released after a much longer orphan grace, and they then wait out the grace too. The collector keeps the artifacts it saw retained
   and its pending releases in a local store, so a restart, or a release while it was down, still collects within the
   grace of its restart.
+- The artifact bucket must have versioning enabled and a lifecycle rule that expires noncurrent versions, for example after
+  a day. Every publish writes a new version of every file, so without the rule a file that many deployments share keeps
+  one copy per publish while it is retained, and after its release goes one version per grace. Bedrock checks neither.
+  While versioning is suspended S3 gives uploads no version of their own, and the collector leaves those alone.
 - Avoid globally tracking individual artifact locations.
 
 ### Deployment Integration

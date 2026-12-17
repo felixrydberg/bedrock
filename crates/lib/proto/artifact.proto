@@ -67,8 +67,10 @@ message ManifestReply { bytes manifest = 1; }
 // 32-byte SHA-256s.
 message Hashes { repeated bytes hashes = 1; }
 message ReadyReply { bool ready = 1; }
-// Milliseconds since each artifact was last used; absent from `known` when the node has no record of it.
+// Milliseconds since each artifact was last used, the largest value when the node found it idle; absent from `known` when
+// it has no record of it, which says little when the node has only been up for `uptime_millis`.
 message Ages {
   repeated uint64 millis = 1;
   repeated bool known = 2;
+  uint64 uptime_millis = 3;
 }

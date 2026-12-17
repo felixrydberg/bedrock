@@ -56,7 +56,7 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming};
 
 use crate::artifact_storage::{self, Artifacts, Body, CacheStorage, Hash, collect};
-use crate::retention::{Placement, Usage};
+use crate::retention::{Placement, Usage, Used};
 
 pub use bedrock_lib::cdn::{DEADLINE, pb};
 use pb::artifact_transfer_client::ArtifactTransferClient;
@@ -66,6 +66,8 @@ pub use pb::retrieval_server::RetrievalServer;
 
 /// Bounds each peer call and each chunk read. A peer's first answer may wait on its own S3 fetch.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+/// The most artifacts one `Used` request names: about a quarter of tonic's 4 MiB message limit.
+const USED_BATCH: usize = 1 << 15;
 /// Message size of a whole artifact's stream; well under gRPC's 4 MiB message limit, as [`CHUNK`] is.
 const MESSAGE: usize = 256 << 10;
 /// Chunks of one ranged S3 read: [`BUDGET`] bytes.
@@ -265,11 +267,15 @@ impl Transfer {
     }
 
     /// How long ago `peer` last used each of `hashes` (#92 / B-44), `None` where it has no record.
-    pub async fn used_of(
-        &self,
-        peer: &Member,
-        hashes: &[Hash],
-    ) -> Result<Vec<Option<Duration>>, Status> {
+    pub async fn used_of(&self, peer: &Member, hashes: &[Hash]) -> Result<Vec<Used>, Status> {
+        let mut used = Vec::new();
+        for batch in hashes.chunks(USED_BATCH) {
+            used.extend(self.used_batch(peer, batch).await?);
+        }
+        Ok(used)
+    }
+
+    async fn used_batch(&self, peer: &Member, hashes: &[Hash]) -> Result<Vec<Used>, Status> {
         let channel = self
             .peers
             .pinned(&peer.address, Class::Control, Identity::from_member(peer))
@@ -293,7 +299,12 @@ impl Transfer {
             .millis
             .iter()
             .zip(&reply.known)
-            .map(|(&millis, &known)| known.then_some(Duration::from_millis(millis)))
+            .map(|(&millis, &known)| match known {
+                true => Used::Ago(Duration::from_millis(millis)),
+                false => Used::Unrecorded {
+                    uptime: Duration::from_millis(reply.uptime_millis),
+                },
+            })
             .collect())
     }
 
@@ -821,7 +832,7 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
             .iter()
             .map(|hash| {
                 <[u8; 32]>::try_from(&hash[..])
-                    .map(|hash| self.usage.age(&Hash(hash)))
+                    .map(|hash| self.usage.reported(&Hash(hash)))
                     .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))
             })
             .collect::<Result<_, _>>()?;
@@ -831,6 +842,7 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
                 .map(|age| age.map_or(0, |age| age.as_millis() as u64))
                 .collect(),
             known: ages.iter().map(Option::is_some).collect(),
+            uptime_millis: self.usage.uptime().as_millis() as u64,
         }))
     }
 

@@ -28,8 +28,10 @@ foyer = "0.22.6"
 test-support = []
 
 [dev-dependencies]
+bedrock-lib = { workspace = true, features = ["test-support"] }
 figment = { workspace = true, features = ["test"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 
 [target.'cfg(not(madsim))'.dev-dependencies]

@@ -765,6 +765,16 @@ async fn lookup_misses_only_when_the_cache_answers() {
     ));
 }
 
+async fn listed(origin: &dyn Origin) -> Vec<Object> {
+    let mut objects = Vec::new();
+    let mut listing = origin.list();
+    while let Some(listed) = listing.next().await {
+        objects.push(listed.unwrap().0);
+    }
+    objects.sort();
+    objects
+}
+
 /// #92 / B-44: the simulated bucket keeps each upload as a version of the artifact and of its manifest, and deleting one
 /// leaves a newer one current; a bucket without versions names none, so nothing is collected from it.
 #[tokio::test]
@@ -789,18 +799,16 @@ async fn origins_keep_each_upload_and_delete_one_version_alone() {
     let [artifact, manifest] = Object::of(hash);
     memory.delete_version(&artifact, "2").await.unwrap();
     assert_eq!(Origin::get(&memory, &hash).await.unwrap(), None);
-    assert_eq!(memory.list().await.unwrap(), [manifest]);
+    assert_eq!(listed(&memory).await, [manifest]);
     memory.delete_version(&manifest, "2").await.unwrap();
-    assert_eq!(memory.list().await.unwrap(), []);
+    assert_eq!(listed(&memory).await, []);
 
     let s3 = S3::new(Arc::new(InMemory::new()), None);
     for _ in 0..2 {
         s3.put(&hash, bytes.clone()).await.unwrap();
     }
-    let mut listed = s3.list().await.unwrap();
-    listed.sort();
-    assert_eq!(listed, [artifact, manifest]);
-    for object in listed {
+    assert_eq!(listed(&s3).await, [artifact, manifest]);
+    for object in [artifact, manifest] {
         assert_eq!(s3.head(&object).await.unwrap().unwrap().id, None);
         assert!(matches!(
             s3.delete_version(&object, "1").await,

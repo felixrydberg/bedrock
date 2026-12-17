@@ -613,3 +613,191 @@ async fn a_pressure_eviction_holds_until_the_next_use() {
     let third = prewarm.desired().await.unwrap();
     assert!(third.contains_key(&evicted), "a read makes it in use again");
 }
+
+/// A cache in which an artifact is read while it is listed the second time, which is when pressure picks what to evict.
+struct ReadWhileListed {
+    memory: crate::artifact_storage::Memory,
+    listed: std::sync::atomic::AtomicUsize,
+    read: std::sync::OnceLock<(Arc<Transfer>, Hash)>,
+}
+
+#[async_trait::async_trait]
+impl crate::artifact_storage::CacheStorage for ReadWhileListed {
+    async fn put(&self, hash: &Hash, body: crate::artifact_storage::Body) -> StorageResult<()> {
+        crate::artifact_storage::CacheStorage::put(&self.memory, hash, body).await
+    }
+    async fn get(&self, hash: &Hash) -> StorageResult<Option<crate::artifact_storage::Body>> {
+        crate::artifact_storage::CacheStorage::get(&self.memory, hash).await
+    }
+    async fn size(&self, hash: &Hash) -> StorageResult<Option<u64>> {
+        self.memory.size(hash).await
+    }
+    async fn delete(&self, hash: &Hash) -> StorageResult<()> {
+        self.memory.delete(hash).await
+    }
+    fn inventory(&self) -> StorageResult<Vec<(Hash, u64)>> {
+        let listed = self
+            .listed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if listed == 1 {
+            let (transfer, hash) = self.read.get().unwrap();
+            transfer.usage.used(hash);
+        }
+        self.memory.inventory()
+    }
+    fn usage(&self) -> StorageResult<u64> {
+        self.memory.usage()
+    }
+}
+
+/// #92 / B-44: a read while pressure picks what to evict counts as after the eviction: it brings the artifact back.
+#[tokio::test]
+async fn a_read_during_a_pressure_eviction_brings_the_artifact_back() {
+    use crate::artifact_transfer::Metrics;
+    use bedrock_lib::admin::Admin;
+    use bedrock_lib::health::{protection, storage::StorageHealth};
+    use bedrock_lib::placement::Owner;
+    use bedrock_lib::transport::Peers;
+
+    let admin = Admin::new();
+    let engine = Arc::new(MemoryEngine::new("cdn"));
+    let cache = Arc::new(ReadWhileListed {
+        memory: Default::default(),
+        listed: Default::default(),
+        read: Default::default(),
+    });
+    let artifacts = Arc::new(Artifacts::new(
+        Arc::new(crate::artifact_storage::Memory::default()),
+        cache.clone(),
+        StorageHealth::new(&admin),
+    ));
+    let transfer = Arc::new(Transfer::new(
+        artifacts.clone(),
+        Arc::new(Peers::new(&admin)),
+        &protection::Metrics::new(&admin),
+        &Metrics::new(&admin),
+    ));
+    let bytes = bytes::Bytes::from(vec![0; 100]);
+    let hash = Hash::of(&bytes);
+    cache.memory.0.lock().unwrap().insert(hash, bytes);
+    let key = ref_key(&hash, "d1").unwrap();
+    apply(&engine, "deployments", &key, Some(b"".as_slice()));
+    cache.read.set((transfer.clone(), hash)).ok().unwrap();
+    let mut prewarm = Prewarm::new(
+        engine,
+        Box::new(|| {
+            let owner = Owner {
+                node: "a".into(),
+                state: State::Ready,
+            };
+            Ok((BTreeMap::new(), Directory::from([(0, vec![owner])])))
+        }),
+        "a".into(),
+        "cell/warm".into(),
+        artifacts,
+        transfer,
+        Gauge::default(),
+        Absent::default(),
+        Absent::default(),
+        Duration::from_secs(3600),
+        50,
+        Box::new(|| ()),
+    );
+    assert!(prewarm.desired().await.unwrap().is_empty(), "evicted");
+    prewarm.capacity = 0;
+    let second = prewarm.desired().await.unwrap();
+    assert!(second.contains_key(&hash), "the read was lost");
+}
+
+/// #92 / B-44: a holder that cannot answer keeps what is held from going idle, and does not bring back what is.
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_holder_neither_evicts_nor_brings_back() {
+    use crate::artifact_storage::Memory;
+    use crate::artifact_transfer::Metrics;
+    use bedrock_lib::admin::Admin;
+    use bedrock_lib::health::{protection, storage::StorageHealth};
+    use bedrock_lib::placement::Owner;
+    use bedrock_lib::transport::Peers;
+
+    let window = Duration::from_secs(3600);
+    let admin = Admin::new();
+    let engine = Arc::new(MemoryEngine::new("cdn"));
+    let cache = Arc::new(Memory::default());
+    let artifacts = Arc::new(Artifacts::new(
+        Arc::new(Memory::default()),
+        cache.clone(),
+        StorageHealth::new(&admin),
+    ));
+    let transfer = Arc::new(Transfer::new(
+        artifacts.clone(),
+        Arc::new(Peers::new(&admin)),
+        &protection::Metrics::new(&admin),
+        &Metrics::new(&admin),
+    ));
+    let held = bytes::Bytes::from_static(b"held");
+    let [out, held] = [Hash::of(b"out"), {
+        let hash = Hash::of(&held);
+        cache.0.lock().unwrap().insert(hash, held);
+        hash
+    }];
+    for hash in [out, held] {
+        let key = ref_key(&hash, "d1").unwrap();
+        apply(&engine, "deployments", &key, Some(b"".as_slice()));
+    }
+    let prewarm = Prewarm::new(
+        engine,
+        Box::new(|| {
+            let owner = |node: &str| Owner {
+                node: node.into(),
+                state: State::Ready,
+            };
+            let down = Member {
+                node_id: "b".into(),
+                address: "127.0.0.1:1".into(),
+                ..Default::default()
+            };
+            Ok((
+                BTreeMap::from([("b".into(), down)]),
+                Directory::from([(0, vec![owner("a"), owner("b")])]),
+            ))
+        }),
+        "a".into(),
+        "cell/warm".into(),
+        artifacts,
+        transfer.clone(),
+        Gauge::default(),
+        Absent::default(),
+        Absent::default(),
+        window,
+        0,
+        Box::new(|| ()),
+    );
+    tokio::time::advance(window).await;
+    transfer.usage.idled(&out);
+    let now = bedrock_lib::monotonic_now();
+    prewarm.state.lock().unwrap().out.insert(out, now);
+    for _ in 0..3 {
+        let desired: Vec<Hash> = prewarm.desired().await.unwrap().into_keys().collect();
+        assert_eq!(desired, [held]);
+        tokio::time::advance(ASK_EVERY).await;
+    }
+    transfer.usage.used(&out);
+    assert!(prewarm.desired().await.unwrap().contains_key(&out));
+}
+
+/// #92 / B-44: after a restart the ref keys already here are no uses, and the node says that it cannot know.
+#[tokio::test(start_paused = true)]
+async fn a_restarted_holder_is_unsure_for_a_window() {
+    let window = Duration::from_secs(3600);
+    let usage = Usage::default();
+    let (read, unknown, idle) = (Hash::of(b"read"), Hash::of(b"unknown"), Hash::of(b"idle"));
+    usage.used(&read);
+    usage.idled(&idle);
+    assert!(usage.unsure(&unknown, window));
+    assert!(!usage.unsure(&read, window) && !usage.unsure(&idle, window));
+    assert_eq!(usage.reported(&unknown), None);
+    assert!(usage.reported(&idle).unwrap() > window);
+    tokio::time::advance(window).await;
+    assert!(!usage.unsure(&unknown, window));
+    assert_eq!(usage.reported(&read), Some(window));
+}

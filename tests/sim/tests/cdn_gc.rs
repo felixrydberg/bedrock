@@ -9,6 +9,8 @@
 //! - an orphan nothing ever retained leaves S3 only after the orphan grace, as does the manifest of a publish that died
 //!   before its artifact;
 //! - an idle retained artifact leaves both holders after the idle window and is served from S3 on the next request;
+//! - an artifact that went idle stays out of every cache through a rolling restart of the holders;
+//! - a publish that outlasts the grace, whose first upload is collected meanwhile, still ends with its artifact in S3;
 //! - with a relay down, a release and a new retention still converge;
 //! - a release while every collector is down is still collected within the grace of their restart, not the orphan
 //!   grace;
@@ -25,15 +27,15 @@ use bedrock_cdn::artifact_storage::{Artifacts, Hash, Memory, Object, Origin};
 use bedrock_cdn::artifact_transfer::Transfer;
 use bedrock_cdn::gc::{self, GcConfig};
 use bedrock_lib::admin::Admin;
-use bedrock_lib::cdn::ref_key;
+use bedrock_lib::cdn::{File, Publisher, RETAIN_WITHIN, WriteApi, ref_key};
 use bedrock_lib::client::Client;
 use bedrock_lib::health::protection;
 use bedrock_lib::health::storage::StorageHealth;
 use bedrock_lib::relays::fresh::BOUND;
 use bedrock_lib::sim::{Hooks, install};
-use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::namespace::NamespaceFactory;
 use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
+use bedrock_lib::storage::{StorageEngine, StorageResult};
 use bedrock_lib::transport::Peers;
 use bedrock_sim::harness;
 use hyper::body::Bytes;
@@ -54,6 +56,21 @@ const IDLE: Duration = Duration::from_secs(60);
 /// How long after a release its version must be gone: the grace, the freshness bound and a few passes.
 const RECLAIMED: Duration =
     Duration::from_secs(GRACE.as_secs() + BOUND.as_secs() + 4 * gc::PASS.as_secs());
+
+/// The shared bucket, whose every upload answers only after two graces: long enough for the collector to take it.
+struct Slow(Arc<Memory>);
+
+#[async_trait::async_trait]
+impl Origin for Slow {
+    async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()> {
+        Origin::put(&*self.0, hash, bytes).await?;
+        sleep(RECLAIMED * 2 + Duration::from_secs(10)).await;
+        Ok(())
+    }
+    async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>> {
+        Origin::get(&*self.0, hash).await
+    }
+}
 
 fn artifact(name: &str) -> Bytes {
     format!("artifact {name}").repeat(1000).into()
@@ -259,21 +276,35 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
         trace: Vec::new(),
     };
     let s3 = check.s3.clone();
-    let [released, shared, raced, pending, orphan, idle, outage, late] = [
-        "released", "shared", "raced", "pending", "orphan", "idle", "outage", "late",
+    let [
+        released,
+        shared,
+        raced,
+        pending,
+        orphan,
+        idle,
+        outage,
+        late,
+        cold,
+        slow,
+    ] = [
+        "released", "shared", "raced", "pending", "orphan", "idle", "outage", "late", "cold",
+        "slow",
     ]
     .map(|name| (name, Hash::of(&artifact(name))));
     // Publishes upload first (B-33). `pending` and `orphan` are uploaded and not retained yet.
-    for (name, sha256) in [released, shared, raced, pending, orphan, idle, outage] {
+    for (name, sha256) in [
+        released, shared, raced, pending, orphan, idle, outage, cold, slow,
+    ] {
         s3.put(&sha256, artifact(name)).await.unwrap();
     }
     // And a publish died after its manifest.
     let stranded = Hash::of(&artifact("stranded"));
     s3.put_manifest(&stranded);
-    for (_, sha256) in [released, shared, raced, idle, outage] {
+    for (_, sha256) in [released, shared, raced, idle, outage, cold, slow] {
         reference(&sha256, "d1", true).await;
     }
-    for (name, sha256) in [released, shared, raced, idle, outage] {
+    for (name, sha256) in [released, shared, raced, idle, outage, cold, slow] {
         check
             .held_by(&sha256, 2, &format!("{name} held by both owners"))
             .await;
@@ -359,6 +390,55 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
     check.held_by(&pending.1, 2, "pending retained").await;
     check.mark("pending kept");
 
+    // Nothing ever read `cold`, so it is idle. A holder that restarts has lost what it knew of its uses: neither it nor its
+    // peers fetch the artifact again.
+    check.held_by(&cold.1, 0, "cold evicted").await;
+    for node in &holders {
+        Handle::current().kill(*node);
+        sleep(Duration::from_secs(2)).await;
+        Handle::current().restart(*node);
+        // Longer than holders wait between asks, a quarter of the window.
+        let until = bedrock_lib::monotonic_now() + IDLE / 3;
+        while bedrock_lib::monotonic_now() < until {
+            assert_eq!(check.holders(&cold.1).await, 0, "cold was fetched again");
+            sleep(Duration::from_millis(500)).await;
+        }
+    }
+    check.mark("cold stayed out through a rolling restart");
+
+    // A publish uploads, then its artifact is released and collected before the publish writes its ref key.
+    const { assert!(RECLAIMED.as_secs() > RETAIN_WITHIN.as_secs()) };
+    let publisher = Publisher {
+        origin: Arc::new(Slow(s3.clone())),
+        bulks: Arc::new(WriteApi {
+            addresses: vec![format!("{API}:7002")],
+            token: TOKEN.into(),
+            tls: None,
+        }),
+        bulk_max_bytes: 1 << 20,
+    };
+    let files = [File {
+        path: None,
+        content_type: "text/plain".into(),
+        bytes: artifact("slow"),
+    }];
+    let (published, ()) = tokio::join!(publisher.publish("deployments", "d5", &files), async {
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(s3.versions(&slow.1), [2; 2]);
+        reference(&slow.1, "d1", false).await;
+        let at = bedrock_lib::monotonic_now();
+        check
+            .versions_become(&slow.1, 0, at + RECLAIMED * 2, "slow publish outlasted")
+            .await;
+    });
+    published.unwrap();
+    assert_eq!(
+        s3.versions(&slow.1),
+        [1; 2],
+        "a slow publish lost its upload"
+    );
+    check.mark("slow publish kept its artifact");
+
     // A relay goes down; a release and a new retention still converge, before and after it returns.
     Handle::current().kill(relays[0]);
     reference(&outage.1, "d1", false).await;
@@ -441,7 +521,7 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
     check.mark("orphans swept");
 
     // Nothing still retained left S3.
-    for (name, sha256) in [shared, raced, pending, idle, late] {
+    for (name, sha256) in [shared, raced, pending, idle, late, cold, slow] {
         assert!(
             s3.versions(&sha256).iter().all(|versions| *versions >= 1),
             "{name} is retained and gone from S3"

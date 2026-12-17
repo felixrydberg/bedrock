@@ -241,7 +241,7 @@ Fetch(n, h) == /\ Bytes /\ conn[n] /\ follow[n][h] /\ copy[n][h] /\ ~bytes[n][h]
                /\ UNCHANGED <<pub, sick, bad, conn, quorum, starts, own, gen, rev, told, chan, follow, copy, view, rep, sent,
                               known, held, cuts, flips>>
 \* With Bytes, a holder evicts artifacts no owner has used within the idle window: bytes is unchanged, so only the bug
-\* that evicts one in use is a step.
+\* that evicts one in use is a step. How the holders agree that it is idle is cdn_idle.tla.
 Evict(n, h) == /\ Bytes /\ Bug = "evict-in-use" /\ bytes[n][h]
                /\ bytes' = [bytes EXCEPT ![n][h] = FALSE]
                /\ UNCHANGED <<pub, sick, bad, conn, quorum, starts, own, gen, rev, told, chan, follow, copy, view, rep, sent,

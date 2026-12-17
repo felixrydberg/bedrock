@@ -1,6 +1,10 @@
 //! The optional per-node L1 (#94 / B-46, `cdn.md` Core Principle 4): verified artifact bytes in memory, least recently
 //! used evicted first, never replicated and lost on restart. It is a separate [`CacheStorage`] from the node's L2 cache
 //! and only retrieval reads it, so its evictions never touch L2 and its copies never count as replicas.
+//!
+//! It knows no ref keys: an artifact released (#92 / B-44), even one collected from S3, may be served by hash until it is
+//! evicted here. Nothing is refilled from this copy, and garbage collection looks only at ref keys, so it keeps nothing
+//! alive elsewhere.
 
 use std::sync::Mutex;
 

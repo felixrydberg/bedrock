@@ -818,8 +818,8 @@ async fn a_cold_range_reads_only_the_chunks_it_covers() {
     }
 }
 
-/// #94 with #96: a range of an artifact L1 holds is cut from that copy once L2 evicted its own, asking neither holders nor
-/// S3; an artifact over the budget never enters L1, even one with room for it.
+/// #94 with #92 and #96: once L2 evicted an artifact, as after its release, L1 still serves it and its ranges, asking
+/// neither holders nor S3, which may no longer have it, and refills neither; an artifact over the budget never enters L1, even one with room for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn l1_serves_ranges_and_never_holds_large_artifacts() {
     let small = artifact((CHUNK + 5) as usize);
@@ -836,6 +836,8 @@ async fn l1_serves_ranges_and_never_holds_large_artifacts() {
     assert_eq!(got, small.slice(CHUNK as usize - 10..CHUNK as usize + 2));
     let past = retrieve(&retrieval, &hash, CHUNK + 5, 1).await.unwrap_err();
     assert_eq!(past.code(), Code::OutOfRange);
+    assert_eq!(retrieve(&retrieval, &hash, 0, 0).await.unwrap(), small);
+    assert!(reader.cache.size(&hash).await.unwrap().is_none());
     assert_eq!(origin.wholes.load(Ordering::SeqCst), 1, "the first read");
     assert_eq!(origin.ranged.load(Ordering::SeqCst), 0);
 

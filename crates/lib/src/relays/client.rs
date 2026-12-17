@@ -160,6 +160,27 @@ struct Progress {
 pub struct Proven(Arc<Mutex<Progress>>);
 
 impl Proven {
+    /// A proof, as of now, that the writer's head of the namespace is `head`, for a range stream that covers every point
+    /// and has applied `applied`, `validated` or not. For tests outside this crate.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with(dataset: &str, namespace: &str, head: u64, applied: u64, validated: bool) -> Self {
+        let proven = Proven::default();
+        {
+            let mut state = proven.0.lock().unwrap();
+            let scope = (dataset.to_owned(), namespace.to_owned(), Some((0, 0)));
+            state.scopes.insert(scope, (applied, None, validated));
+            state
+                .fresh
+                .prove((dataset.to_owned(), namespace.to_owned()));
+            let now = crate::monotonic_now();
+            for mut answer in state.fresh.asks(now) {
+                answer.head = head;
+                state.fresh.answer(&answer, now);
+            }
+        }
+        proven
+    }
+
     /// Whether the session has applied the writer's head of a proven namespace as of less than
     /// [`super::fresh::BOUND`] ago: false without such a proof, so callers that need freshness fail closed.
     pub fn fresh(&self, dataset: &str, namespace: &str) -> bool {

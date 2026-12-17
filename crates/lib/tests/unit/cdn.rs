@@ -102,6 +102,8 @@ impl Faults {
 struct Store {
     objects: Mutex<BTreeMap<Hash, Bytes>>,
     puts: AtomicUsize,
+    /// How long each put takes.
+    delay: Mutex<std::time::Duration>,
 }
 
 struct TestOrigin(Arc<Store>, Arc<Faults>);
@@ -113,6 +115,8 @@ impl Origin for TestOrigin {
             return Err(down());
         }
         self.0.puts.fetch_add(1, Ordering::SeqCst);
+        let delay = *self.0.delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         self.0.objects.lock().unwrap().insert(*hash, bytes);
         Ok(())
     }
@@ -409,12 +413,21 @@ fn a_manifest_checks_chunks_and_spans_cut_at_the_end() {
     assert_eq!(span(10, 1, 10).unwrap_err().code(), Code::OutOfRange);
 }
 
-/// #92 / B-44: the S3 adapter deletes the version it is given, of the object it is given: an artifact or its manifest.
-#[cfg(not(madsim))] // the S3 adapter stays outside simulation
-#[tokio::test]
-async fn s3_deletes_one_version_of_an_artifact_or_its_manifest() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+/// #92 / B-44: garbage collection may have deleted an upload that took longer than [`RETAIN_WITHIN`] to retain, so it is
+/// uploaded again, once its ref key protects it; the others are not.
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn a_slow_publish_uploads_what_it_retained_late_again() {
+    let world = World::new().await;
+    *world.store.delay.lock().unwrap() = RETAIN_WITHIN / 4;
+    world.publisher().publish(NS, "d1", &site()).await.unwrap();
+    // Ten artifacts, one upload after another: when the ref keys commit, the last three are under four uploads old.
+    assert_eq!(world.store.puts.load(Ordering::SeqCst), 10 + 7);
+}
 
+/// An S3 client of a bucket that a test answers for itself.
+#[cfg(not(madsim))] // the S3 adapter stays outside simulation
+async fn stub() -> (tokio::net::TcpListener, S3) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let store = crate::s3::amazon_s3(&crate::s3::S3Config {
         endpoint: format!("http://{}", listener.local_addr().unwrap()),
@@ -426,30 +439,59 @@ async fn s3_deletes_one_version_of_an_artifact_or_its_manifest() {
         attempt_timeout_ms: 1000,
     })
     .unwrap();
-    let s3 = S3::new(store.clone(), Some(store));
+    (listener, S3::new(store.clone(), Some(store)))
+}
+
+/// Answers one request with `reply` and returns its head.
+#[cfg(not(madsim))]
+async fn answer(listener: &tokio::net::TcpListener, reply: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        request.push(stream.read_u8().await.unwrap());
+    }
+    let reply = format!("HTTP/1.1 {reply}\r\nConnection: close\r\n\r\n");
+    stream.write_all(reply.as_bytes()).await.unwrap();
+    String::from_utf8(request).unwrap()
+}
+
+/// #92 / B-44: the S3 adapter deletes the version it is given, of the object it is given: an artifact or its manifest.
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn s3_deletes_one_version_of_an_artifact_or_its_manifest() {
+    let (listener, s3) = stub().await;
     let hash = Hash::of(b"artifact");
     for (object, path) in Object::of(hash).into_iter().zip([
         format!("/bucket/artifacts/{hash}"),
         format!("/bucket/artifacts/{hash}.chunks"),
     ]) {
-        // A bucket that answers one request and returns it.
-        let bucket = async {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                request.push(stream.read_u8().await.unwrap());
-            }
-            stream
-                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-                .await
-                .unwrap();
-            String::from_utf8(request).unwrap()
-        };
-        let (deleted, request) = tokio::join!(s3.delete_version(&object, "v1"), bucket);
+        let (deleted, request) = tokio::join!(
+            s3.delete_version(&object, "v1"),
+            answer(&listener, "204 No Content")
+        );
         deleted.unwrap();
         let target = request.strip_prefix("DELETE ").unwrap();
         let (requested, query) = target.split(' ').next().unwrap().split_once('?').unwrap();
         assert_eq!(requested, path);
         assert!(query.split('&').any(|part| part == "versionId=v1"));
+    }
+}
+
+/// #92 / B-44: while versioning is suspended S3 names every upload's version `null` and replaces it with the next, so it
+/// is no version a collector may delete.
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn an_upload_made_while_versioning_is_suspended_has_no_version() {
+    let (listener, s3) = stub().await;
+    let object = Object::Artifact(Hash::of(b"artifact"));
+    for (id, want) in [("v1", Some("v1")), ("null", None)] {
+        let reply = format!(
+            "200 OK\r\nContent-Length: 8\r\nETag: \"tag\"\r\n\
+             Last-Modified: Mon, 02 Nov 2026 10:00:00 GMT\r\nx-amz-version-id: {id}"
+        );
+        let (version, _) = tokio::join!(s3.head(&object), answer(&listener, &reply));
+        assert_eq!(version.unwrap().unwrap().id.as_deref(), want);
     }
 }
