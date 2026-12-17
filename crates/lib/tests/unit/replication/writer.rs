@@ -1023,6 +1023,13 @@ async fn an_old_writer_that_reopens_finds_what_its_replacement_acknowledged() {
     assert_eq!(old.commit(set("a", "x", "1", None)).await, Ok(1));
     let leader = old.current().unwrap();
     let ns = leader.namespaces.lock().unwrap()[&("kv".to_owned(), "a".to_owned())].clone();
+    // The commit's cleanup would reopen the store in the background and displace `new` before it commits.
+    while {
+        let flow = ns.flow.lock().unwrap();
+        flow.requested == 0 || flow.running
+    } {
+        tokio::task::yield_now().await;
+    }
     let handle = ns.source(&old, &leader).await.unwrap();
     ns.discard(&old, &handle, &failed()).await;
 
