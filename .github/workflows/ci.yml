@@ -38,7 +38,7 @@ jobs:
           ENTRYPOINT ["/weed"]
           EOF
           docker build -q -t bedrock-seaweedfs:4.01 /tmp/seaweedfs/ctx
-          docker run -d --name bedrock-s3 -p 127.0.0.1:8333:8333 -e TMPDIR=/data -v /tmp/seaweedfs/data:/data bedrock-seaweedfs:4.01 server -s3 -dir=/data -volume.max=16
+          docker run -d --name bedrock-s3 -p 127.0.0.1:8333:8333 --tmpfs /tmp:rw,mode=1777,size=64m -v /tmp/seaweedfs/data:/data bedrock-seaweedfs:4.01 server -s3 -dir=/data -volume.max=16
           wait "$apt_pid"
       - name: Prepare S3 contract test bucket
         run: |
