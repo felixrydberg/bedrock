@@ -75,6 +75,10 @@ impl Store {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|k, _| outside(k));
+        self.alarms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(outside);
         Ok(())
     }
 
@@ -250,12 +254,6 @@ impl Store {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&actor.prefix);
-        if end(&new).seq > new.committed || (!new.released && new.alarm_ms.is_some()) {
-            self.alarms
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(actor.prefix.clone());
-        }
         self.unflushed.fetch_add(logged, Ordering::Relaxed);
         // The copy's commit point can reach the kept log's `DELETE`.
         if deletes(&new) {
@@ -375,12 +373,6 @@ impl Store {
                     {
                         alarm_repairs.put(key, Vec::new());
                     }
-                }
-                if claim.repaired {
-                    self.alarms
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(key[..at].to_vec());
                 }
                 self.mark(&key[..at], &claim);
             } else if name.starts_with(b"data/") {

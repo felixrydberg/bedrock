@@ -7,6 +7,7 @@ rust-version.workspace = true
 [dependencies]
 async-trait.workspace = true
 bedrock-lib.workspace = true
+futures-util.workspace = true
 prometheus-client.workspace = true
 prost.workspace = true
 serde.workspace = true
@@ -20,7 +21,6 @@ tracing.workspace = true
 foyer = "0.22.6"
 object_store.workspace = true
 slatedb = { workspace = true, features = ["foyer"] }
-tokio-stream = "0.1"
 
 [dev-dependencies]
 bedrock-lib = { workspace = true, features = ["test-support"] }

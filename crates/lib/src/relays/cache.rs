@@ -306,11 +306,9 @@ impl Hub {
             }
         }
         let committed_at = event.committed_at;
-        let bytes = self.encoded(event).bytes.len();
+        let _ = self.encoded(event);
         let now = self.0.clock.lock().unwrap().map(|clock| clock());
-        self.0
-            .stats
-            .received(&key, sequence, committed_at, bytes, now);
+        self.0.stats.received(&key.0, committed_at, now);
         self.observe_head(&key, sequence);
     }
 
