@@ -113,6 +113,9 @@ pub trait LocalControlSource: Send + Sync {
     fn head(&self, namespace: &str) -> Result<u64, Status>;
     fn read(&self, namespace: &str, from: u64, limit: usize) -> Result<Vec<Event>, Status>;
     fn view(&self, namespace: &str) -> Result<crate::replication::materialized::View, Status>;
+    /// Whether this relay applied its whole log, committed or not. A view read after this holds every write that
+    /// committed with this relay's acknowledgement before the call.
+    fn current(&self) -> bool;
 }
 
 #[derive(Clone)]

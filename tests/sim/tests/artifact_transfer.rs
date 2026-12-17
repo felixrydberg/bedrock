@@ -212,6 +212,12 @@ impl bedrock_cdn::artifact_transfer::pb::artifact_transfer_server::ArtifactTrans
     ) -> Result<Response<bedrock_cdn::artifact_transfer::pb::Hashes>, Status> {
         Err(Status::unimplemented("held"))
     }
+    async fn used(
+        &self,
+        _: Request<bedrock_cdn::artifact_transfer::pb::Hashes>,
+    ) -> Result<Response<bedrock_cdn::artifact_transfer::pb::Ages>, Status> {
+        Err(Status::unimplemented("used"))
+    }
 
     async fn manifest(
         &self,

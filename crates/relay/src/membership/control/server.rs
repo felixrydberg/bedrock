@@ -61,6 +61,10 @@ impl bedrock_lib::relays::LocalControlSource for Control {
     fn view(&self, namespace: &str) -> Result<View, Status> {
         Control::view(self, namespace)
     }
+
+    fn current(&self) -> bool {
+        self.store.0.read().unwrap().current()
+    }
 }
 
 pub(super) struct Leadership {

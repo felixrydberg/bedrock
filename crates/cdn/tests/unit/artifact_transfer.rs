@@ -143,6 +143,10 @@ impl ArtifactTransfer for Counting {
         Err(Status::unimplemented("held"))
     }
 
+    async fn used(&self, _: Request<pb::Hashes>) -> Result<Response<pb::Ages>, Status> {
+        Err(Status::unimplemented("used"))
+    }
+
     async fn manifest(
         &self,
         _: Request<pb::ManifestRequest>,
@@ -303,6 +307,10 @@ impl ArtifactTransfer for Truncating {
 
     async fn held(&self, _: Request<pb::Hashes>) -> Result<Response<pb::Hashes>, Status> {
         Err(Status::unimplemented("held"))
+    }
+
+    async fn used(&self, _: Request<pb::Hashes>) -> Result<Response<pb::Ages>, Status> {
+        Err(Status::unimplemented("used"))
     }
 
     async fn manifest(
@@ -680,6 +688,10 @@ impl ArtifactTransfer for Flipping {
         Err(Status::unimplemented("held"))
     }
 
+    async fn used(&self, _: Request<pb::Hashes>) -> Result<Response<pb::Ages>, Status> {
+        Err(Status::unimplemented("used"))
+    }
+
     async fn manifest(
         &self,
         _: Request<pb::ManifestRequest>,
@@ -832,7 +844,11 @@ async fn a_large_artifact_is_filled_in_chunks_and_served_by_its_holder() {
     assert_eq!(origin.ranged.load(Ordering::SeqCst), 0);
 
     // A peer asking for it whole is told to ask for ranges, which opens no breaker.
-    let whole = holder.transfer.held(&peer(&addr), &hash).await.unwrap_err();
+    let whole = holder
+        .transfer
+        .held(&peer(&addr), &hash, false)
+        .await
+        .unwrap_err();
     assert_eq!(whole.code(), Code::FailedPrecondition);
 }
 
@@ -999,6 +1015,10 @@ impl ArtifactTransfer for Forging {
 
     async fn held(&self, _: Request<pb::Hashes>) -> Result<Response<pb::Hashes>, Status> {
         Err(Status::unimplemented("held"))
+    }
+
+    async fn used(&self, _: Request<pb::Hashes>) -> Result<Response<pb::Ages>, Status> {
+        Err(Status::unimplemented("used"))
     }
 
     async fn manifest(

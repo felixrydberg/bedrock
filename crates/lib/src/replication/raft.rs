@@ -186,6 +186,18 @@ pub struct Saved<M> {
 }
 
 impl<M: Machine> Saved<M> {
+    fn last_index(&self) -> u64 {
+        self.entries
+            .last()
+            .map_or(self.disk.truncated().0, |entry| entry.index)
+    }
+
+    /// Whether the whole log is applied, the part not known to be committed included. False before the first entry.
+    pub fn current(&self) -> bool {
+        let applied = self.disk.position().0;
+        applied > 0 && applied == self.last_index()
+    }
+
     pub fn persist(&mut self, engine: &dyn StorageEngine) -> Result<(), String> {
         self.disk
             .persist(&self.hard, &self.entries, &self.snapshot, engine)
@@ -221,8 +233,7 @@ impl<M: Machine> Saved<M> {
         if !self.entries.is_sorted_by(|a, b| a.term <= b.term) {
             return Err("Raft log terms regressed".into());
         }
-        let last = self.entries.last().map_or(truncated, |entry| entry.index);
-        if self.hard.commit > last {
+        if self.hard.commit > self.last_index() {
             return Err("Raft commit exceeds durable log".into());
         }
         Ok(())
@@ -318,8 +329,7 @@ impl<M: Machine> Storage for Store<M> {
         Ok(self.0.read().unwrap().disk.truncated().0 + 1)
     }
     fn last_index(&self) -> raft::Result<u64> {
-        let s = self.0.read().unwrap();
-        Ok(s.entries.last().map_or(s.disk.truncated().0, |e| e.index))
+        Ok(self.0.read().unwrap().last_index())
     }
     fn snapshot(&self, requested: u64, _: u64) -> raft::Result<Snapshot> {
         let s = self.0.read().unwrap();

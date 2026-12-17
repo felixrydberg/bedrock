@@ -12,6 +12,9 @@ service ArtifactTransfer {
   rpc Fetch(FetchRequest) returns (stream Chunk);
   // Which of `hashes` the node holds verified (listed and matching its SHA-256): an owner's share of a readiness check (#93 / B-45).
   rpc Held(Hashes) returns (Hashes);
+  // How long ago the node last used each of `hashes`, in the same order (#92 / B-44): served to a caller, or newly
+  // retained while the node held its range. A holder asks its range's other owners before it evicts an idle artifact.
+  rpc Used(Hashes) returns (Ages);
   // The artifact's chunk manifest (#96 / B-49) as the node knows it, from its memo or cache and never from S3 or peers:
   // `NOT_FOUND` when it has none. Asked of holders when S3 cannot be read.
   rpc Manifest(ManifestRequest) returns (ManifestReply);
@@ -43,6 +46,9 @@ message FetchRequest {
   bool held_only = 2;
   uint64 offset = 3;
   uint64 length = 4;
+  // A caller's read, which keeps the artifact in use on the serving holder (#92 / B-44); repairs and prewarming leave it
+  // unset.
+  bool read = 5;
 }
 message RetrieveRequest {
   bytes hash = 1;
@@ -61,3 +67,10 @@ message ManifestReply { bytes manifest = 1; }
 // 32-byte SHA-256s.
 message Hashes { repeated bytes hashes = 1; }
 message ReadyReply { bool ready = 1; }
+// Milliseconds since each artifact was last used, the largest value when the node found it idle; absent from `known` when
+// it has no record of it, which says little when the node has only been up for `uptime_millis`.
+message Ages {
+  repeated uint64 millis = 1;
+  repeated bool known = 2;
+  uint64 uptime_millis = 3;
+}
