@@ -2,9 +2,10 @@
 //! and are retried, on every voter in turn, until one answers. Each seed isolates the leader while it holds writes the
 //! store has not published, so the isolated leader can neither commit nor publish; the majority elects a new leader
 //! that takes writes within the election timeout plus its rebuild, keeps every acknowledged write, and answers every
-//! retry with its original revision. The old leader then rejoins as a follower, the new leader is killed and restarted,
-//! and the namespace still holds exactly one revision per write, gap-free. Runs in quorum and durable mode. Replay one
-//! seed with `BEDROCK_RAFT_WRITER_SEED=42` and the documented simulation flags.
+//! retry with its original revision. A write still sent to the old leader after the failover, cut off or rejoined, is
+//! refused with a 503 and never applied (#107 / B-66). Once it rejoined as a follower, the new leader is killed and
+//! restarted, and the namespace still holds exactly one revision per write, gap-free. Runs in quorum and durable mode.
+//! Replay one seed with `BEDROCK_RAFT_WRITER_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
 
 use std::collections::BTreeMap;
@@ -78,6 +79,16 @@ async fn put(addresses: &[String], key: &str, value: &str) -> Result<u64, String
         return Err(format!("{status}: {body}"));
     }
     body.trim().parse().map_err(|_| body)
+}
+
+/// Asserts that the only voter in `address` answers a write with a 503 rather than holding it until the caller gives up:
+/// it knows it does not lead.
+async fn refused(address: &[String], what: &str) {
+    let answer = put(address, "stale", "never").await;
+    assert!(
+        answer.as_ref().is_err_and(|e| e.starts_with("503")),
+        "{what} did not refuse a write: {answer:?}"
+    );
 }
 
 /// Retries until committed, as a caller does with its idempotency key.
@@ -192,15 +203,19 @@ async fn scenario(ack: Ack) -> Vec<String> {
             acked.insert(format!("w{}", WRITES / 2), revision);
             let second = wait_for_leader(Some(first)).await;
             trace.push(format!("leader {second}"));
+            // A caller that still addresses the old leader after the failover is refused, never served (#107 / B-66).
+            refused(&isolated, "the isolated old leader").await;
             for i in WRITES / 2 + 1..WRITES {
                 let key = format!("w{i}");
                 acked.insert(key.clone(), commit(&others, &key, "v").await);
             }
-            // The old leader rejoins as a follower; then the new leader dies and restarts.
+            // The old leader rejoins as a follower, which refuses writes too; then the new leader dies and restarts.
             for peer in &peers {
                 NetSim::current().unclog_link(old, *peer);
                 NetSim::current().unclog_link(*peer, old);
             }
+            sleep(Duration::from_secs(1)).await;
+            refused(&isolated, "the rejoined old leader").await;
             Handle::current().kill(nodes[second].id());
             let third = wait_for_leader(Some(second)).await;
             trace.push(format!("leader {third}"));

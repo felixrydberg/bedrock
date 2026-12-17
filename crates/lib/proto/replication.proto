@@ -203,7 +203,10 @@ message RelayFrame {
 message RoutesRequest { string service = 1; }
 // `cell` names the answering relay's cell, so a caller fetching another cell's table can refuse a reply from a relay
 // reprovisioned for another cell (#89 / B-57, `docs/spec/cells.tla` TablesOfTarget).
-message RoutesReply { uint64 revision = 1; repeated StateEntry entries = 2; string cell = 3; }
+// `current` says the relay had applied every entry of its control log when it answered. A relay that only logged a
+// committed write answers without it, so a starting volume node counts only current answers (`docs/spec/cell.tla`
+// CurrentStart, #107 / B-66). A relay that does not send it never counts.
+message RoutesReply { uint64 revision = 1; repeated StateEntry entries = 2; string cell = 3; bool current = 4; }
 // The relay's live child relay sessions (#89 / B-57): what upper-tier Gateways walk to find the cells below them.
 message CellsRequest {}
 message Child { uint32 tier = 1; string cell = 2; string address = 3; string node_id = 4; }

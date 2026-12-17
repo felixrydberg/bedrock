@@ -411,7 +411,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     let d = Deploys {
         run,
         sides,
-        origin: Arc::new(S3(bedrock_lib::s3::object_store(&s3).unwrap())),
+        origin: Arc::new(S3::new(bedrock_lib::s3::object_store(&s3).unwrap(), None)),
         api: Arc::new(WriteApi {
             addresses: vec![cluster.write_address()],
             token: TOKEN.into(),

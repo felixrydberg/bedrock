@@ -19,20 +19,32 @@
 //!
 //! Readiness (#93 / B-45): [`Readiness`] answers whether a set of artifacts has both holders in this cell, the check a
 //! publisher may wait on (`bedrock_lib::cdn::ready`, `wait_ready`) before sending traffic. Prewarming is the pass above.
+//!
+//! Eviction (#92 / B-44, `cdn.md` §3): the same pass evicts what is cached but not desired. An artifact whose last ref
+//! key was deleted, or whose range this node no longer owns, is no longer desired; each holder sees that in its own
+//! copy, so both evict without asking each other. A retained artifact is in use while some owner of its range used it
+//! within the idle window ([`Usage`]: served it to a caller, or saw a new ref key for it while holding the range).
+//! Before an idle artifact leaves, the holder asks the range's other holders when they last used it, so both agree; one
+//! that cannot answer keeps it in use. An idle artifact is not desired: its holders evict it, a new owner does not fetch
+//! it, and like one S3 proved absent it does not hold its range back (`docs/spec/handoff.tla`, Evict). Its next read
+//! comes from S3, and a read or a new ref key makes it in use again. Under storage pressure the least recently used
+//! in-use artifacts are treated as idle on this node alone, down to [`LOW_WATER`] of the cache.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use bedrock_lib::cdn::ref_prefix;
 use bedrock_lib::datasets::capabilities::{CDN, COMPUTE, GATEWAY};
-use bedrock_lib::placement::{self, Directory};
+use bedrock_lib::placement::{self, Directory, State};
 use bedrock_lib::reconciliation::Reconcile;
 use bedrock_lib::relays::client::Holdings;
 use bedrock_lib::replication::pb::{Member, Span};
 use bedrock_lib::storage::{StorageEngine, StorageError, StorageResult, l2_parts, l2_span};
 use bedrock_lib::transport::Caller;
 use prometheus_client::metrics::gauge::Gauge;
+use tokio::time::Instant;
 use tonic::{Code, Request, Response, Status};
 
 use crate::artifact_storage::{Artifacts, BUDGET, Hash};
@@ -53,7 +65,7 @@ pub fn retained(engine: &dyn StorageEngine, sha256: &Hash) -> StorageResult<bool
 }
 
 /// The artifact a well-formed `ref/{sha256}/{deployment_id}` key retains.
-fn ref_hash(key: &[u8]) -> Option<Hash> {
+pub(crate) fn ref_hash(key: &[u8]) -> Option<Hash> {
     let rest = key.strip_prefix(b"ref/")?;
     (rest.get(64) == Some(&b'/'))
         .then(|| Hash::parse(std::str::from_utf8(&rest[..64]).ok()?))
@@ -108,22 +120,111 @@ pub fn holders(
 /// after its upload, makes the evidence stale until the next try.
 pub type Absent = Arc<Mutex<BTreeMap<Hash, BTreeSet<Vec<u8>>>>>;
 
+/// When this node last used each artifact (#92 / B-44, `docs/spec/cdn_idle.tla`): served it to a caller, or saw a new ref
+/// key for it while holding its range. It is kept in memory, so a node up for less than a window cannot tell an artifact
+/// nobody used from one it used before its restart.
+pub struct Usage {
+    started: Instant,
+    /// `None`: the range's holders agreed that it is idle.
+    uses: Mutex<BTreeMap<Hash, Option<Instant>>>,
+}
+
+impl Default for Usage {
+    fn default() -> Self {
+        Usage {
+            started: bedrock_lib::monotonic_now(),
+            uses: Mutex::default(),
+        }
+    }
+}
+
+/// What a holder answers about its last use of an artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Used {
+    Ago(Duration),
+    /// It has no record, and has been up for `uptime`.
+    Unrecorded {
+        uptime: Duration,
+    },
+}
+
+impl Usage {
+    pub fn used(&self, hash: &Hash) {
+        let mut uses = self.uses.lock().unwrap();
+        // Sampled under the lock, so a use that a check of `uses` missed is dated after that check began.
+        uses.insert(*hash, Some(bedrock_lib::monotonic_now()));
+    }
+
+    /// Takes a use `age` ago, as another owner reported it, unless this node used it later.
+    fn used_ago(&self, hash: &Hash, age: Duration) {
+        let Some(at) = bedrock_lib::monotonic_now().checked_sub(age) else {
+            return self.used(hash);
+        };
+        let mut uses = self.uses.lock().unwrap();
+        let last = uses.entry(*hash).or_default();
+        *last = (*last).max(Some(at));
+    }
+
+    /// Records that the holders agreed `hash` is idle.
+    fn idled(&self, hash: &Hash) {
+        self.uses.lock().unwrap().entry(*hash).or_default();
+    }
+
+    /// Whether this node used `hash` after `at`.
+    fn since(&self, hash: &Hash, at: Instant) -> bool {
+        let uses = self.uses.lock().unwrap();
+        uses.get(hash).is_some_and(|last| *last > Some(at))
+    }
+
+    /// How long ago this node last used `hash`, or `None` when it knows of no use.
+    pub fn age(&self, hash: &Hash) -> Option<Duration> {
+        let at = (*self.uses.lock().unwrap().get(hash)?)?;
+        Some(bedrock_lib::monotonic_now().saturating_duration_since(at))
+    }
+
+    /// What it tells another holder: [`Usage::age`], or the largest age there is for an artifact found idle.
+    pub fn reported(&self, hash: &Hash) -> Option<Duration> {
+        let last = *self.uses.lock().unwrap().get(hash)?;
+        Some(match last {
+            Some(at) => bedrock_lib::monotonic_now().saturating_duration_since(at),
+            None => Duration::from_millis(u64::MAX),
+        })
+    }
+
+    pub fn uptime(&self) -> Duration {
+        bedrock_lib::monotonic_now().saturating_duration_since(self.started)
+    }
+
+    /// Whether a use within `window` may have been lost to a restart.
+    fn unsure(&self, hash: &Hash, window: Duration) -> bool {
+        self.uptime() < window && !self.uses.lock().unwrap().contains_key(hash)
+    }
+
+    /// Forgets artifacts no longer retained in this node's ranges.
+    fn keep(&self, retained: impl Fn(&Hash) -> bool) {
+        self.uses.lock().unwrap().retain(|hash, _| retained(hash));
+    }
+}
+
 /// What this node holds of the `cdn` ranges pushed to it (#91 / B-43), for its relay session's acknowledgements: a range
-/// counts once every artifact a ref key in it retains is held, or proven absent from S3. The session counts only ranges
-/// whose streams are validated (`Session::join_holding`). Nothing is stored: each report is read afresh.
+/// counts once every artifact a ref key in it retains is held, proven absent from S3, or idle (#92 / B-44). The session
+/// counts only ranges whose streams are validated (`Session::join_holding`). Nothing is stored: each report is read
+/// afresh.
 pub struct Holding {
     pub engine: Arc<dyn StorageEngine>,
     pub artifacts: Arc<Artifacts>,
     pub absent: Absent,
+    /// Retained artifacts [`Prewarm`] found idle on its last pass, with the ref keys retaining them then: shared with it.
+    pub idle: Absent,
 }
 
 impl Holding {
-    /// Whether every artifact retained in `[start, end)` is held, or absent with the ref keys it has now; `false` when
-    /// either is unreadable.
+    /// Whether every artifact retained in `[start, end)` is held, or absent or idle with the ref keys it has now;
+    /// `false` when either is unreadable.
     fn holds(
         &self,
         held: &BTreeSet<Hash>,
-        absent: &BTreeMap<Hash, BTreeSet<Vec<u8>>>,
+        excused: &[BTreeMap<Hash, BTreeSet<Vec<u8>>>; 2],
         span: &Span,
     ) -> bool {
         let Ok(entries) = self.engine.scan(&l2_span(span.start, span.end)) else {
@@ -140,9 +241,11 @@ impl Holding {
                 missing.entry(sha256).or_default().insert(physical.to_vec());
             }
         }
-        missing
-            .iter()
-            .all(|(sha256, refs)| absent.get(sha256) == Some(refs))
+        missing.iter().all(|(sha256, refs)| {
+            excused
+                .iter()
+                .any(|excused| excused.get(sha256) == Some(refs))
+        })
     }
 }
 
@@ -163,15 +266,20 @@ impl Holdings for Holding {
         let Ok(held) = self.artifacts.inventory() else {
             return Vec::new();
         };
-        let absent = self
-            .absent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let excused = [
+            self.absent
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            self.idle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        ];
         spans
             .iter()
             .enumerate()
-            .filter(|(_, span)| self.holds(&held, &absent, span))
+            .filter(|(_, span)| self.holds(&held, &excused, span))
             .map(|(i, span)| (*span, generations.get(i).copied().unwrap_or(0)))
             .collect()
     }
@@ -219,7 +327,22 @@ pub struct Sources {
 pub type Placement =
     Box<dyn Fn() -> Result<(BTreeMap<String, Member>, Directory), String> + Send + Sync>;
 
-/// Prewarming and replica repair of the artifacts this node holds, run by a [`bedrock_lib::reconciliation::Reconciler`].
+/// Cache use above which in-use artifacts are evicted, least recently used first, in percent of its capacity.
+pub const HIGH_WATER: u64 = 90;
+/// Cache use such an eviction stops at, in percent.
+pub const LOW_WATER: u64 = 80;
+/// How often, at most, a holder asks the other holders when they last used its idle candidates.
+const ASK_EVERY: Duration = Duration::from_secs(60);
+
+/// What a pass does about one artifact.
+#[derive(Debug, Clone)]
+pub enum Action {
+    Fetch(Sources),
+    Evict,
+}
+
+/// Prewarming, replica repair and eviction of the artifacts this node holds, run by a
+/// [`bedrock_lib::reconciliation::Reconciler`].
 pub struct Prewarm {
     /// The `cdn` engine holding this node's ranges.
     pub engine: Arc<dyn StorageEngine>,
@@ -234,8 +357,15 @@ pub struct Prewarm {
     pub replicas: Gauge,
     /// Shared with this node's [`Holding`].
     pub absent: Absent,
+    /// Shared with this node's [`Holding`]: retained artifacts not in use (#92 / B-44).
+    pub idle: Absent,
+    /// How long an artifact stays in use after its last use.
+    pub window: Duration,
+    /// The cache's capacity in bytes, for storage pressure; 0 for none.
+    pub capacity: u64,
     /// Asks the relay session to acknowledge again with a fresh [`Holding`] report (`Session::reporter`).
     pub report: Box<dyn Fn() + Send + Sync>,
+    pub state: Mutex<PrewarmState>,
     /// Desired artifact hashes from the current pass, shared with [`Reconcile::actual`] to update [`Self::replicas`]
     /// without calling `artifacts.inventory()` twice per pass.
     desired: Mutex<BTreeSet<Hash>>,
@@ -252,6 +382,9 @@ impl Prewarm {
         transfer: Arc<Transfer>,
         replicas: Gauge,
         absent: Absent,
+        idle: Absent,
+        window: Duration,
+        capacity: u64,
         report: Box<dyn Fn() + Send + Sync>,
     ) -> Self {
         Self {
@@ -263,9 +396,160 @@ impl Prewarm {
             transfer,
             replicas,
             absent,
+            idle,
+            window,
+            capacity,
             report,
+            state: Mutex::default(),
             desired: Mutex::default(),
         }
+    }
+}
+
+/// What a [`Prewarm`] remembers between passes.
+#[derive(Default)]
+pub struct PrewarmState {
+    /// The ref keys (physical) of each artifact in this node's engine on the last pass; `None` before the first, which
+    /// cannot tell new ones from those of before a restart.
+    refs: Option<BTreeMap<Hash, BTreeSet<Vec<u8>>>>,
+    /// When the other holders were last asked.
+    asked: Option<Instant>,
+    /// Artifacts every holder agreed are idle, and when: they stay out until a use after that.
+    out: BTreeMap<Hash, Instant>,
+    /// Artifacts evicted under storage pressure, and when: they stay out until a use after that.
+    pressed: BTreeMap<Hash, Instant>,
+}
+
+impl Prewarm {
+    /// The artifacts of `desired` no owner of their range used within the window (#92 / B-44,
+    /// `docs/spec/cdn_idle.tla`). Those this node has no recent use of are candidates, and go idle once every other
+    /// holder says the same; they are asked at most every [`ASK_EVERY`]. A holder that cannot answer, or restarted too
+    /// recently to know, keeps a candidate from going idle but brings none back: an idle artifact stays out until a use
+    /// here or a holder that reports one. A node that just started asks on every pass, as it may not know the others yet
+    /// ([`Prewarm::waits`]).
+    async fn idle(&self, desired: &BTreeMap<Hash, Sources>) -> BTreeSet<Hash> {
+        let usage = &self.transfer.usage;
+        let now = bedrock_lib::monotonic_now();
+        let (mut out, asked): (BTreeSet<Hash>, _) = {
+            let mut state = self.state.lock().unwrap();
+            state
+                .out
+                .retain(|hash, at| desired.contains_key(hash) && !usage.since(hash, *at));
+            (state.out.keys().copied().collect(), state.asked)
+        };
+        let wait = self.ask_every();
+        if usage.uptime() >= wait
+            && asked.is_some_and(|at| now.saturating_duration_since(at) < wait)
+        {
+            return out;
+        }
+        let Ok(held) = self.artifacts.inventory() else {
+            return out;
+        };
+        let recent = |hash: &Hash| usage.age(hash).is_some_and(|age| age < self.window);
+        let mut asks: BTreeMap<&str, (&Member, Vec<Hash>)> = BTreeMap::new();
+        let mut agreed = BTreeSet::new();
+        for (hash, sources) in desired {
+            // After a restart, what is still held stays a window; what is missing was idle if the others say so.
+            let lost = held.contains(hash) && usage.unsure(hash, self.window);
+            if sources.unresolved || recent(hash) || lost {
+                continue;
+            }
+            // Without another holder to agree, only a use this node recorded can age out: its window starts now.
+            if sources.holders.is_empty() && usage.age(hash).is_none() {
+                if !out.contains(hash) {
+                    usage.used(hash);
+                }
+                continue;
+            }
+            agreed.insert(*hash);
+            for holder in &sources.holders {
+                asks.entry(&holder.node_id)
+                    .or_insert((holder, Vec::new()))
+                    .1
+                    .push(*hash);
+            }
+        }
+        // ponytail: holders are asked one at a time; ask them concurrently if cells grow large.
+        for (node, (holder, hashes)) in asks {
+            match self.transfer.used_of(holder, &hashes).await {
+                Ok(uses) => {
+                    for (hash, used) in hashes.iter().zip(uses) {
+                        match used {
+                            Used::Ago(age) if age < self.window => {
+                                usage.used_ago(hash, age);
+                                agreed.remove(hash);
+                                out.remove(hash);
+                            }
+                            Used::Unrecorded { uptime } if uptime < self.window => {
+                                agreed.remove(hash);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(status) => {
+                    tracing::info!(node, %status, "idle check: holder unavailable");
+                    for hash in &hashes {
+                        agreed.remove(hash);
+                    }
+                }
+            }
+        }
+        // A read here while the holders were asked keeps it in use.
+        agreed.retain(|hash| !recent(hash));
+        out.retain(|hash| !usage.since(hash, now));
+        agreed.iter().for_each(|hash| usage.idled(hash));
+        out.extend(agreed);
+        let mut state = self.state.lock().unwrap();
+        state.asked = Some(now);
+        state.out = out.iter().map(|hash| (*hash, now)).collect();
+        out
+    }
+
+    fn ask_every(&self) -> Duration {
+        ASK_EVERY.min(self.window / 4)
+    }
+
+    /// Whether a missing artifact waits: this node just started, may have lost that it is idle, and membership does not
+    /// name every other holder to ask yet. One that is named and does not answer is not waited on, so a node that lost
+    /// its cache recovers at once while a peer is down.
+    fn waits(&self, sha256: &Hash, sources: &Sources) -> bool {
+        let usage = &self.transfer.usage;
+        sources.unresolved && usage.uptime() < self.ask_every() && usage.unsure(sha256, self.window)
+    }
+
+    /// Under storage pressure, the in-use artifacts held here that go too, least recently used first, until the rest
+    /// fit under [`LOW_WATER`] (#92 / B-44). Artifacts not desired leave anyway and do not count.
+    fn pressed(&self, in_use: impl Iterator<Item = Hash>) -> BTreeSet<Hash> {
+        let Ok(sizes) = self.artifacts.sizes() else {
+            return BTreeSet::new();
+        };
+        let mut held: Vec<(Option<Duration>, Hash, u64)> = in_use
+            .filter_map(|hash| Some((self.transfer.usage.age(&hash), hash, *sizes.get(&hash)?)))
+            .collect();
+        let mut total: u64 = held.iter().map(|(_, _, size)| size).sum();
+        if self.capacity == 0 || total <= self.capacity.saturating_mul(HIGH_WATER) / 100 {
+            return BTreeSet::new();
+        }
+        // Oldest use first; no record counts as oldest.
+        held.sort_by(|a, b| {
+            b.0.unwrap_or(Duration::MAX)
+                .cmp(&a.0.unwrap_or(Duration::MAX))
+        });
+        let mut pressed = BTreeSet::new();
+        for (_, hash, size) in held {
+            if total <= self.capacity.saturating_mul(LOW_WATER) / 100 {
+                break;
+            }
+            pressed.insert(hash);
+            total -= size;
+        }
+        tracing::info!(
+            evicting = pressed.len(),
+            "artifact cache over its high water mark"
+        );
+        pressed
     }
 }
 
@@ -274,45 +558,81 @@ impl Reconcile for Prewarm {
     type Key = Hash;
     type Desired = Sources;
     type Actual = ();
-    type Repair = Sources;
+    type Repair = Action;
     type Error = Error;
 
-    // ponytail: scans every key this node holds each pass, and keeps every retained artifact until B-44 (#92) adds the
-    // idle window and its read times. Track ref keys as they apply if scans grow slow.
+    // ponytail: scans every key this node holds each pass. Track ref keys as they apply if scans grow slow.
     async fn desired(&self) -> Result<BTreeMap<Hash, Sources>, Error> {
         let (members, directory) = (self.placement)().map_err(Error::Failed)?;
-        let mut desired: BTreeMap<Hash, Sources> = BTreeMap::new();
-        let mut unowned = BTreeSet::new();
+        let mut refs: BTreeMap<Hash, BTreeSet<Vec<u8>>> = BTreeMap::new();
         for entry in self.engine.scan(&l2_span(0, 0)).map_err(failed)? {
             let (physical, _) = entry.map_err(failed)?;
-            let Some(sha256) = l2_parts(&physical).and_then(|(_, key)| ref_hash(key)) else {
-                continue;
-            };
-            if !desired.contains_key(&sha256) && !unowned.contains(&sha256) {
-                match sources(&directory, &members, &self.me, &sha256) {
-                    Some(ahead) => {
-                        let (holders, unresolved) =
-                            holders(&directory, &members, &self.me, &sha256);
-                        let refs = BTreeSet::new();
-                        desired.insert(
-                            sha256,
-                            Sources {
-                                holders,
-                                unresolved,
-                                ahead,
-                                refs,
-                            },
-                        );
-                    }
-                    None => {
-                        unowned.insert(sha256);
-                    }
-                }
-            }
-            if let Some(sources) = desired.get_mut(&sha256) {
-                sources.refs.insert(physical.to_vec());
+            if let Some(sha256) = l2_parts(&physical).and_then(|(_, key)| ref_hash(key)) {
+                refs.entry(sha256).or_default().insert(physical.to_vec());
             }
         }
+        let usage = &self.transfer.usage;
+        let mut desired: BTreeMap<Hash, Sources> = BTreeMap::new();
+        {
+            let mut state = self.state.lock().unwrap();
+            for (sha256, refs) in &refs {
+                let Some(ahead) = sources(&directory, &members, &self.me, sha256) else {
+                    continue;
+                };
+                let (holders, unresolved) = holders(&directory, &members, &self.me, sha256);
+                let sources = Sources {
+                    holders,
+                    unresolved,
+                    ahead,
+                    refs: refs.clone(),
+                };
+                desired.insert(*sha256, sources);
+                // A ref key that arrived while this node held the range is a use (#92 / B-44): a new deployment retains
+                // the artifact, so it is prewarmed even if it was idle.
+                let new = state
+                    .refs
+                    .as_ref()
+                    .is_some_and(|old| old.get(sha256).is_none_or(|old| !refs.is_subset(old)));
+                if new
+                    && placement::owners(&directory, placement::content(&sha256.0))
+                        .iter()
+                        .any(|owner| owner.node == self.me && owner.state != State::Populating)
+                {
+                    usage.used(sha256);
+                }
+            }
+            state.refs = Some(refs);
+        }
+        usage.keep(|sha256| desired.contains_key(sha256));
+        let mut idle = self.idle(&desired).await;
+        // A pressure eviction holds until a read or a new ref key after it, or until nothing retains the artifact.
+        let earlier: BTreeSet<Hash> = {
+            let mut state = self.state.lock().unwrap();
+            state
+                .pressed
+                .retain(|sha256, at| desired.contains_key(sha256) && !usage.since(sha256, *at));
+            state.pressed.keys().copied().collect()
+        };
+        // Sampled first, so a read while the cache is listed below counts as after the eviction.
+        let now = bedrock_lib::monotonic_now();
+        let pressed = self.pressed(
+            desired
+                .keys()
+                .filter(|h| !idle.contains(h) && !earlier.contains(h))
+                .copied(),
+        );
+        self.state
+            .lock()
+            .unwrap()
+            .pressed
+            .extend(pressed.iter().map(|sha256| (*sha256, now)));
+        idle.extend(pressed);
+        idle.extend(earlier);
+        *self.idle.lock().unwrap() = idle
+            .iter()
+            .map(|sha256| (*sha256, desired[sha256].refs.clone()))
+            .collect();
+        desired.retain(|sha256, _| !idle.contains(sha256));
         // Evidence of an artifact no longer desired, or retained by other ref keys since, is dropped.
         self.absent
             .lock()
@@ -345,20 +665,36 @@ impl Reconcile for Prewarm {
         Ok(held.into_iter().map(|hash| (hash, ())).collect())
     }
 
-    /// Fetches what is missing. What is held but no longer desired is left for eviction (B-44).
+    /// Fetches what is missing, then evicts what is held but not desired: released, idle, or in a range this node does
+    /// not own, such as one it handed off or an artifact a retrieval cached here (#92 / B-44).
     fn plan(
         &self,
-        _: &Hash,
+        sha256: &Hash,
         desired: Option<&Sources>,
         actual: Option<&()>,
-    ) -> Option<(u8, Sources)> {
+    ) -> Option<(u8, Action)> {
         match (desired, actual) {
-            (Some(sources), None) => Some((0, sources.clone())),
+            (Some(sources), None) if self.waits(sha256, sources) => None,
+            (Some(sources), None) => Some((0, Action::Fetch(sources.clone()))),
+            (None, Some(())) => Some((1, Action::Evict)),
             _ => None,
         }
     }
 
-    async fn repair(&self, sha256: &Hash, sources: &Sources) -> Result<(), Error> {
+    async fn repair(&self, sha256: &Hash, action: &Action) -> Result<(), Error> {
+        match action {
+            Action::Fetch(sources) => self.fetch(sha256, sources).await,
+            Action::Evict => self.artifacts.evict(sha256).await.map_err(failed),
+        }
+    }
+
+    fn backpressure(&self, error: &Error) -> bool {
+        matches!(error, Error::Busy(_))
+    }
+}
+
+impl Prewarm {
+    async fn fetch(&self, sha256: &Hash, sources: &Sources) -> Result<(), Error> {
         // Only this attempt's own answer counts: an S3 or holder error below leaves the artifact unheld. Dropped
         // evidence is reported before any of that can fail or be cancelled.
         if self
@@ -378,7 +714,7 @@ impl Reconcile for Prewarm {
         let mut down = Vec::new();
         let holders = async {
             for holder in &sources.holders {
-                match self.transfer.held(holder, sha256).await {
+                match self.transfer.held(holder, sha256, false).await {
                     Ok(Some(bytes)) => return Ok(Some(bytes)),
                     Ok(None) => {}
                     Err(status) if status.code() == Code::ResourceExhausted => {
@@ -423,10 +759,6 @@ impl Reconcile for Prewarm {
                     .await
             }
         }
-    }
-
-    fn backpressure(&self, error: &Error) -> bool {
-        matches!(error, Error::Busy(_))
     }
 }
 

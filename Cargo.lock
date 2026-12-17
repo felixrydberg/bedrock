@@ -408,6 +408,7 @@ dependencies = [
  "protoc-bin-vendored",
  "raft",
  "rcgen",
+ "reqwest",
  "rocksdb",
  "rustls",
  "serde",

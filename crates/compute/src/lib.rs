@@ -183,9 +183,11 @@ fn sandbox_executor(
         }
         let publisher = match &config.compiled {
             Some(compiled) => Some(Arc::new(bedrock_lib::cdn::Publisher {
-                origin: Arc::new(bedrock_lib::cdn::S3(
+                // Publishing deletes nothing, so it needs no presigning signer.
+                origin: Arc::new(bedrock_lib::cdn::S3::new(
                     bedrock_lib::s3::object_store(&compiled.s3)
                         .map_err(|e| ConfigError(format!("compiled.s3: {e}")))?,
+                    None,
                 )),
                 bulks: Arc::new(bedrock_lib::cdn::WriteApi {
                     addresses: compiled.write_api.clone(),

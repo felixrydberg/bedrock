@@ -67,6 +67,7 @@ fn table(cell: &str, nodes: &[&str]) -> Arc<Table> {
         .collect();
     Arc::new(Table {
         revision: 1,
+        current: true,
         members,
         directories: BTreeMap::from([("volume".into(), BTreeMap::from([(0, owners)]))]),
     })

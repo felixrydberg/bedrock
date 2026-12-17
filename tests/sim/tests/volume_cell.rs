@@ -9,6 +9,9 @@
 //! A second scenario puts all of the cell's load on one actor: placement by load (#127 / S-19) narrows its range around
 //! it without moving its slots.
 //!
+//! A third scenario (#107 / B-66) cuts the cell's leading relay off just before its followers apply the first owners, and
+//! wipes an owner that only the two lagging relays can answer for: it must not take its empty disk for a new node's.
+//!
 //! Every acknowledged commit is read back afterwards, and a seed replays the same trace. Replay one seed with
 //! `BEDROCK_VOLUME_CELL_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
@@ -30,13 +33,15 @@ use bedrock_lib::replication::pb as rpb;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::namespace::NamespaceFactory;
-use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
+use bedrock_lib::storage::sim::{Access, Disks, Fingerprint, MemoryFactory};
 use bedrock_lib::transport::Peers;
 use bedrock_lib::volume as pb;
 use bedrock_sim::harness;
 use bedrock_volume::VolumeConfig;
 use bedrock_volume::{repair, store};
+use madsim::net::NetSim;
 use madsim::runtime::{Handle, NodeHandle};
+use madsim::task::NodeId;
 use prost::Message;
 use tokio::time::sleep;
 
@@ -294,46 +299,94 @@ fn claims(disks: &Disks, generations: &[Arc<AtomicU64>]) -> Vec<String> {
     out
 }
 
-/// A booted cell: its disks, each volume node's disk generation, the volume nodes started, and an observer node.
+/// A booted cell: its disks, its relays, each volume node's disk generation, the volume nodes started, and an observer
+/// node.
 struct Cell {
     disks: Arc<Disks>,
+    relays: Vec<NodeHandle>,
     generations: Vec<Arc<AtomicU64>>,
     nodes: Vec<NodeHandle>,
     observer: NodeHandle,
 }
 
+/// Whether the relay at `ip` has an owner of a `volume` range on disk, applied or only logged.
+fn owners_logged(disks: &Disks, ip: &str) -> bool {
+    disks
+        .get(std::path::Path::new(&format!("/data/{ip}")), "control")
+        .and_then(|engine| engine.get(b"cell-control-v1").unwrap())
+        .is_some_and(|saved| saved.windows(13).any(|key| key == b"range/volume/"))
+}
+
 /// Starts the API, relays, Quicksilvers and the first `volumes` volume nodes, and writes the topology record, which
 /// repair reads to find an actor's cells.
 async fn boot(volumes: usize) -> Cell {
+    boot_with(volumes, None).await
+}
+
+/// Runs, with the relays' nodes, once the first relay, which leads, committed the cell's first `volume` owners and before
+/// it tells any follower.
+type Committed = Box<dyn Fn(&[NodeId]) + Send + Sync>;
+
+/// [`boot`], running `committed` at its moment: the first relay's next write to its control disk after a follower logged
+/// the owners. The leader learns of the commit from that follower's acknowledgement, and saves the commit and what it
+/// applies before it sends either on.
+async fn boot_with(volumes: usize, committed: Option<Committed>) -> Cell {
     let handle = Handle::current();
+    let ids: Arc<Mutex<Vec<NodeId>>> = Arc::default();
+    let spawned = ids.clone();
     let disks = Arc::new(Disks::new(
         Arc::new(|_| None),
         None,
         false,
         Fingerprint::new(),
     ));
+    let (followers, committed) = (disks.clone(), Mutex::new(committed));
+    let watch = move |access| {
+        let mut pending = committed.lock().unwrap();
+        if access == Access::Write
+            && pending.is_some()
+            && RELAYS[1..].iter().any(|ip| owners_logged(&followers, ip))
+        {
+            pending.take().unwrap()(&spawned.lock().unwrap());
+        }
+        None
+    };
+    // Only the first relay's control disk, so `watch` sees no other write and never its own reads.
+    let leader = Disks::new(Arc::new(watch), None, false, Fingerprint::new());
+    let first = std::path::PathBuf::from(format!("/data/{}", RELAYS[0]));
     let namespaces = Arc::new(MemoryFactory::default());
     let opened = disks.clone();
     install(Hooks {
-        engine: Box::new(move |dir, name| opened.open(dir, name) as Arc<dyn StorageEngine>),
+        engine: Box::new(move |dir, name| {
+            let disks = if dir == first && name == "control" {
+                &leader
+            } else {
+                &*opened
+            };
+            disks.open(dir, name) as Arc<dyn StorageEngine>
+        }),
         namespaces: Box::new(move || namespaces.clone() as Arc<dyn NamespaceFactory>),
         rpc: Box::new(|_| Box::pin(async { Ok(None) })),
     });
     harness::spawn("api", API, || {
         bedrock_api::run(harness::api(API, TOKEN, "http://10.0.4.99:9000"))
     });
-    for ip in RELAYS {
-        harness::spawn(&format!("relay-{ip}"), ip, move || {
-            bedrock_relay::run(harness::cell_relay(
-                ip,
-                CELL,
-                &[API],
-                &RELAYS,
-                TOKEN,
-                Duration::from_secs(20),
-            ))
-        });
-    }
+    let relays: Vec<NodeHandle> = RELAYS
+        .into_iter()
+        .map(|ip| {
+            harness::spawn(&format!("relay-{ip}"), ip, move || {
+                bedrock_relay::run(harness::cell_relay(
+                    ip,
+                    CELL,
+                    &[API],
+                    &RELAYS,
+                    TOKEN,
+                    Duration::from_secs(20),
+                ))
+            })
+        })
+        .collect();
+    *ids.lock().unwrap() = relays.iter().map(NodeHandle::id).collect();
     for (i, ip) in QUICKSILVERS.into_iter().enumerate() {
         let name = format!("qs-{i}");
         let config = service(&name, ip, &format!("/data/{name}"), &["quicksilver"]);
@@ -370,6 +423,7 @@ async fn boot(volumes: usize) -> Cell {
         .unwrap();
     Cell {
         disks,
+        relays,
         generations,
         nodes,
         observer,
@@ -383,6 +437,7 @@ async fn scenario(follow: bool) -> Vec<String> {
         generations,
         mut nodes,
         observer,
+        ..
     } = boot(3).await;
     let mut trace = Vec::new();
     let observed = |want: &'static [&'static str]| {
@@ -629,6 +684,135 @@ async fn hot_actor() -> Vec<String> {
     trace
 }
 
+/// The slot store of a volume node's disk, as it stands.
+fn disk(disks: &Disks, dir: &str) -> Option<store::Store> {
+    let store = store::Store::new(disks.get(std::path::Path::new(dir), "volume")?);
+    store.recover().unwrap();
+    Some(store)
+}
+
+/// #107 / B-66: the routes a starting volume node reads are discovery, and a majority of relays can answer with views
+/// that all lag the last commit: the followers have it logged at most, not applied. The leader is cut
+/// off from both followers just before they learn that the cell's first owners committed, pushes them to the volume
+/// nodes, and dies. `v1`, which by then holds its range, loses its disk and can ask only the two followers. Taking its
+/// empty store for a new node's would let it vote blank, without the promises and commits it acknowledged.
+async fn stale_start() -> Vec<String> {
+    let committed = |ids: &[NodeId]| {
+        for follower in &ids[1..] {
+            NetSim::current().clog_link(ids[0], *follower);
+        }
+        // Neither follower can replace the leader, so they go on lagging.
+        NetSim::current().clog_link(ids[1], ids[2]);
+        NetSim::current().clog_link(ids[2], ids[1]);
+    };
+    let Cell {
+        disks,
+        relays,
+        generations,
+        observer,
+        ..
+    } = boot_with(0, Some(Box::new(committed))).await;
+    // Slots read the topology before they take a claim, and Quicksilver's own placement needs the relay leader: both
+    // must be settled before the volume nodes join, since the cut follows at once.
+    observer
+        .spawn(async {
+            let key = actors::topology_key("eu");
+            until("the topology read", Duration::from_secs(60), || async {
+                let found = client()
+                    .get("quicksilver", actors::DATASET, actors::NAMESPACE, &key, 1)
+                    .await;
+                found.is_ok_and(|found| found.value.is_some())
+            })
+            .await;
+        })
+        .await
+        .unwrap();
+    let nodes: Vec<NodeHandle> = VOLUMES[..3]
+        .iter()
+        .zip(&generations)
+        .map(|((name, ip), disk)| volume(name, ip, disk.clone()))
+        .collect();
+    let mut trace = Vec::new();
+    let handle = Handle::current();
+    let holding = |dir: &str| disk(&disks, dir).is_some_and(|s| !s.held().list().is_empty());
+    harness::until_ok(
+        "every first owner holding its range",
+        Duration::from_secs(60),
+        Duration::from_millis(50),
+        || {
+            VOLUMES[..3]
+                .iter()
+                .all(|(name, _)| holding(&format!("/data/{name}-0")))
+        },
+    )
+    .await;
+    let holder = Arc::new(Holder::default());
+    holder.writing.store(true, Ordering::SeqCst);
+    let computer = handle
+        .create_node()
+        .name("compute-1")
+        .ip(HOLDERS[0].parse().unwrap())
+        .build();
+    let writing = computer.spawn(hold(holder.clone(), false));
+    harness::until_ok(
+        "commits under the first owners",
+        Duration::from_secs(60),
+        Duration::from_millis(50),
+        || holder.count() >= STEP,
+    )
+    .await;
+    holder.writing.store(false, Ordering::SeqCst);
+    writing.await.unwrap();
+    let acked = holder.acked.lock().unwrap().clone();
+    trace.push(format!("acked {}", acked.len()));
+
+    handle.kill(relays[0].id());
+    handle.kill(nodes[0].id());
+    generations[0].fetch_add(1, Ordering::SeqCst);
+    sleep(Duration::from_millis(100)).await;
+    handle.restart(nodes[0].id());
+    // Both followers answer throughout, so only their lag can hold the node back.
+    for _ in 0..20 {
+        sleep(Duration::from_secs(1)).await;
+        let fresh = disk(&disks, "/data/v1-1").and_then(|s| s.fresh());
+        assert_ne!(
+            fresh,
+            Some(true),
+            "v1 took its lost disk for a new node's from relays that lag the commit of its range"
+        );
+    }
+    trace.push("v1 waited for a current view".to_owned());
+
+    for a in &relays {
+        for b in &relays {
+            NetSim::current().unclog_link(a.id(), b.id());
+        }
+    }
+    handle.restart(relays[0].id());
+    harness::until_ok(
+        "v1 holding its range again",
+        repair::HOLD + Duration::from_secs(120),
+        Duration::from_millis(500),
+        || holding("/data/v1-1"),
+    )
+    .await;
+    assert_eq!(
+        disk(&disks, "/data/v1-1").and_then(|s| s.fresh()),
+        Some(false)
+    );
+    let key = store::claim_key(&store::Actor::new(&actor()).unwrap());
+    assert!(
+        disks
+            .get(std::path::Path::new("/data/v1-1"), "volume")
+            .and_then(|engine| engine.get(&key).unwrap())
+            .is_some(),
+        "v1 holds its range without the actor's claim"
+    );
+    let read = read_back(acked).await;
+    trace.push(format!("v1 repaired, read {read}"));
+    trace
+}
+
 fn run(seed: u64, follow: bool) -> Vec<String> {
     run_with(seed, move || scenario(follow))
 }
@@ -687,5 +871,18 @@ fn a_hot_actor_range_narrows_around_it_without_moving_it_and_replays_per_seed() 
             "seed {seed} changed its trace"
         );
         println!("volume cell (hot actor) seed {seed}: {first:?}");
+    }
+}
+
+#[test]
+fn a_wiped_owner_never_starts_fresh_from_relays_that_lag_its_assignment() {
+    for seed in seeds() {
+        let first = run_with(seed, stale_start);
+        assert_eq!(
+            first,
+            run_with(seed, stale_start),
+            "seed {seed} changed its trace"
+        );
+        println!("volume cell (stale start) seed {seed}: {first:?}");
     }
 }
