@@ -82,7 +82,7 @@ Appoint(n, q, c, t) ==
         level == {a.r : a \in {x \in ans : x.log = own.log}}
     IN /\ t = root.term + 1 \/ Bug = "no-cas"
        /\ q \subseteq {a.r : a \in {x \in answers : x.t = t}} /\ n \in q /\ n \in c
-       /\ Bug \in {"minority", "new-only"} \/ Sealed(q, root.set)
+       /\ Bug = "minority" \/ (Bug = "new-only" /\ c # root.set) \/ Sealed(q, root.set)
        /\ c = root.set \/ Bug = "empty" \/ Sealed(level, c)
        /\ Bug = "any" \/ \A a \in ans : AtLeast(own.log, a.log)
        /\ root' = [term |-> t, seq |-> n, set |-> c]

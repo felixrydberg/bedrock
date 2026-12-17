@@ -21,7 +21,8 @@ must also own the namespace-to-group assignment and any move between groups.
 - **Appoint.** Once a majority answered for `T`, the controller appoints one of the most up-to-date answers (last
   entry term first, then length) with a compare-and-swap on the root: it succeeds only while the root is still at
   `T - 1`. A seal majority meets every commit majority, so that log holds every committed entry. The new sequencer
-  starts from the log it reported; it checks that its own fence is still `T` and otherwise does not start.
+  starts from the log it reported; it checks that its own fence is still `T`, and otherwise does not start and reports
+  that to the root, as a refused sequencer does.
 - **Restart.** A restarted sequencer never resumes its role, even while the root still names it. It tells the root,
   which fails the group over to a new term (possibly back to the same node). Resuming could reuse a position: a replica
   may hold an entry that the sequencer sent but had not stored itself, and a second entry at that position and term
@@ -43,9 +44,10 @@ must also own the namespace-to-group assignment and any move between groups.
   sealed can still fence the current one once. The current one then confirms and reopens, which costs time, not data.
 - **Failure detection** is per node, from real traffic (B-13), not per group. A group has no timers, heartbeats or
   elections. No membership epoch is added; writer fencing stays separate from membership.
-- **Interrupted failover.** A sequencer whose append or read check is refused by a higher fence reports that to the
-  root, which starts the failover again. So a controller that dies between Seal and Appoint does not leave a healthy
-  group stopped. A group with no traffic stays sealed until its next request, which then waits for one failover.
+- **Interrupted failover.** A sequencer whose append, read check or start is refused by a higher fence reports that to
+  the root, which starts the failover again. So a controller that dies between Seal and Appoint does not leave a healthy
+  group stopped. A report names the sequencer's term, and the root ignores it unless that is still the group's current
+  term, so a deposed sequencer refused by its replacement's replicas cannot fail the replacement over. A group with no traffic stays sealed until its next request, which then waits for one failover.
 
 ### Replica-set changes
 
@@ -114,7 +116,7 @@ and `NoMovedCommit` (a later term commits after a replica-set change).
 | `unfenced-append` | a replica accepts an append below its fence (a stale sequencer) | `CommittedKept` |
 | `truncate` | a late, shorter append truncates the log | `CommittedKept` |
 | `empty` | switches to a replica set that has not caught up | `CommittedKept` |
-| `new-only` | switches without sealing a majority of the old set | `SequencerComplete`; `Agreement` with sets of one |
+| `new-only` | switches to a new set without sealing a majority of the old set (only on a switch) | `SequencerComplete`; `Agreement` with sets of one |
 | `unconfirmed` | serves a latest read without the majority term check | `FreshRead` |
 | `unfenced` | a fenced publisher handle still flushes | `NoRegression` |
 | `regress` | publishes a position below the represented one | `NoRegression` |
