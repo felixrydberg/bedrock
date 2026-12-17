@@ -196,6 +196,7 @@ fn table_of(
         });
     }
     pb::RoutesReply {
+        current: true,
         revision,
         entries,
         cell: cell.into(),

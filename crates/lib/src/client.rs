@@ -108,6 +108,8 @@ pub fn target_of<T>(request: &tonic::Request<T>) -> Result<(String, String), Sta
 /// A service's published membership namespace in this cell, as one relay returned it.
 pub struct Table {
     pub revision: u64,
+    /// The relay had applied its whole control log when it answered.
+    pub current: bool,
     pub members: BTreeMap<String, pb::Member>,
     pub directories: Directories,
 }
@@ -299,6 +301,7 @@ impl Client {
                         membership::parse(reply.entries.into_iter().map(|e| Ok((e.key, e.value))))?;
                     let table = Arc::new(Table {
                         revision: reply.revision,
+                        current: reply.current,
                         members,
                         directories,
                     });

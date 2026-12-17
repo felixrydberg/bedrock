@@ -319,6 +319,9 @@ impl LocalControlSource for EmptyCell {
     fn read(&self, _: &str, _: u64, _: usize) -> Result<Vec<Event>, Status> {
         Ok(Vec::new())
     }
+    fn current(&self) -> bool {
+        true
+    }
     fn view(&self, namespace: &str) -> Result<crate::replication::materialized::View, Status> {
         Ok(crate::replication::materialized::View {
             dataset: "membership".into(),
@@ -362,6 +365,9 @@ impl LocalControlSource for RecoveryCell {
                 ..replay_event(sequence)
             })
             .collect())
+    }
+    fn current(&self) -> bool {
+        true
     }
     fn view(&self, namespace: &str) -> Result<crate::replication::materialized::View, Status> {
         let sequence = self.head.get();
@@ -1458,6 +1464,9 @@ impl LocalControlSource for PublishedCell {
     }
     fn read(&self, _: &str, _: u64, _: usize) -> Result<Vec<Event>, Status> {
         Ok(Vec::new())
+    }
+    fn current(&self) -> bool {
+        true
     }
     fn view(&self, namespace: &str) -> Result<crate::replication::materialized::View, Status> {
         Ok(crate::replication::materialized::View {

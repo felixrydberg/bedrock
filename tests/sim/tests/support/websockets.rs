@@ -255,6 +255,7 @@ impl rp::relay_server::Relay for Control {
             });
         }
         Ok(Response::new(rp::RoutesReply {
+            current: true,
             revision: self.revision.load(Ordering::SeqCst),
             entries,
             cell: "cell".into(),

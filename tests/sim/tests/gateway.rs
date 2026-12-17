@@ -20,9 +20,9 @@
 //!
 //! #107 / B-66, in the same topology: S3 becomes unreachable while every relay stays healthy. The writer can no longer
 //! prove it owns `auth/keys`, so the Gateway fails closed within 30 seconds and admits nothing while S3 is down; a
-//! write is not acknowledged; holders keep serving what was acknowledged, never a read above it. Once S3 is back the
-//! Gateway admits the key again and the write's retry gets the one revision after the last acknowledged one. Replay one
-//! seed with `BEDROCK_GATEWAY_S3_SEED=42`.
+//! write is not acknowledged, to an open namespace or to one the writer must first open; holders keep serving what was
+//! acknowledged, never a read above it. Once S3 is back the Gateway admits the key again and each write's retry gets the
+//! one revision after the last acknowledged one. Replay one seed with `BEDROCK_GATEWAY_S3_SEED=42`.
 #![cfg(madsim)]
 
 use std::sync::Arc;
@@ -135,6 +135,10 @@ async fn put_as(scope: &str, key: &str, value: Vec<u8>, idempotency: &str) -> Op
     {
         Ok((status, body)) if (200..300).contains(&status) => {
             std::str::from_utf8(&body).ok()?.trim().parse().ok()
+        }
+        // A write refused for what it says never commits, which would pass for one an outage held back.
+        Ok((status, body)) if (400..500).contains(&status) => {
+            panic!("{scope}/{key} refused with {status}: {body:?}")
         }
         _ => None,
     }
@@ -920,11 +924,18 @@ async fn s3_scenario() -> Vec<String> {
                 None,
                 "a write was acknowledged without S3"
             );
-            until("failing closed", Duration::from_secs(35), || async {
-                (!admits(&disks, &name, gateway_ip, &key).await).then_some(())
-            })
-            .await;
-            let closed = cut.elapsed();
+            // Nothing here follows `cdn`, so the writer never opened this namespace and cannot know whether S3 already
+            // holds it: an unreachable store is not an empty one. The write waits for S3 until its caller gives up.
+            let first = || put_as("cdn/deployments", "first", b"v".to_vec(), "first");
+            let closing = async {
+                until("failing closed", Duration::from_secs(35), || async {
+                    (!admits(&disks, &name, gateway_ip, &key).await).then_some(())
+                })
+                .await;
+                cut.elapsed()
+            };
+            let (opened, closed) = tokio::join!(first(), closing);
+            assert_eq!(opened, None, "a namespace was opened without S3");
             assert!(
                 closed <= Duration::from_secs(31),
                 "failed closed after {closed:?}"
@@ -976,6 +987,9 @@ async fn s3_scenario() -> Vec<String> {
                 "one revision for the unacknowledged write"
             );
             trace.push(format!("retry committed at {retried}"));
+            let opened = until("first write of a namespace", Duration::from_secs(60), first).await;
+            assert_eq!(opened, 1, "one revision for the namespace's first write");
+            trace.push(format!("namespace opened at {opened}"));
             trace
         })
         .await

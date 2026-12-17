@@ -127,7 +127,7 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
                 .map_err(|e| ConfigError(format!("recording the store's start: {e:?}")))?,
             None => {
                 tracing::warn!(
-                    "volume routes unavailable from a majority of relays; retrying before joining"
+                    "no current volume routes from a majority of relays; retrying before joining"
                 );
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
@@ -243,10 +243,10 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// The newest `volume` directory among the answers of a majority of the cell's `relays`, or `None` without a majority.
-/// A directory write commits on a majority of them, so one relay that lags it, or lost its state, cannot pass for a
-/// cell where this node owns nothing.
-// ponytail: newest of a majority's applied views; read from the Raft leader if a follower may apply long after commit.
+/// The newest `volume` directory among the current answers of a majority of the cell's `relays`, or `None` without a
+/// majority. A directory write commits once a majority logged it, and an answer is current only once its relay applied
+/// its whole log, so one of them holds every write committed before this asks: lagging relays cannot pass for a cell
+/// where this node owns nothing (`docs/spec/cell.tla` CurrentStart, #107 / B-66).
 async fn newest_directory(
     peers: &Arc<bedrock_lib::transport::Peers>,
     relays: &[String],
@@ -255,7 +255,9 @@ async fn newest_directory(
     let mut newest: Option<Arc<bedrock_lib::client::Table>> = None;
     for relay in relays {
         let client = bedrock_lib::client::Client::ephemeral(peers.clone(), vec![relay.clone()]);
-        if let Ok(table) = client.routes(VOLUME, None).await {
+        if let Ok(table) = client.routes(VOLUME, None).await
+            && table.current
+        {
             answers += 1;
             if newest.as_ref().is_none_or(|n| table.revision > n.revision) {
                 newest = Some(table);
