@@ -28,6 +28,7 @@ use bedrock_lib::volume as pb;
 
 use super::db::{Database, Databases, database, keys};
 use super::{Meta, meta_key, undecodable};
+use crate::store::Actor;
 
 /// Actors recorded per commit, so a large DC's record is many small commits; a rerun writes the same keys again.
 const RECORD_BATCH: usize = 10_000;
@@ -110,7 +111,9 @@ pub async fn restored(
     else {
         return Ok(Vec::new());
     };
-    let mut from = after.map_or_else(Vec::new, |a| [name(a).as_slice(), b"n"].concat());
+    let mut from = after
+        .and_then(|a| Actor::new(a).ok())
+        .map_or_else(Vec::new, |a| [a.name(), b"n"].concat());
     let mut page = Vec::new();
     let mut listed = Ok(());
     while page.len() < limit {
@@ -225,8 +228,8 @@ async fn next_meta(
         let Some((key, value)) = db.scan(from, to, 1).await?.into_iter().next() else {
             return Ok(None);
         };
-        let (actor, prefix) =
-            parse(&key).ok_or_else(|| corrupt("a range database key is not an actor key"))?;
+        let (actor, prefix) = Actor::parse_name(&key, 0)
+            .ok_or_else(|| corrupt("a range database key is not an actor key"))?;
         let actor_name = key[..prefix].to_vec();
         match &key[prefix..] {
             [b'm'] => {
@@ -238,35 +241,6 @@ async fn next_meta(
             _ => return Err(corrupt("a range database key is not an actor key")),
         }
     }
-}
-
-/// `{hash}{namespace}\0{id}\0`, as range databases key the actor.
-fn name(actor: &pb::Actor) -> Vec<u8> {
-    let hash = ActorId::hash_of(&actor.id).unwrap_or_default();
-    [
-        &hash.to_be_bytes()[..],
-        actor.namespace.as_bytes(),
-        &[0],
-        actor.id.as_bytes(),
-        &[0],
-    ]
-    .concat()
-}
-
-/// The actor a range database key belongs to and the length of its prefix. Range databases do not keep actor kinds,
-/// so the kind is 0.
-fn parse(key: &[u8]) -> Option<(pb::Actor, usize)> {
-    let mut parts = key.get(8..)?.splitn(3, |b| *b == 0);
-    let namespace = std::str::from_utf8(parts.next()?).ok()?;
-    let id = std::str::from_utf8(parts.next()?).ok()?;
-    parts.next()?;
-    let actor = pb::Actor {
-        namespace: namespace.into(),
-        id: id.into(),
-        kind: 0,
-    };
-    (name(&actor).get(..8) == key.get(..8)).then_some(())?;
-    Some((actor, 8 + namespace.len() + id.len() + 2))
 }
 
 fn context(detail: String) -> ErrorContext {

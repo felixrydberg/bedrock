@@ -10,7 +10,9 @@ use super::{Scope, Selection, Target, covers, range, span, storage};
 use crate::placement::{hash_of, in_span};
 use crate::relays::ranges::{self, Range};
 use crate::replication::{Event, pb};
-use crate::storage::{KeyRange, StorageEngine, WriteBatch, l2_key, l2_parts, l2_span, prefixed};
+use crate::storage::{
+    KeyRange, StorageEngine, WriteBatch, l2_key, l2_parts, l2_span, named, prefixed,
+};
 
 pub(super) struct BootstrapState {
     boundary: u64,
@@ -26,7 +28,6 @@ pub(super) struct Consumer {
     pub(super) revision: String,
     pub(super) pending_confirmation: String,
     pub(super) active: String,
-    active_prefix: String,
     pub(super) applied: u64,
     pub(super) recover: bool,
     pub(super) awaiting_confirmation: bool,
@@ -80,7 +81,6 @@ impl Consumer {
             return Err(Status::invalid_argument("invalid relay selection"));
         }
         let Names {
-            active_prefix,
             active,
             revision,
             pending: pending_confirmation,
@@ -93,49 +93,34 @@ impl Consumer {
         );
         let snapshot = target.engine.snapshot().map_err(storage)?;
         let revisions = snapshot
-            .revisions_in(&[prefixed(&active_prefix)])
+            .revisions_in(&[
+                named(&active),
+                named(&revision),
+                named(&pending_confirmation),
+                named(&selection.namespace),
+            ])
             .map_err(storage)?;
-        let matches = revisions.get(&active) == Some(&1);
-        let previous = revisions
-            .iter()
-            .any(|(name, value)| name.starts_with(&active_prefix) && *value == 1);
-        if revisions
-            .iter()
-            .filter(|(name, value)| name.starts_with(&active_prefix) && **value == 1)
-            .count()
-            > 1
-        {
-            return Err(Status::data_loss("multiple active relay selectors"));
-        }
         drop(snapshot);
-        let populated = !stored(&target, true)?.is_empty();
-        let snapshot = target.engine.snapshot().map_err(storage)?;
+        let matches = revisions.get(&active) == Some(&1);
         let applied = if matches {
-            snapshot
-                .revision(&revision)
-                .map_err(storage)?
+            revisions
+                .get(&revision)
+                .copied()
                 .ok_or_else(|| Status::data_loss("relay selector has no committed cursor"))?
         } else {
             0
         };
-        let awaiting_confirmation =
-            matches && snapshot.revision(&pending_confirmation).map_err(storage)? == Some(1);
+        let awaiting_confirmation = matches && revisions.get(&pending_confirmation) == Some(&1);
         let recover = awaiting_confirmation
             || (!matches
-                && (previous
-                    || populated
-                    || snapshot
-                        .revision(&selection.namespace)
-                        .map_err(storage)?
-                        .is_some()));
-        drop(snapshot);
+                && (revisions.contains_key(&selection.namespace)
+                    || !stored(&target, true)?.is_empty()));
         let consumer = Self {
             target,
             marker,
             revision,
             pending_confirmation,
             active,
-            active_prefix,
             applied,
             recover,
             awaiting_confirmation,
@@ -377,31 +362,23 @@ impl Consumer {
             self.recover || boundary >= self.applied,
             "applied revision moved backwards"
         );
-        // Only the names this commit retires, and the markers of ranges starting inside its own that it may overtake:
-        // not every name the engine holds, which grow with range history (#66 / B-61).
-        let mut names = vec![prefixed(&self.active_prefix)];
+        // Only check markers of ranges starting inside this range that this commit may overtake;
+        // whole-namespace consumers need no snapshot on commit (#66 / B-61).
         if let Some((start, end)) = self.target.span {
             let markers = format!("relay:range:{}:", self.target.selection.dataset);
             let to = match end {
                 0 => prefixed(&markers).1,
                 end => format!("{markers}{end:016x}"),
             };
-            names.push((format!("{markers}{start:016x}"), to));
+            let revisions = self
+                .target
+                .engine
+                .snapshot()
+                .map_err(storage)?
+                .revisions_in(&[(format!("{markers}{start:016x}"), to)])
+                .map_err(storage)?;
+            self.overtake(&revisions, &mut batch);
         }
-        let revisions = self
-            .target
-            .engine
-            .snapshot()
-            .map_err(storage)?
-            .revisions_in(&names)
-            .map_err(storage)?;
-        for name in revisions
-            .keys()
-            .filter(|name| name.starts_with(&self.active_prefix))
-        {
-            batch.delete_revision(name);
-        }
-        self.overtake(&revisions, &mut batch);
         if let Some(marker) = &self.marker {
             batch.set_revision(marker, 1);
         }

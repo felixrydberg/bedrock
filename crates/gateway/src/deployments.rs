@@ -32,6 +32,7 @@ use bedrock_lib::datasets::capabilities::COMPUTE;
 use bedrock_lib::deploy::{self, ASSETS, Deployment, Missing};
 use bedrock_lib::transport::{Class, Peers};
 use bedrock_lib::volume as pb;
+use futures_util::{StreamExt, stream};
 use lru::LruCache;
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
@@ -280,12 +281,9 @@ impl Deployments {
         }
         let cached = lock(&self.artifacts).get(&row.sha256);
         let body = match cached {
-            Some(body) => body,
-            None => match cdn::get_artifact(&self.client, &row.sha256).await? {
-                Some(body) => {
-                    lock(&self.artifacts).insert(row.sha256, body.clone());
-                    body
-                }
+            Some(body) => Body::from(body),
+            None => match self.read(row).await? {
+                Some(body) => body,
                 None => {
                     tracing::error!(sha256 = %row.sha256, "a path row names an artifact S3 does not hold");
                     return Ok((
@@ -295,13 +293,48 @@ impl Deployments {
                 }
             },
         };
-        let mut response = headers(StatusCode::OK, Body::from(body));
+        let mut response = headers(StatusCode::OK, body);
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(row.size));
         if let Ok(content_type) = HeaderValue::from_str(&row.content_type) {
             response
                 .headers_mut()
                 .insert(header::CONTENT_TYPE, content_type);
         }
         Ok(("asset", response))
+    }
+
+    /// `row`'s artifact from the CDN. One over [`cdn::BUDGET`] is never held whole or cached here: it is streamed in
+    /// ranges of that size, the first read before the answer starts.
+    async fn read(&self, row: &PathRow) -> Result<Option<Body>, Status> {
+        let (sha256, size) = (row.sha256, row.size);
+        if size <= cdn::BUDGET {
+            let body = cdn::get_artifact(&self.client, &sha256).await?;
+            return Ok(body.map(|body| {
+                lock(&self.artifacts).insert(sha256, body.clone());
+                Body::from(body)
+            }));
+        }
+        let Some(first) = piece(&self.client, &sha256, 0, size).await? else {
+            return Ok(None);
+        };
+        let client = self.client.clone();
+        let rest = stream::try_unfold(first.len() as u64, move |at| {
+            let client = client.clone();
+            async move {
+                if at == size {
+                    return Ok(None);
+                }
+                let piece = piece(&client, &sha256, at, size)
+                    .await?
+                    .ok_or_else(|| Status::not_found(format!("artifact {sha256} is gone")))?;
+                let next = at + piece.len() as u64;
+                Ok::<_, Status>(Some((piece, next)))
+            }
+        });
+        let first = stream::once(async move { Ok(first) });
+        Ok(Some(Body::from_stream(first.chain(rest))))
     }
 
     /// Runs deployment `id` of `worker` on a compute host of this cell.
@@ -452,6 +485,23 @@ fn plain(status: StatusCode, body: &'static str) -> Response {
 
 fn not_found() -> Answer {
     ("not_found", plain(StatusCode::NOT_FOUND, "not found"))
+}
+
+/// Up to [`cdn::BUDGET`] bytes from `at` of an artifact of `size` bytes; a short answer is an error.
+async fn piece(
+    client: &Client,
+    sha256: &Hash,
+    at: u64,
+    size: u64,
+) -> Result<Option<Bytes>, Status> {
+    let end = (at + cdn::BUDGET).min(size);
+    let piece = cdn::get_artifact_range(client, sha256, at..end).await?;
+    if piece.as_ref().is_some_and(|p| p.len() as u64 != end - at) {
+        return Err(Status::data_loss(format!(
+            "artifact {sha256} is shorter than its path row's {size} bytes"
+        )));
+    }
+    Ok(piece)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

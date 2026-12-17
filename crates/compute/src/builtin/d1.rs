@@ -15,7 +15,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bedrock_lib::actors::Kind;
 use bedrock_lib::client::Client;
 use bedrock_lib::d1;
 use bedrock_lib::volume as pb;
@@ -30,7 +29,7 @@ use tokio::time::Instant;
 
 use crate::actors::storage::{self, PAGE, Storage};
 use crate::actors::volume;
-use crate::runtime::{self, ExecutionSpec, Instance};
+use crate::runtime::{self, Instance};
 
 /// The header a request's owner travels in: the tenant of a binding's deployment, or of a public request's API key.
 pub const OWNER: &str = "bedrock-owner";
@@ -53,34 +52,16 @@ const MAX_RESPONSE: usize = bedrock_lib::kv::MAX_MESSAGE_BYTES - (1 << 20);
 /// Room for a statement's `success`, `meta` and punctuation in the answer.
 const STATEMENT_BYTES: usize = 256;
 
-/// Adds D1 to an existing executor; every other execution spec keeps its original executor.
-pub struct D1Executor {
-    client: Arc<Client>,
-    fallback: Arc<dyn runtime::Executor>,
-}
-
-impl D1Executor {
-    pub fn new(client: Arc<Client>, fallback: Arc<dyn runtime::Executor>) -> Self {
-        Self { client, fallback }
-    }
-}
-
-#[async_trait]
-impl runtime::Executor for D1Executor {
-    async fn start(&self, spec: ExecutionSpec) -> Result<Box<dyn Instance>, runtime::Error> {
-        if spec.builtin() != Some(Kind::D1) {
-            return self.fallback.start(spec).await;
-        }
-        let ExecutionSpec::Actor { actor, storage } = spec else {
-            unreachable!("builtin identified an actor")
-        };
-        Ok(Box::new(D1 {
-            client: self.client.clone(),
+/// Built-in handler for `Kind::D1`, registered on [`runtime::RustExecutor`].
+pub fn d1_handler(client: Arc<Client>) -> runtime::Handler {
+    Arc::new(move |actor, storage| {
+        Box::new(D1 {
+            client: client.clone(),
             actor,
             storage,
             record_at: 0,
-        }))
-    }
+        })
+    })
 }
 
 struct D1 {
