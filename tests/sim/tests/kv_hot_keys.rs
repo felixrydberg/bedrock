@@ -4,7 +4,8 @@
 //! each key's preferred cache, as before B-41, and once to the cache `Client::kv_caches` picks. Both start with only
 //! the preferred caches filled, so spreading pays for its own copies. It must cut p99 latency by at least a quarter,
 //! lower the busiest cache's share of reads, and fetch each promoted copy at most once. Then, through `kv::get`, a hot
-//! key must spread and a missing key must stay on one cache, and the REST route must spread too.
+//! key must spread and a missing key must stay on one cache. A key that turns hot with no cache holding it must cost one
+//! actor fetch per cache, its overlapping misses coalesced. The REST route must spread too.
 //! Replay one seed with `BEDROCK_KV_HOT_KEYS_SEED=42` and `--cfg madsim`.
 #![cfg(madsim)]
 
@@ -47,6 +48,8 @@ const GATEWAY: &str = "10.0.19.41";
 const COMPUTES: [&str; 2] = ["10.0.19.51", "10.0.19.52"];
 const CACHES: [&str; 4] = ["10.0.19.61", "10.0.19.62", "10.0.19.63", "10.0.19.64"];
 const NS: &str = "88888888888888888888888888888888";
+/// An assumed actor fetch: long enough that reads of a key its cache does not hold yet overlap.
+const FETCH: Duration = Duration::from_millis(50);
 /// One cache's time per read; it serves one read at a time, so about 143 reads per second.
 const SERVICE: Duration = Duration::from_millis(7);
 const KEYS: usize = 64;
@@ -280,7 +283,7 @@ async fn bulk_write(body: String) -> u16 {
 /// Calls per destination address, counted by the service model: a cache's reads, or the Gateway's actor fetches.
 type Served = Arc<Mutex<BTreeMap<String, u64>>>;
 
-/// Each cache takes one read at a time for `SERVICE`; other calls pass through.
+/// Each cache takes one read at a time for `SERVICE`, calls to the Gateway take `FETCH`, and others pass through.
 fn service_model(served: Served) -> impl Fn(&str) -> bedrock_lib::sim::RpcFuture {
     let caches: BTreeMap<String, Arc<Semaphore>> = addresses(&CACHES)
         .into_iter()
@@ -293,6 +296,8 @@ fn service_model(served: Served) -> impl Fn(&str) -> bedrock_lib::sim::RpcFuture
             if let Some(queue) = queue {
                 let _serving = queue.acquire_owned().await.unwrap();
                 sleep(SERVICE).await;
+            } else if addr == format!("{GATEWAY}:7000") {
+                sleep(FETCH).await;
             }
             *served.lock().unwrap().entry(addr).or_default() += 1;
             Ok(None)
@@ -469,10 +474,23 @@ async fn phase(
     }
 }
 
-/// `GET path` from the first cache's node.
-async fn http_get(port: u16, path: &str) -> String {
+/// The sum over all caches of the counter whose rendered sample starts with `sample`.
+async fn total(sample: &str) -> u64 {
+    let mut total = 0;
+    for ip in CACHES {
+        let metrics = http_get(ip, 7001, "/metrics").await;
+        total += metrics
+            .lines()
+            .filter_map(|line| line.strip_prefix(sample)?.trim().parse::<u64>().ok())
+            .sum::<u64>();
+    }
+    total
+}
+
+/// `GET path` from the node `ip`.
+async fn http_get(ip: &str, port: u16, path: &str) -> String {
     let (status, body) = harness::http_send(
-        &format!("{}:{port}", CACHES[0]),
+        &format!("{ip}:{port}"),
         "GET",
         path,
         Some(TOKEN),
@@ -620,7 +638,15 @@ async fn scenario() -> Vec<String> {
             let hottest = phase(&directory, &served, Route::Binding, 2 * ARRIVAL, &hot).await;
             let absent = vec!["missing".to_owned(); 500];
             let missing = phase(&directory, &served, Route::Binding, 2 * ARRIVAL, &absent).await;
-            let trace = [("preferred only", &before), ("spread", &after), ("one hot key", &hottest), ("one missing key", &missing)];
+            // Every copy has expired: 250 reads per second of one key heat it while no cache holds it. Overlapping misses
+            // share one fetch at each cache, so the actor still sees at most one per cache.
+            sleep(Duration::from_secs(61)).await;
+            const COALESCED: &str = "bedrock_read_coalesced_total{source=\"kv_holder\"}";
+            const EXTRA: &str = "bedrock_kv_value_cache_extra_fills_total";
+            let (coalesced, extra) = (total(COALESCED).await, total(EXTRA).await);
+            let cold = phase(&directory, &served, Route::Spread, ARRIVAL, &hot).await;
+            let (coalesced, extra) = (total(COALESCED).await - coalesced, total(EXTRA).await - extra);
+            let trace = [("preferred only", &before), ("spread", &after), ("one hot key", &hottest), ("one missing key", &missing), ("one hot key, cold caches", &cold)];
             println!("{trace:#?}");
             assert_eq!(after.timeouts, 0, "{trace:#?}");
             assert!(after.p99 * 4 < before.p99 * 3, "{trace:#?}");
@@ -632,6 +658,11 @@ async fn scenario() -> Vec<String> {
             assert!(hottest.fetches <= copies, "{trace:#?}");
             assert_eq!(missing.caches, 1, "{trace:#?}");
 
+            assert!(cold.caches >= 3 && cold.timeouts == 0, "{trace:#?}");
+            assert!((cold.caches as u64..=copies + 1).contains(&cold.fetches), "{trace:#?}");
+            assert!(coalesced > 0, "no miss was coalesced: {trace:#?}");
+            assert_eq!(extra, cold.fetches - 1, "every fetch but the preferred cache's fills an extra copy");
+
             // The REST front spreads through its own read path.
             let path = format!("/client/v4/accounts/tenant/storage/kv/namespaces/{NS}/values/key-0");
             let reads: Vec<_> = (0..200)
@@ -639,20 +670,24 @@ async fn scenario() -> Vec<String> {
                     let path = path.clone();
                     tokio::spawn(async move {
                         sleep(i * Duration::from_millis(10)).await;
-                        assert_eq!(http_get(7003, &path).await, "key-0");
+                        assert_eq!(http_get(CACHES[0], 7003, &path).await, "key-0");
                     })
                 })
                 .collect();
             for read in reads {
                 read.await.unwrap();
             }
-            let metrics = http_get(7001, "/metrics").await;
+            let metrics = http_get(CACHES[0], 7001, "/metrics").await;
             assert!(metrics.contains("kv_spread_reads_total{cache=\"promoted\"}"), "{metrics}");
             // Counts only: Tokio's `watch`, under the coalescer, wakes waiters in an order seeded by a process-wide
-            // counter, so a second run in one process hands the same reply latencies to different readers.
+            // counter, so a second run in one process hands the same reply latencies to different readers. With cold
+            // caches that order also picks the least busy cache of later reads, so that phase's peak is left out.
             trace
                 .iter()
-                .map(|(name, p)| format!("{name}: {} {} {} {}", p.peak, p.caches, p.timeouts, p.fetches))
+                .map(|(name, p)| {
+                    let peak = if std::ptr::eq(*p, &cold) { 0.0 } else { p.peak };
+                    format!("{name}: {peak} {} {} {}", p.caches, p.timeouts, p.fetches)
+                })
                 .collect()
         })
         .await

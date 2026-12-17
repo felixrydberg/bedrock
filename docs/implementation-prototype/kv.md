@@ -868,10 +868,18 @@ accepted (user decision 2026-12-12). After a hot key is deleted, such reads can 
 serves a value longer than one window after its actor fetch. Spreading spreads reads; it adds no write capacity to the
 namespace's one writer.
 
-Metrics: `kv_spread_reads{cache=preferred|promoted}` and `kv_spread_extra_copy_seconds` (caches beyond each hot key's
-preferred one, added up every second over all keys, so its rate is the extra copies in use). No series names a
-namespace or key, and nothing lists the hot keys yet. Per-cache hit distribution is `kv_value_cache_lookups` per node,
-actor load is `read_limit_running` and `read_coalesced` for source `kv_holder`, and latency is `kv_read_seconds`.
+Metrics, none naming a namespace or key (nothing lists the hot keys yet):
+
+- `kv_spread_reads{cache=preferred|promoted}`: where callers send reads. `promoted` stops once no key is spread.
+- `kv_spread_promotions`: how often a key's reads within one second earned it one more cache. A key that stays hot counts
+  again every second, and one spread only by the previous second's heat does not count, so this is neither the caches in
+  use nor the copies held.
+- `kv_value_cache_extra_fills`: values a cache fetched from the actor without being the key's first-ranked cache, whether
+  by spreading or failover. This measures duplication: a copy lives at most 60 seconds, so the extra copies held are at
+  most the fills of the last 60 seconds. `kv_spread_reads{cache="promoted"}` divided by it is the reuse per extra copy.
+
+Per-cache hit distribution is `kv_value_cache_lookups` per node, actor load is `read_limit_running` and `read_coalesced`
+for source `kv_holder`, and latency is `kv_read_seconds`.
 
 The L1 recent-update window (`l1_recent_window_seconds`) is for pushed datasets and belongs in `quicksilver/storage`.
 Nothing evicts pushed data yet (Quicksilver is `full_replica`), so the window takes effect when pushed-data eviction

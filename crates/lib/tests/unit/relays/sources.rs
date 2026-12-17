@@ -340,18 +340,18 @@ async fn hot_kv_keys_spread_over_their_first_ranked_caches_by_load() {
     assert_eq!(first(), ranked[SPREAD_MAX - 1].node_id);
     drop(busy);
 
-    // Every other hot key counts as a copy too: one extra cache each.
+    // Every other hot key earns a promotion too: one extra cache each.
     for key in 0..40 {
         let key = format!("warm-{key}");
         for _ in 0..HOT_READS_PER_SECOND {
             spread.found(hash_of("kv", "ns", key.as_bytes()));
         }
     }
-    let copies = SPREAD_MAX - 1 + 40;
+    let promotions = SPREAD_MAX - 1 + 40;
     assert!(
         admin
             .render()
-            .contains(&format!("kv_spread_extra_copy_seconds_total {copies}\n")),
+            .contains(&format!("kv_spread_promotions_total {promotions}\n")),
         "{}",
         admin.render()
     );
@@ -371,6 +371,26 @@ async fn hot_kv_keys_spread_over_their_first_ranked_caches_by_load() {
         metrics.contains("kv_spread_reads_total{cache=\"promoted\"}"),
         "{metrics}"
     );
+    assert_eq!(first(), ranked[0].node_id);
+}
+
+/// Heat ends two seconds after the key's last found read, even when a read that finds nothing comes in between
+/// (#88 / B-41).
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn a_late_read_does_not_prolong_kv_heat() {
+    let spread = Spread::new(&Admin::new());
+    let members = members(&[("a", ""), ("b", ""), ("c", ""), ("d", "")]);
+    let hash = hash_of("kv", "ns", b"deleted");
+    let ranked = placement::rank(hash, members.values());
+    let _busy = spread.busy(&ranked[0].address);
+    let first = || spread.order(hash, ranked.clone())[0].node_id.clone();
+    for _ in 0..3 * HOT_READS_PER_SECOND {
+        spread.found(hash);
+    }
+    sleep(Duration::from_millis(1_900)).await;
+    assert_ne!(first(), ranked[0].node_id);
+    sleep(Duration::from_millis(200)).await;
     assert_eq!(first(), ranked[0].node_id);
 }
 
@@ -395,7 +415,7 @@ async fn reads_of_many_cold_kv_keys_heat_none() {
     assert_eq!(promoted, 0, "absent keys spread");
     let metrics = admin.render();
     assert!(
-        metrics.contains("kv_spread_extra_copy_seconds_total 0\n"),
+        metrics.contains("kv_spread_promotions_total 0\n"),
         "{metrics}"
     );
 }

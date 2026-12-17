@@ -15,8 +15,10 @@ use bedrock_lib::kv::{
     self, Get, Item, List, Mutation, Record, Reply, Stored, Write, request::Operation,
 };
 use bedrock_lib::membership;
+use bedrock_lib::placement;
 use bedrock_lib::replication::pb;
 use bedrock_lib::transport::Caller;
+use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prost::Message;
 use serde::Deserialize;
@@ -39,6 +41,7 @@ pub struct Values {
     misses: Arc<Coalescer<(String, Vec<u8>), Landed>>,
     limiter: Arc<Limiter>,
     latency: Histogram,
+    extra_fills: Counter,
 }
 
 impl Values {
@@ -57,6 +60,12 @@ impl Values {
             "Customer-KV single-key read latency through the cell value cache",
             latency.clone(),
         );
+        let extra_fills = Counter::default();
+        admin.register(
+            "kv_value_cache_extra_fills",
+            "Values fetched from the namespace actor by a cache other than the key's first-ranked one",
+            extra_fills.clone(),
+        );
         Self {
             client: directory.client.clone(),
             directory,
@@ -71,6 +80,7 @@ impl Values {
                 &metrics,
             )),
             latency,
+            extra_fills,
         }
     }
 
@@ -173,6 +183,14 @@ impl Values {
         if let Some(bytes) = &value {
             self.cache
                 .fill_at(&record.id, key, bytes, expiration, reply.revision, started);
+            let hash = placement::hash_of("kv", &record.id, key);
+            if let Ok(members) = self.members.members()
+                && placement::rank(hash, members.values())
+                    .first()
+                    .is_some_and(|preferred| preferred.node_id != self.node_id)
+            {
+                self.extra_fills.inc();
+            }
         }
         Ok(pb::GetReply {
             revision: reply.revision,

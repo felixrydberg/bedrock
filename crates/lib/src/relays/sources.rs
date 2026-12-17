@@ -183,7 +183,7 @@ struct Choice {
 pub struct Spread {
     state: Mutex<Rates>,
     reads: Family<Choice, Counter>,
-    extra: Counter,
+    promotions: Counter,
 }
 
 #[derive(Debug)]
@@ -236,7 +236,8 @@ impl Rates {
         if elapsed >= 2 * SECOND {
             self.previous.fill(0);
         }
-        self.started = now;
+        // Whole seconds only, so heat never outlives the second after its own, however late this call comes.
+        self.started += Duration::from_secs(elapsed.as_secs());
     }
 }
 
@@ -249,9 +250,9 @@ impl Spread {
             spread.reads.clone(),
         );
         admin.register(
-            "kv_spread_extra_copy_seconds",
-            "Extra caches hot keys were spread over, added up every second; its rate is the extra copies in use",
-            spread.extra.clone(),
+            "kv_spread_promotions",
+            "Times a key's reads within one second earned it one more cache; neither the caches in use nor copies held",
+            spread.promotions.clone(),
         );
         spread
     }
@@ -295,7 +296,7 @@ impl Spread {
         if rate.is_multiple_of(HOT_READS_PER_SECOND)
             && ((rate / HOT_READS_PER_SECOND) as usize) < state.limit
         {
-            self.extra.inc();
+            self.promotions.inc();
         }
     }
 
