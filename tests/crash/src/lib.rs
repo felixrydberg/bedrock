@@ -17,6 +17,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub mod cdn;
+pub mod deploy;
 pub mod kv;
 pub mod operations;
 mod proxy;
@@ -60,6 +61,8 @@ use proxy::{Mode, Proxy};
 
 const TOKEN: &str = "crash-writer-token";
 const CELL: &str = "eu-1a";
+/// Gateways serve `{worker}.{DEPLOYMENTS_DOMAIN}` (#98 / B-51).
+const DEPLOYMENTS_DOMAIN: &str = "workers.test";
 /// The workload's streams, as in the simulation: every pushed dataset's namespaces.
 const STREAMS: [(&str, &str); 2] = [("quicksilver", "infrastructure"), ("cdn", "deployments")];
 /// Streams the harness's own subscriber follows whole.
@@ -207,7 +210,8 @@ pub struct Node {
     cell: &'static str,
     listen: u16,
     admin: u16,
-    /// The API's HTTP write port, or a KV node's REST port (#61 / B-29); 0 for the others.
+    /// The API's HTTP write port, a KV node's REST port (#61 / B-29) or a Gateway's public port (#100 / B-52); 0 for
+    /// the others.
     write: u16,
     /// What every other process dials instead of `listen`, and `write`.
     proxy: Proxy,
@@ -319,6 +323,22 @@ fn certificates(dir: &Path, nodes: &[Arc<Node>]) -> TlsConfig {
     certificate_paths(dir, "harness")
 }
 
+/// The workerd binary Compute hosts run Workers in: `BEDROCK_WORKERD`, else `workerd` on `PATH`.
+fn workerd() -> Option<PathBuf> {
+    std::env::var_os("BEDROCK_WORKERD")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .map(|dir| dir.join("workerd"))
+                .find(|path| path.is_file())
+        })
+}
+
+/// A run's workerd directories, short for unix socket paths; `scripts/crash.sh` removes it with the run.
+fn workerd_dir(seed: u64) -> PathBuf {
+    PathBuf::from(format!("/tmp/bw-{seed}"))
+}
+
 /// The cluster of the simulation, on loopback: an API, two region relays, three cell relays publishing membership,
 /// four `bedrock-quicksilver`, four `bedrock-cdn` and two `bedrock-kv`, so nodes differ in what they own.
 pub struct Cluster {
@@ -367,7 +387,7 @@ impl Cluster {
             let data = options.dir.join(&name);
             fs::create_dir_all(&data).unwrap();
             let listen = free_port(&mut reserved);
-            let write = if matches!(kind, Kind::Api | Kind::Kv) {
+            let write = if matches!(kind, Kind::Api | Kind::Kv | Kind::Gateway) {
                 free_port(&mut reserved)
             } else {
                 0
@@ -534,6 +554,16 @@ impl Cluster {
             }
             Kind::Gateway | Kind::Compute => {
                 top += &format!("relays = {}\n", list(local(Kind::Relay)));
+                if node.kind == Kind::Gateway {
+                    top += &format!(
+                        "public_listen = \"127.0.0.1:{}\"\ndeployments_domain = {DEPLOYMENTS_DOMAIN:?}\n",
+                        node.write
+                    );
+                } else if let Some(binary) = workerd() {
+                    // Short: a bundle's unix sockets live under it (#118 / S-10).
+                    let dir = workerd_dir(self.options.seed).join(&node.name);
+                    tables += &format!("[workerd]\nbinary = {binary:?}\ndir = {dir:?}\n");
+                }
             }
             Kind::Quicksilver | Kind::Cdn | Kind::Kv | Kind::Volume => {
                 let datasets: Vec<String> = node

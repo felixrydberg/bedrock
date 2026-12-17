@@ -7,6 +7,8 @@
 #   scripts/crash.sh volume       Kills real bedrock-volume slots at every append delivery boundary (#124 / S-16).
 #   scripts/crash.sh operations   Scale out, an operator drain and removal, and a rolling restart under writes (#104).
 #   scripts/crash.sh cdn          The CDN end to end in two regions: publish, retrieval, kills and cache damage (#84).
+#   scripts/crash.sh deploy       Deploys served in two regions through rollback, delete and kills (#100); needs workerd
+#                                 (BEDROCK_WORKERD, else on PATH).
 #   scripts/crash.sh kv           Customer KV through real Compute, Gateway, volume and KV nodes under kills (#61).
 #                                 Its kills are its scenario, so it ignores BEDROCK_CRASH_FAULTS.
 #
@@ -80,6 +82,10 @@ run_test() {
             prune_crash_dirs
         fi
     fi
+    # Workerd directories and logs of the Compute hosts (#100 / B-52); short, so always under /tmp.
+    if [ "$status" -eq 0 ] && [ "${KEEP_CRASH_DIRS:-0}" != "1" ]; then
+        rm -rf "/tmp/bw-$seed"
+    fi
     return "$status"
 }
 
@@ -98,6 +104,11 @@ case "${1:-}" in
         test="$(build | tail -1)"
         s3
         run_test "$test" cdn_scenarios_pass_in_two_regions '^CRASH |broke|Logs|Rerun|panicked'
+        ;;
+    deploy)
+        test="$(build | tail -1)"
+        s3
+        run_test "$test" deploy_scenarios_pass_in_two_regions '^CRASH |broke|Logs|Rerun|panicked'
         ;;
     kv)
         test="$(build | tail -1)"
