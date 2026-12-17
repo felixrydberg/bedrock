@@ -53,10 +53,17 @@ pub(super) fn namespace(writer: &Writer, dataset: &str, namespace: &str) -> Arc<
 }
 
 async fn idle(writer: &Writer) {
+    idle_after(writer, 0).await
+}
+/// Waits until at least `n` cleanups were requested and none is running.
+async fn idle_after(writer: &Writer, n: u64) {
     let namespace = namespace(writer, "kv", "one");
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::task::yield_now().await;
-        while namespace.flow.lock().unwrap().running {
+        while {
+            let flow = namespace.flow.lock().unwrap();
+            flow.requested < n || flow.running
+        } {
             tokio::task::yield_now().await;
         }
     })
@@ -459,7 +466,7 @@ async fn idle_stream_expiry_is_immediate_and_live_retry_triggers_physical_cleanu
         writer.commit(write(Some("wrong"), Some("retry"))).await,
         Ok(1)
     );
-    idle(&writer).await;
+    idle_after(&writer, 2).await;
     assert!(source.events().await.unwrap().is_empty());
     assert_eq!(source.progress().await.unwrap().pruned_through, 1);
     let view = writer.bootstrap("kv", "one").await.unwrap();
@@ -630,13 +637,14 @@ async fn a_writer_that_held_a_namespace_fences_itself_after_the_other_writers_co
         current.commit(write(Some("current"), Some("r"))).await,
         Ok(1)
     );
+    idle_after(&current, 1).await;
     NOW.store(1_100, Ordering::SeqCst);
     // A retry triggers the cleanup that prunes revision 1.
     assert_eq!(
         current.commit(write(Some("current"), Some("r"))).await,
         Ok(1)
     );
-    idle(&current).await;
+    idle_after(&current, 2).await;
     assert_eq!(
         current.bootstrap("kv", "one").await.unwrap().pruned_through,
         1
@@ -711,6 +719,7 @@ async fn a_stale_writer_that_finds_another_writers_commits_fences_itself() {
         let stale = open().await.unwrap();
         if held {
             assert_eq!(stale.commit(write(Some("first"), None)).await, Ok(1));
+            idle_after(&stale, 1).await;
         }
         *next.lock().unwrap() = Some(fault);
         assert!(stale.commit(write(Some("stale"), None)).await.is_err());
