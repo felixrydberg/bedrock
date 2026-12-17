@@ -467,7 +467,7 @@ impl SandboxExecutor {
         admin.register_labelled(vec![("cell", cell.to_owned())], |registry| {
             registry.register(
                 "compute_compiled_cache",
-                "Compiled Worker cache lookups (hit, miss, rejected, unreadable) and background compiles that cached nothing (skipped, compile_failed, publish_failed, timed_out)",
+                "Compiled Worker cache lookups (hit, miss, rejected, unreadable) and background compiles not confirmed cached (skipped, compile_failed, publish_failed, timed_out)",
                 self.cache.clone(),
             );
         });
