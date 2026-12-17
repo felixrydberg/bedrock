@@ -124,8 +124,11 @@ impl pb::relay_server::Relay for Hub {
         }
         let namespace = crate::membership::namespace(service, self.cell());
         control.validate_namespace(self.cell(), &namespace)?;
+        // Before the view: an entry applied in between must not make an older view pass for a current one.
+        let current = control.current();
         let view = control.view(&namespace)?;
         Ok(Response::new(pb::RoutesReply {
+            current,
             cell: self.cell().to_owned(),
             revision: view.sequence,
             entries: view

@@ -64,6 +64,7 @@ cell buffered DurableCommit
 cell uncommitted CommittedApply
 cell cas OrderedCAS
 cell torn AtomicApply
+cell lagging-answer CurrentStart
 relays skip OrderedCoverage
 relays lease ProtectedBootstrap
 relays gc ProtectedTail

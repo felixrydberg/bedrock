@@ -18,9 +18,13 @@ use tokio::time::Instant;
 pub struct Memory(pub Mutex<BTreeMap<Hash, Bytes>>, Mutex<Versions>);
 
 /// Each stored object's versions, oldest first, and the last version's number. An artifact and its manifest put together
-/// share theirs.
+/// share theirs. Then the manifests of artifacts whose bytes were deleted, as a manifest may outlive them.
 #[derive(Default)]
-struct Versions(BTreeMap<Object, Vec<(u64, Instant)>>, u64);
+struct Versions(
+    BTreeMap<Object, Vec<(u64, Instant)>>,
+    u64,
+    BTreeMap<Hash, Manifest>,
+);
 
 impl Versions {
     fn add(&mut self, objects: &[Object]) {
@@ -89,12 +93,16 @@ impl Origin for Memory {
             body(bytes.slice((range.start as usize).min(end)..end))
         }))
     }
-    /// Built from the bytes while a version of it is stored.
+    /// Built from the bytes, or kept from when they were deleted, while a version of it is stored.
     async fn manifest(&self, hash: &Hash) -> StorageResult<Option<Manifest>> {
-        if self.versions(hash)[1] == 0 {
+        let versions = self.1.lock().unwrap();
+        if !versions.0.contains_key(&Object::Manifest(*hash)) {
             return Ok(None);
         }
-        Ok(self.0.lock().unwrap().get(hash).map(|b| Manifest::of(b)))
+        let bytes = self.0.lock().unwrap().get(hash).cloned();
+        Ok(bytes
+            .map(|bytes| Manifest::of(&bytes))
+            .or_else(|| versions.2.get(hash).cloned()))
     }
     async fn head(&self, object: &Object) -> StorageResult<Option<Version>> {
         let versions = self.1.lock().unwrap();
@@ -112,8 +120,10 @@ impl Origin for Memory {
             all.retain(|(version, _)| version.to_string() != id);
             if all.is_empty() {
                 versions.0.remove(object);
-                if let Object::Artifact(hash) = object {
-                    self.0.lock().unwrap().remove(hash);
+                if let Object::Artifact(hash) = object
+                    && let Some(bytes) = self.0.lock().unwrap().remove(hash)
+                {
+                    versions.2.insert(*hash, Manifest::of(&bytes));
                 }
             }
         }

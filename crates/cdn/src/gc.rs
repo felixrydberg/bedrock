@@ -26,8 +26,8 @@
 //!   clock, so that age only picks what to record; the grace before a delete is always this node's monotonic time.
 //!
 //! **The bucket** must be versioned, and needs a lifecycle rule that expires noncurrent versions: every publish writes a
-//! new version of every file, and the collector removes only current ones. Nothing is deleted from a bucket whose
-//! versioning is off or suspended, nor uploads made while it was.
+//! new version of every file, and the collector removes only current ones. Uploads made while versioning is off or
+//! suspended have no version of their own and are never deleted; a version recorded before a suspension still is.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -62,7 +62,8 @@ const UNVERSIONED: &str =
 const PER_PASS: usize = 100;
 
 /// Garbage collection settings, set only on the designated cell's CDN nodes. The bucket must be versioned and have a
-/// lifecycle rule that expires noncurrent versions; Bedrock does not check that it does.
+/// lifecycle rule that expires noncurrent versions, and every publisher must upload as [`bedrock_lib::cdn::Publisher`]
+/// does now (`cdn.md` §3); Bedrock checks neither.
 #[derive(Clone, Debug, Deserialize)]
 pub struct GcConfig {
     /// How long after its release an artifact's version may be deleted. It must exceed
@@ -82,6 +83,11 @@ impl GcConfig {
         }
         if self.orphan_grace_s <= self.grace_s {
             return Err("gc.orphan_grace_s must exceed gc.grace_s".into());
+        }
+        // Twice, so a grace that starts later in the process's life fits the clock too.
+        let twice = Duration::from_secs(self.grace_s.saturating_mul(2));
+        if bedrock_lib::monotonic_now().checked_add(twice).is_none() {
+            return Err("gc.grace_s is too long for the clock".into());
         }
         Ok(())
     }

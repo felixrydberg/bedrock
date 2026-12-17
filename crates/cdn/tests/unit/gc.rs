@@ -518,6 +518,8 @@ fn the_grace_must_exceed_the_publishers_bound() {
     assert!(config(bound, 10 * bound).validate().is_err());
     assert!(config(bound + 1, bound + 1).validate().is_err());
     assert!(config(bound + 1, bound + 2).validate().is_ok());
+    // One the clock cannot hold is refused at startup, not a panic when a release is dated.
+    assert!(config(u64::MAX - 1, u64::MAX).validate().is_err());
     let defaults = config(default_grace_s(), default_orphan_grace_s());
     assert!(defaults.validate().is_ok());
 }

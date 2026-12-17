@@ -60,8 +60,10 @@ Reuse the shared L2 range placement (`kv.md` §9–10, `feature-drafts.md` §4 d
   holder asks the other holders before it evicts, so both agree. One that cannot answer, or that restarted within the
   window and lost its record, keeps the artifact where it is held and brings it back nowhere: an idle artifact stays out
   until a use. A restarted holder asks before it fetches what it misses, and fetches it at once when another cannot
-  answer, as it may have lost its cache (`docs/spec/cdn_idle.tla`). Under storage pressure the least popular go
-  first: those with the fewest reads on this node, older reads counting less (#94 / B-46).
+  answer, as it may have lost its cache (`docs/spec/cdn_idle.tla`). Under storage pressure the least popular go first:
+  those with the fewest reads on this node, older reads counting less (#94 / B-46). They count as idle for range
+  readiness too, by choice (user decision 2026-12-17): a full new owner still becomes ready, so handoffs and drains
+  finish, at the cost that the last cached copy can go while S3 is down.
   Released artifacts, and those of ranges a node no longer owns, are evicted by each holder from its own copy (#92 / B-44).
 - Health reaches the relays' range assignment, so unhealthy nodes get no new ranges.
 - Track local artifact availability independently of range ownership.
@@ -104,6 +106,9 @@ Reuse KV's replication and sequencing system (§8).
   a day. Every publish writes a new version of every file, so without the rule a file that many deployments share keeps
   one copy per publish while it is retained, and after its release goes one version per grace. Bedrock checks neither.
   While versioning is suspended S3 gives uploads no version of their own, and the collector leaves those alone.
+- Enable `[gc]` only once every publisher runs a version that writes a new version of every file and uploads late ones
+  again (#92 / B-44), and publishes started by older ones have ended. An older publisher reuses the version already
+  stored, which the collector may have recorded as released and then deletes under the new deployment.
 - Avoid globally tracking individual artifact locations.
 
 ### Deployment Integration
