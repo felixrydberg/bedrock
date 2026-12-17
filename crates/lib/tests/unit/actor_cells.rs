@@ -113,6 +113,7 @@ mod lookup {
                 }],
             };
             Ok(Response::new(pb::RoutesReply {
+                current: true,
                 cell: cell.into(),
                 revision,
                 entries: vec![
