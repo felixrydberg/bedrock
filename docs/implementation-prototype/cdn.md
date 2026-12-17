@@ -99,6 +99,9 @@ Reuse KV's replication and sequencing system (§8).
   a day. Every publish writes a new version of every file, so without the rule a file that many deployments share keeps
   one copy per publish while it is retained, and after its release goes one version per grace. Bedrock checks neither.
   While versioning is suspended S3 gives uploads no version of their own, and the collector leaves those alone.
+- Enable `[gc]` only once every publisher runs a version that writes a new version of every file and uploads late ones
+  again (#92 / B-44), and publishes started by older ones have ended. An older publisher reuses the version already
+  stored, which the collector may have recorded as released and then deletes under the new deployment.
 - Avoid globally tracking individual artifact locations.
 
 ### Deployment Integration

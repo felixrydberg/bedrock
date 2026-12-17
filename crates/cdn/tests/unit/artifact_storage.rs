@@ -759,8 +759,11 @@ async fn origins_keep_each_upload_and_delete_one_version_alone() {
     memory.delete_version(&artifact, "2").await.unwrap();
     assert_eq!(Origin::get(&memory, &hash).await.unwrap(), None);
     assert_eq!(listed(&memory).await, [manifest]);
+    let left = Origin::manifest(&memory, &hash).await.unwrap();
+    assert_eq!(left, Some(Manifest::of(&bytes)));
     memory.delete_version(&manifest, "2").await.unwrap();
     assert_eq!(listed(&memory).await, []);
+    assert_eq!(Origin::manifest(&memory, &hash).await.unwrap(), None);
 
     let s3 = S3::new(Arc::new(InMemory::new()), None);
     for _ in 0..2 {

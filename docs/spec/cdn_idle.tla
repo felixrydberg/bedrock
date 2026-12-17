@@ -41,7 +41,10 @@ Unsure(n) == \E m \in Asks(n) : Own(m) = "unsure"
 Used(n) == \E m \in Asks(n) : Own(m) = "recent"
 \* An unsure holder asks only about what it does not hold: what it holds stays for a window.
 Candidate(n) == n \in up /\ (Own(n) = "old" \/ (Own(n) = "unsure" /\ n \notin held))
-\* Everyone agrees: the artifact is out here, and the record says so from now on.
+\* Everyone agrees: the artifact is out here, and the record says so from now on. The answers and the eviction are one
+\* step, which the code's are not: a peer may use the artifact after it answered, and the asker then drops its copy of an
+\* artifact in use until its next ask (a quarter of the window, a minute at most) learns of the use and fetches it again.
+\* InUse does not cover that gap.
 Agree(n) == /\ Candidate(n) /\ ~Used(n) /\ ~Silent(n) /\ (~Unsure(n) \/ Bug = "forget")
             /\ n \notin out \/ n \in held
             /\ out' = out \cup {n} /\ held' = held \ {n}

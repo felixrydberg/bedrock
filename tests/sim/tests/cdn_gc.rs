@@ -301,6 +301,28 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
     // And a publish died after its manifest.
     let stranded = Hash::of(&artifact("stranded"));
     s3.put_manifest(&stranded);
+    // Both are watched from here on, as the orphan grace ends long before the steps below do. The deadline leaves room
+    // for a grace that the collectors' restart begins again.
+    let uploaded = bedrock_lib::monotonic_now();
+    let bucket = s3.clone();
+    let orphans = tokio::spawn(async move {
+        let versions = || (bucket.versions(&orphan.1), bucket.versions(&stranded));
+        sleep(ORPHAN_GRACE - Duration::from_secs(5)).await;
+        assert_eq!(
+            versions(),
+            ([1; 2], [0, 1]),
+            "orphan deleted before its grace"
+        );
+        let within = Duration::from_secs(200);
+        harness::until_ok("orphans swept", within, gc::PASS, || {
+            versions() == ([0; 2], [0; 2])
+        })
+        .await;
+        assert!(
+            uploaded.elapsed() >= ORPHAN_GRACE + GRACE,
+            "orphan swept without a grace"
+        );
+    });
     for (_, sha256) in [released, shared, raced, idle, outage, cold, slow] {
         reference(&sha256, "d1", true).await;
     }
@@ -492,32 +514,8 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
         .await;
     check.mark("released while down, reclaimed within the grace");
 
-    // The orphan, never retained, goes once it is older than the orphan grace.
-    let remaining = ORPHAN_GRACE.saturating_sub(check.started.elapsed());
-    if remaining > Duration::from_secs(5) {
-        sleep(remaining - Duration::from_secs(5)).await;
-        assert_eq!(
-            (s3.versions(&orphan.1), s3.versions(&stranded)),
-            ([1; 2], [0, 1]),
-            "orphan deleted before its grace"
-        );
-    }
-    check
-        .versions_become(
-            &orphan.1,
-            0,
-            bedrock_lib::monotonic_now() + Duration::from_secs(120),
-            "orphan swept",
-        )
-        .await;
-    check
-        .versions_become(
-            &stranded,
-            0,
-            bedrock_lib::monotonic_now() + Duration::from_secs(120),
-            "stranded manifest swept",
-        )
-        .await;
+    // The orphans, never retained, go once they are older than the orphan grace.
+    orphans.await.unwrap();
     check.mark("orphans swept");
 
     // Nothing still retained left S3.
