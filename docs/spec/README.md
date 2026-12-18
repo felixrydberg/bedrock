@@ -4,6 +4,8 @@ Relay protocol and recovery: [#14 / B-17 and #16 / B-18](relays.md). The cells b
 Which discovery inputs may be stale or unreachable, and the fence, quorum, term or freshness proof that keeps each one safe: [#107 / B-66](discovery.md).
 Cell membership from relay streams, the L2 placement directory and range handoff: [#15 / B-12, #19 / B-16 and #22 / B-21](membership.md).
 The cell's relays now own this control authority through embedded Raft; `cell.tla` models its durable commit/apply boundary.
+A writer group whose sequencer a root log appoints (seal, appoint, commit, reads and publisher fencing), with the
+decision against N Raft groups: [#105 / B-64](appointed_writer.md), `appointed_writer.tla`.
 `service_isolation.tla` checks that an unreadable service freezes independently, including recovery clocks and conditional writes.
 Actor storage on `bedrock-volume` (claims, quorum appends, lease, release, slot repair, range handoff and topology
 changes): [S-02 / #110](volume.md).

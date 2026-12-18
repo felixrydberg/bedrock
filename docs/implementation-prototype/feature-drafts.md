@@ -1212,7 +1212,8 @@ issue, its body is written from those sections in the usual template. All are cr
     - **No derived state.** Holders keep path rows and ref keys as ordinary L2 range data, rebuilt by range bootstrap (B-21).
       Ref keys arriving trigger prewarming (B-34); the last ref key of an artifact leaving makes it a GC candidate (B-44).
     - **Storage tiers.** L2 owners keep path rows and ref keys on disk and never evict them; they hold artifact bytes until idle
-      (B-44). L1 is an unreplicated memory cache of rows and of bytes by sha256 (B-46). S3 holds the bytes authoritatively; the
+      (B-44). L1 is an optional, unreplicated memory cache of bytes by sha256 that a CDN node's retrieval reads first (B-46);
+      Gateways cache path rows (B-51). S3 holds the bytes authoritatively; the
       replication log and B-11 state hold the rows.
     - **Tenant isolation.** A publish never skips an upload because another tenant already stored the same sha256 (that would
       reveal the file exists). Uploads are idempotent by sha256; L2 deduplicates across tenants.
