@@ -87,6 +87,12 @@ impl Sandbox for Workerd {
         } else {
             &settings.compatibility_date
         };
+        // Written into the config below: anything but a date could add to it.
+        if !bedrock_lib::deploy::is_date(date) {
+            return Err(Error::Handler(format!(
+                "invalid compatibility date {date:?}"
+            )));
+        }
         let env = json!({
             "vars": settings.vars,
             "bindings": settings.bindings.iter().map(|b| json!({
@@ -321,7 +327,9 @@ impl Process {
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|e| Error::Handler(format!("workerd: {e}")))?;
-        let connection = tokio::spawn(connection);
+        // Aborted when dropped, also when this call is cancelled.
+        let mut connection_task = tokio::task::JoinSet::new();
+        connection_task.spawn(connection);
         let response = sender
             .send_request(request)
             .await
@@ -332,7 +340,7 @@ impl Process {
             .await
             .map_err(|e| Error::Handler(format!("workerd: {e}")))?
             .to_bytes();
-        connection.abort();
+        drop(connection_task);
         if parts.headers.contains_key("bedrock-error") {
             return Err(Error::Handler(String::from_utf8_lossy(&body).into_owned()));
         }
@@ -376,9 +384,12 @@ fn ascii_json(value: &serde_json::Value) -> String {
 mod tests;
 
 async fn serve(listener: UnixListener, calls: Calls) {
+    // Owned here, so aborting the server stops every connection's task with it.
+    let mut connections = tokio::task::JoinSet::new();
     while let Ok((stream, _)) = listener.accept().await {
+        while connections.try_join_next().is_some() {}
         let calls = calls.clone();
-        tokio::spawn(async move {
+        connections.spawn(async move {
             let service = hyper::service::service_fn(move |request| op(request, calls.clone()));
             let _ = hyper::server::conn::http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), service)

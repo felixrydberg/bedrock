@@ -348,17 +348,38 @@ pub(crate) fn in_time() -> rusqlite::Result<()> {
 /// Runs `f`, whose statements are customer SQL (#118 / S-10): while it runs, statements prepared on this thread may not
 /// name a table starting `_cf_` (the hidden tables), attach a database, control the transaction, create a temporary object
 /// (it would live on this connection only, which closes on a page miss) or run a pragma outside [`PRAGMAS`]. SQLite asks
-/// the authorizer while it prepares, on the calling thread.
-pub fn guarded<R>(f: impl FnOnce() -> R) -> R {
+/// the authorizer while it prepares, on the calling thread. The authorizer never sees an `ALTER TABLE … RENAME`'s new
+/// name, so a run that leaves more `_cf_` names in `connection`'s schema fails, which rolls its transaction back.
+pub fn guarded<R>(
+    connection: &Connection,
+    f: impl FnOnce() -> rusqlite::Result<R>,
+) -> rusqlite::Result<R> {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
             GUARDED.set(false);
         }
     }
-    GUARDED.set(true);
-    let _reset = Reset;
-    f()
+    let reserved = || {
+        connection.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE lower(substr(name, 1, 4)) = '_cf_'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    let before = reserved()?;
+    let result = {
+        GUARDED.set(true);
+        let _reset = Reset;
+        f()?
+    };
+    if reserved()? != before {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_AUTH),
+            Some("not authorized: names starting _cf_ are reserved".into()),
+        ));
+    }
+    Ok(result)
 }
 
 /// Prepares a statement under [`guarded`], so that [`inserted`] answers for it once it ran.
@@ -547,6 +568,9 @@ impl Db {
             }
             (None, Err(error)) => {
                 pages.discard();
+                drop(pages);
+                // A failed run may have changed connection settings (pragmas) the rollback keeps.
+                self.connection = None;
                 Ok((Err(error), Vec::new()))
             }
             (None, Ok(result)) => {

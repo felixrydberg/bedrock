@@ -77,6 +77,18 @@ export class Init {
   }
 }
 
+// A callback the handler does not await still writes before the answer leaves.
+export class Later {
+  constructor(state) { this.state = state; }
+  async fetch() {
+    this.state.blockConcurrencyWhile(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      await this.state.storage.put("later", 1);
+    });
+    return new Response("ok");
+  }
+}
+
 // Three levels: the second, not awaited, starts the third after the first has ended.
 export class Deep {
   constructor(state) {
@@ -399,6 +411,26 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
     .expect("a nested blockConcurrencyWhile deadlocked")
     .unwrap();
     assert_eq!(text(&reply), "true");
+    let later = Target::Object {
+        class: "Later".into(),
+        id: id.to_string(),
+        instance: 0,
+    };
+    let reply = loaded
+        .call(&later, request("GET", "https://do/", ""), channel.clone())
+        .await
+        .unwrap();
+    assert_eq!(text(&reply), "ok");
+    let written = host.db.lock().unwrap().as_ref().unwrap().query_row(
+        "SELECT value FROM _cf_KV WHERE key = 'later'",
+        [],
+        |row| row.get::<_, String>(0),
+    );
+    assert_eq!(
+        written.unwrap(),
+        "1",
+        "the answer left before its callback wrote"
+    );
 
     // A new wake starts from storage alone: the released instance's memory is gone.
     loaded.release(&object(0)).await;

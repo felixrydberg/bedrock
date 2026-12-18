@@ -50,8 +50,8 @@ async fn d1_events_leave_room_for_other_requests() {
     let admin = bedrock_lib::admin::Admin::new();
     let peers = Arc::new(bedrock_lib::transport::Peers::new(&admin));
     let client = Arc::new(Client::new(&admin, peers, Vec::new(), String::new()));
-    let gateway = Gateway::new(&admin, Role::Cell("c1".into()), client, 4);
-    let invoke = async |kind: Kind| {
+    let gateway = Gateway::new(&admin, Role::Cell("c1".into()), client.clone(), 4);
+    let invoke = async |gateway: &Gateway, kind: Kind| {
         let actor = bedrock_lib::volume::Actor {
             namespace: "ns".into(),
             id: "eu_x".into(),
@@ -65,11 +65,18 @@ async fn d1_events_leave_room_for_other_requests() {
         gateway.invoke(request).await.unwrap_err().code()
     };
     // Admitted, then refused as this Gateway routes no actors; the permit is given back.
-    assert_eq!(invoke(Kind::D1).await, tonic::Code::Unimplemented);
+    assert_eq!(invoke(&gateway, Kind::D1).await, tonic::Code::Unimplemented);
     let held = gateway.d1.try_acquire_many(2).unwrap();
     assert!(gateway.d1.try_acquire().is_err(), "half of the limit");
-    assert_eq!(invoke(Kind::D1).await, tonic::Code::ResourceExhausted);
-    assert_eq!(invoke(Kind::Do).await, tonic::Code::Unimplemented);
+    assert_eq!(
+        invoke(&gateway, Kind::D1).await,
+        tonic::Code::ResourceExhausted
+    );
+    assert_eq!(invoke(&gateway, Kind::Do).await, tonic::Code::Unimplemented);
     drop(held);
-    assert_eq!(invoke(Kind::D1).await, tonic::Code::Unimplemented);
+    assert_eq!(invoke(&gateway, Kind::D1).await, tonic::Code::Unimplemented);
+    // Odd limits round D1's share down, so even a limit of 1 keeps its one slot for other requests.
+    let one = Gateway::new(&admin, Role::Cell("c1".into()), client, 1);
+    assert_eq!(invoke(&one, Kind::D1).await, tonic::Code::ResourceExhausted);
+    assert_eq!(invoke(&one, Kind::Do).await, tonic::Code::Unimplemented);
 }

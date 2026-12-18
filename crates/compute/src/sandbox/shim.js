@@ -324,7 +324,7 @@ function state(o, id) {
     blockConcurrencyWhile(fn) {
       // `blocking` counts callbacks still running. A call made while any runs comes from inside one, at any depth and
       // even after its outer callback ended: it runs at once, as waiting for its ancestors would never end. Events
-      // still wait for it.
+      // still wait for it, and so does the output gate of the call that started it.
       const run = async () => {
         o.blocking++;
         try {
@@ -336,10 +336,12 @@ function state(o, id) {
       if (o.blocking > 0) {
         const nested = Promise.resolve().then(run);
         o.ready = o.ready.then(() => nested);
+        wait(o.call, nested);
         return nested;
       }
       const done = o.ready.then(run);
       o.ready = done;
+      wait(o.call, done);
       return done;
     },
     waitUntil: (p) => wait(o.call, p),

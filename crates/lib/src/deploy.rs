@@ -128,10 +128,24 @@ pub struct Binding {
 }
 
 impl Deployment {
-    /// The decoded [`Settings`], whose every binding names at most one target, with an owner for a D1 one.
+    /// The decoded [`Settings`]: a compatibility date that is empty or `YYYY-MM-DD`, binding names used once, and
+    /// every binding naming at most one target, with an owner for a D1 one.
     pub fn settings(&self) -> Result<Settings, Status> {
         let settings = Settings::decode(self.settings.as_slice())
             .map_err(|e| Status::data_loss(e.to_string()))?;
+        // The sandbox writes the date into its own config.
+        if !settings.compatibility_date.is_empty() && !is_date(&settings.compatibility_date) {
+            return Err(Status::data_loss(
+                "the compatibility date is not YYYY-MM-DD",
+            ));
+        }
+        let mut names = std::collections::BTreeSet::new();
+        if let Some(b) = settings.bindings.iter().find(|b| !names.insert(&b.name)) {
+            return Err(Status::data_loss(format!(
+                "binding {} is named twice",
+                b.name
+            )));
+        }
         if self.owner.is_empty() && settings.bindings.iter().any(|b| !b.d1.is_empty()) {
             return Err(Status::data_loss(
                 "a D1 binding needs the deployment's owner",
@@ -166,6 +180,15 @@ impl Deployment {
     fn is(&self, state: State) -> bool {
         self.state == state as i32
     }
+}
+
+/// Whether `date` is `YYYY-MM-DD`: ten ASCII digits and dashes, and nothing else.
+pub fn is_date(date: &str) -> bool {
+    date.len() == 10
+        && date.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        })
 }
 
 /// `deployment/{deployment_id}`.
@@ -483,9 +506,14 @@ impl Deployer {
                 Some(record) if record.worker_id != worker_id => Err(Error::Invalid(format!(
                     "deployment {deployment_id} belongs to another Worker"
                 ))),
-                Some(record) if record.is(State::Live) => {
-                    Ok(vec![(active_key.clone(), Some(deployment_id.into()))])
-                }
+                // A record from before its settings were checked could not start.
+                Some(record) if record.is(State::Live) => match record.settings() {
+                    Ok(_) => Ok(vec![(active_key.clone(), Some(deployment_id.into()))]),
+                    Err(e) => Err(Error::Invalid(format!(
+                        "deployment {deployment_id}: settings: {}",
+                        e.message()
+                    ))),
+                },
                 _ => Err(Error::Invalid(format!(
                     "no live deployment {deployment_id}"
                 ))),

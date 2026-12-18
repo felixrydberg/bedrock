@@ -70,6 +70,10 @@ fn if_none_match_parses_entity_tags() {
     assert!(!none_match("\"a,*,b\"", etag));
     assert!(!none_match("\"a,\"abc\"", etag));
     assert!(!none_match("\"abcd\"", etag));
+    // Tags need a comma between them.
+    assert!(!none_match("\"x\"\"abc\"", etag));
+    assert!(!none_match("\"x\" \"abc\"", etag));
+    assert!(none_match("\"x\" , \"abc\"", etag));
     assert!(!none_match("abc", etag));
     // Empty list elements are skipped, leading and interior.
     assert!(none_match(", \"abc\"", etag));

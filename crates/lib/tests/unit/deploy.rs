@@ -88,6 +88,33 @@ fn a_binding_names_one_target() {
     assert!(unowned(with("", "db")).settings().is_err());
 }
 
+/// A name binds once, so the host and the shim resolve it alike, and only a date reaches the sandbox's config.
+#[test]
+fn binding_names_are_unique_and_the_date_is_a_date() {
+    let deployment = |names: &[&str], date: &str| Deployment {
+        settings: Settings {
+            bindings: names
+                .iter()
+                .map(|name| Binding {
+                    name: (*name).into(),
+                    durable_object: "ns".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            compatibility_date: date.into(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        ..Default::default()
+    };
+    assert!(deployment(&["A", "B"], "").settings().is_ok());
+    assert!(deployment(&["A", "A"], "").settings().is_err());
+    assert!(deployment(&[], "2025-09-01").settings().is_ok());
+    for date in ["2025-9-01", "2025-09-01\"", "2025/09/01", "2025-09-011"] {
+        assert!(deployment(&[], date).settings().is_err(), "{date}");
+    }
+}
+
 #[test]
 fn a_repeated_cell_counts_once() {
     let cell = |name: &str| Location {

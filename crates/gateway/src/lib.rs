@@ -71,7 +71,7 @@ pub struct GatewayConfig {
     pub node: NodeConfig,
     /// Relays of this Gateway's tier, tried in order: cell relays for a cell Gateway, DC or region relays above.
     pub relays: Vec<String>,
-    /// Requests the internal listener serves at once, at most half of them D1 events; more are refused with
+    /// Requests the internal listener serves at once, at least 2, at most half of them D1 events; more are refused with
     /// `RESOURCE_EXHAUSTED`. Its own limit, so the public listener cannot starve internal reads.
     #[serde(default = "internal_limit")]
     pub internal_limit: usize,
@@ -177,7 +177,7 @@ impl Gateway {
             role,
             client,
             limit: Semaphore::new(limit),
-            d1: Semaphore::new(limit.div_ceil(2)),
+            d1: Semaphore::new(limit / 2),
             requests,
             router: None,
             sockets: None,
@@ -591,9 +591,10 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
     if config.relays.is_empty() {
         return Err(ConfigError("relays must not be empty".into()));
     }
-    if config.internal_limit == 0 || config.public_limit == 0 {
+    // An internal limit of 1 would leave D1 events no room.
+    if config.internal_limit < 2 || config.public_limit == 0 {
         return Err(ConfigError(
-            "internal_limit and public_limit must be positive".into(),
+            "internal_limit must be at least 2 and public_limit positive".into(),
         ));
     }
     if config.public_listen == config.node.listen {

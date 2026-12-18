@@ -420,6 +420,13 @@ impl Deployments {
                                 .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
                                 .invoke(request)
                                 .await
+                                // A host without `Workers`, of an older version, ran nothing: try the next.
+                                .map_err(|status| match status.code() {
+                                    Code::Unimplemented => {
+                                        Status::failed_precondition(status.message())
+                                    }
+                                    _ => status,
+                                })
                         },
                     ))
                     .await;
@@ -548,7 +555,7 @@ pub fn asset_path(path: &str) -> String {
 
 /// Whether an `If-None-Match` value matches `etag`: `*`, or a listed entity tag by weak comparison (RFC 9110
 /// §13.1.2), where a `W/` prefix is ignored. Quoted tags may hold commas; empty list elements are skipped (RFC 9110
-/// §5.6.1), and a malformed list matches nothing further.
+/// §5.6.1), and a malformed list, such as tags with no comma between them, matches nothing from there on.
 pub fn none_match(value: &str, etag: &str) -> bool {
     if value.trim() == "*" {
         return true;
@@ -563,10 +570,14 @@ pub fn none_match(value: &str, etag: &str) -> bool {
         else {
             return false;
         };
+        let after = tag[end..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if !after.is_empty() && !after.starts_with(',') {
+            return false;
+        }
         if &tag[..end] == etag {
             return true;
         }
-        rest = skip_separators(&tag[end..]);
+        rest = skip_separators(after);
     }
     false
 }

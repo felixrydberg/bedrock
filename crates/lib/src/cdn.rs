@@ -1037,10 +1037,12 @@ pub async fn get_artifact_whole(client: &Client, sha256: &Hash) -> Result<Option
     loop {
         let at = body.len() as u64;
         match get_artifact_range(client, sha256, at..at + BUDGET).await {
+            // A node may cut a range short: the next one starts where it ended, until the bytes add up.
+            Ok(Some(piece)) if piece.is_empty() => break,
             Ok(Some(piece)) => {
                 body.extend_from_slice(&piece);
-                if (piece.len() as u64) < BUDGET {
-                    break;
+                if (piece.len() as u64) < BUDGET && Hash::of(&body) == *sha256 {
+                    return Ok(Some(Bytes::from(body)));
                 }
             }
             Ok(None) => return Ok(None),

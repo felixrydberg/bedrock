@@ -332,7 +332,7 @@ pub(crate) fn run(
     let mut results = Vec::new();
     let mut total = 0;
     for query in queries {
-        storage::guarded(|| {
+        storage::guarded(tx, || {
             let mut statements = Batch::new(tx, &query.sql);
             let mut count = 0;
             loop {
@@ -450,7 +450,8 @@ fn statement_result(
     let changes = tx.total_changes() - changes;
     let last_row_id = storage::inserted(tx)?.unwrap_or(0);
     // SQLite counts the steps of full table scans, one fewer than the rows visited. Rows visited through an index are
-    // counted only when returned: the bundled SQLite is built without per-loop scan statistics.
+    // counted only when returned: the bundled SQLite is built without per-loop scan statistics. So `rows_read` is an
+    // estimate: zero steps cannot tell a scan of one row from one of none, and counts as none.
     let steps = statement.get_status(StatementStatus::FullscanStep);
     let scanned = usize::try_from(steps).map_or(0, |n| if n > 0 { n + 1 } else { 0 });
     Ok(Statement {

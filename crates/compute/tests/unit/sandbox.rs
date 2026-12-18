@@ -90,6 +90,8 @@ fn customer_sql_runs_but_cannot_reach_hidden_tables_databases_or_transactions() 
             "DELETE FROM _cf_KV",
             "DROP TABLE _cf_KV",
             "CREATE TABLE _cf_other (n)",
+            "ALTER TABLE t RENAME TO _cf_a",
+            "ALTER TABLE u RENAME TO _CF_b",
             "ATTACH ':memory:' AS other",
             "BEGIN",
             "SAVEPOINT s",
@@ -100,6 +102,12 @@ fn customer_sql_runs_but_cannot_reach_hidden_tables_databases_or_transactions() 
                 "{refused} ran"
             );
         }
+        // Renames between other names still run.
+        execute(
+            tx,
+            &statements(&["CREATE TABLE w (n)", "ALTER TABLE w RENAME TO x"]),
+        )
+        .unwrap();
         // The host's own KV access is unaffected once the customer's statements are done.
         let found = kv(
             tx,
@@ -173,8 +181,12 @@ fn kv_api_reads_writes_deletes_and_lists_in_order() {
     );
 }
 
-/// A stub fetch that never leaves the host: answers after a delay and records that it finished.
-struct Slow(Arc<AtomicBool>);
+/// A stub fetch that never leaves the host: tells it started, answers after a delay and records that it finished.
+#[derive(Default)]
+struct Slow {
+    finished: Arc<AtomicBool>,
+    started: Arc<tokio::sync::Notify>,
+}
 
 #[async_trait]
 impl Services for Slow {
@@ -203,8 +215,9 @@ impl Services for Slow {
     async fn call(&self, actor: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
         assert_eq!(actor.namespace, "ns");
         assert_eq!(actor.kind, Kind::Do as i32);
+        self.started.notify_one();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        self.0.store(true, Ordering::SeqCst);
+        self.finished.store(true, Ordering::SeqCst);
         Ok(pb::HttpResponse::default().encode_to_vec())
     }
 }
@@ -214,7 +227,8 @@ impl Services for Slow {
 /// Worker has no storage.
 #[tokio::test]
 async fn replies_wait_for_every_op_of_their_call_and_later_ops_are_refused() {
-    let finished = Arc::new(AtomicBool::new(false));
+    let slow = Slow::default();
+    let (finished, started) = (slow.finished.clone(), slow.started.clone());
     let kept: Arc<Mutex<Option<Arc<dyn HostChannel>>>> = Arc::default();
     let k = kept.clone();
     let mut sandbox = TestSandbox::default();
@@ -223,6 +237,7 @@ async fn replies_wait_for_every_op_of_their_call_and_later_ops_are_refused() {
         Arc::new(move |target, _call, host: Arc<dyn HostChannel>| {
             assert_eq!(target, Target::Worker);
             *k.lock().unwrap() = Some(host.clone());
+            let started = started.clone();
             async move {
                 let fetch = HostOp::Fetch {
                     binding: "OBJ".into(),
@@ -232,8 +247,8 @@ async fn replies_wait_for_every_op_of_their_call_and_later_ops_are_refused() {
                     headers: vec![],
                 };
                 tokio::spawn(async move { host.handle(fetch, Bytes::new()).await.unwrap() });
-                // Let the op enter the gate before answering.
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                // The op is inside the gate before the answer.
+                started.notified().await;
                 Ok(pb::HttpResponse {
                     status: 200,
                     ..Default::default()
@@ -243,7 +258,7 @@ async fn replies_wait_for_every_op_of_their_call_and_later_ops_are_refused() {
         }),
     );
     let sandbox = Arc::new(sandbox);
-    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(Slow(finished.clone())));
+    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(slow));
     for _ in 0..2 {
         finished.store(false, Ordering::SeqCst);
         let spec = ExecutionSpec::Worker {
@@ -280,7 +295,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
         storage: None,
         settings: Arc::new(Settings::default()),
         owner: String::new(),
-        services: Arc::new(Slow(Arc::default())),
+        services: Arc::new(Slow::default()),
         alarm_written: AtomicBool::new(false),
     };
     for op in [
@@ -304,7 +319,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
     };
     let host = Host {
         settings: Arc::new(
-            Slow(Arc::default())
+            Slow::default()
                 .deployment("w", "", 0)
                 .await
                 .unwrap()
@@ -334,7 +349,7 @@ async fn a_dead_process_fails_its_call_as_lost_and_is_launched_again() {
         Arc::new(|_, _, _| async { Err(Error::Handler("connection reset".into())) }.boxed()),
     );
     let sandbox = Arc::new(sandbox);
-    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(Slow(Arc::default())));
+    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(Slow::default()));
     let spec = || ExecutionSpec::Worker {
         worker: "w".into(),
         deployment: String::new(),
@@ -480,6 +495,7 @@ struct Cache {
     entries: Mutex<BTreeMap<Hash, Bytes>>,
     date: Mutex<String>,
     unreadable: AtomicBool,
+    corrupt: AtomicBool,
     stalled: AtomicBool,
     publish_fails: AtomicBool,
     reads: AtomicUsize,
@@ -517,6 +533,9 @@ impl Services for Cache {
         }
         if self.unreadable.load(Ordering::SeqCst) {
             return Err(Error::Handler("the CDN is unavailable".into()));
+        }
+        if self.corrupt.load(Ordering::SeqCst) {
+            return Err(Error::Refused("corrupt entry".into()));
         }
         Ok(self.entries.lock().unwrap().get(key).cloned())
     }
@@ -739,6 +758,15 @@ async fn refused_entries_unreadable_caches_and_failed_compiles_still_serve() {
         fault.store(false, Ordering::SeqCst);
     }
 
+    // A corrupt entry is compiled and published again.
+    cache.corrupt.store(true, Ordering::SeqCst);
+    let (sandbox, executor) = host(&cache, "test-7", |_| {});
+    request(&executor).await;
+    cache.wait_published().await;
+    assert_eq!(outcome(&executor, "rejected"), 1);
+    assert_eq!(compiles(&sandbox), 1);
+    cache.corrupt.store(false, Ordering::SeqCst);
+
     let (_, executor) = host(&cache, "test-8", |s| s.refuses_compiled = true.into());
     request(&executor).await;
     counted(&executor, "compile_failed").await;
@@ -774,5 +802,23 @@ async fn refused_entries_unreadable_caches_and_failed_compiles_still_serve() {
         reads,
         "no compiled form read the cache"
     );
-    assert_eq!(cache.entries.lock().unwrap().len(), 1);
+    assert_eq!(cache.entries.lock().unwrap().len(), 2);
+}
+
+/// Customer SQL stops at its deadline, and an op's results are bounded before they are held.
+#[tokio::test]
+async fn customer_sql_has_a_deadline_and_a_result_budget() {
+    with_tx(|tx| {
+        let past = bedrock_lib::monotonic_now();
+        let late = storage::deadline(past, || execute(tx, &statements(&["SELECT 1"])));
+        assert!(
+            matches!(late, Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted))
+        );
+        let blob = format!("SELECT zeroblob({})", MAX_RESULTS / 4);
+        let large = execute(tx, &statements(&[&blob]));
+        assert!(
+            matches!(large, Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::TooBig))
+        );
+        execute(tx, &statements(&["SELECT zeroblob(1000)"])).unwrap();
+    });
 }

@@ -38,7 +38,8 @@
 //! `ref/*/c{key}`, as replacing an entry leaves the old output's ref key and its path row names only the new one. Every
 //! compute host that publishes holds the write API's token, so hosts trust each other's compiled bytes.
 //!
-//! Limits: a bundle has no CPU or wall-time limit yet, and an object calling itself, or two objects calling each other,
+//! Limits: one storage op's SQL stops after 30 s and answers at most about 50 MB; the bundle's own code has no CPU or
+//! wall-time limit yet, and an object calling itself, or two objects calling each other,
 //! wait on their own input gates.
 
 use std::collections::BTreeMap;
@@ -394,6 +395,11 @@ impl Services for ClientServices {
     }
 
     async fn compiled(&self, key: &Hash) -> Result<Option<Bytes>, Error> {
+        // A corrupt entry is refused, so it is compiled and published again; anything else may pass.
+        let failed = |status: Status| match status.code() {
+            tonic::Code::DataLoss => Error::Refused(format!("corrupt entry: {}", status.message())),
+            _ => unavailable(status),
+        };
         let row = cdn::get_path(
             &self.client,
             deploy::ASSETS,
@@ -402,11 +408,11 @@ impl Services for ClientServices {
             0,
         )
         .await
-        .map_err(unavailable)?;
+        .map_err(failed)?;
         match row {
             Some(row) => cdn::get_artifact_whole(&self.client, &row.sha256)
                 .await
-                .map_err(unavailable),
+                .map_err(failed),
             None => Ok(None),
         }
     }
@@ -516,6 +522,10 @@ impl SandboxExecutor {
                 }
             },
             Ok(Ok(None)) => "miss",
+            Ok(Err(Error::Refused(error))) => {
+                tracing::warn!(%key, %error, "compiled cache entry refused");
+                "rejected"
+            }
             // The entry may well exist, so it is not compiled again.
             Ok(Err(error)) => {
                 tracing::debug!(%key, %error, "compiled cache unreadable");
@@ -779,6 +789,11 @@ const MAX_VALUE: usize = 128 << 10;
 const KV_TABLE: &str =
     "CREATE TABLE IF NOT EXISTS _cf_KV (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID";
 
+/// How long one storage op's SQL may run, on a host thread: Cloudflare's default CPU limit of a request.
+const SQL_LIMIT: Duration = Duration::from_secs(30);
+/// The values all statements of one op may answer, about as JSON, so a query cannot fill the host's memory.
+const MAX_RESULTS: usize = crate::builtin::d1::MAX_RESULT;
+
 fn sql(error: rusqlite::Error) -> Error {
     Error::Handler(format!("SQL: {error}"))
 }
@@ -790,12 +805,13 @@ impl Host {
             .ok_or_else(|| Error::Handler("a Worker has no storage".into()))
     }
 
-    /// Runs `f` as one transaction, after its quorum.
+    /// Runs `f` as one transaction within [`SQL_LIMIT`], after its quorum.
     async fn transaction<R>(
         &self,
         f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
     ) -> Result<R, Error> {
-        self.storage()?.sql(f).await?.map_err(sql)
+        let at = bedrock_lib::monotonic_now() + SQL_LIMIT;
+        Ok(self.storage()?.sql_until(at, f).await?.map_err(sql)?.0)
     }
 
     async fn handle(&self, op: HostOp, body: Bytes) -> Result<HostReply, Error> {
@@ -984,10 +1000,23 @@ fn kv(tx: &Transaction<'_>, op: &HostOp) -> rusqlite::Result<Json> {
 
 /// Customer statements, with the hidden tables, other databases and transaction control refused.
 fn execute(tx: &Transaction<'_>, statements: &[Statement]) -> rusqlite::Result<Vec<Json>> {
-    storage::guarded(|| statements.iter().map(|s| statement(tx, s)).collect())
+    let mut budget = MAX_RESULTS;
+    storage::guarded(tx, || {
+        statements
+            .iter()
+            .map(|s| {
+                storage::in_time()?;
+                statement(tx, s, &mut budget)
+            })
+            .collect()
+    })
 }
 
-fn statement(tx: &Transaction<'_>, statement: &Statement) -> rusqlite::Result<Json> {
+fn statement(
+    tx: &Transaction<'_>,
+    statement: &Statement,
+    budget: &mut usize,
+) -> rusqlite::Result<Json> {
     let mut prepared = tx.prepare(&statement.sql)?;
     let columns: Vec<String> = prepared.column_names().map(String::from).collect();
     let params: Vec<Value> = statement.params.iter().map(to_sql).collect();
@@ -995,9 +1024,23 @@ fn statement(tx: &Transaction<'_>, statement: &Statement) -> rusqlite::Result<Js
     let mut rows = prepared.query(rusqlite::params_from_iter(params))?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        let values = (0..columns.len())
-            .map(|i| row.get_ref(i).map(to_json))
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut values = Vec::with_capacity(columns.len());
+        for i in 0..columns.len() {
+            let value = row.get_ref(i)?;
+            // Weighed before it is held: a blob's bytes become a JSON array of numbers.
+            let weight = match value {
+                ValueRef::Blob(b) => 4 * b.len() + 12,
+                ValueRef::Text(t) => t.len() + 2,
+                _ => 24,
+            };
+            *budget = budget.checked_sub(weight).ok_or_else(|| {
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_TOOBIG),
+                    Some(format!("the results exceed {MAX_RESULTS} bytes")),
+                )
+            })?;
+            values.push(to_json(value));
+        }
         out.push(Json::Array(values));
     }
     drop(rows);

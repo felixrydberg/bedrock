@@ -70,6 +70,8 @@ const BULK_MAX_BYTES: usize = 256;
 const PUBLIC_TIMEOUT: Duration = Duration::from_secs(60);
 /// The bound of a request to a deployment already served, also while a node it would ask is down.
 const SERVING_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a deploy may take to reach its pause.
+const PAUSE_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub async fn run(options: super::Options) -> Result<Outcome, Violation> {
     if workerd().is_none() {
@@ -312,6 +314,21 @@ async fn answers(gateway: &Node, check: &Check, timeout: Duration) -> Result<(),
             gateway.name
         ),
     ))
+}
+
+/// Waits for the deploy `task` to pause, failing `invariant` when it ends first or never pauses.
+async fn pause<T: std::fmt::Debug>(
+    paused: oneshot::Receiver<()>,
+    task: &mut tokio::task::JoinHandle<T>,
+    invariant: &'static str,
+) -> Result<(), Violation> {
+    tokio::select! {
+        got = tokio::time::timeout(PAUSE_TIMEOUT, paused) => match got {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(broke(invariant, "the deploy never paused".into())),
+        },
+        ended = task => Err(broke(invariant, format!("the deploy ended before its pause: {ended:?}"))),
+    }
 }
 
 fn request<'a>(worker: &str, id: &'a str, files: &'a [File]) -> Deploy<'a> {
@@ -588,16 +605,11 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     let kill_at = StdRng::seed_from_u64(cluster.options.seed).gen_range(1..total);
     let app3 = app("app-3");
     let (counting, paused) = d.counting(Some(kill_at));
-    let killed = {
+    let mut killed = {
         let (deployer, files) = (d.deployer(counting.clone()), app3.clone());
         tokio::spawn(async move { deployer.deploy(request("app", "app-3", &files)).await })
     };
-    paused.await.map_err(|_| {
-        broke(
-            "Killed",
-            format!("the deploy never reached commit {kill_at}"),
-        )
-    })?;
+    pause(paused, &mut killed, "Killed").await?;
     killed.abort();
     if !killed.await.is_err_and(|e| e.is_cancelled()) {
         return Err(broke(
@@ -646,13 +658,11 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     // 4. Relays killed between a deploy's CDN bulks.
     let app4 = app("app-4");
     let (counting, paused) = d.counting(Some(0));
-    let deploying = {
+    let mut deploying = {
         let (deployer, files) = (d.deployer(counting.clone()), app4.clone());
         tokio::spawn(async move { deployer.deploy(request("app", "app-4", &files)).await })
     };
-    paused
-        .await
-        .map_err(|_| broke("RelayKilled", "the deploy committed no CDN bulk".into()))?;
+    pause(paused, &mut deploying, "RelayKilled").await?;
     let relays = [
         named(run, "relay-eu-1"),
         named(run, "relay-us-1"),
