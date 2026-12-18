@@ -15,8 +15,10 @@ use bedrock_lib::kv::{
     self, Get, Item, List, Mutation, Record, Reply, Stored, Write, request::Operation,
 };
 use bedrock_lib::membership;
+use bedrock_lib::placement;
 use bedrock_lib::replication::pb;
-use bedrock_lib::transport::{Caller, Peers};
+use bedrock_lib::transport::Caller;
+use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prost::Message;
 use serde::Deserialize;
@@ -33,13 +35,13 @@ pub struct Values {
     client: Arc<Client>,
     directory: Arc<kv::DirectoryView>,
     members: Arc<membership::View>,
-    peers: Arc<Peers>,
     node_id: String,
     cell: String,
     cache: Arc<ValueCache>,
     misses: Arc<Coalescer<(String, Vec<u8>), Landed>>,
     limiter: Arc<Limiter>,
     latency: Histogram,
+    extra_fills: Counter,
 }
 
 impl Values {
@@ -47,7 +49,6 @@ impl Values {
         admin: &bedrock_lib::admin::Admin,
         directory: Arc<kv::DirectoryView>,
         members: Arc<membership::View>,
-        peers: Arc<Peers>,
         node_id: String,
         cell: String,
         budget_bytes: u64,
@@ -59,11 +60,16 @@ impl Values {
             "Customer-KV single-key read latency through the cell value cache",
             latency.clone(),
         );
+        let extra_fills = Counter::default();
+        admin.register(
+            "kv_value_cache_extra_fills",
+            "Values fetched from the namespace actor by a cache other than the key's first-ranked one",
+            extra_fills.clone(),
+        );
         Self {
             client: directory.client.clone(),
             directory,
             members,
-            peers,
             node_id,
             cell,
             cache: Arc::new(ValueCache::new(admin, budget_bytes)),
@@ -74,6 +80,7 @@ impl Values {
                 &metrics,
             )),
             latency,
+            extra_fills,
         }
     }
 
@@ -176,6 +183,14 @@ impl Values {
         if let Some(bytes) = &value {
             self.cache
                 .fill_at(&record.id, key, bytes, expiration, reply.revision, started);
+            let hash = placement::hash_of("kv", &record.id, key);
+            if let Ok(members) = self.members.members()
+                && placement::rank(hash, members.values())
+                    .first()
+                    .is_some_and(|preferred| preferred.node_id != self.node_id)
+            {
+                self.extra_fills.inc();
+            }
         }
         Ok(pb::GetReply {
             revision: reply.revision,
@@ -203,11 +218,10 @@ impl Values {
         minimum: u64,
     ) -> Result<pb::GetReply, Status> {
         let members = self.members.members()?;
-        let hash = bedrock_lib::placement::hash_of("kv", &record.id, key);
-        let candidates =
-            bedrock_lib::relays::sources::readers(members.values(), self.peers.health(), hash);
+        let candidates = self.client.kv_caches(members.values(), &record.id, key);
         let mut last = Status::unavailable("no healthy KV cache in this cell");
         for member in candidates {
+            let _busy = self.client.spread().busy(&member.address);
             let result = if member.node_id == self.node_id {
                 self.local(record, key, minimum).await
             } else {
@@ -246,6 +260,9 @@ impl Values {
                             value: None,
                             ..reply
                         });
+                    }
+                    if reply.value.is_some() {
+                        self.client.kv_found(&record.id, key);
                     }
                     // Do not cache a peer answer: it would reset the source cache's TTL.
                     return Ok(reply);

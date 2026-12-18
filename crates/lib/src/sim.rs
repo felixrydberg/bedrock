@@ -13,7 +13,7 @@ use tonic::Status;
 use crate::storage::StorageEngine;
 use crate::storage::memory::MemoryEngine;
 use crate::storage::namespace::NamespaceFactory;
-use crate::storage::sim::MemoryFactory;
+use crate::storage::sim::{MemoryFactory, SimArtifacts};
 
 /// What happens to one call: `Err` fails it unsent. `Ok(Some(status))` lets it run and reports `status` instead of its
 /// result, so a call and its lost response are decided together.
@@ -77,4 +77,24 @@ pub async fn around<T>(
     let lost = rpc(addr).await?;
     let result = call.await;
     lost.map_or(result, Err)
+}
+
+/// Opens S3's artifacts for `None`, or a CDN node's artifact cache under its data directory (#85 / B-59).
+pub type ArtifactsOpener = Box<dyn Fn(Option<&Path>) -> Arc<SimArtifacts>>;
+
+thread_local! {
+    static ARTIFACTS: RefCell<Option<Rc<ArtifactsOpener>>> = const { RefCell::new(None) };
+}
+
+/// Installs where this thread's simulation keeps artifacts. Apart from [`Hooks`], which most harnesses install without
+/// CDN nodes.
+pub fn install_artifacts(opener: ArtifactsOpener) {
+    ARTIFACTS.with_borrow_mut(|installed| *installed = Some(Rc::new(opener)));
+}
+
+/// S3's artifacts for `None`, or the cache under `data_dir`; `None` when no harness installed them.
+pub fn artifacts(data_dir: Option<&Path>) -> Option<Arc<SimArtifacts>> {
+    ARTIFACTS
+        .with_borrow(Clone::clone)
+        .map(|opener| opener(data_dir))
 }

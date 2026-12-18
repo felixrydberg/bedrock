@@ -27,7 +27,7 @@ use crate::admin::Admin;
 use crate::datasets::capabilities::{GATEWAY, QUICKSILVER};
 use crate::membership::{self, Directories};
 use crate::placement;
-use crate::relays::sources::{Sources, readers};
+use crate::relays::sources::{Sources, Spread, readers};
 use crate::replication::pb;
 use crate::transport::{Class, Peers, tls};
 
@@ -108,6 +108,8 @@ pub fn target_of<T>(request: &tonic::Request<T>) -> Result<(String, String), Sta
 /// A service's published membership namespace in this cell, as one relay returned it.
 pub struct Table {
     pub revision: u64,
+    /// The relay had applied its whole control log when it answered.
+    pub current: bool,
     pub members: BTreeMap<String, pb::Member>,
     pub directories: Directories,
 }
@@ -130,6 +132,7 @@ pub struct Client {
     home: Option<Location>,
     tables: Mutex<BTreeMap<String, (Arc<Table>, Instant)>>,
     sources: Sources,
+    spread: Spread,
     refreshes: Family<RefreshLabels, Counter>,
 }
 
@@ -149,6 +152,7 @@ impl Client {
             home: None,
             tables: Mutex::default(),
             sources: Sources::default(),
+            spread: Spread::new(admin),
             refreshes,
         }
     }
@@ -163,13 +167,34 @@ impl Client {
             home: None,
             tables: Mutex::default(),
             sources: Sources::default(),
+            spread: Spread::default(),
             refreshes: Family::default(),
         }
     }
 
-    /// Real-traffic peer reachability tracker shared with this client's transport pool.
-    pub fn health(&self) -> &crate::health::Health {
-        self.peers.health()
+    /// Hot-key spreading for customer-KV reads (#88 / B-41): hold [`Spread::busy`] across each call to a cache, and
+    /// report every value returned with [`Client::kv_found`].
+    pub fn spread(&self) -> &Spread {
+        &self.spread
+    }
+
+    /// The customer-KV value caches to ask for `key` of `namespace`, in order: [`readers`] with a hot key's least busy
+    /// promoted cache first ([`Spread::order`]).
+    pub fn kv_caches<'a>(
+        &self,
+        members: impl IntoIterator<Item = &'a pb::Member>,
+        namespace: &str,
+        key: &[u8],
+    ) -> Vec<&'a pb::Member> {
+        let hash = placement::hash_of("kv", namespace, key);
+        let readers = readers(members, self.peers.health(), hash);
+        self.spread.order(hash, readers)
+    }
+
+    /// A read of `key` of `namespace` returned a value ([`Spread::found`]).
+    pub fn kv_found(&self, namespace: &str, key: &[u8]) {
+        let hash = placement::hash_of("kv", namespace, key);
+        self.spread.found(hash);
     }
 
     /// Adds sibling cells' relays, by cell, for [`Client::routes_in`].
@@ -299,6 +324,7 @@ impl Client {
                         membership::parse(reply.entries.into_iter().map(|e| Ok((e.key, e.value))))?;
                     let table = Arc::new(Table {
                         revision: reply.revision,
+                        current: reply.current,
                         members,
                         directories,
                     });

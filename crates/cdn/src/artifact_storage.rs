@@ -38,8 +38,10 @@ pub use self::foyer::Foyer;
 mod filesystem;
 #[cfg(not(madsim))]
 pub use self::filesystem::Filesystem;
+mod l1;
+pub use self::l1::L1;
 
-pub use bedrock_lib::cdn::{BUDGET, Body, CHUNK, Hash, Manifest, Origin};
+pub use bedrock_lib::cdn::{BUDGET, Body, CHUNK, Hash, Manifest, Object, Origin};
 use bedrock_lib::cdn::{error_context, over_budget};
 
 /// A body of one chunk.
@@ -103,7 +105,7 @@ pub trait CacheStorage: Send + Sync {
     }
     /// Removes the artifact; removing an absent one succeeds.
     async fn delete(&self, hash: &Hash) -> StorageResult<()>;
-    /// The local artifact inventory, with sizes, in hash order. It survives restarts.
+    /// The local artifact inventory, with sizes, in hash order. The L2 adapters keep it across restarts.
     fn inventory(&self) -> StorageResult<Vec<(Hash, u64)>>;
     /// Bytes of artifacts in the inventory.
     fn usage(&self) -> StorageResult<u64>;
@@ -176,6 +178,24 @@ impl Artifacts {
             .into_iter()
             .map(|(hash, _)| hash)
             .collect())
+    }
+
+    /// The cached artifacts with their sizes, as [`Artifacts::inventory`] has them (#92 / B-44's storage pressure).
+    pub fn sizes(&self) -> StorageResult<std::collections::BTreeMap<Hash, u64>> {
+        if !self.healthy() {
+            return Err(quarantined());
+        }
+        Ok(self.cache.inventory()?.into_iter().collect())
+    }
+
+    /// Removes the cached copy (#92 / B-44); S3 keeps the artifact.
+    pub async fn evict(&self, hash: &Hash) -> StorageResult<()> {
+        self.cache.delete(hash).await
+    }
+
+    /// The origin, for garbage collection (#92 / B-44).
+    pub fn origin(&self) -> &Arc<dyn Origin> {
+        &self.origin
     }
 
     /// The verified artifact, or `Ok(None)` when the origin has no artifact by that hash.
@@ -279,7 +299,7 @@ impl Artifacts {
             )),
             Err(error) => error,
         };
-        self.evict(hash, &error).await;
+        self.evict_damaged(hash, &error).await;
         None
     }
 
@@ -418,12 +438,12 @@ impl Artifacts {
             },
             Err(error) => (error, true),
         };
-        self.evict(hash, &error).await;
+        self.evict_damaged(hash, &error).await;
         if failed { Err(error) } else { Ok(None) }
     }
 
     /// Evicts and reports a damaged or unreadable cached artifact.
-    async fn evict(&self, hash: &Hash, error: &StorageError) {
+    async fn evict_damaged(&self, hash: &Hash, error: &StorageError) {
         tracing::warn!(%hash, %error, "evicting a damaged cached artifact");
         self.health.report_contained(DATASET, LAYER, error);
         if let Err(error) = self.cache.delete(hash).await {

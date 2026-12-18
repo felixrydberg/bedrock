@@ -11,9 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use prometheus_client::encoding::EncodeLabelSet;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
 use tokio::time::Instant;
 
 use super::ranges::hits;
+use crate::admin::Admin;
 use crate::health::Health;
 use crate::placement::{self, Directory, State};
 use crate::replication::pb;
@@ -149,6 +153,185 @@ fn healthy<'a>(health: &Health, candidates: Vec<&'a pb::Member>) -> Vec<&'a pb::
         .into_iter()
         .filter(|m| usable.contains(m.address.as_str()))
         .collect()
+}
+
+/// Most cell value caches one hot customer-KV key is spread over (#88 / B-41).
+pub const SPREAD_MAX: usize = 4;
+/// Reads per second of one key, at one caller, that earn it one more cache.
+// ponytail: a starting value, not a measurement; raise it if real caches serve far more reads than this before they strain.
+pub const HOT_READS_PER_SECOND: u32 = 50;
+const SECOND: Duration = Duration::from_secs(1);
+/// Counters in each of the read-rate sketch's four rows.
+const ROW: usize = 1 << 14;
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct Choice {
+    cache: &'static str,
+}
+
+/// Hot-key promotion for customer-KV reads (#88 / B-41), from this caller's own traffic only: no heartbeat, no reply
+/// field. A key whose reads return a value ([`Spread::found`]) at least [`HOT_READS_PER_SECOND`] here is spread over its
+/// first `1 + rate / HOT_READS_PER_SECOND` healthy rendezvous-ranked caches, at most [`SPREAD_MAX`], and each read goes
+/// to the one this caller has the fewest calls in flight to. Missing keys earn no heat: caches do not hold absences, so
+/// spreading one would only split the single cache that coalesces its actor fetches.
+///
+/// Each cache fills from the namespace actor on its own miss, coalesced and bounded there: one fetch per cache window
+/// for a value the cache admits. Caches never copy from each other, which would restart the window; reads without a
+/// minimum revision may see an older live value after a newer one (`kv_actor.tla` `SpreadAgree`). Spreading spreads
+/// reads, not the writer's capacity.
+#[derive(Default)]
+pub struct Spread {
+    state: Mutex<Rates>,
+    reads: Family<Choice, Counter>,
+    promotions: Counter,
+}
+
+#[derive(Debug)]
+struct Rates {
+    started: Instant,
+    /// Reads per key this second and last second, in count-min sketches of four rows.
+    current: Vec<u32>,
+    previous: Vec<u32>,
+    /// Calls this caller has in flight, by peer address.
+    busy: BTreeMap<String, u32>,
+    /// Most caches a key can have: [`SPREAD_MAX`], or fewer when fewer were ready at the last read.
+    limit: usize,
+}
+
+impl Default for Rates {
+    fn default() -> Self {
+        Self {
+            started: crate::monotonic_now(),
+            current: vec![0; 4 * ROW],
+            previous: vec![0; 4 * ROW],
+            busy: BTreeMap::new(),
+            limit: SPREAD_MAX,
+        }
+    }
+}
+
+impl Rates {
+    fn slots(hash: u64) -> [usize; 4] {
+        std::array::from_fn(|row| {
+            // SplitMix64 per row, so rows collide independently.
+            let mut z = hash ^ (row as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            row * ROW + (z ^ (z >> 31)) as usize % ROW
+        })
+    }
+
+    fn estimate(counts: &[u32], slots: &[usize; 4]) -> u32 {
+        slots.iter().map(|&s| counts[s]).min().unwrap_or(0)
+    }
+
+    /// Starts a new second when the current one is over.
+    fn roll(&mut self) {
+        let now = crate::monotonic_now();
+        let elapsed = now.duration_since(self.started);
+        if elapsed < SECOND {
+            return;
+        }
+        self.previous = std::mem::replace(&mut self.current, vec![0; 4 * ROW]);
+        if elapsed >= 2 * SECOND {
+            self.previous.fill(0);
+        }
+        // Whole seconds only, so heat never outlives the second after its own, however late this call comes.
+        self.started += Duration::from_secs(elapsed.as_secs());
+    }
+}
+
+impl Spread {
+    pub fn new(admin: &Admin) -> Self {
+        let spread = Self::default();
+        admin.register(
+            "kv_spread_reads",
+            "Customer-KV reads by the cache chosen: the key's preferred one, or another its heat promoted it to",
+            spread.reads.clone(),
+        );
+        admin.register(
+            "kv_spread_promotions",
+            "Times a key's reads within one second earned it one more cache; neither the caches in use nor copies held",
+            spread.promotions.clone(),
+        );
+        spread
+    }
+
+    /// Returns `readers` ([`readers`], preferred first) of `hash` (`hash_of("kv", namespace, key)`) with the cache to
+    /// ask first in front and the rest in rank order behind it, for fallback.
+    pub fn order<'a>(&self, hash: u64, mut readers: Vec<&'a pb::Member>) -> Vec<&'a pb::Member> {
+        if readers.is_empty() {
+            return readers;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.roll();
+        state.limit = SPREAD_MAX.min(readers.len());
+        let slots = Rates::slots(hash);
+        let found = Rates::estimate(&state.current, &slots);
+        let rate = found.max(Rates::estimate(&state.previous, &slots));
+        let caches = (1 + (rate / HOT_READS_PER_SECOND) as usize).min(state.limit);
+        // Least busy among the first `caches`; ties rotate with the read count, so idle caches share the key too.
+        let chosen = (0..caches)
+            .map(|i| (found as usize + i) % caches)
+            .min_by_key(|&i| state.busy.get(&readers[i].address).copied().unwrap_or(0))
+            .unwrap_or(0);
+        drop(state);
+        let cache = if chosen == 0 { "preferred" } else { "promoted" };
+        self.reads.get_or_create(&Choice { cache }).inc();
+        readers[..=chosen].rotate_right(1);
+        readers
+    }
+
+    /// A read of the key hashed to `hash` (`hash_of("kv", namespace, key)`) returned a value: the only thing that heats
+    /// a key.
+    pub fn found(&self, hash: u64) {
+        let mut state = self.state.lock().unwrap();
+        state.roll();
+        let slots = Rates::slots(hash);
+        for &slot in &slots {
+            state.current[slot] = state.current[slot].saturating_add(1);
+        }
+        let rate = Rates::estimate(&state.current, &slots);
+        // The read that earns the key another cache this second.
+        if rate.is_multiple_of(HOT_READS_PER_SECOND)
+            && ((rate / HOT_READS_PER_SECOND) as usize) < state.limit
+        {
+            self.promotions.inc();
+        }
+    }
+
+    /// A call to `address` is in flight until the returned guard drops.
+    pub fn busy(&self, address: &str) -> Busy<'_> {
+        *self
+            .state
+            .lock()
+            .unwrap()
+            .busy
+            .entry(address.to_owned())
+            .or_default() += 1;
+        Busy {
+            spread: self,
+            address: address.to_owned(),
+        }
+    }
+}
+
+/// One call in flight to a peer, for [`Spread::order`]'s load balance.
+pub struct Busy<'a> {
+    spread: &'a Spread,
+    address: String,
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        let mut state = self.spread.state.lock().unwrap();
+        if let Some(count) = state.busy.get_mut(&self.address) {
+            *count -= 1;
+            if *count == 0 {
+                state.busy.remove(&self.address);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

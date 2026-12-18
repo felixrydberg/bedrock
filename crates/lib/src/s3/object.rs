@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use object_store::aws::{AmazonS3Builder, Checksum, S3ConditionalPut};
+use object_store::aws::{AmazonS3, AmazonS3Builder, Checksum, S3ConditionalPut};
 use object_store::path::Path;
 use object_store::{
     Attribute, ClientOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutResult,
@@ -16,6 +16,11 @@ use crate::storage::{StorageError, StorageResult};
 
 /// Native strict create/CAS, range reads and multipart I/O, shared by all consumers.
 pub fn object_store(config: &S3Config) -> StorageResult<Arc<dyn ObjectStore>> {
+    Ok(amazon_s3(config)? as Arc<dyn ObjectStore>)
+}
+
+/// The S3 client itself, which also signs requests `object_store` does not make (#92 / B-44's version deletes).
+pub fn amazon_s3(config: &S3Config) -> StorageResult<Arc<AmazonS3>> {
     if config.max_attempts == 0 || config.attempt_timeout_ms == 0 {
         return Err(StorageError::Unsupported(context(
             "configuration",
@@ -47,7 +52,7 @@ pub fn object_store(config: &S3Config) -> StorageResult<Arc<dyn ObjectStore>> {
         )
         .with_retry(retries)
         .build()
-        .map(|store| Arc::new(store) as Arc<dyn ObjectStore>)
+        .map(Arc::new)
         .map_err(|_| {
             StorageError::Unsupported(context("configuration", "invalid S3 client configuration"))
         })

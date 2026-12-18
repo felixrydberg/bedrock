@@ -5,7 +5,9 @@
 #   scripts/tlc.sh          Every model, then every bug: many hours since per-point health (#103 / B-62); `handoff` alone
 #                           took 2 hours at 4 workers, and `handoff-volume-faulty` did not finish in 2.5 (membership.md).
 #                           It leaves out handoff-ranges, which did not finish (its bugs only run with it).
-#   scripts/tlc.sh handoff-ranges   That model and its bugs.
+#                           It also skips passing appointed_writer and appointed_writer-members, whose full passes
+#                           have not been run (appointed_writer.md); their bugs still run.
+#   scripts/tlc.sh handoff-ranges   That model and its bugs; likewise appointed_writer, appointed_writer-members.
 #   scripts/tlc.sh bugs     Only the bugs: about 40 minutes, mostly volume-base's previous.
 #   scripts/tlc.sh relays   One model and its bugs.
 #
@@ -64,6 +66,7 @@ cell buffered DurableCommit
 cell uncommitted CommittedApply
 cell cas OrderedCAS
 cell torn AtomicApply
+cell lagging-answer CurrentStart
 relays skip OrderedCoverage
 relays lease ProtectedBootstrap
 relays gc ProtectedTail
@@ -100,6 +103,24 @@ raft_members-small early CaughtUp
 raft_members-two two Agree
 raft_members-four term Chosen
 raft_members-four domain DomainsKept
+appointed_writer-log minority SequencerComplete
+appointed_writer-log any SequencerComplete
+appointed_writer-log old-term CommittedKept
+appointed_writer-log unfenced-append CommittedKept
+appointed_writer-log truncate CommittedKept
+appointed_writer-log resume CommittedKept
+appointed_writer-log seal-once CanFailOver
+appointed_writer-log no-cas OneSequencer
+appointed_writer-log late-answer CommittedKept
+appointed_writer unconfirmed FreshRead
+appointed_writer unfenced NoRegression
+appointed_writer regress NoRegression
+appointed_writer reach NoLaterRead
+appointed_writer reach NoLaterPublish
+appointed_writer-members-log empty CommittedKept
+appointed_writer-members-log new-only SequencerComplete
+appointed_writer-members-log reach NoMovedCommit
+appointed_writer-single new-only Agreement
 kv_actor bulk AtomicBuffered
 kv_actor torn AtomicCommitted
 kv_actor ack NoLostAck
@@ -168,6 +189,12 @@ kv_actor-review cache-regress CacheMonotonic
 kv_actor-review cache-ttl CacheLifetime
 kv_actor-review minimum ReadMinimum
 kv_actor-review expired ReadVisibility
+kv_actor-spread cache-regress CacheMonotonic
+kv_actor-spread cache-ttl CacheLifetime
+kv_actor-spread cache-copy CacheAge
+kv_actor-spread minimum ReadMinimum
+kv_actor-spread expired ReadVisibility
+kv_actor-spread none SpreadAgree
 kv_admission admin-bypass PurgeAuthorized
 kv_admission stale-floor KnownDeletionFences
 publisher unconditional NoLostUpdate
@@ -218,6 +245,27 @@ handoff-volume-faulty early-report ReadyCopied
 handoff-volume-faulty no-gen ReadyCopied
 handoff-cdn streams-only BytesHeld
 handoff-cdn vacuous BytesHeld
+handoff-cdn evict-in-use BytesHeld
+cdn_gc create Kept
+cdn_gc create-manifest ManifestKept
+cdn_gc unversioned Kept
+cdn_gc no-grace Kept
+cdn_gc no-refresh Kept
+cdn_gc stale Kept
+cdn_gc ungated Kept
+cdn_gc unowned Kept
+cdn_gc none Reclaims
+cdn_gc none Sweeps
+cdn_gc none Strands
+cdn_gc none Outlasts
+cdn_gc-split slow Own
+cdn_gc-split one-read Own
+cdn_gc-split none Deletes
+cdn_idle no-ask InUse
+cdn_idle silent InUse
+cdn_idle forget InUse
+cdn_idle refetch StaysOut
+cdn_idle none Settles
 follows untagged NoFalseGap
 follows ahead HeldBeforeNext
 merge lower GapFreeApply
@@ -321,10 +369,11 @@ bug() {
     fi
 }
 
-models="websocket_transport websockets websockets-local alarms relays cells freshness follows merge materialized raft_writer raft_writer-durable raft_writer-small raft_members raft_members-small raft_members-two raft_members-four kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher deploy membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty handoff-cdn cell volume-base volume-handoff volume-wipe volume-rewipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small placement placement-single"
+models="websocket_transport websockets websockets-local alarms relays cells freshness follows merge materialized raft_writer raft_writer-durable raft_writer-small raft_members raft_members-small raft_members-two raft_members-four appointed_writer appointed_writer-small appointed_writer-log appointed_writer-members appointed_writer-members-log appointed_writer-single kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_actor-spread kv_admission publisher deploy membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty handoff-cdn cdn_gc cdn_gc-split cdn_idle cell volume-base volume-handoff volume-wipe volume-rewipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small placement placement-single"
+slow="appointed_writer appointed_writer-members"
 case "${1:-}" in
     bugs) ;;
-    "") for model in $models; do pass "$model"; done ;;
+    "") for model in $models; do [[ " $slow " == *" $model "* ]] || pass "$model"; done ;;
     *) models="$1"; pass "$1" ;;
 esac
 while read -r model value invariant; do

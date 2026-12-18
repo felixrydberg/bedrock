@@ -458,6 +458,25 @@ fn minority_never_acknowledges_or_publishes_a_proposal() {
     assert_eq!(reopened.raw.raft.term, term);
 }
 
+/// #107 / B-66: the routes a starting volume node trusts come from relays that applied all they logged.
+#[test]
+fn a_relay_with_a_logged_but_unapplied_write_is_not_current() {
+    let mut cluster = Cluster::new();
+    let current = |cluster: &Cluster| -> Vec<bool> {
+        let saved = |a: &Actor| a.control.store.0.read().unwrap().current();
+        cluster.actors.iter().map(saved).collect()
+    };
+    assert_eq!(current(&cluster), [false; 3], "no leader yet");
+    cluster.elect(0);
+    assert_eq!(current(&cluster), [true; 3]);
+    let term = cluster.actors[0].raw.raft.term;
+    let _result = cluster.propose(0, write("logged", 0, term, b"v"));
+    // The second voter logs the write, but its acknowledgement is lost; the third never gets it.
+    cluster.pump(|from, to| from == 1 || to == 2);
+    assert_eq!(current(&cluster), [false, false, true]);
+    assert_eq!(cluster.actors[1].control.head("cdn.sto-1").unwrap(), 0);
+}
+
 #[test]
 fn corrupted_voters_fail_closed_and_a_surviving_majority_can_commit() {
     let mut cluster = Cluster::new();

@@ -4,7 +4,8 @@
 //! catch an invariant breaking.
 //!
 //! The load writes Quicksilver and CDN keys through the API and reads them back through the shared client, and drives
-//! customer KV through `bedrock-kv` ([`kv`], #77 / B-58). An observer follows `quicksilver/infrastructure` event by event
+//! customer KV through `bedrock-kv` ([`kv`], #77 / B-58). It publishes, reads, retrieves and releases CDN deployments
+//! through the write API and `bedrock-cdn`, with faults in S3 and the artifact caches ([`cdn`], #85 / B-59). An observer follows `quicksilver/infrastructure` event by event
 //! into the history, which so also knows the namespace records `bedrock-kv` commits there.
 //!
 //! Each run has two phases. Safety: faults run continuously. Liveness: faults stop and everything must converge within
@@ -18,6 +19,8 @@
 //! [`OPEN`]. `BEDROCK_VOPR_FAULTS=storage,rpc` restricts the classes a seed may pick.
 #![cfg(madsim)]
 
+#[path = "vopr/cdn.rs"]
+mod cdn;
 #[path = "vopr/kv.rs"]
 mod kv;
 
@@ -44,11 +47,11 @@ use bedrock_lib::relays::client::{Selection, Session, Target, applied_at, applie
 use bedrock_lib::relays::ranges::overlaps;
 use bedrock_lib::replication::materialized::Retention;
 use bedrock_lib::replication::pb;
-use bedrock_lib::sim::{Hooks, install};
+use bedrock_lib::sim::{Hooks, install, install_artifacts};
 use bedrock_lib::storage::namespace::NamespaceFactory;
 use bedrock_lib::storage::sim::{
-    Access, Bug, Disks, Fault, Faults, Fingerprint, Frozen, SimEngine, SimFactory, StoreAccess,
-    StoreFault, StoreFaults,
+    Access, ArtifactAccess, ArtifactFault, ArtifactFaults, Bug, Disks, Fault, Faults, Fingerprint,
+    Frozen, SimEngine, SimFactory, StoreAccess, StoreFault, StoreFaults,
 };
 use bedrock_lib::storage::{KeyRange, Snapshot, StorageEngine, l2_parts, l2_span};
 use bedrock_lib::transport::Peers;
@@ -95,6 +98,15 @@ const REGRESSIONS: &[(u64, &str)] = &[
     // volume/store.rs (#77 / B-58): range marked repaired healed only once mark was lifted.
     // `a_range_marked_repaired_heals_only_once_the_mark_is_lifted`.
     (133, ALL),
+    // volume/store (#85 / B-59): two bootstrap owners of a range whose first hold failed each forgot another range, and
+    // that made their whole store untrusted. Each then repaired the never-held range with the other as a required
+    // source, so the range had one holder and KV actors there no quorum. Trust is now per span.
+    // `a_forgotten_range_leaves_a_never_held_range_trusted`.
+    (16, ALL),
+    // replication/writer (#85 / B-59): the writer reopened a namespace and lost the new handle too, so a late fence on the
+    // first handle passed for another writer's. The namespace then refused every write while the API stayed ready.
+    // `a_fence_from_its_own_reopen_does_not_stop_a_single_voter`.
+    (161, ALL),
     // replication/quorum.rs (#169 / B-09b): failed write log write stopped writer without exiting.
     // `a_failed_write_log_write_stops_the_writer`.
     (5, ALL),
@@ -216,8 +228,10 @@ const _: () = assert!(bedrock_lib::health::scrub::pass(2).as_secs() * 2 < LIVENE
 /// Events expire quickly, so cleanup and obsolete-cursor bootstraps happen during a run.
 const EVENT_RETENTION_MS: u64 = 20_000;
 /// Retry records expire within a soak, but only after a client's retries of one write have finished, or a retry would rightly
-/// apply again.
-const RETRY_RETENTION_MS: u64 = 120_000;
+/// apply again. A client retries through an outage that can last until the liveness bound (seed 97 retried for 146 s
+/// after the CDN load moved its schedule, #85 / B-59).
+const RETRY_RETENTION_MS: u64 = 600_000;
+const _: () = assert!(RETRY_RETENTION_MS >= 2 * LIVENESS_BOUND.as_secs() * 1000);
 /// Replay history ages out during a run. The default windows outlast any run.
 const REPLAY_WINDOW_MS: u64 = 30_000;
 /// A process unready this long is restarted, as a supervisor would. A dataset that fails to open stays unready until then.
@@ -264,6 +278,8 @@ enum Deliberate {
     Wedged(&'static str),
     /// One answer of a request type is misreported to its checker, proving the checker reads it (#77 / B-58).
     Garble(Garble),
+    /// S3 acknowledges artifact uploads it never stores (#85 / B-59).
+    LostArtifact,
 }
 
 /// The request type whose answer [`Deliberate::Garble`] misreports.
@@ -297,6 +313,22 @@ pub enum Garble {
     DeletedRead,
     /// A Quicksilver or CDN read's value, reported missing.
     Get,
+    /// A CDN publish leaves out one file (#85 / B-59).
+    Publish,
+    /// A CDN release leaves one path row and its ref key behind.
+    Release,
+    /// A CDN release deletes ref keys before path rows.
+    Unreferenced,
+    /// A CDN path row's value.
+    Path,
+    /// A retrieved artifact's bytes.
+    Artifact,
+    /// #85 / B-59: a retrieved artifact range arrives changed.
+    Range,
+    /// An owner's copy of a referenced artifact, once faults stop, reported missing.
+    Held,
+    /// Answers to artifact retrievals, once faults stop, reported failed.
+    Served,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -837,6 +869,10 @@ struct Run {
     pending: Mutex<Vec<Pending>>,
     /// The customer-KV load (#77 / B-58).
     kv: kv::Load,
+    /// The CDN load (#85 / B-59).
+    cdn: cdn::Load,
+    /// S3's artifacts and the CDN nodes' caches.
+    artifacts: Arc<cdn::Artifacts>,
     bug: Option<Deliberate>,
     writes: Mutex<Writes>,
 }
@@ -2187,6 +2223,8 @@ struct Outcome {
     arrival: String,
     /// Customer-KV answers by request type.
     kv: BTreeMap<&'static str, u64>,
+    /// CDN answers by request type (#85 / B-59).
+    cdn: BTreeMap<&'static str, u64>,
     /// Checks skipped because a bootstrap left their revision unknown (#77 / B-58).
     blind: u64,
 }
@@ -2228,6 +2266,11 @@ async fn scenario(options: Options) -> Result<Outcome, Violation> {
             Box::new(rpc::hook(strikes, fingerprint))
         },
     });
+    let artifacts = cdn::Artifacts::new(&chaos, options.bug);
+    install_artifacts({
+        let artifacts = artifacts.clone();
+        Box::new(move |dir| artifacts.open(dir))
+    });
     let run = Arc::new(Run {
         chaos,
         disks,
@@ -2247,6 +2290,8 @@ async fn scenario(options: Options) -> Result<Outcome, Violation> {
         last_ack: Mutex::default(),
         pending: Mutex::default(),
         kv: kv::Load::default(),
+        cdn: cdn::Load::default(),
+        artifacts,
         bug: options.bug,
         writes: Mutex::default(),
     });
@@ -2278,6 +2323,7 @@ async fn drive(
     tokio::spawn(sampler(run.clone(), processes.clone()));
     let reader = tokio::spawn(reader(run.clone()));
     kv::start(&run);
+    cdn::start(&run);
     let deadline = bedrock_lib::monotonic_now() + profile.safety;
     let drivers: Vec<_> = (0..profile.drivers)
         .map(|_| tokio::spawn(driver(run.clone(), processes.clone(), deadline)))
@@ -2314,6 +2360,9 @@ async fn drive(
     // Faults stop, and the KV load finishes before `bedrock-kv` stops serving, so every write it sent has an answer.
     run.chaos.active.store(false, Ordering::SeqCst);
     if let Err(violation) = kv::drain(&run, &processes).await {
+        run.check(Err(violation));
+    }
+    if let Err(violation) = cdn::drain(&run, &processes).await {
         run.check(Err(violation));
     }
     let kv = || processes.iter().filter(|p| stays_down(&run, p));
@@ -2368,7 +2417,10 @@ async fn drive(
                 detail: "bedrock-kv did not rejoin".into(),
             })?;
     }
-    let converged = kv::converge(&run).await;
+    let converged = match kv::converge(&run).await {
+        Ok(()) => cdn::converge(&run).await,
+        failed => failed,
+    };
     if let Err(violation) = &converged {
         eprintln!("VOPR failed trace={:016x} {violation}", trace(&run));
         report(&run, &processes).await;
@@ -2384,6 +2436,7 @@ async fn drive(
         injected: run.chaos.injected.lock().unwrap().clone(),
         arrival: format!("{:?}", profile.arrival),
         kv: run.kv.answered.lock().unwrap().clone(),
+        cdn: run.cdn.answered.lock().unwrap().clone(),
         blind: history.skipped(),
     })
 }
@@ -2420,12 +2473,13 @@ fn run_seed(seed: u64, faults: &str) -> Outcome {
         panic!("seed {seed} broke {violation}\n{}", replay(seed, faults))
     });
     println!(
-        "VOPR seed={seed} trace={:016x} acknowledged={} injected={:?} arrival={} kv={:?} blind={} simulated={:?}",
+        "VOPR seed={seed} trace={:016x} acknowledged={} injected={:?} arrival={} kv={:?} cdn={:?} blind={} simulated={:?}",
         outcome.trace,
         outcome.acknowledged,
         outcome.injected,
         outcome.arrival,
         outcome.kv,
+        outcome.cdn,
         outcome.blind,
         outcome.simulated
     );
@@ -2499,6 +2553,23 @@ fn a_restart_keeps_acknowledged_data() {
     };
     let outcome = simulate(7, options).unwrap_or_else(|violation| panic!("{violation}"));
     assert!(outcome.acknowledged > 0);
+    // Every CDN request type was answered, so none of the load only fails (#85 / B-59).
+    for request in [
+        "bulk",
+        "publish",
+        "cold",
+        "path",
+        "artifact",
+        "range",
+        "large-range",
+        "release",
+    ] {
+        assert!(
+            outcome.cdn.contains_key(request),
+            "no {request} answered: {:?}",
+            outcome.cdn
+        );
+    }
 }
 
 /// Found by seed 21641 (#25 / B-23): damage only shows when something reads the record, and a cold record is read by
@@ -2552,6 +2623,18 @@ fn deliberate_bugs_break_their_invariants() {
         (Deliberate::Garble(Garble::Deleted), "DeletedRejects"),
         (Deliberate::Garble(Garble::DeletedRead), "DeletedRejects"),
         (Deliberate::Garble(Garble::Get), "MinRevisionReads"),
+        (Deliberate::Garble(Garble::Publish), "Published"),
+        (Deliberate::Garble(Garble::Release), "Released"),
+        (
+            Deliberate::Garble(Garble::Unreferenced),
+            "RetainedWhileVisible",
+        ),
+        (Deliberate::Garble(Garble::Path), "MinRevisionReads"),
+        (Deliberate::Garble(Garble::Artifact), "ArtifactIntact"),
+        (Deliberate::Garble(Garble::Range), "ArtifactIntact"),
+        (Deliberate::Garble(Garble::Held), "Retained"),
+        (Deliberate::Garble(Garble::Served), "Converged"),
+        (Deliberate::LostArtifact, "Retained"),
     ] {
         let options = Options {
             bug: Some(bug),
