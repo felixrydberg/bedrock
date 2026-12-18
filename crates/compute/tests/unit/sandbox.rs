@@ -90,6 +90,7 @@ fn customer_sql_runs_but_cannot_reach_hidden_tables_databases_or_transactions() 
             "DELETE FROM _cf_KV",
             "DROP TABLE _cf_KV",
             "CREATE TABLE _cf_other (n)",
+            "PRAGMA table_info(_cf_KV)",
             "ALTER TABLE t RENAME TO _cf_a",
             "ALTER TABLE u RENAME TO _CF_b",
             "ATTACH ':memory:' AS other",
@@ -102,10 +103,15 @@ fn customer_sql_runs_but_cannot_reach_hidden_tables_databases_or_transactions() 
                 "{refused} ran"
             );
         }
-        // Renames between other names still run.
+        // Renames between other names still run, and only tables, not columns, are reserved.
         execute(
             tx,
-            &statements(&["CREATE TABLE w (n)", "ALTER TABLE w RENAME TO x"]),
+            &statements(&[
+                "CREATE TABLE w (n)",
+                "ALTER TABLE w RENAME TO x",
+                "CREATE TABLE m (_cf_amount)",
+                "SELECT _cf_amount FROM m",
+            ]),
         )
         .unwrap();
         // The host's own KV access is unaffected once the customer's statements are done.
@@ -820,5 +826,30 @@ async fn customer_sql_has_a_deadline_and_a_result_budget() {
             matches!(large, Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::TooBig))
         );
         execute(tx, &statements(&["SELECT zeroblob(1000)"])).unwrap();
+        // The KV API's answers too.
+        let list = || HostOp::List {
+            prefix: String::new(),
+            start: None,
+            end: None,
+            limit: None,
+            reverse: false,
+        };
+        kv(tx, &list()).unwrap();
+        tx.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) \
+             INSERT INTO _cf_KV SELECT 'k' || i, hex(zeroblob(100000)) FROM n",
+        )
+        .unwrap();
+        for op in [
+            list(),
+            HostOp::Get {
+                keys: (1..=300).map(|i| format!("k{i}")).collect(),
+            },
+        ] {
+            let large = kv(tx, &op);
+            assert!(
+                matches!(large, Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::TooBig))
+            );
+        }
     });
 }

@@ -418,6 +418,7 @@ fn statement_result(
         Ok(())
     };
     let (open, close) = if raw { (b'[', b']') } else { (b'{', b'}') };
+    storage::before_inserting(tx);
     let mut rows = statement.query(rusqlite::params_from_iter(values))?;
     let mut returned = 0;
     out.push(b'[');

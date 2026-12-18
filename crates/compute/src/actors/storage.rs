@@ -244,7 +244,14 @@ impl Storage {
             };
             match outcome {
                 Err(page) => {
-                    let values = self.0.writer.read_chunk(page).await?;
+                    // A failed transaction trims the pages it loaded too.
+                    let values = match self.0.writer.read_chunk(page).await {
+                        Ok(values) => values,
+                        Err(error) => {
+                            lock(&pages).evict(CACHE_PAGES);
+                            return Err(error);
+                        }
+                    };
                     let mut pages = lock(&pages);
                     for value in values {
                         if let (Ok(n), Some(bytes)) =
@@ -256,6 +263,7 @@ impl Storage {
                         }
                     }
                     if !pages.cached.contains_key(&page) {
+                        pages.evict(CACHE_PAGES);
                         return Err(Error::Rpc(Status::data_loss(format!(
                             "SQLite page {page} lies within the file but has no value"
                         ))));
@@ -394,13 +402,23 @@ pub(crate) fn inserting<R>(prepare: impl FnOnce() -> R) -> R {
     prepared
 }
 
+/// SQLite's last row ID while no row the statement itself inserted has set it.
+const NO_ROW: i64 = i64::MIN;
+
+/// Run right before the statement of the last [`inserting`], so that [`inserted`] can tell its own rows from its
+/// triggers': SQLite restores the last row ID once a trigger ends.
+pub(crate) fn before_inserting(connection: &Connection) {
+    // SAFETY: the handle is this open connection's, used on its own thread.
+    unsafe { rusqlite::ffi::sqlite3_set_last_insert_rowid(connection.handle(), NO_ROW) };
+}
+
 /// The last row ID the statement of the last [`inserting`] itself inserted: none for a table without row IDs, for an
 /// UPSERT that updated, or for rows only its triggers inserted.
 pub(crate) fn inserted(connection: &Connection) -> rusqlite::Result<Option<i64>> {
     let target = TARGET.with_borrow(|target| target.clone().unwrap_or_default());
     // The hook reports no insert into a virtual table, which has no root page. Such a table takes no UPSERT, so any row
     // it changed was inserted.
-    let inserted = INSERTED.get()
+    let inserted = INSERTED.get() && connection.last_insert_rowid() != NO_ROW
         || !target.is_empty()
             && connection.changes() > 0
             && connection
@@ -433,6 +451,66 @@ const PRAGMAS: &[&str] = &[
     "recursive_triggers",
     "reverse_unordered_selects",
 ];
+
+/// The tables, indexes, triggers and views an action names; not its columns or functions.
+fn names<'a>(action: &rusqlite::hooks::AuthAction<'a>) -> [Option<&'a str>; 2] {
+    use rusqlite::hooks::AuthAction as A;
+    match *action {
+        A::CreateIndex {
+            index_name: a,
+            table_name: b,
+        }
+        | A::CreateTempIndex {
+            index_name: a,
+            table_name: b,
+        }
+        | A::DropIndex {
+            index_name: a,
+            table_name: b,
+        }
+        | A::DropTempIndex {
+            index_name: a,
+            table_name: b,
+        }
+        | A::CreateTrigger {
+            trigger_name: a,
+            table_name: b,
+        }
+        | A::CreateTempTrigger {
+            trigger_name: a,
+            table_name: b,
+        }
+        | A::DropTrigger {
+            trigger_name: a,
+            table_name: b,
+        }
+        | A::DropTempTrigger {
+            trigger_name: a,
+            table_name: b,
+        } => [Some(a), Some(b)],
+        A::CreateTable { table_name: a }
+        | A::CreateTempTable { table_name: a }
+        | A::DropTable { table_name: a }
+        | A::DropTempTable { table_name: a }
+        | A::Delete { table_name: a }
+        | A::Insert { table_name: a }
+        | A::Read { table_name: a, .. }
+        | A::Update { table_name: a, .. }
+        | A::AlterTable { table_name: a, .. }
+        | A::Analyze { table_name: a }
+        | A::CreateVtable { table_name: a, .. }
+        | A::DropVtable { table_name: a, .. }
+        | A::CreateView { view_name: a }
+        | A::CreateTempView { view_name: a }
+        | A::DropView { view_name: a }
+        | A::DropTempView { view_name: a }
+        | A::Reindex { index_name: a } => [Some(a), None],
+        // `table_info(t)` and its kin name a table as the value.
+        A::Pragma { pragma_value, .. } => [pragma_value, None],
+        A::Unknown { arg1, arg2, .. } => [arg1, arg2],
+        _ => [None, None],
+    }
+}
 
 /// Installs the authorizer [`guarded`] relies on, the hook behind [`inserted`], and SQLite's defensive mode, which
 /// refuses writes to the schema table.
@@ -474,11 +552,11 @@ pub fn restrict(connection: &mut Connection) -> rusqlite::Result<()> {
             {
                 Authorization::Deny
             }
-            // Every action that names a table names it as a quoted string in its debug form.
             action
-                if format!("{action:?}")
-                    .to_ascii_lowercase()
-                    .contains("\"_cf_") =>
+                if names(&action).into_iter().flatten().any(|name| {
+                    name.get(..4)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("_cf_"))
+                }) =>
             {
                 Authorization::Deny
             }
@@ -553,7 +631,8 @@ impl Db {
         at: Option<tokio::time::Instant>,
     ) -> Result<Attempt<R>, u32> {
         let result = self.connection().and_then(|c| match at {
-            Some(at) => deadline(at, || run(c, f)),
+            // Also an attempt that waited for the SQL lock or a page past the deadline never starts.
+            Some(at) => deadline(at, || in_time().and_then(|()| run(c, f))),
             None => run(c, f),
         });
         let mut pages = lock(&self.pages);

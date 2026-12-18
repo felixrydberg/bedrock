@@ -9,10 +9,19 @@
 
 import * as user from "./user.js";
 import { createHash } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 const objects = new Map();
 const ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
 const NULL_BODY = [101, 204, 205, 304];
+// The call whose code is running: work an event left behind keeps its own call, so it never acts as a later event.
+const current = new AsyncLocalStorage();
+
+function caller() {
+  const call = current.getStore();
+  if (!call) throw new Error("the event has finished");
+  return call;
+}
 
 export default {
   async fetch(request, env) {
@@ -23,11 +32,13 @@ export default {
     }
     const call = { id: meta.id, host: env.HOST, pending: [] };
     try {
-      const response = await dispatch(meta, request, env.BEDROCK, call);
+      const response = await current.run(call, () => dispatch(meta, request, env.BEDROCK, call));
       const status = response?.status ?? 204;
       const body = NULL_BODY.includes(status) ? null : await response.arrayBuffer();
       // The output gate: the response leaves only after every op of this call has finished.
       await settle(call);
+      // A blockConcurrencyWhile callback this call started failed: the object is reset, and the event fails.
+      if (call.failed) throw call.failed;
       const out = new Response(body, { status, headers: response?.headers });
       out.headers.delete("bedrock-error");
       return out;
@@ -49,12 +60,11 @@ async function dispatch(meta, request, settings, call) {
   if (!o) {
     const Class = user[object.class];
     if (typeof Class !== "function") throw new Error(`the bundle exports no class ${object.class}`);
-    o = { call, ready: Promise.resolve(), blocking: 0 };
-    const instance = new Class(state(o, object.id), makeEnv(settings, () => o.call));
+    o = { key, ready: Promise.resolve(), blocking: 0 };
+    const instance = new Class(state(o, object.id), makeEnv(settings, caller));
     o.instance = instance;
     objects.set(key, o);
   }
-  o.call = call;
   // Handlers wait for the initialization `blockConcurrencyWhile` started. If it failed, the next event constructs the
   // object again.
   try {
@@ -259,7 +269,7 @@ function d1Value(value) {
 }
 
 function state(o, id) {
-  const run = (operation) => op(o.call, operation);
+  const run = (operation) => op(caller(), operation);
   const sql = {
     async exec(query, ...params) {
       const [result] = await run({ op: "sql", statements: [{ sql: query, params: params.map(toSql) }] });
@@ -284,7 +294,14 @@ function state(o, id) {
     },
     async put(key, value) {
       const entries = typeof key === "object" ? key : { [key]: value };
-      const encoded = Object.fromEntries(Object.entries(entries).map(([k, v]) => [k, JSON.stringify(v)]));
+      // Every value is checked before any is written.
+      const encoded = Object.fromEntries(
+        Object.entries(entries).map(([k, v]) => {
+          const json = JSON.stringify(v);
+          if (json === undefined) throw new TypeError(`the value of ${k} cannot be stored: it has no JSON form`);
+          return [k, json];
+        }),
+      );
       await run({ op: "put", entries: encoded });
     },
     async delete(key) {
@@ -309,7 +326,10 @@ function state(o, id) {
       return run({ op: "get_alarm" });
     },
     async setAlarm(at) {
-      await run({ op: "set_alarm", at: typeof at === "number" ? at : at.getTime() });
+      const ms = typeof at === "number" ? at : at?.getTime?.();
+      // Only deleteAlarm clears the alarm.
+      if (!Number.isFinite(ms) || ms < 0) throw new TypeError(`invalid alarm time ${at}`);
+      await run({ op: "set_alarm", at: Math.floor(ms) });
     },
     async deleteAlarm() {
       await run({ op: "set_alarm", at: null });
@@ -322,6 +342,16 @@ function state(o, id) {
     id: new Id(id),
     storage,
     blockConcurrencyWhile(fn) {
+      const call = caller();
+      // A failed callback fails the event that started it and resets the object before that event answers.
+      const track = (promise) => {
+        promise.catch((error) => {
+          call.failed ??= error;
+          if (objects.get(o.key) === o) objects.delete(o.key);
+        });
+        wait(call, promise);
+        return promise;
+      };
       // `blocking` counts callbacks still running. A call made while any runs comes from inside one, at any depth and
       // even after its outer callback ended: it runs at once, as waiting for its ancestors would never end. Events
       // still wait for it, and so does the output gate of the call that started it.
@@ -336,15 +366,13 @@ function state(o, id) {
       if (o.blocking > 0) {
         const nested = Promise.resolve().then(run);
         o.ready = o.ready.then(() => nested);
-        wait(o.call, nested);
-        return nested;
+        return track(nested);
       }
       const done = o.ready.then(run);
       o.ready = done;
-      wait(o.call, done);
-      return done;
+      return track(done);
     },
-    waitUntil: (p) => wait(o.call, p),
+    waitUntil: (p) => wait(caller(), p),
   };
 }
 

@@ -248,7 +248,7 @@ fn rows_read_counts_scanned_rows() {
 }
 
 /// A row ID is reported only for a row the statement itself inserted: not for a table without row IDs or an UPSERT that
-/// updates, also when a trigger inserts elsewhere. A virtual table's is reported.
+/// updates, also when a trigger inserts elsewhere or into the same table. A virtual table's is reported.
 #[test]
 fn row_ids_are_reported_only_for_rows_inserted() {
     let mut connection = connection();
@@ -267,6 +267,10 @@ fn row_ids_are_reported_only_for_rows_inserted() {
         "REPLACE INTO t (id, v) VALUES (5, 'e')",
         "DELETE FROM docs",
         "INSERT INTO bare (rowid, body) VALUES (11, 'text')",
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, v)",
+        "CREATE TRIGGER st AFTER UPDATE ON s BEGIN INSERT INTO s VALUES (NULL, 0); END",
+        "INSERT INTO s VALUES (1, 0)",
+        "INSERT INTO s VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
     ]
     .into_iter()
     .map(|sql| query(sql, json!([])))
@@ -278,7 +282,7 @@ fn row_ids_are_reported_only_for_rows_inserted() {
         .collect();
     assert_eq!(
         json!(ids),
-        json!([0, 0, 0, 0, 0, 0, 5, 0, 0, 6, 8, 5, 0, 11])
+        json!([0, 0, 0, 0, 0, 0, 5, 0, 0, 6, 8, 5, 0, 11, 0, 0, 1, 0])
     );
 }
 

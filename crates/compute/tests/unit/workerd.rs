@@ -89,6 +89,53 @@ export class Later {
   }
 }
 
+// A callback that fails after its event answered fails that event and resets the object; once.
+let failOnce = true;
+export class Fails {
+  constructor(state) { this.state = state; this.calls = 0; }
+  async fetch() {
+    this.calls++;
+    if (failOnce) {
+      failOnce = false;
+      this.state.blockConcurrencyWhile(async () => { throw new Error("callback failed"); });
+    }
+    return new Response(String(this.calls));
+  }
+}
+
+// Invalid alarm times and values are refused before anything is written.
+export class Checks {
+  constructor(state) { this.state = state; }
+  async fetch() {
+    const refused = async (f) => { try { await f(); return false; } catch { return true; } };
+    return Response.json([
+      await refused(() => this.state.storage.setAlarm(NaN)),
+      await refused(() => this.state.storage.setAlarm(new Date("x"))),
+      await refused(() => this.state.storage.put({ checked: 1, bad: undefined })),
+      (await this.state.storage.get("checked")) ?? null,
+      await this.state.storage.getAlarm(),
+    ]);
+  }
+}
+
+// Work an event left behind acts as that event, never as the next one. workerd itself holds such a continuation back,
+// so the test checks only that nothing was written.
+export class Stale {
+  constructor(state) { this.state = state; }
+  async fetch(request) {
+    if (new URL(request.url).pathname === "/start") {
+      // Continues only once the next event resolves it.
+      new Promise((resolve) => { this.resume = resolve; })
+        .then(() => this.state.storage.put("stale", 1))
+        .catch((e) => { this.error = e.message; });
+      return new Response("started");
+    }
+    this.resume();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    return new Response(String(this.error));
+  }
+}
+
 // Three levels: the second, not awaited, starts the third after the first has ended.
 export class Deep {
   constructor(state) {
@@ -197,15 +244,16 @@ impl HostChannel for Memory {
 
 use serde_json::{Value as Json, json};
 
+/// `BEDROCK_WORKERD`, which must name a file, else `workerd` on `PATH`, else none.
 fn binary() -> Option<PathBuf> {
-    let path = std::env::var_os("BEDROCK_WORKERD")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::split_paths(&std::env::var_os("PATH")?)
-                .map(|dir| dir.join("workerd"))
-                .find(|p| p.is_file())
-        })?;
-    path.is_file().then_some(path)
+    if let Some(path) = std::env::var_os("BEDROCK_WORKERD") {
+        let path = PathBuf::from(path);
+        assert!(path.is_file(), "BEDROCK_WORKERD={path:?} is not a file");
+        return Some(path);
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join("workerd"))
+        .find(|p| p.is_file())
 }
 
 fn request(method: &str, url: &str, body: &str) -> Call {
@@ -386,15 +434,16 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         id: id.to_string(),
         instance: 0,
     };
-    match loaded
-        .call(&init, request("GET", "https://do/", ""), channel.clone())
-        .await
-    {
+    let bounded = |future| async {
+        tokio::time::timeout(Duration::from_secs(10), future)
+            .await
+            .expect("a blockConcurrencyWhile deadlocked")
+    };
+    match bounded(loaded.call(&init, request("GET", "https://do/", ""), channel.clone())).await {
         Err(Error::Handler(detail)) => assert!(detail.contains("init failed"), "{detail}"),
         other => panic!("a failed initialization answered {other:?}"),
     }
-    let reply = loaded
-        .call(&init, request("GET", "https://do/", ""), channel.clone())
+    let reply = bounded(loaded.call(&init, request("GET", "https://do/", ""), channel.clone()))
         .await
         .unwrap();
     assert_eq!(text(&reply), "true true");
@@ -432,6 +481,66 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         "the answer left before its callback wrote"
     );
 
+    let object_of = |class: &str| Target::Object {
+        class: class.into(),
+        id: id.to_string(),
+        instance: 0,
+    };
+    match loaded
+        .call(
+            &object_of("Fails"),
+            request("GET", "https://do/", ""),
+            channel.clone(),
+        )
+        .await
+    {
+        Err(Error::Handler(detail)) => assert!(detail.contains("callback failed"), "{detail}"),
+        other => panic!("a failed callback answered {other:?}"),
+    }
+    let reply = loaded
+        .call(
+            &object_of("Fails"),
+            request("GET", "https://do/", ""),
+            channel.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text(&reply), "1", "the object was not reset");
+    let reply = loaded
+        .call(
+            &object_of("Checks"),
+            request("GET", "https://do/", ""),
+            channel.clone(),
+        )
+        .await
+        .unwrap();
+    let alarm = *host.alarm.lock().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Json>(&reply.body).unwrap(),
+        json!([true, true, true, null, alarm])
+    );
+    for (path, expected) in [("/start", "started"), ("/wait", "")] {
+        let reply = loaded
+            .call(
+                &object_of("Stale"),
+                request("GET", &format!("https://do{path}"), ""),
+                channel.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(text(&reply).contains(expected), "{path}: {}", text(&reply));
+    }
+    let stale = host.db.lock().unwrap().as_ref().unwrap().query_row(
+        "SELECT count(*) FROM _cf_KV WHERE key = 'stale'",
+        [],
+        |row| row.get::<_, i64>(0),
+    );
+    assert_eq!(
+        stale.unwrap(),
+        0,
+        "an earlier event's work wrote as the next one"
+    );
+
     // A new wake starts from storage alone: the released instance's memory is gone.
     loaded.release(&object(0)).await;
     let reply = loaded
@@ -462,11 +571,10 @@ fn workerd_dies_with_its_host() {
         return;
     };
     let dir = std::env::temp_dir().join(format!("bwd-{}", std::process::id()));
-    let config = dir.join("b0").join("config.capnp");
     let running = || {
         std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
             std::fs::read(entry.path().join("cmdline")).is_ok_and(|cmdline| {
-                String::from_utf8_lossy(&cmdline).contains(&*config.to_string_lossy())
+                String::from_utf8_lossy(&cmdline).contains(&*dir.to_string_lossy())
             })
         })
     };

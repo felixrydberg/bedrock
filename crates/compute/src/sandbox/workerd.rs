@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,13 +65,34 @@ type Calls = Arc<Mutex<BTreeMap<u64, Arc<dyn HostChannel>>>>;
 #[async_trait]
 impl Sandbox for Workerd {
     async fn launch(&self, bundle: Arc<Bundle>) -> Result<Arc<dyn Loaded>, Error> {
-        // Short names: the socket paths must fit in 107 bytes. A previous process's directory of the same name is gone
-        // with that process, or left by a crash and reused.
-        let dir = self
+        // Written into the config below as Cap'n Proto strings.
+        let root = self
             .config
             .dir
-            .join(format!("b{}", self.next.fetch_add(1, Ordering::Relaxed)));
-        let _ = std::fs::remove_dir_all(&dir);
+            .to_str()
+            .filter(|d| !d.chars().any(|c| c == '"' || c == '\\' || c.is_control()));
+        let Some(root) = root else {
+            return Err(Error::Handler(format!(
+                "workerd.dir {:?} cannot be written into workerd's config",
+                self.config.dir
+            )));
+        };
+        std::fs::create_dir_all(root).map_err(io("directory"))?;
+        // Short names: the socket paths must fit in 107 bytes. Created anew and private, so never another launch's or
+        // another host's.
+        // ponytail: a crashed host's directories stay; remove them at startup once hosts share no `dir`.
+        let dir = loop {
+            let dir = self.config.dir.join(format!(
+                "b{}-{}",
+                std::process::id(),
+                self.next.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => break dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(io("directory")(e)),
+            }
+        };
         // Owns the directory, server and child from here: a failed launch drops it, which cleans up.
         let mut process = Process {
             dir,
@@ -80,7 +102,6 @@ impl Sandbox for Workerd {
             server: None,
         };
         let dir = process.dir.clone();
-        std::fs::create_dir_all(&dir).map_err(io("directory"))?;
         let settings = &bundle.settings;
         let date = if settings.compatibility_date.is_empty() {
             &self.config.compatibility_date

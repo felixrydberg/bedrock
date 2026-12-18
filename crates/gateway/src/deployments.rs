@@ -167,6 +167,7 @@ impl Deployments {
             ));
         };
         let readable = matches!(request.method().as_str(), "GET" | "HEAD");
+        let head = request.method() == axum::http::Method::HEAD;
         let if_none_match = request
             .headers()
             .get(header::IF_NONE_MATCH)
@@ -207,12 +208,12 @@ impl Deployments {
             .row(&id, &asset_path(&path), record.cdn_revision)
             .await?
         {
-            return self.asset(&row, if_none_match.as_deref()).await;
+            return self.asset(&row, if_none_match.as_deref(), head).await;
         }
         match Missing::try_from(record.missing) {
             Ok(Missing::Fallback) => {
                 if let Some(row) = self.row(&id, &record.fallback, record.cdn_revision).await? {
-                    return self.asset(&row, if_none_match.as_deref()).await;
+                    return self.asset(&row, if_none_match.as_deref(), head).await;
                 }
             }
             Ok(Missing::Worker) if has_worker => {
@@ -256,7 +257,13 @@ impl Deployments {
         Ok(row)
     }
 
-    async fn asset(&self, row: &PathRow, if_none_match: Option<&str>) -> Result<Answer, Status> {
+    /// `row`'s asset; for `head`, its headers alone, without reading the artifact.
+    async fn asset(
+        &self,
+        row: &PathRow,
+        if_none_match: Option<&str>,
+        head: bool,
+    ) -> Result<Answer, Status> {
         let etag = etag(row);
         let matched = if_none_match.is_some_and(|v| none_match(v, &etag));
         let headers = |status: StatusCode, body: Body| {
@@ -281,6 +288,7 @@ impl Deployments {
         }
         let cached = lock(&self.artifacts).get(&row.sha256);
         let body = match cached {
+            _ if head => Body::empty(),
             Some(body) => Body::from(body),
             None => match self.read(row).await? {
                 Some(body) => body,

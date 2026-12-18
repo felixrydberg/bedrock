@@ -794,6 +794,17 @@ const SQL_LIMIT: Duration = Duration::from_secs(30);
 /// The values all statements of one op may answer, about as JSON, so a query cannot fill the host's memory.
 const MAX_RESULTS: usize = crate::builtin::d1::MAX_RESULT;
 
+/// Takes `weight` from an op's result budget, or fails once it is spent.
+fn spend(budget: &mut usize, weight: usize) -> rusqlite::Result<()> {
+    *budget = budget.checked_sub(weight).ok_or_else(|| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_TOOBIG),
+            Some(format!("the results exceed {MAX_RESULTS} bytes")),
+        )
+    })?;
+    Ok(())
+}
+
 fn sql(error: rusqlite::Error) -> Error {
     Error::Handler(format!("SQL: {error}"))
 }
@@ -942,6 +953,7 @@ fn check(op: &HostOp) -> Result<(), Error> {
 /// The KV API over the hidden `_cf_KV` table.
 fn kv(tx: &Transaction<'_>, op: &HostOp) -> rusqlite::Result<Json> {
     tx.execute(KV_TABLE, [])?;
+    let mut budget = MAX_RESULTS;
     Ok(match op {
         HostOp::Get { keys } => {
             let mut get = tx.prepare("SELECT value FROM _cf_KV WHERE key = ?1")?;
@@ -951,6 +963,7 @@ fn kv(tx: &Transaction<'_>, op: &HostOp) -> rusqlite::Result<Json> {
                     .query_row([key], |row| row.get::<_, String>(0))
                     .optional()?
                 {
+                    spend(&mut budget, key.len() + value.len() + 8)?;
                     found.insert(key.clone(), Json::String(value));
                 }
             }
@@ -985,10 +998,14 @@ fn kv(tx: &Transaction<'_>, op: &HostOp) -> rusqlite::Result<Json> {
                  AND (?2 IS NULL OR key >= ?2) AND (?3 IS NULL OR key < ?3) ORDER BY key {order} LIMIT ?4"
             ))?;
             let limit = limit.map_or(-1, i64::from);
-            let rows = list.query_map(rusqlite::params![prefix, start, end, limit], |row| {
-                Ok(json!([row.get::<_, String>(0)?, row.get::<_, String>(1)?]))
-            })?;
-            Json::Array(rows.collect::<rusqlite::Result<_>>()?)
+            let mut rows = list.query(rusqlite::params![prefix, start, end, limit])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                let (key, value) = (row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?);
+                spend(&mut budget, key.len() + value.len() + 8)?;
+                out.push(json!([key, value]));
+            }
+            Json::Array(out)
         }
         HostOp::DeleteAll => {
             tx.execute("DELETE FROM _cf_KV", [])?;
@@ -1033,12 +1050,7 @@ fn statement(
                 ValueRef::Text(t) => t.len() + 2,
                 _ => 24,
             };
-            *budget = budget.checked_sub(weight).ok_or_else(|| {
-                rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_TOOBIG),
-                    Some(format!("the results exceed {MAX_RESULTS} bytes")),
-                )
-            })?;
+            spend(budget, weight)?;
             values.push(to_json(value));
         }
         out.push(Json::Array(values));

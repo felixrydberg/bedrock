@@ -83,7 +83,7 @@ run_test() {
         fi
     fi
     # Workerd directories and logs of the Compute hosts (#100 / B-52); short, so always under /tmp.
-    if [ "$status" -eq 0 ] && [ "${KEEP_CRASH_DIRS:-0}" != "1" ]; then
+    if [ "$status" -eq 0 ] && [ "${KEEP_CRASH_DIRS:-0}" != "1" ] && [ -z "${BEDROCK_CRASH_DIR:-}" ]; then
         rm -rf "/tmp/bw-$seed"
     fi
     return "$status"
