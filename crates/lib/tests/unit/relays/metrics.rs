@@ -100,6 +100,7 @@ fn full_queue_disconnects_are_counted_by_service() {
             follows: BTreeMap::new(),
             ranges: Default::default(),
             changed: Arc::new(Watched::new(0)),
+            caller_service: None,
             member: Some(pb::Member {
                 service: "cdn".into(),
                 node_id: "cdn-1".into(),
@@ -111,11 +112,95 @@ fn full_queue_disconnects_are_counted_by_service() {
             reported: BTreeMap::new(),
         },
     );
+    hub.followed(1, "cdn");
+    hub.followed(1, "kv");
+    hub.followed(1, "unrecognized-custom");
     hub.drop_full(1);
     let rendered = admin.render();
     assert!(
         rendered.contains(
+            r#"bedrock_relay_follows_total{tier="cell",cell="c1",service="cdn",dataset="cdn"} 1"#
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            r#"bedrock_relay_follows_total{tier="cell",cell="c1",service="cdn",dataset="kv"} 1"#
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            r#"bedrock_relay_follows_total{tier="cell",cell="c1",service="cdn",dataset="other"} 1"#
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
             r#"bedrock_relay_full_queue_disconnects_total{tier="cell",cell="c1",service="cdn"} 1"#
+        ),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn follow_metrics_attribute_authenticated_caller_without_member() {
+    let hub = relay();
+    let admin = Admin::new();
+    register(&admin, &hub, "cell", "c1");
+    let (tx_auth, _rx_auth) = mpsc::channel(1);
+    let (tx_anon, _rx_anon) = mpsc::channel(1);
+    {
+        let mut subs = hub.0.subscribers.lock().unwrap();
+        subs.insert(
+            1,
+            Subscriber {
+                tx: tx_auth,
+                bytes: Arc::new(AtomicUsize::new(0)),
+                events: Arc::new(AtomicUsize::new(0)),
+                closed: Arc::new(Watched::new(false)),
+                follows: BTreeMap::new(),
+                ranges: Default::default(),
+                changed: Arc::new(Watched::new(0)),
+                caller_service: Some("kv".into()),
+                member: None,
+                child: None,
+                pushed: BTreeMap::new(),
+                ranges_acked: BTreeMap::new(),
+                reported: BTreeMap::new(),
+            },
+        );
+        subs.insert(
+            2,
+            Subscriber {
+                tx: tx_anon,
+                bytes: Arc::new(AtomicUsize::new(0)),
+                events: Arc::new(AtomicUsize::new(0)),
+                closed: Arc::new(Watched::new(false)),
+                follows: BTreeMap::new(),
+                ranges: Default::default(),
+                changed: Arc::new(Watched::new(0)),
+                caller_service: None,
+                member: None,
+                child: None,
+                pushed: BTreeMap::new(),
+                ranges_acked: BTreeMap::new(),
+                reported: BTreeMap::new(),
+            },
+        );
+    }
+    hub.followed(1, "quicksilver");
+    hub.followed(2, "quicksilver");
+    let rendered = admin.render();
+    assert!(
+        rendered.contains(
+            r#"bedrock_relay_follows_total{tier="cell",cell="c1",service="kv",dataset="quicksilver"} 1"#
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            r#"bedrock_relay_follows_total{tier="cell",cell="c1",service="none",dataset="quicksilver"} 1"#
         ),
         "{rendered}"
     );

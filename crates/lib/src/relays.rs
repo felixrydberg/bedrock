@@ -179,6 +179,8 @@ struct Subscriber {
     /// Range follows across every namespace of a dataset.
     ranges: BTreeSet<(String, (u64, u64))>,
     changed: Arc<Watched<u64>>,
+    /// The mTLS-authenticated service name from [`crate::transport::Caller`], when present.
+    caller_service: Option<String>,
     member: Option<pb::Member>,
     /// A child relay's announced cell and address, listed by Relay.Cells (#89 / B-57).
     child: Option<pb::Child>,

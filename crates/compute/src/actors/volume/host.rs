@@ -9,7 +9,8 @@ use tokio::time::{Instant, sleep};
 
 use super::slot::{ENDED_PER_BEAT, FENCE, HEARTBEAT, Slot, call, gather};
 
-/// Longer than Volume's 5 s `LEASE`: an unreachable node with no users left has already expired every claim of ours.
+/// Longer than Volume's 5 s `LEASE`: after this much silence with no active users, stop polling the dead node,
+/// stashing any unacknowledged `ended` records to send on the first heartbeat if this host ever uses that node again.
 const DEAD_NODE: Duration = Duration::from_secs(6);
 
 /// A Compute host's heartbeats: one per [`HEARTBEAT`] to every volume node holding a slot of an actor it holds.
@@ -17,6 +18,10 @@ pub struct Host {
     pub(super) peers: Arc<Peers>,
     pub(super) holder: pb::Holder,
     nodes: Mutex<BTreeMap<String, Node>>,
+    /// Unacknowledged lease endings for nodes that stopped answering past [`DEAD_NODE`]. Kept off the 1 s heartbeat
+    /// loop until this host joins another actor on that node, preventing a later host heartbeat from resurrecting
+    /// an abandoned claim's lease.
+    dormant_ended: Mutex<BTreeMap<String, Vec<pb::Ended>>>,
 }
 
 pub(super) struct Node {
@@ -26,9 +31,29 @@ pub(super) struct Node {
     pub(super) acked: Option<Instant>,
     /// When this node entry was added, used to bound eviction when it has never answered a heartbeat.
     since: Instant,
-    /// Claims this host stopped running, sent with each heartbeat until one is acknowledged. The node stays in the
-    /// heartbeat set while any are left, until the node is unreachable past [`DEAD_NODE`].
+    /// Claims this host stopped running during the current active period, sent with each heartbeat until acknowledged.
     pub(super) ended: Vec<pb::Ended>,
+    /// Unacknowledged endings restored from [`Host::dormant_ended`] when this node was rejoined; shared fairly with
+    /// [`Self::ended`] in each heartbeat so a restored backlog cannot starve freshly abandoned claims.
+    pub(super) restored_ended: Vec<pb::Ended>,
+}
+
+/// Picks up to `limit` endings for one heartbeat, guaranteeing freshly abandoned claims up to half
+/// the batch so a restored backlog from a rejoined peer cannot starve them while still draining
+/// both queues at full capacity.
+pub(super) fn select_ended(
+    fresh: &[pb::Ended],
+    restored: &[pb::Ended],
+    limit: usize,
+) -> Vec<pb::Ended> {
+    let fresh_take = fresh.len().min((limit / 2).max(1).min(limit));
+    let restored_take = restored.len().min(limit - fresh_take);
+    let extra_fresh = (fresh.len() - fresh_take).min(limit - fresh_take - restored_take);
+    fresh[..fresh_take + extra_fresh]
+        .iter()
+        .chain(&restored[..restored_take])
+        .cloned()
+        .collect()
 }
 
 /// Drops the endings a slot `recorded`. The others it was `sent` go to the back, so endings the slot keeps refusing
@@ -49,20 +74,14 @@ impl Host {
             peers,
             holder,
             nodes: Mutex::default(),
+            dormant_ended: Mutex::default(),
         });
         let weak = Arc::downgrade(&host);
         tokio::spawn(async move {
             loop {
                 sleep(HEARTBEAT).await;
                 let Some(host) = weak.upgrade() else { break };
-                let now = bedrock_lib::monotonic_now();
-                let slots: Vec<Slot> = {
-                    let mut nodes = host.lock();
-                    nodes.retain(|_, n| {
-                        n.users > 0 || now.duration_since(n.acked.unwrap_or(n.since)) < DEAD_NODE
-                    });
-                    nodes.values().map(|n| n.slot.clone()).collect()
-                };
+                let slots = host.active_slots(bedrock_lib::monotonic_now());
                 for slot in slots {
                     let host = host.clone();
                     tokio::spawn(async move { host.beat(slot).await });
@@ -70,6 +89,30 @@ impl Host {
             }
         });
         host
+    }
+
+    pub(super) fn active_slots(&self, now: Instant) -> Vec<Slot> {
+        let mut nodes = self.lock();
+        let mut retired = Vec::new();
+        nodes.retain(|addr, n| {
+            let keep = n.users > 0 || now.duration_since(n.acked.unwrap_or(n.since)) < DEAD_NODE;
+            if !keep && (!n.ended.is_empty() || !n.restored_ended.is_empty()) {
+                let mut stashed = std::mem::take(&mut n.restored_ended);
+                stashed.extend(std::mem::take(&mut n.ended));
+                retired.push((addr.clone(), stashed));
+            }
+            keep
+        });
+        if !retired.is_empty() {
+            let mut dormant = self
+                .dormant_ended
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (addr, ended) in retired {
+                dormant.entry(addr).or_default().extend(ended);
+            }
+        }
+        nodes.values().map(|n| n.slot.clone()).collect()
     }
 
     pub(super) fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Node>> {
@@ -81,7 +124,7 @@ impl Host {
         let ended: Vec<pb::Ended> = self
             .lock()
             .get(&slot.address)
-            .map(|n| n.ended.iter().take(ENDED_PER_BEAT).cloned().collect())
+            .map(|n| select_ended(&n.ended, &n.restored_ended, ENDED_PER_BEAT))
             .unwrap_or_default();
         let request = pb::HeartbeatRequest {
             holder: Some(self.holder.clone()),
@@ -95,7 +138,8 @@ impl Host {
             if let Some(node) = nodes.get_mut(&slot.address) {
                 node.acked = node.acked.max(Some(sent));
                 requeue(&mut node.ended, &ended, &reply.ended);
-                if node.users == 0 && node.ended.is_empty() {
+                requeue(&mut node.restored_ended, &ended, &reply.ended);
+                if node.users == 0 && node.ended.is_empty() && node.restored_ended.is_empty() {
                     nodes.remove(&slot.address);
                 }
             }
@@ -106,7 +150,7 @@ impl Host {
     pub(super) fn join(self: &Arc<Self>, slots: &[Slot; SLOTS], actor: &pb::Actor) -> Joined {
         let mut nodes = self.lock();
         for slot in slots {
-            Self::node(&mut nodes, slot).users += 1;
+            self.node(&mut nodes, slot).users += 1;
         }
         Joined {
             host: self.clone(),
@@ -116,13 +160,22 @@ impl Host {
         }
     }
 
-    fn node<'a>(nodes: &'a mut BTreeMap<String, Node>, slot: &Slot) -> &'a mut Node {
-        nodes.entry(slot.address.clone()).or_insert_with(|| Node {
-            slot: slot.clone(),
-            users: 0,
-            acked: None,
-            since: bedrock_lib::monotonic_now(),
-            ended: Vec::new(),
+    fn node<'a>(&self, nodes: &'a mut BTreeMap<String, Node>, slot: &Slot) -> &'a mut Node {
+        nodes.entry(slot.address.clone()).or_insert_with(|| {
+            let restored_ended = self
+                .dormant_ended
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&slot.address)
+                .unwrap_or_default();
+            Node {
+                slot: slot.clone(),
+                users: 0,
+                acked: None,
+                since: bedrock_lib::monotonic_now(),
+                ended: Vec::new(),
+                restored_ended,
+            }
         })
     }
 
@@ -140,7 +193,7 @@ impl Host {
         for slot in slots {
             if let Some(node) = nodes.get_mut(&slot.address) {
                 node.users -= 1;
-                if node.users == 0 && node.ended.is_empty() {
+                if node.users == 0 && node.ended.is_empty() && node.restored_ended.is_empty() {
                     nodes.remove(&slot.address);
                 }
             }
@@ -190,7 +243,7 @@ impl Drop for Joined {
         let mut nodes = self.host.lock();
         // An unreachable slot's placeholder (no address) can never record an ending; queued, it would never leave.
         for slot in self.slots.iter().filter(|s| !s.address.is_empty()) {
-            let node = Host::node(&mut nodes, slot);
+            let node = self.host.node(&mut nodes, slot);
             for &epoch in &self.claimed {
                 node.ended.push(pb::Ended {
                     actor: Some(self.actor.clone()),

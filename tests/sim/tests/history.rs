@@ -179,6 +179,16 @@ fn a_forgotten_write_still_decides_its_keys_state() {
 }
 
 #[test]
+fn a_bootstrap_cannot_bring_back_a_key_whose_delete_was_forgotten() {
+    let mut history = outgrown(10);
+    let s = stream();
+    let head = history.head(&s);
+    let resurrected = copy(&[("a", "3"), ("b", "2"), ("c", &head.to_string())]);
+    history.bootstrapped(&s, head + 2, resurrected).unwrap();
+    assert_eq!(invariant(history.settle(&s)), "NoLostAck");
+}
+
+#[test]
 fn the_oldest_kept_revision_still_checks_and_older_ones_fail() {
     let history = outgrown(10);
     let s = stream();

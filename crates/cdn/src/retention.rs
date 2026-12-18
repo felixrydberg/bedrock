@@ -37,7 +37,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bedrock_lib::cdn::ref_prefix;
@@ -308,14 +308,8 @@ impl Holdings for Holding {
             return Vec::new();
         };
         let excused = [
-            self.absent
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone(),
-            self.idle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone(),
+            self.absent.lock().unwrap().clone(),
+            self.idle.lock().unwrap().clone(),
         ];
         spans
             .iter()
@@ -686,10 +680,9 @@ impl Reconcile for Prewarm {
         // Evidence of an artifact no longer desired, or retained by other ref keys since, is dropped.
         self.absent
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap()
             .retain(|sha256, refs| desired.get(sha256).is_some_and(|s| s.refs == *refs));
-        *self.desired.lock().unwrap_or_else(PoisonError::into_inner) =
-            desired.keys().copied().collect();
+        *self.desired.lock().unwrap() = desired.keys().copied().collect();
         Ok(desired)
     }
 
@@ -706,7 +699,7 @@ impl Reconcile for Prewarm {
         let replicas = self
             .desired
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap()
             .iter()
             .filter(|hash| held.contains(hash))
             .count();
@@ -747,13 +740,7 @@ impl Prewarm {
     async fn fetch(&self, sha256: &Hash, sources: &Sources) -> Result<(), Error> {
         // Only this attempt's own answer counts: an S3 or holder error below leaves the artifact unheld. Dropped
         // evidence is reported before any of that can fail or be cancelled.
-        if self
-            .absent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(sha256)
-            .is_some()
-        {
+        if self.absent.lock().unwrap().remove(sha256).is_some() {
             (self.report)();
         }
         if self.artifacts.over_budget(sha256).await {
@@ -820,7 +807,7 @@ impl Prewarm {
         if answered && !sources.unresolved {
             self.absent
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+                .unwrap()
                 .insert(*sha256, sources.refs.clone());
             (self.report)();
         }

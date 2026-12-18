@@ -28,7 +28,7 @@ const KEYS: u32 = 16;
 const BULK_KEYS: std::ops::RangeInclusive<usize> = 1..=4;
 const PADDING: usize = 8192;
 const PAGE: usize = 4;
-/// Most recently deleted namespaces retained for listing checks so long soaks stay bounded.
+/// Deleted namespaces kept by ID for listing checks; older ones keep only a digest of their ID, so long soaks stay small.
 const DELETED_KEPT: usize = 256;
 
 /// The customer-KV load's state, shared by its tasks.
@@ -54,6 +54,23 @@ struct State {
     live: BTreeMap<String, Arc<Namespace>>,
     /// Deleted namespaces with their deletion's directory revision.
     deleted: BTreeMap<String, u64>,
+    /// Digests of deleted namespaces past [`DELETED_KEPT`], and the highest deletion revision among them.
+    // ponytail: 8 bytes per deletion still grows; a Bloom filter if a soak ever outgrows it.
+    pruned: BTreeSet<u64>,
+    pruned_through: u64,
+}
+
+impl State {
+    fn pruned(&self, id: &str) -> bool {
+        self.pruned.contains(&digest(id))
+    }
+}
+
+fn digest(id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    id.hash(&mut hasher);
+    hasher.finish()
 }
 
 struct Namespace {
@@ -463,7 +480,7 @@ async fn list_namespaces(run: &Run) {
         let live = live.filter(|n| !n.deleting.load(Ordering::SeqCst));
         live.map(|n| n.id.clone()).collect()
     };
-    let (minimum, before, absent) = {
+    let (minimum, before, absent, pruned_absent) = {
         let state = run.kv.state.lock().unwrap();
         let minimum = state.live.values().map(|n| n.created).max().unwrap_or(0);
         let absent: BTreeSet<String> = state
@@ -472,8 +489,9 @@ async fn list_namespaces(run: &Run) {
             .filter(|(_, deleted)| **deleted <= minimum)
             .map(|(id, _)| id.clone())
             .collect();
+        let pruned_absent = state.pruned_through <= minimum;
         drop(state);
-        (minimum, undeleted(), absent)
+        (minimum, undeleted(), absent, pruned_absent)
     };
     let path = format!("{}?per_page=1000&min_revision={minimum}", namespaces());
     let Some((200, _, answer)) = http(run, "GET", &path, &[], Vec::new()).await else {
@@ -492,15 +510,19 @@ async fn list_namespaces(run: &Run) {
     // The lowest revision of the ranges read, each at least the minimum.
     let revision = answer["result_info"]["revision"].as_u64().unwrap();
     // A namespace the load never made, unless a create is still finding out what it made.
-    let unexpected: Vec<String> = {
+    let (unexpected, pruned): (Vec<String>, Vec<String>) = {
         let state = run.kv.state.lock().unwrap();
-        let known = |id: &String| state.live.contains_key(id) || state.deleted.contains_key(id);
+        let known = |id: &String| {
+            state.live.contains_key(id) || state.deleted.contains_key(id) || state.pruned(id)
+        };
         let creating = run.kv.creating.load(Ordering::SeqCst) > 0;
-        listed
+        let unexpected = listed
             .iter()
             .filter(|id| !known(id) && !creating)
             .cloned()
-            .collect()
+            .collect();
+        let pruned = listed.iter().filter(|id| state.pruned(id));
+        (unexpected, pruned.cloned().collect())
     };
     if ids.len() != listed.len() || !unexpected.is_empty() || revision < minimum {
         run.check(Err(lifecycle(format!(
@@ -514,7 +536,10 @@ async fn list_namespaces(run: &Run) {
         listed.remove(first);
     }
     let missing: Vec<_> = present.difference(&listed).collect();
-    let stale: Vec<_> = absent.intersection(&listed).collect();
+    let mut stale: Vec<_> = absent.intersection(&listed).collect();
+    if pruned_absent {
+        stale.extend(&pruned);
+    }
     if !missing.is_empty() || !stale.is_empty() {
         run.check(Err(lifecycle(format!(
             "a listing at {minimum} missed {missing:?} and showed deleted {stale:?}"
@@ -565,7 +590,9 @@ async fn delete(run: &Arc<Run>, namespace: &Namespace) -> Option<u64> {
                         .min_by(|(ka, ra), (kb, rb)| ra.cmp(rb).then_with(|| ka.cmp(kb)))
                         .map(|(k, _)| k.clone());
                     if let Some(oldest) = oldest {
-                        state.deleted.remove(&oldest);
+                        let revision = state.deleted.remove(&oldest).unwrap();
+                        state.pruned.insert(digest(&oldest));
+                        state.pruned_through = state.pruned_through.max(revision);
                     } else {
                         break;
                     }

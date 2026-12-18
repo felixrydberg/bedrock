@@ -585,7 +585,17 @@ impl Client {
                     .await
             })
             .await;
-        if reply.is_err() {
+        if let Err(status) = &reply
+            && matches!(
+                status.code(),
+                tonic::Code::Unavailable
+                    | tonic::Code::DeadlineExceeded
+                    | tonic::Code::FailedPrecondition
+                    | tonic::Code::Unknown
+                    | tonic::Code::Cancelled
+                    | tonic::Code::Unimplemented
+            )
+        {
             let _ = self.routes(GATEWAY, Some(table.revision)).await;
         }
         reply

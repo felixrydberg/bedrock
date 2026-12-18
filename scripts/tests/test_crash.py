@@ -130,7 +130,11 @@ class CrashCleanupTests(unittest.TestCase):
                 old = tmpdir / f"bedrock-crash-old-{idx}"
                 old.mkdir()
                 (old / "faults.log").write_text("old\n")
-                os.utime(old, (mtime, mtime))
+                (old / ".crash-failed").write_text("")
+                os.utime(old / ".crash-failed", (mtime, mtime))
+            kept_on_purpose = tmpdir / "bedrock-crash-kept"
+            kept_on_purpose.mkdir()
+            os.utime(kept_on_purpose, (500, 500))
             output = self.run_crash(
                 root,
                 ["run"],
@@ -142,7 +146,9 @@ class CrashCleanupTests(unittest.TestCase):
             )
             self.assertEqual(output.returncode, 1, output.stdout + output.stderr)
             kept = sorted(p.name for p in tmpdir.glob("bedrock-crash-*"))
-            self.assertEqual(kept, ["bedrock-crash-999", "bedrock-crash-old-3"])
+            self.assertEqual(
+                kept, ["bedrock-crash-999", "bedrock-crash-kept", "bedrock-crash-old-3"]
+            )
 
     def test_cleans_s3_container_on_exit_and_caps_build_jobs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -158,7 +164,7 @@ class CrashCleanupTests(unittest.TestCase):
                 "docker": (
                     '#!/bin/bash\n'
                     'echo "$*" >> "$DOCKER_LOG"\n'
-                    'if [ "$1" = "inspect" ]; then echo true; fi\n'
+                    'if [ "$1" = "inspect" ]; then echo false; fi\n'
                 ),
             }
             output = self.run_crash(
@@ -173,7 +179,29 @@ class CrashCleanupTests(unittest.TestCase):
             )
             self.assertEqual(output.returncode, 0, output.stdout + output.stderr)
             self.assertEqual(jobs_file.read_text().strip(), "4")
-            self.assertIn("rm -f bedrock-crash-s3", docker_log.read_text())
+            docker_lines = docker_log.read_text().splitlines()
+            self.assertEqual(docker_lines[-1], "rm -f bedrock-crash-s3")
+            self.assertEqual(docker_lines.count("rm -f bedrock-crash-s3"), 2)
+
+    def test_leaves_an_s3_container_it_did_not_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            docker_log = root / "docker.log"
+            fixtures = {
+                "docker": (
+                    '#!/bin/bash\n'
+                    'echo "$*" >> "$DOCKER_LOG"\n'
+                    'if [ "$1" = "inspect" ]; then echo true; fi\n'
+                ),
+            }
+            output = self.run_crash(
+                root,
+                ["run"],
+                fixtures=fixtures,
+                extra_env={"BEDROCK_CRASH_SEED": "501", "DOCKER_LOG": str(docker_log)},
+            )
+            self.assertEqual(output.returncode, 0, output.stdout + output.stderr)
+            self.assertNotIn("rm", docker_log.read_text().split())
 
 
 if __name__ == "__main__":

@@ -89,6 +89,7 @@ fn subscriber(hub: &Hub, id: u64, capacity: usize) -> (Frames, Arc<Watched<bool>
             follows,
             ranges: Default::default(),
             changed: changed.clone(),
+            caller_service: None,
             member: None,
             child: None,
             pushed: BTreeMap::new(),
