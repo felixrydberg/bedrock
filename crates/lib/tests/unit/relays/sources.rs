@@ -278,3 +278,144 @@ async fn a_holder_missing_an_artifact_is_skipped_for_that_artifact_until_recheck
     tokio::time::sleep(RECHECK).await;
     assert_eq!(select(H), ["a", "b"]);
 }
+
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn hot_kv_keys_spread_over_their_first_ranked_caches_by_load() {
+    let admin = Admin::new();
+    let spread = Spread::new(&admin);
+    let members = members(&[
+        ("a", ""),
+        ("b", ""),
+        ("c", ""),
+        ("d", ""),
+        ("e", ""),
+        ("f", ""),
+    ]);
+    let hash = hash_of("kv", "ns", b"hot");
+    let ranked = placement::rank(hash, members.values());
+    let first = || {
+        let order = spread.order(hash, ranked.clone());
+        assert_eq!(order.len(), members.len(), "every reader stays a fallback");
+        order[0].node_id.clone()
+    };
+    let read = || {
+        let chosen = first();
+        spread.found(hash);
+        chosen
+    };
+
+    // Reads that find nothing never promote a key, however many there are: caches hold no absences.
+    for _ in 0..10 * HOT_READS_PER_SECOND {
+        assert_eq!(first(), ranked[0].node_id);
+    }
+    // A cold key keeps its preferred cache.
+    for _ in 0..HOT_READS_PER_SECOND {
+        assert_eq!(read(), ranked[0].node_id);
+    }
+    // Hot, it spreads evenly over its first SPREAD_MAX ranked caches and no further.
+    for _ in 0..2 * HOT_READS_PER_SECOND {
+        read();
+    }
+    let mut served = BTreeMap::<String, u32>::new();
+    for _ in 0..4 * HOT_READS_PER_SECOND {
+        *served.entry(read()).or_default() += 1;
+    }
+    let expected: BTreeSet<String> = ranked[..SPREAD_MAX]
+        .iter()
+        .map(|m| m.node_id.clone())
+        .collect();
+    assert_eq!(served.keys().cloned().collect::<BTreeSet<_>>(), expected);
+    let (low, high) = (
+        served.values().min().unwrap(),
+        served.values().max().unwrap(),
+    );
+    assert!(high - low <= 1, "uneven spread: {served:?}");
+
+    // A busy cache is skipped while others are idle.
+    let busy: Vec<_> = ranked[..SPREAD_MAX - 1]
+        .iter()
+        .map(|m| spread.busy(&m.address))
+        .collect();
+    assert_eq!(first(), ranked[SPREAD_MAX - 1].node_id);
+    drop(busy);
+
+    // Every other hot key earns a promotion too: one extra cache each.
+    for key in 0..40 {
+        let key = format!("warm-{key}");
+        for _ in 0..HOT_READS_PER_SECOND {
+            spread.found(hash_of("kv", "ns", key.as_bytes()));
+        }
+    }
+    let promotions = SPREAD_MAX - 1 + 40;
+    assert!(
+        admin
+            .render()
+            .contains(&format!("kv_spread_promotions_total {promotions}\n")),
+        "{}",
+        admin.render()
+    );
+
+    // The heat lasts into the next second, then decays.
+    sleep(Duration::from_millis(1_500)).await;
+    assert!(
+        (0..SPREAD_MAX)
+            .map(|_| read())
+            .collect::<BTreeSet<_>>()
+            .len()
+            > 1
+    );
+    sleep(Duration::from_secs(3)).await;
+    let metrics = admin.render();
+    assert!(
+        metrics.contains("kv_spread_reads_total{cache=\"promoted\"}"),
+        "{metrics}"
+    );
+    assert_eq!(first(), ranked[0].node_id);
+}
+
+/// Heat ends two seconds after the key's last found read, even when a read that finds nothing comes in between
+/// (#88 / B-41).
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn a_late_read_does_not_prolong_kv_heat() {
+    let spread = Spread::new(&Admin::new());
+    let members = members(&[("a", ""), ("b", ""), ("c", ""), ("d", "")]);
+    let hash = hash_of("kv", "ns", b"deleted");
+    let ranked = placement::rank(hash, members.values());
+    let _busy = spread.busy(&ranked[0].address);
+    let first = || spread.order(hash, ranked.clone())[0].node_id.clone();
+    for _ in 0..3 * HOT_READS_PER_SECOND {
+        spread.found(hash);
+    }
+    sleep(Duration::from_millis(1_900)).await;
+    assert_ne!(first(), ranked[0].node_id);
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(first(), ranked[0].node_id);
+}
+
+/// Many keys read once each are not one hot key: the sketch must hold a busy caller's whole second (#88 / B-41).
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn reads_of_many_cold_kv_keys_heat_none() {
+    let admin = Admin::new();
+    let spread = Spread::new(&admin);
+    let members = members(&[("a", ""), ("b", ""), ("c", ""), ("d", "")]);
+    let hash = |key: u32| hash_of("kv", "ns", &key.to_be_bytes());
+    let reads = 200_000;
+    for key in 0..reads {
+        spread.found(hash(key));
+    }
+    let promoted = (reads..reads + 1_000)
+        .filter(|&absent| {
+            let ranked = placement::rank(hash(absent), members.values());
+            spread.order(hash(absent), ranked.clone())[0].node_id != ranked[0].node_id
+        })
+        .count();
+    assert_eq!(promoted, 0, "absent keys spread");
+    let metrics = admin.render();
+    assert!(
+        metrics.contains("kv_spread_promotions_total 0\n"),
+        "{metrics}"
+    );
+}

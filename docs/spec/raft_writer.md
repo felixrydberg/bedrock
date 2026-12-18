@@ -80,7 +80,13 @@ refuses to start rather than vote again or lead without the committed entries it
 with `raft.join` (B-67). While `raft.bootstrap` stays on, nothing stops a replaced disk from starting a new log. A group of one creates
 its log over existing databases after the highest Raft position any of them represents, as if truncated there; in
 durable mode that loses nothing, and in quorum mode a lost log loses what was committed but not yet persisted (the
-issue's known limit). No fairness or liveness is checked. The model does not prove raft-rs's voting, SlateDB's fencing implementation or
+issue's known limit). Two groups of one on one bucket, such as a replacement started while the old writer still runs,
+share no log, so only the store's fence separates them. In durable mode neither loses an acknowledged write: the old
+writer stops when it sees its last handle fenced, and one that reopens first displaces the replacement but finds
+everything it acknowledged. In quorum mode both can acknowledge the same revision until one sees the other's fence, and
+the writes the stopped one had not persisted are lost (#85 / B-59). Stop the old writer first.
+
+No fairness or liveness is checked. The model does not prove raft-rs's voting, SlateDB's fencing implementation or
 checkpoint internals, retry expiry (`materialized.tla` checks it), multi-key values, bulk atomicity (also
 `materialized.tla`), relay streams, or membership changes: [`raft_members.tla`](raft_members.md) checks those (#108 /
 B-67). Restoring a namespace from its checkpoint is not

@@ -225,6 +225,7 @@ impl pb::relay_server::Relay for Hub {
                 follows: BTreeMap::new(),
                 ranges: BTreeSet::new(),
                 changed: changed.clone(),
+                caller_service: caller.map(|c| c.service),
                 member,
                 child,
                 pushed: BTreeMap::new(),
@@ -262,6 +263,7 @@ impl pb::relay_server::Relay for Hub {
                             received = crate::monotonic_now();
                             match request.kind {
                                 Some(pb::relay_request::Kind::Follow(f)) => {
+                                    hub.followed(id, &f.dataset);
                                     #[cfg(any(test, feature = "test-support"))]
                                     if selectable(&f) {
                                         hub.0.stats.followed(&f.dataset);
@@ -271,6 +273,7 @@ impl pb::relay_server::Relay for Hub {
                                 Some(pb::relay_request::Kind::Recover(r)) => {
                                     if tier != 0 { break }
                                     if let Some(f) = r.follow {
+                                        hub.followed(id, &f.dataset);
                                         #[cfg(any(test, feature = "test-support"))]
                                         if selectable(&f) {
                                             hub.0.stats.recovering(&f.dataset);

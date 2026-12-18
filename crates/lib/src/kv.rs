@@ -165,9 +165,7 @@ pub async fn get(
     for _ in 0..2 {
         let table = client.routes("kv", seen).await?;
         seen = Some(table.revision);
-        let hash = crate::placement::hash_of("kv", &record.id, key);
-        for member in crate::relays::sources::readers(table.members.values(), client.health(), hash)
-        {
+        for member in client.kv_caches(table.members.values(), &record.id, key) {
             let mut request = tonic::Request::new(crate::replication::pb::GetRequest {
                 dataset: "kv".into(),
                 namespace: record.id.clone(),
@@ -177,6 +175,7 @@ pub async fn get(
             request
                 .metadata_mut()
                 .insert(DIRECTORY_REVISION, directory.minimum().into());
+            let _busy = client.spread().busy(&member.address);
             match client
                 .call_member(member, |channel| async move {
                     let response = crate::replication::pb::reads_client::ReadsClient::new(channel)
@@ -202,11 +201,12 @@ pub async fn get(
                             Stored::decode(bytes.as_slice())
                                 .map_err(|e| tonic::Status::data_loss(e.to_string()))
                         })
-                        .transpose()?;
-                    return Ok((
-                        value.filter(|value| !value.expired(crate::wall_ms() / 1000)),
-                        reply.revision,
-                    ));
+                        .transpose()?
+                        .filter(|value: &Stored| !value.expired(crate::wall_ms() / 1000));
+                    if value.is_some() {
+                        client.kv_found(&record.id, key);
+                    }
+                    return Ok((value, reply.revision));
                 }
                 Err(error) if terminal_read_error(&error) => return Err(error),
                 Err(error) => last = error,

@@ -60,9 +60,10 @@ Reuse the shared L2 range placement (`kv.md` §9–10, `feature-drafts.md` §4 d
   holder asks the other holders before it evicts, so both agree. One that cannot answer, or that restarted within the
   window and lost its record, keeps the artifact where it is held and brings it back nowhere: an idle artifact stays out
   until a use. A restarted holder asks before it fetches what it misses, and fetches it at once when another cannot
-  answer, as it may have lost its cache (`docs/spec/cdn_idle.tla`). Under storage pressure the least recently used go first. They count as
-  idle for range readiness too, by choice (user decision 2026-12-17): a full new owner still becomes ready, so handoffs
-  and drains finish, at the cost that the last cached copy can go while S3 is down.
+  answer, as it may have lost its cache (`docs/spec/cdn_idle.tla`). Under storage pressure the least popular go first:
+  those with the fewest reads on this node, older reads counting less (#94 / B-46). They count as idle for range
+  readiness too, by choice (user decision 2026-12-17): a full new owner still becomes ready, so handoffs and drains
+  finish, at the cost that the last cached copy can go while S3 is down.
   Released artifacts, and those of ranges a node no longer owns, are evicted by each holder from its own copy (#92 / B-44).
 - Health reaches the relays' range assignment, so unhealthy nodes get no new ranges.
 - Track local artifact availability independently of range ownership.
@@ -71,7 +72,11 @@ Reuse the shared L2 range placement (`kv.md` §9–10, `feature-drafts.md` §4 d
   range retains is cached, proved absent from S3, or idle (#92 / B-44) with the ref keys it had when found so. A handoff
   therefore never drops the last holder of an artifact S3 still has and that is in use; an idle one may have no holder,
   and its next read comes from S3 (#91 / B-43, [membership.md](../spec/membership.md)).
-- Allow L1 to cache path rows and artifact bytes (by sha256) in memory independently, with automatic eviction.
+- An optional L1 (`l1_mb`, off by default) keeps artifact bytes by sha256 in memory, least recently used evicted first,
+  apart from L2: retrieval reads it first and fills it, nothing else sees it, and its evictions never touch L2
+  (#94 / B-46). Artifacts over the 8 MiB transfer budget (#96 / B-49) are read in chunks and never enter it. It knows no ref
+  keys, so it may serve a released artifact by hash, even one collected from S3, until it evicts it or the node restarts;
+  it never refills L2 or S3 from its copy. Path rows are cached by the Gateway (B-51), not here.
 
 ### Declarative Retention
 

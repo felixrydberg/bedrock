@@ -9,7 +9,7 @@ Bedrock verifies its highest-consequence distributed protocols — single-writer
 
 TLA+ was chosen over runtime tests alone because these protocols fail on rare interleavings (concurrent deploy + delete, stale relay listings after reprovisioning, disk wipes during quorum recovery, out-of-order range handoff) that unit tests do not systematically reach.
 
-**Verified sync commit:** `1990753732a113701987c76e8e2e8ad32710c5eb` (`main`). Move this commit forward ONLY after confirming every modified Rust module still matches its TLA+ model at the new commit.
+**Verified sync commit:** `53b7c5c9da36289bbfd23d3ce8d4dd95980c7349` (`main`). Move this commit forward ONLY after confirming every modified Rust module still matches its TLA+ model at the new commit.
 
 ## Non-negotiable rules
 

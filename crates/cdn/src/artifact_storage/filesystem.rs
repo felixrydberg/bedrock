@@ -12,7 +12,7 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use bedrock_lib::cdn::Chunker;
@@ -154,7 +154,7 @@ impl Filesystem {
         };
         // A lowered capacity applies at once.
         cache.evict(&mut held, 0)?;
-        *cache.held.lock().unwrap_or_else(PoisonError::into_inner) = held;
+        *cache.held.lock().unwrap() = held;
         Ok(cache)
     }
 
@@ -230,7 +230,7 @@ impl Filesystem {
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 // Removed outside the cache: stop listing it. Rechecked under the lock, which a put holds until its
                 // file is in place and listed.
-                let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut held = self.held.lock().unwrap();
                 match fs::metadata(&path) {
                     Err(e) if e.kind() == ErrorKind::NotFound => held.remove(hash),
                     Err(e) => return Err(failed(Some(hash), e)),
@@ -262,16 +262,12 @@ impl CacheStorage for Filesystem {
             Ok(Some(manifest)) => manifest,
             Ok(None) => return Ok(()),
             Err(e) => {
-                self.relist(
-                    &mut self.held.lock().unwrap_or_else(PoisonError::into_inner),
-                    hash,
-                    None,
-                )?;
+                self.relist(&mut self.held.lock().unwrap(), hash, None)?;
                 return Err(e);
             }
         };
         // ponytail: one lock serializes commits, evictions and deletes; per-hash locks if put throughput matters.
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.held.lock().unwrap();
         // Rewritten even when listed: a refill replaces a damaged copy that `delete` could not remove.
         held.remove(hash);
         self.evict(&mut held, manifest.size)?;
@@ -309,18 +305,12 @@ impl CacheStorage for Filesystem {
     }
 
     async fn size(&self, hash: &Hash) -> StorageResult<Option<u64>> {
-        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = self.held.lock().unwrap();
         Ok(held.artifacts.get(hash).map(|&(_, size)| size))
     }
 
     async fn manifest(&self, hash: &Hash) -> StorageResult<Option<Manifest>> {
-        Ok(self
-            .held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .manifests
-            .get(hash)
-            .cloned())
+        Ok(self.held.lock().unwrap().manifests.get(hash).cloned())
     }
 
     fn largest(&self) -> u64 {
@@ -329,14 +319,14 @@ impl CacheStorage for Filesystem {
 
     /// The artifact stays listed until its file is gone, so a failed removal is retried.
     async fn delete(&self, hash: &Hash) -> StorageResult<()> {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.held.lock().unwrap();
         remove(&self.files.join(hash.to_string())).map_err(|e| failed(Some(hash), e))?;
         held.remove(hash);
         Ok(())
     }
 
     fn inventory(&self) -> StorageResult<Vec<(Hash, u64)>> {
-        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = self.held.lock().unwrap();
         Ok(held
             .artifacts
             .iter()
@@ -345,10 +335,6 @@ impl CacheStorage for Filesystem {
     }
 
     fn usage(&self) -> StorageResult<u64> {
-        Ok(self
-            .held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .total)
+        Ok(self.held.lock().unwrap().total)
     }
 }

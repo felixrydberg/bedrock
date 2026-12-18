@@ -18,12 +18,27 @@ jobs:
         with:
           components: rustfmt, clippy
       # Start SeaweedFS while libclang installs; RocksDB's bindgen needs libclang (B-05), and S3 contract tests use this
-      # local service (B-07). Service containers cannot pass the `server -s3` command, so it starts here.
+      # local service (B-07). Download the pinned GitHub release binary (avoiding Docker Hub 429 rate limits) and run it
+      # inside a local `FROM scratch` container so it stays isolated from the runner checkout and environment.
       - name: Prepare native build and S3 service
         run: |
           sudo apt-get update && sudo apt-get install -y libclang-dev &
           apt_pid=$!
-          docker run -d --name bedrock-s3 -p 8333:8333 chrislusf/seaweedfs:4.01 server -s3 -dir=/data -volume.max=16
+          mkdir -p /tmp/seaweedfs/ctx /tmp/seaweedfs/data
+          chmod 0777 /tmp/seaweedfs/data
+          curl --fail --silent --show-error --location --retry 3 \
+            -o /tmp/seaweedfs/seaweedfs.tar.gz \
+            https://github.com/seaweedfs/seaweedfs/releases/download/4.01/linux_amd64.tar.gz
+          echo "2da2a0b7d3ecf3154b516aab0cdaa9122901e83cf91dc2d5d515f007f90815a0  /tmp/seaweedfs/seaweedfs.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/seaweedfs/seaweedfs.tar.gz -C /tmp/seaweedfs/ctx weed
+          cat <<'EOF' > /tmp/seaweedfs/ctx/Dockerfile
+          FROM scratch
+          COPY weed /weed
+          USER 65534:65534
+          ENTRYPOINT ["/weed"]
+          EOF
+          docker build -q -t bedrock-seaweedfs:4.01 /tmp/seaweedfs/ctx
+          docker run -d --name bedrock-s3 -p 127.0.0.1:8333:8333 --tmpfs /tmp:rw,mode=1777,size=64m -v /tmp/seaweedfs/data:/data bedrock-seaweedfs:4.01 server -s3 -dir=/data -volume.max=16
           wait "$apt_pid"
       - name: Prepare S3 contract test bucket
         run: |

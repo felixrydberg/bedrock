@@ -259,3 +259,126 @@ fn previous_values_match_keys_and_reject_incomplete_or_duplicate_replies() {
         );
     }
 }
+
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn get_enforces_duplicate_weighted_size_limit_and_preserves_order() {
+    let meta = Meta {
+        version: 1,
+        revision: 4,
+        committed_at: 2_000,
+        bytes: 0,
+    };
+    let encode = |stored: Stored| {
+        Row {
+            version: 1,
+            revision: 4,
+            value: Some(stored),
+        }
+        .encode_to_vec()
+    };
+
+    // 3 MiB value requested 33 times fits under 100 MiB; 34 times exceeds MAX_REQUEST.
+    let three_mib = Stored {
+        value: vec![5; 3 * 1024 * 1024],
+        metadata: None,
+        expiration: 0,
+    };
+    let encoded_large = encode(three_mib.clone());
+    let fetch_large = |keys: Vec<Vec<u8>>| {
+        let encoded_large = encoded_large.clone();
+        async move {
+            Ok(keys
+                .into_iter()
+                .map(|key| pb::Value {
+                    value: (key == prefixed(DATA, b"big")).then(|| encoded_large.clone()),
+                    key,
+                })
+                .collect())
+        }
+    };
+
+    let ok_reply = get_items(
+        kv::Get {
+            keys: vec![b"big".to_vec(); 33],
+            min_revision: 4,
+        },
+        &meta,
+        2_000,
+        fetch_large,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_reply.items.len(), 33);
+    assert!(
+        ok_reply
+            .items
+            .iter()
+            .all(|item| item.key == b"big" && item.value.as_ref() == Some(&three_mib))
+    );
+
+    let err = get_items(
+        kv::Get {
+            keys: vec![b"big".to_vec(); 34],
+            min_revision: 4,
+        },
+        &meta,
+        2_000,
+        fetch_large,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, Failure::Application(s) if s.code() == tonic::Code::ResourceExhausted),
+        "expected RESOURCE_EXHAUSTED for 34x 3 MiB, got {err:?}"
+    );
+
+    // Order, duplicates, expiration, and missing keys: [b, a (expired), b, missing].
+    let val_b = value(16, 0);
+    let val_a_expired = value(12, 1);
+    let store = BTreeMap::from([
+        (prefixed(DATA, b"b"), encode(val_b.clone())),
+        (prefixed(DATA, b"a"), encode(val_a_expired)),
+    ]);
+    let ordered = get_items(
+        kv::Get {
+            keys: vec![
+                b"b".to_vec(),
+                b"a".to_vec(),
+                b"b".to_vec(),
+                b"missing".to_vec(),
+            ],
+            min_revision: 4,
+        },
+        &meta,
+        2_000,
+        |keys| {
+            let store = store.clone();
+            async move {
+                Ok(keys
+                    .into_iter()
+                    .map(|key| pb::Value {
+                        value: store.get(&key).cloned(),
+                        key,
+                    })
+                    .collect())
+            }
+        },
+    )
+    .await
+    .unwrap();
+    let keys: Vec<&[u8]> = ordered.items.iter().map(|i| i.key.as_slice()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            b"b".as_slice(),
+            b"a".as_slice(),
+            b"b".as_slice(),
+            b"missing".as_slice()
+        ]
+    );
+    assert_eq!(ordered.items[0].value.as_ref(), Some(&val_b));
+    assert_eq!(ordered.items[1].value, None, "expired key a must be absent");
+    assert_eq!(ordered.items[2].value.as_ref(), Some(&val_b));
+    assert_eq!(ordered.items[3].value, None, "missing key must be absent");
+}

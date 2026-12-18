@@ -58,10 +58,12 @@ use tonic::{Request, Status};
 
 #[cfg(test)]
 use actor::{Actor, Input};
+#[cfg(all(test, not(madsim)))]
+use disk::MAX_WRITE;
 #[cfg(test)]
 use disk::{
-    CLOCK_SKEW_MS, Command, ControlSaved, KEY, MAX_TAIL, MAX_WRITE, Namespace, RETRY_MS, Saved,
-    State, unchecked, validate_operator, validate_request,
+    CLOCK_SKEW_MS, Command, ControlSaved, KEY, MAX_TAIL, Namespace, RETRY_MS, Saved, State,
+    unchecked, validate_operator, validate_request,
 };
 #[cfg(test)]
 use server::{Leadership, validate_step};

@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
@@ -38,6 +38,8 @@ pub use self::foyer::Foyer;
 mod filesystem;
 #[cfg(not(madsim))]
 pub use self::filesystem::Filesystem;
+mod l1;
+pub use self::l1::L1;
 
 pub use bedrock_lib::cdn::{BUDGET, Body, CHUNK, Hash, Manifest, Object, Origin};
 use bedrock_lib::cdn::{error_context, over_budget};
@@ -103,7 +105,7 @@ pub trait CacheStorage: Send + Sync {
     }
     /// Removes the artifact; removing an absent one succeeds.
     async fn delete(&self, hash: &Hash) -> StorageResult<()>;
-    /// The local artifact inventory, with sizes, in hash order. It survives restarts.
+    /// The local artifact inventory, with sizes, in hash order. The L2 adapters keep it across restarts.
     fn inventory(&self) -> StorageResult<Vec<(Hash, u64)>>;
     /// Bytes of artifacts in the inventory.
     fn usage(&self) -> StorageResult<u64>;
@@ -224,13 +226,7 @@ impl Artifacts {
     /// The artifact's manifest (#96 / B-49) from the cache, then the origin unless `local`; `Ok(None)` when it has none:
     /// the artifact is absent or was stored before manifests. Remembered once read.
     pub async fn manifest(&self, hash: &Hash, local: bool) -> StorageResult<Option<Arc<Manifest>>> {
-        if let Some(manifest) = self
-            .manifests
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .0
-            .get(hash)
-        {
+        if let Some(manifest) = self.manifests.lock().unwrap().0.get(hash) {
             return Ok(Some(manifest.clone()));
         }
         let cached = match self.healthy() {
@@ -246,10 +242,7 @@ impl Artifacts {
             },
         };
         let manifest = Arc::new(manifest);
-        let mut memo = self
-            .manifests
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut memo = self.manifests.lock().unwrap();
         if memo.1 + manifest.chunks.len() > MEMO_CHUNKS {
             *memo = Manifests::default();
         }
@@ -278,13 +271,7 @@ impl Artifacts {
     /// Whether the artifact is known to be over [`BUDGET`], from its cached copy or a remembered manifest, so it is read
     /// in chunks without first trying it whole.
     pub async fn over_budget(&self, hash: &Hash) -> bool {
-        let remembered = self
-            .manifests
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .0
-            .get(hash)
-            .map(|m| m.size);
+        let remembered = self.manifests.lock().unwrap().0.get(hash).map(|m| m.size);
         let size = match remembered {
             Some(size) => Some(size),
             None => self.cache.size(hash).await.ok().flatten(),

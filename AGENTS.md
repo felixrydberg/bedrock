@@ -6,7 +6,7 @@
 - When assigned an issue, search repository comments, TODOs and FIXMEs for both its GitHub issue number and plan ID (for example, #26 and B-23a), and read the issue's discussion with `gh issue view <number> --repo felixrydberg/bedrock --comments`. Identify features or integration work explicitly deferred until this task is complete. Implement and test that deferred work as part of the task when its prerequisites are satisfied; report any remaining blockers or conflicts with the issue's scope.
 - Use the issue for scope and acceptance criteria; use `docs/implementation-prototype/feature-drafts.md` sections 1 and 4 for agreed architecture and section 2 for the dependency table. Later, uncreated work remains a draft.
 - Explicit user decisions take precedence. Report contradictions before implementing affected behavior; continue independent work where the intended behavior is clear. Do not silently resolve conflicting requirements by inventing a design.
-- Read only the documents needed: `kv.md` for storage/replication/read semantics, `cdn.md` for artifacts/retention, `code-structure.md` for module responsibilities, and `statefull/v2.md` for stateful actors. These files are under `docs/implementation-prototype/`.
+- Read only the documents needed: `kv.md` for storage/replication/read semantics, `code-structure.md` for module responsibilities, and `statefull/v2.md` for stateful actors. These files are under `docs/implementation-prototype/`.
 - The checkout starts as scaffolding. Planned modules, binaries and test harnesses are not evidence that they already exist; inspect the actual files before using them.
 
 ## Architecture boundaries
@@ -20,7 +20,7 @@
 - KV and CDN are backing services. Worker execution runs in `compute`, and the Gateway serves a deployment's static assets (decision 17; "Pages" is compatibility-API wording only); activation, rollback and deployment records belong to the future Compute/deploy control plane.
 - `compute` has one execution layer. Built-in actors run as Rust handlers in the host; customer code (Workers and Durable Objects) runs only through the `Sandbox` contract. Worker invocation and actor execution share `Executor`/`Instance`; do not add a second invoke path or a product-specific sandbox. The sandbox adapter (workerd, workerd in a Firecracker microVM) is a deployment choice.
 - Workers are not actors. A Worker is a stateless execution of a CDN artifact routed to any healthy `compute` host, with no claim, lease, actor ID or SQLite VFS. Durable Objects, D1, KV, Queues and Cron are actors and keep the claim/lease and volume path.
-- Keep metrics labels low-cardinality. Expose namespace/key/hash/subscriber detail through introspection or the agreed top-N mechanism. Preserve the writer's `committed_at` through every hop.
+- Keep metrics labels low-cardinality (never label Prometheus series by namespace, key, hash, or subscriber ID). Preserve the writer's `committed_at` through every hop.
 
 ## Correctness and validation
 

@@ -1126,6 +1126,7 @@ async fn siblings_stay_warm_until_the_last_subscriber_leaves() {
     assert!(b.interests().is_empty(), "what it learned is not its own");
 
     // A subscriber arriving from another relay finds the sibling warm.
+    let upstream = source_hub.requests("auth");
     commit(&writer, "auth", "keys", Operation::Set(b"two".to_vec())).await;
     let (tx, mut stream) = hello(&b_server.address, 0, true).await;
     tx.send(request(pb::relay_request::Kind::Follow(pb::Follow {
@@ -1162,6 +1163,9 @@ async fn siblings_stay_warm_until_the_last_subscriber_leaves() {
         .as_deref(),
         Some("1")
     );
+    // Served from the sibling's existing follow: no new upstream request.
+    assert_eq!(source_hub.requests("auth"), upstream);
+    assert_eq!(b.requests("auth"), (1, 0));
     assert!(!b.interests().is_empty());
 
     // With both subscribers gone, neither sibling keeps the other's interest alive.

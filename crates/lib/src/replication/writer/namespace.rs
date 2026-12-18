@@ -41,6 +41,8 @@ pub(super) struct State {
     /// Answers held until `durable` reaches their revision (durable mode).
     pub(super) waiting: Vec<(u64, Reply, Result<u64, CommitError>)>,
     pub(super) fenced: bool,
+    /// The last database this leader opened, dropped or not; none once it started opening another.
+    pub(super) opened: Weak<Materialized>,
 }
 
 pub(super) struct Tailed {
@@ -79,6 +81,8 @@ impl Namespace {
         if let Some(source) = &*slot {
             return Ok(source.clone());
         }
+        // Even an open that fails may have fenced the last handle.
+        self.state.lock().unwrap().opened = Weak::new();
         let source = Arc::new(
             Materialized::open(
                 writer.persistence.factory.as_ref(),
@@ -155,6 +159,7 @@ impl Namespace {
                 unavailable("the store is ahead of the applied log; retrying once it is applied")
             });
         }
+        self.state.lock().unwrap().opened = Arc::downgrade(&source);
         *slot = Some(source.clone());
         Ok(source)
     }
@@ -163,9 +168,9 @@ impl Namespace {
     /// cause. So a failed handle is dropped, and the next use reopens it, which fences the old handle.
     ///
     /// A fenced handle: in a group of one nothing else may write, so another writer opened the store and this one
-    /// stops, unless this leader's own reopen fenced it, as it does an operation still in flight on the handle it
-    /// replaced. In a larger group a deposed leader that reopened fenced it, so it is dropped too, and reopening lets
-    /// [`Self::source`] decide which of the two is stale.
+    /// stops, whether or not it already dropped the handle. But once this leader opened another, that open fenced the
+    /// operations still in flight on the earlier ones (seed 161, #85 / B-59). In a larger group a deposed leader that
+    /// reopened fenced it, so it is dropped too, and reopening lets [`Self::source`] decide which of the two is stale.
     pub(super) async fn discard(
         &self,
         writer: &Writer,
@@ -173,14 +178,10 @@ impl Namespace {
         error: &StorageError,
     ) {
         let mut slot = self.source.lock().await;
-        let replaced = slot
-            .as_ref()
-            .is_some_and(|source| !Arc::ptr_eq(source, failed));
-        if matches!(error, StorageError::Fenced(_)) && !writer.grouped() && !replaced {
-            self.state.lock().unwrap().fenced = true;
+        if matches!(error, StorageError::Fenced(_)) && !writer.grouped() {
+            let mut state = self.state.lock().unwrap();
+            state.fenced |= std::ptr::eq(state.opened.as_ptr(), Arc::as_ptr(failed));
         }
-        if !replaced {
-            *slot = None;
-        }
+        slot.take_if(|source| Arc::ptr_eq(source, failed));
     }
 }

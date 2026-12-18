@@ -833,6 +833,54 @@ Metrics, with no namespace labels: `kv_value_cache_lookups{result}`, `kv_value_c
 `kv_value_cache_rejected{reason=frequency|share}`, `kv_value_cache_evicted{reason=expired|pressure|share}`,
 `kv_value_cache_bytes` and the `kv_read_seconds` histogram.
 
+### Hot-key spreading (#88 / B-41)
+
+A key's preferred cache is the first ready, healthy member in rendezvous order. A hot key would overload that one
+cache, so each caller also counts its own reads per key in a decaying count-min sketch (`Spread` in
+`lib/relays/sources.rs`). Both read paths do this: the REST front in `bedrock-kv`, and the Worker binding's
+`bedrock_lib::kv::get`, which no production code calls yet. A key whose reads return a value at least 50 times per
+second at that caller is spread over its first `1 + rate / 50` ranked caches, at most 4. Each read goes to the cache
+this caller has the fewest calls in flight to, and ties rotate. The rest of the ranked list stays behind it for
+fallback. Load and heat come only from the caller's own traffic: there is no heartbeat and no extra reply field, so a
+key that is hot only across many callers is not spread (user decision 2026-12-12). The threshold of 50 is a starting
+value, not a measurement. The benchmark (`tests/sim/tests/kv_hot_keys.rs`) assumes a cache that serves about 143 reads
+per second; real caches are still to be measured.
+
+The sketch takes 512 KiB per process (four rows of 16,384 counters for this second and the last; user decision
+2026-12-17). It only overestimates, by about the caller's reads per second divided by 16,384, so cold keys start to look
+hot at about 800,000 reads per second at one caller.
+
+Reads that find nothing earn no heat. Caches do not hold absences, so a missing, deleted or expired key stays on its
+preferred cache, or returns there within two seconds, and that one cache coalesces its actor fetches.
+
+Each spread cache fills from the namespace actor on its own miss, coalesced and bounded there. For a value the cache
+admits, the actor sees at most one fetch per spread cache per cache window, plus one whenever a read asks for a newer
+minimum revision than the cache holds. A value the cache refuses, because it exceeds the namespace's share or loses
+frequency admission, is fetched again after each coalesced fetch ends. The caller cannot see a refusal, so such a key
+still spreads, with at most four times one cache's fetches. The share is an eighth of the cache budget, 64 MiB by
+default, so only a node with less than about 400 MB of `memory_mb` can refuse a 25 MiB value for its size.
+
+Caches never copy values from each other, because a copy would restart the 60-second window. Reads without a minimum
+revision may therefore return an older live value after a newer one, from two caches whose windows differ. This is
+accepted (user decision 2026-12-12). After a hot key is deleted, such reads can also alternate between its old value and
+"not found" until the last cached copy expires, up to about 60 seconds. This is accepted too (user decision
+2026-12-16). `kv_actor-spread` checks that every other cache guarantee holds with two caches per key, and that no cache
+serves a value longer than one window after its actor fetch. Spreading spreads reads; it adds no write capacity to the
+namespace's one writer.
+
+Metrics, none naming a namespace or key (nothing lists the hot keys yet):
+
+- `kv_spread_reads{cache=preferred|promoted}`: where callers send reads. `promoted` stops once no key is spread.
+- `kv_spread_promotions`: how often a key's reads within one second earned it one more cache. A key that stays hot counts
+  again every second, and one spread only by the previous second's heat does not count, so this is neither the caches in
+  use nor the copies held.
+- `kv_value_cache_extra_fills`: values a cache fetched from the actor without being the key's first-ranked cache, whether
+  by spreading or failover. This measures duplication: a copy lives at most 60 seconds, so the extra copies held are at
+  most the fills of the last 60 seconds. `kv_spread_reads{cache="promoted"}` divided by it is the reuse per extra copy.
+
+Per-cache hit distribution is `kv_value_cache_lookups` per node, actor load is `read_limit_running` and `read_coalesced`
+for source `kv_holder`, and latency is `kv_read_seconds`.
+
 The L1 recent-update window (`l1_recent_window_seconds`) is for pushed datasets and belongs in `quicksilver/storage`.
 Nothing evicts pushed data yet (Quicksilver is `full_replica`), so the window takes effect when pushed-data eviction
 exists.
