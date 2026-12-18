@@ -177,3 +177,39 @@ impl CacheStorage for Memory {
             .sum())
     }
 }
+
+/// The simulation's faulty artifact cache (#85 / B-59), which `bedrock-lib` defines without this trait.
+#[cfg(madsim)]
+#[async_trait]
+impl CacheStorage for bedrock_lib::storage::sim::SimArtifacts {
+    async fn put(&self, hash: &Hash, body: Body) -> StorageResult<()> {
+        bedrock_lib::storage::sim::SimArtifacts::put(self, hash, collect(body).await?).await
+    }
+    async fn get(&self, hash: &Hash) -> StorageResult<Option<Body>> {
+        Ok(bedrock_lib::storage::sim::SimArtifacts::get(self, hash)
+            .await?
+            .map(body))
+    }
+    async fn get_range(&self, hash: &Hash, range: Range<u64>) -> StorageResult<Option<Bytes>> {
+        bedrock_lib::storage::sim::SimArtifacts::get_range(self, hash, range).await
+    }
+    async fn size(&self, hash: &Hash) -> StorageResult<Option<u64>> {
+        Ok(bedrock_lib::storage::sim::SimArtifacts::size(self, hash))
+    }
+    /// Only of a large artifact, as the filesystem cache keeps.
+    async fn manifest(&self, hash: &Hash) -> StorageResult<Option<Manifest>> {
+        let manifest = bedrock_lib::storage::sim::SimArtifacts::manifest(self, hash).await?;
+        Ok(manifest.filter(|manifest| manifest.size > BUDGET))
+    }
+    async fn delete(&self, hash: &Hash) -> StorageResult<()> {
+        bedrock_lib::storage::sim::SimArtifacts::delete(self, hash);
+        Ok(())
+    }
+    fn inventory(&self) -> StorageResult<Vec<(Hash, u64)>> {
+        Ok(bedrock_lib::storage::sim::SimArtifacts::inventory(self))
+    }
+    fn usage(&self) -> StorageResult<u64> {
+        let inventory = bedrock_lib::storage::sim::SimArtifacts::inventory(self);
+        Ok(inventory.iter().map(|(_, size)| size).sum())
+    }
+}

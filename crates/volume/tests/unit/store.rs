@@ -1700,11 +1700,27 @@ fn a_held_range_the_caller_did_not_confirm_is_not_forgotten() {
     store.hold(0, 1 << 63, 0).unwrap();
     assert!(store.keep(&[], &[]).is_err());
     assert_eq!(store.held().list(), [(0, 1 << 63)]);
-    assert_eq!(store.fresh(), Some(true));
+    assert!(store.trusts(0, 0));
     assert_eq!(
         store.keep(&[], &[(0, 1 << 63, 0)]).unwrap(),
         Spans::default()
     );
+}
+
+/// Distrust of a forgotten or cleared span survives a restart, and stays on the spans it touched (#85 / B-59).
+#[test]
+fn untrusted_spans_survive_a_restart() {
+    let engine = Arc::new(MemoryEngine::new("volume"));
+    let store = Store::new(engine.clone());
+    store.initialize(true).unwrap();
+    store.hold(0, 1 << 62, 0).unwrap();
+    store.keep(&[], &[(0, 1 << 62, 0)]).unwrap();
+    store.clear(1 << 63, 0).unwrap();
+    let restarted = Store::new(engine);
+    restarted.recover().unwrap();
+    assert!(!restarted.trusts(0, 1 << 62));
+    assert!(restarted.trusts(1 << 62, 1 << 63));
+    assert!(!restarted.trusts(1 << 63, 0));
 }
 
 #[test]
@@ -1716,7 +1732,8 @@ fn a_pushed_set_without_a_held_range_forgets_it_and_clearing_drops_its_records()
     store.hold(0, 0, 0).unwrap();
     let held = store.keep(&[(0, 1 << 63, 0)], &[(0, 0, 0)]).unwrap();
     assert_eq!(held.list(), [(0, 1 << 63)]);
-    assert_eq!(store.fresh(), Some(false));
+    assert!(store.trusts(0, 1 << 63), "a kept span stays trusted");
+    assert!(!store.trusts(1 << 63, 0), "a forgotten span is not");
     assert_eq!(store.forgotten(), 1);
     assert_eq!(
         store.keep(&[(0, 0, 0)], &[(0, 0, 0)]).unwrap(),
@@ -1810,6 +1827,36 @@ fn a_copy_finished_after_a_set_forgot_it_is_not_held_and_reports_forget_nothing(
         [(0, 0)],
         "reading a report forgets nothing"
     );
+}
+
+/// Two owners that both lost a range's trust this way waited for each other's repair pages for good (#85 / B-59).
+#[test]
+fn a_hold_that_did_not_go_through_keeps_the_span_trusted_unless_a_copy_began() {
+    let store = store();
+    store.initialize(true).unwrap();
+    store.hold(0, 10, 1).unwrap();
+    // A pushed set forgets another span while this one, which needs no copy, is about to be held.
+    let forgotten = store.start_copy(10, 20, 1);
+    store.keep(&[(10, 20, 1)], &[(0, 10, 0)]).unwrap();
+    assert!(!store.finish_copy(10, 20, 1, forgotten, true).unwrap());
+    assert!(store.trusts(10, 20));
+    assert!(!store.trusts(0, 10), "the forgotten span needs a repair");
+
+    let forgotten = store.start_copy(10, 20, 1);
+    store.clear(10, 20).unwrap();
+    assert!(!store.finish_copy(10, 20, 1, forgotten, false).unwrap());
+    assert!(!store.trusts(10, 20), "a copy cut short is not trusted");
+}
+
+#[test]
+fn a_span_copied_again_stays_untrusted_when_another_is_forgotten() {
+    let store = store();
+    store.initialize(true).unwrap();
+    store.clear(0, 10).unwrap();
+    store.hold(0, 10, 2).unwrap();
+    store.hold(10, 20, 1).unwrap();
+    store.keep(&[(0, 10, 2)], &[(10, 20, 1)]).unwrap();
+    assert!(!store.trusts(0, 10) && !store.trusts(10, 20));
 }
 
 #[test]

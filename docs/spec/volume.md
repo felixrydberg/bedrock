@@ -203,7 +203,12 @@ relay checks it, is `handoff.tla` with `Reported` ([membership.md](membership.md
 - **Which path.** A `populating` owner copies from the range's `leaving` owner when there is one. Otherwise the last
   owner was removed, and it repairs as after a wipe. A `ready` or `leaving` owner whose store started empty while it
   owned ranges lost its disk, and it also repairs. A store that started empty while its node owned nothing is `fresh`:
-  a range it is first given `ready` (a cell's first owners) has nothing to copy. The relays write those first owners
+  a range it is first given `ready` (a cell's first owners) has nothing to copy. Trust is per span: a fresh store
+  records in `m/stale` each span it forgets or clears, and every copy clears first, so only those spans need a repair
+  if they are `ready` there again. Distrusting the whole store for one lost range left owners waiting on each other's
+  repairs (VOPR seed 16, #85 / B-59). No model covers this rule; it assumes a cell's first plan happens once, before
+  any volume node holds data, so the control state of a cell that served actors must never be bootstrapped again
+  ([membership.md](membership.md)). The relays write those first owners
   only once `replicas` volume members can take them: an owner added later would repair from one slot, and the range
   would stay `repaired` (#77 / B-58, seed 426). Likewise the relays replace owners that left membership one at a time:
   the others stay listed, taking nothing new, until no range copies or heals, so a relay partition that expires two
@@ -259,10 +264,10 @@ relay checks it, is `handoff.tla` with `Reported` ([membership.md](membership.md
   claim can never commit once another slot is wiped.
 - **Merges.** A merge keeps the earlier entry's generation for every owner, so the publisher merges two `volume`
   ranges only when each owner has the same generation in both. Otherwise that owner would forget its copy of the
-  later part, and a node that is not fresh would repair it, as `repaired`, from its peers. Ranges whose generations
+  later part, no longer trust it and repair it, as `repaired`, from its peers. Ranges whose generations
   differ stay apart. `handoff.tla` has splits but no merges.
 - **Fresh or wiped.** Before it joins its cell, a node whose store has not decided reads its cell's `volume`
-  directory. It is fresh if the directory lists it nowhere; otherwise its disk was lost.
+  directory. It is fresh if the directory lists it nowhere; otherwise its disk was lost, and it trusts no span.
 
 `tests/sim/tests/volume_repair.rs` replays the four TLC counterexamples (`populating`, `unsealed`, `early`,
 `self-epoch`) against the real services and repair, and checks that none loses an acknowledged commit. Its seeded
