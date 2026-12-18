@@ -337,12 +337,18 @@ fn workerd() -> Option<PathBuf> {
 /// A run's workerd directories: short for unix socket paths, so under `/tmp`, and this run's own. The path is recorded
 /// as `workerd-dir` in the run's directory, where `scripts/crash.sh` finds it.
 fn workerd_dir(options: &Options) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let marker = options.dir.join("workerd-dir");
+    if let Ok(dir) = fs::read_to_string(&marker) {
+        return dir.into();
+    }
+    // New and private: an existing one could be another user's.
     let dir = PathBuf::from(format!("/tmp/bw-{}-{}", options.seed, std::process::id()));
-    fs::write(
-        options.dir.join("workerd-dir"),
-        dir.as_os_str().as_encoded_bytes(),
-    )
-    .unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .unwrap_or_else(|error| panic!("creating {dir:?}: {error}"));
+    fs::write(&marker, dir.as_os_str().as_encoded_bytes()).unwrap();
     dir
 }
 

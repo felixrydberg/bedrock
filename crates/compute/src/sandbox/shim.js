@@ -101,12 +101,13 @@ function wait(call, promise) {
   call.pending.push(Promise.resolve(promise).catch(() => {}));
 }
 
+// Each op once: a batch settles, then the ops it started.
 async function settle(call) {
-  let seen;
-  do {
-    seen = call.pending.length;
-    await Promise.all(call.pending);
-  } while (call.pending.length !== seen);
+  for (let done = 0; done < call.pending.length; ) {
+    const batch = call.pending.slice(done);
+    done = call.pending.length;
+    await Promise.all(batch);
+  }
 }
 
 // One op to the host; resolves to the host's Response, or throws its error.

@@ -550,13 +550,22 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
     loaded.release(&object(0)).await;
     let reply = loaded
         .call(
+            &object(0),
+            request("GET", "https://do/", ""),
+            channel.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text(&reply), "3:1", "a released instance kept its memory");
+    let reply = loaded
+        .call(
             &object(1),
             request("GET", "https://do/", ""),
             channel.clone(),
         )
         .await
         .unwrap();
-    assert_eq!(text(&reply), "3:1");
+    assert_eq!(text(&reply), "4:1");
     assert!(loaded.alive());
 
     drop(loaded);

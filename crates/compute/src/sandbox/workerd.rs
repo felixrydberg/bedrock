@@ -45,6 +45,33 @@ const START: Duration = Duration::from_secs(10);
 pub struct Workerd {
     config: WorkerdConfig,
     next: AtomicU64,
+    reclaim: std::sync::Once,
+}
+
+/// Removes the bundle directories of hosts that are gone (a crash runs no `Drop`); a live host's stay.
+fn reclaim(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let pid = name.to_str().and_then(|n| {
+            n.strip_prefix('b')?
+                .split_once('-')?
+                .0
+                .parse::<libc::pid_t>()
+                .ok()
+        });
+        // SAFETY: signal 0 only checks that the process exists.
+        let gone = |pid| unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if let Some(pid) = pid
+            && pid > 0
+            && gone(pid)
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 impl Workerd {
@@ -52,6 +79,7 @@ impl Workerd {
         Self {
             config,
             next: AtomicU64::new(0),
+            reclaim: std::sync::Once::new(),
         }
     }
 }
@@ -78,9 +106,18 @@ impl Sandbox for Workerd {
             )));
         };
         std::fs::create_dir_all(root).map_err(io("directory"))?;
+        // Another user able to rename in it could swap a bundle's directory for their own.
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(root).map_err(io("directory"))?;
+        // SAFETY: geteuid has no preconditions.
+        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+            return Err(Error::Handler(format!(
+                "workerd.dir {root:?} must be a directory of this user that no one else can write"
+            )));
+        }
+        self.reclaim.call_once(|| reclaim(Path::new(root)));
         // Short names: the socket paths must fit in 107 bytes. Created anew and private, so never another launch's or
         // another host's.
-        // ponytail: a crashed host's directories stay; remove them at startup once hosts share no `dir`.
         let dir = loop {
             let dir = self.config.dir.join(format!(
                 "b{}-{}",
@@ -282,7 +319,19 @@ impl Loaded for Process {
             url: "http://release/".into(),
             ..Default::default()
         };
-        let _ = self.send(target, release, json!({ "release": true })).await;
+        // Idempotent, so retried; a lost release keeps only memory, as the next wake is a new instance.
+        for attempt in 1..=3 {
+            match self
+                .send(target, release.clone(), json!({ "release": true }))
+                .await
+            {
+                Ok(_) => return,
+                Err(error) if attempt == 3 => {
+                    tracing::warn!(%error, "releasing a Durable Object instance failed")
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
     }
 
     async fn call(
@@ -362,10 +411,11 @@ impl Process {
             .await
             .map_err(|e| Error::Handler(format!("workerd: {e}")))?;
         let (parts, body) = response.into_parts();
-        let body = body
+        // Bounded while it arrives, not only once held: the code chooses its size.
+        let body = http_body_util::Limited::new(body, bedrock_lib::kv::MAX_MESSAGE_BYTES)
             .collect()
             .await
-            .map_err(|e| Error::Handler(format!("workerd: {e}")))?
+            .map_err(|e| Error::Handler(format!("workerd response: {e}")))?
             .to_bytes();
         drop(connection_task);
         if parts.headers.contains_key("bedrock-error") {

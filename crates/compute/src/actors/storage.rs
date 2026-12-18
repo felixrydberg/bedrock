@@ -223,8 +223,18 @@ impl Storage {
         let _serial = self.0.sql.lock().await;
         // The transaction before may have fenced the storage while this one waited.
         self.check()?;
+        // Reads for the transaction share its deadline; the quorum wait does not.
+        let interrupted = || {
+            Ok(Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+                Some("the SQL time limit passed while reading pages".into()),
+            )))
+        };
         if self.lock().is_none() {
-            let size = self.get(vec![SIZE_KEY.to_vec()]).await?;
+            let size = match within(at, self.get(vec![SIZE_KEY.to_vec()])).await {
+                Some(size) => size?,
+                None => return interrupted(),
+            };
             let size = match size.first().and_then(|v| v.value.as_deref()) {
                 None => 0,
                 Some(bytes) => u64::from_be_bytes(bytes.try_into().map_err(|_| {
@@ -245,11 +255,14 @@ impl Storage {
             match outcome {
                 Err(page) => {
                     // A failed transaction trims the pages it loaded too.
-                    let values = match self.0.writer.read_chunk(page).await {
-                        Ok(values) => values,
-                        Err(error) => {
+                    let values = match within(at, self.0.writer.read_chunk(page)).await {
+                        Some(Ok(values)) => values,
+                        read => {
                             lock(&pages).evict(CACHE_PAGES);
-                            return Err(error);
+                            return match read {
+                                Some(Err(error)) => Err(error),
+                                _ => interrupted(),
+                            };
                         }
                     };
                     let mut pages = lock(&pages);
@@ -288,6 +301,17 @@ impl Storage {
 
     fn lock(&self) -> MutexGuard<'_, Option<Db>> {
         self.0.db.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// `f`'s output, or `None` once `at` has passed.
+async fn within<T>(at: Option<tokio::time::Instant>, f: impl Future<Output = T>) -> Option<T> {
+    match at {
+        Some(at) => {
+            let left = at.saturating_duration_since(bedrock_lib::monotonic_now());
+            tokio::time::timeout(left, f).await.ok()
+        }
+        None => Some(f.await),
     }
 }
 

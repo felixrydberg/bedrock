@@ -177,6 +177,12 @@ fn sandbox_executor(
 ) -> Result<Arc<dyn Executor>, ConfigError> {
     #[cfg(all(unix, not(madsim)))]
     if let Some(workerd) = config.workerd.clone() {
+        if !bedrock_lib::deploy::is_date(&workerd.compatibility_date) {
+            return Err(ConfigError(format!(
+                "workerd.compatibility_date {:?} is not a YYYY-MM-DD date",
+                workerd.compatibility_date
+            )));
+        }
         let workerd = sandbox::workerd::Workerd::new(workerd);
         if let Some(compiled) = &config.compiled {
             compiled.validate(sandbox::Sandbox::runtime(&workerd))?;

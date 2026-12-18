@@ -369,7 +369,7 @@ fn run(seed: u64) -> u64 {
     .join()
     .unwrap_or_else(|failure| {
         eprintln!(
-            "Replay: seed {seed}, RUSTFLAGS=\"--cfg madsim\" cargo test -p bedrock-sim --test sandbox"
+            "Replay: BEDROCK_SANDBOX_SEED={seed} RUSTFLAGS=\"--cfg madsim\" cargo test -p bedrock-sim --test sandbox"
         );
         std::panic::resume_unwind(failure)
     })
@@ -377,8 +377,11 @@ fn run(seed: u64) -> u64 {
 
 #[test]
 fn durable_objects_lose_no_acknowledged_write_and_workers_wake_no_actor() {
-    let traces: Vec<u64> = (1..=3).map(run).collect();
-    for (seed, trace) in (1..=3).zip(&traces) {
-        assert_eq!(run(seed), *trace, "seed {seed} did not replay its trace");
+    let seeds = std::env::var("BEDROCK_SANDBOX_SEED")
+        .map(|value| vec![value.parse::<u64>().unwrap()])
+        .unwrap_or_else(|_| vec![1, 2, 3]);
+    for seed in seeds {
+        let trace = run(seed);
+        assert_eq!(run(seed), trace, "seed {seed} did not replay its trace");
     }
 }

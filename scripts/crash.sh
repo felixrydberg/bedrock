@@ -57,6 +57,17 @@ s3() {
     return 1
 }
 
+# Removes the workerd directory a run directory records, only if it is one the harness makes (/tmp/bw-<seed>-<pid>)
+# and this user's.
+remove_workerd_dir() {
+    local marker="$1/workerd-dir" dir
+    [ -f "$marker" ] && [ -O "$marker" ] || return 0
+    dir="$(cat "$marker")"
+    if [[ "$dir" =~ ^/tmp/bw-[0-9]+-[0-9]+$ ]] && [ -d "$dir" ] && [ ! -L "$dir" ] && [ -O "$dir" ]; then
+        rm -rf "$dir"
+    fi
+}
+
 # Keeps at most CRASH_MAX_DIRS (default 10) newest bedrock-crash-* failure dirs in TMPDIR; 0 disables pruning.
 prune_crash_dirs() {
     local max="${CRASH_MAX_DIRS:-10}" count=0 dir
@@ -65,7 +76,7 @@ prune_crash_dirs() {
         [ -n "$dir" ] || continue
         count=$((count + 1))
         if [ "$count" -gt "$max" ]; then
-            if [ -f "$dir/workerd-dir" ]; then rm -rf "$(cat "$dir/workerd-dir")"; fi
+            remove_workerd_dir "$dir"
             rm -rf "$dir"
         fi
     done < <(find "${TMPDIR:-/tmp}" -maxdepth 1 -type d -name 'bedrock-crash-*' -printf '%T@ %p\n' 2>/dev/null | LC_ALL=C sort -rn | cut -d' ' -f2-)
@@ -80,7 +91,7 @@ run_test() {
     if [ "${KEEP_CRASH_DIRS:-0}" != "1" ] && [ -z "${BEDROCK_CRASH_DIR:-}" ]; then
         if [ "$status" -eq 0 ]; then
             # This run's workerd directories and logs (#100 / B-52), short and so under /tmp, recorded in its directory.
-            if [ -f "$run_dir/workerd-dir" ]; then rm -rf "$(cat "$run_dir/workerd-dir")"; fi
+            remove_workerd_dir "$run_dir"
             rm -rf "$run_dir"
         else
             prune_crash_dirs
