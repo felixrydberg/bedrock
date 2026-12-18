@@ -189,6 +189,12 @@ kv_actor-review cache-regress CacheMonotonic
 kv_actor-review cache-ttl CacheLifetime
 kv_actor-review minimum ReadMinimum
 kv_actor-review expired ReadVisibility
+kv_actor-spread cache-regress CacheMonotonic
+kv_actor-spread cache-ttl CacheLifetime
+kv_actor-spread cache-copy CacheAge
+kv_actor-spread minimum ReadMinimum
+kv_actor-spread expired ReadVisibility
+kv_actor-spread none SpreadAgree
 kv_admission admin-bypass PurgeAuthorized
 kv_admission stale-floor KnownDeletionFences
 publisher unconditional NoLostUpdate
@@ -363,7 +369,7 @@ bug() {
     fi
 }
 
-models="websocket_transport websockets websockets-local alarms relays cells freshness follows merge materialized raft_writer raft_writer-durable raft_writer-small raft_members raft_members-small raft_members-two raft_members-four appointed_writer appointed_writer-small appointed_writer-log appointed_writer-members appointed_writer-members-log appointed_writer-single kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_admission publisher deploy membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty handoff-cdn cdn_gc cdn_gc-split cdn_idle cell volume-base volume-handoff volume-wipe volume-rewipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small placement placement-single"
+models="websocket_transport websockets websockets-local alarms relays cells freshness follows merge materialized raft_writer raft_writer-durable raft_writer-small raft_members raft_members-small raft_members-two raft_members-four appointed_writer appointed_writer-small appointed_writer-log appointed_writer-members appointed_writer-members-log appointed_writer-single kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_actor-spread kv_admission publisher deploy membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty handoff-cdn cdn_gc cdn_gc-split cdn_idle cell volume-base volume-handoff volume-wipe volume-rewipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small placement placement-single"
 slow="appointed_writer appointed_writer-members"
 case "${1:-}" in
     bugs) ;;
