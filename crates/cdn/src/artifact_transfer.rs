@@ -55,7 +55,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming};
 
-use crate::artifact_storage::{Artifacts, Body, Hash};
+use crate::artifact_storage::{self, Artifacts, Body, CacheStorage, Hash, collect};
 use crate::retention::{Placement, Usage, Used};
 
 pub use bedrock_lib::cdn::{DEADLINE, pb};
@@ -769,7 +769,7 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
                 false => self.get(&lane, &hash, &[]).await,
             };
             if ask.read && matches!(got, Ok(Some(_))) {
-                self.usage.used(&hash);
+                self.usage.read(&hash);
             }
             return whole(got);
         }
@@ -794,13 +794,13 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
                 false => self.get(&lane, &hash, &[]).await,
             };
             if ask.read && matches!(got, Ok(Some(_))) {
-                self.usage.used(&hash);
+                self.usage.read(&hash);
             }
             return whole(got);
         };
         let span = span(ask.offset, ask.length, manifest.size)?;
         if ask.read {
-            self.usage.used(&hash);
+            self.usage.read(&hash);
         }
         let sources = match ask.held_only {
             true => vec![Source::Cache],
@@ -939,21 +939,29 @@ impl ReadKey for Get {
     }
 }
 
-/// Retrieval by SHA-256 for the CDN's callers (#83 / B-35): the B-22 [`SourceChain`] over this node's cache, the
-/// artifact's L2 holders ([`Transfer::held`]), the holders again as peers that read S3 for it, then S3 itself. Every
-/// tier verifies what it returns, and only S3 proves an artifact absent. Holders and peers fill this node's cache.
+/// Retrieval by SHA-256 for the CDN's callers (#83 / B-35): the B-22 [`SourceChain`] over this node's optional L1
+/// (#94 / B-46), its cache, the artifact's L2 holders ([`Transfer::held`]), the holders again as peers that read S3 for
+/// it, then S3 itself. Every tier below L1 verifies what it returns, and L1 holds only what they returned; only S3 proves
+/// an artifact absent. Holders and peers fill this node's cache, and every answer fills L1. An artifact over [`BUDGET`] is
+/// read in chunks beside the chain, so it never enters L1; a range of one L1 holds is cut from that copy.
+// ponytail: on a node that does not hold the artifact, an L1 miss still fills its L2 cache, which the next prewarm pass
+// evicts. Skip L2 fills for ranges this node does not own when L1 is on, if that churn shows.
 pub struct Retrieval {
     cell: String,
     chain: SourceChain<Get>,
     metrics: Metrics,
     transfer: Arc<Transfer>,
     holders: Arc<Holders>,
+    l1: Option<Arc<dyn CacheStorage>>,
 }
 
 impl Retrieval {
-    /// `me` is this node's ID as the directory names it, `domain` its failure domain, `cell` its cell.
+    /// `me` is this node's ID as the directory names it, `domain` its failure domain, `cell` its cell; `l1`, when
+    /// given, is read first and filled with every answer.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         transfer: Arc<Transfer>,
+        l1: Option<Arc<dyn CacheStorage>>,
         placement: Placement,
         me: String,
         domain: String,
@@ -972,18 +980,23 @@ impl Retrieval {
             domain,
             sources: Sources::default(),
         });
-        let tiers: Vec<Arc<dyn Tier<Get>>> = vec![
+        let mut tiers: Vec<Arc<dyn Tier<Get>>> = Vec::new();
+        if let Some(l1) = &l1 {
+            tiers.push(Arc::new(L1(l1.clone())));
+        }
+        tiers.extend::<[Arc<dyn Tier<Get>>; 4]>([
             Arc::new(Cache(transfer.clone())),
             holders.clone(),
             Arc::new(AsPeers(placed)),
             Arc::new(FromS3(transfer.clone())),
-        ];
+        ]);
         Retrieval {
             cell,
             chain: SourceChain::new(CDN, tiers, metrics_of_tiers, protection),
             metrics,
             transfer,
             holders,
+            l1,
         }
     }
 
@@ -996,9 +1009,10 @@ impl Retrieval {
         };
         // ponytail: `Found` holds a `Vec`, so each retrieval copies the artifact once; make it `Bytes` if that shows.
         let found = self.chain.read(&get, 0).await?.value.map(Bytes::from);
-        // A read keeps the artifact in use here; the holders it came from recorded it too (#92 / B-44).
+        // A read keeps the artifact in use here, an L1 hit included; the holders it came from recorded it too (#92 /
+        // B-44).
         if found.is_some() {
-            self.transfer.usage.used(hash);
+            self.transfer.usage.read(hash);
         }
         Ok(found)
     }
@@ -1025,7 +1039,14 @@ impl pb::retrieval_server::Retrieval for Retrieval {
             .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))?;
         let (offset, length) = (ask.offset, ask.length);
         let artifacts = &self.transfer.artifacts;
-        let held = artifacts.held_size(&hash).await.ok().flatten();
+        let in_l1 = match &self.l1 {
+            Some(l1) => l1.size(&hash).await.ok().flatten(),
+            None => None,
+        };
+        let held = match in_l1 {
+            Some(size) => Some(size),
+            None => artifacts.held_size(&hash).await.ok().flatten(),
+        };
         let whole = offset == 0 && length == 0;
         // Read whole only within the budget, and for a range only from a copy held here (#96 / B-49).
         let mut failed = None;
@@ -1061,7 +1082,7 @@ impl pb::retrieval_server::Retrieval for Retrieval {
         let chunks = manifest.covering(&span);
         let base = chunks.start * CHUNK;
         let all = (span == (0..manifest.size)).then_some(hash);
-        self.transfer.usage.used(&hash);
+        self.transfer.usage.read(&hash);
         let body = self
             .transfer
             .feed()
@@ -1099,6 +1120,34 @@ struct Placed {
     transfer: Arc<Transfer>,
     placement: Placement,
     me: String,
+}
+
+/// The node's L1 (#94 / B-46): bytes a tier below verified, served without hashing them again.
+struct L1(Arc<dyn CacheStorage>);
+
+#[async_trait::async_trait]
+impl Tier<Get> for L1 {
+    fn name(&self) -> &'static str {
+        "l1"
+    }
+
+    async fn read(&self, key: &Get, _: u64) -> StorageResult<Read> {
+        Ok(match self.0.get(&key.hash).await? {
+            Some(body) => found(collect(body).await?),
+            None => Read::Miss,
+        })
+    }
+
+    /// Keeps what a tier below found; an absence S3 proved is not kept.
+    async fn fill(&self, key: &Get, found: &Found) -> StorageResult<()> {
+        match &found.value {
+            Some(bytes) => {
+                let bytes = Bytes::copy_from_slice(bytes);
+                self.0.put(&key.hash, artifact_storage::body(bytes)).await
+            }
+            None => Ok(()),
+        }
+    }
 }
 
 /// The node's own verified copy.

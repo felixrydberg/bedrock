@@ -466,6 +466,83 @@ async fn eviction_takes_the_undesired_and_under_pressure_the_least_recently_used
     assert!(plan.plan(&hashes[0], None, None).is_none());
 }
 
+/// #94 / B-46 acceptance: under storage pressure a frequently read artifact outlives a later scan of artifacts read once,
+/// which least-recently-used eviction would have kept instead; an unread artifact goes first.
+#[tokio::test(start_paused = true)]
+async fn pressure_evicts_the_least_popular_first() {
+    use crate::artifact_storage::Memory;
+    use crate::artifact_transfer::Metrics;
+    use bedrock_lib::admin::Admin;
+    use bedrock_lib::health::{protection, storage::StorageHealth};
+    use bedrock_lib::transport::Peers;
+
+    let admin = Admin::new();
+    let cache = Arc::new(Memory::default());
+    let artifacts = Arc::new(Artifacts::new(
+        Arc::new(Memory::default()),
+        cache.clone(),
+        StorageHealth::new(&admin),
+    ));
+    let transfer = Arc::new(Transfer::new(
+        artifacts.clone(),
+        Arc::new(Peers::new(&admin)),
+        &protection::Metrics::new(&admin),
+        &Metrics::new(&admin),
+    ));
+    let hashes: Vec<Hash> = (0..5u8)
+        .map(|i| {
+            let bytes = bytes::Bytes::from(vec![i; 100]);
+            let hash = Hash::of(&bytes);
+            cache.0.lock().unwrap().insert(hash, bytes);
+            hash
+        })
+        .collect();
+    let [hot, scan @ .., new] = &hashes[..] else {
+        unreachable!()
+    };
+    for _ in 0..5 {
+        transfer.usage.read(hot);
+    }
+    tokio::time::advance(Duration::from_secs(60)).await;
+    for hash in scan {
+        transfer.usage.read(hash);
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    // A new ref key is a use, not a read.
+    transfer.usage.used(new);
+    let prewarm = Prewarm {
+        engine: Arc::new(MemoryEngine::new("cdn")),
+        placement: Box::new(|| unreachable!()),
+        me: "a".into(),
+        lane: "cell/warm".into(),
+        artifacts,
+        transfer: transfer.clone(),
+        replicas: Gauge::default(),
+        desired: Default::default(),
+        absent: Absent::default(),
+        idle: Absent::default(),
+        window: Duration::from_secs(3600),
+        // 500 bytes cached: high water 360, low water 320, so two go.
+        capacity: 400,
+        report: Box::new(|| ()),
+        state: Default::default(),
+    };
+    assert_eq!(
+        prewarm.pressed(hashes.iter().copied()),
+        BTreeSet::from([*new, scan[0]]),
+        "the unread one, then the oldest of the scan"
+    );
+    // Reads fade: hours later the scan's newer reads outweigh the old burst.
+    for hash in scan {
+        transfer.usage.read(hash);
+    }
+    tokio::time::advance(POPULARITY_HALF_LIFE * 4).await;
+    for hash in scan {
+        transfer.usage.read(hash);
+    }
+    assert!(prewarm.pressed(hashes.iter().copied()).contains(hot));
+}
+
 /// #92 / B-44: an artifact evicted under storage pressure stays undesired on later passes, so it is not fetched straight
 /// back, until a read after the eviction makes it in use again.
 #[tokio::test]

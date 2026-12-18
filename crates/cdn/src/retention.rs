@@ -27,8 +27,13 @@
 //! Before an idle artifact leaves, the holder asks the range's other holders when they last used it, so both agree; one
 //! that cannot answer keeps it in use. An idle artifact is not desired: its holders evict it, a new owner does not fetch
 //! it, and like one S3 proved absent it does not hold its range back (`docs/spec/handoff.tla`, Evict). Its next read
-//! comes from S3, and a read or a new ref key makes it in use again. Under storage pressure the least recently used
-//! in-use artifacts are treated as idle on this node alone, down to [`LOW_WATER`] of the cache.
+//! comes from S3, and a read or a new ref key makes it in use again. Under storage pressure the least popular in-use
+//! artifacts are treated as idle on this node alone, down to [`LOW_WATER`] of the cache.
+//!
+//! Popularity (#94 / B-46): the pressure eviction order is callers' reads here, faded over time ([`Usage`]), then the
+//! last use. It is local: no key, message or agreement changes, so a scan of cold artifacts, or a large publish nobody
+//! has read yet, goes before hot ones. Reads that a non-holder's L1 or a Gateway's cache answers never
+//! reach the holders.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -123,8 +128,14 @@ pub type Absent = Arc<Mutex<BTreeMap<Hash, BTreeSet<Vec<u8>>>>>;
 /// When this node last used each artifact (#92 / B-44, `docs/spec/cdn_idle.tla`): served it to a caller, or saw a new ref
 /// key for it while holding its range. It is kept in memory, so a node up for less than a window cannot tell an artifact
 /// nobody used from one it used before its restart.
+///
+/// Popularity (#94 / B-46): beside the last use, each artifact keeps a read score that only callers' reads raise, by one
+/// per read, halving every [`POPULARITY_HALF_LIFE`]. Storage pressure evicts the least popular first; nothing else reads
+/// it, and a restart forgets it.
 pub struct Usage {
     started: Instant,
+    /// Each artifact's read score, as of when it was last raised.
+    scores: Mutex<BTreeMap<Hash, (f64, Instant)>>,
     /// `None`: the range's holders agreed that it is idle.
     uses: Mutex<BTreeMap<Hash, Option<Instant>>>,
 }
@@ -133,9 +144,21 @@ impl Default for Usage {
     fn default() -> Self {
         Usage {
             started: bedrock_lib::monotonic_now(),
+            scores: Mutex::default(),
             uses: Mutex::default(),
         }
     }
+}
+
+/// How fast an artifact's read score fades (#94 / B-46).
+// ponytail: fixed; make it a setting if workloads need a different memory of past reads.
+pub const POPULARITY_HALF_LIFE: Duration = Duration::from_secs(3600);
+
+/// `score` at `then`, faded to `now`.
+fn faded((score, then): (f64, Instant), now: Instant) -> f64 {
+    let halvings =
+        now.saturating_duration_since(then).as_secs_f64() / POPULARITY_HALF_LIFE.as_secs_f64();
+    score * 0.5f64.powf(halvings)
 }
 
 /// What a holder answers about its last use of an artifact.
@@ -153,6 +176,23 @@ impl Usage {
         let mut uses = self.uses.lock().unwrap();
         // Sampled under the lock, so a use that a check of `uses` missed is dated after that check began.
         uses.insert(*hash, Some(bedrock_lib::monotonic_now()));
+    }
+
+    /// A caller's read: a use that also raises the artifact's popularity.
+    // ponytail: a range counts like a whole read, so an artifact read in many ranges scores high; weigh each by the share
+    // of the artifact it reads if large ones crowd out small ones.
+    pub fn read(&self, hash: &Hash) {
+        self.used(hash);
+        let now = bedrock_lib::monotonic_now();
+        let mut scores = self.scores.lock().unwrap();
+        let score = scores.entry(*hash).or_insert((0.0, now));
+        *score = (faded(*score, now) + 1.0, now);
+    }
+
+    /// `hash`'s read score at `now`; 0 when callers never read it here.
+    pub fn popularity(&self, hash: &Hash, now: Instant) -> f64 {
+        let scores = self.scores.lock().unwrap();
+        scores.get(hash).map_or(0.0, |score| faded(*score, now))
     }
 
     /// Takes a use `age` ago, as another owner reported it, unless this node used it later.
@@ -203,6 +243,7 @@ impl Usage {
     /// Forgets artifacts no longer retained in this node's ranges.
     fn keep(&self, retained: impl Fn(&Hash) -> bool) {
         self.uses.lock().unwrap().retain(|hash, _| retained(hash));
+        self.scores.lock().unwrap().retain(|hash, _| retained(hash));
     }
 }
 
@@ -327,7 +368,7 @@ pub struct Sources {
 pub type Placement =
     Box<dyn Fn() -> Result<(BTreeMap<String, Member>, Directory), String> + Send + Sync>;
 
-/// Cache use above which in-use artifacts are evicted, least recently used first, in percent of its capacity.
+/// Cache use above which in-use artifacts are evicted, least popular first, in percent of its capacity.
 pub const HIGH_WATER: u64 = 90;
 /// Cache use such an eviction stops at, in percent.
 pub const LOW_WATER: u64 = 80;
@@ -519,26 +560,35 @@ impl Prewarm {
         sources.unresolved && usage.uptime() < self.ask_every() && usage.unsure(sha256, self.window)
     }
 
-    /// Under storage pressure, the in-use artifacts held here that go too, least recently used first, until the rest
-    /// fit under [`LOW_WATER`] (#92 / B-44). Artifacts not desired leave anyway and do not count.
+    /// Under storage pressure, the in-use artifacts held here that go too, least popular first (#94 / B-46), until the
+    /// rest fit under [`LOW_WATER`] (#92 / B-44). Artifacts not desired leave anyway and do not count.
     fn pressed(&self, in_use: impl Iterator<Item = Hash>) -> BTreeSet<Hash> {
         let Ok(sizes) = self.artifacts.sizes() else {
             return BTreeSet::new();
         };
-        let mut held: Vec<(Option<Duration>, Hash, u64)> = in_use
-            .filter_map(|hash| Some((self.transfer.usage.age(&hash), hash, *sizes.get(&hash)?)))
+        let usage = &self.transfer.usage;
+        let now = bedrock_lib::monotonic_now();
+        let mut held: Vec<(f64, Option<Duration>, Hash, u64)> = in_use
+            .filter_map(|hash| {
+                let size = *sizes.get(&hash)?;
+                Some((usage.popularity(&hash, now), usage.age(&hash), hash, size))
+            })
             .collect();
-        let mut total: u64 = held.iter().map(|(_, _, size)| size).sum();
+        let mut total: u64 = held.iter().map(|(.., size)| size).sum();
         if self.capacity == 0 || total <= self.capacity.saturating_mul(HIGH_WATER) / 100 {
             return BTreeSet::new();
         }
-        // Oldest use first; no record counts as oldest.
+        // Least read first (#94 / B-46), then oldest use, no record counting as oldest, then by hash.
         held.sort_by(|a, b| {
-            b.0.unwrap_or(Duration::MAX)
-                .cmp(&a.0.unwrap_or(Duration::MAX))
+            a.0.total_cmp(&b.0)
+                .then_with(|| {
+                    b.1.unwrap_or(Duration::MAX)
+                        .cmp(&a.1.unwrap_or(Duration::MAX))
+                })
+                .then_with(|| a.2.cmp(&b.2))
         });
         let mut pressed = BTreeSet::new();
-        for (_, hash, size) in held {
+        for (.., hash, size) in held {
             if total <= self.capacity.saturating_mul(LOW_WATER) / 100 {
                 break;
             }
