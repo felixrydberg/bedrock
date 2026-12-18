@@ -26,7 +26,8 @@
 //!
 //! **Rate limits** (#102 / B-56). [`Gateway::admit`] checks a key and then limits its tenant under the `gateway`
 //! entries of `rate_limits`, answering `RESOURCE_EXHAUSTED` with `retry-after-ms`; the internal listener's own limit
-//! answers the same code without one. The public listener calls it once B-51 serves keyed requests.
+//! answers the same code without one. The public listener calls it once B-51 serves keyed requests; until then a
+//! `gateway` policy would limit nothing, so the config refuses one.
 //! Every public request, keyed or not, is first limited by source under the `gateway-public` entries: the TCP peer's
 //! address, or its /64 for IPv6, answering 429 with `Retry-After`. Behind a proxy that hides the client's address,
 //! every caller shares the proxy's bucket, so leave `gateway-public` unset there.
@@ -500,6 +501,7 @@ impl bedrock_lib::volume::actors_server::Actors for Gateway {
 }
 
 /// The public listener's routes, every request first limited by its source. Until B-51 every path answers 404.
+// TODO(#102 / B-56): B-51's keyed routes call `Gateway::admit` after this per-source limit.
 fn public_router(limits: Arc<bedrock_lib::ratelimit::Limiter>) -> axum::Router {
     axum::Router::new()
         .fallback(|| async { axum::http::StatusCode::NOT_FOUND })
@@ -642,7 +644,8 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         .sockets
         .validate()
         .map_err(|e| ConfigError(e.to_string()))?;
-    bedrock_lib::ratelimit::validate(&config.rate_limits, &[SERVICE, PUBLIC_SERVICE])
+    // TODO(#102 / B-56): accept `SERVICE` and build the tenant limiter once B-51 calls `Gateway::admit`.
+    bedrock_lib::ratelimit::validate(&config.rate_limits, &[PUBLIC_SERVICE])
         .map_err(ConfigError)?;
     tracing::info!(node_id = %config.node.node_id, relays = ?config.relays, "starting bedrock-gateway");
     let admin = node::start_admin(&config.node).await?;
@@ -705,16 +708,12 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         }
     };
     tracing::info!(role = role.label(), "gateway role");
-    let limits = bedrock_lib::ratelimit::Metrics::new(&admin);
     let public_limits = Arc::new(bedrock_lib::ratelimit::Limiter::new(
-        &limits,
+        &bedrock_lib::ratelimit::Metrics::new(&admin),
         PUBLIC_SERVICE,
         &config.rate_limits,
     ));
-    let mut gateway =
-        Gateway::new(&admin, role, client.clone(), config.internal_limit).with_rate_limits(
-            bedrock_lib::ratelimit::Limiter::new(&limits, SERVICE, &config.rate_limits),
-        );
+    let mut gateway = Gateway::new(&admin, role, client.clone(), config.internal_limit);
     if let Role::Cell(cell) = &gateway.role {
         let home = Location {
             region: config.node.location.region.clone(),

@@ -16,8 +16,9 @@
 //! Every write requires `Authorization: Bearer <write_token>`; the configured token grants access to all writes.
 //! With `tls` configured, both listeners use TLS (B-55): relays need a node certificate, while write callers may
 //! present one but still authenticate with the token.
-//! Writes are rate-limited per `{dataset}/{namespace}` under the `api` entries of `rate_limits` (#102 / B-56): over
-//! its limit a write answers 429 with `Retry-After`, while a writer too busy to take it answers 429 without one.
+//! Writes are rate-limited per `{dataset}/{namespace}` under the `api` entries of `rate_limits` (#102 / B-56), a bulk
+//! counting as one request: over its limit a write answers 429 with `Retry-After`, while a writer too busy to take it
+//! answers 429 without one. Every node charges the writes it receives, a follower too, before answering 503.
 //!
 //! The group's voters change only by operator command (#108 / B-67), on `write_listen` under `control_token`:
 //! `GET /control/raft` lists the members; `POST /control/raft/members` with a JSON body `{"address", "write"}` adds a

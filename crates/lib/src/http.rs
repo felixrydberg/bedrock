@@ -94,8 +94,13 @@ pub async fn serve(
                         }
                     },
                 };
-                let service =
-                    TowerToHyperService::new(app.clone().layer(axum::Extension(Peer(peer))));
+                let app = TowerToHyperService::new(app.clone());
+                let service = hyper::service::service_fn(
+                    move |mut request: hyper::Request<hyper::body::Incoming>| {
+                        request.extensions_mut().insert(Peer(peer));
+                        hyper::service::Service::call(&app, request)
+                    },
+                );
                 let tls = tls.clone();
                 let connection = async move {
                     let Some(tls) = tls else {

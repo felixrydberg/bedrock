@@ -53,34 +53,109 @@ async fn an_exact_key_beats_any_and_a_key_without_a_policy_is_unlimited() {
         !rendered.contains("small"),
         "scope keys stay out of metrics"
     );
-    let view = api.introspect();
-    assert_eq!(view["scopes"], 3);
-    assert_eq!(view["top"][0]["key"], "small");
-    assert_eq!(view["top"][0]["limited"], 4);
+    assert_eq!(scopes(&api), ["big", "small", "t1"]);
 }
 
+fn scopes(limiter: &Limiter) -> Vec<String> {
+    limiter
+        .table
+        .lock()
+        .unwrap()
+        .scopes
+        .keys()
+        .cloned()
+        .collect()
+}
+
+fn failures(admin: &Admin) -> String {
+    let rendered = admin.render();
+    rendered
+        .lines()
+        .find(|l| l.contains("rate_limit_failures_total"))
+        .unwrap_or("none")
+        .to_owned()
+}
+
+/// A drained bucket keeps partial progress: at 3 a second, 500 ms earns one token and leaves a third of the next.
 #[cfg_attr(not(madsim), tokio::test(start_paused = true))]
 #[cfg_attr(madsim, tokio::test)]
-async fn a_full_scope_table_fails_open_and_forgets_only_idle_buckets() {
+async fn refill_keeps_partial_progress_and_names_the_exact_wait() {
+    let limiter = Limiter::new(
+        &Metrics::new(&Admin::new()),
+        "api",
+        &[policy("api", ANY, 3, 3)],
+    );
+    for _ in 0..3 {
+        assert!(limiter.check("k").is_ok());
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(limiter.check("k").is_ok());
+    let limited = limiter.check("k").unwrap_err();
+    // Two thirds of a second less the half second slept; madsim may oversleep by a few nanoseconds.
+    let wait = limited.retry_after;
+    assert!(
+        (Duration::from_nanos(166_665_666)..=Duration::from_nanos(166_666_666)).contains(&wait),
+        "{wait:?}"
+    );
+}
+
+/// #102 review H1: filling the table never lifts the limit; new scopes share one overflow bucket.
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn a_full_scope_table_charges_new_scopes_to_one_overflow_bucket() {
     let admin = Admin::new();
     let limiter =
         Limiter::with_capacity(&Metrics::new(&admin), "api", &[policy("api", ANY, 1, 1)], 1);
     assert!(limiter.check("a").is_ok());
-    // `a` still has a bucket in use, so `b` is allowed without one, however often.
-    for _ in 0..3 {
-        assert!(limiter.check("b").is_ok());
-    }
+    // `a` still has a bucket in use, so `b` and `c` share the overflow bucket's one token.
+    assert!(limiter.check("b").is_ok());
+    assert!(limiter.check("b").is_err());
+    assert!(limiter.check("c").is_err(), "the overflow bucket is shared");
     assert!(limiter.check("a").is_err(), "a's bucket was not forgotten");
-    assert!(
-        admin
-            .render()
-            .contains(r#"rate_limit_failures_total{service="api"} 3"#)
-    );
-    // Once `a` would be full again, forgetting it changes nothing, and `b` is limited normally.
+    assert!(failures(&admin).ends_with(" 3"), "{}", failures(&admin));
+    // Once `a` would be full again, forgetting it changes nothing, and `b` gets a bucket of its own.
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(limiter.check("b").is_ok());
     assert!(limiter.check("b").is_err());
-    assert_eq!(limiter.introspect()["scopes"], 1);
+    assert_eq!(scopes(&limiter), ["b"]);
+}
+
+/// A partly refilled bucket is still in use: it is forgotten only once `burst` refills have passed.
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn a_sweep_keeps_partly_refilled_buckets() {
+    let limiter = Limiter::with_capacity(
+        &Metrics::new(&Admin::new()),
+        "api",
+        &[policy("api", ANY, 1, 4)],
+        1,
+    );
+    assert!(limiter.check("a").is_ok());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(limiter.check("b").is_ok());
+    assert_eq!(scopes(&limiter), ["a"]);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(limiter.check("b").is_ok());
+    assert_eq!(scopes(&limiter), ["b"]);
+}
+
+/// #102 review H1b: a sweep that freed room still holds off the next for a second.
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn a_full_table_is_swept_at_most_once_a_second() {
+    let admin = Admin::new();
+    let limiter =
+        Limiter::with_capacity(&Metrics::new(&admin), "api", &[policy("api", ANY, 2, 1)], 1);
+    assert!(limiter.check("a").is_ok());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // `a` is idle: the sweep forgets it and `b` takes its place.
+    assert!(limiter.check("b").is_ok());
+    assert_eq!(scopes(&limiter), ["b"]);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // `b` is idle too, but the last sweep was half a second ago, so `c` goes to the overflow bucket.
+    assert!(limiter.check("c").is_ok());
+    assert_eq!(scopes(&limiter), ["b"]);
+    assert!(failures(&admin).ends_with(" 1"), "{}", failures(&admin));
 }
 
 #[test]
@@ -98,6 +173,8 @@ fn bad_policies_fail_validation() {
         vec![policy("api", "", 1, 1)],
         vec![policy("api", ANY, 0, 1)],
         vec![policy("api", ANY, 1, 0)],
+        vec![policy("api", ANY, MAX_RATE + 1, 1)],
+        vec![policy("api", ANY, 1, MAX_BURST + 1)],
         vec![policy("api", "k", 1, 1), policy("api", "k", 2, 2)],
     ] {
         assert!(validate(&bad, &services).is_err(), "{bad:?}");

@@ -4,21 +4,23 @@
 //! of the API key at the Gateway, `{dataset}/{namespace}` at the write API. Each scope has its own token bucket.
 //!
 //! - **Policy.** Static `rate_limits = [{ service, key, rate, burst }]` in the binary's TOML: `rate` requests a second,
-//!   up to `burst` back to back. A policy for the exact key beats one for `*`, which gives every other key a bucket of
+//!   up to `burst` back to back. A request is one call, whatever it carries: a bulk write counts once. A policy for the exact key beats one for `*`, which gives every other key a bucket of
 //!   its own; a key with no policy is unlimited. A bad policy fails at startup ([`validate`]).
 //! - **Accounting is local to the process.** Nothing is coordinated, so the effective limit is about the per-node limit
 //!   times the number of nodes enforcing it, and there is no protocol to specify.
-//! - **Fail open.** When the scope table is full of buckets still in use, the request is allowed and counted in
-//!   `rate_limit_failures{service}`, rather than evicting a live bucket or rejecting a caller who is within its limit.
+//! - **A full table.** The scope table forgets only buckets that would be full again. When it is full of buckets still
+//!   in use, a new scope's request is charged to one shared overflow bucket under its own rule and counted in
+//!   `rate_limit_failures{service}`: no live bucket is evicted, and filling the table never lifts the limit for new
+//!   callers, which matters where strangers choose the key (a source address).
 //! - **Errors** are HTTP 429 with `Retry-After` ([`Limited::http`]) or gRPC `RESOURCE_EXHAUSTED` with `retry-after-ms`
 //!   ([`Limited::status`]). Overload (a busy writer, a listener at its limit) shares those codes but never carries a
 //!   retry-after.
-//! - **Metrics** are `rate_limit_decisions{service,outcome}`; per-scope detail is [`Limiter::introspect`].
+//! - **Metrics** are `rate_limit_decisions{service,outcome}`. Which scope is limited goes to the log instead: a warning
+//!   when a scope is limited, at most once a [`LOG_EVERY`] per scope.
 //!
 //! Separate from overload protection ([`crate::health::protection`]) and storage quotas.
 
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -38,8 +40,12 @@ pub const MAX_SCOPES: usize = 100_000;
 const SWEEP: Duration = Duration::from_secs(1);
 /// Metadata naming how long a gRPC caller should wait, in whole milliseconds.
 pub const RETRY_AFTER_MS: &str = "retry-after-ms";
-/// Scopes [`Limiter::introspect`] lists.
-pub const TOP: usize = 20;
+/// How often a scope's limiting is logged at most.
+pub const LOG_EVERY: Duration = Duration::from_secs(60);
+/// The largest `rate`: one token a nanosecond.
+pub const MAX_RATE: u32 = 1_000_000_000;
+/// The largest `burst`.
+pub const MAX_BURST: u32 = 10_000_000;
 /// Key of a policy that applies to every key without one of its own.
 pub const ANY: &str = "*";
 
@@ -56,7 +62,8 @@ pub struct Policy {
     pub burst: u32,
 }
 
-/// Rejects a zero rate or burst, an empty key, a service other than `services`, and a repeated `{service, key}`.
+/// Rejects a rate or burst of zero or above [`MAX_RATE`] or [`MAX_BURST`], an empty key, a service other than
+/// `services`, and a repeated `{service, key}`.
 pub fn validate(policies: &[Policy], services: &[&str]) -> Result<(), String> {
     let mut seen = std::collections::BTreeSet::new();
     for p in policies {
@@ -66,9 +73,13 @@ pub fn validate(policies: &[Policy], services: &[&str]) -> Result<(), String> {
                 p.service
             ));
         }
-        if p.key.is_empty() || p.rate == 0 || p.burst == 0 {
+        if p.key.is_empty()
+            || !(1..=MAX_RATE).contains(&p.rate)
+            || !(1..=MAX_BURST).contains(&p.burst)
+        {
             return Err(format!(
-                "rate_limits: {}/{:?} needs a nonempty key and positive rate and burst",
+                "rate_limits: {}/{:?} needs a nonempty key, a rate from 1 to {MAX_RATE} and a burst from 1 to \
+                 {MAX_BURST}",
                 p.service, p.key
             ));
         }
@@ -102,7 +113,7 @@ impl Bucket {
         let refill = refill.max(Duration::from_nanos(1));
         let earned = (now.duration_since(self.refilled).as_nanos() / refill.as_nanos())
             .min(u128::from(burst)) as u32;
-        if self.tokens + earned >= burst {
+        if self.tokens.saturating_add(earned) >= burst {
             self.tokens = burst;
             self.refilled = now;
         } else {
@@ -185,7 +196,7 @@ impl Metrics {
         );
         admin.register(
             "rate_limit_failures",
-            "Requests allowed without a decision because the scope table was full",
+            "Requests charged to the shared overflow bucket because the scope table was full",
             metrics.failures.clone(),
         );
         metrics
@@ -201,8 +212,8 @@ struct Rule {
 struct Scope {
     rule: Rule,
     bucket: Bucket,
-    allowed: u64,
-    limited: u64,
+    /// When this scope's limiting was last logged.
+    logged: Option<Instant>,
 }
 
 /// One service's limits.
@@ -218,8 +229,10 @@ pub struct Limiter {
 #[derive(Default)]
 struct Table {
     scopes: BTreeMap<String, Scope>,
-    /// After a sweep of a full table freed nothing, the next waits until then, so a flood of new keys costs one sweep
-    /// a [`SWEEP`] rather than one each.
+    /// Shared by every new scope while the table is full; never forgotten.
+    overflow: Option<Scope>,
+    /// After a sweep of a full table the next waits until then, so a flood of new keys costs one sweep a [`SWEEP`]
+    /// rather than one each.
     no_sweep_before: Option<Instant>,
 }
 
@@ -266,42 +279,51 @@ impl Limiter {
         };
         let now = monotonic_now();
         let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
-        if !table.scopes.contains_key(key) && table.scopes.len() >= self.max_scopes {
+        let table = &mut *table;
+        let full = !table.scopes.contains_key(key) && table.scopes.len() >= self.max_scopes && {
             if table.no_sweep_before.is_none_or(|at| now >= at) {
                 table
                     .scopes
                     .retain(|_, s| !s.bucket.idle(now, s.rule.burst, s.rule.refill));
-                table.no_sweep_before =
-                    (table.scopes.len() >= self.max_scopes).then_some(now + SWEEP);
+                table.no_sweep_before = Some(now + SWEEP);
             }
-            if table.scopes.len() >= self.max_scopes {
-                drop(table);
-                self.metrics
-                    .failures
-                    .get_or_create(&ServiceLabels {
-                        service: self.service,
-                    })
-                    .inc();
-                self.count("allowed");
-                return Ok(());
-            }
-        }
-        let scope = match table.scopes.entry(key.to_owned()) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(Scope {
-                rule,
-                bucket: Bucket::full(rule.burst, now),
-                allowed: 0,
-                limited: 0,
-            }),
+            table.scopes.len() >= self.max_scopes
+        };
+        let new = || Scope {
+            rule,
+            bucket: Bucket::full(rule.burst, now),
+            logged: None,
+        };
+        let scope = if full {
+            table.overflow.get_or_insert_with(new)
+        } else if let Some(scope) = table.scopes.get_mut(key) {
+            scope
+        } else {
+            table.scopes.entry(key.to_owned()).or_insert_with(new)
         };
         let result = scope.bucket.take(now, rule.burst, rule.refill);
-        match result {
-            Ok(()) => scope.allowed += 1,
-            Err(_) => scope.limited += 1,
+        // ponytail: one line per limited scope a minute; a flood over many sources logs that many lines.
+        let log = result.is_err() && scope.logged.is_none_or(|at| now >= at + LOG_EVERY);
+        if log {
+            scope.logged = Some(now);
         }
-        drop(table);
+        if full {
+            self.metrics
+                .failures
+                .get_or_create(&ServiceLabels {
+                    service: self.service,
+                })
+                .inc();
+        }
         self.count(if result.is_ok() { "allowed" } else { "limited" });
+        if log {
+            let scope = if full {
+                "<overflow: scope table full>"
+            } else {
+                key
+            };
+            tracing::warn!(service = self.service, scope, "rate limit reached");
+        }
         result.map_err(|retry_after| Limited { retry_after })
     }
 
@@ -313,21 +335,6 @@ impl Limiter {
                 outcome,
             })
             .inc();
-    }
-
-    /// `/introspect/rate_limits`: the [`TOP`] scopes with the most limited requests, ties by key, and the scope count.
-    /// Counts reset when an idle scope is forgotten.
-    pub fn introspect(&self) -> serde_json::Value {
-        let table = self.table.lock().unwrap_or_else(|e| e.into_inner());
-        let scopes = &table.scopes;
-        let mut ranked: Vec<_> = scopes.iter().collect();
-        ranked.sort_by(|a, b| b.1.limited.cmp(&a.1.limited).then(a.0.cmp(b.0)));
-        let top: Vec<_> = ranked
-            .into_iter()
-            .take(TOP)
-            .map(|(key, s)| serde_json::json!({ "key": key, "allowed": s.allowed, "limited": s.limited }))
-            .collect();
-        serde_json::json!({ "service": self.service, "scopes": scopes.len(), "top": top })
     }
 }
 

@@ -81,13 +81,17 @@ async fn tenants_meet_the_rate_limit_contract_after_the_key_check() {
     })
     .await;
 
+    let admin = bedrock_lib::admin::Admin::new();
     let fresh = limited_gateway(&admin);
     let peer = "192.0.2.1".parse().unwrap();
     for key in ["bdrk_short".to_owned(), bedrock_lib::auth::generate()] {
         assert!(fresh.admit(&key, peer, "kv:read").is_err());
     }
-    let view = fresh.limits.as_ref().unwrap().introspect();
-    assert_eq!(view["scopes"], 0, "rejected keys created no scope");
+    let rendered = admin.render();
+    assert!(
+        !rendered.contains("rate_limit_decisions_total{"),
+        "rejected keys never reached the limiter: {rendered}"
+    );
 }
 
 fn public_limits(
