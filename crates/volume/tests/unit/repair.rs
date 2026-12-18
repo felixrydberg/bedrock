@@ -415,12 +415,12 @@ async fn held_after_hold(
         !repair.tick(view, generations).await.unwrap(),
         "copied before the hold"
     );
-    tokio::time::advance(HOLD - Duration::from_millis(1)).await;
+    tokio::time::sleep(HOLD - Duration::from_millis(1)).await;
     assert!(
         !repair.tick(view, generations).await.unwrap(),
         "copied before the hold"
     );
-    tokio::time::advance(Duration::from_millis(1)).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
     repair.tick(view, generations).await.unwrap()
 }
 
