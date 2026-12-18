@@ -54,6 +54,7 @@ fn subscribe(
                 .map(|(dataset, range)| ((*dataset).to_owned(), *range))
                 .collect(),
             changed: Arc::new(Watched::new(0)),
+            caller_service: None,
             member: None,
             child: None,
             pushed: BTreeMap::new(),

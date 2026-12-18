@@ -109,9 +109,18 @@ fn dataset_label(dataset: &str) -> &'static str {
     }
 }
 
-/// Records a subscriber's `Follow` or leaf `Recover` subscription attempt by its service and dataset,
-/// independently of admission filtering (`selectable`), so rejected attempts remain observable.
+/// Records a subscriber's `Follow` or leaf `Recover` subscription attempt by its authenticated
+/// caller service (falling back to announced member service, or `"none"` for anonymous sessions)
+/// and dataset, independently of admission filtering (`selectable`), so rejected attempts remain
+/// observable.
 impl Hub {
+    fn subscriber_service(sub: &super::Subscriber) -> &str {
+        sub.caller_service
+            .as_deref()
+            .or_else(|| sub.member.as_ref().map(|m| m.service.as_str()))
+            .unwrap_or(NONE)
+    }
+
     pub(super) fn followed(&self, id: u64, dataset: &str) {
         let service = self
             .0
@@ -119,8 +128,8 @@ impl Hub {
             .lock()
             .unwrap()
             .get(&id)
-            .and_then(|sub| sub.member.as_ref().map(|m| m.service.clone()))
-            .unwrap_or_else(|| NONE.into());
+            .map_or(NONE, Self::subscriber_service)
+            .to_owned();
         self.0
             .stats
             .follows_by_service
@@ -146,11 +155,13 @@ impl Hub {
 
     /// Disconnects a subscriber whose queue stayed full, counting it by service.
     pub(super) fn drop_full(&self, id: u64) {
-        let service = self.0.subscribers.lock().unwrap().get(&id).map(|sub| {
-            sub.member
-                .as_ref()
-                .map_or(NONE.into(), |m| m.service.clone())
-        });
+        let service = self
+            .0
+            .subscribers
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|sub| Self::subscriber_service(sub).to_owned());
         if let Some(service) = service {
             self.0.stats.full.get_or_create(&Service { service }).inc();
         }

@@ -477,19 +477,14 @@ impl pb::volume_server::Volume for Service {
         let host = holder(request.get_ref().holder.as_ref())?.clone();
         check(&request, COMPUTE, Some(&host))?;
         self.metrics.heartbeats.inc();
-        let now = bedrock_lib::monotonic_now();
-        {
-            let mut leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
-            // Hosts seen long ago no longer hold a lease here.
-            leases.retain(|_, seen| now.duration_since(*seen) < LEASE);
-            leases.insert((host.cell.clone(), host.host.clone()), now);
-        }
-        // Claims the host no longer runs, recorded within ENDING_BUDGET so the heartbeat answers well inside the host's
-        // call. The reply names those recorded or of no use here (another node's range); the host resends the rest, so
-        // one that could not be written now (a sealed range, a storage error) is not lost.
+        // Claims the host no longer runs, recorded before refreshing this host's lease timestamp so
+        // endings persisted in this heartbeat cannot transiently look live again. Bounded by
+        // ENDING_BUDGET so the heartbeat answers well inside the host's call; the reply names those
+        // recorded or of no use here (another node's range), and the host resends the rest so one
+        // that could not be written now (a sealed range, a storage error) is not lost.
         // ponytail: an ending recorded while its range is sealed for a handoff stays on the old owner; carry it in the
         // copy if that shows up.
-        let deadline = now + ENDING_BUDGET;
+        let deadline = bedrock_lib::monotonic_now() + ENDING_BUDGET;
         let mut recorded = Vec::new();
         for ended in request.into_inner().ended {
             let Ok(actor) = self.actor(ended.actor.as_ref()) else {
@@ -507,6 +502,13 @@ impl pb::volume_server::Volume for Service {
                 Ok(()) => recorded.push(ended),
                 Err(error) => tracing::debug!(error = %status(error), "ending a lease failed"),
             }
+        }
+        let now = bedrock_lib::monotonic_now();
+        {
+            let mut leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
+            // Hosts seen long ago no longer hold a lease here.
+            leases.retain(|_, seen| now.duration_since(*seen) < LEASE);
+            leases.insert((host.cell, host.host), now);
         }
         Ok(Response::new(pb::HeartbeatReply { ended: recorded }))
     }

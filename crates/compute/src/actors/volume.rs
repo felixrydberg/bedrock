@@ -57,7 +57,7 @@ use prost::Message;
 use tokio::sync::Notify;
 
 #[cfg(test)]
-use host::requeue;
+use host::{requeue, select_ended};
 #[cfg(test)]
 use slot::{
     CALL, FLOOR_BYTES_PER_SEC, LOG_PAGE_BYTES, RETAIN_BYTES, buried, counts, deadline,

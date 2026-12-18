@@ -179,7 +179,9 @@ class CrashCleanupTests(unittest.TestCase):
             )
             self.assertEqual(output.returncode, 0, output.stdout + output.stderr)
             self.assertEqual(jobs_file.read_text().strip(), "4")
-            self.assertIn("rm -f bedrock-crash-s3", docker_log.read_text())
+            docker_lines = docker_log.read_text().splitlines()
+            self.assertEqual(docker_lines[-1], "rm -f bedrock-crash-s3")
+            self.assertEqual(docker_lines.count("rm -f bedrock-crash-s3"), 2)
 
     def test_leaves_an_s3_container_it_did_not_start(self):
         with tempfile.TemporaryDirectory() as directory:

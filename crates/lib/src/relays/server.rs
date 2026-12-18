@@ -222,6 +222,7 @@ impl pb::relay_server::Relay for Hub {
                 follows: BTreeMap::new(),
                 ranges: BTreeSet::new(),
                 changed: changed.clone(),
+                caller_service: caller.map(|c| c.service),
                 member,
                 child,
                 pushed: BTreeMap::new(),

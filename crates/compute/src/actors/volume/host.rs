@@ -31,8 +31,29 @@ pub(super) struct Node {
     pub(super) acked: Option<Instant>,
     /// When this node entry was added, used to bound eviction when it has never answered a heartbeat.
     since: Instant,
-    /// Claims this host stopped running, sent with each heartbeat until one is acknowledged.
+    /// Claims this host stopped running during the current active period, sent with each heartbeat until acknowledged.
     pub(super) ended: Vec<pb::Ended>,
+    /// Unacknowledged endings restored from [`Host::dormant_ended`] when this node was rejoined; shared fairly with
+    /// [`Self::ended`] in each heartbeat so a restored backlog cannot starve freshly abandoned claims.
+    pub(super) restored_ended: Vec<pb::Ended>,
+}
+
+/// Picks up to `limit` endings for one heartbeat, guaranteeing freshly abandoned claims up to half
+/// the batch so a restored backlog from a rejoined peer cannot starve them while still draining
+/// both queues at full capacity.
+pub(super) fn select_ended(
+    fresh: &[pb::Ended],
+    restored: &[pb::Ended],
+    limit: usize,
+) -> Vec<pb::Ended> {
+    let fresh_take = fresh.len().min((limit / 2).max(1).min(limit));
+    let restored_take = restored.len().min(limit - fresh_take);
+    let extra_fresh = (fresh.len() - fresh_take).min(limit - fresh_take - restored_take);
+    fresh[..fresh_take + extra_fresh]
+        .iter()
+        .chain(&restored[..restored_take])
+        .cloned()
+        .collect()
 }
 
 /// Drops the endings a slot `recorded`. The others it was `sent` go to the back, so endings the slot keeps refusing
@@ -75,8 +96,10 @@ impl Host {
         let mut retired = Vec::new();
         nodes.retain(|addr, n| {
             let keep = n.users > 0 || now.duration_since(n.acked.unwrap_or(n.since)) < DEAD_NODE;
-            if !keep && !n.ended.is_empty() {
-                retired.push((addr.clone(), std::mem::take(&mut n.ended)));
+            if !keep && (!n.ended.is_empty() || !n.restored_ended.is_empty()) {
+                let mut stashed = std::mem::take(&mut n.restored_ended);
+                stashed.extend(std::mem::take(&mut n.ended));
+                retired.push((addr.clone(), stashed));
             }
             keep
         });
@@ -101,7 +124,7 @@ impl Host {
         let ended: Vec<pb::Ended> = self
             .lock()
             .get(&slot.address)
-            .map(|n| n.ended.iter().take(ENDED_PER_BEAT).cloned().collect())
+            .map(|n| select_ended(&n.ended, &n.restored_ended, ENDED_PER_BEAT))
             .unwrap_or_default();
         let request = pb::HeartbeatRequest {
             holder: Some(self.holder.clone()),
@@ -115,7 +138,8 @@ impl Host {
             if let Some(node) = nodes.get_mut(&slot.address) {
                 node.acked = node.acked.max(Some(sent));
                 requeue(&mut node.ended, &ended, &reply.ended);
-                if node.users == 0 && node.ended.is_empty() {
+                requeue(&mut node.restored_ended, &ended, &reply.ended);
+                if node.users == 0 && node.ended.is_empty() && node.restored_ended.is_empty() {
                     nodes.remove(&slot.address);
                 }
             }
@@ -138,7 +162,7 @@ impl Host {
 
     fn node<'a>(&self, nodes: &'a mut BTreeMap<String, Node>, slot: &Slot) -> &'a mut Node {
         nodes.entry(slot.address.clone()).or_insert_with(|| {
-            let ended = self
+            let restored_ended = self
                 .dormant_ended
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -149,7 +173,8 @@ impl Host {
                 users: 0,
                 acked: None,
                 since: bedrock_lib::monotonic_now(),
-                ended,
+                ended: Vec::new(),
+                restored_ended,
             }
         })
     }
@@ -168,7 +193,7 @@ impl Host {
         for slot in slots {
             if let Some(node) = nodes.get_mut(&slot.address) {
                 node.users -= 1;
-                if node.users == 0 && node.ended.is_empty() {
+                if node.users == 0 && node.ended.is_empty() && node.restored_ended.is_empty() {
                     nodes.remove(&slot.address);
                 }
             }
