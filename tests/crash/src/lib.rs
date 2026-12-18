@@ -334,9 +334,16 @@ fn workerd() -> Option<PathBuf> {
         })
 }
 
-/// A run's workerd directories, short for unix socket paths; `scripts/crash.sh` removes it with the run.
-fn workerd_dir(seed: u64) -> PathBuf {
-    PathBuf::from(format!("/tmp/bw-{seed}"))
+/// A run's workerd directories: short for unix socket paths, so under `/tmp`, and this run's own. The path is recorded
+/// as `workerd-dir` in the run's directory, where `scripts/crash.sh` finds it.
+fn workerd_dir(options: &Options) -> PathBuf {
+    let dir = PathBuf::from(format!("/tmp/bw-{}-{}", options.seed, std::process::id()));
+    fs::write(
+        options.dir.join("workerd-dir"),
+        dir.as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    dir
 }
 
 /// The cluster of the simulation, on loopback: an API, two region relays, three cell relays publishing membership,
@@ -561,7 +568,7 @@ impl Cluster {
                     );
                 } else if let Some(binary) = workerd() {
                     // Short: a bundle's unix sockets live under it (#118 / S-10).
-                    let dir = workerd_dir(self.options.seed).join(&node.name);
+                    let dir = workerd_dir(&self.options).join(&node.name);
                     tables += &format!("[workerd]\nbinary = {binary:?}\ndir = {dir:?}\n");
                 }
             }

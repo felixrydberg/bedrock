@@ -288,9 +288,13 @@ impl Deployments {
         }
         let cached = lock(&self.artifacts).get(&row.sha256);
         let body = match cached {
-            _ if head => Body::empty(),
+            Some(_) if head => Body::empty(),
             Some(body) => Body::from(body),
-            None => match self.read(row).await? {
+            None => match if head {
+                self.held(row).await?.then(Body::empty)
+            } else {
+                self.read(row).await?
+            } {
                 Some(body) => body,
                 None => {
                     tracing::error!(sha256 = %row.sha256, "a path row names an artifact S3 does not hold");
@@ -311,6 +315,16 @@ impl Deployments {
                 .insert(header::CONTENT_TYPE, content_type);
         }
         Ok(("asset", response))
+    }
+
+    /// Whether the CDN holds `row`'s artifact, by reading at most its first byte.
+    async fn held(&self, row: &PathRow) -> Result<bool, Status> {
+        let probe = if row.size == 0 {
+            cdn::get_artifact(&self.client, &row.sha256).await?
+        } else {
+            cdn::get_artifact_range(&self.client, &row.sha256, 0..1).await?
+        };
+        Ok(probe.is_some())
     }
 
     /// `row`'s artifact from the CDN. One over [`cdn::BUDGET`] is never held whole or cached here: it is streamed in

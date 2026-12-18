@@ -805,6 +805,18 @@ fn spend(budget: &mut usize, weight: usize) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// At least `s`'s length as a JSON string: escapes take two bytes, control characters up to six.
+fn encoded(s: &str) -> usize {
+    2 + s
+        .bytes()
+        .map(|b| match b {
+            b'"' | b'\\' => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        })
+        .sum::<usize>()
+}
+
 fn sql(error: rusqlite::Error) -> Error {
     Error::Handler(format!("SQL: {error}"))
 }
@@ -959,11 +971,15 @@ fn kv(tx: &Transaction<'_>, op: &HostOp) -> rusqlite::Result<Json> {
             let mut get = tx.prepare("SELECT value FROM _cf_KV WHERE key = ?1")?;
             let mut found = serde_json::Map::new();
             for key in keys {
+                if found.contains_key(key) {
+                    continue;
+                }
                 if let Some(value) = get
                     .query_row([key], |row| row.get::<_, String>(0))
                     .optional()?
                 {
-                    spend(&mut budget, key.len() + value.len() + 8)?;
+                    // `"key":"value",`
+                    spend(&mut budget, encoded(key) + encoded(&value) + 2)?;
                     found.insert(key.clone(), Json::String(value));
                 }
             }
@@ -1002,7 +1018,8 @@ fn kv(tx: &Transaction<'_>, op: &HostOp) -> rusqlite::Result<Json> {
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
                 let (key, value) = (row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?);
-                spend(&mut budget, key.len() + value.len() + 8)?;
+                // `["key","value"],`
+                spend(&mut budget, encoded(key) + encoded(value) + 4)?;
                 out.push(json!([key, value]));
             }
             Json::Array(out)

@@ -835,15 +835,22 @@ async fn customer_sql_has_a_deadline_and_a_result_budget() {
             reverse: false,
         };
         kv(tx, &list()).unwrap();
+        // Values each within the limit, together over the budget.
         tx.execute_batch(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) \
-             INSERT INTO _cf_KV SELECT 'k' || i, hex(zeroblob(100000)) FROM n",
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600) \
+             INSERT INTO _cf_KV SELECT 'k' || i, '\"' || hex(zeroblob(50000)) || '\"' FROM n",
         )
         .unwrap();
+        assert!(
+            check(&HostOp::Put {
+                entries: [("k".into(), format!("\"{}\"", "0".repeat(100_000)))].into()
+            })
+            .is_ok()
+        );
         for op in [
             list(),
             HostOp::Get {
-                keys: (1..=300).map(|i| format!("k{i}")).collect(),
+                keys: (1..=600).map(|i| format!("k{i}")).collect(),
             },
         ] {
             let large = kv(tx, &op);

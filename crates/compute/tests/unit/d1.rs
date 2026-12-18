@@ -224,6 +224,24 @@ fn only_inserts_report_their_row_id() {
     assert_eq!(json!(ids), json!([7, 0, 7, 0, 0, 0, 0, 9, 0]));
 }
 
+/// Statements see SQLite's own last row ID, and the smallest row ID is a row ID like any other.
+#[test]
+fn last_insert_rowid_stays_sqlites_own() {
+    let mut connection = connection();
+    let batch: Vec<Query> = [
+        "INSERT INTO t (id) VALUES (3)",
+        "CREATE TABLE z (n)",
+        "SELECT last_insert_rowid() AS r",
+        "INSERT INTO t (id) VALUES (-9223372036854775808)",
+    ]
+    .into_iter()
+    .map(|sql| query(sql, json!([])))
+    .collect();
+    let results = exec(&mut connection, &batch, false).unwrap();
+    assert_eq!(results[2]["results"], json!([{ "r": 3 }]));
+    assert_eq!(results[3]["meta"]["last_row_id"], json!(i64::MIN));
+}
+
 /// Rows a full scan visits count as read although they are not returned.
 #[test]
 fn rows_read_counts_scanned_rows() {

@@ -298,6 +298,8 @@ thread_local! {
     static TARGET: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(Some(String::new())) };
     /// Whether a row with a row ID was inserted into [`TARGET`], set by the update hook.
     static INSERTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether one of those rows had the row ID [`NO_ROW`].
+    static INSERTED_NO_ROW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// SQLite instructions between two checks of [`deadline`].
@@ -393,6 +395,7 @@ pub fn guarded<R>(
 /// Prepares a statement under [`guarded`], so that [`inserted`] answers for it once it ran.
 pub(crate) fn inserting<R>(prepare: impl FnOnce() -> R) -> R {
     INSERTED.set(false);
+    INSERTED_NO_ROW.set(false);
     TARGET.set(None);
     let prepared = prepare();
     // Statements a virtual table prepares while this one runs name no target.
@@ -402,23 +405,37 @@ pub(crate) fn inserting<R>(prepare: impl FnOnce() -> R) -> R {
     prepared
 }
 
-/// SQLite's last row ID while no row the statement itself inserted has set it.
+/// SQLite's last row ID while the statement runs, until a row the statement itself inserted sets it.
 const NO_ROW: i64 = i64::MIN;
 
-/// Run right before the statement of the last [`inserting`], so that [`inserted`] can tell its own rows from its
-/// triggers': SQLite restores the last row ID once a trigger ends.
-pub(crate) fn before_inserting(connection: &Connection) {
+fn set_last_insert_rowid(connection: &Connection, rowid: i64) {
     // SAFETY: the handle is this open connection's, used on its own thread.
-    unsafe { rusqlite::ffi::sqlite3_set_last_insert_rowid(connection.handle(), NO_ROW) };
+    unsafe { rusqlite::ffi::sqlite3_set_last_insert_rowid(connection.handle(), rowid) };
+}
+
+/// Run right before the statement of the last [`inserting`], so that [`inserted`] can tell its own rows from its
+/// triggers': SQLite restores the last row ID once a trigger ends. Returns the last row ID to pass to [`inserted`].
+/// Only an INSERT runs with [`NO_ROW`], so only an INSERT that reads `last_insert_rowid()` itself would see it.
+pub(crate) fn before_inserting(connection: &Connection) -> i64 {
+    let before = connection.last_insert_rowid();
+    if TARGET.with_borrow(|target| target.as_deref().is_some_and(|t| !t.is_empty())) {
+        set_last_insert_rowid(connection, NO_ROW);
+    }
+    before
 }
 
 /// The last row ID the statement of the last [`inserting`] itself inserted: none for a table without row IDs, for an
-/// UPSERT that updated, or for rows only its triggers inserted.
-pub(crate) fn inserted(connection: &Connection) -> rusqlite::Result<Option<i64>> {
+/// UPSERT that updated, or for rows only its triggers inserted. A statement that set none gets back `before`, so later
+/// statements see SQLite's own last row ID.
+pub(crate) fn inserted(connection: &Connection, before: i64) -> rusqlite::Result<Option<i64>> {
     let target = TARGET.with_borrow(|target| target.clone().unwrap_or_default());
+    let own = connection.last_insert_rowid() != NO_ROW || INSERTED_NO_ROW.get();
+    if !own {
+        set_last_insert_rowid(connection, before);
+    }
     // The hook reports no insert into a virtual table, which has no root page. Such a table takes no UPSERT, so any row
     // it changed was inserted.
-    let inserted = INSERTED.get() && connection.last_insert_rowid() != NO_ROW
+    let inserted = INSERTED.get() && own
         || !target.is_empty()
             && connection.changes() > 0
             && connection
@@ -518,11 +535,12 @@ pub fn restrict(connection: &mut Connection) -> rusqlite::Result<()> {
     use rusqlite::config::DbConfig;
     use rusqlite::hooks::{Action, AuthAction, AuthContext, Authorization};
     connection.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
-    connection.update_hook(Some(|action, _: &str, table: &str, _| {
+    connection.update_hook(Some(|action, _: &str, table: &str, rowid| {
         if action == Action::SQLITE_INSERT
             && TARGET.with_borrow(|target| target.as_deref() == Some(table))
         {
             INSERTED.set(true);
+            INSERTED_NO_ROW.set(INSERTED_NO_ROW.get() || rowid == NO_ROW);
         }
     }))?;
     connection.authorizer(Some(|context: AuthContext<'_>| {

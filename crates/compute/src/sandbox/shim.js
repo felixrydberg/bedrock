@@ -38,7 +38,7 @@ export default {
       // The output gate: the response leaves only after every op of this call has finished.
       await settle(call);
       // A blockConcurrencyWhile callback this call started failed: the object is reset, and the event fails.
-      if (call.failed) throw call.failed;
+      if (call.failed) throw call.failed.reason;
       const out = new Response(body, { status, headers: response?.headers });
       out.headers.delete("bedrock-error");
       return out;
@@ -346,7 +346,8 @@ function state(o, id) {
       // A failed callback fails the event that started it and resets the object before that event answers.
       const track = (promise) => {
         promise.catch((error) => {
-          call.failed ??= error;
+          // Wrapped, so that any reason fails the event, `undefined` included.
+          call.failed ??= { reason: error };
           if (objects.get(o.key) === o) objects.delete(o.key);
         });
         wait(call, promise);

@@ -506,6 +506,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         .await
         .unwrap();
     assert_eq!(text(&reply), "1", "the object was not reset");
+    let alarm = *host.alarm.lock().unwrap();
     let reply = loaded
         .call(
             &object_of("Checks"),
@@ -514,10 +515,14 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         )
         .await
         .unwrap();
-    let alarm = *host.alarm.lock().unwrap();
     assert_eq!(
         serde_json::from_slice::<Json>(&reply.body).unwrap(),
         json!([true, true, true, null, alarm])
+    );
+    assert_eq!(
+        *host.alarm.lock().unwrap(),
+        alarm,
+        "a refused alarm changed it"
     );
     for (path, expected) in [("/start", "started"), ("/wait", "")] {
         let reply = loaded

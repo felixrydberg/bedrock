@@ -87,6 +87,12 @@ impl Sandbox for Workerd {
                 std::process::id(),
                 self.next.fetch_add(1, Ordering::Relaxed)
             ));
+            // A unix socket path is at most 107 bytes; `worker.sock` is the longer one.
+            if dir.join("worker.sock").as_os_str().len() > 107 {
+                return Err(Error::Handler(format!(
+                    "workerd.dir {root:?} is too long for the bundles' socket paths"
+                )));
+            }
             match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => break dir,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}

@@ -418,7 +418,7 @@ fn statement_result(
         Ok(())
     };
     let (open, close) = if raw { (b'[', b']') } else { (b'{', b'}') };
-    storage::before_inserting(tx);
+    let before = storage::before_inserting(tx);
     let mut rows = statement.query(rusqlite::params_from_iter(values))?;
     let mut returned = 0;
     out.push(b'[');
@@ -449,7 +449,7 @@ fn statement_result(
     }
     grow(STATEMENT_BYTES + out.len())?;
     let changes = tx.total_changes() - changes;
-    let last_row_id = storage::inserted(tx)?.unwrap_or(0);
+    let last_row_id = storage::inserted(tx, before)?.unwrap_or(0);
     // SQLite counts the steps of full table scans, one fewer than the rows visited. Rows visited through an index are
     // counted only when returned: the bundled SQLite is built without per-loop scan statistics. So `rows_read` is an
     // estimate: zero steps cannot tell a scan of one row from one of none, and counts as none.

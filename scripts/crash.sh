@@ -65,6 +65,7 @@ prune_crash_dirs() {
         [ -n "$dir" ] || continue
         count=$((count + 1))
         if [ "$count" -gt "$max" ]; then
+            if [ -f "$dir/workerd-dir" ]; then rm -rf "$(cat "$dir/workerd-dir")"; fi
             rm -rf "$dir"
         fi
     done < <(find "${TMPDIR:-/tmp}" -maxdepth 1 -type d -name 'bedrock-crash-*' -printf '%T@ %p\n' 2>/dev/null | LC_ALL=C sort -rn | cut -d' ' -f2-)
@@ -73,18 +74,17 @@ prune_crash_dirs() {
 run_test() {
     local test_bin="$1" test_name="$2" pattern="$3"
     local seed="${BEDROCK_CRASH_SEED:-$(date +%s)}" status=0
+    local run_dir="${TMPDIR:-/tmp}/bedrock-crash-$seed"
     BEDROCK_CRASH_SEED="$seed" "$test_bin" --ignored --exact "$test_name" --nocapture 2>&1 |
         grep -E "$pattern" || status=$?
     if [ "${KEEP_CRASH_DIRS:-0}" != "1" ] && [ -z "${BEDROCK_CRASH_DIR:-}" ]; then
         if [ "$status" -eq 0 ]; then
-            rm -rf "${TMPDIR:-/tmp}/bedrock-crash-$seed"
+            # This run's workerd directories and logs (#100 / B-52), short and so under /tmp, recorded in its directory.
+            if [ -f "$run_dir/workerd-dir" ]; then rm -rf "$(cat "$run_dir/workerd-dir")"; fi
+            rm -rf "$run_dir"
         else
             prune_crash_dirs
         fi
-    fi
-    # Workerd directories and logs of the Compute hosts (#100 / B-52); short, so always under /tmp.
-    if [ "$status" -eq 0 ] && [ "${KEEP_CRASH_DIRS:-0}" != "1" ] && [ -z "${BEDROCK_CRASH_DIR:-}" ]; then
-        rm -rf "/tmp/bw-$seed"
     fi
     return "$status"
 }
