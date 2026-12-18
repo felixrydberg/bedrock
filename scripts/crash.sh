@@ -13,8 +13,9 @@
 # BEDROCK_CRASH_SEED picks the workload and faults; a run is not deterministic, so a failing seed may not repeat.
 # BEDROCK_CRASH_FAULTS=none runs without faults; BEDROCK_CRASH_LOG sets the processes' RUST_LOG (default info). Each
 # run's configs, data and logs stay in BEDROCK_CRASH_DIR, by default /tmp/bedrock-crash-<seed> (removed on pass unless
-# KEEP_CRASH_DIRS=1; retained failure dirs are capped at CRASH_MAX_DIRS, default 10, 0 disables pruning), with faults.log
-# for run and sweep. Needs Docker for SeaweedFS (container bedrock-crash-s3, removed on exit unless CRASH_KEEP_S3=1).
+# KEEP_CRASH_DIRS=1; failure dirs this script retained are capped at CRASH_MAX_DIRS, default 10, 0 disables pruning), with
+# faults.log for run and sweep. Needs Docker for SeaweedFS (container bedrock-crash-s3; one this run started is removed on
+# exit unless CRASH_KEEP_S3=1).
 # Builds cap parallelism at CARGO_BUILD_JOBS (default 4) and go to CARGO_TARGET_DIR, by default
 # ~/bedrock-crash-target-<checkout folder>, never shared between checkouts.
 set -euo pipefail
@@ -42,8 +43,8 @@ build() {
 }
 
 s3() {
-    _crash_s3=1
     if ! docker inspect -f '{{.State.Running}}' bedrock-crash-s3 2>/dev/null | grep -q true; then
+        _crash_s3=1
         docker rm -f bedrock-crash-s3 >/dev/null 2>&1 || true
         docker run -d --name bedrock-crash-s3 -p 8333:8333 chrislusf/seaweedfs:4.01 server -s3 -dir=/data > /dev/null
     fi
@@ -55,7 +56,8 @@ s3() {
     return 1
 }
 
-# Keeps at most CRASH_MAX_DIRS (default 10) newest bedrock-crash-* failure dirs in TMPDIR; 0 disables pruning.
+# Keeps at most CRASH_MAX_DIRS (default 10) newest failure dirs this script retained in TMPDIR (those holding
+# .crash-failed); 0 disables pruning. Dirs kept with KEEP_CRASH_DIRS=1 are never marked, so never pruned.
 prune_crash_dirs() {
     local max="${CRASH_MAX_DIRS:-10}" count=0 dir
     [ "$max" -gt 0 ] 2>/dev/null || return 0
@@ -65,7 +67,7 @@ prune_crash_dirs() {
         if [ "$count" -gt "$max" ]; then
             rm -rf "$dir"
         fi
-    done < <(find "${TMPDIR:-/tmp}" -maxdepth 1 -type d -name 'bedrock-crash-*' -printf '%T@ %p\n' 2>/dev/null | LC_ALL=C sort -rn | cut -d' ' -f2-)
+    done < <(find "${TMPDIR:-/tmp}" -mindepth 2 -maxdepth 2 -path '*/bedrock-crash-*/.crash-failed' -printf '%T@ %h\n' 2>/dev/null | LC_ALL=C sort -rn | cut -d' ' -f2-)
 }
 
 run_test() {
@@ -77,6 +79,7 @@ run_test() {
         if [ "$status" -eq 0 ]; then
             rm -rf "${TMPDIR:-/tmp}/bedrock-crash-$seed"
         else
+            touch "${TMPDIR:-/tmp}/bedrock-crash-$seed/.crash-failed" 2>/dev/null || true
             prune_crash_dirs
         fi
     fi
@@ -120,5 +123,5 @@ case "${1:-}" in
         echo "$2 runs, $failed failed"
         [ "$failed" -eq 0 ]
         ;;
-    *) sed -n '2,19p' "$0"; exit 2 ;;
+    *) sed -n '2,20p' "$0"; exit 2 ;;
 esac

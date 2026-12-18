@@ -72,6 +72,19 @@ const OPEN: &[(u64, &str)] = &[];
 
 /// Representative seeds that found a product or harness bug, now fixed, under the bug and the directed regression test
 /// that holds the fix without the seed. Harness changes move what a seed does, so that test is the lasting proof.
+///
+/// History the trimmed list (#182) no longer shows; each fix keeps its directed test:
+/// - 279 and 427, fixed earlier, failed again under the KV load (#77 / B-58): an empty pushed set made owners forget
+///   their ranges (`a_held_range_is_forgotten_only_once_the_view_confirms_the_drop`), and a leaving owner sealed past
+///   the span it copied (`a_handoff_seals_only_the_span_it_copies`).
+/// - Soak seeds 1 and 2 at `BEDROCK_VOPR_SECONDS=3600` were traced but never listed: seed 1 to
+///   `a_repaired_actor_is_due_at_zero_until_a_newer_claim_lets_its_slot_vote`,
+///   `a_writer_stops_for_a_slot_repaired_at_or_above_its_epoch`, `a_healing_range_is_no_rebalance_donor`,
+///   `a_lagging_directory_is_unavailable_and_other_errors_pass_through`,
+///   `a_growing_cell_writes_each_plan_from_its_last_start` and `a_repair_waits_for_routes_that_list_every_other_owner`;
+///   seed 2 to `a_fence_from_its_own_reopen_does_not_stop_a_single_voter`.
+/// - 90003 was traced only at `BEDROCK_VOPR_SECONDS=86400` (`only_the_relay_a_recovery_entered_needs_a_slot`). It
+///   passes at 43200 with the fix; the full day was never rerun.
 const REGRESSIONS: &[(u64, &str)] = &[
     // relays.rs (#77 / B-58): recovery confirmed only at live head stalled slots under steady KV writes.
     // `a_recovery_under_steady_writes_is_confirmed_at_its_target`.

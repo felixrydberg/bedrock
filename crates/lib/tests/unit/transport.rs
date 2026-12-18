@@ -251,3 +251,26 @@ async fn close_cuts_off_rpcs_still_running_after_the_drain() {
     // The handler's task ends with the runtime; the caller's call has not succeeded.
     assert!(!call.is_finished() || call.await.unwrap().is_err());
 }
+
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn channels_in_use_stay_cached_and_idle_ones_are_swept() {
+    let peers = Peers::new(&Admin::new());
+    let cached = |addr: &str| {
+        let channels = peers.channels.lock().unwrap();
+        channels.contains_key(&(addr.to_owned(), Class::Control))
+    };
+    peers.channel("held:1", Class::Control).unwrap();
+    peers.channel("idle:1", Class::Control).unwrap();
+    tokio::time::sleep(CHANNEL_IDLE_TTL / 2).await;
+    let ok = async { Ok::<_, Status>(()) };
+    let timeout = Duration::from_secs(1);
+    peers
+        .call("held:1", Class::Control, timeout, ok)
+        .await
+        .unwrap();
+    tokio::time::sleep(CHANNEL_IDLE_TTL / 2).await;
+    peers.channel("other:1", Class::Control).unwrap();
+    assert!(cached("held:1"), "a call is use");
+    assert!(!cached("idle:1"), "an idle channel is swept");
+}

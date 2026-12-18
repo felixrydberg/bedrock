@@ -320,7 +320,6 @@ impl History {
                 None => Vec::new(),
             };
             changed.extend(passed.into_iter().flat_map(|gap| gap.adopted));
-            let mut written = self.written.get_mut(stream);
             for key in changed {
                 let tombstoned = match versions.get_mut(&key) {
                     Some(key_versions) => {
@@ -330,11 +329,10 @@ impl History {
                     }
                     None => false,
                 };
+                // A forgotten delete keeps its key in `written`, so a bootstrap that brings the key back still
+                // fails `NoLostAck` in `settle` instead of being adopted.
                 if tombstoned {
                     versions.remove(&key);
-                    if let Some(written) = &mut written {
-                        written.remove(&key);
-                    }
                 }
             }
         }

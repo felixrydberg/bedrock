@@ -1074,12 +1074,13 @@ issue, its body is written from those sections in the usual template. All are cr
    track L (Compute and deploy control plane), which uses KV and the CDN as clients and owns the publish/activate/rollback order.
 8. **Observability policy.**
    - **Cardinality:** metrics are labelled only by low-cardinality dimensions (dataset, tier, cell, service, node). Anything per
-     namespace, key, hash or subscriber goes through an introspection API, or a top-N metric.
+     namespace, key, hash or subscriber is not exported as a metric.
    - **End-to-end lag:** every event carries `committed_at`, set once by its authoritative writer (`bedrock-api` for product data,
      the cell Raft leader for control state). Every hop reports `now - committed_at`
      as a histogram, so write-to-anywhere latency needs no tracing infrastructure.
    - **Every draft names its metrics** in its solution or acceptance criteria, on top of the B-03 baseline (logging, metrics endpoint, health).
-   - Relays expose per-namespace state through the B-18b introspection API.
+   - Relays expose no per-namespace or per-subscriber state: #182 removed the B-18b introspection API and its top-N
+     gauges (2026-12-15). Relay metrics are the low-cardinality ones above.
 9. **`lib/` holds `storage`, `datasets`, `s3` and `transport`** alongside the seven documented modules, since every binary
    needs them. `code-structure.md` reflects this, including `storage` moving out of `kv/` (B-01).
 10. **Crate naming.** The shared crate is the package `bedrock-lib` (`use bedrock_lib::…`) in `crates/lib`; the binary
