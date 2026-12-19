@@ -68,7 +68,9 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
             "bulk_max_bytes must be between 1 and {MAX_BULK_BYTES}"
         )));
     }
-    ratelimit::validate(&config.rate_limits, &[SERVICE]).map_err(ConfigError)?;
+    ratelimit::validate(&config.rate_limits, &[SERVICE])
+        .and_then(|()| validate_scopes(&config.rate_limits))
+        .map_err(ConfigError)?;
     let limits = Arc::new(Limiter::new(
         &ratelimit::Metrics::new(&admin),
         SERVICE,
@@ -171,6 +173,33 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
         .await
         .map_err(|e| ConfigError(format!("closing durable state: {e}")))?;
     tracing::info!("shutting down");
+    Ok(())
+}
+
+/// Rejects an exact key no write can match: anything but a `{dataset}/{namespace}` the writer accepts, or customer
+/// `kv`, which this API refuses.
+pub fn validate_scopes(policies: &[ratelimit::Policy]) -> Result<(), String> {
+    for p in policies.iter().filter(|p| p.key != ratelimit::ANY) {
+        let reachable = p.key.split_once('/').is_some_and(|(dataset, namespace)| {
+            dataset != "kv"
+                && Write {
+                    dataset: dataset.into(),
+                    namespace: namespace.into(),
+                    key: b"k".to_vec(),
+                    operation: Operation::Delete,
+                    idempotency_key: None,
+                    expected: None,
+                }
+                .validate()
+                .is_ok()
+        });
+        if !reachable {
+            return Err(format!(
+                "rate_limits: {SERVICE}/{:?} must be a {{dataset}}/{{namespace}} this API writes",
+                p.key
+            ));
+        }
+    }
     Ok(())
 }
 

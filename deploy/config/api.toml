@@ -17,7 +17,7 @@ bulk_max_bytes = 1048576
 # give their namespaces a generous exact policy.
 # rate_limits = [
 #   { service = "api", key = "*", rate = 100, burst = 200 },
-#   { service = "api", key = "quicksilver/hot", rate = 1000, burst = 2000 },
+#   { service = "api", key = "quicksilver/infrastructure", rate = 1000, burst = 2000 },
 # ]
 
 # Credentials come from BEDROCK_S3__ACCESS_KEY_ID and BEDROCK_S3__SECRET_ACCESS_KEY.

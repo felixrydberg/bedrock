@@ -49,6 +49,32 @@ async fn customer_kv_writes_never_create_a_dev_api_database() {
     assert!(factory.namespaces().await.unwrap().is_empty());
 }
 
+/// An exact key no write can match fails at startup.
+#[test]
+fn exact_rate_limit_keys_name_a_writable_scope() {
+    let check = |key: &str| {
+        validate_scopes(&[ratelimit::Policy {
+            service: SERVICE.into(),
+            key: key.into(),
+            rate: 1,
+            burst: 1,
+        }])
+    };
+    for key in ["*", "cdn/deployments", "quicksilver/infrastructure"] {
+        assert_eq!(check(key), Ok(()), "{key}");
+    }
+    for key in [
+        "deployments",
+        "cdn/bogus",
+        "cdn/a/b",
+        "kv/customer",
+        "/x",
+        "cdn/",
+    ] {
+        assert!(check(key).is_err(), "{key}");
+    }
+}
+
 #[tokio::test]
 async fn rejects_unusable_write_tokens() {
     let writer = memory_writer().await;
