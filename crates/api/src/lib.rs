@@ -18,8 +18,9 @@
 //! present one but still authenticate with the token.
 //! Writes are rate-limited per `{dataset}/{namespace}` under the `api` entries of `rate_limits` (#102 / B-56), a bulk
 //! counting as one request: over its limit a write answers 429 with `Retry-After`, while a writer too busy to take it
-//! answers 429 without one. Only the serving leader charges a write, and only to a valid scope: a follower answers 503
-//! and a bad name 400 without spending a token.
+//! answers 429 without one. Only the serving leader charges a write, and only a valid one: a follower's 503 and any 400
+//! spend no token. An `Idempotency-Key` retry is charged like any write, so a limited caller recovers its original
+//! sequence once it may write again, within the retry duration.
 //!
 //! The group's voters change only by operator command (#108 / B-67), on `write_listen` under `control_token`:
 //! `GET /control/raft` lists the members; `POST /control/raft/members` with a JSON body `{"address", "write"}` adds a
@@ -39,7 +40,6 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::routing::{delete, get, post, put};
 use bedrock_lib::node::{self, ApiConfig, ConfigError};
 use bedrock_lib::ratelimit::{self, Limiter};
-use bedrock_lib::replication::materialized::validate_scope;
 use bedrock_lib::replication::writer::{
     CommitError, Group, MAX_BULK_BYTES, MemberCommand, MemberError, Persistence,
     PersistenceMetrics, Write, Writer,
@@ -274,14 +274,6 @@ async fn commit(
         Some(Some(revision)) => Some(revision),
         Some(None) => return answer(StatusCode::BAD_REQUEST, "invalid If-Match".into()),
     };
-    // Charged last, so a rejected write leaves no bucket. A leadership change between the check and the commit may
-    // charge or spare one write; it still gets the writer's answer.
-    if validate_scope(&dataset, &namespace).is_ok()
-        && writer.serving()
-        && let Err(limited) = api.limits.check(&format!("{dataset}/{namespace}"))
-    {
-        return limited.http();
-    }
     let write = Write {
         dataset,
         namespace,
@@ -290,6 +282,16 @@ async fn commit(
         idempotency_key,
         expected,
     };
+    // Charged last, so a rejected write leaves no bucket. A leadership change between the check and the commit may
+    // charge or spare one write; it still gets the writer's answer.
+    if write.validate().is_ok()
+        && writer.serving()
+        && let Err(limited) = api
+            .limits
+            .check(&format!("{}/{}", write.dataset, write.namespace))
+    {
+        return limited.http();
+    }
     match writer.commit(write).await {
         Ok(sequence) => answer(StatusCode::OK, sequence.to_string()),
         Err(error) => {

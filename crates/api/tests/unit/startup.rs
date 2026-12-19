@@ -127,6 +127,20 @@ async fn bad_scopes_and_a_writer_not_serving_spend_no_tokens() {
     for _ in 0..2 {
         assert_eq!(put("cdn", "bogus").await, StatusCode::BAD_REQUEST);
     }
+    for _ in 0..2 {
+        let (status, _, _) = bulk(
+            State(api.clone()),
+            Path(("cdn".into(), "deployments".into())),
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "an empty bulk is checked first"
+        );
+    }
     let mut bad = HeaderMap::new();
     bad.insert(header::IF_MATCH, "x".parse().unwrap());
     for _ in 0..2 {

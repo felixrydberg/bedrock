@@ -114,8 +114,9 @@ async fn a_full_scope_table_charges_new_scopes_to_one_overflow_bucket() {
     assert!(limiter.check("c").is_err(), "the overflow bucket is shared");
     assert!(limiter.check("a").is_err(), "a's bucket was not forgotten");
     assert!(failures(&admin).ends_with(" 3"), "{}", failures(&admin));
-    // Once `a` would be full again, forgetting it changes nothing, and `b` gets a bucket of its own.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Once `a` would be full again and its log cooldown is over, forgetting it changes nothing, and `b` gets a bucket
+    // of its own.
+    tokio::time::sleep(LOG_EVERY).await;
     assert!(limiter.check("b").is_ok());
     assert!(limiter.check("b").is_err());
     assert_eq!(scopes(&limiter), ["b"]);
@@ -165,6 +166,26 @@ async fn a_scope_promoted_from_the_overflow_keeps_its_debt() {
     assert!(limiter.check("d").is_ok());
     assert!(limiter.check("d").is_err());
     assert_eq!(scopes(&limiter), ["d"]);
+}
+
+/// A swept bucket would lose its log cooldown, so a recently logged scope is kept until it ends.
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn a_recently_logged_scope_outlives_the_sweep() {
+    let limiter = Limiter::with_capacity(
+        &Metrics::new(&Admin::new()),
+        "api",
+        &[policy("api", ANY, 1, 1)],
+        1,
+    );
+    assert!(limiter.check("a").is_ok());
+    assert!(limiter.check("a").is_err(), "logged");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(limiter.check("b").is_ok(), "b goes to the overflow");
+    assert_eq!(scopes(&limiter), ["a"]);
+    tokio::time::sleep(LOG_EVERY).await;
+    assert!(limiter.check("c").is_ok());
+    assert_eq!(scopes(&limiter), ["c"]);
 }
 
 /// A partly refilled bucket is still in use: it is forgotten only once `burst` refills have passed.
