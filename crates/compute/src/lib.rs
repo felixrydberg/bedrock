@@ -7,6 +7,9 @@
 //! actor's slots through the shared lookup of its DC's `volume` tables (#148 / S-20b). Customer code, Durable Objects
 //! and stateless Workers (the `Workers` service), runs in [`sandbox`] (#118 / S-10) when `workerd` is configured.
 
+// madsim's timer futures nest deeper than tokio's, past the default when the sandbox's host ops check `Send`.
+#![recursion_limit = "256"]
+
 pub mod actors;
 pub mod bindings;
 pub mod builtin;

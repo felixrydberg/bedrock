@@ -304,6 +304,8 @@ impl Object {
     }
 
     /// The object whose [`Object::path`] ends in `name`.
+    // Only the S3 adapter lists, and simulation builds have none.
+    #[cfg(not(madsim))]
     fn named(name: &str) -> Option<Object> {
         match name.strip_suffix(".chunks") {
             Some(hash) => Hash::parse(hash).map(Object::Manifest),

@@ -487,12 +487,13 @@ async fn op(
     calls: Calls,
 ) -> Result<hyper::Response<Full<Bytes>>, Infallible> {
     let reply = async {
-        let body = request
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| Error::Handler(e.to_string()))?
-            .to_bytes();
+        // Bounded while it arrives: the code chooses an op's size, and it is held before any check.
+        let body =
+            http_body_util::Limited::new(request.into_body(), bedrock_lib::kv::MAX_MESSAGE_BYTES)
+                .collect()
+                .await
+                .map_err(|e| Error::Handler(e.to_string()))?
+                .to_bytes();
         let split = body.iter().position(|b| *b == b'\n').unwrap_or(body.len());
         let envelope: Envelope = serde_json::from_slice(&body[..split])
             .map_err(|e| Error::Handler(format!("invalid op: {e}")))?;
