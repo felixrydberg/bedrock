@@ -109,6 +109,8 @@ fn gateway(name: &str, ip: &str, cell: &str, relays: &[&str]) -> GatewayConfig {
         rate_limits: Vec::new(),
         actor_cache: bedrock_gateway::actors::CACHE,
         sockets: Default::default(),
+        deployments_domain: None,
+        asset_cache_mb: bedrock_gateway::deployments::ASSET_CACHE_MB,
     }
 }
 

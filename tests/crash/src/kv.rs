@@ -281,6 +281,10 @@ struct Load {
     /// Checked reads sent while `down` was set.
     reads_while_down: AtomicU64,
     writes: AtomicUsize,
+    /// Whether any relay (before a kill or at finish) observed `bedrock-kv` following `membership`.
+    saw_kv_membership: AtomicBool,
+    /// Forbidden `bedrock_relay_follows_total` samples observed across all relay incarnations.
+    forbidden_relay_follows: Mutex<Vec<String>>,
 }
 
 impl Load {
@@ -390,6 +394,37 @@ async fn reader(cluster: Arc<Cluster>, load: Arc<Load>, ns: String, seed: u64) {
     }
 }
 
+/// Scrapes one relay's `/metrics` for `bedrock_relay_follows_total` samples, preserving
+/// observations across relay kills and restarts.
+async fn scrape_relay_follows(relay: &Node, load: &Load) -> Result<(), String> {
+    let address = format!("127.0.0.1:{}", relay.admin);
+    let answer = request(None, &address, "GET", "/metrics", &[], Vec::new()).await;
+    let Some((200, body)) = answer.as_ref() else {
+        return Err(format!("{}: /metrics: {answer:?}", relay.name));
+    };
+    let page = String::from_utf8_lossy(body);
+    if !page.trim_end().ends_with("# EOF") {
+        return Err(format!("{}: /metrics truncated", relay.name));
+    }
+    for line in page
+        .lines()
+        .filter(|l| l.starts_with("bedrock_relay_follows_total{"))
+    {
+        if line.contains(r#"service="kv""#) && line.contains(r#"dataset="membership""#) {
+            load.saw_kv_membership.store(true, Ordering::Relaxed);
+        }
+        if line.contains(r#"dataset="kv""#)
+            || (line.contains(r#"service="kv""#) && !line.contains(r#"dataset="membership""#))
+        {
+            load.forbidden_relay_follows
+                .lock()
+                .unwrap()
+                .push(format!("{}: {line}", relay.name));
+        }
+    }
+    Ok(())
+}
+
 /// Kills one process and restarts it once its data dir is released.
 async fn bounce(cluster: &Cluster, node: &Node, down: Duration) {
     cluster.kill(node);
@@ -414,6 +449,12 @@ async fn faults(cluster: Arc<Cluster>, load: Arc<Load>, seed: u64) -> (usize, BT
     while !load.stop.load(Ordering::Relaxed) {
         let node = &targets[count % targets.len()];
         kinds.insert(format!("{:?}", node.kind));
+        if node.kind == Kind::Relay
+            && let Err(detail) = scrape_relay_follows(node, &load).await
+        {
+            load.fail(broke("relay /metrics scraped before kill", detail));
+            break;
+        }
         load.down.store(true, Ordering::Relaxed);
         bounce(
             &cluster,
@@ -980,21 +1021,25 @@ async fn finish(
         })?;
     }
     for relay in cluster.of(Kind::Relay) {
-        let address = format!("127.0.0.1:{}", relay.admin);
-        let answer = request(None, &address, "GET", "/metrics", &[], Vec::new()).await;
-        // A complete /metrics page with no customer-KV dataset traffic on the relay.
-        let customer = answer.as_ref().and_then(|(status, body)| {
-            let page = String::from_utf8_lossy(body);
-            (*status == 200 && page.trim_end().ends_with("# EOF")).then(|| {
-                page.lines()
-                    .any(|line| !line.starts_with('#') && line.contains("dataset=\"kv\""))
-            })
-        });
-        expect(
-            "no customer-KV relay subscription",
-            customer == Some(false),
-            || format!("{}: /metrics: {answer:?}", relay.name),
-        )?;
+        if let Err(detail) = scrape_relay_follows(relay, load).await {
+            return Err(broke(
+                "no customer-KV or non-membership kv-service relay subscription",
+                detail,
+            ));
+        }
     }
+    let forbidden = load.forbidden_relay_follows.lock().unwrap().clone();
+    expect(
+        "no customer-KV or non-membership kv-service relay subscription",
+        forbidden.is_empty(),
+        || format!("forbidden relay follows: {forbidden:?}"),
+    )?;
+    expect(
+        "at least one relay observed bedrock-kv following membership",
+        load.saw_kv_membership.load(Ordering::Relaxed),
+        || {
+            "no relay reported bedrock_relay_follows_total for service=\"kv\", dataset=\"membership\"".into()
+        },
+    )?;
     Ok(())
 }

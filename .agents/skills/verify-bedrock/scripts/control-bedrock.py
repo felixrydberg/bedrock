@@ -812,10 +812,10 @@ def build_parser() -> argparse.ArgumentParser:
     sd.add_argument("--dry-run", action="store_true")
     sd.set_defaults(func=lambda a: cmd_stack_mutate(a, "DELETE"))
 
-    sa = ssub.add_parser("admin", help="Query /health, /ready, /metrics, or /introspect/* on a managed node.")
+    sa = ssub.add_parser("admin", help="Query /health, /ready, or /metrics on a managed node.")
     sa.add_argument("--run-id", required=True)
     sa.add_argument("--node", choices=["api", "relay", "quicksilver"], required=True)
-    sa.add_argument("--path", required=True, help="e.g. /ready, /metrics, /introspect/writer, /introspect/namespaces")
+    sa.add_argument("--path", required=True, help="e.g. /health, /ready, or /metrics")
     sa.add_argument("--evidence")
     sa.set_defaults(func=cmd_stack_admin)
 

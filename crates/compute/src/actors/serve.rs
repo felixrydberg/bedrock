@@ -93,6 +93,7 @@ fn failed(holder: &pb::Holder, error: Error) -> pb::InvokeReply {
         Error::Redirect(_) => unreachable!("redirects are answers"),
         Error::Volume(error) => Status::unavailable(format!("volume: {error}")),
         Error::Unsupported(detail) => Status::unimplemented(detail),
+        Error::Refused(detail) => Status::failed_precondition(detail),
         Error::Handler(detail) => Status::aborted(detail),
     };
     pb::InvokeReply {

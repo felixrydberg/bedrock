@@ -14,6 +14,7 @@ use std::time::Duration;
 use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::GATEWAY;
 use bedrock_lib::replication::pb;
+use bedrock_lib::transport::Class;
 use tokio::time::Instant;
 use tonic::Status;
 use tonic::transport::Channel;
@@ -159,9 +160,14 @@ impl Cells {
         })
     }
 
-    /// Calls one of `cell`'s Gateways. A cell missing from the listing, or whose Gateways all fail, walks again (at most
+    /// Calls one of `cell`'s Gateways, each call bounded by `timeout`. A cell missing from the listing, or whose Gateways all fail, walks again (at most
     /// once per [`MIN_REFRESH`]) and fetches a newer gateway table, a bounded number of times.
-    pub async fn forward<T, F, Fut>(&self, cell: &str, call: F) -> Result<T, Status>
+    pub async fn forward<T, F, Fut>(
+        &self,
+        cell: &str,
+        timeout: Duration,
+        call: F,
+    ) -> Result<T, Status>
     where
         F: Fn(Channel) -> Fut,
         Fut: Future<Output = Result<tonic::Response<T>, Status>>,
@@ -190,7 +196,11 @@ impl Cells {
                 let Some(member) = table.members.values().find(|m| m.address == *address) else {
                     continue;
                 };
-                match self.client.call_member(member, &call).await {
+                match self
+                    .client
+                    .call_member_on(member, Class::Control, timeout, &call)
+                    .await
+                {
                     Ok(reply) => return Ok(reply),
                     Err(status) => last = status,
                 }

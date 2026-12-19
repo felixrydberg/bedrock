@@ -1633,6 +1633,8 @@ async fn damage_in_a_later_range_does_not_stop_the_session_starting() {
             marker_prefix("quicksilver", (0, middle)) + "infrastructure",
             1,
         )
+        // Every namespace of the early range is marked, so only its second read can find the quarantine.
+        .set_revision(marker_prefix("quicksilver", (0, middle)) + "deployments", 1)
         .set_revision(
             marker_prefix("quicksilver", (middle, 0)) + "infrastructure",
             1,
@@ -1653,8 +1655,13 @@ async fn damage_in_a_later_range_does_not_stop_the_session_starting() {
     let (_, view) = crate::membership::View::new("quicksilver", "c1");
     let peers = Arc::new(Peers::new(&crate::admin::Admin::new()));
     let relays = vec!["10.0.0.1:7000".to_string()];
-    Session::join(peers, relays, vec![view], member, ranged).unwrap();
+    let session = Session::join(peers, relays, vec![view], member, ranged).unwrap();
     assert!(health.unhealthy().contains("quicksilver"));
+    let scopes = session.progress.lock().unwrap().scopes.clone();
+    assert!(
+        scopes.keys().all(|(_, _, span)| span.is_none()),
+        "the quarantined engine's ranges wait for the relays: {scopes:?}"
+    );
 }
 
 /// `narrow`'s other arguments, for a member holding `whole` of `auth`, with `engine` as its storage.

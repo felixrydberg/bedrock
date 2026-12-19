@@ -39,6 +39,18 @@ use crate::storage::{ErrorContext, StorageError, StorageResult};
 use crate::transport::Class;
 use crate::transport::tls::Tls;
 
+/// The retention ID of compiled Worker output cached under `key` (#99 / B-48), `c` and 64 hex digits: Compute publishes
+/// and reads it as ordinary artifacts in the deployments' namespace. [`crate::deploy`] refuses it as a deployment ID, so
+/// no deployment names an entry and no Gateway serves one.
+pub fn compiled_id(key: &Hash) -> String {
+    format!("c{key}")
+}
+
+/// Whether `id` is a [`compiled_id`].
+pub fn is_compiled_id(id: &str) -> bool {
+    id.strip_prefix('c').and_then(Hash::parse).is_some()
+}
+
 /// An artifact's name: the SHA-256 of its bytes.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Hash(pub [u8; 32]);
@@ -213,9 +225,15 @@ pub fn span(offset: u64, length: u64, size: u64) -> Result<Range<u64>, Status> {
 
 /// Where artifacts live for good: S3, or a model of it in simulation. It returns what it holds; readers check that the
 /// bytes match their name.
+///
+/// The bucket is versioned (#92 / B-44): every [`Origin::put`] makes a new version of both the artifact's objects
+/// ([`Object`]), even of an artifact that exists, and garbage collection deletes only the version of each it found
+/// released ([`Origin::delete_version`]), so a publish racing it keeps its own. Origins without versions answer the GC
+/// methods with `Unsupported`, and nothing is collected.
 #[async_trait]
 pub trait Origin: Send + Sync {
-    /// Stores `bytes` under `hash`, with its [`Manifest`]; storing an artifact that exists succeeds.
+    /// Stores `bytes` under `hash`, and its [`Manifest`], each as a new version; storing an artifact that exists
+    /// succeeds.
     async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()>;
     /// The bytes stored under `hash`, or `Ok(None)`. An artifact over [`BUDGET`] is `Unsupported`: read it in ranges.
     async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>>;
@@ -232,6 +250,86 @@ pub trait Origin: Send + Sync {
     async fn manifest(&self, _hash: &Hash) -> StorageResult<Option<Manifest>> {
         Ok(None)
     }
+    /// The current version of `object`, or `Ok(None)` when there is none.
+    async fn head(&self, object: &Object) -> StorageResult<Option<Version>> {
+        Err(unsupported(object.hash(), "this origin has no versions"))
+    }
+    /// Deletes version `id` of `object` alone; a newer version stays current. Deleting an absent version succeeds.
+    async fn delete_version(&self, object: &Object, id: &str) -> StorageResult<()> {
+        let _ = id;
+        Err(unsupported(object.hash(), "this origin has no versions"))
+    }
+    /// Every object stored, in no particular order, with how long ago its current version was: a manifest is listed even
+    /// without its artifact.
+    fn list(&self) -> Listing<'_> {
+        let error = unsupported(&Hash([0; 32]), "this origin cannot list");
+        Box::pin(tokio_stream::once(Err(error)))
+    }
+}
+
+/// The objects of an [`Origin`], read as they are taken.
+pub type Listing<'a> = std::pin::Pin<
+    Box<dyn tokio_stream::Stream<Item = StorageResult<(Object, Duration)>> + Send + 'a>,
+>;
+
+/// One of the two objects S3 keeps of an artifact. Garbage collection takes each on its own, so one left without the
+/// other (a publish that died between its puts, a crash between two deletes) is collected all the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Object {
+    /// The artifact's bytes.
+    Artifact(Hash),
+    /// Its [`Manifest`].
+    Manifest(Hash),
+}
+
+impl Object {
+    /// Both objects of `hash`.
+    pub fn of(hash: Hash) -> [Object; 2] {
+        [Object::Artifact(hash), Object::Manifest(hash)]
+    }
+
+    /// The artifact it belongs to.
+    pub fn hash(&self) -> &Hash {
+        match self {
+            Object::Artifact(hash) | Object::Manifest(hash) => hash,
+        }
+    }
+
+    /// Its name in S3.
+    pub fn path(&self) -> String {
+        match self {
+            Object::Artifact(hash) => object_path(hash),
+            Object::Manifest(hash) => manifest_path(hash),
+        }
+    }
+
+    /// The object whose [`Object::path`] ends in `name`.
+    // Only the S3 adapter lists, and simulation builds have none.
+    #[cfg(not(madsim))]
+    fn named(name: &str) -> Option<Object> {
+        match name.strip_suffix(".chunks") {
+            Some(hash) => Hash::parse(hash).map(Object::Manifest),
+            None => Hash::parse(name).map(Object::Artifact),
+        }
+    }
+}
+
+impl fmt::Display for Object {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.path())
+    }
+}
+
+/// One version of an [`Object`] in its origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Version {
+    /// The version's own ID; `None` when the bucket gave it none that later uploads leave alone, which garbage
+    /// collection refuses: it is not versioned, or versioning was off or suspended for this upload.
+    pub id: Option<String>,
+}
+
+fn unsupported(hash: &Hash, detail: &str) -> crate::storage::StorageError {
+    crate::storage::StorageError::Unsupported(error_context("origin", hash, detail))
 }
 
 /// An artifact's object name in S3.
@@ -271,52 +369,82 @@ pub use s3::S3;
 #[cfg(not(madsim))]
 mod s3 {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use std::ops::Range;
 
     use async_trait::async_trait;
     use axum::body::Bytes;
     use object_store::path::Path;
-    use object_store::{GetOptions, ObjectStore, PutMode};
+    use object_store::signer::{Method, SignedUrlOptions, Signer};
+    use object_store::{GetOptions, ObjectStore, ObjectStoreExt, PutMode};
     use tokio_stream::StreamExt;
 
     use super::{
-        BUDGET, Body, Hash, Manifest, Origin, error_context, manifest_path, object_path,
-        over_budget,
+        BUDGET, Body, Hash, Listing, Manifest, Object, Origin, Version, error_context,
+        manifest_path, object_path, over_budget,
     };
     use crate::s3::{get_checked, get_checked_within, put_checked};
     use crate::storage::{StorageError, StorageResult};
 
+    /// The ID S3 gives every upload while versioning is suspended, and those from before it was enabled. The next such
+    /// upload replaces that version, so deleting it could delete a publish's (#92 / B-44).
+    const UNVERSIONED: &str = "null";
+    /// How long a signed version delete stays valid.
+    const SIGNED: Duration = Duration::from_secs(60);
+
     /// Artifacts in S3 under `artifacts/{sha256}`, each with its [`Manifest`] under `artifacts/{sha256}.chunks`.
-    pub struct S3(pub Arc<dyn ObjectStore>);
+    /// Without a signer, versions cannot be deleted.
+    pub struct S3 {
+        pub store: Arc<dyn ObjectStore>,
+        pub signer: Option<Arc<dyn Signer>>,
+        http: reqwest::Client,
+    }
 
     impl S3 {
-        async fn create(&self, hash: &Hash, path: String, bytes: Vec<u8>) -> StorageResult<()> {
-            match put_checked(&*self.0, &path.into(), bytes, PutMode::Create).await {
-                Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
-                // Backend errors can carry configured URLs, so only the classification is kept.
-                Err(_) => Err(StorageError::Unavailable(error_context(
-                    "object_store",
-                    hash,
-                    "artifact upload failed",
-                ))),
+        pub fn new(store: Arc<dyn ObjectStore>, signer: Option<Arc<dyn Signer>>) -> Self {
+            S3 {
+                store,
+                signer,
+                http: reqwest::Client::new(),
             }
         }
+    }
+
+    // Backend errors can carry configured URLs, so only the classification is kept.
+    fn unavailable(hash: &Hash, detail: &str) -> StorageError {
+        StorageError::Unavailable(error_context("object_store", hash, detail))
+    }
+
+    /// How long ago S3 stored an object.
+    #[allow(clippy::disallowed_methods)] // adapter code: S3 dates objects by wall time
+    fn age(stored: std::time::SystemTime) -> Duration {
+        std::time::SystemTime::now()
+            .duration_since(stored)
+            .unwrap_or_default()
     }
 
     #[async_trait]
     impl Origin for S3 {
         async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()> {
-            // The manifest first, so every artifact stored from now on has one.
+            // The manifest first, so every artifact stored from now on has one. Both overwrite, so each publish makes
+            // versions a concurrent GC never deletes (#92 / B-44).
             let manifest = Manifest::of(&bytes).encode();
-            self.create(hash, manifest_path(hash), manifest).await?;
-            self.create(hash, object_path(hash), bytes.into()).await
+            for (path, body) in [
+                (manifest_path(hash), manifest),
+                (object_path(hash), bytes.into()),
+            ] {
+                put_checked(&*self.store, &path.into(), body, PutMode::Overwrite)
+                    .await
+                    .map_err(|_| unavailable(hash, "artifact upload failed"))?;
+            }
+            Ok(())
         }
 
         async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>> {
             // `get_checked` matches the body to its metadata.
             let path: Path = object_path(hash).into();
-            match get_checked_within(&*self.0, &path, BUDGET).await {
+            match get_checked_within(&*self.store, &path, BUDGET).await {
                 Ok(bytes) => Ok(bytes),
                 Err(StorageError::Unsupported(_)) => Err(over_budget(hash)),
                 Err(error) => Err(error),
@@ -332,7 +460,11 @@ mod s3 {
                 StorageError::Unavailable(error_context("object_store", &hash, "range read failed"))
             };
             let options = GetOptions::new().with_range(Some(range));
-            match self.0.get_opts(&object_path(&hash).into(), options).await {
+            match self
+                .store
+                .get_opts(&object_path(&hash).into(), options)
+                .await
+            {
                 Ok(result) => Ok(Some(Box::pin(
                     result
                         .into_stream()
@@ -345,12 +477,68 @@ mod s3 {
         }
 
         async fn manifest(&self, hash: &Hash) -> StorageResult<Option<Manifest>> {
-            let Some(value) = get_checked(&*self.0, &manifest_path(hash).into()).await? else {
+            let Some(value) = get_checked(&*self.store, &manifest_path(hash).into()).await? else {
                 return Ok(None);
             };
             Manifest::decode(hash, &value).map(Some).map_err(|e| {
                 StorageError::Corruption(error_context("object_store", hash, &e.to_string()))
             })
+        }
+
+        async fn head(&self, object: &Object) -> StorageResult<Option<Version>> {
+            let (hash, path) = (object.hash(), object.path().into());
+            match self.store.head(&path).await {
+                Ok(meta) => Ok(Some(Version {
+                    id: meta.version.filter(|id| id != UNVERSIONED),
+                })),
+                // S3 maps missing buckets and keys to the same error: a successful LIST confirms the bucket, as in
+                // `get_checked`.
+                Err(object_store::Error::NotFound { .. }) => {
+                    match self.store.list(Some(&path)).next().await {
+                        Some(Err(_)) => Err(unavailable(hash, "artifact bucket unavailable")),
+                        _ => Ok(None),
+                    }
+                }
+                Err(_) => Err(unavailable(hash, "artifact head failed")),
+            }
+        }
+
+        async fn delete_version(&self, object: &Object, id: &str) -> StorageResult<()> {
+            let hash = object.hash();
+            // object_store deletes only current objects, which on a versioned bucket writes a delete marker over every
+            // version; S3's DeleteObject with `versionId` removes that version alone.
+            let Some(signer) = &self.signer else {
+                return Err(StorageError::Unsupported(error_context(
+                    "object_store",
+                    hash,
+                    "no signer for version deletes",
+                )));
+            };
+            let options = SignedUrlOptions::default().with_query([("versionId", id)]);
+            let url = signer
+                .signed_url_opts(Method::DELETE, &object.path().into(), SIGNED, &options)
+                .await
+                .map_err(|_| unavailable(hash, "signing a version delete failed"))?;
+            match tokio::time::timeout(SIGNED, self.http.delete(url).send()).await {
+                Ok(Ok(reply)) if reply.status().is_success() => Ok(()),
+                // The status tells a missing `s3:DeleteObjectVersion` permission from an outage.
+                Ok(Ok(reply)) => Err(unavailable(
+                    hash,
+                    &format!("artifact version delete failed: {}", reply.status()),
+                )),
+                _ => Err(unavailable(hash, "artifact version delete failed")),
+            }
+        }
+
+        fn list(&self) -> Listing<'_> {
+            let listing = self.store.list(Some(&"artifacts".into()));
+            Box::pin(listing.filter_map(|meta| match meta {
+                Ok(meta) => Some(Ok((
+                    Object::named(meta.location.filename()?)?,
+                    age(meta.last_modified.into()),
+                ))),
+                Err(_) => Some(Err(unavailable(&Hash([0; 32]), "artifact listing failed"))),
+            }))
         }
     }
 }
@@ -601,6 +789,10 @@ const ATTEMPTS: u32 = 4;
 /// Callers run at most one publish or release of a deployment at a time, and release a deployment only once no publish
 /// of it can still be running. Otherwise a publish's path rows can commit after a release deleted their ref keys, and
 /// the rows would point at artifacts nothing retains.
+///
+/// Garbage collection (#92 / B-44) may delete an upload nothing has retained for its grace, so a publish that took longer
+/// than [`RETAIN_WITHIN`] to commit an artifact's ref key uploads it again before it writes any path row: the ref key is
+/// there by then, and protects the new version.
 pub struct Publisher {
     pub origin: Arc<dyn Origin>,
     pub bulks: Arc<dyn Bulks>,
@@ -608,8 +800,17 @@ pub struct Publisher {
     pub bulk_max_bytes: usize,
 }
 
+/// How long after an artifact's upload began its ref key must have committed for that upload to count. The collector's
+/// grace must be longer (`bedrock-cdn` checks it at startup).
+#[cfg(not(madsim))]
+pub const RETAIN_WITHIN: Duration = Duration::from_secs(600);
+/// Short, as the simulated graces are.
+#[cfg(madsim)]
+pub const RETAIN_WITHIN: Duration = Duration::from_secs(10);
+
 impl Publisher {
-    /// Uploads every artifact, then writes its ref keys and the path rows. Returns the last bulk's revision: from it on,
+    /// Uploads every artifact, writes its ref keys, uploads again any that took longer than [`RETAIN_WITHIN`] to retain,
+    /// and then writes the path rows. Returns the last bulk's revision: from it on,
     /// every row is readable and every artifact retained until [`Publisher::release`].
     pub async fn publish(
         &self,
@@ -642,19 +843,39 @@ impl Publisher {
             .map(|sha256| Ok((ref_key(sha256, deployment_id)?, Some(Vec::new()))))
             .collect::<Result<Changes, Malformed>>()?;
         // Checked before the first upload, so a publish that can never succeed stores nothing.
-        let bulks = split(refs.into_iter().chain(paths).collect(), self.bulk_max_bytes)?;
+        let refs = split(refs, self.bulk_max_bytes)?;
+        let paths = split(paths.into_iter().collect(), self.bulk_max_bytes)?;
+        if refs.is_empty() {
+            return Err(Error::Invalid(
+                "a deployment has at least one artifact".into(),
+            ));
+        }
         // Never skipped because the object exists: that would tell one tenant another stored the file (decision 14).
         // ponytail: one upload at a time; bound concurrency if large deployments publish too slowly.
+        let mut uploads = Vec::new();
         for (sha256, bytes) in &artifacts {
-            retry(|| async {
-                self.origin
-                    .put(sha256, bytes.clone())
-                    .await
-                    .map_err(|e| Error::Unavailable(e.to_string()))
-            })
-            .await?;
+            uploads.push((crate::monotonic_now(), sha256, bytes));
+            self.upload(sha256, bytes).await?;
         }
-        self.write(namespace, bulks).await
+        let retained = self.write(namespace, refs).await?;
+        let committed = crate::monotonic_now();
+        for (began, sha256, bytes) in uploads {
+            if committed.saturating_duration_since(began) >= RETAIN_WITHIN {
+                tracing::info!(%sha256, "artifact retained late; uploading it again");
+                self.upload(sha256, bytes).await?;
+            }
+        }
+        Ok(self.write(namespace, paths).await?.max(retained))
+    }
+
+    async fn upload(&self, sha256: &Hash, bytes: &Bytes) -> Result<(), Error> {
+        retry(|| async {
+            self.origin
+                .put(sha256, bytes.clone())
+                .await
+                .map_err(|e| Error::Unavailable(e.to_string()))
+        })
+        .await
     }
 
     /// Deletes the path rows of `paths`, then the ref keys of `artifacts`. Callers first remove their references to the
@@ -677,6 +898,11 @@ impl Publisher {
             .collect::<Result<BTreeSet<_>, _>>()?;
         let changes = paths.into_iter().chain(refs).map(|key| (key, None));
         let bulks = split(changes.collect(), self.bulk_max_bytes)?;
+        if bulks.is_empty() {
+            return Err(Error::Invalid(
+                "a deployment has at least one artifact".into(),
+            ));
+        }
         self.write(namespace, bulks).await
     }
 
@@ -695,7 +921,7 @@ fn scope(dataset: &str, namespace: &str) -> Result<(), Error> {
     validate_scope(dataset, namespace).map_err(|e| Error::Invalid(e.to_string()))
 }
 
-/// Consecutive runs of `changes`, each of at most `max_bytes` as the writer counts them; at least one.
+/// Consecutive runs of `changes`, each of at most `max_bytes` as the writer counts them.
 fn split(changes: Changes, max_bytes: usize) -> Result<Vec<Changes>, Error> {
     let mut bulks: Vec<Changes> = Vec::new();
     let mut bytes = 0;
@@ -714,11 +940,6 @@ fn split(changes: Changes, max_bytes: usize) -> Result<Vec<Changes>, Error> {
             }
         }
         bytes += size;
-    }
-    if bulks.is_empty() {
-        return Err(Error::Invalid(
-            "a deployment has at least one artifact".into(),
-        ));
     }
     Ok(bulks)
 }
@@ -785,7 +1006,8 @@ pub async fn get_path(
 /// The verified artifact by SHA-256 (#83 / B-35), or `None` when S3 has none by that hash. Asks the CDN nodes of the
 /// caller's cell, the artifact's L2 holders first; each serves from its cache, the holders, peers or S3. When every node
 /// in the table failed, a newer table is fetched, a bounded number of times, as [`Client::get`] does. It is held whole:
-/// an artifact over [`BUDGET`] is `FAILED_PRECONDITION`: read it with [`get_artifact_range`].
+/// an artifact over [`BUDGET`] is `FAILED_PRECONDITION`: read it with [`get_artifact_range`]
+/// or [`get_artifact_whole`].
 pub async fn get_artifact(client: &Client, sha256: &Hash) -> Result<Option<Bytes>, Status> {
     get_range(client, sha256, 0..0).await
 }
@@ -804,6 +1026,38 @@ pub async fn get_artifact_range(
         )));
     }
     get_range(client, sha256, range).await
+}
+
+/// [`get_artifact`], however large: an artifact over [`BUDGET`] is read in ranges and held whole, checked against its
+/// SHA-256. For callers that need all of it in memory, such as a Worker's bundle.
+pub async fn get_artifact_whole(client: &Client, sha256: &Hash) -> Result<Option<Bytes>, Status> {
+    match get_artifact(client, sha256).await {
+        Err(status) if status.code() == Code::FailedPrecondition => {}
+        got => return got,
+    }
+    let mut body = Vec::new();
+    loop {
+        let at = body.len() as u64;
+        match get_artifact_range(client, sha256, at..at + BUDGET).await {
+            // A node may cut a range short: the next one starts where it ended, until the bytes add up.
+            Ok(Some(piece)) if piece.is_empty() => break,
+            Ok(Some(piece)) => {
+                body.extend_from_slice(&piece);
+                if (piece.len() as u64) < BUDGET && Hash::of(&body) == *sha256 {
+                    return Ok(Some(Bytes::from(body)));
+                }
+            }
+            Ok(None) => return Ok(None),
+            Err(status) if at > 0 && status.code() == Code::OutOfRange => break,
+            Err(status) => return Err(status),
+        }
+    }
+    if Hash::of(&body) != *sha256 {
+        return Err(Status::data_loss(format!(
+            "ranges of artifact {sha256} do not add up to it"
+        )));
+    }
+    Ok(Some(Bytes::from(body)))
 }
 
 /// The whole artifact for an empty `range`.

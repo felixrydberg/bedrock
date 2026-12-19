@@ -67,6 +67,7 @@ fn table(cell: &str, nodes: &[&str]) -> Arc<Table> {
         .collect();
     Arc::new(Table {
         revision: 1,
+        current: true,
         members,
         directories: BTreeMap::from([("volume".into(), BTreeMap::from([(0, owners)]))]),
     })
@@ -283,7 +284,54 @@ fn a_join_guard_leaves_the_heartbeat_set_when_dropped() {
         fourth.claimed.push(9);
         drop(fourth);
         assert!(!host.lock().contains_key(""));
+
+        // Retiring an unreachable idle node past DEAD_NODE stops active polling, but preserves its
+        // unacknowledged endings so the first heartbeat after a later join still delivers them.
+        let now = bedrock_lib::monotonic_now();
+        assert_eq!(
+            host.active_slots(now + Duration::from_secs(1)).len(),
+            3,
+            "freshly queued endings still get a DEAD_NODE retry window"
+        );
+        assert!(
+            host.active_slots(now + Duration::from_secs(7)).is_empty(),
+            "idle dead nodes leave the active heartbeat set past DEAD_NODE"
+        );
+        assert!(host.lock().is_empty());
+
+        let fifth = host.join(&slots, &pb::Actor::default());
+        let restored = host.lock();
+        for slot in &slots {
+            let epochs: Vec<u64> = restored[&slot.address]
+                .restored_ended
+                .iter()
+                .map(|e| e.epoch)
+                .collect();
+            assert!(
+                epochs.contains(&4) && epochs.contains(&7),
+                "rejoining {} must restore stashed endings, got {epochs:?}",
+                slot.address
+            );
+        }
+        drop(restored);
+        drop(fifth);
     });
+}
+
+#[test]
+fn fresh_endings_share_heartbeat_capacity_with_a_restored_backlog() {
+    let ended = |epoch| pb::Ended { actor: None, epoch };
+    let restored: Vec<pb::Ended> = (1..=300).map(ended).collect();
+    let fresh: Vec<pb::Ended> = (1001..=1004).map(ended).collect();
+    let batch = select_ended(&fresh, &restored, 10);
+    let epochs: Vec<u64> = batch.iter().map(|e| e.epoch).collect();
+    assert_eq!(epochs, [1001, 1002, 1003, 1004, 1, 2, 3, 4, 5, 6]);
+
+    // When both queues exceed half the batch, fresh claims get half and restored gets the other half.
+    let many_fresh: Vec<pb::Ended> = (2001..=2020).map(ended).collect();
+    let split = select_ended(&many_fresh, &restored, 10);
+    let split_epochs: Vec<u64> = split.iter().map(|e| e.epoch).collect();
+    assert_eq!(split_epochs, [2001, 2002, 2003, 2004, 2005, 1, 2, 3, 4, 5]);
 }
 
 /// #124 / S-16: a heartbeat drops the endings the slot recorded and moves the refused ones behind those not yet sent.

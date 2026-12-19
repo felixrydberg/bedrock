@@ -6,6 +6,7 @@ use bedrock_lib::admin::Admin;
 use bedrock_lib::health::CONSECUTIVE_FAILURES;
 use bedrock_lib::health::storage::{State, StorageHealth};
 use bedrock_lib::storage::StorageError;
+use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 
@@ -86,7 +87,7 @@ fn hashes_round_trip_through_hex() {
 
 async fn upload_then_fetch_round_trips(cache: Arc<dyn CacheStorage>) {
     let artifacts = Artifacts::new(
-        Arc::new(S3(Arc::new(InMemory::new()))),
+        Arc::new(S3::new(Arc::new(InMemory::new()), None)),
         cache.clone(),
         StorageHealth::new(&Admin::new()),
     );
@@ -141,7 +142,7 @@ async fn a_damaged_filesystem_artifact_is_reported_and_rewritten() {
     let cache = Arc::new(Filesystem::open(dir.path(), 16).unwrap());
     let health = StorageHealth::new(&Admin::new());
     let artifacts = Artifacts::new(
-        Arc::new(S3(Arc::new(InMemory::new()))),
+        Arc::new(S3::new(Arc::new(InMemory::new()), None)),
         cache.clone(),
         health.clone(),
     );
@@ -165,7 +166,7 @@ async fn a_corrupted_cached_artifact_is_evicted_reported_and_refetched() {
     let cache = Arc::new(Damaged::default());
     let health = StorageHealth::new(&Admin::new());
     let artifacts = Artifacts::new(
-        Arc::new(S3(Arc::new(InMemory::new()))),
+        Arc::new(S3::new(Arc::new(InMemory::new()), None)),
         cache.clone(),
         health.clone(),
     );
@@ -192,7 +193,7 @@ async fn repeated_corruption_quarantines_the_cache_and_reads_bypass_it() {
     let cache = Arc::new(Damaged::default());
     let health = StorageHealth::new(&Admin::new());
     let artifacts = Artifacts::new(
-        Arc::new(S3(Arc::new(InMemory::new()))),
+        Arc::new(S3::new(Arc::new(InMemory::new()), None)),
         cache.clone(),
         health.clone(),
     );
@@ -226,7 +227,11 @@ async fn an_s3_object_that_does_not_match_its_name_is_corruption() {
     let s3 = Arc::new(InMemory::new());
     let health = StorageHealth::new(&Admin::new());
     let cache = Arc::new(Damaged::default());
-    let artifacts = Artifacts::new(Arc::new(S3(s3.clone())), cache.clone(), health.clone());
+    let artifacts = Artifacts::new(
+        Arc::new(S3::new(s3.clone(), None)),
+        cache.clone(),
+        health.clone(),
+    );
     let hash = Hash::of(b"expected");
     let path = Path::from(format!("artifacts/{hash}"));
     bedrock_lib::s3::put_checked(
@@ -312,6 +317,68 @@ async fn survives_a_restart<C: CacheStorage>(
 #[tokio::test]
 async fn memory_meets_the_cache_contract() {
     contract(&Memory::default()).await;
+}
+
+#[tokio::test]
+async fn l1_meets_the_cache_contract() {
+    contract(&L1::new(1 << 20)).await;
+}
+
+/// #94 acceptance: L1 evicts its least recently used artifacts by bytes, a read or a repeated put counting as a use,
+/// keeps no artifact larger than itself and evicts nothing for one, counts a repeated put once, and never touches the L2
+/// cache beside it.
+#[tokio::test]
+async fn l1_evicts_least_recently_used_bytes_and_never_l2() {
+    let artifact = |n: u8| Bytes::from(vec![n; 4]);
+    let hash = |n: u8| Hash::of(&artifact(n));
+    let l2 = Arc::new(Memory::default());
+    let artifacts = Artifacts::new(
+        Arc::new(Memory::with(&[])),
+        l2.clone(),
+        StorageHealth::new(&Admin::new()),
+    );
+    let l1 = L1::new(3 * (4 + L1::ENTRY));
+    for n in 0..3 {
+        artifacts.fill(&hash(n), artifact(n)).await;
+        l1.put(&hash(n), body(artifact(n))).await.unwrap();
+    }
+    l1.put(&hash(1), body(artifact(1))).await.unwrap();
+    assert_eq!(l1.usage().unwrap(), 12, "a repeated put counts once");
+    assert!(l1.get(&hash(0)).await.unwrap().is_some());
+    // 1 was put again and 0 read since, so 2 is the least recently used.
+    l1.put(&hash(3), body(artifact(3))).await.unwrap();
+    assert!(l1.size(&hash(2)).await.unwrap().is_none());
+    assert!(l1.size(&hash(0)).await.unwrap().is_some());
+    assert!(l1.size(&hash(1)).await.unwrap().is_some());
+    assert_eq!(l1.usage().unwrap(), 12);
+
+    let big = Bytes::from(vec![9; l1.largest() as usize + 1]);
+    l1.put(&Hash::of(&big), body(big.clone())).await.unwrap();
+    assert!(l1.size(&Hash::of(&big)).await.unwrap().is_none());
+    assert_eq!(l1.inventory().unwrap().len(), 3, "nothing evicted for it");
+
+    // L1's evictions left L2 whole, and L2's leave L1 serving.
+    assert_eq!(artifacts.inventory().unwrap().len(), 3);
+    artifacts.evict(&hash(0)).await.unwrap();
+    assert!(l1.get(&hash(0)).await.unwrap().is_some());
+}
+
+/// #94: many tiny artifacts are charged for their entries too, so they cannot hold far more memory than `l1_mb`.
+#[tokio::test]
+async fn l1_charges_each_entry_beyond_its_bytes() {
+    let l1 = L1::new(1024);
+    for n in 0..100u8 {
+        l1.put(&Hash::of(&[n]), body(Bytes::from(vec![n])))
+            .await
+            .unwrap();
+    }
+    let held = l1.inventory().unwrap().len() as u64;
+    assert_eq!(held, 1024 / (1 + L1::ENTRY));
+    assert_eq!(
+        l1.usage().unwrap(),
+        held,
+        "usage counts the artifacts' own bytes"
+    );
 }
 
 #[tokio::test]
@@ -569,7 +636,7 @@ async fn damage_on_foyers_disk_is_refetched_from_s3() {
     let hash = {
         let cache = Arc::new(Foyer::open(dir.path(), 4, 16).await.unwrap());
         let artifacts = Artifacts::new(
-            Arc::new(S3(s3.clone())),
+            Arc::new(S3::new(s3.clone(), None)),
             cache.clone(),
             StorageHealth::new(&Admin::new()),
         );
@@ -595,7 +662,7 @@ async fn damage_on_foyers_disk_is_refetched_from_s3() {
 
     let cache = Arc::new(Foyer::open(dir.path(), 4, 16).await.unwrap());
     let health = StorageHealth::new(&Admin::new());
-    let artifacts = Artifacts::new(Arc::new(S3(s3)), cache.clone(), health.clone());
+    let artifacts = Artifacts::new(Arc::new(S3::new(s3, None)), cache.clone(), health.clone());
     assert!(cache.get(&hash).await.unwrap().is_none());
     assert_eq!(
         read(&artifacts, &hash).await.as_deref(),
@@ -672,7 +739,7 @@ async fn lookup_misses_only_when_the_cache_answers() {
     let cache = Arc::new(Damaged::default());
     let health = StorageHealth::new(&Admin::new());
     let artifacts = Artifacts::new(
-        Arc::new(S3(Arc::new(InMemory::new()))),
+        Arc::new(S3::new(Arc::new(InMemory::new()), None)),
         cache.clone(),
         health.clone(),
     );
@@ -717,6 +784,81 @@ async fn lookup_misses_only_when_the_cache_answers() {
         artifacts.lookup(&hash).await,
         Err(StorageError::Unavailable(_))
     ));
+}
+
+async fn listed(origin: &dyn Origin) -> Vec<Object> {
+    let mut objects = Vec::new();
+    let mut listing = origin.list();
+    while let Some(listed) = listing.next().await {
+        objects.push(listed.unwrap().0);
+    }
+    objects.sort();
+    objects
+}
+
+/// #92 / B-44: the simulated bucket keeps each upload as a version of the artifact and of its manifest, and deleting one
+/// leaves a newer one current; a bucket without versions names none, so nothing is collected from it.
+#[tokio::test]
+async fn origins_keep_each_upload_and_delete_one_version_alone() {
+    let bytes = Bytes::from_static(b"artifact");
+    let hash = Hash::of(&bytes);
+    let memory = Memory::default();
+    for _ in 0..2 {
+        Origin::put(&memory, &hash, bytes.clone()).await.unwrap();
+    }
+    assert_eq!(memory.versions(&hash), [2; 2]);
+    for object in Object::of(hash) {
+        let current = memory.head(&object).await.unwrap().unwrap();
+        assert_eq!(current.id.as_deref(), Some("2"));
+        memory.delete_version(&object, "1").await.unwrap();
+    }
+    assert!(Origin::manifest(&memory, &hash).await.unwrap().is_some());
+    assert_eq!(
+        Origin::get(&memory, &hash).await.unwrap(),
+        Some(bytes.clone())
+    );
+    let [artifact, manifest] = Object::of(hash);
+    memory.delete_version(&artifact, "2").await.unwrap();
+    assert_eq!(Origin::get(&memory, &hash).await.unwrap(), None);
+    assert_eq!(listed(&memory).await, [manifest]);
+    let left = Origin::manifest(&memory, &hash).await.unwrap();
+    assert_eq!(left, Some(Manifest::of(&bytes)));
+    memory.delete_version(&manifest, "2").await.unwrap();
+    assert_eq!(listed(&memory).await, []);
+    assert_eq!(Origin::manifest(&memory, &hash).await.unwrap(), None);
+
+    let s3 = S3::new(Arc::new(InMemory::new()), None);
+    for _ in 0..2 {
+        s3.put(&hash, bytes.clone()).await.unwrap();
+    }
+    assert_eq!(listed(&s3).await, [artifact, manifest]);
+    for object in [artifact, manifest] {
+        assert_eq!(s3.head(&object).await.unwrap().unwrap().id, None);
+        assert!(matches!(
+            s3.delete_version(&object, "1").await,
+            Err(StorageError::Unsupported(_))
+        ));
+    }
+}
+
+/// #92 / B-44: a publish of a stored artifact writes its manifest anew too, so a collection that recorded the old
+/// version of either object leaves the publish both.
+#[tokio::test]
+async fn a_racing_publish_writes_its_own_version_of_both_objects() {
+    let store = Arc::new(InMemory::new());
+    let s3 = S3::new(store.clone(), None);
+    let bytes = Bytes::from_static(b"artifact");
+    let hash = Hash::of(&bytes);
+    let mut tags = Vec::new();
+    for _ in 0..2 {
+        s3.put(&hash, bytes.clone()).await.unwrap();
+        for object in Object::of(hash) {
+            let meta = store.head(&object.path().into()).await.unwrap();
+            tags.push(meta.e_tag.unwrap());
+        }
+    }
+    assert_ne!(tags[0], tags[2], "the artifact was not written again");
+    assert_ne!(tags[1], tags[3], "the manifest was not written again");
 }
 
 /// #96 / B-49: the filesystem cache streams a put in pieces, reads back in chunks no larger than [`CHUNK`], serves a

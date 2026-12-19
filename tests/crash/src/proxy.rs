@@ -2,6 +2,8 @@
 //! Every other process dials a node through its proxy, so a fault on it acts on all traffic into that node, while the
 //! node's own outbound calls go through the other nodes' proxies: a partition here is one-way.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,6 +28,7 @@ pub enum Mode {
 pub struct Proxy {
     pub port: u16,
     mode: watch::Sender<Mode>,
+    refused: Arc<AtomicUsize>,
 }
 
 impl Proxy {
@@ -34,10 +37,13 @@ impl Proxy {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (mode, watching) = watch::channel(Mode::Open);
+        let refused = Arc::new(AtomicUsize::new(0));
+        let count = refused.clone();
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let mode = watching.clone();
                 if *mode.borrow() == Mode::Refuse {
+                    count.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 tokio::spawn(async move {
@@ -54,7 +60,16 @@ impl Proxy {
                 });
             }
         });
-        Proxy { port, mode }
+        Proxy {
+            port,
+            mode,
+            refused,
+        }
+    }
+
+    /// Connections refused so far under [`Mode::Refuse`].
+    pub fn refused(&self) -> usize {
+        self.refused.load(Ordering::SeqCst)
     }
 
     pub fn set(&self, mode: Mode) {

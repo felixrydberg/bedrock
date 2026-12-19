@@ -55,15 +55,28 @@ Reuse the shared L2 range placement (`kv.md` §9–10, `feature-drafts.md` §4 d
   one range; that range's two owners in the relay-published placement directory hold the artifact, and relays deliver its
   ref keys only to them. Path rows are placed by their own key.
 - L2 owners keep path rows and ref keys on disk and never evict them.
-- Maintain two verified replicas per retained artifact while it is in use. Artifacts not read within a configurable idle
-  window are evicted from L2 and fetched from S3 again on the next miss.
+- Maintain two verified replicas per retained artifact while it is in use. Artifacts no owner of their range used (served
+  or newly retained) within a configurable idle window are evicted from L2 and fetched from S3 again on the next miss; a
+  holder asks the other holders before it evicts, so both agree. One that cannot answer, or that restarted within the
+  window and lost its record, keeps the artifact where it is held and brings it back nowhere: an idle artifact stays out
+  until a use. A restarted holder asks before it fetches what it misses, and fetches it at once when another cannot
+  answer, as it may have lost its cache (`docs/spec/cdn_idle.tla`). Under storage pressure the least popular go first:
+  those with the fewest reads on this node, older reads counting less (#94 / B-46). They count as idle for range
+  readiness too, by choice (user decision 2026-12-17): a full new owner still becomes ready, so handoffs and drains
+  finish, at the cost that the last cached copy can go while S3 is down.
+  Released artifacts, and those of ranges a node no longer owns, are evicted by each holder from its own copy (#92 / B-44).
 - Health reaches the relays' range assignment, so unhealthy nodes get no new ranges.
 - Track local artifact availability independently of range ownership.
 - Implement CDN-specific replica repair and range migration on top of the relay-driven handoff. A repair asks the
   range's other holders for their verified copies before S3, and a new owner counts as ready only once each artifact the
-  range retains is cached or S3 has proved it absent, so a handoff never drops the last holder of an artifact S3 still
-  has (#91 / B-43, [membership.md](../spec/membership.md)).
-- Allow L1 to cache path rows and artifact bytes (by sha256) in memory independently, with automatic eviction.
+  range retains is cached, proved absent from S3, or idle (#92 / B-44) with the ref keys it had when found so. A handoff
+  therefore never drops the last holder of an artifact S3 still has and that is in use; an idle one may have no holder,
+  and its next read comes from S3 (#91 / B-43, [membership.md](../spec/membership.md)).
+- An optional L1 (`l1_mb`, off by default) keeps artifact bytes by sha256 in memory, least recently used evicted first,
+  apart from L2: retrieval reads it first and fills it, nothing else sees it, and its evictions never touch L2
+  (#94 / B-46). Artifacts over the 8 MiB transfer budget (#96 / B-49) are read in chunks and never enter it. It knows no ref
+  keys, so it may serve a released artifact by hash, even one collected from S3, until it evicts it or the node restarts;
+  it never refills L2 or S3 from its copy. Path rows are cached by the Gateway (B-51), not here.
 
 ### Declarative Retention
 
@@ -80,6 +93,22 @@ Reuse KV's replication and sequencing system (§8).
   callers removed their references to the deployment.
 - Reconcile desired replica counts against local inventories.
 - Recover rows and ref keys through range bootstrap; there is no derived state.
+- Garbage-collect S3 from one designated cell (#92 / B-44, `docs/spec/cdn_gc.tla`). The bucket is versioned and every
+  upload makes a version, of the artifact and of its chunk manifest. When an artifact's last ref key leaves, the first
+  ready owner of its range records the version of each current then, and after the grace deletes those versions alone,
+  while its copy is proven fresh and names no ref key. The two objects are collected independently, so one left without
+  the other still goes. A publish may outlast the grace: artifacts whose ref keys took more than 10 minutes to commit
+  are uploaded again once they have, before the path rows, so the grace must be longer than that. A sweep records uploads nothing
+  retained as released after a much longer orphan grace, and they then wait out the grace too. The collector keeps the artifacts it saw retained
+  and its pending releases in a local store, so a restart, or a release while it was down, still collects within the
+  grace of its restart.
+- The artifact bucket must have versioning enabled and a lifecycle rule that expires noncurrent versions, for example after
+  a day. Every publish writes a new version of every file, so without the rule a file that many deployments share keeps
+  one copy per publish while it is retained, and after its release goes one version per grace. Bedrock checks neither.
+  While versioning is suspended S3 gives uploads no version of their own, and the collector leaves those alone.
+- Enable `[gc]` only once every publisher runs a version that writes a new version of every file and uploads late ones
+  again (#92 / B-44), and publishes started by older ones have ended. An older publisher reuses the version already
+  stored, which the collector may have recorded as released and then deletes under the new deployment.
 - Avoid globally tracking individual artifact locations.
 
 ### Deployment Integration
@@ -133,7 +162,9 @@ then reads the path row and the artifact from the CDN.
 - Optional unreplicated L1 caching.
 - Prewarming and artifact-set readiness.
 - Popularity-based retention.
-- Compiled Worker artifact caching moves to Compute; it uses the CDN as ordinary artifacts.
+- Compiled Worker artifact caching moves to Compute; it uses the CDN as ordinary artifacts (#99 / B-48: one path row
+  per bundle, runtime and compatibility date, under a reserved retention ID `c{key}` in `deployments`). Unlike a
+  deployment's, this path row can be replaced, so a row cache must not keep it.
 - Large-object and range transfers (#96 / B-49). Every artifact is stored with a chunk manifest,
   `artifacts/{sha256}.chunks`, holding one SHA-256 per 1 MiB chunk. A transfer holds at most an 8 MiB budget of one
   artifact. A larger artifact is never read whole. It is fetched, cached, served and prewarmed chunk by chunk, and each

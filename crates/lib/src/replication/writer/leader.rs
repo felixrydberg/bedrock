@@ -136,6 +136,7 @@ impl Leader {
                 represented: index,
                 durable: progress.sequence,
                 durable_index: index,
+                opened: Arc::downgrade(&source),
                 ..State::default()
             }),
             source: tokio::sync::Mutex::new(Some(source)),

@@ -155,11 +155,32 @@ struct Progress {
     fresh: super::fresh::Proofs,
 }
 
-/// Whether a session's proven namespaces are current, evaluated when asked (#140 / B-57b).
-#[derive(Clone)]
+/// Whether a session's proven namespaces are current, evaluated when asked (#140 / B-57b). The default proves nothing.
+#[derive(Clone, Default)]
 pub struct Proven(Arc<Mutex<Progress>>);
 
 impl Proven {
+    /// A proof, as of now, that the writer's head of the namespace is `head`, for a range stream that covers every point
+    /// and has applied `applied`, `validated` or not. For tests outside this crate.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with(dataset: &str, namespace: &str, head: u64, applied: u64, validated: bool) -> Self {
+        let proven = Proven::default();
+        {
+            let mut state = proven.0.lock().unwrap();
+            let scope = (dataset.to_owned(), namespace.to_owned(), Some((0, 0)));
+            state.scopes.insert(scope, (applied, None, validated));
+            state
+                .fresh
+                .prove((dataset.to_owned(), namespace.to_owned()));
+            let now = crate::monotonic_now();
+            for mut answer in state.fresh.asks(now) {
+                answer.head = head;
+                state.fresh.answer(&answer, now);
+            }
+        }
+        proven
+    }
+
     /// Whether the session has applied the writer's head of a proven namespace as of less than
     /// [`super::fresh::BOUND`] ago: false without such a proof, so callers that need freshness fail closed.
     pub fn fresh(&self, dataset: &str, namespace: &str) -> bool {
@@ -169,6 +190,28 @@ impl Proven {
             .get(&(dataset.to_owned(), namespace.to_owned(), None))
             .filter(|(_, _, validated)| *validated)
             .map(|(applied, _, _)| *applied);
+        state.fresh.fresh(
+            &(dataset.to_owned(), namespace.to_owned()),
+            applied,
+            crate::monotonic_now(),
+        )
+    }
+
+    /// [`Proven::fresh`] for a ranged follower (#92 / B-44): its validated range stream covering `point` has applied the
+    /// writer's head of the namespace as of less than [`super::fresh::BOUND`] ago. A range's stream advances past writes
+    /// outside it, so its applied revision is comparable with the namespace's head.
+    pub fn fresh_at(&self, dataset: &str, namespace: &str, point: u64) -> bool {
+        let state = self.0.lock().unwrap();
+        let applied = state
+            .scopes
+            .iter()
+            .find(|((d, n, range), (_, _, validated))| {
+                *validated
+                    && d == dataset
+                    && n == namespace
+                    && range.is_some_and(|(start, end)| start <= point && (end == 0 || point < end))
+            })
+            .map(|(_, (applied, _, _))| *applied);
         state.fresh.fresh(
             &(dataset.to_owned(), namespace.to_owned()),
             applied,
@@ -308,7 +351,7 @@ impl Session {
     fn open(
         peers: Arc<Peers>,
         upstreams: Vec<String>,
-        targets: Vec<Target>,
+        mut targets: Vec<Target>,
         member: Option<pb::Member>,
         ranged: BTreeMap<String, Arc<dyn StorageEngine>>,
         holdings: BTreeMap<String, Arc<dyn Holdings>>,
@@ -316,8 +359,6 @@ impl Session {
         if upstreams.is_empty() {
             return Err(Status::invalid_argument("upstreams are required"));
         }
-        let mut targets: Vec<(Target, Option<Vec<Consumer>>)> =
-            targets.into_iter().map(|target| (target, None)).collect();
         // Ranges held before a restart resume where they left off until the relays push the current set. One that cannot
         // be read waits for that push: the session must start, because storage is rebuilt through it (#23 / B-22).
         for (dataset, engine) in &ranged {
@@ -342,15 +383,17 @@ impl Session {
                     Err(error) if local(&error) => {
                         tracing::warn!(%dataset, %error, "held range unreadable; waiting for the relays");
                     }
-                    Ok(resumed) => targets.push((target, Some(resumed))),
-                    Err(error) => return Err(error),
+                    resumed => {
+                        resumed?;
+                        targets.push(target);
+                    }
                 }
             }
         }
         let mut consumers = BTreeMap::new();
         let mut groups = Groups::new();
         let mut state = Progress::default();
-        for (target, pre_resumed) in targets {
+        for target in targets {
             let resumed = match target.span {
                 Some(range) => {
                     let dataset = target.selection.dataset.clone();
@@ -363,15 +406,14 @@ impl Session {
                     {
                         return Err(Status::invalid_argument("invalid relay range selection"));
                     }
-                    let mut resumed = match pre_resumed {
-                        Some(resumed) => resumed,
-                        None => match Consumer::resumed(&target, range) {
-                            Err(error) if local(&error) => {
-                                tracing::warn!(%dataset, %error, "held range unreadable; waiting for the relays");
-                                continue;
-                            }
-                            resumed => resumed?,
-                        },
+                    // Read again: damage found in a later range quarantines the engine after the read above passed,
+                    // and then this range waits for the relays too.
+                    let mut resumed = match Consumer::resumed(&target, range) {
+                        Err(error) if local(&error) => {
+                            tracing::warn!(%dataset, %error, "held range unreadable; waiting for the relays");
+                            continue;
+                        }
+                        resumed => resumed?,
                     };
                     let held: BTreeSet<Scope> = resumed.iter().map(Consumer::scope).collect();
                     let missing = match Consumer::missing(

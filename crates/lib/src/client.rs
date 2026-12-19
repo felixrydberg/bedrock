@@ -23,18 +23,30 @@ use tokio::time::Instant;
 use tonic::Status;
 use tonic::transport::Channel;
 
+use crate::actors::Kind;
 use crate::admin::Admin;
 use crate::datasets::capabilities::{GATEWAY, QUICKSILVER};
 use crate::membership::{self, Directories};
 use crate::placement;
-use crate::relays::sources::{Sources, readers};
+use crate::relays::sources::{Sources, Spread, readers};
 use crate::replication::pb;
 use crate::transport::{Class, Peers, tls};
 
 const INFRASTRUCTURE: &str = "infrastructure";
 /// A routing table not used for this long is dropped; the next read fetches a fresh one.
 pub const IDLE_TTL: Duration = Duration::from_secs(10 * 60);
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// The deadline of one control call.
+pub const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long one hop of an event to an actor of `kind` may take. A D1 query runs for up to [`crate::d1::TIMEOUT`] and then
+/// commits; every other event keeps the control deadline.
+pub fn event_timeout(kind: i32) -> Duration {
+    if kind == Kind::D1 as i32 {
+        crate::d1::TIMEOUT + 3 * TIMEOUT
+    } else {
+        TIMEOUT
+    }
+}
 /// Newer tables fetched by one read after every candidate failed, before it gives up.
 pub(crate) const REFRESHES: usize = 2;
 /// Keys per range and page when a list sets no limit.
@@ -108,6 +120,8 @@ pub fn target_of<T>(request: &tonic::Request<T>) -> Result<(String, String), Sta
 /// A service's published membership namespace in this cell, as one relay returned it.
 pub struct Table {
     pub revision: u64,
+    /// The relay had applied its whole control log when it answered.
+    pub current: bool,
     pub members: BTreeMap<String, pb::Member>,
     pub directories: Directories,
 }
@@ -130,6 +144,7 @@ pub struct Client {
     home: Option<Location>,
     tables: Mutex<BTreeMap<String, (Arc<Table>, Instant)>>,
     sources: Sources,
+    spread: Spread,
     refreshes: Family<RefreshLabels, Counter>,
 }
 
@@ -149,6 +164,7 @@ impl Client {
             home: None,
             tables: Mutex::default(),
             sources: Sources::default(),
+            spread: Spread::new(admin),
             refreshes,
         }
     }
@@ -163,13 +179,34 @@ impl Client {
             home: None,
             tables: Mutex::default(),
             sources: Sources::default(),
+            spread: Spread::default(),
             refreshes: Family::default(),
         }
     }
 
-    /// Real-traffic peer reachability tracker shared with this client's transport pool.
-    pub fn health(&self) -> &crate::health::Health {
-        self.peers.health()
+    /// Hot-key spreading for customer-KV reads (#88 / B-41): hold [`Spread::busy`] across each call to a cache, and
+    /// report every value returned with [`Client::kv_found`].
+    pub fn spread(&self) -> &Spread {
+        &self.spread
+    }
+
+    /// The customer-KV value caches to ask for `key` of `namespace`, in order: [`readers`] with a hot key's least busy
+    /// promoted cache first ([`Spread::order`]).
+    pub fn kv_caches<'a>(
+        &self,
+        members: impl IntoIterator<Item = &'a pb::Member>,
+        namespace: &str,
+        key: &[u8],
+    ) -> Vec<&'a pb::Member> {
+        let hash = placement::hash_of("kv", namespace, key);
+        let readers = readers(members, self.peers.health(), hash);
+        self.spread.order(hash, readers)
+    }
+
+    /// A read of `key` of `namespace` returned a value ([`Spread::found`]).
+    pub fn kv_found(&self, namespace: &str, key: &[u8]) {
+        let hash = placement::hash_of("kv", namespace, key);
+        self.spread.found(hash);
     }
 
     /// Adds sibling cells' relays, by cell, for [`Client::routes_in`].
@@ -299,6 +336,7 @@ impl Client {
                         membership::parse(reply.entries.into_iter().map(|e| Ok((e.key, e.value))))?;
                     let table = Arc::new(Table {
                         revision: reply.revision,
+                        current: reply.current,
                         members,
                         directories,
                     });
@@ -468,6 +506,20 @@ impl Client {
         F: Fn(Channel) -> Fut,
         Fut: Future<Output = Result<tonic::Response<T>, Status>>,
     {
+        self.through_gateways_within(target, TIMEOUT, call).await
+    }
+
+    /// [`Client::through_gateways`] with each call bounded by `timeout`.
+    pub async fn through_gateways_within<T, F, Fut>(
+        &self,
+        target: &Location,
+        timeout: Duration,
+        call: F,
+    ) -> Result<T, Status>
+    where
+        F: Fn(Channel) -> Fut,
+        Fut: Future<Output = Result<tonic::Response<T>, Status>>,
+    {
         let mut last = Status::unavailable("no gateway listed for the target");
         for dc in [target.dc.as_str(), ""] {
             let key = gateways_key(&target.region, dc);
@@ -495,7 +547,10 @@ impl Client {
                     service: GATEWAY.into(),
                     ..member.clone()
                 };
-                match self.call_member(&member, &call).await {
+                match self
+                    .call_member_on(&member, Class::Control, timeout, &call)
+                    .await
+                {
                     Ok(reply) => return Ok(reply),
                     Err(status) => last = status,
                 }
@@ -550,8 +605,9 @@ impl Client {
             .values()
             .find(|m| m.address.as_str() == address.as_str())
             .expect("address came from table");
+        let timeout = event_timeout(request.actor.as_ref().map_or(0, |actor| actor.kind));
         let reply = self
-            .call_member(member, |channel| async move {
+            .call_member_on(member, Class::Control, timeout, |channel| async move {
                 crate::volume::actors_client::ActorsClient::new(channel)
                     .max_decoding_message_size(crate::kv::MAX_MESSAGE_BYTES)
                     .max_encoding_message_size(crate::kv::MAX_MESSAGE_BYTES)
@@ -559,7 +615,17 @@ impl Client {
                     .await
             })
             .await;
-        if reply.is_err() {
+        if let Err(status) = &reply
+            && matches!(
+                status.code(),
+                tonic::Code::Unavailable
+                    | tonic::Code::DeadlineExceeded
+                    | tonic::Code::FailedPrecondition
+                    | tonic::Code::Unknown
+                    | tonic::Code::Cancelled
+                    | tonic::Code::Unimplemented
+            )
+        {
             let _ = self.routes(GATEWAY, Some(table.revision)).await;
         }
         reply

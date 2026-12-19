@@ -1,0 +1,24 @@
+syntax = "proto3";
+
+// Stateless Worker requests on Compute hosts. Not part of the replication, write or volume protocols: a request reads
+// deployment records and bundles at a minimum revision, writes nothing and takes no claim or lease. Same package as
+// `volume.proto`, so the generated types share one module; Durable Object events carry the same `HttpRequest` and
+// `HttpResponse` encoded in their opaque payload bytes.
+package bedrock.volume;
+
+message Header { string name = 1; string value = 2; }
+message HttpRequest { string method = 1; string url = 2; repeated Header headers = 3; bytes body = 4; }
+message HttpResponse { uint32 status = 1; repeated Header headers = 2; bytes body = 3; }
+
+// A stateless Worker request (#118 / S-10): any healthy Compute host runs the active deployment of `worker` in its
+// sandbox, with no claim, lease or actor ID. A Durable Object's `InvokeRequest.payload` and `InvokeReply.payload` are
+// the same `HttpRequest` and `HttpResponse`, encoded.
+service Workers {
+  rpc Invoke(WorkerRequest) returns (WorkerReply);
+}
+// `min_revision`: the deployments namespace revision the caller has seen, so a just-activated deployment is used.
+// `deployment_id` (#98 / B-51): run this live deployment of `worker` rather than the active one, so a Gateway's routing
+// and the bundle that runs come from one deployment; empty runs the active one.
+message WorkerRequest { string worker = 1; HttpRequest request = 2; uint64 min_revision = 3; string deployment_id = 4; }
+// A nonzero `code` (a gRPC code, with `message`) is the host's failure: the request ran or may have, so it is an answer.
+message WorkerReply { HttpResponse response = 1; int32 code = 2; string message = 3; }

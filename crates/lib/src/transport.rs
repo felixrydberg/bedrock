@@ -30,7 +30,8 @@ const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// TLS servers begin a graceful close of older connections, so peers whose calls finish handshake again with current
 /// certificates. Without a grace limit, long-lived streams such as relay sessions keep running.
 const MAX_CONNECTION_AGE: Duration = Duration::from_secs(24 * 3600);
-/// Idle cached channels older than this are evicted on next lookup so pod/IP churn cannot leak channels indefinitely.
+/// Cached channels neither looked up nor called through for this long are evicted, at most once per this interval, so
+/// pod/IP churn cannot leak channels indefinitely.
 const CHANNEL_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// Traffic class. Each class has its own connection per peer, so bulk transfers fill their own HTTP/2 flow-control
@@ -61,6 +62,8 @@ pub struct Peers {
     /// Departed cell members are dropped through [`Peers::forget`] (B-12).
     /// Each with the identity its peer must present, if pinned.
     channels: Mutex<BTreeMap<(String, Class), Pinned>>,
+    /// When `channels` was last swept for idle entries.
+    swept: Mutex<tokio::time::Instant>,
     calls: Family<CallLabels, Counter>,
     health: Health,
     tls: Option<Arc<Tls>>,
@@ -77,6 +80,7 @@ impl Peers {
         );
         Peers {
             channels: Mutex::default(),
+            swept: Mutex::new(crate::monotonic_now()),
             calls,
             health: Health::new(admin),
             tls: None,
@@ -127,7 +131,12 @@ impl Peers {
     ) -> Result<Channel, tonic::transport::Error> {
         let now = crate::monotonic_now();
         let mut channels = self.channels.lock().unwrap();
-        channels.retain(|_, (_, _, used)| now.duration_since(*used) < CHANNEL_IDLE_TTL);
+        let mut swept = self.swept.lock().unwrap();
+        if now.duration_since(*swept) >= CHANNEL_IDLE_TTL {
+            *swept = now;
+            channels.retain(|_, (_, _, used)| now.duration_since(*used) < CHANNEL_IDLE_TTL);
+        }
+        drop(swept);
         if let Some((channel, pinned, used)) = channels.get_mut(&(addr.to_owned(), class))
             && *pinned == expected
         {
@@ -185,6 +194,16 @@ impl Peers {
         self.calls
             .get_or_create(&CallLabels { class, outcome })
             .inc();
+        // A call or stream read is use: long-lived holders such as relay sessions keep their channel cached.
+        // ponytail: a single read idle past the TTL can still lose its entry; the next lookup reconnects.
+        if let Some((_, _, used)) = self
+            .channels
+            .lock()
+            .unwrap()
+            .get_mut(&(addr.to_owned(), class))
+        {
+            *used = crate::monotonic_now();
+        }
         self.health.record(
             addr,
             probe.owned.take(),

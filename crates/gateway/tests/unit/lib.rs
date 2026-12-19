@@ -94,6 +94,10 @@ async fn tenants_meet_the_rate_limit_contract_after_the_key_check() {
     );
 }
 
+fn not_found() -> axum::Router {
+    axum::Router::new().fallback(|| async { axum::http::StatusCode::NOT_FOUND })
+}
+
 fn public_limits(
     policies: &[bedrock_lib::ratelimit::Policy],
 ) -> Arc<bedrock_lib::ratelimit::Limiter> {
@@ -145,9 +149,10 @@ fn public_keys_must_match_how_sources_are_written() {
 #[cfg_attr(madsim, tokio::test)]
 async fn public_sources_meet_the_rate_limit_contract() {
     use hyper::service::Service;
-    let router = hyper_util::service::TowerToHyperService::new(public_router(public_limits(
-        &bedrock_lib::ratelimit::contract::policies(PUBLIC_SERVICE),
-    )));
+    let router = hyper_util::service::TowerToHyperService::new(public_router(
+        not_found(),
+        public_limits(&bedrock_lib::ratelimit::contract::policies(PUBLIC_SERVICE)),
+    ));
     bedrock_lib::ratelimit::contract::check(|scope| {
         let peer: SocketAddr = if scope == "a" {
             "192.0.2.1:5000"
@@ -192,7 +197,7 @@ async fn the_public_listener_limits_the_connecting_address() {
     }]);
     tokio::spawn(bedrock_lib::http::serve(
         listener,
-        public_router(limits),
+        public_router(not_found(), limits),
         None,
         None,
     ));
@@ -208,4 +213,42 @@ async fn the_public_listener_limits_the_connecting_address() {
         get().await.unwrap().0,
         axum::http::StatusCode::TOO_MANY_REQUESTS
     );
+}
+
+/// D1 events hold at most half the internal limit, so slow queries leave room for every other request (#119 / S-11).
+#[tokio::test]
+async fn d1_events_leave_room_for_other_requests() {
+    use bedrock_lib::volume::actors_server::Actors;
+    let admin = bedrock_lib::admin::Admin::new();
+    let peers = Arc::new(bedrock_lib::transport::Peers::new(&admin));
+    let client = Arc::new(Client::new(&admin, peers, Vec::new(), String::new()));
+    let gateway = Gateway::new(&admin, Role::Cell("c1".into()), client.clone(), 4);
+    let invoke = async |gateway: &Gateway, kind: Kind| {
+        let actor = bedrock_lib::volume::Actor {
+            namespace: "ns".into(),
+            id: "eu_x".into(),
+            kind: kind as i32,
+        };
+        let request = bedrock_lib::volume::InvokeRequest {
+            actor: Some(actor),
+            ..Default::default()
+        };
+        let request = targeted(request, COMPUTE, "c1").unwrap();
+        gateway.invoke(request).await.unwrap_err().code()
+    };
+    // Admitted, then refused as this Gateway routes no actors; the permit is given back.
+    assert_eq!(invoke(&gateway, Kind::D1).await, tonic::Code::Unimplemented);
+    let held = gateway.d1.try_acquire_many(2).unwrap();
+    assert!(gateway.d1.try_acquire().is_err(), "half of the limit");
+    assert_eq!(
+        invoke(&gateway, Kind::D1).await,
+        tonic::Code::ResourceExhausted
+    );
+    assert_eq!(invoke(&gateway, Kind::Do).await, tonic::Code::Unimplemented);
+    drop(held);
+    assert_eq!(invoke(&gateway, Kind::D1).await, tonic::Code::Unimplemented);
+    // Odd limits round D1's share down, so even a limit of 1 keeps its one slot for other requests.
+    let one = Gateway::new(&admin, Role::Cell("c1".into()), client, 1);
+    assert_eq!(invoke(&one, Kind::D1).await, tonic::Code::ResourceExhausted);
+    assert_eq!(invoke(&one, Kind::Do).await, tonic::Code::Unimplemented);
 }

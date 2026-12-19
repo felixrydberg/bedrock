@@ -195,7 +195,7 @@ Rules this implies:
 | [B-50](https://github.com/felixrydberg/bedrock/issues/97) | Deploy control plane: publish, activate, roll back, delete | Compute | `lib/deploy` | B-24, B-33, B-45 |
 | [B-51](https://github.com/felixrydberg/bedrock/issues/98) | Gateway: Worker and Pages request routing | Compute | `gateway` | B-35, B-50, B-57 |
 | [B-48](https://github.com/felixrydberg/bedrock/issues/99) | Compiled Worker artifact caching | Compute | not decided | B-51 |
-| [B-52](https://github.com/felixrydberg/bedrock/issues/100) | Deploy end-to-end acceptance | Compute | not decided | B-29, B-36, B-50, B-51 |
+| [B-52](https://github.com/felixrydberg/bedrock/issues/100) | Deploy end-to-end acceptance | Compute | `tests/crash` (`scripts/crash.sh deploy`) | B-29, B-36, B-50, B-51 |
 | [B-60](https://github.com/felixrydberg/bedrock/issues/101) | Simulation load: Workers, Pages and deploys | Compute | `tests/sim` | B-23, B-52 |
 | **M — Node security** (parent [#44](https://github.com/felixrydberg/bedrock/issues/44); scope amended 2026-11-03, drafts not yet issues) |||||
 | [B-55](https://github.com/felixrydberg/bedrock/issues/44) | Mutual TLS and caller identity for node-to-node traffic, enabled by config | Shared core | `lib/transport` + every bin | B-03, B-12, B-17 |
@@ -226,6 +226,7 @@ Rules this implies:
 | [S-09](https://github.com/felixrydberg/bedrock/issues/117) | Alarms: holder timers and volume index wake | Actors | `compute/actors`, `volume/alarms` | S-07, S-08 |
 | [S-10](https://github.com/felixrydberg/bedrock/issues/118) | Shared execution layer: Sandbox contract + one adapter, Worker runtime and Durable Objects API | Actors | `compute/runtime`, `compute/sandbox`, `compute` | S-07 … S-09, sandbox adapter choice |
 | [S-11](https://github.com/felixrydberg/bedrock/issues/119) | D1 | Compute | `compute/builtin` | S-10 |
+| [S-11b](https://github.com/felixrydberg/bedrock/issues/203) | D1 public query route, management API and purge | Compute | `gateway`, `lib/d1`, `compute/actors` | S-11, B-51, S-05b |
 | [S-12](https://github.com/felixrydberg/bedrock/issues/120) | Queues | Compute | `compute/builtin` | S-09, S-10 |
 | [S-13](https://github.com/felixrydberg/bedrock/issues/121) | Cron Triggers | Compute | `compute/builtin` | S-09, B-50 |
 | [S-14](https://github.com/felixrydberg/bedrock/issues/122) | Workflows | Compute | `compute` (runtime library) | S-10 |
@@ -988,6 +989,7 @@ issue, its body is written from those sections in the usual template. All are cr
 - S-09: [#117](https://github.com/felixrydberg/bedrock/issues/117) — Feature 🚀: Actor alarms: holder timers and volume index wake
 - S-10: [#118](https://github.com/felixrydberg/bedrock/issues/118) — Feature 🚀: Durable Objects API on the actor host
 - S-11: [#119](https://github.com/felixrydberg/bedrock/issues/119) — Feature 🚀: D1 on actors
+- S-11b: [#203](https://github.com/felixrydberg/bedrock/issues/203) — Feature 🚀: D1 public query route, management API and purge
 - S-12: [#120](https://github.com/felixrydberg/bedrock/issues/120) — Feature 🚀: Queues on actors
 - S-13: [#121](https://github.com/felixrydberg/bedrock/issues/121) — Feature 🚀: Cron Triggers on actors
 - S-14: [#122](https://github.com/felixrydberg/bedrock/issues/122) — Feature 🚀: Workflows on actors
@@ -1074,12 +1076,13 @@ issue, its body is written from those sections in the usual template. All are cr
    track L (Compute and deploy control plane), which uses KV and the CDN as clients and owns the publish/activate/rollback order.
 8. **Observability policy.**
    - **Cardinality:** metrics are labelled only by low-cardinality dimensions (dataset, tier, cell, service, node). Anything per
-     namespace, key, hash or subscriber goes through an introspection API, or a top-N metric.
+     namespace, key, hash or subscriber is not exported as a metric.
    - **End-to-end lag:** every event carries `committed_at`, set once by its authoritative writer (`bedrock-api` for product data,
      the cell Raft leader for control state). Every hop reports `now - committed_at`
      as a histogram, so write-to-anywhere latency needs no tracing infrastructure.
    - **Every draft names its metrics** in its solution or acceptance criteria, on top of the B-03 baseline (logging, metrics endpoint, health).
-   - Relays expose per-namespace state through the B-18b introspection API.
+   - Relays expose no per-namespace or per-subscriber state: #182 removed the B-18b introspection API and its top-N
+     gauges (2026-12-15). Relay metrics are the low-cardinality ones above.
 9. **`lib/` holds `storage`, `datasets`, `s3` and `transport`** alongside the seven documented modules, since every binary
    needs them. `code-structure.md` reflects this, including `storage` moving out of `kv/` (B-01).
 10. **Crate naming.** The shared crate is the package `bedrock-lib` (`use bedrock_lib::…`) in `crates/lib`; the binary
@@ -1205,14 +1208,17 @@ issue, its body is written from those sections in the usual template. All are cr
       (B-09c): one revision for all of them. A deployment larger than one bulk is split; the caller records the last bulk's
       revision. Release starts only after the control plane removed its references to the deployment, then deletes the same
       keys in bulks under the cap, retrying any that fail. Rerunning either converges.
-    - **Reads (Gateway, B-51):** host or project → `deployment_id` → `deployment/{id}` in Quicksilver. The Gateway reads
+    - **Reads (Gateway, B-51):** host or project → `deployment_id` → `deployment/{id}` in Quicksilver (a Host
+      `{worker_id}.{deployments_domain}` names its Worker, any other the `host/{hostname}` record; decided 2026-12-13,
+      #98). The Gateway reads
       `path/{id}/{path}` at the recorded minimum revision and serves a hit from its sha256's holders; a miss, or a route that
       runs the Worker first, goes to compute with the bundle's sha256 (decision 17). Both are point reads of immutable data,
       so a warm Gateway does neither.
     - **No derived state.** Holders keep path rows and ref keys as ordinary L2 range data, rebuilt by range bootstrap (B-21).
       Ref keys arriving trigger prewarming (B-34); the last ref key of an artifact leaving makes it a GC candidate (B-44).
     - **Storage tiers.** L2 owners keep path rows and ref keys on disk and never evict them; they hold artifact bytes until idle
-      (B-44). L1 is an unreplicated memory cache of rows and of bytes by sha256 (B-46). S3 holds the bytes authoritatively; the
+      (B-44). L1 is an optional, unreplicated memory cache of bytes by sha256 that a CDN node's retrieval reads first (B-46);
+      Gateways cache path rows (B-51). S3 holds the bytes authoritatively; the
       replication log and B-11 state hold the rows.
     - **Tenant isolation.** A publish never skips an upload because another tenant already stored the same sha256 (that would
       reveal the file exists). Uploads are idempotent by sha256; L2 deduplicates across tenants.

@@ -7,6 +7,7 @@
 //! |---|---|
 //! | `deployment/{deployment_id}` | [`Deployment`] |
 //! | `worker/{worker_id}/active` | the active `deployment_id` |
+//! | `host/{hostname}` | the `worker_id` a custom hostname serves (#98 / B-51) |
 //!
 //! A record is [`State::Pending`] while its files may be publishing, [`State::Live`] once they all are, and
 //! [`State::Deleted`] before any of them is released. [`Deployer::deploy`] writes it pending, publishes to the CDN
@@ -80,7 +81,7 @@ pub struct Deployment {
     /// The asset path served when `missing` is [`Missing::Fallback`].
     #[prost(string, tag = "6")]
     pub fallback: String,
-    /// Runtime settings, bindings and env and secret references, opaque until S-10 (#118) defines them.
+    /// An encoded [`Settings`] (#118 / S-10); empty is no bindings and no vars.
     #[prost(bytes = "vec", tag = "7")]
     pub settings: Vec<u8>,
     /// Set by [`Deployer`].
@@ -90,9 +91,79 @@ pub struct Deployment {
     /// refused. Filled in by [`Deployer::deploy`].
     #[prost(bytes = "vec", tag = "9")]
     pub assets: Vec<u8>,
+    /// The tenant the Worker runs for (#119 / S-11), needed for a D1 binding: its queries reach only this tenant's
+    /// databases. The publisher sets it from the caller it authenticated, never from the caller's settings.
+    #[prost(string, tag = "10")]
+    pub owner: String,
+}
+
+/// A Worker's runtime settings (#118 / S-10): what its `env` holds. Bindings are checked by the host, outside the
+/// sandbox (decision 15).
+#[derive(Clone, PartialEq, Message)]
+pub struct Settings {
+    #[prost(message, repeated, tag = "1")]
+    pub bindings: Vec<Binding>,
+    /// Plain-text `env` vars.
+    #[prost(btree_map = "string, string", tag = "2")]
+    pub vars: std::collections::BTreeMap<String, String>,
+    /// workerd's compatibility date, `YYYY-MM-DD`; empty takes the sandbox's default.
+    #[prost(string, tag = "3")]
+    pub compatibility_date: String,
+}
+
+/// An `env` binding: a Durable Object namespace or a D1 database; KV and `ASSETS` add their own fields.
+#[derive(Clone, PartialEq, Message)]
+pub struct Binding {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// The actor namespace (`actor_ns/{id}`) of a Durable Object binding.
+    #[prost(string, tag = "2")]
+    pub durable_object: String,
+    /// The region the binding's `idFromName` and `newUniqueId` IDs are in.
+    #[prost(string, tag = "3")]
+    pub region: String,
+    /// The bare database ID of a D1 binding (#119 / S-11), whose record is at `d1/{id}` in Quicksilver.
+    #[prost(string, tag = "4")]
+    pub d1: String,
 }
 
 impl Deployment {
+    /// The decoded [`Settings`]: a compatibility date that is empty or `YYYY-MM-DD`, binding names used once, and
+    /// every binding naming at most one target, with an owner for a D1 one.
+    pub fn settings(&self) -> Result<Settings, Status> {
+        let settings = Settings::decode(self.settings.as_slice())
+            .map_err(|e| Status::data_loss(e.to_string()))?;
+        // The sandbox writes the date into its own config.
+        if !settings.compatibility_date.is_empty() && !is_date(&settings.compatibility_date) {
+            return Err(Status::data_loss(
+                "the compatibility date is not YYYY-MM-DD",
+            ));
+        }
+        let mut names = std::collections::BTreeSet::new();
+        if let Some(b) = settings.bindings.iter().find(|b| !names.insert(&b.name)) {
+            return Err(Status::data_loss(format!(
+                "binding {} is named twice",
+                b.name
+            )));
+        }
+        if self.owner.is_empty() && settings.bindings.iter().any(|b| !b.d1.is_empty()) {
+            return Err(Status::data_loss(
+                "a D1 binding needs the deployment's owner",
+            ));
+        }
+        match settings
+            .bindings
+            .iter()
+            .find(|b| !b.durable_object.is_empty() && !b.d1.is_empty())
+        {
+            Some(b) => Err(Status::data_loss(format!(
+                "binding {} names both a Durable Object namespace and a D1 database",
+                b.name
+            ))),
+            None => Ok(settings),
+        }
+    }
+
     pub fn bundle(&self) -> Option<Hash> {
         Some(Hash(self.bundle.as_slice().try_into().ok()?))
     }
@@ -111,9 +182,23 @@ impl Deployment {
     }
 }
 
+/// Whether `date` is `YYYY-MM-DD`: ten ASCII digits and dashes, and nothing else.
+pub fn is_date(date: &str) -> bool {
+    date.len() == 10
+        && date.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        })
+}
+
 /// `deployment/{deployment_id}`.
 pub fn deployment_key(deployment_id: &str) -> Result<Vec<u8>, Error> {
     id("deployment", deployment_id)?;
+    if cdn::is_compiled_id(deployment_id) {
+        return Err(Error::Invalid(format!(
+            "deployment ID {deployment_id} is reserved for compiled Worker output"
+        )));
+    }
     Ok(format!("deployment/{deployment_id}").into_bytes())
 }
 
@@ -121,6 +206,21 @@ pub fn deployment_key(deployment_id: &str) -> Result<Vec<u8>, Error> {
 pub fn active_key(worker_id: &str) -> Result<Vec<u8>, Error> {
     id("worker", worker_id)?;
     Ok(format!("worker/{worker_id}/active").into_bytes())
+}
+
+/// `host/{hostname}`. A hostname is canonical, as the Gateway looks it up: lowercase, without a port or a trailing dot.
+pub fn host_key(hostname: &str) -> Result<Vec<u8>, Error> {
+    id("host", hostname)?;
+    if hostname
+        .bytes()
+        .any(|b| b.is_ascii_uppercase() || b == b':')
+        || hostname.ends_with('.')
+    {
+        return Err(Error::Invalid(
+            "hostname is not lowercase, or has a port or a trailing dot".into(),
+        ));
+    }
+    Ok(format!("host/{hostname}").into_bytes())
 }
 
 fn id(kind: &str, id: &str) -> Result<(), Error> {
@@ -149,8 +249,27 @@ pub async fn active(
     worker_id: &str,
     min_revision: u64,
 ) -> Result<Option<String>, Status> {
+    Ok(active_at(client, worker_id, min_revision)
+        .await?
+        .map(|(id, _)| id))
+}
+
+/// [`active`] with the revision it was read at: the deployment record read at that revision or later is the one the
+/// pointer was activated with, not an older `Pending` version.
+pub async fn active_at(
+    client: &Client,
+    worker_id: &str,
+    min_revision: u64,
+) -> Result<Option<(String, u64)>, Status> {
     let key = active_key(worker_id).map_err(|e| Status::invalid_argument(e.to_string()))?;
-    utf8(read(client, &key, min_revision).await?.value)
+    let found = read(client, &key, min_revision).await?;
+    Ok(utf8(found.value)?.map(|id| (id, found.revision)))
+}
+
+/// The `worker_id` that `hostname` serves, or `None` when no Worker claimed it.
+pub async fn host(client: &Client, hostname: &str) -> Result<Option<String>, Status> {
+    let key = host_key(hostname).map_err(|e| Status::invalid_argument(e.to_string()))?;
+    utf8(read(client, &key, 0).await?.value)
 }
 
 async fn read(client: &Client, key: &[u8], min_revision: u64) -> Result<Found, Status> {
@@ -193,6 +312,27 @@ pub struct Wait {
     pub timeout: Duration,
 }
 
+/// The largest Worker bundle, uncompressed: Cloudflare's Worker size limit. Compute holds a bundle whole to load it.
+pub const MAX_BUNDLE: usize = 64 << 20;
+
+/// The Worker bundle among `files`, the one without a path: at most one, of at most [`MAX_BUNDLE`] bytes.
+pub fn bundle_of(files: &[File]) -> Result<Option<&[u8]>, Error> {
+    let mut bundles = files.iter().filter(|f| f.path.is_none());
+    let bundle = bundles.next();
+    if bundles.next().is_some() {
+        return Err(Error::Invalid(
+            "a deployment has at most one Worker bundle".into(),
+        ));
+    }
+    match bundle {
+        Some(f) if f.bytes.len() > MAX_BUNDLE => Err(Error::Invalid(format!(
+            "the Worker bundle is {} bytes, over the {MAX_BUNDLE}-byte limit",
+            f.bytes.len()
+        ))),
+        bundle => Ok(bundle.map(|f| &f.bytes[..])),
+    }
+}
+
 /// One deploy.
 pub struct Deploy<'a> {
     /// A new UUID per deployment; a rerun passes the same one.
@@ -211,6 +351,9 @@ const PLANS: u32 = 16;
 
 /// Publishes, activates, rolls back and deletes deployments. Any of these may run concurrently, from any number of
 /// callers, also on the same deployment.
+///
+/// A D1 binding reaches only databases of [`Deployment::owner`], checked by the database on every query. A Durable Object
+/// namespace has no owner to check: a caller that takes [`Settings`] from a tenant must check those bindings itself.
 pub struct Deployer {
     pub client: Client,
     /// Its bulks also commit the Quicksilver transactions.
@@ -230,15 +373,10 @@ impl Deployer {
             wait,
             activate,
         } = deploy;
-        let mut bundles = files.iter().filter(|f| f.path.is_none());
-        record.bundle = bundles
-            .next()
-            .map_or_else(Vec::new, |f| Hash::of(&f.bytes).0.to_vec());
-        if bundles.next().is_some() {
-            return Err(Error::Invalid(
-                "a deployment has at most one Worker bundle".into(),
-            ));
-        }
+        record
+            .settings()
+            .map_err(|e| Error::Invalid(format!("settings: {}", e.message())))?;
+        record.bundle = bundle_of(files)?.map_or_else(Vec::new, |b| Hash::of(b).0.to_vec());
         let mut assets: Vec<_> = files
             .iter()
             .filter_map(|f| Some((f.path.as_deref()?, &f.content_type, Hash::of(&f.bytes))))
@@ -368,9 +506,14 @@ impl Deployer {
                 Some(record) if record.worker_id != worker_id => Err(Error::Invalid(format!(
                     "deployment {deployment_id} belongs to another Worker"
                 ))),
-                Some(record) if record.is(State::Live) => {
-                    Ok(vec![(active_key.clone(), Some(deployment_id.into()))])
-                }
+                // A record from before its settings were checked could not start.
+                Some(record) if record.is(State::Live) => match record.settings() {
+                    Ok(_) => Ok(vec![(active_key.clone(), Some(deployment_id.into()))]),
+                    Err(e) => Err(Error::Invalid(format!(
+                        "deployment {deployment_id}: settings: {}",
+                        e.message()
+                    ))),
+                },
                 _ => Err(Error::Invalid(format!(
                     "no live deployment {deployment_id}"
                 ))),
@@ -419,6 +562,38 @@ impl Deployer {
         self.publisher
             .release(ASSETS, deployment_id, &paths, &artifacts)
             .await
+    }
+
+    /// Makes `hostname` serve `worker_id`, refused while it serves another Worker. Returns the revision from which the
+    /// record is readable.
+    pub async fn route(&self, hostname: &str, worker_id: &str) -> Result<u64, Error> {
+        let key = host_key(hostname)?;
+        active_key(worker_id)?;
+        self.transact(std::slice::from_ref(&key), |found| {
+            match found[0].as_deref() {
+                Some(other) if other != worker_id.as_bytes() => Err(Error::Invalid(format!(
+                    "host {hostname} serves another Worker"
+                ))),
+                Some(_) => Ok(Vec::new()),
+                None => Ok(vec![(key.clone(), Some(worker_id.into()))]),
+            }
+        })
+        .await
+    }
+
+    /// Stops `hostname` serving `worker_id`; a no-op when it serves none, refused when it serves another Worker.
+    pub async fn unroute(&self, hostname: &str, worker_id: &str) -> Result<u64, Error> {
+        let key = host_key(hostname)?;
+        self.transact(std::slice::from_ref(&key), |found| {
+            match found[0].as_deref() {
+                Some(other) if other != worker_id.as_bytes() => Err(Error::Invalid(format!(
+                    "host {hostname} serves another Worker"
+                ))),
+                Some(_) => Ok(vec![(key.clone(), None)]),
+                None => Ok(Vec::new()),
+            }
+        })
+        .await
     }
 
     /// Reads `keys` at one revision of the namespace and has `plan` decide from their values: changes to them, or an

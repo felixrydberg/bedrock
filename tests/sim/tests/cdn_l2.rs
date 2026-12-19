@@ -118,6 +118,9 @@ fn holder(me: &str, owners: &[(&str, String)], origin: Arc<Counted>) -> Holder {
         transfer.clone(),
         Default::default(),
         Default::default(),
+        Default::default(),
+        Duration::from_secs(3600),
+        0,
         Box::new(|| ()),
     );
     let config = reconciliation::Config {
@@ -182,7 +185,11 @@ async fn pair(together: bool, owners: &[(&str, String)], origin: Arc<Counted>) {
 
     let first_member = &members[owners[0].0];
     assert_eq!(
-        second.transfer.held(first_member, &sha256).await.unwrap(),
+        second
+            .transfer
+            .held(first_member, &sha256, false)
+            .await
+            .unwrap(),
         None,
         "cold"
     );
@@ -207,7 +214,11 @@ async fn pair(together: bool, owners: &[(&str, String)], origin: Arc<Counted>) {
 
     sleep(RECHECK).await;
     assert_eq!(lookup(), ["a", "b"]);
-    let held = second.transfer.held(first_member, &sha256).await.unwrap();
+    let held = second
+        .transfer
+        .held(first_member, &sha256, false)
+        .await
+        .unwrap();
     assert_eq!(held, Some(artifact()));
     assert_eq!(origin.gets.load(Ordering::SeqCst), 1);
 }
@@ -341,6 +352,12 @@ impl bedrock_cdn::artifact_transfer::pb::artifact_transfer_server::ArtifactTrans
     ) -> Result<tonic::Response<bedrock_cdn::artifact_transfer::pb::Hashes>, tonic::Status> {
         Err(tonic::Status::unimplemented("held"))
     }
+    async fn used(
+        &self,
+        _: tonic::Request<bedrock_cdn::artifact_transfer::pb::Hashes>,
+    ) -> Result<tonic::Response<bedrock_cdn::artifact_transfer::pb::Ages>, tonic::Status> {
+        Err(tonic::Status::unimplemented("used"))
+    }
 
     async fn manifest(
         &self,
@@ -397,16 +414,18 @@ async fn the_second_holder_falls_back_to_s3_when_the_first_fails() {
         .unwrap();
 }
 
-/// A non-holder's retrieval (#83 / B-35) over `owners`, reading S3 from `origin`.
+/// A non-holder's retrieval (#83 / B-35) over `owners`, reading S3 from `origin`, with a 2 MiB L1 (#94 / B-46), and its
+/// L2 cache.
 #[cfg(madsim)]
 fn reader(
     owners: &[(&str, String)],
     origin: Arc<Counted>,
-) -> bedrock_cdn::artifact_transfer::Retrieval {
+) -> (bedrock_cdn::artifact_transfer::Retrieval, Arc<Memory>) {
     let admin = Admin::new();
+    let cache = Arc::new(Memory::default());
     let artifacts = Arc::new(Artifacts::new(
         origin,
-        Arc::new(Memory::default()),
+        cache.clone(),
         StorageHealth::new(&admin),
     ));
     let protection = protection::Metrics::new(&admin);
@@ -417,15 +436,17 @@ fn reader(
         &Default::default(),
     ));
     let (members, directory) = view(owners);
-    bedrock_cdn::artifact_transfer::Retrieval::new(
+    let retrieval = bedrock_cdn::artifact_transfer::Retrieval::new(
         transfer,
+        Some(Arc::new(bedrock_cdn::artifact_storage::L1::new(2 << 20))),
         Box::new(move || Ok((members.clone(), directory.clone()))),
         "reader".into(),
         String::new(),
         "cell-a".into(),
         &bedrock_lib::health::fallback::Metrics::new(&admin),
         &protection,
-    )
+    );
+    (retrieval, cache)
 }
 
 /// #83 acceptance: a reader is served from an L2 holder's copy without reading S3, and from S3 when one holder hangs
@@ -468,6 +489,7 @@ async fn retrieval_reads_l2_and_falls_back_to_s3_when_both_holders_fail() {
             sleep(Duration::from_millis(10)).await;
             let origin = Arc::new(Counted::default());
             let got = reader(&owners, origin.clone())
+                .0
                 .get_artifact("cell-a", &sha256)
                 .await;
             assert_eq!(got.unwrap(), Some(artifact()));
@@ -477,14 +499,23 @@ async fn retrieval_reads_l2_and_falls_back_to_s3_when_both_holders_fail() {
             let owners = [("a", hung.to_string()), ("b", "10.0.0.3:7000".to_owned())];
             let origin = Arc::new(Counted::default());
             let started = bedrock_lib::monotonic_now();
-            let got = reader(&owners, origin.clone())
-                .get_artifact("cell-a", &sha256)
-                .await;
+            let (retrieval, cache) = reader(&owners, origin.clone());
+            let got = retrieval.get_artifact("cell-a", &sha256).await;
             let took = bedrock_lib::monotonic_now() - started;
             assert_eq!(got.unwrap(), Some(artifact()));
             assert_eq!(origin.gets.load(Ordering::SeqCst), 1);
             // The hung holder is asked by the L2 tier and again as a peer, each bounded by `TIMEOUT`.
             assert!(took < TIMEOUT * 2 + Duration::from_secs(1), "{took:?}");
+            // #94: with its L2 copy gone, the repeat read is answered by the reader's L1 at once, asking neither holder
+            // nor S3.
+            bedrock_cdn::artifact_storage::CacheStorage::delete(&*cache, &sha256)
+                .await
+                .unwrap();
+            let started = bedrock_lib::monotonic_now();
+            let got = retrieval.get_artifact("cell-a", &sha256).await;
+            assert_eq!(got.unwrap(), Some(artifact()));
+            assert_eq!(origin.gets.load(Ordering::SeqCst), 1);
+            assert!(bedrock_lib::monotonic_now() - started < Duration::from_millis(100));
         })
         .await
         .unwrap();
