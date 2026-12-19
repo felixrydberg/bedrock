@@ -262,7 +262,7 @@ fn context(instance: &str, detail: impl Into<String>) -> ErrorContext {
     }
 }
 
-pub(crate) fn validate_scope(dataset: &str, namespace: &str) -> StorageResult<()> {
+pub fn validate_scope(dataset: &str, namespace: &str) -> StorageResult<()> {
     if !valid_identity(dataset) || !valid_identity(namespace) {
         return Err(StorageError::Unsupported(context(
             "namespace",

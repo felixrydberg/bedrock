@@ -18,7 +18,8 @@
 //! present one but still authenticate with the token.
 //! Writes are rate-limited per `{dataset}/{namespace}` under the `api` entries of `rate_limits` (#102 / B-56), a bulk
 //! counting as one request: over its limit a write answers 429 with `Retry-After`, while a writer too busy to take it
-//! answers 429 without one. Every node charges the writes it receives, a follower too, before answering 503.
+//! answers 429 without one. Only the serving leader charges a write, and only to a valid scope: a follower answers 503
+//! and a bad name 400 without spending a token.
 //!
 //! The group's voters change only by operator command (#108 / B-67), on `write_listen` under `control_token`:
 //! `GET /control/raft` lists the members; `POST /control/raft/members` with a JSON body `{"address", "write"}` adds a
@@ -38,6 +39,7 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::routing::{delete, get, post, put};
 use bedrock_lib::node::{self, ApiConfig, ConfigError};
 use bedrock_lib::ratelimit::{self, Limiter};
+use bedrock_lib::replication::materialized::validate_scope;
 use bedrock_lib::replication::writer::{
     CommitError, Group, MAX_BULK_BYTES, MemberCommand, MemberError, Persistence,
     PersistenceMetrics, Write, Writer,
@@ -258,7 +260,11 @@ async fn commit(
             "customer KV writes go through the KV actor API".into(),
         );
     }
-    if let Err(limited) = api.limits.check(&format!("{dataset}/{namespace}")) {
+    // A leadership change between the two may charge or spare one write; it still gets the writer's answer.
+    if validate_scope(&dataset, &namespace).is_ok()
+        && api.writer.serving()
+        && let Err(limited) = api.limits.check(&format!("{dataset}/{namespace}"))
+    {
         return limited.http();
     }
     let writer = &api.writer;

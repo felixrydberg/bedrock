@@ -9,9 +9,11 @@
 //! - **Accounting is local to the process.** Nothing is coordinated, so the effective limit is about the per-node limit
 //!   times the number of nodes enforcing it, and there is no protocol to specify.
 //! - **A full table.** The scope table forgets only buckets that would be full again. When it is full of buckets still
-//!   in use, a new scope's request is charged to one shared overflow bucket under its own rule and counted in
+//!   in use, a new `*` scope's request is charged to one shared overflow bucket and counted in
 //!   `rate_limit_failures{service}`: no live bucket is evicted, and filling the table never lifts the limit for new
-//!   callers, which matters where strangers choose the key (a source address).
+//!   callers, which matters where strangers choose the key (a source address). A scope that later gets a bucket of its
+//!   own starts from the overflow bucket's state rather than a full one. A key with a policy of its own always gets
+//!   its own bucket.
 //! - **Errors** are HTTP 429 with `Retry-After` ([`Limited::http`]) or gRPC `RESOURCE_EXHAUSTED` with `retry-after-ms`
 //!   ([`Limited::status`]). Overload (a busy writer, a listener at its limit) shares those codes but never carries a
 //!   retry-after.
@@ -34,7 +36,7 @@ use tokio::time::Instant;
 use crate::admin::Admin;
 use crate::monotonic_now;
 
-/// Scopes one limiter tracks at most.
+/// `*` scopes one limiter tracks at most; keys with a policy of their own, bounded by the config, come on top.
 pub const MAX_SCOPES: usize = 100_000;
 /// How often a full scope table is swept for idle buckets at most.
 const SWEEP: Duration = Duration::from_secs(1);
@@ -144,7 +146,7 @@ pub struct Limited {
 impl Limited {
     /// 429 with `Retry-After` in whole seconds, rounded up.
     pub fn http(&self) -> (StatusCode, HeaderMap, String) {
-        let seconds = self.retry_after.as_millis().div_ceil(1000).max(1);
+        let seconds = self.retry_after.as_nanos().div_ceil(1_000_000_000).max(1);
         let mut headers = HeaderMap::new();
         headers.insert(header::RETRY_AFTER, HeaderValue::from(seconds as u64));
         (
@@ -274,24 +276,35 @@ impl Limiter {
     /// Admits one request in scope `key`, or says how long to wait. Scope by something a caller cannot choose freely:
     /// an authenticated identity, or a source address.
     pub fn check(&self, key: &str) -> Result<(), Limited> {
-        let Some(rule) = self.exact.get(key).or(self.any.as_ref()).copied() else {
+        let exact = self.exact.get(key).copied();
+        let Some(rule) = exact.or(self.any) else {
             return Ok(());
         };
         let now = monotonic_now();
         let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
         let table = &mut *table;
-        let full = !table.scopes.contains_key(key) && table.scopes.len() >= self.max_scopes && {
-            if table.no_sweep_before.is_none_or(|at| now >= at) {
-                table
-                    .scopes
-                    .retain(|_, s| !s.bucket.idle(now, s.rule.burst, s.rule.refill));
-                table.no_sweep_before = Some(now + SWEEP);
-            }
-            table.scopes.len() >= self.max_scopes
-        };
+        // Only `*` scopes overflow, so the overflow bucket has one rule; exact keys are few, set by the config.
+        let full = exact.is_none()
+            && !table.scopes.contains_key(key)
+            && table.scopes.len() >= self.max_scopes
+            && {
+                if table.no_sweep_before.is_none_or(|at| now >= at) {
+                    table
+                        .scopes
+                        .retain(|_, s| !s.bucket.idle(now, s.rule.burst, s.rule.refill));
+                    table.no_sweep_before = Some(now + SWEEP);
+                }
+                table.scopes.len() >= self.max_scopes
+            };
+        // A `*` scope leaving the overflow keeps what it owes there.
+        let start = table
+            .overflow
+            .as_ref()
+            .filter(|_| exact.is_none())
+            .map_or(Bucket::full(rule.burst, now), |o| o.bucket);
         let new = || Scope {
             rule,
-            bucket: Bucket::full(rule.burst, now),
+            bucket: start,
             logged: None,
         };
         let scope = if full {

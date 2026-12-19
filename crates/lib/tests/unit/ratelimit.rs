@@ -120,6 +120,45 @@ async fn a_full_scope_table_charges_new_scopes_to_one_overflow_bucket() {
     assert_eq!(scopes(&limiter), ["b"]);
 }
 
+/// A key with a policy of its own gets its own bucket even when the table is full.
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn exact_keys_skip_the_overflow() {
+    let limiter = Limiter::with_capacity(
+        &Metrics::new(&Admin::new()),
+        "api",
+        &[policy("api", ANY, 1, 1), policy("api", "own", 1, 3)],
+        1,
+    );
+    assert!(limiter.check("a").is_ok());
+    assert!(limiter.check("b").is_ok());
+    assert!(limiter.check("b").is_err(), "b drained the overflow");
+    for _ in 0..3 {
+        assert!(limiter.check("own").is_ok(), "own has its full burst");
+    }
+    assert_eq!(scopes(&limiter), ["a", "own"]);
+}
+
+/// A scope promoted out of a drained overflow bucket starts drained.
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn a_scope_promoted_from_the_overflow_keeps_its_debt() {
+    let limiter = Limiter::with_capacity(
+        &Metrics::new(&Admin::new()),
+        "api",
+        &[policy("api", ANY, 1, 2), policy("api", "fast", 10, 1)],
+        1,
+    );
+    assert!(limiter.check("fast").is_ok());
+    assert!(limiter.check("c").is_ok());
+    assert!(limiter.check("c").is_ok());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // `fast` is idle and swept, so `d` gets a bucket: the overflow's one earned token, not a full two.
+    assert!(limiter.check("d").is_ok());
+    assert!(limiter.check("d").is_err());
+    assert_eq!(scopes(&limiter), ["d"]);
+}
+
 /// A partly refilled bucket is still in use: it is forgotten only once `burst` refills have passed.
 #[cfg_attr(not(madsim), tokio::test(start_paused = true))]
 #[cfg_attr(madsim, tokio::test)]
@@ -188,6 +227,11 @@ fn limited_requests_carry_a_retry_after_rounded_up() {
     };
     let (status, headers, _) = limited.http();
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(headers[header::RETRY_AFTER], "2");
+    let (_, headers, _) = Limited {
+        retry_after: Duration::from_micros(1_000_001),
+    }
+    .http();
     assert_eq!(headers[header::RETRY_AFTER], "2");
     let status = Limited {
         retry_after: Duration::from_micros(1),

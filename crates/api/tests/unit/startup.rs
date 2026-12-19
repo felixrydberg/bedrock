@@ -96,3 +96,46 @@ async fn writes_meet_the_rate_limit_contract_per_namespace() {
     })
     .await;
 }
+
+/// #102 / B-56: only the serving leader charges a write, and only to a valid scope.
+#[tokio::test]
+async fn bad_scopes_and_a_writer_not_serving_spend_no_tokens() {
+    let writer = memory_writer().await;
+    let api = api(
+        writer.clone(),
+        &[ratelimit::Policy {
+            service: SERVICE.into(),
+            key: ratelimit::ANY.into(),
+            rate: 1,
+            burst: 1,
+        }],
+    );
+    let put = |dataset: &'static str, namespace: &'static str| {
+        let api = api.clone();
+        async move {
+            write(
+                State(api),
+                Path((dataset.into(), namespace.into(), "key".into())),
+                Method::PUT,
+                HeaderMap::new(),
+                Bytes::from_static(b"value"),
+            )
+            .await
+            .0
+        }
+    };
+    for _ in 0..2 {
+        assert_eq!(put("cdn", "bogus").await, StatusCode::BAD_REQUEST);
+    }
+    writer.close().await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            put("cdn", "deployments").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    assert!(
+        api.limits.check("cdn/deployments").is_ok(),
+        "no token was spent"
+    );
+}
