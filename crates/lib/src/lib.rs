@@ -14,6 +14,7 @@ pub mod kv;
 pub mod membership;
 pub mod node;
 pub mod placement;
+pub mod ratelimit;
 pub mod reads;
 pub mod reconciliation;
 pub mod relays;

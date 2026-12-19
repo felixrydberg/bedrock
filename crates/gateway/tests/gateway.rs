@@ -64,6 +64,13 @@ async fn the_internal_listener_refuses_reads_over_its_limit() {
     let gateway = gateway(&admin, 0);
     let refused = gateway.get(get("quicksilver", "c1")).await.unwrap_err();
     assert_eq!(refused.code(), Code::ResourceExhausted);
+    // Overload, not a rate limit: no retry-after (#102 / B-56).
+    assert!(
+        refused
+            .metadata()
+            .get(bedrock_lib::ratelimit::RETRY_AFTER_MS)
+            .is_none()
+    );
 }
 
 /// #90 / B-42: a malformed key is refused without a lookup, and a well-formed one fails closed without a proven copy.

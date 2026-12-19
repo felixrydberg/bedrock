@@ -255,6 +255,13 @@ pub(crate) fn encoded_change_len(key: &[u8], value: Option<&[u8]>) -> usize {
     field(change)
 }
 
+impl Write {
+    /// What [`super::Writer::commit`] refuses before taking the write.
+    pub fn validate(&self) -> Result<(), CommitError> {
+        validate(self)
+    }
+}
+
 pub(super) fn validate(write: &Write) -> Result<(), CommitError> {
     validate_scope(&write.dataset, &write.namespace)
         .map_err(|error| CommitError::Invalid(error.to_string()))?;

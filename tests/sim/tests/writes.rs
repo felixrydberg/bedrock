@@ -407,6 +407,7 @@ async fn http_writes_commit_once_and_reach_subscribers_in_order() {
             writer.clone(),
             WRITE_TOKEN.into(),
             bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
+            unlimited(),
         )
         .unwrap(),
         None,
@@ -474,6 +475,7 @@ async fn simulated() {
                     writer.clone(),
                     WRITE_TOKEN.into(),
                     bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
+                    unlimited(),
                 )
                 .unwrap(),
                 None,
@@ -501,4 +503,10 @@ async fn simulated() {
         })
         .await
         .unwrap();
+}
+
+/// A write API without rate limits.
+fn unlimited() -> Arc<bedrock_lib::ratelimit::Limiter> {
+    let metrics = bedrock_lib::ratelimit::Metrics::new(&Admin::new());
+    Arc::new(bedrock_lib::ratelimit::Limiter::new(&metrics, "api", &[]))
 }
