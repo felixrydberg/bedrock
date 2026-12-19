@@ -522,6 +522,26 @@ async fn limit_source(
 }
 
 /// The scope of a public caller: its IPv4 address, or its IPv6 /64, which one subscriber usually holds whole.
+/// Rejects a `gateway-public` key that [`source`] never produces, such as a compressed IPv6 prefix, which would
+/// otherwise fall through to `*`.
+pub fn validate_sources(policies: &[bedrock_lib::ratelimit::Policy]) -> Result<(), String> {
+    for p in policies
+        .iter()
+        .filter(|p| p.key != bedrock_lib::ratelimit::ANY)
+    {
+        let ip = p.key.parse::<IpAddr>().ok();
+        let ip = ip.or_else(|| p.key.strip_suffix("/64")?.parse().ok());
+        if ip.map(source).as_ref() != Some(&p.key) {
+            return Err(format!(
+                "rate_limits: {PUBLIC_SERVICE}/{:?} must be an IPv4 address or an IPv6 /64 written as {:?}",
+                p.key,
+                ip.map_or("a:b:c:d::/64".into(), source)
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn source(ip: IpAddr) -> String {
     match ip.to_canonical() {
         IpAddr::V4(v4) => v4.to_string(),
@@ -646,6 +666,7 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         .map_err(|e| ConfigError(e.to_string()))?;
     // TODO(#102 / B-56): accept `SERVICE` and build the tenant limiter once B-51 calls `Gateway::admit`.
     bedrock_lib::ratelimit::validate(&config.rate_limits, &[PUBLIC_SERVICE])
+        .and_then(|()| validate_sources(&config.rate_limits))
         .map_err(ConfigError)?;
     tracing::info!(node_id = %config.node.node_id, relays = ?config.relays, "starting bedrock-gateway");
     let admin = node::start_admin(&config.node).await?;

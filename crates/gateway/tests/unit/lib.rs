@@ -115,6 +115,31 @@ fn public_callers_are_scoped_by_ipv4_address_or_ipv6_64() {
     assert_ne!(source("2001:db8:0:2::1"), source("2001:db8:0:1::1"));
 }
 
+/// An exact public key must be spelled as `source` spells it, or it would never match.
+#[test]
+fn public_keys_must_match_how_sources_are_written() {
+    let check = |key: &str| {
+        validate_sources(&[bedrock_lib::ratelimit::Policy {
+            service: PUBLIC_SERVICE.into(),
+            key: key.into(),
+            rate: 1,
+            burst: 1,
+        }])
+    };
+    for key in ["*", "192.0.2.7", "2001:db8:0:1::/64", "2001:db8:0:0::/64"] {
+        assert_eq!(check(key), Ok(()), "{key}");
+    }
+    for key in [
+        "2001:db8::/64",
+        "2001:db8:0:1::1",
+        "::ffff:192.0.2.7",
+        "host",
+        "192.0.2.7/64",
+    ] {
+        assert!(check(key).is_err(), "{key}");
+    }
+}
+
 /// #102 / B-56: every public request is limited by its source before routing, keyed or not.
 #[cfg_attr(not(madsim), tokio::test(start_paused = true))]
 #[cfg_attr(madsim, tokio::test)]

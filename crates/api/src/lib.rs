@@ -260,13 +260,6 @@ async fn commit(
             "customer KV writes go through the KV actor API".into(),
         );
     }
-    // A leadership change between the two may charge or spare one write; it still gets the writer's answer.
-    if validate_scope(&dataset, &namespace).is_ok()
-        && api.writer.serving()
-        && let Err(limited) = api.limits.check(&format!("{dataset}/{namespace}"))
-    {
-        return limited.http();
-    }
     let writer = &api.writer;
     let idempotency_key = match headers.get("idempotency-key").map(|k| k.to_str()) {
         None => None,
@@ -281,6 +274,14 @@ async fn commit(
         Some(Some(revision)) => Some(revision),
         Some(None) => return answer(StatusCode::BAD_REQUEST, "invalid If-Match".into()),
     };
+    // Charged last, so a rejected write leaves no bucket. A leadership change between the check and the commit may
+    // charge or spare one write; it still gets the writer's answer.
+    if validate_scope(&dataset, &namespace).is_ok()
+        && writer.serving()
+        && let Err(limited) = api.limits.check(&format!("{dataset}/{namespace}"))
+    {
+        return limited.http();
+    }
     let write = Write {
         dataset,
         namespace,

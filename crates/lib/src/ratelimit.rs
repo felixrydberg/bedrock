@@ -230,7 +230,10 @@ pub struct Limiter {
 
 #[derive(Default)]
 struct Table {
+    /// `*` scopes, at most `max_scopes` of them.
     scopes: BTreeMap<String, Scope>,
+    /// Keys with a policy of their own, bounded by the config; never swept.
+    exact: BTreeMap<String, Scope>,
     /// Shared by every new scope while the table is full; never forgotten.
     overflow: Option<Scope>,
     /// After a sweep of a full table the next waits until then, so a flood of new keys costs one sweep a [`SWEEP`]
@@ -283,7 +286,6 @@ impl Limiter {
         let now = monotonic_now();
         let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
         let table = &mut *table;
-        // Only `*` scopes overflow, so the overflow bucket has one rule; exact keys are few, set by the config.
         let full = exact.is_none()
             && !table.scopes.contains_key(key)
             && table.scopes.len() >= self.max_scopes
@@ -307,12 +309,17 @@ impl Limiter {
             bucket: start,
             logged: None,
         };
+        let scopes = if exact.is_some() {
+            &mut table.exact
+        } else {
+            &mut table.scopes
+        };
         let scope = if full {
             table.overflow.get_or_insert_with(new)
-        } else if let Some(scope) = table.scopes.get_mut(key) {
+        } else if let Some(scope) = scopes.get_mut(key) {
             scope
         } else {
-            table.scopes.entry(key.to_owned()).or_insert_with(new)
+            scopes.entry(key.to_owned()).or_insert_with(new)
         };
         let result = scope.bucket.take(now, rule.burst, rule.refill);
         // ponytail: one line per limited scope a minute; a flood over many sources logs that many lines.

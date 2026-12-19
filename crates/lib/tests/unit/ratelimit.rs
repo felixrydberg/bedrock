@@ -57,14 +57,15 @@ async fn an_exact_key_beats_any_and_a_key_without_a_policy_is_unlimited() {
 }
 
 fn scopes(limiter: &Limiter) -> Vec<String> {
-    limiter
-        .table
-        .lock()
-        .unwrap()
+    let table = limiter.table.lock().unwrap();
+    let mut keys: Vec<_> = table
         .scopes
         .keys()
+        .chain(table.exact.keys())
         .cloned()
-        .collect()
+        .collect();
+    keys.sort();
+    keys
 }
 
 fn failures(admin: &Admin) -> String {
@@ -137,6 +138,11 @@ async fn exact_keys_skip_the_overflow() {
         assert!(limiter.check("own").is_ok(), "own has its full burst");
     }
     assert_eq!(scopes(&limiter), ["a", "own"]);
+    // `own` takes no `*` slot: once `a` is idle, the one slot goes to a new `*` scope.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(limiter.check("c").is_ok());
+    assert!(limiter.check("c").is_err(), "c has a bucket of its own");
+    assert_eq!(scopes(&limiter), ["c", "own"]);
 }
 
 /// A scope promoted out of a drained overflow bucket starts drained.
@@ -146,14 +152,16 @@ async fn a_scope_promoted_from_the_overflow_keeps_its_debt() {
     let limiter = Limiter::with_capacity(
         &Metrics::new(&Admin::new()),
         "api",
-        &[policy("api", ANY, 1, 2), policy("api", "fast", 10, 1)],
+        &[policy("api", ANY, 1, 2)],
         1,
     );
-    assert!(limiter.check("fast").is_ok());
+    assert!(limiter.check("a").is_ok());
+    // `a` is not idle until 2 s, so `c` drains the overflow bucket, and no sweep runs again for a second.
+    tokio::time::sleep(Duration::from_millis(1900)).await;
     assert!(limiter.check("c").is_ok());
     assert!(limiter.check("c").is_ok());
     tokio::time::sleep(Duration::from_secs(1)).await;
-    // `fast` is idle and swept, so `d` gets a bucket: the overflow's one earned token, not a full two.
+    // `a` is swept, so `d` gets a bucket: the overflow's one earned token, not a full two.
     assert!(limiter.check("d").is_ok());
     assert!(limiter.check("d").is_err());
     assert_eq!(scopes(&limiter), ["d"]);

@@ -97,7 +97,7 @@ async fn writes_meet_the_rate_limit_contract_per_namespace() {
     .await;
 }
 
-/// #102 / B-56: only the serving leader charges a write, and only to a valid scope.
+/// #102 / B-56: only the serving leader charges a write, and only one that is otherwise admissible.
 #[tokio::test]
 async fn bad_scopes_and_a_writer_not_serving_spend_no_tokens() {
     let writer = memory_writer().await;
@@ -126,6 +126,23 @@ async fn bad_scopes_and_a_writer_not_serving_spend_no_tokens() {
     };
     for _ in 0..2 {
         assert_eq!(put("cdn", "bogus").await, StatusCode::BAD_REQUEST);
+    }
+    let mut bad = HeaderMap::new();
+    bad.insert(header::IF_MATCH, "x".parse().unwrap());
+    for _ in 0..2 {
+        let (status, _, _) = write(
+            State(api.clone()),
+            Path(("cdn".into(), "deployments".into(), "key".into())),
+            Method::PUT,
+            bad.clone(),
+            Bytes::from_static(b"value"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "a bad header is checked first"
+        );
     }
     writer.close().await.unwrap();
     for _ in 0..2 {
