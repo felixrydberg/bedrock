@@ -220,10 +220,6 @@ message InvokeRequest {
 // failures before a host took the event are gRPC errors, which Gateways may retry elsewhere.
 message InvokeReply { Holder holder = 1; bool redirect = 2; bytes payload = 3; int32 code = 4; string message = 5; }
 
-message Header { string name = 1; string value = 2; }
-message HttpRequest { string method = 1; string url = 2; repeated Header headers = 3; bytes body = 4; }
-message HttpResponse { uint32 status = 1; repeated Header headers = 2; bytes body = 3; }
-
 // S-15: the actor persists this reference; live transport and attachments stay at this Gateway.
 message SocketConnection { string id = 1; bedrock.replication.Member gateway = 2; }
 message SocketFrame { bytes data = 1; bool text = 2; }
