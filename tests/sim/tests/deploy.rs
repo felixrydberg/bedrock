@@ -6,6 +6,10 @@
 //! - A delete killed between marking the record deleted and releasing converges on a rerun; deleting the active
 //!   deployment is refused, and so is deploying a deleted one, also when the delete lands during the deploy.
 //! - A rollback to a deployment whose artifacts its holders verified needs no S3: S3 is emptied first.
+//! - A stateless Worker request (#118 / S-10) through the `Workers` service runs the active deployment's bundle, read
+//!   from the CDN, in the sandbox.
+//! - Compiled Worker output (#99 / B-48) one host published to the CDN is loaded by another host without compiling;
+//!   a host on another runtime version compiles.
 //!
 //! Replay one seed with `BEDROCK_DEPLOY_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
@@ -221,6 +225,213 @@ async fn retained(client: &Client, id: &str, files: &[File]) -> Option<Deploymen
     Some(record)
 }
 
+/// Runs Worker `WORKER` through the `Workers` service with the platform's real reads (`ClientServices`); the test
+/// adapter answers with the bundle it was launched with, which must be the active deployment's, from the CDN.
+async fn worker_request(revision: u64, bundle: &Bytes) -> String {
+    use bedrock_compute::sandbox::test::TestSandbox;
+    use bedrock_compute::sandbox::{ClientServices, SandboxExecutor, Workers};
+    use bedrock_lib::volume::{self as pb, workers_server::Workers as _};
+    use futures_util::FutureExt;
+
+    let mut sandbox = TestSandbox::default();
+    let answer = bundle.clone();
+    sandbox.code.insert(
+        bundle.to_vec(),
+        Arc::new(move |_, _, _| {
+            let body = answer.to_vec();
+            async move {
+                Ok(pb::HttpResponse {
+                    status: 200,
+                    body,
+                    ..Default::default()
+                })
+            }
+            .boxed()
+        }),
+    );
+    let sandbox = Arc::new(sandbox);
+    let executor = SandboxExecutor::new(
+        sandbox.clone(),
+        Arc::new(ClientServices {
+            client: Arc::new(client()),
+            publisher: None,
+        }),
+    );
+    let workers = Workers::new(Arc::new(executor), CELL.into());
+    for _ in 0..2 {
+        let reply = workers
+            .invoke(tonic::Request::new(pb::WorkerRequest {
+                worker: WORKER.into(),
+                request: Some(pb::HttpRequest::default()),
+                min_revision: revision,
+                deployment_id: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(reply.code, 0, "{}", reply.message);
+        assert_eq!(reply.response.unwrap().body, bundle.to_vec());
+    }
+    assert_eq!(
+        sandbox.launches.load(Ordering::SeqCst),
+        1,
+        "a warm Worker launched again"
+    );
+    "worker served from the CDN".into()
+}
+
+/// [`ClientServices`] with a real publisher, which tells the test when a background publish of compiled output returned
+/// and at which revision, so no publish outlives its step.
+struct Published {
+    inner: bedrock_compute::sandbox::ClientServices,
+    revision: tokio::sync::mpsc::UnboundedSender<u64>,
+}
+
+#[async_trait::async_trait]
+impl bedrock_compute::sandbox::Services for Published {
+    async fn namespace(
+        &self,
+        id: &str,
+    ) -> Result<bedrock_lib::actors::ActorNamespace, bedrock_compute::runtime::Error> {
+        self.inner.namespace(id).await
+    }
+    async fn deployment(
+        &self,
+        worker: &str,
+        deployment: &str,
+        min_revision: u64,
+    ) -> Result<Deployment, bedrock_compute::runtime::Error> {
+        self.inner
+            .deployment(worker, deployment, min_revision)
+            .await
+    }
+    async fn bundle(&self, hash: &Hash) -> Result<Bytes, bedrock_compute::runtime::Error> {
+        self.inner.bundle(hash).await
+    }
+    async fn call(
+        &self,
+        actor: bedrock_lib::volume::Actor,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, bedrock_compute::runtime::Error> {
+        self.inner.call(actor, payload).await
+    }
+    async fn compiled(&self, key: &Hash) -> Result<Option<Bytes>, bedrock_compute::runtime::Error> {
+        self.inner.compiled(key).await
+    }
+    async fn publish_compiled(
+        &self,
+        key: &Hash,
+        compiled: Bytes,
+    ) -> Result<u64, bedrock_compute::runtime::Error> {
+        let revision = self.inner.publish_compiled(key, compiled).await;
+        let _ = self.revision.send(*revision.as_ref().unwrap_or(&0));
+        revision
+    }
+}
+
+/// #99 / B-48 over the real write API, S3 model and CDN: host A compiles WORKER's bundle once and publishes it; once
+/// both CDN owners hold the entry, a new host B loads it without compiling, and host C on another runtime compiles.
+async fn compiled_cache(revision: u64) -> String {
+    use bedrock_compute::sandbox::test::TestSandbox;
+    use bedrock_compute::sandbox::{ClientServices, SandboxExecutor, Workers};
+    use bedrock_lib::replication::pb::{GetRequest, reads_client::ReadsClient};
+    use bedrock_lib::volume::{self as pb, workers_server::Workers as _};
+    use futures_util::FutureExt;
+
+    let client = client();
+    let bundle = ok(|| deploy::get(&client, "a", revision))
+        .await
+        .unwrap()
+        .bundle()
+        .unwrap();
+    let code = ok(|| cdn::get_artifact(&client, &bundle)).await.unwrap();
+    let (sent, mut published) = tokio::sync::mpsc::unbounded_channel();
+    // One host: a fresh sandbox on `runtime` and a fresh warm set; answers the sandbox.
+    let serve = |runtime: &'static str| {
+        let (code, sent) = (code.clone(), sent.clone());
+        async move {
+            let mut sandbox = TestSandbox {
+                runtime: Some(runtime.into()),
+                ..Default::default()
+            };
+            sandbox.code.insert(
+                code.to_vec(),
+                Arc::new(|_, _, _| async { Ok(pb::HttpResponse::default()) }.boxed()),
+            );
+            let sandbox = Arc::new(sandbox);
+            let services = Published {
+                inner: ClientServices {
+                    client: Arc::new(self::client()),
+                    publisher: Some(Arc::new(Publisher {
+                        origin: Memory::shared(),
+                        bulks: Arc::new(WriteApi {
+                            addresses: vec![format!("{API}:7002")],
+                            token: TOKEN.into(),
+                            tls: None,
+                        }),
+                        bulk_max_bytes: BULK_MAX_BYTES,
+                    })),
+                },
+                revision: sent,
+            };
+            let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(services));
+            let reply = Workers::new(Arc::new(executor), CELL.into())
+                .invoke(tonic::Request::new(pb::WorkerRequest {
+                    worker: WORKER.into(),
+                    request: Some(pb::HttpRequest::default()),
+                    min_revision: revision,
+                    deployment_id: String::new(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(reply.code, 0, "{}", reply.message);
+            sandbox
+        }
+    };
+    let compiles = |sandbox: &TestSandbox| sandbox.compiles.load(Ordering::SeqCst);
+
+    let a = serve("test-1").await;
+    let at = published.recv().await.unwrap();
+    assert!(at > 0, "host A's publish failed");
+    assert_eq!(compiles(&a), 1);
+    // Both owners of the entry's row are at its revision, so B reads it from either.
+    let key = bedrock_compute::sandbox::compiled_key(&bundle, "test-1", "");
+    let row = cdn::path_key(&cdn::compiled_id(&key), "compiled").unwrap();
+    harness::until_some(
+        "both CDN owners hold the compiled entry",
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        || async {
+            let table = client.routes(CDN, None).await.ok()?;
+            for member in table.members.values() {
+                let request = GetRequest {
+                    dataset: CDN.into(),
+                    namespace: ASSETS.into(),
+                    key: row.clone(),
+                    min_revision: at,
+                };
+                let found = client
+                    .call_member(member, |channel| async move {
+                        ReadsClient::new(channel).get(request).await
+                    })
+                    .await
+                    .ok()?;
+                found.value?;
+            }
+            Some(())
+        },
+    )
+    .await;
+    let b = serve("test-1").await;
+    assert_eq!(b.compiled_launches.load(Ordering::SeqCst), 1);
+    let c = serve("test-2").await;
+    assert!(published.recv().await.unwrap() > 0);
+    assert_eq!(compiles(&c), 1, "another runtime used the entry");
+    assert_eq!(compiles(&b), 0, "a cached compile ran again");
+    format!("compiled once at {at}, then loaded from the CDN")
+}
+
 /// `f`'s answer once a read succeeds: a range can briefly have no ready holder while placement settles.
 async fn ok<T, F: Future<Output = Result<T, tonic::Status>>>(f: impl Fn() -> F) -> T {
     harness::until_some(
@@ -301,6 +512,8 @@ async fn check() -> Vec<String> {
         Some("a")
     );
     let expected = retained(&client, "a", &a).await.unwrap();
+    trace.push(worker_request(revision, &a[0].bytes).await);
+    trace.push(compiled_cache(revision).await);
     // A reused ID with the same bundle but other asset bytes or content type is refused before any CDN write; the
     // same files in another order are the same request.
     for changed in [

@@ -62,13 +62,15 @@ fn workers_never_start_a_registered_rust_handler() {
             (Kind::Workflow, handler.clone()),
             (Kind::Kv, handler),
         ]);
-        for artifact in ["", "cdn/customer/worker-v1"] {
+        for worker in ["", "customer-worker"] {
             let spec = ExecutionSpec::Worker {
-                artifact: artifact.into(),
+                worker: worker.into(),
+                deployment: String::new(),
+                min_revision: 0,
             };
             assert_eq!(spec.builtin(), None);
             match executor.start(spec).await {
-                Err(Error::Unsupported(detail)) => assert!(detail.contains("sandbox")),
+                Err(Error::Refused(detail)) => assert!(detail.contains("sandbox")),
                 _ => panic!("a Worker must be rejected by the Rust executor"),
             }
         }

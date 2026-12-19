@@ -23,6 +23,7 @@ use tokio::time::Instant;
 use tonic::Status;
 use tonic::transport::Channel;
 
+use crate::actors::Kind;
 use crate::admin::Admin;
 use crate::datasets::capabilities::{GATEWAY, QUICKSILVER};
 use crate::membership::{self, Directories};
@@ -34,7 +35,18 @@ use crate::transport::{Class, Peers, tls};
 const INFRASTRUCTURE: &str = "infrastructure";
 /// A routing table not used for this long is dropped; the next read fetches a fresh one.
 pub const IDLE_TTL: Duration = Duration::from_secs(10 * 60);
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// The deadline of one control call.
+pub const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long one hop of an event to an actor of `kind` may take. A D1 query runs for up to [`crate::d1::TIMEOUT`] and then
+/// commits; every other event keeps the control deadline.
+pub fn event_timeout(kind: i32) -> Duration {
+    if kind == Kind::D1 as i32 {
+        crate::d1::TIMEOUT + 3 * TIMEOUT
+    } else {
+        TIMEOUT
+    }
+}
 /// Newer tables fetched by one read after every candidate failed, before it gives up.
 pub(crate) const REFRESHES: usize = 2;
 /// Keys per range and page when a list sets no limit.
@@ -494,6 +506,20 @@ impl Client {
         F: Fn(Channel) -> Fut,
         Fut: Future<Output = Result<tonic::Response<T>, Status>>,
     {
+        self.through_gateways_within(target, TIMEOUT, call).await
+    }
+
+    /// [`Client::through_gateways`] with each call bounded by `timeout`.
+    pub async fn through_gateways_within<T, F, Fut>(
+        &self,
+        target: &Location,
+        timeout: Duration,
+        call: F,
+    ) -> Result<T, Status>
+    where
+        F: Fn(Channel) -> Fut,
+        Fut: Future<Output = Result<tonic::Response<T>, Status>>,
+    {
         let mut last = Status::unavailable("no gateway listed for the target");
         for dc in [target.dc.as_str(), ""] {
             let key = gateways_key(&target.region, dc);
@@ -521,7 +547,10 @@ impl Client {
                     service: GATEWAY.into(),
                     ..member.clone()
                 };
-                match self.call_member(&member, &call).await {
+                match self
+                    .call_member_on(&member, Class::Control, timeout, &call)
+                    .await
+                {
                     Ok(reply) => return Ok(reply),
                     Err(status) => last = status,
                 }
@@ -576,8 +605,9 @@ impl Client {
             .values()
             .find(|m| m.address.as_str() == address.as_str())
             .expect("address came from table");
+        let timeout = event_timeout(request.actor.as_ref().map_or(0, |actor| actor.kind));
         let reply = self
-            .call_member(member, |channel| async move {
+            .call_member_on(member, Class::Control, timeout, |channel| async move {
                 crate::volume::actors_client::ActorsClient::new(channel)
                     .max_decoding_message_size(crate::kv::MAX_MESSAGE_BYTES)
                     .max_encoding_message_size(crate::kv::MAX_MESSAGE_BYTES)

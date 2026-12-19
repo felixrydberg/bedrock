@@ -49,7 +49,7 @@ use super::{
     certificate_paths, ready, request, run_with, supervisor,
 };
 
-const US: &str = "us-1a";
+pub(crate) const US: &str = "us-1a";
 const NAMESPACE: &str = "deployments";
 /// Small, so a deployment takes several bulks and a relay can die between them.
 const BULK_MAX_BYTES: usize = 1024;
@@ -78,12 +78,12 @@ pub async fn run(options: Options) -> Result<Outcome, Violation> {
     run_with(cluster, &[], drive).await
 }
 
-fn broke(invariant: &'static str, detail: String) -> Violation {
+pub(crate) fn broke(invariant: &'static str, detail: String) -> Violation {
     Violation { invariant, detail }
 }
 
 /// Waits until `done` holds, or fails with what it last said. A violation it returns as such ends the wait at once.
-async fn eventually(
+pub(crate) async fn eventually(
     run: &Run,
     mut done: impl AsyncFnMut() -> Result<(), Attempt>,
 ) -> Result<(), Violation> {
@@ -102,28 +102,28 @@ async fn eventually(
 }
 
 /// Why a check did not pass yet: it may still come true, or it never can.
-enum Attempt {
+pub(crate) enum Attempt {
     Waiting(Violation),
     Broke(Violation),
 }
 
-fn waiting(invariant: &'static str, detail: String) -> Attempt {
+pub(crate) fn waiting(invariant: &'static str, detail: String) -> Attempt {
     Attempt::Waiting(broke(invariant, detail))
 }
 
 /// One region's view of the CDN, as a Gateway and a CDN peer of its cell see it.
-struct Side {
-    cell: &'static str,
+pub(crate) struct Side {
+    pub(crate) cell: &'static str,
     relays: Vec<String>,
     /// A Gateway's connections: `Retrieve`, `Reads` and routing tables.
     gateway: Arc<Peers>,
     /// A `cdn` peer's connections: held-only `Fetch` asks.
     probe: Arc<Peers>,
-    client: Arc<Client>,
+    pub(crate) client: Arc<Client>,
 }
 
 impl Side {
-    async fn new(cluster: &Cluster, cell: &'static str) -> Side {
+    pub(crate) async fn new(cluster: &Cluster, cell: &'static str) -> Side {
         let admin = Admin::new();
         let mut peers = Vec::new();
         for (name, service) in callers(cell) {
@@ -159,21 +159,26 @@ impl Side {
         }
     }
 
-    /// The cell's `cdn` table, fetched afresh: a client keeps a table until told it is stale.
-    async fn table(&self) -> Result<Arc<bedrock_lib::client::Table>, Attempt> {
+    /// A client with no tables yet: a client keeps a table until told it is stale.
+    pub(crate) fn fresh(&self) -> Client {
         Client::new(
             &Admin::new(),
             self.gateway.clone(),
             self.relays.clone(),
             String::new(),
         )
-        .routes("cdn", None)
-        .await
-        .map_err(|status| waiting("Placed", format!("{}: no cdn table: {status}", self.cell)))
+    }
+
+    /// The cell's `cdn` table, fetched afresh.
+    async fn table(&self) -> Result<Arc<bedrock_lib::client::Table>, Attempt> {
+        self.fresh()
+            .routes("cdn", None)
+            .await
+            .map_err(|status| waiting("Placed", format!("{}: no cdn table: {status}", self.cell)))
     }
 
     /// Every `cdn` range has two ready owners.
-    async fn placed(&self) -> Result<(), Attempt> {
+    pub(crate) async fn placed(&self) -> Result<(), Attempt> {
         let table = self.table().await?;
         let directory = table.directories.get("cdn").cloned().unwrap_or_default();
         let settled = directory.keys().next() == Some(&0)
@@ -375,7 +380,11 @@ impl Side {
 
 /// The sum over `nodes` of the metric samples named `name` whose labels contain every one of `labels`. A node that
 /// does not answer breaks the scrape.
-async fn metric(nodes: &[&Arc<Node>], name: &str, labels: &[&str]) -> Result<f64, Violation> {
+pub(crate) async fn metric(
+    nodes: &[&Arc<Node>],
+    name: &str,
+    labels: &[&str],
+) -> Result<f64, Violation> {
     Ok(samples(nodes, name, labels).await?.iter().sum())
 }
 
@@ -455,7 +464,7 @@ fn identity(node: &Node) -> Identity {
     }
 }
 
-fn named<'a>(run: &'a Run, name: &str) -> &'a Arc<Node> {
+pub(crate) fn named<'a>(run: &'a Run, name: &str) -> &'a Arc<Node> {
     run.cluster.nodes.iter().find(|n| n.name == name).unwrap()
 }
 
@@ -486,7 +495,7 @@ fn hashes(files: &[File]) -> Vec<Hash> {
 }
 
 /// Waits until `node` answers ready again.
-async fn back(run: &Run, node: &Node) -> Result<(), Violation> {
+pub(crate) async fn back(run: &Run, node: &Node) -> Result<(), Violation> {
     eventually(run, async || {
         if ready(node).await {
             Ok(())

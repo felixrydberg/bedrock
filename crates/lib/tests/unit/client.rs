@@ -710,3 +710,10 @@ async fn get_artifact_refetches_a_stale_table_a_bounded_number_of_times() {
     assert_eq!(got.as_deref(), Some(artifact));
     assert_eq!(relay.fetches.load(Ordering::Relaxed), 2 + REFRESHES);
 }
+
+/// A D1 query may run for its whole limit and still commit before a caller gives up (#119 / S-11).
+#[test]
+fn only_d1_events_outlast_the_control_deadline() {
+    assert!(event_timeout(Kind::D1 as i32) > crate::d1::TIMEOUT + TIMEOUT);
+    assert_eq!(event_timeout(Kind::Do as i32), TIMEOUT);
+}

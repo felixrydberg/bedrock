@@ -3,6 +3,7 @@ fn main() {
     println!("cargo:rerun-if-changed=proto/replication.proto");
     println!("cargo:rerun-if-changed=proto/volume.proto");
     println!("cargo:rerun-if-changed=proto/artifact.proto");
+    println!("cargo:rerun-if-changed=proto/workers.proto");
     // SAFETY: build scripts are single-threaded.
     unsafe { std::env::set_var("PROTOC", protoc_bin_vendored::protoc_bin_path().unwrap()) };
     tonic_build::configure()
@@ -16,6 +17,7 @@ fn main() {
                 "proto/replication.proto",
                 "proto/volume.proto",
                 "proto/artifact.proto",
+                "proto/workers.proto",
             ],
             &["proto"],
         )

@@ -42,3 +42,41 @@ fn an_unreadable_keys_copy_is_replaced_and_other_join_errors_are_returned() {
     );
     assert!(join_keys(&keys, || -> Result<(), Status> { Err(damaged()) }).is_err());
 }
+
+/// D1 events hold at most half the internal limit, so slow queries leave room for every other request (#119 / S-11).
+#[tokio::test]
+async fn d1_events_leave_room_for_other_requests() {
+    use bedrock_lib::volume::actors_server::Actors;
+    let admin = bedrock_lib::admin::Admin::new();
+    let peers = Arc::new(bedrock_lib::transport::Peers::new(&admin));
+    let client = Arc::new(Client::new(&admin, peers, Vec::new(), String::new()));
+    let gateway = Gateway::new(&admin, Role::Cell("c1".into()), client.clone(), 4);
+    let invoke = async |gateway: &Gateway, kind: Kind| {
+        let actor = bedrock_lib::volume::Actor {
+            namespace: "ns".into(),
+            id: "eu_x".into(),
+            kind: kind as i32,
+        };
+        let request = bedrock_lib::volume::InvokeRequest {
+            actor: Some(actor),
+            ..Default::default()
+        };
+        let request = targeted(request, COMPUTE, "c1").unwrap();
+        gateway.invoke(request).await.unwrap_err().code()
+    };
+    // Admitted, then refused as this Gateway routes no actors; the permit is given back.
+    assert_eq!(invoke(&gateway, Kind::D1).await, tonic::Code::Unimplemented);
+    let held = gateway.d1.try_acquire_many(2).unwrap();
+    assert!(gateway.d1.try_acquire().is_err(), "half of the limit");
+    assert_eq!(
+        invoke(&gateway, Kind::D1).await,
+        tonic::Code::ResourceExhausted
+    );
+    assert_eq!(invoke(&gateway, Kind::Do).await, tonic::Code::Unimplemented);
+    drop(held);
+    assert_eq!(invoke(&gateway, Kind::D1).await, tonic::Code::Unimplemented);
+    // Odd limits round D1's share down, so even a limit of 1 keeps its one slot for other requests.
+    let one = Gateway::new(&admin, Role::Cell("c1".into()), client, 1);
+    assert_eq!(invoke(&one, Kind::D1).await, tonic::Code::ResourceExhausted);
+    assert_eq!(invoke(&one, Kind::Do).await, tonic::Code::Unimplemented);
+}

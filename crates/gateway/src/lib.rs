@@ -11,8 +11,8 @@
 //! cell to the target DC's or region's Gateways ([`bedrock_lib::client::Client::get_in`]).
 //!
 //! The public listener (`public_listen`, plain HTTP) has its own connection limit, so a public flood cannot starve the
-//! internal listener. Public deployment traffic needs no API key; until B-51 serves assets and forwards to Workers
-//! (decision 17), every path answers 404.
+//! internal listener. Public deployment traffic needs no API key: a cell Gateway serves a deployment's assets and
+//! forwards to its Worker ([`deployments`], #98 / B-51, decision 17); an upper-tier Gateway answers 404.
 //!
 //! **Freshness.** A cell Gateway follows `auth/keys` and asks its relays every 5 seconds how current the writer's head
 //! is ([`bedrock_lib::relays::fresh`], `docs/spec/freshness.tla`). Without a proof younger than 30 seconds whose head
@@ -29,13 +29,17 @@
 
 pub mod actors;
 pub mod cells;
+pub mod deployments;
 pub mod sockets;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bedrock_lib::client::{CELL_HEADER, Client, Location, target_of, targeted};
+use bedrock_lib::actors::Kind;
+use bedrock_lib::client::{
+    CELL_HEADER, Client, Location, TIMEOUT, event_timeout, target_of, targeted,
+};
 use bedrock_lib::datasets::capabilities::{AUTH, CDN, COMPUTE, GATEWAY, SERVICES};
 use bedrock_lib::membership;
 use bedrock_lib::node::{self, ConfigError, NodeConfig};
@@ -67,8 +71,8 @@ pub struct GatewayConfig {
     pub node: NodeConfig,
     /// Relays of this Gateway's tier, tried in order: cell relays for a cell Gateway, DC or region relays above.
     pub relays: Vec<String>,
-    /// Requests the internal listener serves at once; more are refused with `RESOURCE_EXHAUSTED`. Its own limit, so the
-    /// public listener cannot starve internal reads.
+    /// Requests the internal listener serves at once, at least 2, at most half of them D1 events; more are refused with
+    /// `RESOURCE_EXHAUSTED`. Its own limit, so the public listener cannot starve internal reads.
     #[serde(default = "internal_limit")]
     pub internal_limit: usize,
     /// The public listener, plain HTTP.
@@ -83,6 +87,17 @@ pub struct GatewayConfig {
     /// Limits for live WebSocket transport and callbacks.
     #[serde(default)]
     pub sockets: bedrock_lib::websockets::Limits,
+    /// A Host `{worker_id}.{deployments_domain}` names its Worker directly; any other Host is looked up in its
+    /// `host/{hostname}` record (#98 / B-51).
+    #[serde(default)]
+    pub deployments_domain: Option<String>,
+    /// Megabytes of deployment assets a cell Gateway caches in memory.
+    #[serde(default = "asset_cache_mb")]
+    pub asset_cache_mb: usize,
+}
+
+fn asset_cache_mb() -> usize {
+    deployments::ASSET_CACHE_MB
 }
 
 fn internal_limit() -> usize {
@@ -134,6 +149,9 @@ pub struct Gateway {
     role: Role,
     client: Arc<Client>,
     limit: Semaphore,
+    /// The part of `limit` D1 events may hold: one may wait 45 s where others wait 5 s, so without it slow queries could
+    /// refuse every other request.
+    d1: Semaphore,
     requests: Family<Labels, Counter>,
     /// A cell Gateway's actor routing.
     router: Option<Arc<actors::Router>>,
@@ -159,6 +177,7 @@ impl Gateway {
             role,
             client,
             limit: Semaphore::new(limit),
+            d1: Semaphore::new(limit / 2),
             requests,
             router: None,
             sockets: None,
@@ -242,10 +261,11 @@ impl Gateway {
             .inc();
     }
 
-    /// Admits a forwarded request: under the limit, for a known service, and at a cell Gateway for its own cell.
+    /// Admits a forwarded request, whose next hop is bounded by `timeout`: under the limit, for a known service, and at a cell Gateway for its own cell.
     async fn serve<M, T, Local, LocalFut, Forward, ForwardFut>(
         &self,
         request: Request<M>,
+        timeout: Duration,
         local: Local,
         forward: Forward,
     ) -> Result<Response<T>, Status>
@@ -276,7 +296,7 @@ impl Gateway {
             Role::Cell(_) => local(service.clone(), message).await,
             Role::Upper(cells) => {
                 cells
-                    .forward(&cell, |channel| {
+                    .forward(&cell, timeout, |channel| {
                         let request = targeted(message.clone(), &service, &cell);
                         let forward = &forward;
                         async move { forward(channel, request?).await }
@@ -298,6 +318,7 @@ impl pb::reads_server::Reads for Gateway {
         let client = self.client.clone();
         self.serve(
             request,
+            TIMEOUT,
             |service, r: pb::GetRequest| async move {
                 let found = client
                     .get(&service, &r.dataset, &r.namespace, &r.key, r.min_revision)
@@ -324,6 +345,7 @@ impl pb::reads_server::Reads for Gateway {
         let client = self.client.clone();
         self.serve(
             request,
+            TIMEOUT,
             |service, r: pb::ListRequest| async move {
                 let page = client
                     .list(
@@ -367,6 +389,7 @@ impl bedrock_lib::cdn::pb::readiness_server::Readiness for Gateway {
         let client = self.client.clone();
         self.serve(
             request,
+            TIMEOUT,
             |service, r: bedrock_lib::cdn::pb::Hashes| async move {
                 if service != CDN {
                     return Err(Status::invalid_argument("readiness requests are for cdn"));
@@ -401,13 +424,27 @@ impl bedrock_lib::volume::actors_server::Actors for Gateway {
         {
             return Err(Status::invalid_argument("conflicting actor event fields"));
         }
+        let kind = body.actor.as_ref().map_or(0, |a| a.kind);
+        let _d1 = if kind == Kind::D1 as i32 {
+            let Ok(permit) = self.d1.try_acquire() else {
+                self.count(COMPUTE, "limited");
+                return Err(Status::resource_exhausted(
+                    "internal listener at its D1 limit",
+                ));
+            };
+            Some(permit)
+        } else {
+            None
+        };
         let router = self.router.as_ref();
         if request.metadata().get(CELL_HEADER).is_some() {
+            let timeout = event_timeout(kind);
             let dispatch = actors::Dispatch::default();
             let dispatch = &dispatch;
             let result = self
                 .serve(
                     request,
+                    timeout,
                     |service, r| async move {
                         if service != COMPUTE {
                             return Err(Status::invalid_argument("actor requests are for compute"));
@@ -554,9 +591,10 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
     if config.relays.is_empty() {
         return Err(ConfigError("relays must not be empty".into()));
     }
-    if config.internal_limit == 0 || config.public_limit == 0 {
+    // An internal limit of 1 would leave D1 events no room.
+    if config.internal_limit < 2 || config.public_limit == 0 {
         return Err(ConfigError(
-            "internal_limit and public_limit must be positive".into(),
+            "internal_limit must be at least 2 and public_limit positive".into(),
         ));
     }
     if config.public_listen == config.node.listen {
@@ -630,7 +668,20 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
     };
     tracing::info!(role = role.label(), "gateway role");
     let mut gateway = Gateway::new(&admin, role, client.clone(), config.internal_limit);
+    let mut public_app =
+        axum::Router::new().fallback(|| async { axum::http::StatusCode::NOT_FOUND });
     if let Role::Cell(cell) = &gateway.role {
+        let deployments = Arc::new(deployments::Deployments::new(
+            &admin,
+            client.clone(),
+            peers.clone(),
+            config.deployments_domain.as_deref(),
+            config.asset_cache_mb,
+        ));
+        public_app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let deployments = deployments.clone();
+            async move { deployments.serve(request).await }
+        });
         let home = Location {
             region: config.node.location.region.clone(),
             dc: config.node.location.dc.clone(),
@@ -668,7 +719,7 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         .map_err(|e| ConfigError(format!("public_listen {}: {e}", config.public_listen)))?;
     let public = tokio::spawn(bedrock_lib::http::serve(
         public,
-        axum::Router::new().fallback(|| async { axum::http::StatusCode::NOT_FOUND }),
+        public_app,
         None,
         Some(bedrock_lib::http::Limit {
             permits: Arc::new(Semaphore::new(config.public_limit)),

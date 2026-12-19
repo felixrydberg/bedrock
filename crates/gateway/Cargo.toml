@@ -12,6 +12,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 lru.workspace = true
+percent-encoding = "2"
 tokio-tungstenite.workspace = true
 prometheus-client.workspace = true
 serde.workspace = true

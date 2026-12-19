@@ -4,10 +4,26 @@ use super::*;
 fn keys_have_one_parse() {
     assert_eq!(deployment_key("d1").unwrap(), b"deployment/d1");
     assert_eq!(active_key("w1").unwrap(), b"worker/w1/active");
+    assert_eq!(
+        host_key("shop.example.com").unwrap(),
+        b"host/shop.example.com"
+    );
+    for noncanonical in [
+        "Shop.example.com",
+        "shop.example.com.",
+        "shop.example.com:443",
+    ] {
+        assert!(matches!(host_key(noncanonical), Err(Error::Invalid(_))));
+    }
     for bad in ["", "a/b"] {
+        assert!(matches!(host_key(bad), Err(Error::Invalid(_))));
         assert!(matches!(deployment_key(bad), Err(Error::Invalid(_))));
         assert!(matches!(active_key(bad), Err(Error::Invalid(_))));
     }
+    // A compiled-cache entry's ID (#99 / B-48) is never a deployment's.
+    let reserved = cdn::compiled_id(&Hash::of(b"key"));
+    assert!(matches!(deployment_key(&reserved), Err(Error::Invalid(_))));
+    assert!(deployment_key(&reserved[..64]).is_ok());
 }
 
 #[test]
@@ -20,9 +36,10 @@ fn a_record_round_trips_and_names_its_bundle() {
         worker_first: vec!["/api/*".into()],
         missing: Missing::Fallback as i32,
         fallback: "index.html".into(),
-        settings: b"opaque".to_vec(),
+        settings: Settings::default().encode_to_vec(),
         state: State::Live as i32,
         assets: Hash::of(b"assets").0.to_vec(),
+        owner: "tenant".into(),
     };
     let decoded = decode(Some(record.encode_to_vec())).unwrap().unwrap();
     assert_eq!(decoded, record);
@@ -40,6 +57,62 @@ fn a_record_round_trips_and_names_its_bundle() {
     assert!(decode(Some(vec![0xff])).is_err());
     let unknown = Deployment { state: 7, ..record };
     assert!(decode(Some(unknown.encode_to_vec())).is_err());
+}
+
+/// A binding names one target, so the host and the shim cannot disagree on what it is (#119 / S-11).
+#[test]
+fn a_binding_names_one_target() {
+    let with = |durable_object: &str, d1: &str| Deployment {
+        settings: Settings {
+            bindings: vec![Binding {
+                name: "B".into(),
+                durable_object: durable_object.into(),
+                d1: d1.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        owner: "tenant".into(),
+        ..Default::default()
+    };
+    assert!(with("ns", "").settings().is_ok());
+    assert!(with("", "db").settings().is_ok());
+    assert!(with("ns", "db").settings().is_err());
+    // Without an owner, a D1 binding could reach any tenant's database.
+    let unowned = |deployment| Deployment {
+        owner: String::new(),
+        ..deployment
+    };
+    assert!(unowned(with("ns", "")).settings().is_ok());
+    assert!(unowned(with("", "db")).settings().is_err());
+}
+
+/// A name binds once, so the host and the shim resolve it alike, and only a date reaches the sandbox's config.
+#[test]
+fn binding_names_are_unique_and_the_date_is_a_date() {
+    let deployment = |names: &[&str], date: &str| Deployment {
+        settings: Settings {
+            bindings: names
+                .iter()
+                .map(|name| Binding {
+                    name: (*name).into(),
+                    durable_object: "ns".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            compatibility_date: date.into(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        ..Default::default()
+    };
+    assert!(deployment(&["A", "B"], "").settings().is_ok());
+    assert!(deployment(&["A", "A"], "").settings().is_err());
+    assert!(deployment(&[], "2025-09-01").settings().is_ok());
+    for date in ["2025-9-01", "2025-09-01\"", "2025/09/01", "2025-09-011"] {
+        assert!(deployment(&[], date).settings().is_err(), "{date}");
+    }
 }
 
 #[test]
@@ -60,4 +133,26 @@ fn a_repeated_cell_counts_once() {
         distinct(wait(vec![cell("a"), cell("a")], 2)),
         Err(Error::Invalid(_))
     ));
+}
+
+#[test]
+fn a_bundle_is_refused_over_the_limit_and_only_one_is_taken() {
+    let file = |path: Option<&str>, len: usize| File {
+        path: path.map(Into::into),
+        content_type: "application/javascript".into(),
+        bytes: vec![b'/'; len].into(),
+    };
+    let at_limit = [
+        file(None, MAX_BUNDLE),
+        file(Some("big.bin"), MAX_BUNDLE + 1),
+    ];
+    assert_eq!(
+        bundle_of(&at_limit).unwrap().map(<[u8]>::len),
+        Some(MAX_BUNDLE)
+    );
+    assert_eq!(bundle_of(&at_limit[1..]).unwrap(), None);
+    let over = [file(None, MAX_BUNDLE + 1)];
+    assert!(matches!(bundle_of(&over), Err(Error::Invalid(m)) if m.contains("limit")));
+    let two = [file(None, 1), file(None, 1)];
+    assert!(matches!(bundle_of(&two), Err(Error::Invalid(_))));
 }

@@ -4,13 +4,17 @@
 //!
 //! [`run`] is the `bedrock-compute` binary (#147 / S-20): it joins its cell relay as a `compute` member with no datasets,
 //! so the cell's Gateways route actor events to it, and serves `Actors` on the internal mTLS listener. It places an
-//! actor's slots through the shared lookup of its DC's `volume` tables (#148 / S-20b). The sandbox is
-//! S-10.
+//! actor's slots through the shared lookup of its DC's `volume` tables (#148 / S-20b). Customer code, Durable Objects
+//! and stateless Workers (the `Workers` service), runs in [`sandbox`] (#118 / S-10) when `workerd` is configured.
+
+// madsim's timer futures nest deeper than tokio's, past the default when the sandbox's host ops check `Send`.
+#![recursion_limit = "256"]
 
 pub mod actors;
 pub mod bindings;
 pub mod builtin;
 pub mod runtime;
+pub mod sandbox;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -42,6 +46,50 @@ pub struct ComputeConfig {
     /// Relays of the other cells in this DC, as on Volume hosts.
     #[serde(default)]
     pub sibling_relays: BTreeMap<String, Vec<String>>,
+    /// The workerd sandbox; without it, customer code is refused as unsupported.
+    #[serde(default)]
+    pub workerd: Option<sandbox::WorkerdConfig>,
+    /// Publishing compiled Worker output to the CDN (#99 / B-48); without it the host only reads that cache.
+    #[serde(default)]
+    pub compiled: Option<CompiledConfig>,
+}
+
+/// Where compiled Worker output is published: the artifacts' S3 bucket and the write API.
+#[derive(Clone, Deserialize)]
+pub struct CompiledConfig {
+    pub s3: bedrock_lib::s3::S3Config,
+    /// The write API's addresses, tried in turn.
+    pub write_api: Vec<String>,
+    /// The write API's bearer token. It writes every dataset, so a host holding it is trusted as a writer.
+    pub token: String,
+}
+
+impl std::fmt::Debug for CompiledConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledConfig")
+            .field("s3", &self.s3)
+            .field("write_api", &self.write_api)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl CompiledConfig {
+    /// `runtime` is the configured sandbox's: without one nothing is ever published, and the host would hold the token
+    /// for nothing.
+    fn validate(&self, runtime: Option<sandbox::Runtime>) -> Result<(), ConfigError> {
+        if runtime.is_none() {
+            return Err(ConfigError(
+                "compiled is set, but this host's sandbox has no compiled form; remove it".into(),
+            ));
+        }
+        if self.write_api.is_empty() || self.token.is_empty() {
+            return Err(ConfigError(
+                "compiled needs write_api addresses and a token".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl AsRef<NodeConfig> for ComputeConfig {
@@ -123,6 +171,59 @@ fn placement_error(status: tonic::Status) -> Error {
     }
 }
 
+/// Customer code's executor: workerd when configured, otherwise one that refuses every spec.
+fn sandbox_executor(
+    config: &ComputeConfig,
+    client: &Arc<Client>,
+    tls: Option<Arc<bedrock_lib::transport::tls::Tls>>,
+    admin: &bedrock_lib::admin::Admin,
+) -> Result<Arc<dyn Executor>, ConfigError> {
+    #[cfg(all(unix, not(madsim)))]
+    if let Some(workerd) = config.workerd.clone() {
+        if !bedrock_lib::deploy::is_date(&workerd.compatibility_date) {
+            return Err(ConfigError(format!(
+                "workerd.compatibility_date {:?} is not a YYYY-MM-DD date",
+                workerd.compatibility_date
+            )));
+        }
+        let workerd = sandbox::workerd::Workerd::new(workerd);
+        if let Some(compiled) = &config.compiled {
+            compiled.validate(sandbox::Sandbox::runtime(&workerd))?;
+        }
+        let publisher = match &config.compiled {
+            Some(compiled) => Some(Arc::new(bedrock_lib::cdn::Publisher {
+                // Publishing deletes nothing, so it needs no presigning signer.
+                origin: Arc::new(bedrock_lib::cdn::S3::new(
+                    bedrock_lib::s3::object_store(&compiled.s3)
+                        .map_err(|e| ConfigError(format!("compiled.s3: {e}")))?,
+                    None,
+                )),
+                bulks: Arc::new(bedrock_lib::cdn::WriteApi {
+                    addresses: compiled.write_api.clone(),
+                    token: compiled.token.clone(),
+                    tls,
+                }),
+                bulk_max_bytes: node::DEFAULT_BULK_MAX_BYTES,
+            })),
+            None => None,
+        };
+        let executor = sandbox::SandboxExecutor::new(
+            Arc::new(workerd),
+            Arc::new(sandbox::ClientServices {
+                client: client.clone(),
+                publisher,
+            }),
+        );
+        executor.register(admin, &config.node.location.cell);
+        return Ok(Arc::new(executor));
+    }
+    let _ = (client, tls, admin);
+    if let Some(compiled) = &config.compiled {
+        compiled.validate(None)?;
+    }
+    Ok(Arc::new(RustExecutor::new([])))
+}
+
 /// This host as a member of its cell: no datasets, role `compute`, which Gateways pick wake hosts from.
 fn member(node: &NodeConfig) -> rpb::Member {
     rpb::Member {
@@ -142,7 +243,7 @@ fn member(node: &NodeConfig) -> rpb::Member {
     }
 }
 
-/// Runs the host until Ctrl-C or SIGTERM; built-in actor kinds run in `builtin`. `main` and the simulation both start
+/// Runs the host until Ctrl-C or SIGTERM. KV and D1 actors run here; other built-in kinds run in `builtin`. `main` and the simulation both start
 /// here.
 // ponytail: awake actors are not released on shutdown; their slots' 5 s lease lets another host claim them. Events
 // accepted before shutdown get [`bedrock_lib::transport::DRAIN`] to finish.
@@ -164,7 +265,7 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
             config.relays.clone(),
             node.location.failure_domain.clone(),
         )
-        .with_siblings(config.sibling_relays),
+        .with_siblings(config.sibling_relays.clone()),
     );
     let directory = Arc::new(bedrock_lib::kv::DirectoryView::new(client.clone()));
     // Volume slots accept a holder only as the node its certificate names.
@@ -173,6 +274,7 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
         host: node.node_id.clone(),
     };
     let placement = Cells::new(client.clone(), &node.location, siblings);
+    let customer = sandbox_executor(&config, &client, tls.clone(), &admin)?;
     let host = ActorHost::new(
         &admin,
         cell,
@@ -180,11 +282,13 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
         volume::Host::start(peers.clone(), holder.clone()),
         Arc::new(placement),
         Arc::new(
-            RustExecutor::new([(Kind::Kv, builtin::kv_handler(&admin, directory.clone()))])
-                .with_fallback(builtin),
+            RustExecutor::new([
+                (Kind::Kv, builtin::kv_handler(&admin, directory.clone())),
+                (Kind::D1, builtin::d1_handler(client.clone())),
+            ])
+            .with_fallback(builtin),
         ),
-        // The sandbox executor is S-10; until then customer code is refused as unsupported.
-        Arc::new(RustExecutor::new([])),
+        customer.clone(),
     )
     .with_sockets(&admin, client.clone(), config.sockets.clone())
     .map_err(|e| ConfigError(e.to_string()))?;
@@ -197,13 +301,19 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
         BTreeMap::new(),
     )
     .map_err(|e| ConfigError(e.to_string()))?;
-    let router = bedrock_lib::transport::server(tls.as_ref()).add_service(
-        pb::actors_server::ActorsServer::new(
-            actors::serve::Actors::new(host, holder).with_kv(directory),
+    let router = bedrock_lib::transport::server(tls.as_ref())
+        .add_service(
+            pb::actors_server::ActorsServer::new(
+                actors::serve::Actors::new(host, holder).with_kv(directory),
+            )
+            .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),
         )
-        .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
-        .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),
-    );
+        .add_service(
+            pb::workers_server::WorkersServer::new(sandbox::Workers::new(customer, cell.clone()))
+                .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),
+        );
     let mut server = bedrock_lib::transport::serve(router, node.listen, tls);
     let mut shutdown = std::pin::pin!(node::shutdown_signal());
     let mut readiness = tokio::time::interval(Duration::from_millis(100));
@@ -225,3 +335,7 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
     tracing::info!("shutting down");
     result
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/config.rs"]
+mod tests;

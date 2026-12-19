@@ -7,6 +7,8 @@
 #   scripts/crash.sh volume       Kills real bedrock-volume slots at every append delivery boundary (#124 / S-16).
 #   scripts/crash.sh operations   Scale out, an operator drain and removal, and a rolling restart under writes (#104).
 #   scripts/crash.sh cdn          The CDN end to end in two regions: publish, retrieval, kills and cache damage (#84).
+#   scripts/crash.sh deploy       Deploys served in two regions through rollback, delete and kills (#100); needs workerd
+#                                 (BEDROCK_WORKERD, else on PATH).
 #   scripts/crash.sh kv           Customer KV through real Compute, Gateway, volume and KV nodes under kills (#61).
 #                                 Its kills are its scenario, so it ignores BEDROCK_CRASH_FAULTS.
 #
@@ -56,6 +58,17 @@ s3() {
     return 1
 }
 
+# Removes the workerd directory a run directory records, only if it is one the harness makes (/tmp/bw-<seed>-<pid>)
+# and this user's.
+remove_workerd_dir() {
+    local marker="$1/workerd-dir" dir
+    [ -f "$marker" ] && [ -O "$marker" ] || return 0
+    dir="$(cat "$marker")"
+    if [[ "$dir" =~ ^/tmp/bw-[0-9]+-[0-9]+$ ]] && [ -d "$dir" ] && [ ! -L "$dir" ] && [ -O "$dir" ]; then
+        rm -rf "$dir"
+    fi
+}
+
 # Keeps at most CRASH_MAX_DIRS (default 10) newest failure dirs this script retained in TMPDIR (those holding
 # .crash-failed); 0 disables pruning. Dirs kept with KEEP_CRASH_DIRS=1 are never marked, so never pruned.
 prune_crash_dirs() {
@@ -65,6 +78,7 @@ prune_crash_dirs() {
         [ -n "$dir" ] || continue
         count=$((count + 1))
         if [ "$count" -gt "$max" ]; then
+            remove_workerd_dir "$dir"
             rm -rf "$dir"
         fi
     done < <(find "${TMPDIR:-/tmp}" -mindepth 2 -maxdepth 2 -path '*/bedrock-crash-*/.crash-failed' -printf '%T@ %h\n' 2>/dev/null | LC_ALL=C sort -rn | cut -d' ' -f2-)
@@ -73,11 +87,14 @@ prune_crash_dirs() {
 run_test() {
     local test_bin="$1" test_name="$2" pattern="$3"
     local seed="${BEDROCK_CRASH_SEED:-$(date +%s)}" status=0
+    local run_dir="${TMPDIR:-/tmp}/bedrock-crash-$seed"
     BEDROCK_CRASH_SEED="$seed" "$test_bin" --ignored --exact "$test_name" --nocapture 2>&1 |
         grep -E "$pattern" || status=$?
     if [ "${KEEP_CRASH_DIRS:-0}" != "1" ] && [ -z "${BEDROCK_CRASH_DIR:-}" ]; then
         if [ "$status" -eq 0 ]; then
-            rm -rf "${TMPDIR:-/tmp}/bedrock-crash-$seed"
+            # This run's workerd directories and logs (#100 / B-52), short and so under /tmp, recorded in its directory.
+            remove_workerd_dir "$run_dir"
+            rm -rf "$run_dir"
         else
             touch "${TMPDIR:-/tmp}/bedrock-crash-$seed/.crash-failed" 2>/dev/null || true
             prune_crash_dirs
@@ -101,6 +118,11 @@ case "${1:-}" in
         test="$(build | tail -1)"
         s3
         run_test "$test" cdn_scenarios_pass_in_two_regions '^CRASH |broke|Logs|Rerun|panicked'
+        ;;
+    deploy)
+        test="$(build | tail -1)"
+        s3
+        run_test "$test" deploy_scenarios_pass_in_two_regions '^CRASH |broke|Logs|Rerun|panicked'
         ;;
     kv)
         test="$(build | tail -1)"

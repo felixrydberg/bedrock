@@ -92,7 +92,8 @@ where
     harness::spawn(name, ip, start)
 }
 
-/// A test D1 handler: each event commits the counter plus one and answers "{host}#{instance} {counter}", where `instance`
+/// A test built-in handler of kind `queue`, which has no handler of its own yet (`run` serves `d1`): each event
+/// commits the counter plus one and answers "{host}#{instance} {counter}", where `instance`
 /// counts the instances this process started.
 struct Counter {
     instance: String,
@@ -145,8 +146,10 @@ fn compute(ip: &'static str, multicell: bool) -> NodeHandle {
                 relays: addresses(&RELAYS),
                 sockets: Default::default(),
                 sibling_relays: siblings(0, multicell),
+                workerd: None,
+                compiled: None,
             },
-            Arc::new(RustExecutor::new([(Kind::D1, counter)])),
+            Arc::new(RustExecutor::new([(Kind::Queue, counter)])),
         )
     })
 }
@@ -345,6 +348,8 @@ async fn scenario(multicell: bool) -> Vec<String> {
             public_limit: bedrock_gateway::PUBLIC_LIMIT,
             actor_cache: bedrock_gateway::actors::CACHE,
             sockets: Default::default(),
+            deployments_domain: None,
+            asset_cache_mb: bedrock_gateway::deployments::ASSET_CACHE_MB,
         })
     });
     let hosts: BTreeMap<String, NodeHandle> = COMPUTES
@@ -390,7 +395,7 @@ async fn scenario(multicell: bool) -> Vec<String> {
     let actor = pb::Actor {
         namespace: "ns".into(),
         id: id.to_string(),
-        kind: Kind::D1 as i32,
+        kind: Kind::Queue as i32,
     };
     // A KV namespace whose actor also keeps its first slot in cell A, so the lost cell holds one of its slots, and
     // wakes on the same host as the counter, so killing that host kills the KV holder too.

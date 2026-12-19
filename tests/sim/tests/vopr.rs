@@ -1203,6 +1203,8 @@ fn start_cluster(run: &Arc<Run>) -> Vec<Process> {
             relays: relay_addresses(),
             sockets: Default::default(),
             sibling_relays: BTreeMap::new(),
+            workerd: None,
+            compiled: None,
         };
         let id = spawn(run, &name, ip, move || {
             let builtin = Arc::new(bedrock_compute::runtime::RustExecutor::new([]));
@@ -1218,6 +1220,8 @@ fn start_cluster(run: &Arc<Run>) -> Vec<Process> {
         public_limit: bedrock_gateway::PUBLIC_LIMIT,
         actor_cache: bedrock_gateway::actors::CACHE,
         sockets: Default::default(),
+        deployments_domain: None,
+        asset_cache_mb: bedrock_gateway::deployments::ASSET_CACHE_MB,
     };
     let id = spawn(run, "gateway", GATEWAY, move || {
         bedrock_gateway::run(config.clone())

@@ -39,6 +39,18 @@ use crate::storage::{ErrorContext, StorageError, StorageResult};
 use crate::transport::Class;
 use crate::transport::tls::Tls;
 
+/// The retention ID of compiled Worker output cached under `key` (#99 / B-48), `c` and 64 hex digits: Compute publishes
+/// and reads it as ordinary artifacts in the deployments' namespace. [`crate::deploy`] refuses it as a deployment ID, so
+/// no deployment names an entry and no Gateway serves one.
+pub fn compiled_id(key: &Hash) -> String {
+    format!("c{key}")
+}
+
+/// Whether `id` is a [`compiled_id`].
+pub fn is_compiled_id(id: &str) -> bool {
+    id.strip_prefix('c').and_then(Hash::parse).is_some()
+}
+
 /// An artifact's name: the SHA-256 of its bytes.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Hash(pub [u8; 32]);
@@ -292,6 +304,8 @@ impl Object {
     }
 
     /// The object whose [`Object::path`] ends in `name`.
+    // Only the S3 adapter lists, and simulation builds have none.
+    #[cfg(not(madsim))]
     fn named(name: &str) -> Option<Object> {
         match name.strip_suffix(".chunks") {
             Some(hash) => Hash::parse(hash).map(Object::Manifest),
@@ -992,7 +1006,8 @@ pub async fn get_path(
 /// The verified artifact by SHA-256 (#83 / B-35), or `None` when S3 has none by that hash. Asks the CDN nodes of the
 /// caller's cell, the artifact's L2 holders first; each serves from its cache, the holders, peers or S3. When every node
 /// in the table failed, a newer table is fetched, a bounded number of times, as [`Client::get`] does. It is held whole:
-/// an artifact over [`BUDGET`] is `FAILED_PRECONDITION`: read it with [`get_artifact_range`].
+/// an artifact over [`BUDGET`] is `FAILED_PRECONDITION`: read it with [`get_artifact_range`]
+/// or [`get_artifact_whole`].
 pub async fn get_artifact(client: &Client, sha256: &Hash) -> Result<Option<Bytes>, Status> {
     get_range(client, sha256, 0..0).await
 }
@@ -1011,6 +1026,38 @@ pub async fn get_artifact_range(
         )));
     }
     get_range(client, sha256, range).await
+}
+
+/// [`get_artifact`], however large: an artifact over [`BUDGET`] is read in ranges and held whole, checked against its
+/// SHA-256. For callers that need all of it in memory, such as a Worker's bundle.
+pub async fn get_artifact_whole(client: &Client, sha256: &Hash) -> Result<Option<Bytes>, Status> {
+    match get_artifact(client, sha256).await {
+        Err(status) if status.code() == Code::FailedPrecondition => {}
+        got => return got,
+    }
+    let mut body = Vec::new();
+    loop {
+        let at = body.len() as u64;
+        match get_artifact_range(client, sha256, at..at + BUDGET).await {
+            // A node may cut a range short: the next one starts where it ended, until the bytes add up.
+            Ok(Some(piece)) if piece.is_empty() => break,
+            Ok(Some(piece)) => {
+                body.extend_from_slice(&piece);
+                if (piece.len() as u64) < BUDGET && Hash::of(&body) == *sha256 {
+                    return Ok(Some(Bytes::from(body)));
+                }
+            }
+            Ok(None) => return Ok(None),
+            Err(status) if at > 0 && status.code() == Code::OutOfRange => break,
+            Err(status) => return Err(status),
+        }
+    }
+    if Hash::of(&body) != *sha256 {
+        return Err(Status::data_loss(format!(
+            "ranges of artifact {sha256} do not add up to it"
+        )));
+    }
+    Ok(Some(Bytes::from(body)))
 }
 
 /// The whole artifact for an empty `range`.
