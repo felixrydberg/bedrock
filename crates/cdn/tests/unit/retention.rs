@@ -4,6 +4,13 @@ use bedrock_lib::placement::hash_of;
 use bedrock_lib::storage::memory::MemoryEngine;
 use bedrock_lib::storage::{WriteBatch, l2_key};
 
+async fn advance(duration: Duration) {
+    #[cfg(not(madsim))]
+    tokio::time::advance(duration).await;
+    #[cfg(madsim)]
+    tokio::time::advance(duration);
+}
+
 /// Stores `key` where a range holder applies it: the hash-first layout at its placement hash.
 fn apply(engine: &MemoryEngine, namespace: &str, key: &[u8], value: Option<&[u8]>) {
     let physical = l2_key(hash_of("cdn", namespace, key), namespace, key);
@@ -503,10 +510,10 @@ async fn pressure_evicts_the_least_popular_first() {
     for _ in 0..5 {
         transfer.usage.read(hot);
     }
-    tokio::time::advance(Duration::from_secs(60)).await;
+    advance(Duration::from_secs(60)).await;
     for hash in scan {
         transfer.usage.read(hash);
-        tokio::time::advance(Duration::from_secs(1)).await;
+        advance(Duration::from_secs(1)).await;
     }
     // A new ref key is a use, not a read.
     transfer.usage.used(new);
@@ -536,7 +543,7 @@ async fn pressure_evicts_the_least_popular_first() {
     for hash in scan {
         transfer.usage.read(hash);
     }
-    tokio::time::advance(POPULARITY_HALF_LIFE * 4).await;
+    advance(POPULARITY_HALF_LIFE * 4).await;
     for hash in scan {
         transfer.usage.read(hash);
     }
@@ -640,6 +647,8 @@ impl crate::artifact_storage::CacheStorage for ReadWhileListed {
             .listed
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if listed == 1 {
+            #[cfg(madsim)]
+            tokio::time::advance(Duration::from_nanos(1));
             let (transfer, hash) = self.read.get().unwrap();
             transfer.usage.used(hash);
         }
@@ -772,14 +781,14 @@ async fn an_unreachable_holder_neither_evicts_nor_brings_back() {
         0,
         Box::new(|| ()),
     );
-    tokio::time::advance(window).await;
+    advance(window).await;
     transfer.usage.idled(&out);
     let now = bedrock_lib::monotonic_now();
     prewarm.state.lock().unwrap().out.insert(out, now);
     for _ in 0..3 {
         let desired: Vec<Hash> = prewarm.desired().await.unwrap().into_keys().collect();
         assert_eq!(desired, [held]);
-        tokio::time::advance(ASK_EVERY).await;
+        advance(ASK_EVERY).await;
     }
     transfer.usage.used(&out);
     assert!(prewarm.desired().await.unwrap().contains_key(&out));
@@ -797,7 +806,7 @@ async fn a_restarted_holder_is_unsure_for_a_window() {
     assert!(!usage.unsure(&read, window) && !usage.unsure(&idle, window));
     assert_eq!(usage.reported(&unknown), None);
     assert!(usage.reported(&idle).unwrap() > window);
-    tokio::time::advance(window).await;
+    advance(window).await;
     assert!(!usage.unsure(&unknown, window));
     assert_eq!(usage.reported(&read), Some(window));
 }

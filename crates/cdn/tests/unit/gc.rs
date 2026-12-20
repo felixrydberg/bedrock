@@ -5,6 +5,13 @@ use crate::artifact_storage::Memory;
 use bedrock_lib::placement::Owner;
 use bedrock_lib::storage::memory::MemoryEngine;
 
+async fn advance(duration: Duration) {
+    #[cfg(not(madsim))]
+    tokio::time::advance(duration).await;
+    #[cfg(madsim)]
+    tokio::time::advance(duration);
+}
+
 /// #92 / B-44: a pending release, of the artifact and of its manifest, restored after a restart survives passes made before membership bootstrap, while the
 /// directory is still empty, and is dropped only once the directory shows this node no longer owns the range.
 #[tokio::test]
@@ -212,14 +219,14 @@ async fn every_owner_forgets_a_release_once_its_version_is_gone() {
         pass(collector).await;
         assert_eq!(collector.state.lock().unwrap().releases.len(), 2);
     }
-    tokio::time::advance(GRACE + BOUND).await;
+    advance(GRACE + BOUND).await;
     // The other owner first: the version is still there, so it keeps its record and deletes nothing.
     pass(&mut b).await;
     assert_eq!(world.versions(&hash), [1; 2]);
     assert_eq!(b.state.lock().unwrap().releases.len(), 2);
     pass(&mut a).await;
     assert_eq!(world.versions(&hash), [0; 2]);
-    tokio::time::advance(RETRY).await;
+    advance(RETRY).await;
     pass(&mut b).await;
     for collector in [&a, &b] {
         assert!(collector.state.lock().unwrap().releases.is_empty());
@@ -242,7 +249,7 @@ async fn a_republished_artifact_is_collected_version_by_version() {
     world.retain(&hash, false);
     pass(&mut a).await;
     for left in [2, 1, 0] {
-        tokio::time::advance(GRACE + BOUND).await;
+        advance(GRACE + BOUND).await;
         pass(&mut a).await;
         assert_eq!(world.versions(&hash), [left; 2]);
     }
@@ -273,7 +280,7 @@ async fn a_release_is_deleted_only_while_every_check_passes() {
         assert!(!a.releasable(&hash), "{what}");
     }
     a.proven = current();
-    tokio::time::advance(BOUND).await;
+    advance(BOUND).await;
     assert!(!a.releasable(&hash), "a proof past its bound");
 
     a.proven = current();
@@ -311,10 +318,15 @@ async fn a_check_that_stalls_does_not_count() {
     assert!(a.releasable(&hash));
     let owners = world.owners.clone();
     a.placement = Box::new(move || {
-        // One poll moves the paused clock.
-        let mut stall = std::pin::pin!(tokio::time::advance(CHECKS));
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        let _ = stall.as_mut().poll(&mut context);
+        #[cfg(not(madsim))]
+        {
+            // One poll moves the paused clock.
+            let mut stall = std::pin::pin!(tokio::time::advance(CHECKS));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            let _ = stall.as_mut().poll(&mut context);
+        }
+        #[cfg(madsim)]
+        tokio::time::advance(CHECKS);
         Ok((BTreeMap::new(), owners.lock().unwrap().clone()))
     });
     assert!(!a.releasable(&hash));
@@ -331,7 +343,7 @@ async fn a_sweep_checks_again_after_asking_s3_and_asks_nothing_about_young_uploa
     a.sweep().await.unwrap();
     assert_eq!(world.bucket.heads.load(Ordering::Relaxed), 0);
 
-    tokio::time::advance(ORPHAN).await;
+    advance(ORPHAN).await;
     a.proven = Proven::with(CDN, NAMESPACE, 5, 5, true);
     let engine = world.engine.clone();
     *world.bucket.on_head.lock().unwrap() =
@@ -339,7 +351,7 @@ async fn a_sweep_checks_again_after_asking_s3_and_asks_nothing_about_young_uploa
     a.sweep().await.unwrap();
     pass(&mut a).await;
     assert_eq!(world.versions(&orphan), [1; 2], "deleted without a grace");
-    tokio::time::advance(GRACE + BOUND).await;
+    advance(GRACE + BOUND).await;
     pass(&mut a).await;
     assert_eq!(world.versions(&orphan), [0; 2]);
     assert_eq!(world.versions(&raced), [1; 2]);
@@ -360,17 +372,17 @@ async fn a_sweep_keeps_an_upload_retained_after_its_proof() {
     a.grace = Duration::from_secs(config.grace_s);
     a.orphan_grace = Duration::from_secs(config.orphan_grace_s);
     let hash = world.put(b"artifact").await;
-    tokio::time::advance(bound - Duration::from_secs(5)).await;
+    advance(bound - Duration::from_secs(5)).await;
     a.proven = Proven::with(CDN, NAMESPACE, 5, 5, true);
     // The ref key commits at the writer 4 s later, and has not reached this node when it sweeps.
-    tokio::time::advance(Duration::from_secs(7)).await;
+    advance(Duration::from_secs(7)).await;
     a.sweep().await.unwrap();
     a.pass().await.unwrap();
     assert_eq!(world.versions(&hash), [1; 2], "a live upload was deleted");
     world.retain(&hash, true);
     for _ in 0..2 {
         pass(&mut a).await;
-        tokio::time::advance(a.grace + BOUND).await;
+        advance(a.grace + BOUND).await;
     }
     assert_eq!(world.versions(&hash), [1; 2]);
 }
@@ -384,7 +396,7 @@ async fn a_clock_ahead_of_s3_deletes_no_young_upload() {
     let hash = world.put(b"artifact").await;
     pass(&mut a).await;
     a.sweep().await.unwrap();
-    tokio::time::advance(GRACE + BOUND - PASS).await;
+    advance(GRACE + BOUND - PASS).await;
     pass(&mut a).await;
     assert_eq!(world.versions(&hash), [1; 2], "deleted within the grace");
 }
@@ -415,14 +427,14 @@ async fn a_refused_delete_backs_off() {
     world.retain(&hash, false);
     pass(&mut a).await;
     world.bucket.refuse.store(true, Ordering::Relaxed);
-    tokio::time::advance(GRACE + BOUND).await;
+    advance(GRACE + BOUND).await;
     for _ in 0..5 {
         pass(&mut a).await;
-        tokio::time::advance(PASS).await;
+        advance(PASS).await;
     }
     assert_eq!(world.bucket.deletes.load(Ordering::Relaxed), 2);
     world.bucket.refuse.store(false, Ordering::Relaxed);
-    tokio::time::advance(RETRY).await;
+    advance(RETRY).await;
     pass(&mut a).await;
     assert_eq!(world.versions(&hash), [0; 2]);
 }
@@ -441,17 +453,17 @@ async fn an_unreadable_release_backs_off_alone() {
     world.bucket.unreadable.lock().unwrap().insert(manifest);
     for _ in 0..5 {
         pass(&mut a).await;
-        tokio::time::advance(PASS).await;
+        advance(PASS).await;
     }
     assert_eq!(world.bucket.heads.load(Ordering::Relaxed), 2);
-    tokio::time::advance(GRACE + BOUND).await;
+    advance(GRACE + BOUND).await;
     pass(&mut a).await;
     assert_eq!(world.versions(&hash), [0, 1]);
     world.bucket.unreadable.lock().unwrap().clear();
-    tokio::time::advance(RETRY).await;
+    advance(RETRY).await;
     pass(&mut a).await;
     assert_eq!(world.versions(&hash), [0, 1], "deleted without a grace");
-    tokio::time::advance(GRACE + BOUND).await;
+    advance(GRACE + BOUND).await;
     pass(&mut a).await;
     assert_eq!(world.versions(&hash), [0; 2]);
     assert!(a.state.lock().unwrap().releases.is_empty());
