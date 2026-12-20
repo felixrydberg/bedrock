@@ -26,7 +26,7 @@ fn id(n: u8) -> String {
 #[tokio::test]
 async fn generated_ids_are_valid_identities() {
     let generated = bedrock_lib::uuid();
-    assert!(valid_id(&generated), "{generated}");
+    assert!(bedrock_lib::kv::valid_hex_id(&generated), "{generated}");
     for bad in [
         "",
         "ABCDEF0123456789abcdef0123456789",
@@ -34,7 +34,7 @@ async fn generated_ids_are_valid_identities() {
         "customer-123/store-A",
         &format!("{generated}0"),
     ] {
-        assert!(!valid_id(bad), "{bad}");
+        assert!(!bedrock_lib::kv::valid_hex_id(bad), "{bad}");
     }
 }
 

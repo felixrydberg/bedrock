@@ -17,7 +17,7 @@ use std::sync::{Arc, PoisonError};
 use bedrock_lib::datasets::capabilities::VOLUME;
 use bedrock_lib::membership;
 use bedrock_lib::node::{self, ConfigError, NodeConfig, Role, ServiceConfig};
-use bedrock_lib::placement::{Directory, State};
+use bedrock_lib::placement::{Directory, State, ranges};
 use bedrock_lib::replication::pb::RangeSize;
 use bedrock_lib::s3::S3Config;
 use bedrock_lib::storage::StorageEngine;
@@ -378,10 +378,8 @@ fn sizes(
     directory: &Directory,
     node: &str,
 ) -> Result<Vec<RangeSize>, bedrock_lib::storage::StorageError> {
-    let mut entries = directory.iter().peekable();
     let mut sizes = Vec::new();
-    while let Some((&start, owners)) = entries.next() {
-        let end = entries.peek().map_or(0, |(next, _)| **next);
+    for ((start, end), owners) in ranges(directory) {
         if owners
             .iter()
             .any(|o| o.node == node && o.state != State::Populating)

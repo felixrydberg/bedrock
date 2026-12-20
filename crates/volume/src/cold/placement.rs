@@ -171,13 +171,6 @@ impl Placement for Cells {
     }
 }
 
-/// `[start, end)` cut to `[from, to)`, `end` and `to` 0 meaning 2⁶⁴.
-fn clip(start: u64, end: u64, from: u64, to: u64) -> (u64, u64) {
-    let wide = |e: u64| if e == 0 { 1u128 << 64 } else { u128::from(e) };
-    let end = wide(end).min(wide(to));
-    (start.max(from), if end == 1 << 64 { 0 } else { end as u64 })
-}
-
 #[async_trait]
 impl crate::repair::Peers for Cells {
     async fn sources(&self, start: u64, end: u64) -> Result<Vec<Source>, Status> {
@@ -194,13 +187,15 @@ impl crate::repair::Peers for Cells {
             let table = self.lookup.routes(cell).await?;
             let directory = table.directories.get(VOLUME).cloned().unwrap_or_default();
             let first = placement::start_of(&directory, start);
-            let stop = if end == 0 { u128::MAX } else { u128::from(end) };
+            let stop = placement::span_end(end);
             for (&from, owners) in directory
                 .range(first..)
                 .take_while(|(s, _)| u128::from(**s) < stop)
             {
-                let (part_start, part_end) =
-                    clip(start, end, from, placement::end_of(&directory, from));
+                let (part_start, part_end) = placement::intersection(
+                    (start, end),
+                    (from, placement::end_of(&directory, from)),
+                );
                 let found: Vec<_> = owners
                     .iter()
                     // Node names are unique within a cell only: a sibling cell's owner may share this node's.

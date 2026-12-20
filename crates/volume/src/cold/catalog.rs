@@ -1,6 +1,6 @@
 //! Range-database catalog split/merge planning and maintainer selection.
 
-use bedrock_lib::placement::{Owner, State};
+use bedrock_lib::placement::{Owner, State, intersection, overlaps, span_end};
 
 use super::db::{Catalog, Generation};
 
@@ -21,18 +21,13 @@ pub enum Plan {
     },
 }
 
-/// A span end as a number, 0 meaning 2⁶⁴.
-pub(super) fn top(end: u64) -> u128 {
-    if end == 0 { 1 << 64 } else { end.into() }
-}
-
 /// How to open span `[start, end)` given `catalog`. `retired` means its own database was found retired, so it gets a
 /// new one even though the catalog still names it.
 pub fn plan(catalog: &Catalog, start: u64, end: u64, retired: bool) -> Plan {
     let overlapping: Vec<(u64, u64, Generation)> = catalog
         .spans
         .iter()
-        .filter(|(s, (e, _))| u128::from(**s) < top(end) && top(*e) > u128::from(start))
+        .filter(|(s, (e, _))| overlaps((**s, *e), (start, end)))
         .map(|(s, (e, db))| (*s, *e, *db))
         .collect();
     if let [(s, e, db)] = overlapping[..]
@@ -57,7 +52,7 @@ pub fn plan(catalog: &Catalog, start: u64, end: u64, retired: bool) -> Plan {
         if s < start {
             next.spans.insert(s, (start, served));
         }
-        if top(e) > top(end) {
+        if span_end(e) > span_end(end) {
             let mut above = served;
             if s < start {
                 above = Generation {
@@ -70,8 +65,8 @@ pub fn plan(catalog: &Catalog, start: u64, end: u64, retired: bool) -> Plan {
             }
             next.spans.insert(end, (e, above));
         }
-        let to = if top(e) < top(end) { e } else { end };
-        sources.push((served, s.max(start), to));
+        let (from, to) = intersection((s, e), (start, end));
+        sources.push((served, from, to));
     }
     next.spans.insert(start, (end, db));
     Plan::Create {
@@ -85,7 +80,7 @@ pub fn plan(catalog: &Catalog, start: u64, end: u64, retired: bool) -> Plan {
 /// The database of `catalog` serving `hash`.
 pub(super) fn serving(catalog: &Catalog, hash: u64) -> Option<Generation> {
     let (_, (end, db)) = catalog.spans.range(..=hash).next_back()?;
-    (u128::from(hash) < top(*end)).then_some(*db)
+    (u128::from(hash) < span_end(*end)).then_some(*db)
 }
 
 /// The maintainer of a range: its first owner that is not populating.

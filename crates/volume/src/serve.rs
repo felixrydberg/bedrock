@@ -145,16 +145,9 @@ fn live(leases: &Leases, started: Instant, holder: &pb::Holder) -> bool {
 pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Status> {
-    #[cfg(not(madsim))]
-    {
-        tokio::task::spawn_blocking(work)
-            .await
-            .map_err(|e| Status::internal(format!("a store call failed: {e}")))
-    }
-    #[cfg(madsim)]
-    {
-        Ok(work())
-    }
+    bedrock_lib::blocking(work)
+        .await
+        .map_err(|e| Status::internal(format!("a store call failed: {e}")))
 }
 
 pub(crate) fn status(error: store::Error) -> Status {

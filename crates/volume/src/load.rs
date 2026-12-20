@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
-use bedrock_lib::placement::{LOAD_BUCKETS, sub_bucket};
+use bedrock_lib::placement::{LOAD_BUCKETS, span_end, sub_bucket};
 
 /// What one served append costs per 4 KiB written, on top of one for the request; a read or scan costs one.
 // ponytail: one blended cost; weigh reads and bytes apart if measurements show either dominates a node.
@@ -74,7 +74,7 @@ impl Load {
         *ranges = held
             .iter()
             .map(|&(start, end)| {
-                let end = if end == 0 { 1 << 64 } else { u128::from(end) };
+                let end = span_end(end);
                 match old.get(&start) {
                     Some(range) if range.end == end => (start, range.clone()),
                     _ => {

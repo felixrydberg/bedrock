@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bedrock_lib::actors;
-use bedrock_lib::placement::{Directory, State};
+use bedrock_lib::placement::{Directory, State, overlaps, ranges, span_end};
 use bedrock_lib::relays::client::Holdings;
 use bedrock_lib::replication::pb::Span;
 use bedrock_lib::volume as pb;
@@ -105,9 +105,7 @@ impl Repair {
             ));
         }
         let mut held = false;
-        let mut entries = directory.iter().peekable();
-        while let Some((&start, owners)) = entries.next() {
-            let end = entries.peek().map_or(0, |(next, _)| **next);
+        for ((start, end), owners) in ranges(directory) {
             let generation = generations
                 .get(&start)
                 .and_then(|g| g.get(&self.node))
@@ -415,18 +413,12 @@ impl Repair {
     }
 }
 
-/// Whether `[a.0, a.1)` and `[b.0, b.1)` share a hash, `end` 0 meaning 2⁶⁴.
-fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
-    (a.1 == 0 || b.0 < a.1) && (b.1 == 0 || a.0 < b.1)
-}
-
 /// The fewest sources covering any hash of `[start, end)`: sources of different cells may split it differently.
 fn coverage(sources: &[Source], start: u64, end: u64) -> usize {
-    let top = |e: u64| if e == 0 { 1u128 << 64 } else { u128::from(e) };
-    let (from, to) = (u128::from(start), top(end));
+    let (from, to) = (u128::from(start), span_end(end));
     let mut cuts: Vec<u128> = sources
         .iter()
-        .flat_map(|s| [u128::from(s.start), top(s.end)])
+        .flat_map(|s| [u128::from(s.start), span_end(s.end)])
         .filter(|c| from < *c && *c < to)
         .chain([from])
         .collect();
@@ -434,7 +426,7 @@ fn coverage(sources: &[Source], start: u64, end: u64) -> usize {
     cuts.dedup();
     cuts.iter()
         .map(|&at| {
-            let covers = |s: &&Source| u128::from(s.start) <= at && at < top(s.end);
+            let covers = |s: &&Source| u128::from(s.start) <= at && at < span_end(s.end);
             sources.iter().filter(covers).count()
         })
         .min()

@@ -292,7 +292,7 @@ impl pb::reads_server::Reads for Values {
                 "only customer KV is hosted here",
             ));
         }
-        valid_key_bytes(&request.key)?;
+        kv::valid_key(&request.key)?;
         let record = self.directory.record(&request.namespace, minimum).await?;
         if namespaces::admit_open(&record).is_err() {
             return Err(Status::not_found("namespace not found"));
@@ -345,7 +345,7 @@ async fn get_value(
     Query(query): Query<ReadQuery>,
 ) -> Response {
     let result = async {
-        valid_key_bytes(key.as_bytes())?;
+        kv::valid_key(key.as_bytes())?;
         let record = values
             .record(&tenant, &id, query.directory_min_revision)
             .await?;
@@ -383,7 +383,7 @@ async fn get_metadata(
     Query(query): Query<ReadQuery>,
 ) -> Response {
     let result = async {
-        valid_key_bytes(key.as_bytes())?;
+        kv::valid_key(key.as_bytes())?;
         let record = values
             .record(&tenant, &id, query.directory_min_revision)
             .await?;
@@ -693,7 +693,7 @@ async fn list(
         let limit = query.limit.unwrap_or(1000);
         if !(1..=1000).contains(&limit) || query.prefix.len() > kv::MAX_KEY { return Err(Status::invalid_argument("limit must be 1 to 1000 and prefix at most 512 bytes")); }
         let after = query.cursor.filter(|c| !c.is_empty()).map(|c| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(c).map_err(|_| Status::invalid_argument("invalid cursor"))).transpose()?;
-        if let Some(after) = &after { valid_key_bytes(after)?; }
+        if let Some(after) = &after { kv::valid_key(after)?; }
         let record = values.record(&tenant, &id, query.directory_min_revision).await?;
         let reply = values.call(&record, Operation::List(List { prefix: query.prefix.into_bytes(), after, limit, min_revision: query.min_revision })).await?;
         let keys = reply.items.into_iter().map(listed).collect::<Result<Vec<_>, _>>()?;
@@ -756,22 +756,8 @@ fn bulk_size(count: usize, max: usize) -> Result<(), Status> {
         Ok(())
     }
 }
-fn valid_key_bytes(key: &[u8]) -> Result<(), Status> {
-    if key.is_empty()
-        || key == b"."
-        || key == b".."
-        || key.len() > kv::MAX_KEY
-        || std::str::from_utf8(key).is_err()
-    {
-        Err(Status::invalid_argument(
-            "key must be 1 to 512 UTF-8 bytes, other than . or ..",
-        ))
-    } else {
-        Ok(())
-    }
-}
 fn valid_key(key: &str) -> Result<Vec<u8>, Status> {
-    valid_key_bytes(key.as_bytes())?;
+    kv::valid_key(key.as_bytes())?;
     Ok(key.as_bytes().to_vec())
 }
 fn expiration(at: Option<u64>, ttl: Option<u64>) -> Result<u64, Status> {
@@ -796,18 +782,16 @@ fn expiration(at: Option<u64>, ttl: Option<u64>) -> Result<u64, Status> {
     Ok(at)
 }
 fn stored(value: Vec<u8>, metadata: Option<String>, expiration: u64) -> Result<Stored, Status> {
-    if value.len() > kv::MAX_VALUE
-        || metadata
-            .as_ref()
-            .is_some_and(|m| m.len() > kv::MAX_METADATA)
-    {
-        return Err(Status::resource_exhausted(
-            "value or metadata exceeds KV limit",
-        ));
-    }
+    let limit = |_| Status::resource_exhausted("value or metadata exceeds KV limit");
+    kv::valid_value(&value).map_err(limit)?;
     if let Some(metadata) = &metadata {
-        serde_json::from_str::<Value>(metadata)
-            .map_err(|_| Status::invalid_argument("metadata must be JSON"))?;
+        kv::valid_metadata(metadata).map_err(|error| {
+            if error.code() == tonic::Code::ResourceExhausted {
+                limit(error)
+            } else {
+                error
+            }
+        })?;
     }
     Ok(Stored {
         value,

@@ -4,12 +4,12 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
+use bedrock_lib::placement::span_end;
 use bedrock_lib::storage::KeyRange;
 use bedrock_lib::volume as pb;
 use prost::Message;
 use tonic::Status;
 
-use super::catalog::top;
 use super::db::Database;
 use super::meta::{Meta, data_key, meta_key};
 use super::{BEHIND_WAIT, Cold, status, storage};
@@ -31,7 +31,7 @@ impl Cold {
                 .unwrap_or_else(PoisonError::into_inner)
                 .range(..=(hash, u64::MAX))
                 .next_back()
-                .filter(|((_, end), _)| u128::from(hash) < top(*end))
+                .filter(|((_, end), _)| u128::from(hash) < span_end(*end))
                 .map(|(_, maintained)| maintained.clone());
             if let Some(maintained) = maintained {
                 return Ok((

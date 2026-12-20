@@ -43,11 +43,6 @@ use serde_json::{Value, json};
 pub const SERVICE: &str = "quicksilver";
 pub const DATASET: &str = bedrock_lib::datasets::capabilities::QUICKSILVER;
 pub const NAMESPACE: &str = "infrastructure";
-pub const PREFIX: &str = "kv/namespaces/";
-/// Records this code writes; any other version is refused rather than misread.
-pub const FORMAT_VERSION: u32 = 1;
-/// Per-cell caches keep holder answers for at most this long (fixed, S-18).
-pub const CACHE_TTL_SECONDS: u32 = 60;
 /// Reads, writes and conflicts one operation may go through before giving up.
 const ATTEMPTS: usize = 4;
 const API_TIMEOUT: Duration = Duration::from_secs(10);
@@ -56,7 +51,10 @@ const MAX_TENANT: usize = 32;
 const MAX_TITLE: usize = 512;
 const MAX_REGION: usize = 64;
 
-pub use bedrock_lib::kv::{Lifecycle, Record};
+pub use bedrock_lib::kv::{
+    CACHE_TTL_SECONDS, FORMAT_VERSION, Lifecycle, NAMESPACE_PREFIX as PREFIX, Record,
+    namespace_key as key, storage_id as storage,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -89,44 +87,10 @@ impl std::fmt::Display for Error {
     }
 }
 
-/// The directory key of namespace `id`.
-pub fn key(id: &str) -> Vec<u8> {
-    [PREFIX.as_bytes(), id.as_bytes()].concat()
-}
-
-/// The stable logical storage identity; S-18 stores the actor's bytes in volume range databases.
-pub fn storage(id: &str) -> String {
-    format!("kv/{id}")
-}
-
-pub fn valid_id(id: &str) -> bool {
-    id.len() == 32
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 /// A stored record, validated: unknown versions, mismatched keys and identities, and other cache policies are
 /// corruption, never a namespace.
 pub fn decode(id: &str, bytes: &[u8]) -> Result<Record, Error> {
-    let record = Record::decode(bytes).map_err(|e| Error::Corrupt(e.to_string()))?;
-    let problem = if record.format_version != FORMAT_VERSION {
-        Some("unknown format version")
-    } else if record.id != id || !valid_id(id) {
-        Some("record ID does not match its key")
-    } else if record.storage != storage(id) {
-        Some("storage identity is not derived from the ID")
-    } else if record.cache_ttl_seconds != CACHE_TTL_SECONDS {
-        Some("unsupported cache policy")
-    } else if Lifecycle::try_from(record.state).is_err() {
-        Some("unknown lifecycle state")
-    } else {
-        None
-    };
-    match problem {
-        Some(problem) => Err(Error::Corrupt(format!("{id}: {problem}"))),
-        None => Ok(record),
-    }
+    bedrock_lib::kv::decode_record_checked(id, bytes).map_err(Error::Corrupt)
 }
 
 /// Whether a read or write may use the namespace. A warm value cache also checks a fresh directory read.
@@ -327,7 +291,7 @@ impl Directory {
     }
 
     async fn read(&self, id: &str, min_revision: u64) -> Result<(Option<Record>, u64), Error> {
-        if !valid_id(id) {
+        if !bedrock_lib::kv::valid_hex_id(id) {
             return Err(Error::NotFound);
         }
         let found = self

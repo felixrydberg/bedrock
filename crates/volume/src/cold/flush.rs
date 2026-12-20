@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError};
 
-use bedrock_lib::placement::Directory;
+use bedrock_lib::placement::{self, Directory};
 use bedrock_lib::storage::namespace::Changes;
 use bedrock_lib::storage::{Entry, KeyRange, StorageError};
 use bedrock_lib::volume as pb;
@@ -24,14 +24,10 @@ impl Cold {
     /// longer maintains are closed. Errors are logged per range; one range's trouble does not hold up the others.
     pub async fn tick(&self, directory: &Directory) {
         *self.mark.lock().unwrap_or_else(PoisonError::into_inner) = self.store.unflushed();
-        let mut ranges = Vec::new();
-        let mut entries = directory.iter().peekable();
-        while let Some((&start, owners)) = entries.next() {
-            let end = entries.peek().map_or(0, |(next, _)| **next);
-            if maintainer(owners) == Some(self.node.as_str()) {
-                ranges.push((start, end));
-            }
-        }
+        let ranges: Vec<(u64, u64)> = placement::ranges(directory)
+            .filter(|&(_, owners)| maintainer(owners) == Some(self.node.as_str()))
+            .map(|(span, _)| span)
+            .collect();
         let stale: Vec<Arc<Maintained>> = {
             let mut writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
             let gone: Vec<(u64, u64)> = writers

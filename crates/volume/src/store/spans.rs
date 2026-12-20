@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{MutexGuard, PoisonError};
 
+use bedrock_lib::placement::span_end;
 use bedrock_lib::replication::pb::{RangeSize, Span};
 use bedrock_lib::storage::{ErrorContext, StorageError, StorageResult, WriteBatch};
 use bedrock_lib::volume as pb;
@@ -14,10 +15,6 @@ use super::{Actor, Error, Store, span};
 /// end of the hash space. Touching spans of one generation coalesce.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Spans(BTreeMap<u64, (u128, u64)>);
-
-fn end_of(end: u64) -> u128 {
-    if end == 0 { 1 << 64 } else { u128::from(end) }
-}
 
 impl Spans {
     pub fn contains(&self, hash: u64) -> bool {
@@ -32,7 +29,7 @@ impl Spans {
         self.0
             .range(..=start)
             .next_back()
-            .filter(|(_, (e, _))| end_of(end) <= *e)
+            .filter(|(_, (e, _))| span_end(end) <= *e)
             .map(|(_, (_, generation))| *generation)
     }
 
@@ -44,7 +41,7 @@ impl Spans {
     pub fn overlaps(&self, start: u64, end: u64) -> bool {
         self.0
             .iter()
-            .any(|(s, (e, _))| u128::from(*s) < end_of(end) && *e > u128::from(start))
+            .any(|(s, (e, _))| u128::from(*s) < span_end(end) && *e > u128::from(start))
     }
 
     pub fn add(&mut self, start: u64, end: u64) {
@@ -54,7 +51,7 @@ impl Spans {
     /// Adds `[start, end)` for `generation`, replacing what it overlaps.
     pub fn add_generation(&mut self, start: u64, end: u64, generation: u64) {
         self.remove(start, end);
-        let (mut from, mut to) = (u128::from(start), end_of(end));
+        let (mut from, mut to) = (u128::from(start), span_end(end));
         let touching: Vec<u64> = self
             .0
             .iter()
@@ -70,7 +67,7 @@ impl Spans {
     }
 
     pub fn remove(&mut self, start: u64, end: u64) {
-        let (from, to) = (u128::from(start), end_of(end));
+        let (from, to) = (u128::from(start), span_end(end));
         let cut: Vec<(u64, (u128, u64))> = self
             .0
             .iter()
@@ -414,7 +411,7 @@ impl Store {
     /// below it, or 0 when the range is empty or one hash wide. Placement balances ranges on these (#111 / S-03).
     pub fn size(&self, start: u64, end: u64) -> StorageResult<RangeSize> {
         let bytes = self.engine.approximate_size(&span(start, end))?;
-        let to = if end == 0 { 1 << 64 } else { u128::from(end) };
+        let to = span_end(end);
         let (mut low, mut high) = (u128::from(start), to);
         // Twenty halvings put the middle within a millionth of the span.
         for _ in 0..20 {

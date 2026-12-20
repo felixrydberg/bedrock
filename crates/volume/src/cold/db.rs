@@ -27,25 +27,7 @@ pub trait Database: Send + Sync {
         start: &[u8],
         end: &[u8],
         limit: usize,
-    ) -> StorageResult<(Vec<Entry>, bool)> {
-        let mut from = start.to_vec();
-        let mut entries = Vec::new();
-        let mut bytes = 0;
-        loop {
-            let Some(entry) = self.scan(&from, end, 1).await?.pop() else {
-                return Ok((entries, false));
-            };
-            let size = entry.0.len() + entry.1.len() + 32;
-            if entries.len() == limit
-                || (!entries.is_empty() && bytes + size > crate::store::PAGE_BYTES)
-            {
-                return Ok((entries, true));
-            }
-            from = [entry.0.as_slice(), &[0]].concat();
-            bytes += size;
-            entries.push(entry);
-        }
-    }
+    ) -> StorageResult<(Vec<Entry>, bool)>;
     /// Closes the handle. Closing never deletes database data.
     async fn close(&self) -> StorageResult<()>;
 }
@@ -873,11 +855,14 @@ mod memory {
             let mut bucket = self.bucket();
             // As SlateDB: a source path appears once, and projections do not overlap.
             let mut seen = std::collections::BTreeSet::new();
-            let mut spans: Vec<(u128, u128)> = Vec::new();
+            let mut spans: Vec<(u64, u64)> = Vec::new();
             for (source, start, end) in sources {
-                let top = if *end == 0 { 1 << 64 } else { u128::from(*end) };
-                let span = (u128::from(*start), top);
-                if !seen.insert(source) || spans.iter().any(|(s, e)| span.0 < *e && *s < span.1) {
+                let span = (*start, *end);
+                if !seen.insert(source)
+                    || spans
+                        .iter()
+                        .any(|&other| bedrock_lib::placement::overlaps(span, other))
+                {
                     return Err(StorageError::IoError(context(
                         name,
                         "clone sources repeat or overlap",
