@@ -164,7 +164,6 @@ impl Leader {
                 return Err(error);
             }
         };
-        let mut released = Vec::new();
         let mut state = ns.state.lock().unwrap();
         while state
             .tail
@@ -189,11 +188,10 @@ impl Leader {
         state.durable = sequence;
         state.durable_index = position.index;
         let durable = state.durable;
-        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut state.waiting)
+        let (released, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut state.waiting)
             .into_iter()
             .partition(|(needs, ..)| *needs <= durable);
         state.waiting = waiting;
-        released.extend(ready);
         drop(state);
         for (_, reply, result) in released {
             let _ = reply.send(result);

@@ -293,3 +293,52 @@ fn voter_identity_configuration_requires_complete_unique_processes() {
     invalid.insert("b:7000".into(), "".into());
     assert!(validate_voter_ids(&voters, &invalid).is_err());
 }
+
+#[test]
+fn node_member_populates_fields_and_service_member_delegates() {
+    let node = NodeConfig {
+        node_id: "n1".into(),
+        listen: "0.0.0.0:7000".parse().unwrap(),
+        advertise: Some("10.0.0.1:7000".into()),
+        admin_listen: "127.0.0.1:9000".parse().unwrap(),
+        data_dir: "/tmp/n1".into(),
+        location: crate::node::Location {
+            region: "eu".into(),
+            dc: "eu-1".into(),
+            cell: "eu-1a".into(),
+            failure_domain: "fd1".into(),
+        },
+        budget: crate::node::Budget {
+            cpus: Some(4.0),
+            memory_mb: Some(8192),
+            disk_mb: Some(100_000),
+        },
+        tls: None,
+    };
+    let direct = node_member(&node, "compute", vec!["compute".into()], vec!["kv".into()]);
+    assert_eq!(direct.node_id, "n1");
+    assert_eq!(direct.service, "compute");
+    assert_eq!(direct.region, "eu");
+    assert_eq!(direct.dc, "eu-1");
+    assert_eq!(direct.cell, "eu-1a");
+    assert_eq!(direct.failure_domain, "fd1");
+    assert_eq!(direct.address, "10.0.0.1:7000");
+    assert_eq!(direct.roles, vec!["compute"]);
+    assert_eq!(direct.datasets, vec!["kv"]);
+    assert_eq!(direct.cpus, 4.0);
+    assert_eq!(direct.memory_mb, 8192);
+    assert_eq!(direct.disk_mb, 100_000);
+    assert_eq!(direct.status, pb::member::Status::Ready as i32);
+
+    let config = ServiceConfig {
+        node,
+        roles: vec![crate::node::Role::L2],
+        datasets: vec!["quicksilver".into()],
+        relays: vec![],
+        api: vec![],
+    };
+    let svc = member(&config, "quicksilver");
+    assert_eq!(svc.roles, vec!["l2"]);
+    assert_eq!(svc.datasets, vec!["quicksilver"]);
+    assert_eq!(svc.address, "10.0.0.1:7000");
+}

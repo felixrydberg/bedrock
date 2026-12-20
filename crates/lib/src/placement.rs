@@ -94,6 +94,22 @@ pub fn valid_span(span: &pb::Span) -> bool {
     span.end == 0 || span.end > span.start
 }
 
+/// Whether two half-open ranges `(start, end)` (`end` 0 meaning 2⁶⁴) share a hash; neither range is validated.
+pub fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
+    u128::from(a.0) < span_end(b.1) && u128::from(b.0) < span_end(a.1)
+}
+
+/// The part of `a` inside `b`; they must overlap.
+pub fn intersection(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
+    let start = a.0.max(b.0);
+    let stop = if span_end(a.1) <= span_end(b.1) {
+        a.1
+    } else {
+        b.1
+    };
+    (start, stop)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Populating,
@@ -134,6 +150,16 @@ pub fn end_of(directory: &Directory, start: u64) -> u64 {
         .map_or(0, |(next, _)| *next)
 }
 
+/// Each `((start, end), owners)` of `directory` in start order, where `end` 0 means 2⁶⁴.
+pub fn ranges(directory: &Directory) -> impl Iterator<Item = ((u64, u64), &[Owner])> {
+    let mut entries = directory.iter().peekable();
+    std::iter::from_fn(move || {
+        let (&start, owners) = entries.next()?;
+        let end = entries.peek().map_or(0, |(next, _)| **next);
+        Some(((start, end), owners.as_slice()))
+    })
+}
+
 /// Whether an owner holds its range: `ready` or `leaving`. A `populating` owner may not have the data yet (#22 / B-21).
 /// Serving ([`serves`]) and `full_replica` completeness ([`coverage`]) both count only holders; each adds the owner's
 /// storage health (a quarantined engine refuses reads; a member lists its unhealthy datasets).
@@ -167,16 +193,20 @@ pub fn rank<'a>(
     scored.into_iter().map(|(_, m)| m).collect()
 }
 
-/// FNV-1a over the node ID, then the SplitMix64 finalizer: stable across builds and platforms, unlike `DefaultHasher`.
+/// SplitMix64 finalizer: stable across builds and platforms, unlike `DefaultHasher`.
+pub fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// FNV-1a over the node ID, then [`mix64`]: stable across builds and platforms, unlike `DefaultHasher`.
 pub(crate) fn score(hash: u64, node: &str) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325_u64;
     for byte in node.bytes() {
         h = (h ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
     }
-    let mut z = h ^ hash;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
+    mix64(h ^ hash)
 }
 
 #[cfg(test)]

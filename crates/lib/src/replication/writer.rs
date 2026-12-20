@@ -32,7 +32,7 @@ use super::{Operation, pb};
 use crate::storage::{StorageError, StorageResult};
 
 use leader::Leader;
-use types::{unavailable, validate};
+use types::unavailable;
 
 pub use super::quorum::{MemberCommand, MemberError};
 pub use leadership::RaftService;
@@ -41,7 +41,7 @@ pub use types::Positions;
 pub(crate) use types::encoded_change_len;
 pub use types::{
     Ack, CommitError, Group, MAX_BULK_BYTES, Persistence, PersistenceMetrics, RecoveryLease,
-    Settings, Write,
+    Settings, ValidatedWrite, Write,
 };
 
 pub struct Writer {
@@ -334,7 +334,15 @@ impl Writer {
     }
 
     pub async fn commit(self: &Arc<Self>, write: Write) -> Result<u64, CommitError> {
-        validate(&write)?;
+        self.commit_validated(write.validated()?).await
+    }
+
+    /// Commits a write already checked with [`Write::validated`].
+    pub async fn commit_validated(
+        self: &Arc<Self>,
+        write: ValidatedWrite,
+    ) -> Result<u64, CommitError> {
+        let write = write.0;
         let started = crate::monotonic_now();
         let leader = self.serving_leader().map_err(|_| {
             if self.closed.load(Ordering::SeqCst) {

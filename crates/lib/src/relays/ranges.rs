@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 
 use tonic::Status;
 
-use crate::placement::{Directory, State, valid_span};
+pub use crate::placement::overlaps;
+use crate::placement::{Directory, State, intersection, ranges, valid_span};
 use crate::replication::pb;
 
 /// `(start, end)`, `end` 0 meaning 2⁶⁴.
@@ -24,11 +25,6 @@ fn end(range: Range) -> u128 {
 /// Whether `inner` lies within `outer`, including equal bounds. Ranges are half-open; neither range is validated.
 pub fn within(inner: Range, outer: Range) -> bool {
     inner.0 >= outer.0 && end(inner) <= end(outer)
-}
-
-/// Whether two half-open ranges share a hash; neither range is validated.
-pub fn overlaps(a: Range, b: Range) -> bool {
-    u128::from(a.0) < end(b) && u128::from(b.0) < end(a)
 }
 
 /// The parts of `held` outside the sorted, disjoint `kept` ranges inside it.
@@ -157,13 +153,6 @@ pub fn plan(held: &[Range], stored: &[Range], spans: &[pb::Span]) -> Result<Plan
     Ok(plan)
 }
 
-/// The part of `a` inside `b`; they must overlap.
-fn intersection(a: Range, b: Range) -> Range {
-    let start = a.0.max(b.0);
-    let stop = if end(a) <= end(b) { a.1 } else { b.1 };
-    (start, stop)
-}
-
 /// Nodes whose copy of a dataset is quarantined, each with the quarantined ranges, or none for all of it
 /// ([`crate::membership::quarantined`]).
 pub type Unhealthy = BTreeMap<String, Vec<Range>>;
@@ -190,16 +179,14 @@ fn confirms(
     unhealthy: &Unhealthy,
 ) -> Result<(), String> {
     let directory = directory.ok_or("the directory view has no ranges for the dataset")?;
-    let mut entries = directory.iter().peekable();
     let mut covered = false;
-    while let Some((&start, owners)) = entries.next() {
-        let entry = (start, entries.peek().map_or(0, |(next, _)| **next));
+    for (entry, owners) in ranges(directory) {
         if !overlaps(entry, range) {
             continue;
         }
         covered = true;
         if owners.iter().any(|o| o.node == node) {
-            return Err(format!("still an owner of range {start:016x}"));
+            return Err(format!("still an owner of range {:016x}", entry.0));
         }
         // An unhealthy owner's copy may be the damaged one, so it cannot be why this one goes.
         let part = intersection(entry, range);
@@ -207,7 +194,7 @@ fn confirms(
             .iter()
             .any(|o| o.state == State::Ready && !sick(unhealthy, &o.node, part))
         {
-            return Err(format!("range {start:016x} has no ready owner"));
+            return Err(format!("range {:016x} has no ready owner", entry.0));
         }
     }
     if covered {

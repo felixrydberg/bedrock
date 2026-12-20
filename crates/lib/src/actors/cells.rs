@@ -1,7 +1,7 @@
 //! Topology and sibling-cell volume routes shared by Compute and Volume (#148 / S-20b).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -40,11 +40,7 @@ impl Cells {
     /// The region's topology, at `version` or newer. A storage revision is not a topology version.
     pub async fn topology(&self, region: &str, version: u64) -> Result<Arc<Topology>, Status> {
         let now = crate::monotonic_now();
-        if let Some((topology, read)) = self
-            .topology
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(region)
+        if let Some((topology, read)) = self.topology.lock().unwrap().get(region)
             && now.duration_since(*read) < TOPOLOGY_TTL
             && topology.version >= version
         {
@@ -59,7 +55,7 @@ impl Cells {
                     Status::failed_precondition(format!("unknown region {region}"))
                 }
             })?;
-        let mut cached = self.topology.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut cached = self.topology.lock().unwrap();
         let entry = cached
             .entry(region.to_owned())
             .or_insert_with(|| (Arc::new(topology.clone()), now));
@@ -115,11 +111,7 @@ impl Cells {
                 return Err(Status::failed_precondition(mismatch));
             }
         }
-        let stale = self
-            .stale
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(cell);
+        let stale = self.stale.lock().unwrap().remove(cell);
         let result = if cell == self.location.cell {
             self.client.routes(VOLUME, stale).await
         } else {
@@ -136,7 +128,7 @@ impl Cells {
         };
         self.seen
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap()
             .entry(cell.to_owned())
             .and_modify(|revision| *revision = (*revision).max(table.revision))
             .or_insert(table.revision);
@@ -148,7 +140,7 @@ impl Cells {
     pub fn stale(&self, cell: &str, revision: u64) {
         self.stale
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap()
             .entry(cell.to_owned())
             .and_modify(|previous| *previous = (*previous).max(revision))
             .or_insert(revision);
@@ -156,7 +148,7 @@ impl Cells {
 
     /// A claim failed after selecting its slots. Refresh used cell tables on the next request, without retrying here.
     pub fn refresh_routes(&self) {
-        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = self.seen.lock().unwrap();
         for (cell, revision) in seen.iter() {
             self.stale(cell, *revision);
         }
@@ -164,7 +156,7 @@ impl Cells {
 
     /// A slot refused a topology version. An older failed claim must not evict a newer topology read meanwhile.
     pub fn stale_topology(&self, region: &str, version: u64) {
-        let mut topology = self.topology.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut topology = self.topology.lock().unwrap();
         if topology
             .get(region)
             .is_some_and(|(view, _)| view.version <= version)

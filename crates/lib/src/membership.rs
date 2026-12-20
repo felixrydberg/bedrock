@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use prost::Message;
 use tonic::Status;
 
-use crate::node::ServiceConfig;
+use crate::node::{NodeConfig, ServiceConfig};
 use crate::placement::{Directory, Owner, State, span_end};
 use crate::reconciliation::drain::{self, Drain, Scope};
 use crate::relays::client::{Selection, Session, Target, applied_at};
@@ -96,21 +96,21 @@ pub fn validate(member: &pb::Member) -> Result<(), Status> {
     Ok(())
 }
 
-/// The entry a `bedrock-quicksilver`, `bedrock-kv` or `bedrock-cdn` process announces.
-pub fn member(config: &ServiceConfig, service: &str) -> pb::Member {
-    let node = &config.node;
+/// The membership entry a node announces for `service`, with `roles` and `datasets`.
+pub fn node_member(
+    node: &NodeConfig,
+    service: &str,
+    roles: Vec<String>,
+    datasets: Vec<String>,
+) -> pb::Member {
     pb::Member {
         node_id: node.node_id.clone(),
         service: service.into(),
         region: node.location.region.clone(),
         dc: node.location.dc.clone(),
         cell: node.location.cell.clone(),
-        roles: config
-            .roles
-            .iter()
-            .map(|role| format!("{role:?}").to_lowercase())
-            .collect(),
-        datasets: config.datasets.clone(),
+        roles,
+        datasets,
         cpus: node.budget.cpus.unwrap_or(0.0),
         memory_mb: node.budget.memory_mb.unwrap_or(0),
         disk_mb: node.budget.disk_mb.unwrap_or(0),
@@ -121,6 +121,16 @@ pub fn member(config: &ServiceConfig, service: &str) -> pb::Member {
         damaged: Vec::new(),
         sizes: Vec::new(),
     }
+}
+
+/// The entry a `bedrock-quicksilver`, `bedrock-kv` or `bedrock-cdn` process announces.
+pub fn member(config: &ServiceConfig, service: &str) -> pb::Member {
+    let roles = config
+        .roles
+        .iter()
+        .map(|role| format!("{role:?}").to_lowercase())
+        .collect();
+    node_member(&config.node, service, roles, config.datasets.clone())
 }
 
 /// Damaged ranges are disjoint, non-empty spans in order, at least one.

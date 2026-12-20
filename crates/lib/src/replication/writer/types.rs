@@ -255,10 +255,26 @@ pub(crate) fn encoded_change_len(key: &[u8], value: Option<&[u8]>) -> usize {
     field(change)
 }
 
+/// A [`Write`] that has already passed [`Write::validate`], for [`super::Writer::commit_validated`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedWrite(pub(super) Write);
+
+impl ValidatedWrite {
+    pub fn write(&self) -> &Write {
+        &self.0
+    }
+}
+
 impl Write {
     /// What [`super::Writer::commit`] refuses before taking the write.
     pub fn validate(&self) -> Result<(), CommitError> {
         validate(self)
+    }
+
+    /// Validates this write once for [`super::Writer::commit_validated`].
+    pub fn validated(self) -> Result<ValidatedWrite, CommitError> {
+        validate(&self)?;
+        Ok(ValidatedWrite(self))
     }
 }
 

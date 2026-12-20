@@ -495,3 +495,20 @@ async fn an_upload_made_while_versioning_is_suspended_has_no_version() {
         assert_eq!(version.unwrap().unwrap().id.as_deref(), want);
     }
 }
+
+#[test]
+fn hash_from_proto_and_hashes_of_reject_wrong_lengths() {
+    let h1 = Hash::of(b"one");
+    let h2 = Hash::of(b"two");
+    assert_eq!(Hash::from_proto(&h1.0).unwrap(), h1);
+    let err = Hash::from_proto(&[0u8; 31]).unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(err.message(), "hash must be 32 bytes");
+    assert_eq!(
+        hashes_of(&[h1.0.to_vec(), h2.0.to_vec()]).unwrap(),
+        vec![h1, h2]
+    );
+    let err = hashes_of(&[h1.0.to_vec(), vec![1u8; 33]]).unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(err.message(), "hash must be 32 bytes");
+}

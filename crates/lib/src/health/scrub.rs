@@ -69,15 +69,12 @@ pub fn start(engines: Vec<(String, Arc<dyn StorageEngine>)>) -> JoinHandle<()> {
         loop {
             for (dataset, engine) in &engines {
                 for range in &ranges {
-                    #[cfg(not(madsim))]
                     let result = {
                         let (engine, range) = (engine.clone(), range.clone());
-                        tokio::task::spawn_blocking(move || verify(engine.as_ref(), range.as_ref()))
+                        crate::blocking(move || verify(engine.as_ref(), range.as_ref()))
                             .await
                             .expect("the walk does not panic")
                     };
-                    #[cfg(madsim)]
-                    let result = verify(engine.as_ref(), range.as_ref());
                     let wait = match result {
                         Ok(bytes) => {
                             PAUSE.max(Duration::from_secs_f64(bytes as f64 / BYTES_PER_SECOND))

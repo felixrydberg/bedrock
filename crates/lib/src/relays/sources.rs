@@ -187,37 +187,27 @@ pub struct Spread {
 }
 
 #[derive(Debug)]
-struct Rates {
+struct Sketch {
     started: Instant,
     /// Reads per key this second and last second, in count-min sketches of four rows.
     current: Vec<u32>,
     previous: Vec<u32>,
-    /// Calls this caller has in flight, by peer address.
-    busy: BTreeMap<String, u32>,
-    /// Most caches a key can have: [`SPREAD_MAX`], or fewer when fewer were ready at the last read.
-    limit: usize,
 }
 
-impl Default for Rates {
-    fn default() -> Self {
+impl Sketch {
+    fn new() -> Self {
         Self {
             started: crate::monotonic_now(),
             current: vec![0; 4 * ROW],
             previous: vec![0; 4 * ROW],
-            busy: BTreeMap::new(),
-            limit: SPREAD_MAX,
         }
     }
-}
 
-impl Rates {
     fn slots(hash: u64) -> [usize; 4] {
         std::array::from_fn(|row| {
             // SplitMix64 per row, so rows collide independently.
-            let mut z = hash ^ (row as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            row * ROW + (z ^ (z >> 31)) as usize % ROW
+            let z = placement::mix64(hash ^ (row as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            row * ROW + z as usize % ROW
         })
     }
 
@@ -238,6 +228,25 @@ impl Rates {
         }
         // Whole seconds only, so heat never outlives the second after its own, however late this call comes.
         self.started += Duration::from_secs(elapsed.as_secs());
+    }
+}
+
+#[derive(Debug)]
+struct Rates {
+    sketch: Option<Sketch>,
+    /// Calls this caller has in flight, by peer address.
+    busy: BTreeMap<String, u32>,
+    /// Most caches a key can have: [`SPREAD_MAX`], or fewer when fewer were ready at the last read.
+    limit: usize,
+}
+
+impl Default for Rates {
+    fn default() -> Self {
+        Self {
+            sketch: None,
+            busy: BTreeMap::new(),
+            limit: SPREAD_MAX,
+        }
     }
 }
 
@@ -264,17 +273,21 @@ impl Spread {
             return readers;
         }
         let mut state = self.state.lock().unwrap();
-        state.roll();
         state.limit = SPREAD_MAX.min(readers.len());
-        let slots = Rates::slots(hash);
-        let found = Rates::estimate(&state.current, &slots);
-        let rate = found.max(Rates::estimate(&state.previous, &slots));
-        let caches = (1 + (rate / HOT_READS_PER_SECOND) as usize).min(state.limit);
-        // Least busy among the first `caches`; ties rotate with the read count, so idle caches share the key too.
-        let chosen = (0..caches)
-            .map(|i| (found as usize + i) % caches)
-            .min_by_key(|&i| state.busy.get(&readers[i].address).copied().unwrap_or(0))
-            .unwrap_or(0);
+        let chosen = if let Some(sketch) = state.sketch.as_mut() {
+            sketch.roll();
+            let slots = Sketch::slots(hash);
+            let found = Sketch::estimate(&sketch.current, &slots);
+            let rate = found.max(Sketch::estimate(&sketch.previous, &slots));
+            let caches = (1 + (rate / HOT_READS_PER_SECOND) as usize).min(state.limit);
+            // Least busy among the first `caches`; ties rotate with the read count, so idle caches share the key too.
+            (0..caches)
+                .map(|i| (found as usize + i) % caches)
+                .min_by_key(|&i| state.busy.get(&readers[i].address).copied().unwrap_or(0))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         drop(state);
         let cache = if chosen == 0 { "preferred" } else { "promoted" };
         self.reads.get_or_create(&Choice { cache }).inc();
@@ -286,15 +299,17 @@ impl Spread {
     /// a key.
     pub fn found(&self, hash: u64) {
         let mut state = self.state.lock().unwrap();
-        state.roll();
-        let slots = Rates::slots(hash);
+        let limit = state.limit;
+        let sketch = state.sketch.get_or_insert_with(Sketch::new);
+        sketch.roll();
+        let slots = Sketch::slots(hash);
         for &slot in &slots {
-            state.current[slot] = state.current[slot].saturating_add(1);
+            sketch.current[slot] = sketch.current[slot].saturating_add(1);
         }
-        let rate = Rates::estimate(&state.current, &slots);
+        let rate = Sketch::estimate(&sketch.current, &slots);
         // The read that earns the key another cache this second.
         if rate.is_multiple_of(HOT_READS_PER_SECOND)
-            && ((rate / HOT_READS_PER_SECOND) as usize) < state.limit
+            && ((rate / HOT_READS_PER_SECOND) as usize) < limit
         {
             self.promotions.inc();
         }

@@ -285,10 +285,7 @@ impl<R: Reconcile> Reconciler<R> {
             .saturating_mul(1 << (attempts - 1).min(31))
             .min(self.config.max_backoff);
         self.rng = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.rng;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
+        let z = crate::placement::mix64(self.rng);
         backoff.mul_f64(0.5 + (z >> 11) as f64 / (1u64 << 54) as f64)
     }
 }

@@ -415,3 +415,55 @@ fn a_dc_change_moves_only_the_actors_the_new_dc_ranks_first() {
         Err(Error::Malformed(_))
     ));
 }
+
+#[test]
+fn validate_event_and_kind_label_contracts() {
+    use crate::volume::{InvokeRequest, SocketEvent};
+    assert_eq!(kind_label(Kind::D1 as i32), "d1");
+    assert_eq!(kind_label(999), "unknown");
+    assert_eq!(KindLabel::of(Kind::Kv as i32), KindLabel { kind: "kv" });
+
+    assert!(validate_event(&InvokeRequest::default()).is_ok());
+    assert!(
+        validate_event(&InvokeRequest {
+            payload: b"hi".to_vec(),
+            ..Default::default()
+        })
+        .is_ok()
+    );
+    assert!(
+        validate_event(&InvokeRequest {
+            alarm_ms: Some(10),
+            ..Default::default()
+        })
+        .is_ok()
+    );
+    assert!(
+        validate_event(&InvokeRequest {
+            socket: Some(Box::new(SocketEvent::default())),
+            ..Default::default()
+        })
+        .is_ok()
+    );
+    for conflicting in [
+        InvokeRequest {
+            payload: b"hi".to_vec(),
+            alarm_ms: Some(10),
+            ..Default::default()
+        },
+        InvokeRequest {
+            payload: b"hi".to_vec(),
+            socket: Some(Box::new(SocketEvent::default())),
+            ..Default::default()
+        },
+        InvokeRequest {
+            alarm_ms: Some(10),
+            socket: Some(Box::new(SocketEvent::default())),
+            ..Default::default()
+        },
+    ] {
+        let err = validate_event(&conflicting).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(err.message(), "conflicting actor event fields");
+    }
+}

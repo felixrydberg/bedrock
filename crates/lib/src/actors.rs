@@ -107,6 +107,35 @@ impl Kind {
     }
 }
 
+/// Low-cardinality metric label for a proto `Actor.kind`, falling back to `"unknown"`.
+pub fn kind_label(kind: i32) -> &'static str {
+    Kind::try_from(kind).map_or("unknown", Kind::as_str)
+}
+
+/// Prometheus label set for an actor's [`Kind`].
+#[derive(Clone, Debug, Hash, PartialEq, Eq, prometheus_client::encoding::EncodeLabelSet)]
+pub struct KindLabel {
+    pub kind: &'static str,
+}
+
+impl KindLabel {
+    pub fn of(kind: i32) -> Self {
+        Self {
+            kind: kind_label(kind),
+        }
+    }
+}
+
+/// Rejects an [`crate::volume::InvokeRequest`] carrying more than one of `socket`, `alarm_ms`, or `payload`.
+pub fn validate_event(request: &crate::volume::InvokeRequest) -> Result<(), Status> {
+    if (request.socket.is_some() && (request.alarm_ms.is_some() || !request.payload.is_empty()))
+        || (request.alarm_ms.is_some() && !request.payload.is_empty())
+    {
+        return Err(Status::invalid_argument("conflicting actor event fields"));
+    }
+    Ok(())
+}
+
 /// An actor ID: a region code and 128 bits. Storage and routing keys carry it with the actor namespace's ID.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ActorId {

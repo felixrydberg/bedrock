@@ -56,6 +56,20 @@ pub fn uuid() -> String {
     format!("{bits:032x}")
 }
 
+/// Runs blocking work on Tokio's blocking pool, or inline under madsim where worker threads are absent.
+pub async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    #[cfg(not(madsim))]
+    {
+        tokio::task::spawn_blocking(work).await
+    }
+    #[cfg(madsim)]
+    {
+        Ok(work())
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/lib.rs"]
 mod tests;

@@ -419,3 +419,21 @@ async fn reads_of_many_cold_kv_keys_heat_none() {
         "{metrics}"
     );
 }
+
+#[tokio::test]
+async fn spread_allocates_sketch_lazily_on_first_found() {
+    let spread = Spread::default();
+    assert!(spread.state.lock().unwrap().sketch.is_none());
+    let members = members(&[("a", ""), ("b", "")]);
+    let hash = hash_of("kv", "ns", b"cold");
+    let ranked = placement::rank(hash, members.values());
+    let _busy = spread.busy(&ranked[0].address);
+    let ordered = spread.order(hash, ranked.clone());
+    assert_eq!(ordered[0].node_id, ranked[0].node_id);
+    assert!(
+        spread.state.lock().unwrap().sketch.is_none(),
+        "order and busy do not allocate the sketch"
+    );
+    spread.found(hash);
+    assert!(spread.state.lock().unwrap().sketch.is_some());
+}

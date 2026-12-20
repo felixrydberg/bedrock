@@ -180,14 +180,9 @@ impl Restore for Reinitialise {
                 None => Ok(ranges.to_vec()),
             })
         };
-        #[cfg(not(madsim))]
-        {
-            tokio::task::spawn_blocking(pass)
-                .await
-                .expect("verification does not panic")
-        }
-        #[cfg(madsim)]
-        pass()
+        crate::blocking(pass)
+            .await
+            .expect("verification does not panic")
     }
 
     async fn restore(&self, ranges: &[Range]) -> StorageResult<()> {

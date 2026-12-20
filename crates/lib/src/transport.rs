@@ -57,13 +57,16 @@ enum Outcome {
 
 type Pinned = (Channel, Option<tls::Identity>, tokio::time::Instant);
 
+struct ChannelCache {
+    entries: BTreeMap<(String, Class), Pinned>,
+    swept: tokio::time::Instant,
+}
+
 /// Outbound connections, one per `(peer, class)`, shared by every caller on the node.
 pub struct Peers {
     /// Departed cell members are dropped through [`Peers::forget`] (B-12).
     /// Each with the identity its peer must present, if pinned.
-    channels: Mutex<BTreeMap<(String, Class), Pinned>>,
-    /// When `channels` was last swept for idle entries.
-    swept: Mutex<tokio::time::Instant>,
+    channels: Mutex<ChannelCache>,
     calls: Family<CallLabels, Counter>,
     health: Health,
     tls: Option<Arc<Tls>>,
@@ -79,8 +82,10 @@ impl Peers {
             calls.clone(),
         );
         Peers {
-            channels: Mutex::default(),
-            swept: Mutex::new(crate::monotonic_now()),
+            channels: Mutex::new(ChannelCache {
+                entries: BTreeMap::new(),
+                swept: crate::monotonic_now(),
+            }),
             calls,
             health: Health::new(admin),
             tls: None,
@@ -96,7 +101,7 @@ impl Peers {
 
     /// Pins configured control peers to their certificate identities, including across reconnects.
     pub fn with_identities(mut self, identities: BTreeMap<String, tls::Identity>) -> Self {
-        self.channels.get_mut().unwrap().clear();
+        self.channels.get_mut().unwrap().entries.clear();
         self.identities = identities;
         self
     }
@@ -130,14 +135,14 @@ impl Peers {
         expected: Option<tls::Identity>,
     ) -> Result<Channel, tonic::transport::Error> {
         let now = crate::monotonic_now();
-        let mut channels = self.channels.lock().unwrap();
-        let mut swept = self.swept.lock().unwrap();
-        if now.duration_since(*swept) >= CHANNEL_IDLE_TTL {
-            *swept = now;
-            channels.retain(|_, (_, _, used)| now.duration_since(*used) < CHANNEL_IDLE_TTL);
+        let mut cache = self.channels.lock().unwrap();
+        if now.duration_since(cache.swept) >= CHANNEL_IDLE_TTL {
+            cache.swept = now;
+            cache
+                .entries
+                .retain(|_, (_, _, used)| now.duration_since(*used) < CHANNEL_IDLE_TTL);
         }
-        drop(swept);
-        if let Some((channel, pinned, used)) = channels.get_mut(&(addr.to_owned(), class))
+        if let Some((channel, pinned, used)) = cache.entries.get_mut(&(addr.to_owned(), class))
             && *pinned == expected
         {
             *used = now;
@@ -152,7 +157,9 @@ impl Peers {
             Some(tls) => tls.channel(endpoint, expected.clone()),
             None => endpoint.connect_lazy(),
         };
-        channels.insert((addr.to_owned(), class), (channel.clone(), expected, now));
+        cache
+            .entries
+            .insert((addr.to_owned(), class), (channel.clone(), expected, now));
         Ok(channel)
     }
 
@@ -161,6 +168,7 @@ impl Peers {
         self.channels
             .lock()
             .unwrap()
+            .entries
             .retain(|(peer, _), _| peer != addr);
         self.health.forget(addr);
     }
@@ -200,6 +208,7 @@ impl Peers {
             .channels
             .lock()
             .unwrap()
+            .entries
             .get_mut(&(addr.to_owned(), class))
         {
             *used = crate::monotonic_now();
@@ -329,6 +338,21 @@ pub struct Caller {
 impl Caller {
     pub fn of<T>(request: &tonic::Request<T>) -> Option<&Caller> {
         request.extensions().get::<Caller>()
+    }
+
+    /// Returns the verified mTLS caller, failing with `UNAUTHENTICATED` when absent outside simulation.
+    pub fn require_mtls<T>(request: &tonic::Request<T>) -> Result<Option<Caller>, Status> {
+        #[cfg(not(madsim))]
+        {
+            Self::of(request)
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| Status::unauthenticated("mutual TLS required"))
+        }
+        #[cfg(madsim)]
+        {
+            Ok(Self::of(request).cloned())
+        }
     }
 
     /// Fails unless the caller runs one of `services`, in `cell` when given.

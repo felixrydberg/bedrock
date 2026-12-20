@@ -1263,14 +1263,7 @@ fn unpack(
     request: Request<pb::WriterPacket>,
     voters: &[String],
 ) -> Result<(Option<Caller>, Message, bool), Status> {
-    #[cfg(not(madsim))]
-    let caller = Some(
-        Caller::of(&request)
-            .cloned()
-            .ok_or_else(|| Status::unauthenticated("write Raft traffic requires mutual TLS"))?,
-    );
-    #[cfg(madsim)]
-    let caller = Caller::of(&request).cloned();
+    let caller = Caller::require_mtls(&request)?;
     if let Some(caller) = &caller {
         caller.require(&["api"], None)?;
     }

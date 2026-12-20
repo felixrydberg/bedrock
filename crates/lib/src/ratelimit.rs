@@ -284,7 +284,7 @@ impl Limiter {
             return Ok(());
         };
         let now = monotonic_now();
-        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        let mut table = self.table.lock().unwrap();
         let table = &mut *table;
         let full = exact.is_none()
             && !table.scopes.contains_key(key)

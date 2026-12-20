@@ -350,14 +350,8 @@ pub(super) fn validate_step(
     request: &Request<pb::ControlPacket>,
 ) -> Result<Message, Status> {
     control.healthy()?;
-    #[cfg(not(madsim))]
-    let caller = Some(
-        Caller::of(request)
-            .ok_or_else(|| Status::unauthenticated("cell Raft traffic requires mutual TLS"))?,
-    );
-    #[cfg(madsim)]
-    let caller = Caller::of(request);
-    if let Some(caller) = caller {
+    let caller = Caller::require_mtls(request)?;
+    if let Some(caller) = &caller {
         caller.require(&["relay"], Some(&control.config.cell))?;
     }
     let packet = request.get_ref();
@@ -433,12 +427,7 @@ impl pb::cell_control_server::CellControl for Server {
         &self,
         request: Request<pb::ControlWrite>,
     ) -> Result<Response<pb::ControlWritten>, Status> {
-        #[cfg(not(madsim))]
-        if Caller::of(&request).is_none() {
-            return Err(Status::unauthenticated(
-                "cell operator traffic requires mutual TLS",
-            ));
-        }
+        Caller::require_mtls(&request)?;
         let control = self
             .0
             .as_ref()

@@ -52,3 +52,48 @@ fn validators_accept_valid_inputs_and_reject_bad_ones() {
         tonic::Code::ResourceExhausted
     );
 }
+
+#[test]
+fn decode_record_checked_validates_all_fields() {
+    let id = "0123456789abcdef0123456789abcdef";
+    assert_eq!(namespace_key(id), format!("kv/namespaces/{id}").as_bytes());
+    assert_eq!(storage_id(id), format!("kv/{id}"));
+    let valid = Record {
+        format_version: FORMAT_VERSION,
+        id: id.into(),
+        storage: storage_id(id),
+        cache_ttl_seconds: CACHE_TTL_SECONDS,
+        state: Lifecycle::Active as i32,
+        ..Default::default()
+    };
+    assert_eq!(
+        decode_record_checked(id, &valid.encode_to_vec()),
+        Ok(valid.clone())
+    );
+    for bad in [
+        Record {
+            format_version: 2,
+            ..valid.clone()
+        },
+        Record {
+            id: "ffffffffffffffffffffffffffffffff".into(),
+            ..valid.clone()
+        },
+        Record {
+            storage: "kv/other".into(),
+            ..valid.clone()
+        },
+        Record {
+            cache_ttl_seconds: 30,
+            ..valid.clone()
+        },
+        Record {
+            state: 99,
+            ..valid.clone()
+        },
+    ] {
+        assert!(decode_record_checked(id, &bad.encode_to_vec()).is_err());
+    }
+    assert!(decode_record_checked("not-hex", &valid.encode_to_vec()).is_err());
+    assert!(decode_record_checked(id, &[0xff]).is_err());
+}

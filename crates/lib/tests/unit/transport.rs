@@ -258,7 +258,9 @@ async fn channels_in_use_stay_cached_and_idle_ones_are_swept() {
     let peers = Peers::new(&Admin::new());
     let cached = |addr: &str| {
         let channels = peers.channels.lock().unwrap();
-        channels.contains_key(&(addr.to_owned(), Class::Control))
+        channels
+            .entries
+            .contains_key(&(addr.to_owned(), Class::Control))
     };
     peers.channel("held:1", Class::Control).unwrap();
     peers.channel("idle:1", Class::Control).unwrap();
@@ -273,4 +275,26 @@ async fn channels_in_use_stay_cached_and_idle_ones_are_swept() {
     peers.channel("other:1", Class::Control).unwrap();
     assert!(cached("held:1"), "a call is use");
     assert!(!cached("idle:1"), "an idle channel is swept");
+}
+
+#[test]
+fn caller_require_mtls_enforces_mode_semantics() {
+    let mut with_caller = tonic::Request::new(());
+    let caller = Caller {
+        service: "relay".into(),
+        cell: "c1".into(),
+        node_id: "r1".into(),
+        hosts: vec![],
+    };
+    with_caller.extensions_mut().insert(caller.clone());
+    assert_eq!(Caller::require_mtls(&with_caller).unwrap(), Some(caller));
+
+    let plain = tonic::Request::new(());
+    #[cfg(not(madsim))]
+    assert_eq!(
+        Caller::require_mtls(&plain).unwrap_err().code(),
+        Code::Unauthenticated
+    );
+    #[cfg(madsim)]
+    assert_eq!(Caller::require_mtls(&plain).unwrap(), None);
 }

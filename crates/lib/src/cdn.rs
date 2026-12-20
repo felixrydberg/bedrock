@@ -76,6 +76,19 @@ impl Hash {
         }
         Some(Hash(hash))
     }
+
+    /// Parses a 32-byte SHA-256 from a protobuf `bytes` field.
+    pub fn from_proto(bytes: &[u8]) -> Result<Self, Status> {
+        bytes
+            .try_into()
+            .map(Hash)
+            .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))
+    }
+}
+
+/// Parses a protobuf list of 32-byte artifact hashes.
+pub fn hashes_of(list: &[Vec<u8>]) -> Result<Vec<Hash>, Status> {
+    list.iter().map(|bytes| Hash::from_proto(bytes)).collect()
 }
 
 impl fmt::Display for Hash {

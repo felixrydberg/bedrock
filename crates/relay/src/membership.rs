@@ -269,16 +269,10 @@ fn keep_lost(
     let copying = owners().any(|o| o.state != State::Ready && members.contains_key(&o.node));
     // Replacing `node` repairs each of its ranges from the others, which needs two whole voters there.
     let replaceable = |node: &String| {
-        let mut entries = directory.iter().peekable();
-        while let Some((&start, owners)) = entries.next() {
-            let end = entries.peek().map_or(0, |(next, _)| **next);
-            if owners.iter().any(|o| &o.node == node)
-                && owners.iter().filter(|o| whole(o, start, end)).count() < 2
-            {
-                return false;
-            }
-        }
-        true
+        bedrock_lib::placement::ranges(directory).all(|((start, end), owners)| {
+            !owners.iter().any(|o| &o.node == node)
+                || owners.iter().filter(|o| whole(o, start, end)).count() >= 2
+        })
     };
     let released = if copying {
         None
@@ -469,15 +463,10 @@ pub fn place(
 
 /// The ranges `node` is listed in, in any state.
 fn owned(directory: &Directory, node: &str) -> Vec<pb::Span> {
-    let mut entries = directory.iter().peekable();
-    let mut spans = Vec::new();
-    while let Some((&start, owners)) = entries.next() {
-        if owners.iter().any(|o| o.node == node) {
-            let end = entries.peek().map_or(0, |(next, _)| **next);
-            spans.push(pb::Span { start, end });
-        }
-    }
-    spans
+    bedrock_lib::placement::ranges(directory)
+        .filter(|(_, owners)| owners.iter().any(|o| o.node == node))
+        .map(|((start, end), _)| pb::Span { start, end })
+        .collect()
 }
 
 /// A placement view, its assignment generations and the exact membership revision captured with them.

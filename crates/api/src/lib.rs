@@ -182,16 +182,8 @@ pub fn validate_scopes(policies: &[ratelimit::Policy]) -> Result<(), String> {
     for p in policies.iter().filter(|p| p.key != ratelimit::ANY) {
         let reachable = p.key.split_once('/').is_some_and(|(dataset, namespace)| {
             dataset != "kv"
-                && Write {
-                    dataset: dataset.into(),
-                    namespace: namespace.into(),
-                    key: b"k".to_vec(),
-                    operation: Operation::Delete,
-                    idempotency_key: None,
-                    expected: None,
-                }
-                .validate()
-                .is_ok()
+                && bedrock_lib::replication::materialized::validate_scope(dataset, namespace)
+                    .is_ok()
         });
         if !reachable {
             return Err(format!(
@@ -311,17 +303,22 @@ async fn commit(
         idempotency_key,
         expected,
     };
+    let write = match write.validated() {
+        Ok(write) => write,
+        Err(error) => return answer(StatusCode::BAD_REQUEST, error.to_string()),
+    };
     // Charged last, so a rejected write leaves no bucket. A leadership change between the check and the commit may
     // charge or spare one write; it still gets the writer's answer.
-    if write.validate().is_ok()
-        && writer.serving()
-        && let Err(limited) = api
-            .limits
-            .check(&format!("{}/{}", write.dataset, write.namespace))
+    if writer.serving()
+        && let Err(limited) = api.limits.check(&format!(
+            "{}/{}",
+            write.write().dataset,
+            write.write().namespace
+        ))
     {
         return limited.http();
     }
-    match writer.commit(write).await {
+    match writer.commit_validated(write).await {
         Ok(sequence) => answer(StatusCode::OK, sequence.to_string()),
         Err(error) => {
             let status = match error {

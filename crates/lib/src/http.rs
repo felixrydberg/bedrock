@@ -130,7 +130,10 @@ pub async fn serve(
                     }
                 });
             }
-            Err(error) => tracing::warn!(%error, "accepting an http connection failed"),
+            Err(error) => {
+                tracing::warn!(%error, "accepting an http connection failed");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
         }
     }
 }

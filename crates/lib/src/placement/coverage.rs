@@ -9,7 +9,7 @@ use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 
-use super::{Directory, end_of, holds};
+use super::{Directory, holds};
 use crate::admin::Admin;
 
 /// The size of the 64-bit hash space.
@@ -38,9 +38,8 @@ pub fn coverage(directory: &Directory, replicas: usize, holder: impl Fn(&str) ->
         complete: 0,
         redundant: 0,
     };
-    for (start, owners) in directory {
-        let end = super::span_end(end_of(directory, *start));
-        let width = end - u128::from(*start);
+    for ((start, end), owners) in super::ranges(directory) {
+        let width = super::span_end(end) - u128::from(start);
         let held = owners
             .iter()
             .filter(|o| holds(o) && holder(&o.node))

@@ -23,6 +23,21 @@ pub const RETRY_MS: u64 = 24 * 60 * 60 * 1000;
 pub const EVENT_MS: u64 = 60 * 1000;
 pub const PURGE_GRACE: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 pub const DIRECTORY_REVISION: &str = "bedrock-kv-directory-revision";
+pub const NAMESPACE_PREFIX: &str = "kv/namespaces/";
+/// Namespace directory record version written by this code; any other version is refused rather than misread.
+pub const FORMAT_VERSION: u32 = 1;
+/// Per-cell caches keep holder answers for at most this long (fixed, S-18).
+pub const CACHE_TTL_SECONDS: u32 = 60;
+
+/// The directory key of namespace `id`.
+pub fn namespace_key(id: &str) -> Vec<u8> {
+    [NAMESPACE_PREFIX.as_bytes(), id.as_bytes()].concat()
+}
+
+/// The stable logical storage identity; S-18 stores the actor's bytes in volume range databases.
+pub fn storage_id(id: &str) -> String {
+    format!("kv/{id}")
+}
 
 /// Whether `value` is a 32-character lowercase hexadecimal identifier.
 pub fn valid_hex_id(value: &str) -> bool {
@@ -97,7 +112,7 @@ impl DirectoryView {
                     "quicksilver",
                     "quicksilver",
                     "infrastructure",
-                    format!("kv/namespaces/{id}").as_bytes(),
+                    &namespace_key(id),
                     minimum.max(self.minimum()),
                 )
                 .await
@@ -106,13 +121,14 @@ impl DirectoryView {
                 continue;
             }
             self.observe(found.revision);
-            return decode_record(
+            return decode_record_checked(
                 id,
                 found
                     .value
                     .as_deref()
                     .ok_or_else(|| tonic::Status::not_found("namespace not found"))?,
-            );
+            )
+            .map_err(tonic::Status::data_loss);
         }
         Err(tonic::Status::unavailable(
             "namespace directory advanced during lookup",
@@ -281,20 +297,26 @@ pub async fn call(
     Ok(reply)
 }
 
-fn decode_record(id: &str, bytes: &[u8]) -> Result<Record, tonic::Status> {
-    let record = Record::decode(bytes).map_err(|e| tonic::Status::data_loss(e.to_string()))?;
-    if record.id != id
-        || !valid_hex_id(id)
-        || record.format_version != 1
-        || record.storage != format!("kv/{id}")
-        || record.cache_ttl_seconds != 60
-        || Lifecycle::try_from(record.state).is_err()
-    {
-        return Err(tonic::Status::data_loss(
-            "invalid namespace directory record",
-        ));
+/// Decodes and validates a namespace directory record against its key `id`.
+pub fn decode_record_checked(id: &str, bytes: &[u8]) -> Result<Record, String> {
+    let record = Record::decode(bytes).map_err(|e| e.to_string())?;
+    let problem = if record.format_version != FORMAT_VERSION {
+        Some("unknown format version")
+    } else if record.id != id || !valid_hex_id(id) {
+        Some("record ID does not match its key")
+    } else if record.storage != storage_id(id) {
+        Some("storage identity is not derived from the ID")
+    } else if record.cache_ttl_seconds != CACHE_TTL_SECONDS {
+        Some("unsupported cache policy")
+    } else if Lifecycle::try_from(record.state).is_err() {
+        Some("unknown lifecycle state")
+    } else {
+        None
+    };
+    match problem {
+        Some(problem) => Err(format!("{id}: {problem}")),
+        None => Ok(record),
     }
-    Ok(record)
 }
 
 /// Namespace identity is also the actor namespace; only the ID's hash supplies placement.

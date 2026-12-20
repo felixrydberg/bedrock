@@ -61,10 +61,7 @@ impl fmt::Debug for S3Config {
 }
 
 fn checksum(body: &[u8]) -> String {
-    Sha256::digest(body)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    format!("{:x}", Sha256::digest(body))
 }
 
 fn context(key: &str, detail: &str) -> ErrorContext {

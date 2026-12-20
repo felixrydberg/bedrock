@@ -115,13 +115,10 @@ impl Hub {
                 }
                 replay.append_batch(&events, now)
             };
-            #[cfg(not(madsim))]
-            let result = tokio::task::spawn_blocking(operation)
+            let result = crate::blocking(operation)
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|r| r.map_err(|e| e.to_string()));
-            #[cfg(madsim)]
-            let result = operation().map_err(|e| e.to_string());
             if let Err(error) = result {
                 rebuild_after = crate::monotonic_now() + Duration::from_secs(1);
                 tracing::warn!(%error, "replay persistence disabled; forwarding continues");

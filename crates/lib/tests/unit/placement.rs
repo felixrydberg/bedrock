@@ -115,3 +115,34 @@ fn spans_are_half_open_and_end_zero_is_the_top() {
     assert!(valid_span(&span(0, 0)) && valid_span(&span(1, 2)));
     assert!(!valid_span(&span(2, 2)) && !valid_span(&span(3, 2)));
 }
+
+#[test]
+fn ranges_overlaps_intersection_and_mix64_contracts() {
+    assert!(overlaps((0, 10), (9, 20)));
+    assert!(!overlaps((0, 10), (10, 20)));
+    assert!(overlaps((10, 0), (u64::MAX, 0)));
+    assert_eq!(intersection((5, 20), (10, 15)), (10, 15));
+    assert_eq!(intersection((10, 0), (5, 0)), (10, 0));
+    assert_eq!(intersection((10, 0), (0, 25)), (10, 25));
+
+    let mut dir = Directory::new();
+    let a = vec![Owner {
+        node: "n1".into(),
+        state: State::Ready,
+    }];
+    let b = vec![Owner {
+        node: "n2".into(),
+        state: State::Leaving,
+    }];
+    dir.insert(0, a.clone());
+    dir.insert(100, b.clone());
+    let items: Vec<_> = ranges(&dir).collect();
+    assert_eq!(
+        items,
+        vec![((0, 100), a.as_slice()), ((100, 0), b.as_slice())]
+    );
+    assert!(ranges(&Directory::new()).next().is_none());
+
+    assert_eq!(mix64(0), 0);
+    assert_eq!(mix64(1), 0x5692_161d_100b_05e5);
+}

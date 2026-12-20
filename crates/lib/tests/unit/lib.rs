@@ -12,3 +12,8 @@ async fn uuids_are_version_4_in_cloudflare_shape() {
     assert!("89ab".contains(&id[16..17]));
     assert_ne!(id, uuid());
 }
+
+#[tokio::test]
+async fn blocking_runs_work_and_returns_result() {
+    assert_eq!(blocking(|| 21 * 2).await.unwrap(), 42);
+}
