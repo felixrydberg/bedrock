@@ -19,10 +19,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bedrock_lib::actors::{Kind, SLOTS};
+use bedrock_lib::actors::{KindLabel, SLOTS};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::volume as pb;
-use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
@@ -44,17 +43,6 @@ pub trait Placement: Send + Sync {
 
     /// A claim could not use the selected slots. Refresh obsolete views on the next request, never retry here.
     fn failed(&self, _actor: &pb::Actor, _version: u64, _error: &volume::Error) {}
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-struct KindLabel {
-    kind: &'static str,
-}
-
-fn label(kind: i32) -> KindLabel {
-    KindLabel {
-        kind: Kind::try_from(kind).map_or("unknown", Kind::as_str),
-    }
 }
 
 type Latency = Family<KindLabel, Histogram, fn() -> Histogram>;
@@ -287,7 +275,7 @@ impl Inner {
                 return Err(error.into());
             }
         };
-        let kind = label(actor.kind);
+        let kind = KindLabel::of(actor.kind);
         self.metrics
             .claim
             .get_or_create(&kind)
@@ -333,7 +321,7 @@ impl Inner {
     async fn expired(&self, awake: &Awake) {
         self.metrics
             .expiries
-            .get_or_create(&label(awake.kind))
+            .get_or_create(&KindLabel::of(awake.kind))
             .inc();
         awake.stop().await;
     }

@@ -420,6 +420,9 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
     }
     session.drain().await;
     serving.close().await;
+    if let Err(error) = artifacts.close().await {
+        tracing::warn!(%error, "closing the artifact cache");
+    }
     tracing::info!("shutting down");
     result
 }

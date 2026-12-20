@@ -26,7 +26,6 @@ use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::COMPUTE;
 use bedrock_lib::membership;
 use bedrock_lib::node::{self, ConfigError, NodeConfig};
-use bedrock_lib::replication::pb as rpb;
 use bedrock_lib::volume as pb;
 use serde::Deserialize;
 
@@ -224,25 +223,6 @@ fn sandbox_executor(
     Ok(Arc::new(RustExecutor::new([])))
 }
 
-/// This host as a member of its cell: no datasets, role `compute`, which Gateways pick wake hosts from.
-fn member(node: &NodeConfig) -> rpb::Member {
-    rpb::Member {
-        node_id: node.node_id.clone(),
-        service: COMPUTE.into(),
-        region: node.location.region.clone(),
-        dc: node.location.dc.clone(),
-        cell: node.location.cell.clone(),
-        roles: vec![COMPUTE.into()],
-        cpus: node.budget.cpus.unwrap_or(0.0),
-        memory_mb: node.budget.memory_mb.unwrap_or(0),
-        disk_mb: node.budget.disk_mb.unwrap_or(0),
-        failure_domain: node.location.failure_domain.clone(),
-        status: rpb::member::Status::Ready as i32,
-        address: node.advertised(),
-        ..Default::default()
-    }
-}
-
 /// Runs the host until Ctrl-C or SIGTERM. KV and D1 actors run here; other built-in kinds run in `builtin`. `main` and the simulation both start
 /// here.
 // ponytail: awake actors are not released on shutdown; their slots' 5 s lease lets another host claim them. Events
@@ -297,7 +277,7 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
         peers.clone(),
         config.relays.clone(),
         vec![target],
-        member(node),
+        membership::node_member(node, COMPUTE, vec![COMPUTE.into()], Vec::new()),
         BTreeMap::new(),
     )
     .map_err(|e| ConfigError(e.to_string()))?;

@@ -23,13 +23,12 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use bedrock_lib::actors::{self, ActorId, Kind, Regions, Topology};
+use bedrock_lib::actors::{self, ActorId, KindLabel, Regions, Topology};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::{Client, Location, event_timeout, targeted};
 use bedrock_lib::datasets::capabilities::COMPUTE;
 use bedrock_lib::transport::{Class, Peers};
 use bedrock_lib::volume as pb;
-use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use tonic::{Code, Status};
@@ -102,11 +101,6 @@ struct Place {
     dc: String,
     /// The holder; `host` is empty for a wake on a miss.
     holder: pb::Holder,
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-struct KindLabel {
-    kind: &'static str,
 }
 
 /// A cell Gateway's actor routing.
@@ -234,9 +228,7 @@ impl Router {
                 return Ok(reply.payload);
             }
             self.redirects
-                .get_or_create(&KindLabel {
-                    kind: Kind::try_from(actor.kind).map_or("unknown", Kind::as_str),
-                })
+                .get_or_create(&KindLabel::of(actor.kind))
                 .inc();
             if redirects == REDIRECTS {
                 return Err(Status::unavailable(

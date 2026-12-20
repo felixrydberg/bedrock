@@ -429,6 +429,34 @@ async fn a_torn_foyer_record_is_dropped() {
     assert_eq!(cache.inventory().unwrap(), vec![(a, 1)]);
 }
 
+#[tokio::test]
+async fn artifacts_close_flushes_foyer_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let s3 = Arc::new(InMemory::new());
+    let payload = Bytes::from_static(b"flushed through CacheStorage::close");
+    let hash = {
+        let cache: Arc<dyn CacheStorage> = Arc::new(Foyer::open(dir.path(), 4, 16).await.unwrap());
+        let artifacts = Artifacts::new(
+            Arc::new(S3::new(s3.clone(), None)),
+            cache,
+            StorageHealth::new(&Admin::new()),
+        );
+        let hash = artifacts.upload(body(payload.clone())).await.unwrap();
+        read(&artifacts, &hash).await;
+        artifacts.close().await.unwrap();
+        hash
+    };
+    let reopened = Artifacts::new(
+        Arc::new(S3::new(Arc::new(InMemory::new()), None)),
+        Arc::new(Foyer::open(dir.path(), 4, 16).await.unwrap()),
+        StorageHealth::new(&Admin::new()),
+    );
+    assert_eq!(
+        reopened.lookup(&hash).await.unwrap().as_deref(),
+        Some(payload.as_ref())
+    );
+}
+
 /// Opening drops interrupted writes, misnamed files and files whose contents fail SHA-256; the rest stay listed.
 #[tokio::test]
 #[allow(clippy::disallowed_methods)] // the test damages the adapter's files

@@ -109,6 +109,10 @@ pub trait CacheStorage: Send + Sync {
     fn inventory(&self) -> StorageResult<Vec<(Hash, u64)>>;
     /// Bytes of artifacts in the inventory.
     fn usage(&self) -> StorageResult<u64>;
+    /// Flushes buffered cache state before shutdown.
+    async fn close(&self) -> StorageResult<()> {
+        Ok(())
+    }
 }
 
 #[cfg(not(madsim))]
@@ -191,6 +195,11 @@ impl Artifacts {
     /// Removes the cached copy (#92 / B-44); S3 keeps the artifact.
     pub async fn evict(&self, hash: &Hash) -> StorageResult<()> {
         self.cache.delete(hash).await
+    }
+
+    /// Flushes any buffered local cache state before shutdown.
+    pub async fn close(&self) -> StorageResult<()> {
+        self.cache.close().await
     }
 
     /// The origin, for garbage collection (#92 / B-44).

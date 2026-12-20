@@ -93,7 +93,8 @@ pub struct GatewayConfig {
     /// [`PUBLIC_LIFETIME`].
     #[serde(default = "public_limit")]
     pub public_limit: usize,
-    /// Request rate limits for service `gateway`, scoped by the key's tenant (#102 / B-56).
+    /// Request rate limits for the public listener (`gateway-public` / [`PUBLIC_SERVICE`], scoped by source IP;
+    /// `gateway` / [`SERVICE`] is rejected until a public route enforces tenant admission, #102 / B-56).
     #[serde(default)]
     pub rate_limits: Vec<bedrock_lib::ratelimit::Policy>,
     /// Actor locations a cell Gateway caches.
@@ -441,9 +442,8 @@ impl bedrock_lib::cdn::pb::readiness_server::Readiness for Gateway {
                 let hashes = r
                     .hashes
                     .iter()
-                    .map(|h| <[u8; 32]>::try_from(&h[..]).map(bedrock_lib::cdn::Hash))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))?;
+                    .map(|h| bedrock_lib::cdn::Hash::from_proto(h))
+                    .collect::<Result<Vec<_>, _>>()?;
                 let ready = bedrock_lib::cdn::ready(&client, &hashes).await?;
                 Ok(bedrock_lib::cdn::pb::ReadyReply { ready })
             },
@@ -463,11 +463,7 @@ impl bedrock_lib::volume::actors_server::Actors for Gateway {
     ) -> Result<Response<bedrock_lib::volume::InvokeReply>, Status> {
         use bedrock_lib::volume::actors_client::ActorsClient;
         let body = request.get_ref();
-        if (body.socket.is_some() && (body.alarm_ms.is_some() || !body.payload.is_empty()))
-            || (body.alarm_ms.is_some() && !body.payload.is_empty())
-        {
-            return Err(Status::invalid_argument("conflicting actor event fields"));
-        }
+        bedrock_lib::actors::validate_event(body)?;
         let kind = body.actor.as_ref().map_or(0, |a| a.kind);
         let _d1 = if kind == Kind::D1 as i32 {
             let Ok(permit) = self.d1.try_acquire() else {
@@ -668,17 +664,7 @@ fn join_keys<S>(
 
 /// This Gateway as a member of its cell.
 fn member(node: &NodeConfig) -> pb::Member {
-    pb::Member {
-        node_id: node.node_id.clone(),
-        service: GATEWAY.into(),
-        region: node.location.region.clone(),
-        dc: node.location.dc.clone(),
-        cell: node.location.cell.clone(),
-        failure_domain: node.location.failure_domain.clone(),
-        status: pb::member::Status::Ready as i32,
-        address: node.advertised(),
-        ..Default::default()
-    }
+    membership::node_member(node, GATEWAY, Vec::new(), Vec::new())
 }
 
 /// Runs the node until Ctrl-C or SIGTERM. `main` and the simulation both start here.

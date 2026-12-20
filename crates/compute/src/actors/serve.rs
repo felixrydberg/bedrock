@@ -38,7 +38,7 @@ impl Actors {
         actor: &pb::Actor,
         request: &bedrock_lib::kv::Request,
     ) -> Result<(), Status> {
-        use bedrock_lib::{actors, kv};
+        use bedrock_lib::kv;
         let directory = self
             .kv
             .as_ref()
@@ -73,16 +73,7 @@ impl Actors {
                 "namespace purge grace has not elapsed",
             ));
         }
-        let (topology, _) = actors::Topology::read(&directory.client, &record.home_region, 0)
-            .await
-            .map_err(|e| Status::unavailable(e.to_string()))?;
-        let regions = std::collections::BTreeMap::from([(record.home_region.clone(), topology)]);
-        let canonical = kv::actor(&regions, &record.home_region, &record.id)
-            .map_err(|e| Status::data_loss(e.to_string()))?;
-        if *actor != canonical {
-            return Err(Status::permission_denied("noncanonical KV actor identity"));
-        }
-        Ok(())
+        crate::builtin::verify_kv_actor(&directory.client, actor, &record).await
     }
 }
 
@@ -115,11 +106,7 @@ impl pb::actors_server::Actors for Actors {
             caller.require(&[GATEWAY], Some(&self.holder.cell))?;
         }
         let request = request.into_inner();
-        if request.socket.is_some() && (request.alarm_ms.is_some() || !request.payload.is_empty())
-            || request.alarm_ms.is_some() && !request.payload.is_empty()
-        {
-            return Err(Status::invalid_argument("conflicting actor event fields"));
-        }
+        bedrock_lib::actors::validate_event(&request)?;
         let actor = request
             .actor
             .ok_or_else(|| Status::invalid_argument("missing actor"))?;

@@ -77,8 +77,24 @@ struct D1 {
 #[derive(Debug, PartialEq)]
 pub(crate) struct Refused(pub u16, pub u32, pub String);
 
-fn sql_error(message: impl Into<String>) -> Refused {
+pub(crate) fn sql_error(message: impl Into<String>) -> Refused {
     Refused(400, 7500, message.into())
+}
+
+pub(crate) fn json_response(status: u16, body: Vec<u8>) -> pb::HttpResponse {
+    pb::HttpResponse {
+        status: u32::from(status),
+        headers: vec![pb::Header {
+            name: "content-type".into(),
+            value: "application/json".into(),
+        }],
+        body,
+    }
+}
+
+pub(crate) fn refused_response(refused: Refused) -> pb::HttpResponse {
+    let status = refused.0;
+    json_response(status, envelope(Err(refused)))
 }
 
 enum Failure {
@@ -95,20 +111,12 @@ impl From<Refused> for Failure {
 #[async_trait]
 impl Instance for D1 {
     async fn invoke(&mut self, payload: Vec<u8>) -> Result<Vec<u8>, runtime::Error> {
-        let (status, body) = match self.handle(&payload).await {
-            Ok(result) => (200, envelope(Ok(result))),
-            Err(Failure::Refused(refused)) => (refused.0, envelope(Err(refused))),
+        let response = match self.handle(&payload).await {
+            Ok(result) => json_response(200, envelope(Ok(result))),
+            Err(Failure::Refused(refused)) => refused_response(refused),
             Err(Failure::Volume(error)) => return Err(error.into()),
         };
-        Ok(pb::HttpResponse {
-            status: u32::from(status),
-            headers: vec![pb::Header {
-                name: "content-type".into(),
-                value: "application/json".into(),
-            }],
-            body,
-        }
-        .encode_to_vec())
+        Ok(response.encode_to_vec())
     }
 }
 
@@ -467,9 +475,8 @@ fn statement_result(
     })
 }
 
-/// JSON to SQL, as Cloudflare binds: a BLOB is an array of bytes; objects and other arrays are refused.
-pub(crate) fn to_sql(value: &Json) -> rusqlite::Result<Value> {
-    Ok(match value {
+pub(crate) fn scalar_to_sql(value: &Json) -> Option<Value> {
+    Some(match value {
         Json::Null => Value::Null,
         Json::Bool(b) => Value::Integer(i64::from(*b)),
         Json::Number(n) => match n.as_i64() {
@@ -477,15 +484,25 @@ pub(crate) fn to_sql(value: &Json) -> rusqlite::Result<Value> {
             None => Value::Real(n.as_f64().unwrap_or(f64::NAN)),
         },
         Json::String(s) => Value::Text(s.clone()),
-        Json::Array(items) => Value::Blob(
+        Json::Array(_) | Json::Object(_) => return None,
+    })
+}
+
+/// JSON to SQL, as Cloudflare binds: a BLOB is an array of bytes; objects and other arrays are refused.
+pub(crate) fn to_sql(value: &Json) -> rusqlite::Result<Value> {
+    if let Some(scalar) = scalar_to_sql(value) {
+        return Ok(scalar);
+    }
+    match value {
+        Json::Array(items) => Ok(Value::Blob(
             items
                 .iter()
                 .map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()))
                 .collect::<Option<_>>()
                 .ok_or_else(|| type_error(value))?,
-        ),
-        Json::Object(_) => return Err(type_error(value)),
-    })
+        )),
+        _ => Err(type_error(value)),
+    }
 }
 
 fn type_error(value: &Json) -> rusqlite::Error {

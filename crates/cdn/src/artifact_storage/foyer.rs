@@ -199,4 +199,8 @@ impl CacheStorage for Foyer {
     fn usage(&self) -> StorageResult<u64> {
         Ok(self.held()?.values().sum())
     }
+
+    async fn close(&self) -> StorageResult<()> {
+        Foyer::close(self).await
+    }
 }

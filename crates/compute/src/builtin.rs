@@ -137,6 +137,23 @@ impl Instance for Kv {
     }
 }
 
+pub(crate) async fn verify_kv_actor(
+    client: &bedrock_lib::client::Client,
+    actor: &pb::Actor,
+    record: &kv::Record,
+) -> std::result::Result<(), Status> {
+    let (topology, _) = Topology::read(client, &record.home_region, 0)
+        .await
+        .map_err(|e| Status::unavailable(e.to_string()))?;
+    let regions = BTreeMap::from([(record.home_region.clone(), topology)]);
+    let canonical = kv::actor(&regions, &record.home_region, &record.id)
+        .map_err(|e| Status::data_loss(e.to_string()))?;
+    if *actor != canonical {
+        return Err(Status::permission_denied("noncanonical KV actor identity"));
+    }
+    Ok(())
+}
+
 impl Kv {
     async fn handle(&mut self, payload: &[u8]) -> Result<Reply> {
         let request =
@@ -152,15 +169,7 @@ impl Kv {
             return Err(Status::failed_precondition("namespace is deleting").into());
         }
         if self.verified_region.as_deref() != Some(record.home_region.as_str()) {
-            let (topology, _) = Topology::read(&self.directory.client, &record.home_region, 0)
-                .await
-                .map_err(|e| Status::unavailable(e.to_string()))?;
-            let regions = BTreeMap::from([(record.home_region.clone(), topology)]);
-            let canonical = kv::actor(&regions, &record.home_region, &record.id)
-                .map_err(|e| Status::data_loss(e.to_string()))?;
-            if self.actor != canonical {
-                return Err(Status::permission_denied("noncanonical KV actor identity").into());
-            }
+            verify_kv_actor(&self.directory.client, &self.actor, &record).await?;
             self.verified_region = Some(record.home_region.clone());
         }
         let meta = self.meta().await?;

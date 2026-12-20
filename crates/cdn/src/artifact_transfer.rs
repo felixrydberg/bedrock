@@ -424,6 +424,22 @@ impl Transfer {
         self.metrics.moved("from_peer", &body);
         Ok(Some(body))
     }
+
+    async fn fetch_whole(
+        &self,
+        lane: &str,
+        hash: &Hash,
+        ask: &pb::FetchRequest,
+    ) -> Result<Response<Chunks>, Status> {
+        let got = match ask.held_only {
+            true => self.artifacts.lookup(hash).await,
+            false => self.get(lane, hash, &[]).await,
+        };
+        if ask.read && matches!(got, Ok(Some(_))) {
+            self.usage.read(hash);
+        }
+        answer(hash, got, ask.offset, ask.length, &self.metrics, "to_peer")
+    }
 }
 
 /// `range` of the artifact from `peer` (both ends `0` for the whole), or `None` when it has none.
@@ -722,11 +738,7 @@ pub fn hashes_of(message: &pb::Hashes) -> Result<BTreeSet<Hash>, Status> {
     message
         .hashes
         .iter()
-        .map(|hash| {
-            <[u8; 32]>::try_from(&hash[..])
-                .map(Hash)
-                .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))
-        })
+        .map(|hash| Hash::from_proto(hash))
         .collect()
 }
 
@@ -759,19 +771,9 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
             None => PEER_LANE.to_owned(),
         };
         let ask = request.get_ref();
-        let hash = <[u8; 32]>::try_from(&ask.hash[..])
-            .map(Hash)
-            .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))?;
-        let whole = |got| answer(&hash, got, ask.offset, ask.length, &self.metrics, "to_peer");
+        let hash = Hash::from_proto(&ask.hash)?;
         if ask.offset == 0 && ask.length == 0 {
-            let got = match ask.held_only {
-                true => self.artifacts.lookup(&hash).await,
-                false => self.get(&lane, &hash, &[]).await,
-            };
-            if ask.read && matches!(got, Ok(Some(_))) {
-                self.usage.read(&hash);
-            }
-            return whole(got);
+            return self.fetch_whole(&lane, &hash, ask).await;
         }
         // A range: from the cache, or for a peer that is not asking a holder, the cache and then S3. A holder never asks
         // S3, for the manifest either.
@@ -789,14 +791,7 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
         let Some(manifest) = manifest.await.map_err(status_of)? else {
             // No manifest, as for one stored before them: a held copy within the budget is sliced, and otherwise S3 read
             // whole.
-            let got = match ask.held_only {
-                true => self.artifacts.lookup(&hash).await,
-                false => self.get(&lane, &hash, &[]).await,
-            };
-            if ask.read && matches!(got, Ok(Some(_))) {
-                self.usage.read(&hash);
-            }
-            return whole(got);
+            return self.fetch_whole(&lane, &hash, ask).await;
         };
         let span = span(ask.offset, ask.length, manifest.size)?;
         if ask.read {
@@ -830,11 +825,7 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
             .get_ref()
             .hashes
             .iter()
-            .map(|hash| {
-                <[u8; 32]>::try_from(&hash[..])
-                    .map(|hash| self.usage.reported(&Hash(hash)))
-                    .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))
-            })
+            .map(|hash| Hash::from_proto(hash).map(|hash| self.usage.reported(&hash)))
             .collect::<Result<_, _>>()?;
         Ok(Response::new(pb::Ages {
             millis: ages
@@ -867,9 +858,7 @@ impl pb::artifact_transfer_server::ArtifactTransfer for Transfer {
         if let Some(caller) = Caller::of(&request) {
             caller.require(&["cdn"], None)?;
         }
-        let hash = <[u8; 32]>::try_from(&request.get_ref().hash[..])
-            .map(Hash)
-            .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))?;
+        let hash = Hash::from_proto(&request.get_ref().hash)?;
         // Only what this node knows: asking S3 or peers here could loop between holders.
         match self
             .artifacts
@@ -1034,9 +1023,7 @@ impl pb::retrieval_server::Retrieval for Retrieval {
             None => self.cell.clone(),
         };
         let ask = request.get_ref();
-        let hash = <[u8; 32]>::try_from(&ask.hash[..])
-            .map(Hash)
-            .map_err(|_| Status::invalid_argument("hash must be 32 bytes"))?;
+        let hash = Hash::from_proto(&ask.hash)?;
         let (offset, length) = (ask.offset, ask.length);
         let artifacts = &self.transfer.artifacts;
         let in_l1 = match &self.l1 {

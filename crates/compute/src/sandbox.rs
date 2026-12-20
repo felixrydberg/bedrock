@@ -243,24 +243,6 @@ pub enum D1Path {
 /// Cloudflare's D1 queries per Worker invocation (Workers Paid); a batch counts as one.
 pub const D1_QUERIES: u32 = 1000;
 
-/// A D1 query refused before it reached the database, in Cloudflare's envelope.
-fn d1_refusal(message: &str) -> pb::HttpResponse {
-    let body = json!({
-        "result": null,
-        "success": false,
-        "errors": [{ "code": 7500, "message": message }],
-        "messages": [],
-    });
-    pb::HttpResponse {
-        status: 400,
-        headers: vec![pb::Header {
-            name: "content-type".into(),
-            value: "application/json".into(),
-        }],
-        body: body.to_string().into_bytes(),
-    }
-}
-
 #[derive(Debug, Deserialize)]
 pub struct Statement {
     pub sql: String,
@@ -752,8 +734,8 @@ impl HostChannel for Gate {
         if matches!(op, HostOp::D1 { .. })
             && self.d1_queries.fetch_add(1, Ordering::Relaxed) >= u64::from(D1_QUERIES)
         {
-            return Ok(HostReply::Response(d1_refusal(
-                "Too many API requests by single Worker invocation",
+            return Ok(HostReply::Response(crate::builtin::d1::refused_response(
+                crate::builtin::d1::sql_error("Too many API requests by single Worker invocation"),
             )));
         }
         // The permit is held until a failure is recorded, so the closing gate sees it.
@@ -1079,14 +1061,10 @@ fn statement(
 
 /// JSON to SQL: a blob is `{"blob": [bytes]}`.
 fn to_sql(value: &Json) -> Value {
+    if let Some(scalar) = crate::builtin::d1::scalar_to_sql(value) {
+        return scalar;
+    }
     match value {
-        Json::Null => Value::Null,
-        Json::Bool(b) => Value::Integer(i64::from(*b)),
-        Json::Number(n) => n
-            .as_i64()
-            .map(Value::Integer)
-            .unwrap_or_else(|| Value::Real(n.as_f64().unwrap_or(f64::NAN))),
-        Json::String(s) => Value::Text(s.clone()),
         Json::Object(o) => match o.get("blob").and_then(Json::as_array) {
             Some(bytes) => Value::Blob(
                 bytes
@@ -1096,7 +1074,7 @@ fn to_sql(value: &Json) -> Value {
             ),
             None => Value::Text(value.to_string()),
         },
-        Json::Array(_) => Value::Text(value.to_string()),
+        _ => Value::Text(value.to_string()),
     }
 }
 
