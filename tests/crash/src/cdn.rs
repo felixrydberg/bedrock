@@ -21,7 +21,6 @@
 //!
 //! Every scenario reads the nodes' `/metrics` too. Not deterministic, as the
 //! other real-binary runs: a failure names its seed and keeps its logs.
-#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -45,8 +44,8 @@ use rand::{Rng, SeedableRng};
 use tokio::time::sleep;
 
 use super::{
-    CELL, Cluster, Kind, LIVENESS_BOUND, Node, Options, Outcome, Run, TOKEN, callers,
-    certificate_paths, ready, request, run_with, supervisor,
+    Attempt, CELL, Cluster, Kind, Node, Options, Outcome, Run, TOKEN, broke, callers,
+    certificate_paths, eventually, ready, request, run_with, supervisor, waiting,
 };
 
 pub(crate) const US: &str = "us-1a";
@@ -76,39 +75,6 @@ const US_LAYOUT: [(Kind, &str, usize); 5] = [
 pub async fn run(options: Options) -> Result<Outcome, Violation> {
     let cluster = Cluster::cells(options, &[(CELL, &EU_LAYOUT), (US, &US_LAYOUT)]).await;
     run_with(cluster, &[], drive).await
-}
-
-pub(crate) fn broke(invariant: &'static str, detail: String) -> Violation {
-    Violation { invariant, detail }
-}
-
-/// Waits until `done` holds, or fails with what it last said. A violation it returns as such ends the wait at once.
-pub(crate) async fn eventually(
-    run: &Run,
-    mut done: impl AsyncFnMut() -> Result<(), Attempt>,
-) -> Result<(), Violation> {
-    let deadline = Instant::now() + LIVENESS_BOUND;
-    loop {
-        if let Some(violation) = run.failure.lock().unwrap().clone() {
-            return Err(violation);
-        }
-        match done().await {
-            Ok(()) => return Ok(()),
-            Err(Attempt::Broke(violation)) => return Err(violation),
-            Err(Attempt::Waiting(why)) if Instant::now() >= deadline => return Err(why),
-            Err(Attempt::Waiting(_)) => sleep(Duration::from_millis(500)).await,
-        }
-    }
-}
-
-/// Why a check did not pass yet: it may still come true, or it never can.
-pub(crate) enum Attempt {
-    Waiting(Violation),
-    Broke(Violation),
-}
-
-pub(crate) fn waiting(invariant: &'static str, detail: String) -> Attempt {
-    Attempt::Waiting(broke(invariant, detail))
 }
 
 /// One region's view of the CDN, as a Gateway and a CDN peer of its cell see it.
@@ -464,10 +430,6 @@ fn identity(node: &Node) -> Identity {
     }
 }
 
-pub(crate) fn named<'a>(run: &'a Run, name: &str) -> &'a Arc<Node> {
-    run.cluster.nodes.iter().find(|n| n.name == name).unwrap()
-}
-
 fn cdn_nodes<'a>(run: &'a Run, cell: Option<&str>) -> Vec<&'a Arc<Node>> {
     run.cluster
         .of(Kind::Cdn)
@@ -640,7 +602,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
 
     // 2. Relays die while a deployment publishes.
     let d2 = deployment(seed, "d2", 24, 8 << 10);
-    let relays = ["relay-eu-1", "relay-us-2", "region-eu-1"].map(|name| named(run, name));
+    let relays = ["relay-eu-1", "relay-us-2", "region-eu-1"].map(|name| run.node(name));
     let (first, committed) = tokio::sync::oneshot::channel();
     let (resume, resumed) = tokio::sync::oneshot::channel();
     let publishing = {
@@ -696,10 +658,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         .await
         .map_err(|_| broke("Placed", "no eu table".into()))?;
     let directory = table.directories.get("cdn").cloned().unwrap_or_default();
-    let killed = named(
-        run,
-        &placement::owners(&directory, placement::content(&sha256.0))[0].node,
-    );
+    let killed = run.node(&placement::owners(&directory, placement::content(&sha256.0))[0].node);
     // The repair checked: an artifact of the killed node held by its range's owners alone, so the node replacing it
     // verifiably lacked it (the reads below, and earlier retrievals, fill the caches of the nodes that serve them).
     let mut check = None;
@@ -813,10 +772,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         .await
         .map_err(|_| broke("Placed", "no us table".into()))?;
     let directory = table.directories.get("cdn").cloned().unwrap_or_default();
-    let damaged = named(
-        run,
-        &placement::owners(&directory, placement::content(&sha256.0))[0].node,
-    );
+    let damaged = run.node(&placement::owners(&directory, placement::content(&sha256.0))[0].node);
     // Holders write copies to disk as they cache them, so a kill keeps them (#84 / B-36). Only the artifacts it owns
     // are damaged: its prewarming must fetch each again.
     let owned: Vec<File> = d1
@@ -1007,12 +963,12 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     ));
 
     // 6. Kill bedrock-cdn on a machine; its other processes are unaffected.
-    let cdn = named(run, "cdn-eu-2");
+    let cdn = run.node("cdn-eu-2");
     cluster.kill(cdn);
     kills += 1;
     unaffected(
         run,
-        &[named(run, "quicksilver-eu-2"), named(run, "kv-eu-2")],
+        &[run.node("quicksilver-eu-2"), run.node("kv-eu-2")],
         async || Ok(()),
     )
     .await?;
@@ -1021,8 +977,8 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     run.record("killed cdn-eu-2; quicksilver-eu-2 and kv-eu-2 stayed ready".into());
 
     // 7. Kill bedrock-quicksilver and bedrock-kv on a machine; its bedrock-cdn is unaffected and serves.
-    let others = [named(run, "quicksilver-us-2"), named(run, "kv-us-2")];
-    let cdn = named(run, "cdn-us-2");
+    let others = [run.node("quicksilver-us-2"), run.node("kv-us-2")];
+    let cdn = run.node("cdn-us-2");
     for node in others {
         cluster.kill(node);
         kills += 1;

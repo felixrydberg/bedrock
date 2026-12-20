@@ -1,6 +1,6 @@
 //! Real-binary crash and fault checks for #25 / B-23 Layer 3.
 //!
-//! A run starts the five binaries as processes on loopback ports, with RocksDB, the real namespace engine and an S3
+//! A run starts the Bedrock binaries as processes on loopback ports, with RocksDB, the real namespace engine and an S3
 //! service, writes through the real HTTP API and kills processes with SIGKILL. It reuses the simulation's checker
 //! ([`bedrock_sim::history`]): every acknowledged write, and every copy a node holds, must match the history.
 //!
@@ -87,7 +87,7 @@ pub struct Options {
     pub seed: u64,
     /// How long faults run before the cluster must converge.
     pub safety: Duration,
-    /// The five binaries, built with `--release`.
+    /// Directory holding the Bedrock binaries, built with `--release`.
     pub bins: PathBuf,
     /// Data, configs and logs; a fresh directory per run.
     pub dir: PathBuf,
@@ -991,7 +991,42 @@ struct Run {
     views: Views,
 }
 
+pub(crate) fn broke(invariant: &'static str, detail: String) -> Violation {
+    Violation { invariant, detail }
+}
+
+pub(crate) enum Attempt {
+    Waiting(Violation),
+    Broke(Violation),
+}
+
+pub(crate) fn waiting(invariant: &'static str, detail: String) -> Attempt {
+    Attempt::Waiting(broke(invariant, detail))
+}
+
+async fn eventually(
+    run: &Run,
+    mut done: impl AsyncFnMut() -> Result<(), Attempt>,
+) -> Result<(), Violation> {
+    let deadline = Instant::now() + LIVENESS_BOUND;
+    loop {
+        if let Some(violation) = run.failure.lock().unwrap().clone() {
+            return Err(violation);
+        }
+        match done().await {
+            Ok(()) => return Ok(()),
+            Err(Attempt::Broke(violation)) => return Err(violation),
+            Err(Attempt::Waiting(why)) if Instant::now() >= deadline => return Err(why),
+            Err(Attempt::Waiting(_)) => sleep(Duration::from_millis(500)).await,
+        }
+    }
+}
+
 impl Run {
+    fn node(&self, name: &str) -> &Arc<Node> {
+        self.cluster.nodes.iter().find(|n| n.name == name).unwrap()
+    }
+
     /// The nodes in the cluster now.
     fn active(&self) -> Vec<Arc<Node>> {
         let out = self.out.lock().unwrap();

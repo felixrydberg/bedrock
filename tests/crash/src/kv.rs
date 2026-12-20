@@ -17,8 +17,7 @@
 //!
 //! Superseded by S-18 and left out, as the user decided on 2026-11-30: the per-namespace S3 reader scenarios (cold
 //! open, eviction/reopen, bounded handles, delayed S3 reads, checkpoint publication, relay loss under S3 reads, one
-//! namespace's corruption). Leader changes wait for #75 / B-09b.
-#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+//! namespace's corruption).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -40,7 +39,7 @@ use tokio::time::sleep;
 
 use super::proxy::Mode;
 use super::volume::{HOLDER, Stopping, ready_owners, topology, until_ready};
-use super::{CELL, Cluster, Kind, Node, Options, TOKEN, certificate_paths, request, submit};
+use super::{CELL, Cluster, Kind, Node, Options, TOKEN, broke, certificate_paths, request, submit};
 
 const ROOT: &str = "/client/v4/accounts/tenant/storage/kv/namespaces";
 const WRITERS: usize = 3;
@@ -52,10 +51,6 @@ const BOUND: Duration = Duration::from_secs(120);
 const TTL: u64 = 60;
 /// One REST exchange; a write after a holder kill waits out a slot lease and a wake.
 const TIMEOUT: Duration = Duration::from_secs(30);
-
-fn broke(invariant: &'static str, detail: String) -> Violation {
-    Violation { invariant, detail }
-}
 
 /// One REST call to KV node `node`, through its proxy; `None` when there is no answer.
 async fn rest(

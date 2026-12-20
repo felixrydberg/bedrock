@@ -19,12 +19,7 @@ use tokio::time::sleep;
 
 /// Runs `future` to completion in a fresh deterministic madsim runtime with default config.
 pub fn run<F: Future>(seed: u64, future: F) -> F::Output {
-    run_with(seed, Config::default(), future)
-}
-
-/// Runs `future` to completion in a fresh deterministic madsim runtime with `config`.
-pub fn run_with<F: Future>(seed: u64, config: Config, future: F) -> F::Output {
-    Runtime::with_seed_and_config(seed, config).block_on(future)
+    Runtime::with_seed_and_config(seed, Config::default()).block_on(future)
 }
 
 /// Formats each IP in `ips` as `"{ip}:{port}"`.

@@ -40,11 +40,11 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use tokio::sync::{Notify, oneshot};
 
-use super::cdn::{Attempt, Side, US, back, broke, eventually, metric, named, waiting};
+use super::cdn::{Side, US, back, metric};
 use super::proxy::Mode;
 use super::{
-    CELL, Cluster, DEPLOYMENTS_DOMAIN, GRACE_MS, Kind, Node, Outcome, Run, TOKEN, run_with, submit,
-    supervisor, workerd,
+    Attempt, CELL, Cluster, DEPLOYMENTS_DOMAIN, GRACE_MS, Kind, Node, Outcome, Run, TOKEN, broke,
+    eventually, run_with, submit, supervisor, waiting, workerd,
 };
 
 const EU_LAYOUT: [(Kind, &str, usize); 6] = [
@@ -664,9 +664,9 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     };
     pause(paused, &mut deploying, "RelayKilled").await?;
     let relays = [
-        named(run, "relay-eu-1"),
-        named(run, "relay-us-1"),
-        named(run, "region-eu-1"),
+        run.node("relay-eu-1"),
+        run.node("relay-us-1"),
+        run.node("region-eu-1"),
     ];
     for relay in relays {
         cluster.kill(relay);
@@ -713,7 +713,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         let first = owners
             .first()
             .ok_or_else(|| broke("Placed", format!("{}: no Quicksilver owner", side.cell)))?;
-        quicksilver.push(named(run, &first.node));
+        quicksilver.push(run.node(&first.node));
     }
     let failed = async |gateway| -> Result<f64, Violation> {
         let calls = "bedrock_transport_calls_total";

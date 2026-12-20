@@ -1,6 +1,7 @@
 """Linux regressions for scripts/crash.sh temp-dir cleanup."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -92,7 +93,9 @@ class CrashCleanupTests(unittest.TestCase):
             self.assertTrue((root / "tmp/bedrock-crash-201/faults.log").is_file())
 
     def test_scenario_subcommands_clean_on_pass_and_preserve_on_keep_or_fail(self):
-        for idx, subcommand in enumerate(["volume", "operations", "cdn", "kv"], start=300):
+        for idx, subcommand in enumerate(
+            ["volume", "operations", "cdn", "deploy", "kv"], start=300
+        ):
             with self.subTest(subcommand=subcommand), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 seed = str(idx)
@@ -202,6 +205,114 @@ class CrashCleanupTests(unittest.TestCase):
             )
             self.assertEqual(output.returncode, 0, output.stdout + output.stderr)
             self.assertNotIn("rm", docker_log.read_text().split())
+
+    def test_remove_workerd_dir_on_pass_prune_and_rejects_unsafe_targets(self):
+        pid = os.getpid()
+        tmp_root = Path("/tmp")
+        pass_dir = tmp_root / f"bw-601-{pid}"
+        old_fail_dir = tmp_root / f"bw-602-{pid}"
+        new_fail_dir = tmp_root / f"bw-603-{pid}"
+        symlink_path = tmp_root / f"bw-604-{pid}"
+        crash_stub = (
+            '#!/bin/bash\n'
+            'dir="${BEDROCK_CRASH_DIR:-${TMPDIR:-/tmp}/bedrock-crash-$BEDROCK_CRASH_SEED}"\n'
+            'mkdir -p "$dir"\n'
+            'echo "faults" > "$dir/faults.log"\n'
+            'if [ -n "${WORKERD_MARKER:-}" ]; then\n'
+            '  printf "%s\\n" "$WORKERD_MARKER" > "$dir/workerd-dir"\n'
+            'fi\n'
+            'if [ "$BEDROCK_CRASH_SEED" = "${FAIL_SEED:-}" ]; then\n'
+            '  echo "seed $BEDROCK_CRASH_SEED broke invariant"\n'
+            '  exit 1\n'
+            'fi\n'
+            'echo "CRASH seed=$BEDROCK_CRASH_SEED ok"\n'
+        )
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                fixtures = {"crash": crash_stub}
+
+                pass_dir.mkdir()
+                (pass_dir / "workerd.log").write_text("ok\n")
+                passed = self.run_crash(
+                    root,
+                    ["deploy"],
+                    fixtures=fixtures,
+                    extra_env={
+                        "BEDROCK_CRASH_SEED": "601",
+                        "WORKERD_MARKER": str(pass_dir),
+                    },
+                )
+                self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
+                self.assertFalse(pass_dir.exists())
+
+                old_fail_dir.mkdir()
+                failed_old = self.run_crash(
+                    root,
+                    ["deploy"],
+                    fixtures=fixtures,
+                    extra_env={
+                        "BEDROCK_CRASH_SEED": "602",
+                        "FAIL_SEED": "602",
+                        "WORKERD_MARKER": str(old_fail_dir),
+                        "CRASH_MAX_DIRS": "1",
+                    },
+                )
+                self.assertEqual(failed_old.returncode, 1, failed_old.stdout + failed_old.stderr)
+                self.assertTrue(old_fail_dir.is_dir())
+                old_marker = root / "tmp/bedrock-crash-602/.crash-failed"
+                os.utime(old_marker, (1000, 1000))
+
+                new_fail_dir.mkdir()
+                failed_new = self.run_crash(
+                    root,
+                    ["deploy"],
+                    fixtures=fixtures,
+                    extra_env={
+                        "BEDROCK_CRASH_SEED": "603",
+                        "FAIL_SEED": "603",
+                        "WORKERD_MARKER": str(new_fail_dir),
+                        "CRASH_MAX_DIRS": "1",
+                    },
+                )
+                self.assertEqual(failed_new.returncode, 1, failed_new.stdout + failed_new.stderr)
+                self.assertFalse(old_fail_dir.exists())
+                self.assertTrue(new_fail_dir.is_dir())
+
+                outside = root / "outside-workerd"
+                outside.mkdir()
+                out_res = self.run_crash(
+                    root,
+                    ["deploy"],
+                    fixtures=fixtures,
+                    extra_env={
+                        "BEDROCK_CRASH_SEED": "605",
+                        "WORKERD_MARKER": str(outside),
+                    },
+                )
+                self.assertEqual(out_res.returncode, 0, out_res.stdout + out_res.stderr)
+                self.assertTrue(outside.is_dir())
+
+                target = root / "symlink-target"
+                target.mkdir()
+                symlink_path.symlink_to(target)
+                sym_res = self.run_crash(
+                    root,
+                    ["deploy"],
+                    fixtures=fixtures,
+                    extra_env={
+                        "BEDROCK_CRASH_SEED": "604",
+                        "WORKERD_MARKER": str(symlink_path),
+                    },
+                )
+                self.assertEqual(sym_res.returncode, 0, sym_res.stdout + sym_res.stderr)
+                self.assertTrue(symlink_path.is_symlink())
+                self.assertTrue(target.is_dir())
+        finally:
+            if symlink_path.is_symlink():
+                symlink_path.unlink()
+            for path in (pass_dir, old_fail_dir, new_fail_dir):
+                shutil.rmtree(path, ignore_errors=True)
 
 
 if __name__ == "__main__":

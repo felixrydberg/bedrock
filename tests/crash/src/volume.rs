@@ -12,7 +12,6 @@
 //! must recover every acknowledged commit. The history goes to `bedrock_sim::actors`. As the module docs of the crate
 //! say, SIGKILL keeps the page cache, so a write the slot handed to the kernel survives; fsync loss is the simulation's
 //! (`tests/sim/tests/volume.rs`, the buffered disk of `bedrock_lib::storage::sim`).
-#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

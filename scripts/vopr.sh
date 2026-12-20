@@ -169,7 +169,7 @@ replay() {
 }
 
 case "${1:-}" in
-    quick) "$(binary)" ;;
+    quick) "$(binary)" --test-threads=1 ;;
     sweep) shift; sweep "$@" ;;
     soak)
         export BEDROCK_VOPR_SECONDS="$2" VOPR_TIMEOUT="${VOPR_TIMEOUT:-0}" VOPR_PROFILE="${VOPR_PROFILE:-sim}"
