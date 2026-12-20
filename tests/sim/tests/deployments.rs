@@ -175,6 +175,7 @@ fn gateway(i: usize, ip: &str) -> GatewayConfig {
         node: harness::node(&format!("gateway-{i}"), ip, CELL),
         relays: harness::addresses(&RELAYS, 7000),
         internal_limit: bedrock_gateway::INTERNAL_LIMIT,
+        rate_limits: Vec::new(),
         public_listen: format!("{ip}:7080").parse().unwrap(),
         public_limit: bedrock_gateway::PUBLIC_LIMIT,
         actor_cache: bedrock_gateway::actors::CACHE,

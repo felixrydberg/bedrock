@@ -553,6 +553,7 @@ async fn scenario() -> Vec<String> {
             node: harness::node("gateway", GATEWAY, CELL),
             relays: addresses(&RELAYS),
             internal_limit: bedrock_gateway::INTERNAL_LIMIT,
+            rate_limits: Vec::new(),
             public_listen: format!("{GATEWAY}:7080").parse().unwrap(),
             public_limit: bedrock_gateway::PUBLIC_LIMIT,
             actor_cache: bedrock_gateway::actors::CACHE,
