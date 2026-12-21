@@ -5,11 +5,11 @@ use tokio::time::sleep;
 async fn cached_values_expire_and_never_answer_a_newer_minimum_revision() {
     let cache = ValueCache::new(&Admin::new(), 1 << 20);
     cache.fill_at("a", b"k", b"v", 0, 5, bedrock_lib::monotonic_now());
-    assert_eq!(cache.get("a", b"k", 5), Some((b"v".to_vec(), 5)));
+    assert_eq!(cache.get("a", b"k", 5), Some((Bytes::from_static(b"v"), 5)));
     assert_eq!(cache.get("a", b"k", 6), None);
     assert_eq!(cache.get("b", b"k", 0), None, "namespaces are separate");
     cache.fill_at("a", b"k", b"older", 0, 4, bedrock_lib::monotonic_now());
-    assert_eq!(cache.get("a", b"k", 0), Some((b"v".to_vec(), 5)));
+    assert_eq!(cache.get("a", b"k", 0), Some((Bytes::from_static(b"v"), 5)));
 
     sleep(Duration::from_secs(CACHE_TTL_SECONDS.into())).await;
     assert_eq!(cache.get("a", b"k", 0), None);
@@ -175,7 +175,10 @@ fn a_newer_revision_replaces_a_cached_key_only_when_it_fits_its_namespace_share(
     let cache = ValueCache::new(&Admin::new(), 8 * 128);
     read(&cache, "a", b"k");
     cache.fill_at("a", b"k", &[0; 127], 0, 2, bedrock_lib::monotonic_now());
-    assert_eq!(cache.get("a", b"k", 1), Some((vec![0; 100], 1)));
+    assert_eq!(
+        cache.get("a", b"k", 1),
+        Some((Bytes::from(vec![0; 100]), 1))
+    );
     assert_eq!(cache.get("a", b"k", 2), None);
     {
         let state = cache.inner.lock().unwrap();
@@ -193,7 +196,10 @@ fn a_newer_revision_replaces_a_cached_key_only_when_it_fits_its_namespace_share(
     );
 
     cache.fill_at("a", b"k", &[0; 126], 0, 2, bedrock_lib::monotonic_now());
-    assert_eq!(cache.get("a", b"k", 2), Some((vec![0; 126], 2)));
+    assert_eq!(
+        cache.get("a", b"k", 2),
+        Some((Bytes::from(vec![0; 126]), 2))
+    );
     assert_eq!(cache.inner.lock().unwrap().total, 128);
 }
 
@@ -308,7 +314,7 @@ fn share_and_pressure_victims_commit_only_after_admission() {
         }
         // The 100-byte fill needs both namespace victims and a 90-byte global victim, even when replacing a resident.
         assert_eq!(cache.inner.lock().unwrap().total, 800);
-        let previous = resident.then(|| (vec![0; 18], 1));
+        let previous = resident.then(|| (Bytes::from(vec![0; 18]), 1));
         assert_eq!(cache.get("a", b"2", 0), previous);
         cache.fill_at("a", b"2", &[0; 98], 0, 2, bedrock_lib::monotonic_now());
         assert_eq!(
@@ -316,7 +322,7 @@ fn share_and_pressure_victims_commit_only_after_admission() {
             if reject {
                 previous
             } else {
-                Some((vec![0; 98], 2))
+                Some((Bytes::from(vec![0; 98]), 2))
             }
         );
         for key in [b"0", b"1"] {

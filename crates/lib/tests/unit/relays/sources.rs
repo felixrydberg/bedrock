@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use tokio::time::sleep;
 
 use super::*;
@@ -436,4 +438,20 @@ async fn spread_allocates_sketch_lazily_on_first_found() {
     );
     spread.found(hash);
     assert!(spread.state.lock().unwrap().sketch.is_some());
+}
+
+#[test]
+fn kv_readers_overflow_over_32_members_matches_placement_rank() {
+    let health = Health::new(&Admin::new());
+    let mut map = BTreeMap::new();
+    for i in 0..48 {
+        let id = format!("kv-{i:02}");
+        map.insert(id.clone(), member(&id, "d1"));
+    }
+    let hash = hash_of("kv", "ns", b"many-nodes");
+    let ranked = ids(&placement::rank(hash, map.values()));
+    assert_eq!(ids(&readers(map.values(), &health, hash)), ranked);
+
+    open(&health, &ranked[0]);
+    assert_eq!(ids(&readers(map.values(), &health, hash)), ranked[1..]);
 }

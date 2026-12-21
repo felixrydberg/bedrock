@@ -28,7 +28,20 @@ use tonic::Status;
 use crate::namespaces;
 use crate::storage::ValueCache;
 
-type Landed = (u64, Result<pb::GetReply, Status>);
+#[derive(Clone)]
+struct LocalReply {
+    revision: u64,
+    value: Option<(Bytes, u64)>,
+}
+
+enum ReadValue {
+    /// Already validated on `fetch` and expiry-checked via cached `expiration`.
+    Encoded(Bytes),
+    /// Decoded and validated once from a remote peer `pb::GetReply`.
+    Decoded(Stored),
+}
+
+type Landed = (u64, Result<LocalReply, Status>);
 
 #[derive(Clone)]
 pub struct Values {
@@ -114,20 +127,15 @@ impl Values {
     }
 
     /// The peer endpoint never forwards to another cache: a miss goes straight to the actor.
-    async fn local(
-        &self,
-        record: &Record,
-        key: &[u8],
-        minimum: u64,
-    ) -> Result<pb::GetReply, Status> {
-        if let Some((bytes, revision)) = self.cache.get(&record.id, key, minimum) {
-            let value = decode(&bytes)?;
-            if !value.expired(bedrock_lib::wall_ms() / 1000) {
-                return Ok(pb::GetReply {
-                    revision,
-                    value: Some(bytes),
-                });
-            }
+    async fn local(&self, record: &Record, key: &[u8], minimum: u64) -> Result<LocalReply, Status> {
+        if let Some((bytes, revision, expiration)) =
+            self.cache.get_with_expiration(&record.id, key, minimum)
+            && !expired(expiration)
+        {
+            return Ok(LocalReply {
+                revision,
+                value: Some((bytes, expiration)),
+            });
         }
         let accept = |(asked, answer): &Landed| match answer {
             Ok(reply) => reply.revision >= minimum,
@@ -140,20 +148,15 @@ impl Values {
             })
             .await
             .1?;
-        if let Some(bytes) = &reply.value
-            && decode(bytes)?.expired(bedrock_lib::wall_ms() / 1000)
+        if let Some((_, expiration)) = reply.value
+            && expired(expiration)
         {
             reply.value = None;
         }
         Ok(reply)
     }
 
-    async fn fetch(
-        &self,
-        record: &Record,
-        key: &[u8],
-        minimum: u64,
-    ) -> Result<pb::GetReply, Status> {
+    async fn fetch(&self, record: &Record, key: &[u8], minimum: u64) -> Result<LocalReply, Status> {
         // A delayed fetch must not start a new 60-second freshness window on arrival.
         let started = bedrock_lib::monotonic_now();
         let reply = self
@@ -175,24 +178,35 @@ impl Values {
                 "holder returned another key or an old revision",
             ));
         }
-        let value = item
-            .value
-            .filter(|value| !value.expired(bedrock_lib::wall_ms() / 1000));
-        let expiration = value.as_ref().map_or(0, |v| v.expiration);
-        let value = value.map(|value| value.encode_to_vec());
-        if let Some(bytes) = &value {
-            self.cache
-                .fill_at(&record.id, key, bytes, expiration, reply.revision, started);
+        let value = match item.value {
+            Some(v) => {
+                let v = stored(v.value, v.metadata, v.expiration)
+                    .map_err(|_| Status::data_loss("invalid stored value"))?;
+                (!v.expired(bedrock_lib::wall_ms() / 1000)).then_some(v)
+            }
+            None => None,
+        };
+        let value = value.map(|v| {
+            let expiration = v.expiration;
+            let bytes = Bytes::from(v.encode_to_vec());
+            self.cache.fill_at_bytes(
+                &record.id,
+                key,
+                bytes.clone(),
+                expiration,
+                reply.revision,
+                started,
+            );
             let hash = placement::hash_of("kv", &record.id, key);
             if let Ok(members) = self.members.members()
-                && placement::rank(hash, members.values())
-                    .first()
-                    .is_some_and(|preferred| preferred.node_id != self.node_id)
+                && preferred_node(hash, members.values())
+                    .is_some_and(|preferred| preferred != self.node_id)
             {
                 self.extra_fills.inc();
             }
-        }
-        Ok(pb::GetReply {
+            (bytes, expiration)
+        });
+        Ok(LocalReply {
             revision: reply.revision,
             value,
         })
@@ -203,7 +217,7 @@ impl Values {
         record: &Record,
         key: &[u8],
         minimum: u64,
-    ) -> Result<pb::GetReply, Status> {
+    ) -> Result<(u64, Option<ReadValue>), Status> {
         let started = bedrock_lib::monotonic_now();
         let result = self.read_through(record, key, minimum).await;
         self.latency
@@ -216,56 +230,70 @@ impl Values {
         record: &Record,
         key: &[u8],
         minimum: u64,
-    ) -> Result<pb::GetReply, Status> {
+    ) -> Result<(u64, Option<ReadValue>), Status> {
         let members = self.members.members()?;
         let candidates = self.client.kv_caches(members.values(), &record.id, key);
         let mut last = Status::unavailable("no healthy KV cache in this cell");
         for member in candidates {
             let _busy = self.client.spread().busy(&member.address);
-            let result = if member.node_id == self.node_id {
-                self.local(record, key, minimum).await
-            } else {
-                let mut request = tonic::Request::new(pb::GetRequest {
-                    dataset: "kv".into(),
-                    namespace: record.id.clone(),
-                    key: key.to_vec(),
-                    min_revision: minimum,
-                });
-                request
-                    .metadata_mut()
-                    .insert(kv::DIRECTORY_REVISION, self.directory.minimum().into());
-                let result = self
-                    .client
-                    .call_member(member, |channel| async move {
-                        let response = pb::reads_client::ReadsClient::new(channel)
-                            .max_decoding_message_size(kv::MAX_MESSAGE_BYTES)
-                            .max_encoding_message_size(kv::MAX_MESSAGE_BYTES)
-                            .get(request)
-                            .await?;
-                        let observed = kv::directory_revision(response.metadata())?;
-                        Ok(tonic::Response::new((response.into_inner(), observed)))
-                    })
-                    .await;
-                result.map(|(reply, observed)| {
+            if member.node_id == self.node_id {
+                match self.local(record, key, minimum).await {
+                    Ok(reply) if reply.revision >= minimum => {
+                        let value = reply.value.map(|(bytes, _)| ReadValue::Encoded(bytes));
+                        if value.is_some() {
+                            self.client.kv_found(&record.id, key);
+                        }
+                        return Ok((reply.revision, value));
+                    }
+                    Ok(_) => last = Status::data_loss("cache returned an old revision"),
+                    Err(error) if kv::terminal_read_error(&error) => return Err(error),
+                    Err(error) => last = error,
+                }
+                continue;
+            }
+            let mut request = tonic::Request::new(pb::GetRequest {
+                dataset: "kv".into(),
+                namespace: record.id.clone(),
+                key: key.to_vec(),
+                min_revision: minimum,
+            });
+            request
+                .metadata_mut()
+                .insert(kv::DIRECTORY_REVISION, self.directory.minimum().into());
+            let result = self
+                .client
+                .call_member(member, |channel| async move {
+                    let response = pb::reads_client::ReadsClient::new(channel)
+                        .max_decoding_message_size(kv::MAX_MESSAGE_BYTES)
+                        .max_encoding_message_size(kv::MAX_MESSAGE_BYTES)
+                        .get(request)
+                        .await?;
+                    let observed = kv::directory_revision(response.metadata())?;
+                    Ok(tonic::Response::new((response.into_inner(), observed)))
+                })
+                .await
+                .map(|(reply, observed)| {
                     self.directory.observe(observed);
                     reply
-                })
-            };
+                });
             match result {
                 Ok(reply) if reply.revision >= minimum => {
-                    if let Some(bytes) = &reply.value
-                        && decode(bytes)?.expired(bedrock_lib::wall_ms() / 1000)
-                    {
-                        return Ok(pb::GetReply {
-                            value: None,
-                            ..reply
-                        });
-                    }
-                    if reply.value.is_some() {
+                    let value = match reply.value {
+                        Some(bytes) => {
+                            let stored = decode(&bytes)?;
+                            if stored.expired(bedrock_lib::wall_ms() / 1000) {
+                                None
+                            } else {
+                                Some(ReadValue::Decoded(stored))
+                            }
+                        }
+                        None => None,
+                    };
+                    if value.is_some() {
                         self.client.kv_found(&record.id, key);
                     }
                     // Do not cache a peer answer: it would reset the source cache's TTL.
-                    return Ok(reply);
+                    return Ok((reply.revision, value));
                 }
                 Ok(_) => last = Status::data_loss("cache returned an old revision"),
                 Err(error) if kv::terminal_read_error(&error) => return Err(error),
@@ -297,10 +325,13 @@ impl pb::reads_server::Reads for Values {
         if namespaces::admit_open(&record).is_err() {
             return Err(Status::not_found("namespace not found"));
         }
-        let mut response = tonic::Response::new(
-            self.local(&record, &request.key, request.min_revision)
-                .await?,
-        );
+        let local = self
+            .local(&record, &request.key, request.min_revision)
+            .await?;
+        let mut response = tonic::Response::new(pb::GetReply {
+            revision: local.revision,
+            value: local.value.map(|(bytes, _)| bytes.to_vec()),
+        });
         response
             .metadata_mut()
             .insert(kv::DIRECTORY_REVISION, self.directory.minimum().into());
@@ -349,16 +380,17 @@ async fn get_value(
         let record = values
             .record(&tenant, &id, query.directory_min_revision)
             .await?;
-        let reply = values
+        let (revision, value) = values
             .read(&record, key.as_bytes(), query.min_revision)
             .await?;
-        let stored = reply
-            .value
-            .as_deref()
-            .map(decode)
-            .transpose()?
-            .ok_or_else(|| Status::not_found("key not found"))?;
-        Ok::<_, Status>((reply.revision, stored.value))
+        let stored = match value {
+            Some(ReadValue::Encoded(bytes)) => {
+                Stored::decode(bytes).map_err(|e| Status::data_loss(e.to_string()))?
+            }
+            Some(ReadValue::Decoded(stored)) => stored,
+            None => return Err(Status::not_found("key not found")),
+        };
+        Ok::<_, Status>((revision, stored.value))
     }
     .await;
     match result {
@@ -387,15 +419,16 @@ async fn get_metadata(
         let record = values
             .record(&tenant, &id, query.directory_min_revision)
             .await?;
-        let reply = values
+        let (_, value) = values
             .read(&record, key.as_bytes(), query.min_revision)
             .await?;
-        let stored = reply
-            .value
-            .as_deref()
-            .map(decode)
-            .transpose()?
-            .ok_or_else(|| Status::not_found("key not found"))?;
+        let stored = match value {
+            Some(ReadValue::Encoded(bytes)) => {
+                Stored::decode(bytes).map_err(|e| Status::data_loss(e.to_string()))?
+            }
+            Some(ReadValue::Decoded(stored)) => stored,
+            None => return Err(Status::not_found("key not found")),
+        };
         metadata(&stored.metadata)
     }
     .await;
@@ -726,6 +759,26 @@ fn metadata(value: &Option<String>) -> Result<Value, Status> {
         .transpose()
         .map(|v| v.unwrap_or(Value::Null))
         .map_err(|_| Status::data_loss("stored metadata is not JSON"))
+}
+fn expired(expiration: u64) -> bool {
+    expiration != 0 && expiration <= bedrock_lib::wall_ms() / 1000
+}
+fn node_score(hash: u64, node: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in node.bytes() {
+        h = (h ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    placement::mix64(h ^ hash)
+}
+fn preferred_node<'a>(
+    hash: u64,
+    members: impl IntoIterator<Item = &'a pb::Member>,
+) -> Option<&'a str> {
+    members
+        .into_iter()
+        .map(|m| (node_score(hash, &m.node_id), m.node_id.as_str()))
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(a.1)))
+        .map(|(_, id)| id)
 }
 fn decode(bytes: &[u8]) -> Result<Stored, Status> {
     let value = Stored::decode(bytes).map_err(|e| Status::data_loss(e.to_string()))?;

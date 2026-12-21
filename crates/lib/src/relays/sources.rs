@@ -7,7 +7,7 @@
 //! with its applied revision; the caller reports it through [`Sources::behind`] and tries the next candidate. A report
 //! only saves later callers that round trip and never proves a holder fresh. Customer KV has no ranges: [`readers`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -139,20 +139,69 @@ pub fn readers<'a>(
     health: &Health,
     hash: u64,
 ) -> Vec<&'a pb::Member> {
-    let ready = members
+    const INLINE: usize = 32;
+    let mut ready = members
         .into_iter()
         .filter(|m| m.status == pb::member::Status::Ready as i32);
-    healthy(health, placement::rank(hash, ready))
+    let Some(first) = ready.next() else {
+        return Vec::new();
+    };
+    let mut inline = [(0u64, Candidate(first)); INLINE];
+    inline[0] = (placement::score(hash, &first.node_id), Candidate(first));
+    let mut len = 1;
+    let mut overflow: Option<Vec<(u64, Candidate<'a>)>> = None;
+    for m in ready {
+        let item = (placement::score(hash, &m.node_id), Candidate(m));
+        if let Some(vec) = overflow.as_mut() {
+            vec.push(item);
+        } else if len < INLINE {
+            inline[len] = item;
+            len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(INLINE * 2);
+            vec.extend_from_slice(&inline);
+            vec.push(item);
+            overflow = Some(vec);
+        }
+    }
+    if let Some(mut scored) = overflow {
+        scored.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.0.node_id.cmp(&b.1.0.node_id))
+        });
+        let candidates: Vec<Candidate<'a>> = scored.into_iter().map(|(_, c)| c).collect();
+        health.route(&candidates).into_iter().map(|c| c.0).collect()
+    } else {
+        inline[..len].sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.0.node_id.cmp(&b.1.0.node_id))
+        });
+        let mut candidates = [Candidate(first); INLINE];
+        for i in 0..len {
+            candidates[i] = inline[i].1;
+        }
+        health
+            .route(&candidates[..len])
+            .into_iter()
+            .map(|c| c.0)
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct Candidate<'a>(&'a pb::Member);
+
+impl AsRef<str> for Candidate<'_> {
+    fn as_ref(&self) -> &str {
+        self.0.address.as_str()
+    }
 }
 
 /// `candidates` in order without open breakers, or all of them when every breaker is open.
 fn healthy<'a>(health: &Health, candidates: Vec<&'a pb::Member>) -> Vec<&'a pb::Member> {
-    let addresses: Vec<&str> = candidates.iter().map(|m| m.address.as_str()).collect();
-    let usable: BTreeSet<&str> = health.route(&addresses).into_iter().copied().collect();
-    candidates
-        .into_iter()
-        .filter(|m| usable.contains(m.address.as_str()))
-        .collect()
+    let wrapped: Vec<Candidate<'a>> = candidates.into_iter().map(Candidate).collect();
+    health.route(&wrapped).into_iter().map(|c| c.0).collect()
 }
 
 /// Most cell value caches one hot customer-KV key is spread over (#88 / B-41).
@@ -179,11 +228,27 @@ struct Choice {
 /// for a value the cache admits. Caches never copy from each other, which would restart the window; reads without a
 /// minimum revision may see an older live value after a newer one (`kv_actor.tla` `SpreadAgree`). Spreading spreads
 /// reads, not the writer's capacity.
-#[derive(Default)]
 pub struct Spread {
     state: Mutex<Rates>,
     reads: Family<Choice, Counter>,
+    preferred: Counter,
+    promoted: Counter,
     promotions: Counter,
+}
+
+impl Default for Spread {
+    fn default() -> Self {
+        let reads: Family<Choice, Counter> = Family::default();
+        let preferred = reads.get_or_create(&Choice { cache: "preferred" }).clone();
+        let promoted = reads.get_or_create(&Choice { cache: "promoted" }).clone();
+        Self {
+            state: Mutex::default(),
+            reads,
+            preferred,
+            promoted,
+            promotions: Counter::default(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -222,7 +287,8 @@ impl Sketch {
         if elapsed < SECOND {
             return;
         }
-        self.previous = std::mem::replace(&mut self.current, vec![0; 4 * ROW]);
+        std::mem::swap(&mut self.previous, &mut self.current);
+        self.current.fill(0);
         if elapsed >= 2 * SECOND {
             self.previous.fill(0);
         }
@@ -236,6 +302,8 @@ struct Rates {
     sketch: Option<Sketch>,
     /// Calls this caller has in flight, by peer address.
     busy: BTreeMap<String, u32>,
+    /// Total calls in flight across all peers; lets `order()` skip `busy` lookups when idle.
+    in_flight: u32,
     /// Most caches a key can have: [`SPREAD_MAX`], or fewer when fewer were ready at the last read.
     limit: usize,
 }
@@ -245,6 +313,7 @@ impl Default for Rates {
         Self {
             sketch: None,
             busy: BTreeMap::new(),
+            in_flight: 0,
             limit: SPREAD_MAX,
         }
     }
@@ -281,17 +350,24 @@ impl Spread {
             let rate = found.max(Sketch::estimate(&sketch.previous, &slots));
             let caches = (1 + (rate / HOT_READS_PER_SECOND) as usize).min(state.limit);
             // Least busy among the first `caches`; ties rotate with the read count, so idle caches share the key too.
-            (0..caches)
-                .map(|i| (found as usize + i) % caches)
-                .min_by_key(|&i| state.busy.get(&readers[i].address).copied().unwrap_or(0))
-                .unwrap_or(0)
+            if state.in_flight == 0 || caches == 1 {
+                (found as usize) % caches
+            } else {
+                (0..caches)
+                    .map(|i| (found as usize + i) % caches)
+                    .min_by_key(|&i| state.busy.get(&readers[i].address).copied().unwrap_or(0))
+                    .unwrap_or(0)
+            }
         } else {
             0
         };
         drop(state);
-        let cache = if chosen == 0 { "preferred" } else { "promoted" };
-        self.reads.get_or_create(&Choice { cache }).inc();
-        readers[..=chosen].rotate_right(1);
+        if chosen == 0 {
+            self.preferred.inc();
+        } else {
+            self.promoted.inc();
+            readers[..=chosen].rotate_right(1);
+        }
         readers
     }
 
@@ -316,17 +392,17 @@ impl Spread {
     }
 
     /// A call to `address` is in flight until the returned guard drops.
-    pub fn busy(&self, address: &str) -> Busy<'_> {
-        *self
-            .state
-            .lock()
-            .unwrap()
-            .busy
-            .entry(address.to_owned())
-            .or_default() += 1;
+    pub fn busy<'a>(&'a self, address: &'a str) -> Busy<'a> {
+        let mut state = self.state.lock().unwrap();
+        state.in_flight += 1;
+        if let Some(count) = state.busy.get_mut(address) {
+            *count += 1;
+        } else {
+            state.busy.insert(address.to_owned(), 1);
+        }
         Busy {
             spread: self,
-            address: address.to_owned(),
+            address,
         }
     }
 }
@@ -334,16 +410,17 @@ impl Spread {
 /// One call in flight to a peer, for [`Spread::order`]'s load balance.
 pub struct Busy<'a> {
     spread: &'a Spread,
-    address: String,
+    address: &'a str,
 }
 
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
         let mut state = self.spread.state.lock().unwrap();
-        if let Some(count) = state.busy.get_mut(&self.address) {
+        state.in_flight -= 1;
+        if let Some(count) = state.busy.get_mut(self.address) {
             *count -= 1;
-            if *count == 0 {
-                state.busy.remove(&self.address);
+            if *count == 0 && state.busy.len() > 256 {
+                state.busy.retain(|_, c| *c > 0);
             }
         }
     }

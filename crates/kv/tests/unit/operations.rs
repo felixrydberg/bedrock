@@ -93,3 +93,33 @@ fn malformed_cache_envelopes_are_errors_instead_of_key_absence() {
         tonic::Code::DataLoss
     );
 }
+
+#[test]
+fn preferred_node_matches_placement_rank_first() {
+    let members: Vec<pb::Member> = (0..12)
+        .map(|i| pb::Member {
+            node_id: format!("kv-{i:02}"),
+            address: format!("10.0.0.{}:9000", i + 1),
+            status: pb::member::Status::Ready as i32,
+            ..Default::default()
+        })
+        .collect();
+    for i in 0..64u64 {
+        let hash = placement::hash_of("kv", "ns", &i.to_be_bytes());
+        let ranked = placement::rank(hash, members.iter());
+        assert_eq!(
+            preferred_node(hash, members.iter()),
+            ranked.first().map(|m| m.node_id.as_str())
+        );
+    }
+    assert_eq!(preferred_node(42, std::iter::empty()), None);
+}
+
+#[test]
+fn expiration_helper_matches_stored_expired() {
+    let now_s = bedrock_lib::wall_ms() / 1000;
+    assert!(!expired(0));
+    assert!(expired(now_s));
+    assert!(expired(now_s.saturating_sub(10)));
+    assert!(!expired(now_s.saturating_add(60)));
+}
