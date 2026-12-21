@@ -39,16 +39,42 @@ impl L1 {
 #[async_trait]
 impl CacheStorage for L1 {
     async fn put(&self, hash: &Hash, mut body: Body) -> StorageResult<()> {
-        let mut bytes = Vec::new();
-        while let Some(piece) = body.next().await {
-            let piece = piece?;
-            // Checked as it streams, so a body too large to keep is never buffered.
-            if (bytes.len() + piece.len()) as u64 + Self::ENTRY > self.capacity {
-                return Ok(());
+        let bytes = match body.next().await {
+            None => {
+                if Self::ENTRY > self.capacity {
+                    return Ok(());
+                }
+                Bytes::new()
             }
-            bytes.extend_from_slice(&piece);
-        }
-        let bytes = Bytes::from(bytes);
+            Some(first) => {
+                let first = first?;
+                if first.len() as u64 + Self::ENTRY > self.capacity {
+                    return Ok(());
+                }
+                match body.next().await {
+                    None => first,
+                    Some(second) => {
+                        let second = second?;
+                        let len = first.len() + second.len();
+                        if len as u64 + Self::ENTRY > self.capacity {
+                            return Ok(());
+                        }
+                        let mut all = Vec::with_capacity(len);
+                        all.extend_from_slice(&first);
+                        all.extend_from_slice(&second);
+                        while let Some(piece) = body.next().await {
+                            let piece = piece?;
+                            // Checked as it streams, so a body too large to keep is never buffered.
+                            if (all.len() + piece.len()) as u64 + Self::ENTRY > self.capacity {
+                                return Ok(());
+                            }
+                            all.extend_from_slice(&piece);
+                        }
+                        Bytes::from(all)
+                    }
+                }
+            }
+        };
         let size = bytes.len() as u64 + Self::ENTRY;
         let mut entries = self.entries.lock().unwrap();
         let (cache, used) = &mut *entries;

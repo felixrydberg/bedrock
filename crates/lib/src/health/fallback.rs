@@ -21,6 +21,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use axum::body::Bytes;
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -35,7 +36,7 @@ use crate::storage::{ErrorContext, StorageEngine, StorageError, StorageResult, W
 /// revision 5 may be answered at view revision 100.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
-    pub value: Option<Vec<u8>>,
+    pub value: Option<Bytes>,
     pub revision: u64,
 }
 
@@ -312,7 +313,7 @@ impl<K: ?Sized + Sync> Tier<K> for CacheTier<K> {
             return Err(error);
         };
         Ok(Read::Found(Found {
-            value: Some(value.to_vec()),
+            value: Some(Bytes::copy_from_slice(value)),
             revision: u64::from_be_bytes(header[..8].try_into().unwrap()),
         }))
     }

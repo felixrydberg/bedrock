@@ -535,3 +535,84 @@ fn the_grace_must_exceed_the_publishers_bound() {
     let defaults = config(default_grace_s(), default_orphan_grace_s());
     assert!(defaults.validate().is_ok());
 }
+
+#[tokio::test]
+async fn steady_state_pass_skips_empty_store_write() {
+    struct CountingStore {
+        inner: MemoryEngine,
+        writes: AtomicUsize,
+    }
+    impl StorageEngine for CountingStore {
+        fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+            self.inner.get(key)
+        }
+        fn scan(&self, range: &KeyRange) -> StorageResult<bedrock_lib::storage::Scan<'_>> {
+            self.inner.scan(range)
+        }
+        fn write(&self, batch: WriteBatch) -> StorageResult<()> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.inner.write(batch)
+        }
+        fn revision(&self, name: &str) -> StorageResult<Option<u64>> {
+            self.inner.revision(name)
+        }
+        fn snapshot(&self) -> StorageResult<Box<dyn bedrock_lib::storage::Snapshot + '_>> {
+            self.inner.snapshot()
+        }
+        fn restore(&self, snapshot: &dyn bedrock_lib::storage::Snapshot) -> StorageResult<()> {
+            self.inner.restore(snapshot)
+        }
+        fn disk_usage(&self) -> StorageResult<u64> {
+            self.inner.disk_usage()
+        }
+        fn health(&self) -> StorageResult<()> {
+            self.inner.health()
+        }
+    }
+
+    let engine = Arc::new(MemoryEngine::new("cdn"));
+    let hash = Hash([9; 32]);
+    let ref_key = format!("ref/{hash}/dep1");
+    engine
+        .put(
+            &bedrock_lib::storage::l2_key(
+                placement::content(&hash.0),
+                NAMESPACE,
+                ref_key.as_bytes(),
+            ),
+            b"",
+        )
+        .unwrap();
+    let store = Arc::new(CountingStore {
+        inner: MemoryEngine::new("cdn-gc"),
+        writes: AtomicUsize::new(0),
+    });
+    let dir = Directory::from([(
+        0,
+        vec![Owner {
+            node: "a".into(),
+            state: State::Ready,
+        }],
+    )]);
+    let collector = Collector::open(
+        engine,
+        store.clone(),
+        Box::new(move || Ok((BTreeMap::new(), dir.clone()))),
+        "a".into(),
+        Arc::new(Memory::default()),
+        Proven::default(),
+        &GcConfig {
+            grace_s: 60,
+            orphan_grace_s: 600,
+        },
+    )
+    .unwrap();
+
+    // First pass records the newly retained artifact.
+    collector.pass().await.unwrap();
+    assert_eq!(store.writes.load(Ordering::Relaxed), 1);
+    // Steady-state passes with no changes skip writing an empty batch.
+    collector.pass().await.unwrap();
+    collector.pass().await.unwrap();
+    assert_eq!(store.writes.load(Ordering::Relaxed), 1);
+}

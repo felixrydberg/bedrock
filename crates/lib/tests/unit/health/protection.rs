@@ -98,7 +98,7 @@ impl Tier<Get> for Source {
             return Err(unavailable());
         }
         Ok(Read::Found(Found {
-            value: Some(key.key.clone().into_bytes()),
+            value: Some(key.key.clone().into_bytes().into()),
             revision,
         }))
     }

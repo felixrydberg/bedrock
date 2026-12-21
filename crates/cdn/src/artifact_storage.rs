@@ -51,7 +51,17 @@ pub fn body(bytes: Bytes) -> Body {
 
 /// Reads a whole body. Only for artifacts within [`BUDGET`]: larger ones move in chunks.
 pub async fn collect(mut body: Body) -> StorageResult<Bytes> {
-    let mut all = Vec::new();
+    let Some(first) = body.next().await else {
+        return Ok(Bytes::new());
+    };
+    let first = first?;
+    let Some(second) = body.next().await else {
+        return Ok(first);
+    };
+    let second = second?;
+    let mut all = Vec::with_capacity(first.len() + second.len());
+    all.extend_from_slice(&first);
+    all.extend_from_slice(&second);
     while let Some(chunk) = body.next().await {
         all.extend_from_slice(&chunk?);
     }
@@ -186,10 +196,23 @@ impl Artifacts {
 
     /// The cached artifacts with their sizes, as [`Artifacts::inventory`] has them (#92 / B-44's storage pressure).
     pub fn sizes(&self) -> StorageResult<std::collections::BTreeMap<Hash, u64>> {
+        Ok(self.inventory_sorted()?.into_iter().collect())
+    }
+
+    /// The cached artifacts with their sizes, in hash order, without rebuilding a map or set.
+    pub(crate) fn inventory_sorted(&self) -> StorageResult<Vec<(Hash, u64)>> {
         if !self.healthy() {
             return Err(quarantined());
         }
-        Ok(self.cache.inventory()?.into_iter().collect())
+        self.cache.inventory()
+    }
+
+    /// Bytes of cached artifacts, or an error when the cache is quarantined.
+    pub(crate) fn usage(&self) -> StorageResult<u64> {
+        if !self.healthy() {
+            return Err(quarantined());
+        }
+        self.cache.usage()
     }
 
     /// Removes the cached copy (#92 / B-44); S3 keeps the artifact.
@@ -368,7 +391,7 @@ impl Artifacts {
     }
 
     /// Whether the cache is in service; a quarantined one is bypassed.
-    fn healthy(&self) -> bool {
+    pub(crate) fn healthy(&self) -> bool {
         self.health
             .state(DATASET, LAYER)
             .is_none_or(|state| state == State::Healthy)

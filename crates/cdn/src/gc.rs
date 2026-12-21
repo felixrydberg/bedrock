@@ -261,14 +261,19 @@ impl Collector {
             return Ok(());
         }
         let mut retained = BTreeSet::new();
-        for entry in self
-            .engine
-            .scan(&l2_span(0, 0))
-            .map_err(|e| e.to_string())?
-        {
-            let (physical, _) = entry.map_err(|e| e.to_string())?;
-            if let Some(hash) = l2_parts(&physical).and_then(|(_, key)| ref_hash(key)) {
-                retained.insert(hash);
+        for ((start, end), owners) in placement::ranges(&directory) {
+            if !owners.iter().any(|owner| owner.node == self.me) {
+                continue;
+            }
+            for entry in self
+                .engine
+                .scan(&l2_span(start, end))
+                .map_err(|e| e.to_string())?
+            {
+                let (physical, _) = entry.map_err(|e| e.to_string())?;
+                if let Some(hash) = l2_parts(&physical).and_then(|(_, key)| ref_hash(key)) {
+                    retained.insert(hash);
+                }
             }
         }
         // The ref keys of a range handed to another node leave too; those releases are its new owners' to see.
@@ -325,12 +330,14 @@ impl Collector {
                 batch.put(release_key(object), release.version.as_bytes().to_vec());
             }
             // Memory follows the store only once the store has it.
-            self.store.write(batch).map_err(|e| e.to_string())?;
-            for object in dropped {
-                state.releases.remove(&object);
+            if !batch.ops.is_empty() || !batch.revisions.is_empty() {
+                self.store.write(batch).map_err(|e| e.to_string())?;
+                for object in dropped {
+                    state.releases.remove(&object);
+                }
+                state.releases.extend(recorded);
+                state.retained = retained;
             }
-            state.releases.extend(recorded);
-            state.retained = retained;
         }
         let now = bedrock_lib::monotonic_now();
         let due: Vec<(Object, String)> = self

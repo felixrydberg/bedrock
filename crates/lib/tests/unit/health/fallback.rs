@@ -50,7 +50,7 @@ fn fake(name: &'static str, answer: StorageResult<Read>) -> Arc<Fake> {
 
 fn found(value: Option<&[u8]>, revision: u64) -> StorageResult<Read> {
     Ok(Read::Found(Found {
-        value: value.map(<[u8]>::to_vec),
+        value: value.map(Bytes::copy_from_slice),
         revision,
     }))
 }
@@ -190,7 +190,7 @@ async fn cached(tier: &CacheTier<str>) -> Read {
 
 fn at(value: Option<&[u8]>, revision: u64) -> Found {
     Found {
-        value: value.map(<[u8]>::to_vec),
+        value: value.map(Bytes::copy_from_slice),
         revision,
     }
 }

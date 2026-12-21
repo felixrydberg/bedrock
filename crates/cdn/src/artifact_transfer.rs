@@ -996,8 +996,7 @@ impl Retrieval {
             lane: lane.to_owned(),
             hash: *hash,
         };
-        // ponytail: `Found` holds a `Vec`, so each retrieval copies the artifact once; make it `Bytes` if that shows.
-        let found = self.chain.read(&get, 0).await?.value.map(Bytes::from);
+        let found = self.chain.read(&get, 0).await?.value;
         // A read keeps the artifact in use here, an L1 hit included; the holders it came from recorded it too (#92 /
         // B-44).
         if found.is_some() {
@@ -1035,9 +1034,13 @@ impl pb::retrieval_server::Retrieval for Retrieval {
             None => artifacts.held_size(&hash).await.ok().flatten(),
         };
         let whole = offset == 0 && length == 0;
+        let over_budget = match held {
+            Some(size) => size > BUDGET,
+            None => artifacts.over_budget(&hash).await,
+        };
         // Read whole only within the budget, and for a range only from a copy held here (#96 / B-49).
         let mut failed = None;
-        if (whole || held.is_some()) && !artifacts.over_budget(&hash).await {
+        if (whole || held.is_some()) && !over_budget {
             match self.get_artifact(&lane, &hash).await {
                 Err(error) => failed = Some(error),
                 got => return answer(&hash, got, offset, length, &self.metrics, "to_caller"),
@@ -1087,7 +1090,7 @@ impl pb::retrieval_server::Retrieval for Retrieval {
 
 fn found(bytes: Bytes) -> Read {
     Read::Found(Found {
-        value: Some(bytes.to_vec()),
+        value: Some(bytes),
         revision: 0,
     })
 }
@@ -1129,8 +1132,9 @@ impl Tier<Get> for L1 {
     async fn fill(&self, key: &Get, found: &Found) -> StorageResult<()> {
         match &found.value {
             Some(bytes) => {
-                let bytes = Bytes::copy_from_slice(bytes);
-                self.0.put(&key.hash, artifact_storage::body(bytes)).await
+                self.0
+                    .put(&key.hash, artifact_storage::body(bytes.clone()))
+                    .await
             }
             None => Ok(()),
         }
