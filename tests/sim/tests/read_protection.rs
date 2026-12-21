@@ -71,7 +71,7 @@ impl Tier<Get> for S3 {
         sleep(Duration::from_millis(thread_rng().gen_range(5..50))).await;
         *self.running.lock().unwrap().get_mut(&key.cell).unwrap() -= 1;
         Ok(Read::Found(Found {
-            value: Some(key.key.clone().into_bytes()),
+            value: Some(key.key.clone().into_bytes().into()),
             revision: 1,
         }))
     }
