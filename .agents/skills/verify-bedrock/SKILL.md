@@ -26,7 +26,7 @@ Two isolated verification modes are supported depending on what you are proving:
    - `vopr` runs `scripts/vopr.sh` (`quick`, `replay`, `sweep`, `soak`) with `VOPR_JOBS=4`.
 2. **Real compiled binaries against SeaweedFS S3 (requires Docker Desktop or a reachable S3 endpoint):**
    - `stack launch` builds `bedrock-api`, `bedrock-relay`, and `bedrock-quicksilver` into `~/bedrock-verify-<checkout>` (`-j 4`), allocates fresh loopback ports, creates `/tmp/bedrock-verify-<run_id>/`, uses a disposable bucket `<bucket>-<run_id>`, and waits until `GET /ready` returns `200` on every node before returning.
-   - `crash <scenario>` wraps `scripts/crash.sh` (`run`, `volume`, `operations`, `cdn`, `kv`) using RocksDB + SeaweedFS container `bedrock-crash-s3` on `:8333`.
+   - `crash <scenario>` wraps `scripts/crash.sh` (`run`, `volume`, `operations`, `cdn`, `kv`, `deploy`) using RocksDB + SeaweedFS container `bedrock-crash-s3` on `:8333` (`deploy` also needs `workerd`).
 
 Never share a `CARGO_TARGET_DIR` across checkouts or mix normal and `cfg(madsim)` builds in one target directory. Never start a heavy job (`cargo test --workspace`, `vopr`, `crash`, or `scripts/tlc.sh`) while another heavy job is already running.
 
@@ -38,7 +38,7 @@ Run this first whenever starting verification or diagnosing a failure:
 python3 .agents/skills/verify-bedrock/scripts/control-bedrock.py doctor
 ```
 
-It returns JSON with `git` (`head`, `branch`, `dirty`, `checkout`), `toolchain` (`cargo`, `sccache`, `java`, `tla2tools_jar`), `docker.running`, `s3.reachable`, `heavy_jobs`, `active_stacks`, and `verify_target_dirs`. Do not proceed if `heavy_jobs` is non-empty (wait for the active job to finish). For `stack launch` or `crash`, require `docker.running: true` or `s3.reachable: true`.
+It returns JSON with `git` (`head`, `branch`, `dirty`, `checkout`), `toolchain` (`cargo`, `sccache`, `java`, `tla2tools_jar`, `workerd`), `docker.running`, `s3.reachable`, `heavy_jobs`, `active_stacks`, and `verify_target_dirs`. Do not proceed if `heavy_jobs` is non-empty (wait for the active job to finish). For `stack launch` or `crash`, require `docker.running: true` or `s3.reachable: true` (and `toolchain.workerd` for `crash deploy`).
 
 ## Drive
 
@@ -50,7 +50,7 @@ Use the helper CLI `.agents/skills/verify-bedrock/scripts/control-bedrock.py`:
 - **Launch isolated real-binary stack:** `control-bedrock.py stack launch --run-id <id>`
 - **Write / delete through real `bedrock-api` HTTP:** `control-bedrock.py stack write --run-id <id> --dataset quicksilver --namespace infrastructure --key smoke/k1 --value v1 --idempotency-key req-1 --evidence ~/.cache/bedrock-evidence/<run_id>`
 - **Inspect real admin endpoints:** `control-bedrock.py stack admin --run-id <id> --node relay --path /metrics --evidence ~/.cache/bedrock-evidence/<run_id>` (admin exposes `/health`, `/ready`, and `/metrics`)
-- **Run real-binary crash scenarios:** `control-bedrock.py crash kv --evidence ~/.cache/bedrock-evidence/<run_id>` (or `run`, `volume`, `operations`, `cdn`)
+- **Run real-binary crash scenarios:** `control-bedrock.py crash kv --evidence ~/.cache/bedrock-evidence/<run_id>` (or `run`, `volume`, `operations`, `cdn`, `deploy`)
 
 Every mutating or build command supports `--dry-run` to preview exact commands, environment variables, and paths before execution.
 

@@ -7,6 +7,7 @@ The Write API commits ordered `PUT`, `DELETE`, and atomic protobuf bulk writes t
 - `write-put-delete` commits ordered key sets and deletes over HTTP and returns the committed revision.
 - `write-idempotency-cas` returns the original revision on `Idempotency-Key` retries and rejects stale `If-Match` heads with `412 Precondition Failed` carrying the current head.
 - `write-raft-control` lists and updates write-API Raft voters through `/control/raft*` under `control_token`.
+- `write-rate-limits` enforces shared per-scope rate limits (`#177`) returning `429 Too Many Requests` with `Retry-After`.
 - `relay-replication` streams committed revisions to relays and exposes low-cardinality `/metrics` (`bedrock_relay_events_in_total`, `bedrock_relay_events_out_total`, `bedrock_relay_lag_seconds`, `bedrock_relay_follows_total`, `bedrock_relay_full_queue_disconnects_total`).
 
 ## How to get to it (user POV)
@@ -35,6 +36,7 @@ Preconditions:
 ## Gotchas
 
 - `bedrock-api` explicitly rejects `dataset = "kv"` with `400 Bad Request`; customer KV writes go through the KV actor API, not `/v1/kv/...`.
+- A wildcard `*` policy in `rate_limits` also limits internal writers; scope write-API policies to specific datasets/namespaces unless global throttling is intended.
 - A multi-member Raft write group or any node configured with `control_token` requires mutual TLS in non-`madsim` builds (`crates/api/src/lib.rs`).
 - A `200` on `PUT` proves the write committed at `bedrock-api`, and dataset-wide relay counters (`bedrock_relay_events_in_total` / `bedrock_relay_events_out_total`) only show aggregate enqueueing; `stack launch` runs a plaintext region-tier relay without cell placement, so prove specific-key replication through `sim --test writes`/`relays` or `crash run` (real-binary mTLS cell cluster).
 - If `s3.reachable` is `false`, do not substitute a mock S3 server without conditional PUT — report the live-stack path skipped with the missing S3 precondition and run the `sim` path separately.

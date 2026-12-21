@@ -4,14 +4,14 @@ Bedrock verifies distributed invariants across two complementary runtime layers 
 
 ## Sub-features
 
-- `vopr-quick-and-replay` runs retained regression seeds plus deliberate fault-detector bugs and verifies deterministic two-process replay of any seed.
+- `vopr-quick-and-replay` runs retained regression seeds (including CDN publish/retrieve/range/release load from `#184` and `BEDROCK_VOPR_FAULTS` fault classes) plus deliberate fault-detector bugs and verifies deterministic two-process replay of any seed.
 - `vopr-sweep` runs multi-seed fault sweeps capped at 4 workers and writes failure reports on invariant breaks.
-- `crash-run-and-operations` exercises real release binaries under SIGKILL, disk corruption, network stalls, S3 errors, scale-out, operator drain, and rolling restarts.
+- `crash-run-and-operations` exercises real release binaries under SIGKILL, disk corruption, network stalls, S3 errors, scale-out, operator drain, rolling restarts, and `deploy` (`workerd`, `#187`).
 
 ## How to get to it (user POV)
 
 - Run `scripts/vopr.sh quick`, `scripts/vopr.sh replay <seed>`, or `scripts/vopr.sh sweep <count> [first]` in WSL.
-- Run `scripts/crash.sh run`, `scripts/crash.sh operations`, `scripts/crash.sh volume`, `scripts/crash.sh cdn`, or `scripts/crash.sh kv` in WSL with Docker running.
+- Run `scripts/crash.sh run`, `scripts/crash.sh operations`, `scripts/crash.sh volume`, `scripts/crash.sh cdn`, `scripts/crash.sh kv`, or `scripts/crash.sh deploy` in WSL with Docker running (`deploy` also needs `workerd`).
 
 ## Driving it with control-bedrock
 

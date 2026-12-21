@@ -232,6 +232,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
             "rustc_wrapper": os.environ.get("RUSTC_WRAPPER"),
             "java": find_java(),
             "tla2tools_jar": (REPO_ROOT / "scripts" / "tla2tools.jar").exists(),
+            "workerd": os.environ.get("BEDROCK_WORKERD") or shutil.which("workerd"),
         },
         "docker": {"running": docker_ok, "version": docker_ver},
         "s3": {"endpoint": args.s3_endpoint, "reachable": s3_ok, "status": s3_status},
@@ -764,7 +765,7 @@ def build_parser() -> argparse.ArgumentParser:
     vopr.set_defaults(func=cmd_vopr)
 
     crash = sub.add_parser("crash", help="Run real-binary crash/fault scenarios via scripts/crash.sh (needs Docker).")
-    crash.add_argument("scenario", choices=["run", "volume", "operations", "cdn", "kv"], help="crash.sh scenario.")
+    crash.add_argument("scenario", choices=["run", "volume", "operations", "cdn", "kv", "deploy"], help="crash.sh scenario.")
     crash.add_argument("--seed", type=int, help="BEDROCK_CRASH_SEED.")
     crash.add_argument("--seconds", type=int, help="BEDROCK_CRASH_SECONDS.")
     crash.add_argument("--faults", help="BEDROCK_CRASH_FAULTS (e.g. none).")

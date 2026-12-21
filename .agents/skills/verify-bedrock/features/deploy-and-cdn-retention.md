@@ -6,7 +6,9 @@ The deploy control plane publishes deployment artifacts to `bedrock-cdn`, record
 
 - `deploy-lifecycle` publishes a pending deployment, finalizes it to `live` only once all files are held, activates or rolls back the active pointer, and marks deleted deployments permanently deleted.
 - `cdn-retention` replicates ordinary `SET`/`DELETE` retention keys interpreted only by `bedrock-cdn` apply hooks and verifies SHA-256 artifact integrity.
+- `cdn-gc-and-l1-popularity` coordinates idle eviction, S3 version garbage collection (`#180`), and optional unreplicated L1 plus popularity-based storage-pressure retention (`#196`).
 - `cdn-two-region-recovery` serves artifacts across regions and recovers from cache damage and node kills.
+- `deploy-sandbox-serving` serves static assets and executes Workers/Durable Objects via `bedrock-compute`'s `Sandbox` contract (`workerd` adapter, `#187`).
 
 ## How to get to it (user POV)
 
@@ -18,11 +20,11 @@ The deploy control plane publishes deployment artifacts to `bedrock-cdn`, record
 Preconditions:
 
 - `control-bedrock.py doctor` reports `heavy_jobs: []`.
-- For `crash cdn`, `doctor` reports `docker.running: true`.
+- For `crash cdn`, `doctor` reports `docker.running: true`; for `crash deploy`, `doctor` also reports a non-null `toolchain.workerd`.
 
-- **Deploy control plane simulation proof.** Run `python3 .agents/skills/verify-bedrock/scripts/control-bedrock.py sim --test deploy --evidence ~/.cache/bedrock-evidence/deploy`. Exits `0` with full simulation log in `~/.cache/bedrock-evidence/deploy/sim-deploy.log`.
-- **CDN retention and artifact transfer simulation proof.** Run `python3 .agents/skills/verify-bedrock/scripts/control-bedrock.py sim --test cdn_retention --evidence ~/.cache/bedrock-evidence/cdn-retention` and `python3 .agents/skills/verify-bedrock/scripts/control-bedrock.py sim --test artifact_transfer --evidence ~/.cache/bedrock-evidence/artifact-transfer`. Both exit `0`.
-- **Real-binary two-region CDN proof (requires Docker).** Run `python3 .agents/skills/verify-bedrock/scripts/control-bedrock.py crash cdn --evidence ~/.cache/bedrock-evidence/crash-cdn`. Exits `0` after verifying two-region publish, retrieval, node kills, and cache-damage recovery on real binaries.
+- **Deploy control plane & public deployment serving simulation proof.** Run `python3 .agents/skills/verify-bedrock/scripts/control-bedrock.py sim --test deploy --evidence ~/.cache/bedrock-evidence/deploy` and `python3 .agents/skills/verify-bedrock/scripts/control-bedrock.py sim --test deployments --evidence ~/.cache/bedrock-evidence/deployments`. Both exit `0`.
+- **CDN retention, GC, L1/L2, and artifact transfer simulation proof.** Run `control-bedrock.py sim --test cdn_retention`, `sim --test cdn_gc`, `sim --test cdn_l2`, `sim --test cdn_holders`, and `sim --test artifact_transfer` with `--evidence ~/.cache/bedrock-evidence/<name>`. Each exits `0`.
+- **Real-binary two-region CDN and deploy/workerd proof (requires Docker; `workerd` for `deploy`).** Run `python3 .agents/skills/verify-bedrock/scripts/control-bedrock.py crash cdn --evidence ~/.cache/bedrock-evidence/crash-cdn` and `python3 .agents/skills/verify-bedrock/scripts/control-bedrock.py crash deploy --evidence ~/.cache/bedrock-evidence/crash-deploy`. Both exit `0`.
 
 ## Gotchas
 

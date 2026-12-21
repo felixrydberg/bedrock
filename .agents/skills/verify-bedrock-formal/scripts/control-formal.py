@@ -29,33 +29,37 @@ SPEC_DIR = REPO_ROOT / "docs" / "spec"
 TLC_SH = REPO_ROOT / "scripts" / "tlc.sh"
 DEFAULT_EVIDENCE_ROOT = Path.home() / ".cache" / "bedrock-evidence"
 MAX_WORKERS = 4
-SYNC_COMMIT = "53b7c5c9da36289bbfd23d3ce8d4dd95980c7349"
+SYNC_COMMIT = "0c964c44c8d7b0241f98c9ff4d10bb07907f9f0b"
 
 # Maps path prefixes in crates/ or docs/spec/ to the TLC models in scripts/tlc.sh that cover them.
 COVERAGE_RULES: list[tuple[str, list[str]]] = [
     ("crates/lib/src/deploy.rs", ["deploy"]),
-    ("crates/api/src/", ["raft_writer", "raft_writer-durable", "raft_members-small", "materialized"]),
-    ("crates/lib/src/replication/writer", ["raft_writer", "raft_writer-durable", "raft_members-small", "materialized"]),
-    ("crates/lib/src/replication/quorum", ["raft_writer", "raft_members-small"]),
+    ("crates/lib/src/cdn.rs", ["deploy", "cdn_gc", "cdn_gc-split", "cdn_idle"]),
+    ("crates/api/src/", ["raft_writer", "raft_writer-durable", "raft_members-small", "appointed_writer-small", "materialized"]),
+    ("crates/lib/src/replication/writer", ["raft_writer", "raft_writer-durable", "raft_members-small", "appointed_writer-small", "materialized"]),
+    ("crates/lib/src/replication/quorum", ["raft_writer", "raft_members-small", "appointed_writer-small"]),
     ("crates/lib/src/storage/slate", ["materialized"]),
+    ("crates/lib/src/relays/sources.rs", ["kv_actor-spread", "relays"]),
     ("crates/lib/src/relays/", ["relays", "follows", "merge", "freshness", "cells"]),
     ("crates/relay/src/placement", ["placement", "placement-single", "membership", "handoff"]),
     ("crates/relay/src/", ["relays", "cell", "membership", "publisher", "service_isolation", "handoff"]),
     ("crates/lib/src/membership", ["cell", "membership", "publisher", "service_isolation", "handoff"]),
     ("crates/lib/src/placement", ["membership", "handoff", "placement-single"]),
-    ("crates/kv/src/", ["kv_actor-local", "kv_admission"]),
-    ("crates/cdn/src/", ["handoff-cdn", "deploy"]),
+    ("crates/kv/src/", ["kv_actor-local", "kv_actor-spread", "kv_admission"]),
+    ("crates/cdn/src/", ["handoff-cdn", "deploy", "cdn_gc", "cdn_gc-split", "cdn_idle"]),
     ("crates/gateway/src/sockets", ["websockets-local", "websocket_transport"]),
     ("crates/lib/src/websockets", ["websockets-local", "websocket_transport"]),
     ("crates/gateway/src/cells", ["cells"]),
     ("crates/gateway/src/", ["cells", "freshness", "websockets-local"]),
-    ("crates/volume/src/", ["volume-base", "volume-handoff", "volume-wipe", "volume-truncate", "volume_cold-split", "volume_cold-move"]),
+    ("crates/volume/src/", ["volume-base", "volume-handoff", "volume-wipe", "volume-truncate", "volume-delete-handoff", "volume-delete-truncate", "volume-delete-wipe", "volume_cold-split", "volume_cold-move"]),
     ("crates/compute/src/alarms", ["alarms"]),
     ("crates/compute/src/", ["volume-base", "alarms", "kv_actor-local", "volume_dc-small"]),
 ]
 
 # Approximate runtime tiers from docs/spec/README.md and scripts/tlc.sh comments.
 HEAVY_MODELS = {
+    "appointed_writer",
+    "appointed_writer-members",
     "handoff",
     "handoff-ranges",
     "handoff-volume-faulty",
@@ -67,6 +71,9 @@ HEAVY_MODELS = {
     "raft_members",
 }
 MEDIUM_MODELS = {
+    "appointed_writer-small",
+    "appointed_writer-log",
+    "appointed_writer-members-log",
     "volume_dc-small",
     "volume-base",
     "volume-handoff",
@@ -74,9 +81,13 @@ MEDIUM_MODELS = {
     "volume-rewipe",
     "volume-topology",
     "volume-truncate",
+    "volume-delete-handoff",
+    "volume-delete-truncate",
+    "volume-delete-wipe",
     "kv_actor-local",
     "kv_actor-overwrite",
     "kv_actor-review",
+    "kv_actor-spread",
     "websockets-local",
     "cell",
     "service_isolation",
@@ -129,6 +140,8 @@ def parse_tlc_sh() -> tuple[list[str], dict[str, list[tuple[str, str]]]]:
             parts = line.strip().split()
             if len(parts) == 3:
                 bugs.setdefault(parts[0], []).append((parts[1], parts[2]))
+                if parts[0] not in models and (SPEC_DIR / f"{parts[0]}.cfg").exists():
+                    models.append(parts[0])
     return models, bugs
 
 
