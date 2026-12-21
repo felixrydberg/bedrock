@@ -35,10 +35,10 @@ impl Writer {
     ) {
         while let Some(event) = events.recv().await {
             match event {
-                RaftEvent::Entry(entry, reply) => {
+                RaftEvent::Entry(entry, kind, reply) => {
                     handed = entry.index;
                     match self.current() {
-                        Some(leader) => leader.apply(&self, &entry, reply).await,
+                        Some(leader) => leader.apply(&self, &entry, kind.map(|k| *k), reply).await,
                         None => {
                             if let Some(reply) = reply {
                                 let _ = reply.send(Err(CommitError::NotLeader));
@@ -119,7 +119,7 @@ impl Writer {
             leader.records.lock().unwrap().push_back(cut);
         }
         for entry in &entries {
-            leader.apply(self, entry, None).await;
+            leader.apply(self, entry, None, None).await;
         }
         *self.failed.lock().unwrap() = None;
         self.started.update(|v| *v += 1);

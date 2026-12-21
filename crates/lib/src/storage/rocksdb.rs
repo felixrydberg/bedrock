@@ -239,13 +239,14 @@ impl<'a> View<'a> {
         }
         let mut options = self.options();
         options.set_iterate_upper_bound(range.end.as_deref().map_or(KEY_END.to_vec(), data_key));
-        let start = data_key(&range.start);
         let engine = self.engine;
-        let iter = engine.db.iterator_cf_opt(
-            &self.data,
-            options,
-            IteratorMode::From(&start, Direction::Forward),
-        );
+        let iter = with_data_key(&range.start, |start| {
+            engine.db.iterator_cf_opt(
+                &self.data,
+                options,
+                IteratorMode::From(start, Direction::Forward),
+            )
+        });
         Box::new(iter.map(move |item| {
             let (key, value) = item.map_err(|e| error(&engine.instance, e))?;
             Ok((key[1..].to_vec(), value.into_vec()))
@@ -269,10 +270,12 @@ impl<'a> View<'a> {
 impl Snapshot for View<'_> {
     fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
         let engine = self.engine;
-        engine
-            .db
-            .get_cf_opt(&self.data, data_key(key), &self.options())
-            .map_err(|e| error(&engine.instance, e))
+        with_data_key(key, |prefixed| {
+            engine
+                .db
+                .get_cf_opt(&self.data, prefixed, &self.options())
+                .map_err(|e| error(&engine.instance, e))
+        })
     }
 
     fn scan(&self, range: &KeyRange) -> StorageResult<Scan<'_>> {
@@ -353,6 +356,9 @@ impl StorageEngine for RocksDbAdapter {
     }
 
     fn write(&self, batch: WriteBatch) -> StorageResult<()> {
+        if batch.ops.is_empty() && batch.revisions.is_empty() {
+            return Ok(());
+        }
         let generation = self.generation.read().unwrap();
         let (data, revisions) = (
             self.handle(&name(DATA, *generation)),
@@ -361,12 +367,20 @@ impl StorageEngine for RocksDbAdapter {
         let mut rocks = ::rocksdb::WriteBatch::default();
         for op in batch.ops {
             match op {
-                WriteOp::Put { key, value } => rocks.put_cf(&data, data_key(&key), value),
-                WriteOp::Delete { key } => rocks.delete_cf(&data, data_key(&key)),
+                WriteOp::Put { key, value } => {
+                    with_data_key(&key, |prefixed| rocks.put_cf(&data, prefixed, value));
+                }
+                WriteOp::Delete { key } => {
+                    with_data_key(&key, |prefixed| rocks.delete_cf(&data, prefixed));
+                }
                 WriteOp::DeleteRange(range) => {
                     if range.bounds().is_some() {
-                        let end = range.end.as_deref().map_or(KEY_END.to_vec(), data_key);
-                        rocks.delete_range_cf(&data, data_key(&range.start), end);
+                        with_data_key(&range.start, |start| match range.end.as_deref() {
+                            Some(end) => {
+                                with_data_key(end, |end| rocks.delete_range_cf(&data, start, end));
+                            }
+                            None => rocks.delete_range_cf(&data, start, &KEY_END),
+                        });
                     }
                 }
             }
@@ -376,6 +390,9 @@ impl StorageEngine for RocksDbAdapter {
                 Some(revision) => rocks.put_cf(&revisions, name, revision.to_be_bytes()),
                 None => rocks.delete_cf(&revisions, name),
             }
+        }
+        if rocks.is_empty() {
+            return Ok(());
         }
         let result = self.commit(rocks);
         drop(generation);
@@ -550,6 +567,20 @@ fn data_key(key: &[u8]) -> Vec<u8> {
     stored.push(0x00);
     stored.extend_from_slice(key);
     stored
+}
+
+/// Prefix `key` with `0x00` on the stack for keys up to 255 bytes, avoiding heap allocation on hot paths.
+#[inline]
+fn with_data_key<R>(key: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
+    let len = key.len() + 1;
+    if len <= 256 {
+        let mut buf = [0u8; 256];
+        buf[1..len].copy_from_slice(key);
+        f(&buf[..len])
+    } else {
+        let buf = data_key(key);
+        f(&buf)
+    }
 }
 
 fn mb_to_bytes(mb: u64) -> usize {

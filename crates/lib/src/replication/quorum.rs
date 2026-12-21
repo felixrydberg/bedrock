@@ -61,8 +61,8 @@ pub(crate) type MemberReply = oneshot::Sender<Result<Vec<pb::RaftMember>, Member
 
 /// What the applier hears from the Raft layer, in log order.
 pub(crate) enum Event {
-    /// A committed entry, with the waiting caller if this node proposed it in that term.
-    Entry(Entry, Option<Reply>),
+    /// A committed entry, with its pre-decoded payload (if any) and the waiting caller if this node proposed it in that term.
+    Entry(Entry, Option<Box<pb::log_entry::Kind>>, Option<Reply>),
     /// This node became leader in `term`, or stopped leading.
     Role { leader: bool, term: u64 },
 }
@@ -201,10 +201,19 @@ impl Membership {
     }
 }
 
-/// An applied entry, with the configuration change Raft must apply too, if it changed the members.
+/// An applied entry, with its pre-decoded payload and the configuration change Raft must apply too, if it changed the members.
 pub(crate) struct Applied {
     pub(crate) entry: Entry,
+    kind: Option<pb::log_entry::Kind>,
     conf: Option<ConfChange>,
+}
+
+/// What is currently persisted on disk, updated only after `engine.write` succeeds.
+#[derive(Debug)]
+struct Written {
+    hard: HardState,
+    entries: Vec<(u64, u64)>,
+    snapshot: (u64, u64, ConfState),
 }
 
 /// The durable Raft state machine: log bookkeeping, the membership, and the latest truncation record.
@@ -215,10 +224,8 @@ pub(crate) struct Log {
     truncated: (u64, u64),
     /// The latest committed truncation record, which is also the Raft snapshot with the membership.
     pub(crate) cut: Option<pb::Truncation>,
-    /// The `(index, term)` of every entry on disk, so a persist rewrites only what changed.
-    written: Vec<(u64, u64)>,
-    /// The snapshot on disk: its point and configuration.
-    written_snapshot: (u64, u64, ConfState),
+    /// On-disk state shared across clones; mutated only after `engine.write` succeeds, so a failed persist rolls back cleanly.
+    written: Arc<Mutex<Written>>,
 }
 
 impl Machine for Log {
@@ -278,6 +285,7 @@ impl Machine for Log {
             return Err("invalid committed write log entry".into());
         }
         let mut conf = None;
+        let mut kind = None;
         match entry.get_entry_type() {
             EntryType::EntryConfChange => {
                 let change =
@@ -291,7 +299,9 @@ impl Machine for Log {
                 let decoded =
                     pb::LogEntry::decode(entry.data.as_ref()).map_err(|e| e.to_string())?;
                 match decoded.kind {
-                    Some(pb::log_entry::Kind::Write(_)) => {}
+                    Some(pb::log_entry::Kind::Write(proposal)) => {
+                        kind = Some(pb::log_entry::Kind::Write(proposal));
+                    }
                     Some(pb::log_entry::Kind::Truncation(cut)) => {
                         let current = self.cut.as_ref().map_or(0, |cut| cut.index);
                         if cut.index >= entry.index {
@@ -299,13 +309,15 @@ impl Machine for Log {
                         }
                         // A stale record is ignored: a newer one already covers it.
                         if cut.index > current {
-                            self.cut = Some(cut);
+                            self.cut = Some(cut.clone());
                         }
+                        kind = Some(pb::log_entry::Kind::Truncation(cut));
                     }
                     Some(pb::log_entry::Kind::Drain(id)) => {
                         if let Some(member) = self.membership.members.get_mut(&id) {
                             member.drained |= member.voter;
                         }
+                        kind = Some(pb::log_entry::Kind::Drain(id));
                     }
                     None => return Err("write log entry has no kind".into()),
                 }
@@ -316,6 +328,7 @@ impl Machine for Log {
         }
         results.push(Applied {
             entry: entry.clone(),
+            kind,
             conf,
         });
         self.applied = (entry.index, entry.term);
@@ -345,11 +358,13 @@ impl Machine for Log {
         snapshot: &Snapshot,
         engine: &dyn StorageEngine,
     ) -> Result<(), String> {
+        let mut written = self.written.lock().unwrap();
         let mut batch = WriteBatch::default();
-        batch.put(HARD, hard.write_to_bytes().map_err(|e| e.to_string())?);
         let meta = snapshot.get_metadata();
-        let point = (meta.index, meta.term, meta.get_conf_state().clone());
-        if point != self.written_snapshot {
+        let snapshot_changed = meta.index != written.snapshot.0
+            || meta.term != written.snapshot.1
+            || meta.get_conf_state() != &written.snapshot.2;
+        if snapshot_changed {
             batch.put(
                 SNAPSHOT,
                 snapshot.write_to_bytes().map_err(|e| e.to_string())?,
@@ -357,14 +372,14 @@ impl Machine for Log {
         }
         let first = self.truncated.0 + 1;
         // Truncated entries go, then every changed or removed one.
-        let kept = self.written.partition_point(|&(index, _)| index < first);
+        let kept = written.entries.partition_point(|&(index, _)| index < first);
         if kept > 0 {
             batch.delete_range(KeyRange {
                 start: entry_key(0),
                 end: Some(entry_key(first)),
             });
         }
-        let old = &self.written[kept..];
+        let old = &written.entries[kept..];
         let same = old
             .iter()
             .zip(entries)
@@ -379,9 +394,33 @@ impl Machine for Log {
         for &(index, _) in old.iter().skip(entries.len()) {
             batch.delete(entry_key(index));
         }
+        // Raft requires term, vote, log entries, and snapshots to be durable (Ongaro §5.2); commitIndex is volatile
+        // except that `validate_raft` requires durable `hard.commit >= truncated`. Skip a second fsync when only
+        // volatile `commit` advanced after entries were already fsynced, piggybacking `HARD` onto the next write.
+        let hard_must_sync = hard.term != written.hard.term
+            || hard.vote != written.hard.vote
+            || written.hard.commit < self.truncated.0;
+        if !hard_must_sync && batch.ops.is_empty() {
+            return Ok(());
+        }
+        let hard_changed = hard != &written.hard;
+        if hard_changed {
+            batch.put(HARD, hard.write_to_bytes().map_err(|e| e.to_string())?);
+        }
         engine.write(batch).map_err(|e| e.to_string())?;
-        self.written = entries.iter().map(|e| (e.index, e.term)).collect();
-        self.written_snapshot = point;
+        if hard_changed {
+            written.hard = hard.clone();
+        }
+        if snapshot_changed {
+            written.snapshot = (meta.index, meta.term, meta.get_conf_state().clone());
+        }
+        if kept > 0 {
+            written.entries.drain(..kept);
+        }
+        written.entries.truncate(same);
+        written
+            .entries
+            .extend(entries[same..].iter().map(|e| (e.index, e.term)));
         Ok(())
     }
 }
@@ -482,7 +521,11 @@ pub(crate) fn open(
             hard.commit = cut.index;
         }
         create(engine, voters, id, &hard, &snapshot)?;
-        let written_snapshot = (base.0, base.1, founding.conf());
+        let written = Arc::new(Mutex::new(Written {
+            hard: hard.clone(),
+            entries: Vec::new(),
+            snapshot: (base.0, base.1, founding.conf()),
+        }));
         return Ok((
             id,
             Saved {
@@ -491,8 +534,7 @@ pub(crate) fn open(
                     applied: base,
                     truncated: base,
                     cut,
-                    written: Vec::new(),
-                    written_snapshot,
+                    written,
                 },
                 hard,
                 entries: Vec::new(),
@@ -552,6 +594,11 @@ pub(crate) fn open(
         }
     }
     let meta = snapshot.get_metadata();
+    let written = Arc::new(Mutex::new(Written {
+        hard: hard.clone(),
+        entries: written,
+        snapshot: (meta.index, meta.term, meta.get_conf_state().clone()),
+    }));
     let saved = Saved {
         disk: Log {
             membership,
@@ -559,7 +606,6 @@ pub(crate) fn open(
             applied: point,
             truncated: point,
             written,
-            written_snapshot: (meta.index, meta.term, meta.get_conf_state().clone()),
             cut,
         },
         hard,
@@ -1049,7 +1095,7 @@ impl Actor {
                 runtime::advance(&mut self.raw, &self.store, &*self.engine, |messages| {
                     self.outbound.send(messages)
                 })?;
-            for Applied { entry, conf } in applied {
+            for Applied { entry, kind, conf } in applied {
                 if let Some(conf) = conf {
                     self.raw
                         .apply_conf_change(&conf)
@@ -1089,7 +1135,9 @@ impl Actor {
                     }
                     None => None,
                 };
-                let _ = self.events.send(Event::Entry(entry, reply));
+                let _ = self
+                    .events
+                    .send(Event::Entry(entry, kind.map(Box::new), reply));
             }
             // A snapshot can change the members too.
             self.connect();

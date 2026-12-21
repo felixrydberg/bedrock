@@ -671,6 +671,63 @@ fn a_bulks_counted_size_is_its_protobuf_size() {
     }
 }
 
+#[test]
+fn event_encoded_len_matches_protobuf() {
+    use prost::Message;
+    let cases = [
+        Event {
+            stream: stream("kv", 0),
+            dataset: "kv".into(),
+            namespace: "ns".into(),
+            sequence: 1,
+            epoch: 2,
+            committed_at: 1_700_000_000_000,
+            key: b"k".to_vec(),
+            operation: Operation::Set(vec![0xAB; 1024]),
+        },
+        Event {
+            stream: String::new(),
+            dataset: String::new(),
+            namespace: String::new(),
+            sequence: 0,
+            epoch: 0,
+            committed_at: 0,
+            key: Vec::new(),
+            operation: Operation::Set(Vec::new()),
+        },
+        Event {
+            stream: stream("cdn", 3),
+            dataset: "cdn".into(),
+            namespace: "deployments".into(),
+            sequence: 42,
+            epoch: 7,
+            committed_at: 99,
+            key: b"del".to_vec(),
+            operation: Operation::Delete,
+        },
+        Event {
+            stream: stream("kv", 1),
+            dataset: "kv".into(),
+            namespace: "bulk".into(),
+            sequence: 100,
+            epoch: 5,
+            committed_at: 12345,
+            key: Vec::new(),
+            operation: Operation::Bulk(vec![
+                (b"a".to_vec(), Some(vec![1; 300])),
+                (b"b".to_vec(), None),
+                (b"c".to_vec(), Some(Vec::new())),
+            ]),
+        },
+    ];
+    for event in cases {
+        assert_eq!(
+            leader::event_encoded_len(&event),
+            pb::Event::from(event).encoded_len()
+        );
+    }
+}
+
 fn quorum() -> Settings {
     Settings {
         ack: Ack::Quorum,
@@ -890,7 +947,12 @@ async fn a_rebuilt_leader_decides_a_retry_as_the_live_one_did() {
     conflict.expected = Some(9);
     let leader = writer.current().unwrap();
     leader
-        .apply(&writer, &stamped(1_000, leader.term, conflict, past), None)
+        .apply(
+            &writer,
+            &stamped(1_000, leader.term, conflict, past),
+            None,
+            None,
+        )
         .await;
     until("marker persisted", || writer.positions().tail == 0).await;
     let retry = || {
@@ -903,7 +965,7 @@ async fn a_rebuilt_leader_decides_a_retry_as_the_live_one_did() {
     };
     // The live decision never reaches the store, so the rebuilt leader replays it.
     factory.controls.block_flush.store(true, Ordering::SeqCst);
-    leader.apply(&writer, &retry(), None).await;
+    leader.apply(&writer, &retry(), None, None).await;
     let live = sequences(&events(&writer, "a").await);
     factory.controls.entered.notified().await;
     factory.inner.crash().unwrap();
@@ -911,12 +973,12 @@ async fn a_rebuilt_leader_decides_a_retry_as_the_live_one_did() {
 
     let restarted = start_on(factory, quorum(), log).await;
     let rebuilt = restarted.current().unwrap();
-    rebuilt.apply(&restarted, &retry(), None).await;
+    rebuilt.apply(&restarted, &retry(), None, None).await;
     assert_eq!(sequences(&events(&restarted, "a").await), live);
     assert_eq!(live, [1], "the key was still live at the retry's stamp");
     // Stamped past its expiry, the retry is a new revision.
     let late = stamped(1_002, rebuilt.term, set("a", "x", "1", Some("k")), past);
-    rebuilt.apply(&restarted, &late, None).await;
+    rebuilt.apply(&restarted, &late, None, None).await;
     assert_eq!(sequences(&events(&restarted, "a").await), [1, 2]);
 }
 

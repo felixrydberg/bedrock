@@ -31,6 +31,45 @@ pub trait Policy {
     fn ready(&mut self) -> Result<(), String>;
 }
 
+/// Maximum queued inputs drained into a single Ready pass to enable group commit without starving ticks.
+const MAX_INPUT_BATCH: usize = 64;
+
+type StepReply = (oneshot::Sender<Result<(), String>>, Result<(), String>);
+
+/// Apply one input to `policy`, collecting any `Step` reply to acknowledge only after `ready()` succeeds.
+fn handle_input<P: Policy>(
+    policy: &mut P,
+    input: Input<P::Command>,
+    step_replies: &mut Vec<StepReply>,
+) {
+    match input {
+        Input::Step(message, reply) => {
+            let stepped = policy
+                .raw()
+                .step(message)
+                .map_err(|error| error.to_string());
+            step_replies.push((reply, stepped));
+        }
+        Input::Command(command) => {
+            policy.command(command);
+        }
+        Input::Sent { to, snapshot, ok } => {
+            if snapshot {
+                policy.raw().report_snapshot(
+                    to,
+                    if ok {
+                        raft::SnapshotStatus::Finish
+                    } else {
+                        raft::SnapshotStatus::Failure
+                    },
+                );
+            } else if !ok {
+                policy.raw().report_unreachable(to);
+            }
+        }
+    }
+}
+
 /// Drive a Raft actor, acknowledging inbound steps only after Ready processing.
 pub async fn run<P: Policy>(
     policy: &mut P,
@@ -38,6 +77,7 @@ pub async fn run<P: Policy>(
     tick_period: Duration,
 ) -> Result<(), String> {
     let mut tick = tokio::time::interval(tick_period);
+    let mut step_replies = Vec::new();
     policy.ready()?;
     loop {
         tokio::select! {
@@ -48,26 +88,19 @@ pub async fn run<P: Policy>(
             },
             input = receiver.recv() => match input {
                 None => return Ok(()),
-                Some(Input::Step(message, reply)) => {
-                    let stepped = policy.raw().step(message).map_err(|error| error.to_string());
-                    policy.ready()?;
-                    let _ = reply.send(stepped);
-                },
-                Some(Input::Command(command)) => {
-                    policy.command(command);
-                    policy.ready()?;
-                },
-                Some(Input::Sent { to, snapshot, ok }) => {
-                    if snapshot {
-                        policy.raw().report_snapshot(to, if ok {
-                            raft::SnapshotStatus::Finish
-                        } else {
-                            raft::SnapshotStatus::Failure
-                        });
-                    } else if !ok {
-                        policy.raw().report_unreachable(to);
+                Some(first) => {
+                    step_replies.clear();
+                    handle_input(policy, first, &mut step_replies);
+                    for _ in 1..MAX_INPUT_BATCH {
+                        match receiver.try_recv() {
+                            Ok(next) => handle_input(policy, next, &mut step_replies),
+                            Err(_) => break,
+                        }
                     }
                     policy.ready()?;
+                    for (reply, stepped) in step_replies.drain(..) {
+                        let _ = reply.send(stepped);
+                    }
                 }
             }
         }
@@ -238,38 +271,25 @@ impl<M: Machine> Saved<M> {
         }
         Ok(())
     }
+}
 
-    /// Rebuilds the snapshot when its point or the configuration moved.
-    fn refresh_snapshot(&mut self) -> Result<(), String> {
-        let (index, term) = self.disk.snapshot_point();
-        let meta = self.snapshot.get_metadata();
-        if index == 0
-            || ((meta.index, meta.term) == (index, term)
-                && meta.get_conf_state() == &self.disk.conf())
-        {
-            return Ok(());
-        }
-        let payload = self.disk.snapshot()?;
-        let mut snapshot = Snapshot::default();
-        snapshot.mut_metadata().index = index;
-        snapshot.mut_metadata().term = term;
-        snapshot.mut_metadata().set_conf_state(self.disk.conf());
-        snapshot.set_data(payload.into());
-        self.snapshot = snapshot;
-        Ok(())
+/// Rebuilds the snapshot when its point or the configuration moved.
+fn refresh_snapshot_for<M: Machine>(disk: &M, current: &mut Snapshot) -> Result<(), String> {
+    let (index, term) = disk.snapshot_point();
+    let meta = current.get_metadata();
+    if index == 0
+        || ((meta.index, meta.term) == (index, term) && meta.get_conf_state() == &disk.conf())
+    {
+        return Ok(());
     }
-
-    fn compact(&mut self, through: u64) -> Result<(), String> {
-        let term = self
-            .entries
-            .iter()
-            .find(|e| e.index == through)
-            .ok_or("compaction boundary missing from log")?
-            .term;
-        self.entries.retain(|e| e.index > through);
-        self.disk.truncate(through, term);
-        Ok(())
-    }
+    let payload = disk.snapshot()?;
+    let mut snapshot = Snapshot::default();
+    snapshot.mut_metadata().index = index;
+    snapshot.mut_metadata().term = term;
+    snapshot.mut_metadata().set_conf_state(disk.conf());
+    snapshot.set_data(payload.into());
+    *current = snapshot;
+    Ok(())
 }
 
 /// Raft reads only the last synchronously persisted state, including a real state-machine snapshot.
@@ -358,44 +378,74 @@ pub fn advance<M: Machine>(
         || !ready.entries().is_empty()
         || !ready.committed_entries().is_empty();
     if durable {
-        let mut next = store.0.read().unwrap().clone();
-        let protected_commit = next.hard.commit.max(ready.snapshot().get_metadata().index);
-        let snapshot = ready.snapshot();
-        if snapshot.get_metadata().index != 0 {
-            next.disk.restore(snapshot)?;
-            if snapshot.get_metadata().get_conf_state() != &next.disk.conf() {
-                return Err("snapshot voter configuration mismatch".into());
+        let mut guard = store.0.write().unwrap();
+        let mut next_disk = guard.disk.clone();
+        let mut next_hard = guard.hard.clone();
+        let mut next_snapshot = guard.snapshot.clone();
+        let protected_commit = next_hard.commit.max(ready.snapshot().get_metadata().index);
+        let prev_len = guard.entries.len();
+        let mut old_entries: Option<Vec<Entry>> = None;
+        let mut replaced: Vec<Entry> = Vec::new();
+        let outcome = (|| -> Result<(), String> {
+            let snapshot = ready.snapshot();
+            if snapshot.get_metadata().index != 0 {
+                next_disk.restore(snapshot)?;
+                if snapshot.get_metadata().get_conf_state() != &next_disk.conf() {
+                    return Err("snapshot voter configuration mismatch".into());
+                }
+                next_disk.truncate(snapshot.get_metadata().index, snapshot.get_metadata().term);
+                old_entries = Some(std::mem::take(&mut guard.entries));
+                next_snapshot = snapshot.clone();
             }
-            next.disk
-                .truncate(snapshot.get_metadata().index, snapshot.get_metadata().term);
-            next.entries.clear();
-            next.snapshot = snapshot.clone();
-        }
-        if let Some(hard) = ready.hs() {
-            next.hard = hard.clone();
-        }
-        for entry in ready.entries() {
-            if entry.index <= next.disk.truncated().0 {
-                continue;
+            if let Some(hard) = ready.hs() {
+                next_hard = hard.clone();
             }
-            let offset = (entry.index - next.disk.truncated().0 - 1) as usize;
-            if offset > next.entries.len() {
-                return Err("Raft append leaves a log gap".into());
+            for entry in ready.entries() {
+                if entry.index <= next_disk.truncated().0 {
+                    continue;
+                }
+                let offset = (entry.index - next_disk.truncated().0 - 1) as usize;
+                if offset > guard.entries.len() {
+                    return Err("Raft append leaves a log gap".into());
+                }
+                if entry.index <= protected_commit
+                    && guard.entries.get(offset).is_some_and(|old| old != entry)
+                {
+                    return Err("Raft overwrote committed history".into());
+                }
+                let kept = prev_len - replaced.len();
+                if old_entries.is_none() && offset < kept {
+                    let mut prefix: Vec<Entry> = guard.entries.drain(offset..kept).collect();
+                    prefix.append(&mut replaced);
+                    replaced = prefix;
+                    guard.entries.truncate(offset);
+                } else if offset < guard.entries.len() {
+                    guard.entries.truncate(offset);
+                }
+                guard.entries.push(entry.clone());
             }
-            if entry.index <= protected_commit
-                && next.entries.get(offset).is_some_and(|old| old != entry)
-            {
-                return Err("Raft overwrote committed history".into());
+            for entry in ready.take_committed_entries() {
+                next_disk.apply(&entry, &mut applied)?;
             }
-            next.entries.truncate(offset);
-            next.entries.push(entry.clone());
+            refresh_snapshot_for(&next_disk, &mut next_snapshot)?;
+            next_disk.persist(&next_hard, &guard.entries, &next_snapshot, engine)
+        })();
+        match outcome {
+            Ok(()) => {
+                guard.disk = next_disk;
+                guard.hard = next_hard;
+                guard.snapshot = next_snapshot;
+            }
+            Err(error) => {
+                if let Some(old) = old_entries {
+                    guard.entries = old;
+                } else {
+                    guard.entries.truncate(prev_len - replaced.len());
+                    guard.entries.extend(replaced);
+                }
+                return Err(error);
+            }
         }
-        for entry in ready.take_committed_entries() {
-            next.disk.apply(&entry, &mut applied)?;
-        }
-        next.refresh_snapshot()?;
-        next.persist(engine)?;
-        *store.0.write().unwrap() = next;
     }
     let mut messages = ready.take_messages();
     messages.extend(ready.take_persisted_messages());
@@ -403,16 +453,21 @@ pub fn advance<M: Machine>(
     let mut light = raw.advance(ready);
     let entries = light.take_committed_entries();
     if light.commit_index().is_some() || !entries.is_empty() {
-        let mut next = store.0.read().unwrap().clone();
+        let mut guard = store.0.write().unwrap();
+        let mut next_disk = guard.disk.clone();
+        let mut next_hard = guard.hard.clone();
+        let mut next_snapshot = guard.snapshot.clone();
         if let Some(commit) = light.commit_index() {
-            next.hard.commit = commit;
+            next_hard.commit = commit;
         }
         for entry in entries {
-            next.disk.apply(&entry, &mut applied)?;
+            next_disk.apply(&entry, &mut applied)?;
         }
-        next.refresh_snapshot()?;
-        next.persist(engine)?;
-        *store.0.write().unwrap() = next;
+        refresh_snapshot_for(&next_disk, &mut next_snapshot)?;
+        next_disk.persist(&next_hard, &guard.entries, &next_snapshot, engine)?;
+        guard.disk = next_disk;
+        guard.hard = next_hard;
+        guard.snapshot = next_snapshot;
     }
     failed_sends.extend(send(light.take_messages()));
     let index = store.0.read().unwrap().disk.position().0;
@@ -425,18 +480,30 @@ pub fn advance<M: Machine>(
             raw.report_unreachable(to);
         }
     }
-    let compacted = {
-        let saved = store.0.read().unwrap();
-        saved
+    {
+        let mut guard = store.0.write().unwrap();
+        if let Some(through) = guard
             .disk
             .compact_to()
-            .filter(|&through| through > saved.disk.truncated().0)
-            .map(|through| (through, saved.clone()))
-    };
-    if let Some((through, mut compacted)) = compacted {
-        compacted.compact(through)?;
-        compacted.persist(engine)?;
-        *store.0.write().unwrap() = compacted;
+            .filter(|&through| through > guard.disk.truncated().0)
+        {
+            let pos = guard
+                .entries
+                .iter()
+                .position(|e| e.index == through)
+                .ok_or("compaction boundary missing from log")?;
+            let term = guard.entries[pos].term;
+            let mut next_disk = guard.disk.clone();
+            next_disk.truncate(through, term);
+            next_disk.persist(
+                &guard.hard,
+                &guard.entries[pos + 1..],
+                &guard.snapshot,
+                engine,
+            )?;
+            guard.entries.drain(..=pos);
+            guard.disk = next_disk;
+        }
     }
     Ok((before_applied, index, applied))
 }

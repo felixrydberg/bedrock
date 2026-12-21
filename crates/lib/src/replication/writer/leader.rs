@@ -189,9 +189,10 @@ impl Leader {
         self: &Arc<Self>,
         writer: &Arc<Writer>,
         entry: &raft::eraftpb::Entry,
+        decoded: Option<pb::log_entry::Kind>,
         reply: Option<Reply>,
     ) {
-        self.apply_entry(writer, entry, reply).await;
+        self.apply_entry(writer, entry, decoded, reply).await;
         self.applied.store(entry.index, Ordering::SeqCst);
         // Entries that leave no tail (conflicts on an empty namespace) never reach persistence's trigger.
         if self.tail_entries.load(Ordering::SeqCst) == 0 {
@@ -203,6 +204,7 @@ impl Leader {
         self: &Arc<Self>,
         writer: &Arc<Writer>,
         entry: &raft::eraftpb::Entry,
+        decoded: Option<pb::log_entry::Kind>,
         reply: Option<Reply>,
     ) {
         let answer = |reply: Option<Reply>, result: Result<u64, CommitError>| {
@@ -219,15 +221,18 @@ impl Leader {
         {
             return;
         }
-        let kind = match pb::LogEntry::decode(entry.data.as_ref()) {
-            Ok(pb::LogEntry { kind: Some(kind) }) => kind,
-            _ => {
-                // The Raft layer already validated it.
-                return answer(
-                    reply,
-                    Err(CommitError::Unavailable("undecodable log entry".into())),
-                );
-            }
+        let kind = match decoded {
+            Some(kind) => kind,
+            None => match pb::LogEntry::decode(entry.data.as_ref()) {
+                Ok(pb::LogEntry { kind: Some(kind) }) => kind,
+                _ => {
+                    // The Raft layer already validated it.
+                    return answer(
+                        reply,
+                        Err(CommitError::Unavailable("undecodable log entry".into())),
+                    );
+                }
+            },
         };
         let proposal = match kind {
             pb::log_entry::Kind::Truncation(cut) => {
@@ -305,7 +310,7 @@ impl Leader {
                 key: proposal.key,
                 operation,
             };
-            let bytes = pb::Event::from(event.clone()).encoded_len();
+            let bytes = event_encoded_len(&event);
             // As the store expires them: at each revision's commit time.
             state.retries.expire(at);
             if let Some(key) = &key {
@@ -367,4 +372,52 @@ impl Leader {
         drop(state);
         answer(reply, result);
     }
+}
+
+/// Exact protobuf encoded length of `pb::Event::from(event)` without cloning or allocating.
+pub(super) fn event_encoded_len(event: &Event) -> usize {
+    use prost::encoding::{encoded_len_varint, key_len};
+    let len_delimited = |tag: u32, len: usize| key_len(tag) + encoded_len_varint(len as u64) + len;
+    let opt_str = |tag: u32, s: &str| {
+        if s.is_empty() {
+            0
+        } else {
+            len_delimited(tag, s.len())
+        }
+    };
+    let opt_u64 = |tag: u32, v: u64| {
+        if v == 0 {
+            0
+        } else {
+            key_len(tag) + encoded_len_varint(v)
+        }
+    };
+    let mut total = opt_str(1, &event.dataset)
+        + opt_str(2, &event.namespace)
+        + opt_str(3, &event.stream)
+        + opt_u64(4, event.sequence)
+        + opt_u64(5, event.epoch)
+        + opt_u64(6, event.committed_at)
+        + if event.key.is_empty() {
+            0
+        } else {
+            len_delimited(7, event.key.len())
+        };
+    match &event.operation {
+        Operation::Set(value) => {
+            total += len_delimited(8, value.len());
+        }
+        Operation::Delete => {}
+        Operation::Bulk(changes) => {
+            for (k, v) in changes {
+                let clen = if k.is_empty() {
+                    0
+                } else {
+                    len_delimited(1, k.len())
+                } + v.as_ref().map_or(0, |val| len_delimited(2, val.len()));
+                total += len_delimited(9, clen);
+            }
+        }
+    }
+    total
 }

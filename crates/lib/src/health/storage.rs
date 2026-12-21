@@ -478,6 +478,13 @@ fn overlap(a: &KeyRange, b: &KeyRange) -> bool {
         && !ends_by(&b.end, &a.start)
 }
 
+/// Whether `key` lies inside `range`.
+fn contains_key(range: &KeyRange, key: &[u8]) -> bool {
+    range.bounds().is_some()
+        && key >= range.start.as_slice()
+        && range.end.as_deref().is_none_or(|end| key < end)
+}
+
 /// A wrapped engine: reports every outcome and refuses calls while its source is quarantined.
 struct Monitored {
     health: Arc<StorageHealth>,
@@ -489,12 +496,26 @@ struct Monitored {
 }
 
 impl Monitored {
+    #[inline]
+    fn is_open(&self) -> bool {
+        self.source.healthy.load(Ordering::Relaxed)
+            || (self.rebuilds && self.source.rebuilding.load(Ordering::Relaxed))
+    }
+
+    fn quarantined_error(&self) -> StorageError {
+        StorageError::Unavailable(ErrorContext {
+            engine: "health",
+            instance: self.source.dataset.clone(),
+            file: None,
+            partition: None,
+            detail: format!("{} storage is quarantined", self.layer),
+        })
+    }
+
     /// Refuses a call touching `keys` (`None`: no records, such as a revision read) always while the whole source is
     /// quarantined, and once narrowed only over a quarantined range.
     fn gate(&self, keys: Option<&KeyRange>) -> StorageResult<()> {
-        if self.source.healthy.load(Ordering::Relaxed)
-            || (self.rebuilds && self.source.rebuilding.load(Ordering::Relaxed))
-        {
+        if self.is_open() {
             return Ok(());
         }
         let refused = self.source.refused.read().unwrap();
@@ -502,17 +523,37 @@ impl Monitored {
         {
             return Ok(());
         }
-        Err(StorageError::Unavailable(ErrorContext {
-            engine: "health",
-            instance: self.source.dataset.clone(),
-            file: None,
-            partition: None,
-            detail: format!("{} storage is quarantined", self.layer),
-        }))
+        Err(self.quarantined_error())
+    }
+
+    /// Like [`Monitored::gate`] for a single key, avoiding `KeyRange` allocation on both healthy and narrowed paths.
+    fn gate_key(&self, key: &[u8]) -> StorageResult<()> {
+        if self.is_open() {
+            return Ok(());
+        }
+        let refused = self.source.refused.read().unwrap();
+        if !refused.is_empty() && !refused.iter().any(|r| contains_key(r, key)) {
+            return Ok(());
+        }
+        Err(self.quarantined_error())
     }
 
     fn call<T>(&self, result: impl FnOnce() -> StorageResult<T>) -> StorageResult<T> {
         self.call_on(None, result)
+    }
+
+    fn call_key<T>(
+        &self,
+        key: &[u8],
+        result: impl FnOnce() -> StorageResult<T>,
+    ) -> StorageResult<T> {
+        self.gate_key(key)?;
+        let result = result();
+        match &result {
+            Ok(_) => self.health.succeeded(&self.source),
+            Err(error) => self.failed(error),
+        }
+        result
     }
 
     /// A read of revisions, unreported when it reads only the quarantine record. Every reader of the record takes an
@@ -567,16 +608,9 @@ fn record(name: &str) -> bool {
     name.starts_with(QUARANTINED)
 }
 
-/// The single key `key`.
-fn point(key: &[u8]) -> KeyRange {
-    let mut end = key.to_vec();
-    end.push(0);
-    KeyRange::new(key, end)
-}
-
 impl StorageEngine for Monitored {
     fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-        self.call_on(Some(&point(key)), || self.inner.get(key))
+        self.call_key(key, || self.inner.get(key))
     }
 
     fn scan(&self, range: &KeyRange) -> StorageResult<Scan<'_>> {
@@ -586,12 +620,14 @@ impl StorageEngine for Monitored {
 
     /// Revisions alone pass: they hold no records, and a quarantined range's are replaced when it rebuilds.
     fn write(&self, batch: WriteBatch) -> StorageResult<()> {
-        for op in &batch.ops {
-            match op {
-                WriteOp::Put { key, .. } | WriteOp::Delete { key } => {
-                    self.gate(Some(&point(key)))?;
+        if !self.is_open() {
+            for op in &batch.ops {
+                match op {
+                    WriteOp::Put { key, .. } | WriteOp::Delete { key } => {
+                        self.gate_key(key)?;
+                    }
+                    WriteOp::DeleteRange(range) => self.gate(Some(range))?,
                 }
-                WriteOp::DeleteRange(range) => self.gate(Some(range))?,
             }
         }
         self.call(|| self.inner.write(batch))
@@ -648,8 +684,7 @@ struct MonitoredSnapshot<'a> {
 
 impl Snapshot for MonitoredSnapshot<'_> {
     fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
-        self.owner
-            .call_on(Some(&point(key)), || self.inner.get(key))
+        self.owner.call_key(key, || self.inner.get(key))
     }
 
     fn scan(&self, range: &KeyRange) -> StorageResult<Scan<'_>> {

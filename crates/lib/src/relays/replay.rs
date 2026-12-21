@@ -225,7 +225,7 @@ impl Replay {
         let Ok(mut state) = self.lock() else {
             return false;
         };
-        if let Err(error) = self.check(&state) {
+        if let Err(error) = self.check(&state).and_then(|()| self.check_disk()) {
             state.failure = Some(error);
         }
         state.failure.is_none()
@@ -391,8 +391,7 @@ impl Replay {
         if let Some(error) = &state.failure {
             return Err(error.clone());
         }
-        self.engine.health()?;
-        self.check_disk()
+        self.engine.health()
     }
 }
 

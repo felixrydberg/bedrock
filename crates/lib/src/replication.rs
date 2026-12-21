@@ -77,6 +77,17 @@ pub fn stream(dataset: &str, partition: u32) -> String {
 
 impl From<Event> for pb::Event {
     fn from(e: Event) -> Self {
+        let (value, changes) = match e.operation {
+            Operation::Set(value) => (Some(value), Vec::new()),
+            Operation::Delete => (None, Vec::new()),
+            Operation::Bulk(changes) => (
+                None,
+                changes
+                    .into_iter()
+                    .map(|(key, value)| pb::Change { key, value })
+                    .collect(),
+            ),
+        };
         pb::Event {
             dataset: e.dataset,
             namespace: e.namespace,
@@ -85,17 +96,8 @@ impl From<Event> for pb::Event {
             epoch: e.epoch,
             committed_at: e.committed_at,
             key: e.key,
-            value: match &e.operation {
-                Operation::Set(value) => Some(value.clone()),
-                Operation::Delete | Operation::Bulk(_) => None,
-            },
-            changes: match e.operation {
-                Operation::Bulk(changes) => changes
-                    .into_iter()
-                    .map(|(key, value)| pb::Change { key, value })
-                    .collect(),
-                Operation::Set(_) | Operation::Delete => Vec::new(),
-            },
+            value,
+            changes,
         }
     }
 }
