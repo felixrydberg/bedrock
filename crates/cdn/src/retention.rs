@@ -756,7 +756,9 @@ impl Reconcile for Prewarm {
                     }
                 }
             }
-            state.refs = Some(refs);
+            if !directory.is_empty() {
+                state.refs = Some(refs);
+            }
         }
         usage.keep(|sha256| desired.contains_key(sha256));
         let mut idle = self.idle(&desired).await;

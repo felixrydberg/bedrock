@@ -336,8 +336,8 @@ impl Collector {
                     state.releases.remove(&object);
                 }
                 state.releases.extend(recorded);
-                state.retained = retained;
             }
+            state.retained = retained;
         }
         let now = bedrock_lib::monotonic_now();
         let due: Vec<(Object, String)> = self
