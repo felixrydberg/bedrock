@@ -21,6 +21,7 @@ use bedrock_lib::admin::Admin;
 use bedrock_lib::placement::{self, Directory};
 use bedrock_lib::transport::Caller;
 use bedrock_lib::volume as pb;
+use futures_util::{StreamExt, stream};
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -45,6 +46,12 @@ pub const GAP_WAIT: Duration = Duration::from_millis(1200);
 pub const GAP_LOOKUP: Duration = Duration::from_millis(1800);
 /// How long one heartbeat spends recording ended claims, well under the host's 2 s call; the rest wait for the next.
 pub const ENDING_BUDGET: Duration = Duration::from_millis(500);
+/// Concurrent `end_lease` fsyncs per heartbeat so RocksDB group-commits across ended actors.
+/// Kept sequential under `cfg(madsim)` for deterministic execution.
+#[cfg(not(madsim))]
+const END_LEASE_CONCURRENCY: usize = 16;
+#[cfg(madsim)]
+const END_LEASE_CONCURRENCY: usize = 1;
 const COMPUTE: &str = "compute";
 const VOLUME: &str = bedrock_lib::datasets::capabilities::VOLUME;
 
@@ -264,7 +271,7 @@ impl Service {
             .read()
             .unwrap_or_else(PoisonError::into_inner);
         if placement::serves(&directory, &self.node, hash)
-            && (!self.gated || self.store.held().contains(hash))
+            && (!self.gated || self.store.holds(hash))
         {
             return Ok(());
         }
@@ -276,9 +283,9 @@ impl Service {
 
     async fn append_once(
         &self,
+        actor: Actor,
         request: &Arc<pb::AppendRequest>,
     ) -> Result<store::Outcome, Status> {
-        let actor = self.actor(request.actor.as_ref())?;
         let kind = actor.kind();
         let (store, request) = (self.store.clone(), request.clone());
         let outcome = blocking(move || store.append(&actor, &request))
@@ -385,12 +392,12 @@ impl pb::volume_server::Volume for Service {
             Some(holder(request.get_ref().holder.as_ref())?),
         )?;
         let request = Arc::new(request.into_inner());
-        let outcome = self.append_once(&request).await?;
-        if let Ok(actor) = self.actor(request.actor.as_ref()) {
-            let bytes: usize = request.entries.iter().map(Message::encoded_len).sum();
-            self.load
-                .record(actor.hash(), 1 + bytes as u64 / crate::load::APPEND_BYTES);
-        }
+        let actor = self.actor(request.actor.as_ref())?;
+        let hash = actor.hash();
+        let outcome = self.append_once(actor, &request).await?;
+        let bytes: usize = request.entries.iter().map(Message::encoded_len).sum();
+        self.load
+            .record(hash, 1 + bytes as u64 / crate::load::APPEND_BYTES);
         // A slot whose log ends below what S3 holds skips to it, so a holder that recovered from a slot that truncated
         // can append here (S-06, `Skip` in volume.tla). The answer then names the new end, from which the holder
         // resends.
@@ -436,7 +443,10 @@ impl pb::volume_server::Volume for Service {
                     .map_err(status)?;
                     if let Some(skipped) = skipped {
                         self.record(kind, &skipped);
-                        return Ok(Response::new(self.append_once(&request).await?.answer));
+                        let retry_actor = self.actor(Some(pb_actor))?;
+                        return Ok(Response::new(
+                            self.append_once(retry_actor, &request).await?.answer,
+                        ));
                     }
                 }
                 Err(error) => tracing::debug!(%error, "S3 does not hold what this slot lacks yet"),
@@ -479,16 +489,28 @@ impl pb::volume_server::Volume for Service {
         // copy if that shows up.
         let deadline = bedrock_lib::monotonic_now() + ENDING_BUDGET;
         let mut recorded = Vec::new();
+        let mut to_end = Vec::new();
         for ended in request.into_inner().ended {
-            let Ok(actor) = self.actor(ended.actor.as_ref()) else {
-                recorded.push(ended);
-                continue;
-            };
+            match self.actor(ended.actor.as_ref()) {
+                Ok(actor) => to_end.push((ended, actor)),
+                Err(_) => recorded.push(ended),
+            }
+        }
+        let mut endings = stream::iter(to_end.into_iter().map(|(ended, actor)| {
             let (store, holder, epoch) = (self.store.clone(), host.clone(), ended.epoch);
-            let ending = blocking(move || store.end_lease(&actor, &holder, epoch));
+            async move {
+                let res = blocking(move || store.end_lease(&actor, &holder, epoch)).await;
+                (ended, res)
+            }
+        }))
+        .buffered(END_LEASE_CONCURRENCY);
+        loop {
             // A write that misses the deadline goes unnamed; it may still land, and the host's resend is then a no-op.
             let left = deadline.saturating_duration_since(bedrock_lib::monotonic_now());
-            let Ok(ended_lease) = tokio::time::timeout(left, ending).await else {
+            let Ok(next) = tokio::time::timeout(left, endings.next()).await else {
+                break;
+            };
+            let Some((ended, ended_lease)) = next else {
                 break;
             };
             match ended_lease? {
@@ -496,6 +518,7 @@ impl pb::volume_server::Volume for Service {
                 Err(error) => tracing::debug!(error = %status(error), "ending a lease failed"),
             }
         }
+        drop(endings);
         let now = bedrock_lib::monotonic_now();
         {
             let mut leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
@@ -516,7 +539,7 @@ impl pb::volume_server::Volume for Service {
         let actor = self.actor(request.actor.as_ref())?;
         self.load.record(actor.hash(), 1);
         let store = self.store.clone();
-        let keys = request.keys.clone();
+        let keys = request.keys;
         let (answer, mut values, missing) =
             blocking(move || store.read(&actor, &keys, request.min_seq))
                 .await?
@@ -553,10 +576,14 @@ impl pb::volume_server::Volume for Service {
         let parsed = request.actor.as_ref();
         let limit = request.limit.clamp(1, store::MAX_LIMIT);
         let mut start = request.start;
-        self.load.record(self.actor(parsed)?.hash(), 1);
+        let mut first_actor = Some(self.actor(parsed)?);
+        self.load.record(first_actor.as_ref().unwrap().hash(), 1);
         // A page of overlay deletes can hide every S3 key up to where it ends; scan on past it.
         loop {
-            let actor = self.actor(parsed)?;
+            let actor = match first_actor.take() {
+                Some(actor) => actor,
+                None => self.actor(parsed)?,
+            };
             let store = self.store.clone();
             let from = start.clone();
             let (answer, overlay, more) =

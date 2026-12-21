@@ -339,9 +339,8 @@ impl Store {
                 if deletes(&new) {
                     return self.bury(actor, &old, new, &[]);
                 }
-                let mut batch = WriteBatch::default();
-                self.save(&mut batch, actor, &old, &new)?;
-                self.commit(batch)?;
+                let batch = WriteBatch::default();
+                self.save_and_commit(batch, actor, &old, &new)?;
                 self.mark(&actor.prefix, &new);
             }
             return Err(Error::Backpressure);
@@ -359,8 +358,9 @@ impl Store {
             logged -= self.truncate_tail(actor, &mut new, from, &mut batch, &mut overlay)?;
         }
         for entry in &fresh {
-            logged += log_bytes(actor, entry);
-            batch.put(log_key(actor, entry.seq), entry.encode_to_vec());
+            let encoded = entry.encode_to_vec();
+            logged += (actor.prefix.len() + 12 + encoded.len()) as i64;
+            batch.put(log_key(actor, entry.seq), encoded);
             for change in &entry.changes {
                 overlay.insert(
                     data_key(actor, &change.key),
@@ -409,15 +409,21 @@ impl Store {
         }
         let mut delta = 0;
         for (key, record) in overlay {
-            delta += overlay_size(&key, record.as_ref())
-                - overlay_size(&key, self.overlay(&key)?.as_ref());
+            if let Some(prev) = self.engine.get(&key)? {
+                delta -= (key.len() + prev.len()) as i64;
+            }
             match record {
-                Some(record) => batch.put(key, record.encode_to_vec()),
-                None => batch.delete(key),
-            };
+                Some(record) => {
+                    let encoded = record.encode_to_vec();
+                    delta += (key.len() + encoded.len()) as i64;
+                    batch.put(key, encoded);
+                }
+                None => {
+                    batch.delete(key);
+                }
+            }
         }
-        self.save(&mut batch, actor, &old, &new)?;
-        let fsync = self.commit(batch)?;
+        let fsync = self.save_and_commit(batch, actor, &old, &new)?;
         self.unflushed.fetch_add(logged, Ordering::Relaxed);
         self.mark(&actor.prefix, &new);
         Ok(Outcome {
@@ -524,8 +530,7 @@ impl Store {
         };
         let mut batch = WriteBatch::default();
         batch.delete_range(KeyRange::prefix(actor.prefix.clone()));
-        self.save(&mut batch, actor, old, &tomb)?;
-        let fsync = self.commit(batch)?;
+        let fsync = self.save_and_commit(batch, actor, old, &tomb)?;
         self.unflushed.fetch_sub(logged, Ordering::Relaxed);
         self.mark(&actor.prefix, &tomb);
         self.owed
@@ -614,8 +619,7 @@ impl Store {
         }
         new.flushed = through;
         new.flushed_epoch = self.epoch_at(actor, &old, through)?;
-        self.save(&mut batch, actor, &old, &new)?;
-        let fsync = self.commit(batch)?;
+        let fsync = self.save_and_commit(batch, actor, &old, &new)?;
         let freed: i64 = log.iter().map(|e| log_bytes(actor, e)).sum();
         self.unflushed.fetch_sub(freed, Ordering::Relaxed);
         self.mark(&actor.prefix, &new);
@@ -671,9 +675,9 @@ impl Store {
             for change in &entry.changes {
                 let key = data_key(actor, &change.key);
                 if seen.insert(key.clone())
-                    && let Some(record) = self.overlay(&key)?
+                    && let Some(prev) = self.engine.get(&key)?
                 {
-                    delta -= overlay_size(&key, Some(&record));
+                    delta -= (key.len() + prev.len()) as i64;
                     batch.delete(key);
                 }
             }
@@ -691,8 +695,7 @@ impl Store {
             deleting: None,
             ..old.clone()
         };
-        self.save(&mut batch, actor, &old, &new)?;
-        let fsync = self.commit(batch)?;
+        let fsync = self.save_and_commit(batch, actor, &old, &new)?;
         let freed: i64 = log.iter().map(|e| log_bytes(actor, e)).sum();
         self.unflushed.fetch_sub(freed, Ordering::Relaxed);
         self.mark(&actor.prefix, &new);

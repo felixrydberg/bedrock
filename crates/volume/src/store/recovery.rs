@@ -41,7 +41,7 @@ impl Store {
                 }
             }
         }
-        let mut marks = self.marks();
+        let mut marks = self.marks_mut();
         let mut next = Marks {
             held: marks.held.clone(),
             sealed: marks.sealed.clone(),
@@ -177,9 +177,8 @@ impl Store {
             });
             seen.repaired = true;
             seen.reserved = seen.reserved.max(copied.reserved).max(copied.epoch);
-            let mut batch = WriteBatch::default();
-            self.save(&mut batch, &actor, &old, &seen)?;
-            self.commit(batch)?;
+            let batch = WriteBatch::default();
+            self.save_and_commit(batch, &actor, &old, &seen)?;
             return Ok(());
         }
         let here = self
@@ -250,8 +249,7 @@ impl Store {
             new.repaired = true;
         }
         let old = here.unwrap_or_default();
-        self.save(&mut batch, &actor, &old, &new)?;
-        self.commit(batch)?;
+        self.save_and_commit(batch, &actor, &old, &new)?;
         // A copied log may replace an earlier summary at the same sequence boundaries.
         self.alarm_summaries
             .lock()
@@ -294,8 +292,7 @@ impl Store {
         }
         let mut batch = WriteBatch::default();
         batch.delete_range(KeyRange::prefix(actor.prefix.clone()));
-        self.save(&mut batch, actor, &old, &tomb)?;
-        self.commit(batch)?;
+        self.save_and_commit(batch, actor, &old, &tomb)?;
         self.unflushed.fetch_sub(logged, Ordering::Relaxed);
         self.mark(&actor.prefix, &tomb);
         self.owed
@@ -314,7 +311,7 @@ impl Store {
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
         {
-            let mut guard = self.marks();
+            let mut guard = self.marks_mut();
             let marks = &mut *guard;
             for (key, spans) in [
                 (HELD, &mut marks.held),

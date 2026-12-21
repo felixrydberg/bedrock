@@ -5,8 +5,10 @@ use bedrock_lib::volume as pb;
 use pb::Refusal;
 use prost::Message;
 
-use super::keys::data_key;
-use super::{Actor, Error, MAX_LIMIT, PAGE_BYTES, Store, answer, buried, corrupt, end, span};
+use super::keys::{data_key, log_key};
+use super::{
+    Actor, Error, MAX_LIMIT, PAGE_BYTES, Store, answer, buried, corrupt, end, missing, span,
+};
 
 impl Store {
     /// The slot can answer for `min_seq` when it knows that far is committed, or its log ends in the promise's epoch
@@ -40,8 +42,14 @@ impl Store {
         let mut values = Vec::with_capacity(keys.len());
         let mut cold = Vec::new();
         let mut bytes = 0;
+        let mut key_buf = Vec::with_capacity(actor.prefix.len() + 5 + 32);
+        key_buf.extend_from_slice(&actor.prefix);
+        key_buf.extend_from_slice(b"data/");
+        let base = key_buf.len();
         for key in keys {
-            let value = match self.overlay(&data_key(actor, key))? {
+            key_buf.truncate(base);
+            key_buf.extend_from_slice(key);
+            let value = match self.overlay(&key_buf)? {
                 Some(record) => record.value,
                 None if claim.flushed == 0 => None,
                 None => {
@@ -139,14 +147,31 @@ impl Store {
         let through = end.min(from.saturating_add(u64::from(limit.clamp(1, MAX_LIMIT)) - 1));
         let mut entries = Vec::new();
         let mut bytes = 0;
-        for seq in from..=through {
-            let entry = self.entry(actor, seq)?;
-            let size = entry.encoded_len() + 10;
-            if !entries.is_empty() && bytes + size > PAGE_BYTES {
-                break;
+        if from <= through {
+            let range = KeyRange::new(log_key(actor, from), log_key(actor, through + 1));
+            let mut page_full = false;
+            for item in self.engine.scan(&range)? {
+                let (_, raw) = item?;
+                let entry =
+                    pb::Entry::decode(raw.as_slice()).map_err(|e| corrupt("a log entry", e))?;
+                let expected = from + entries.len() as u64;
+                if entry.seq != expected {
+                    return Err(missing(expected));
+                }
+                let size = entry.encoded_len() + 10;
+                if !entries.is_empty() && bytes + size > PAGE_BYTES {
+                    page_full = true;
+                    break;
+                }
+                bytes += size;
+                entries.push(entry);
             }
-            bytes += size;
-            entries.push(entry);
+            if !page_full {
+                let next = from + entries.len() as u64;
+                if next <= through {
+                    return Err(missing(next));
+                }
+            }
         }
         let last = from + entries.len() as u64 - 1;
         Ok((answer(Refusal::None, &claim, voting), entries, last < end))

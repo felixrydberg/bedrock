@@ -35,14 +35,14 @@ pub use spans::Spans;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use bedrock_lib::placement::FLUSH_LAG_MS;
 use bedrock_lib::replication::pb::RangeSize;
 #[cfg(test)]
 use bedrock_lib::replication::pb::Span;
-use bedrock_lib::storage::{ErrorContext, StorageEngine, StorageError, WriteBatch, WriteOp};
+use bedrock_lib::storage::{ErrorContext, StorageEngine, StorageError, WriteBatch};
 #[cfg(test)]
 use bedrock_lib::storage::{KeyRange, StorageResult};
 use bedrock_lib::volume as pb;
@@ -160,7 +160,7 @@ pub struct Store {
     max_unflushed: u64,
     /// Truncations the actors' other slots owe after a flush, by slot-store prefix; stored as `owed` records too.
     owed: Mutex<BTreeMap<Vec<u8>, (pb::Actor, u64)>>,
-    marks: Mutex<Marks>,
+    marks: RwLock<Marks>,
 }
 
 fn answer(refused: Refusal, claim: &pb::ClaimRecord, voting: bool) -> pb::Answer {
@@ -213,7 +213,7 @@ impl Store {
             unflushed: AtomicI64::new(0),
             max_unflushed: MAX_UNFLUSHED_BYTES,
             owed: Mutex::default(),
-            marks: Mutex::default(),
+            marks: RwLock::default(),
         }
     }
 
@@ -258,50 +258,20 @@ impl Store {
     }
 
     fn commit(&self, batch: WriteBatch) -> Result<Duration, Error> {
-        let mut alarms = Vec::new();
-        let mut cleared = Vec::new();
-        for op in &batch.ops {
-            if let WriteOp::Put { key, value } = op
-                && let Some(at) = prefix_len(key)
-                && &key[at..] == b"claim"
-            {
-                let claim =
-                    pb::ClaimRecord::decode(value.as_slice()).map_err(|e| corrupt("a claim", e))?;
-                if end(&claim).seq > claim.committed
-                    || (!claim.released && claim.alarm_ms.is_some())
-                {
-                    alarms.push(key[..at].to_vec());
-                }
-                if end(&claim).seq <= claim.committed {
-                    cleared.push(key[..at].to_vec());
-                }
-            }
-        }
         let started = bedrock_lib::monotonic_now();
         self.engine.write(batch)?;
-        let mut summaries = self
-            .alarm_summaries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for prefix in cleared {
-            summaries.remove(&prefix);
-        }
-        drop(summaries);
-        self.alarms
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend(alarms);
         Ok(started.elapsed())
     }
 
-    /// Adds the claim and its alarm and tombstone index entries to `batch`.
-    fn save(
+    /// Adds the claim and its alarm and tombstone index entries to `batch`, commits it, and updates the in-memory
+    /// alarm hints and summary cache.
+    fn save_and_commit(
         &self,
-        batch: &mut WriteBatch,
+        mut batch: WriteBatch,
         actor: &Actor,
         old: &pb::ClaimRecord,
         new: &pb::ClaimRecord,
-    ) -> Result<(), Error> {
+    ) -> Result<Duration, Error> {
         let was = self.alarm_key(actor, old, None)?;
         let is = self.alarm_key(actor, new, Some(&batch.ops))?;
         if was != is
@@ -317,9 +287,23 @@ impl Store {
         if new.repaired {
             self.heal(actor);
         }
-        Self::index(batch, gone_key(actor, old), gone_key(actor, new));
+        Self::index(&mut batch, gone_key(actor, old), gone_key(actor, new));
         batch.put(claim_key(actor), new.encode_to_vec());
-        Ok(())
+        let elapsed = self.commit(batch)?;
+        let pending = end(new).seq > new.committed;
+        if !pending {
+            self.alarm_summaries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&actor.prefix);
+        }
+        if pending || (!new.released && new.alarm_ms.is_some()) {
+            let mut alarms = self.alarms.lock().unwrap_or_else(PoisonError::into_inner);
+            if !alarms.contains(&actor.prefix) {
+                alarms.insert(actor.prefix.clone());
+            }
+        }
+        Ok(elapsed)
     }
 
     fn index(batch: &mut WriteBatch, was: Option<Vec<u8>>, is: Option<Vec<u8>>) {

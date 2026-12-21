@@ -1,7 +1,7 @@
 //! Hash spans, durable range marks (`m/*`) and range sizing.
 
 use std::collections::BTreeMap;
-use std::sync::{MutexGuard, PoisonError};
+use std::sync::{PoisonError, RwLockReadGuard, RwLockWriteGuard};
 
 use bedrock_lib::placement::span_end;
 use bedrock_lib::replication::pb::{RangeSize, Span};
@@ -193,13 +193,22 @@ pub(super) const STALE: &[u8] = b"m/stale";
 pub(super) const FRESH: &[u8] = b"m/fresh";
 
 impl Store {
-    pub(super) fn marks(&self) -> MutexGuard<'_, Marks> {
-        self.marks.lock().unwrap_or_else(PoisonError::into_inner)
+    pub(super) fn marks(&self) -> RwLockReadGuard<'_, Marks> {
+        self.marks.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn marks_mut(&self) -> RwLockWriteGuard<'_, Marks> {
+        self.marks.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The spans this node holds a complete copy of.
     pub fn held(&self) -> Spans {
         self.marks().held.clone()
+    }
+
+    /// Whether this node holds a complete copy of the range containing `hash`.
+    pub fn holds(&self, hash: u64) -> bool {
+        self.marks().held.contains(hash)
     }
 
     pub fn sealed(&self) -> Spans {
@@ -232,7 +241,7 @@ impl Store {
 
     /// Changes the marks durably, then in memory: `change` edits a copy, which is written in one batch.
     fn remark(&self, change: impl FnOnce(&mut Marks)) -> Result<(), Error> {
-        let mut marks = self.marks();
+        let mut marks = self.marks_mut();
         let mut next = Marks {
             held: marks.held.clone(),
             sealed: marks.sealed.clone(),
@@ -362,7 +371,7 @@ impl Store {
     /// Notes that a copy is filling `[start, end)` for `generation`, and returns how often a held span was forgotten, read
     /// under the same lock: a pushed set without the span from now on makes the copy stale ([`Store::finish_copy`]).
     pub fn start_copy(&self, start: u64, end: u64, generation: u64) -> u64 {
-        let mut marks = self.marks();
+        let mut marks = self.marks_mut();
         marks.copying.add_generation(start, end, generation);
         marks.forgotten
     }

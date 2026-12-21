@@ -17,13 +17,14 @@ use crate::store::Actor;
 
 impl Cold {
     /// The database handle of `first`'s range database for `actor`'s reads: this node's writer when it maintains it, a
-    /// reader otherwise. While the database is not created yet, the cached catalog is dropped, so a retry reads it again.
+    /// reader otherwise, along with whether the handle is a local writer. While the database is not created yet, the
+    /// cached catalog is dropped, so a retry reads it again.
     async fn handle(
         &self,
         cell: &str,
         first: &str,
         hash: u64,
-    ) -> Result<(String, Arc<dyn Database>), Status> {
+    ) -> Result<(String, Arc<dyn Database>, bool), Status> {
         if first == self.cell {
             let maintained = self
                 .writers
@@ -37,6 +38,7 @@ impl Cold {
                 return Ok((
                     maintained.name.clone(),
                     maintained.db.clone() as Arc<dyn Database>,
+                    true,
                 ));
             }
         }
@@ -46,7 +48,7 @@ impl Cold {
                 .get(cell, &name)
                 .await
                 .map_err(storage)?
-                .map(|db| (name, db)),
+                .map(|db| (name, db, false)),
             None => None,
         };
         opened.ok_or_else(|| {
@@ -95,7 +97,7 @@ impl Cold {
     ) -> Result<(String, String, Arc<dyn Database>), Status> {
         let first = self.placement.first_cell(actor).await?;
         let opened = self.handle(cell, &first, parsed.hash()).await;
-        if let Ok((name, db)) = &opened {
+        if let Ok((name, db, is_writer)) = &opened {
             let held = match seq_in(db.as_ref(), parsed.name()).await {
                 Ok(held) => held,
                 Err(error) => {
@@ -106,33 +108,51 @@ impl Cold {
             if held.is_some_and(|seq| seq >= flushed) {
                 return Ok((first, name.clone(), db.clone()));
             }
-            self.forget(&first, name, db);
+            self.forget_catalog(&first);
             if held.is_some()
                 && let Ok(Some(fresh)) = self.serving(&first, parsed.hash()).await
-                && let Ok(Some(reopened)) = self.readers.get(cell, &fresh).await
             {
                 // An older point on the database the catalog still names is most likely a reader that has not seen the
-                // last flush yet.
-                if fresh == *name {
+                // last flush yet: reuse an open reader instead of reopening it (a behind local writer may have been
+                // fenced and does not poll S3, so open a reader for it).
+                if fresh == *name && !*is_writer {
                     if self
-                        .caught_up(reopened.as_ref(), parsed.name(), flushed, wait)
+                        .caught_up(db.as_ref(), parsed.name(), flushed, wait)
                         .await
                         .is_ok()
                     {
-                        return Ok((first, fresh, reopened));
+                        return Ok((first, fresh, db.clone()));
                     }
-                    self.forget(&first, &fresh, &reopened);
+                    self.forget(&first, name, db);
                 } else {
-                    // The catalog moved: the database it replaced is never written again, but this one may hold it.
-                    match seq_in(reopened.as_ref(), parsed.name()).await {
-                        Ok(Some(seq)) if seq >= flushed => return Ok((first, fresh, reopened)),
-                        Ok(_) => self.forget(&first, &fresh, &reopened),
-                        Err(error) => {
+                    self.readers.discard(name, db);
+                    if let Ok(Some(reopened)) = self.readers.get(cell, &fresh).await {
+                        if fresh == *name {
+                            if self
+                                .caught_up(reopened.as_ref(), parsed.name(), flushed, wait)
+                                .await
+                                .is_ok()
+                            {
+                                return Ok((first, fresh, reopened));
+                            }
                             self.forget(&first, &fresh, &reopened);
-                            return Err(error);
+                        } else {
+                            // The catalog moved: the database it replaced is never written again, but this one may hold it.
+                            match seq_in(reopened.as_ref(), parsed.name()).await {
+                                Ok(Some(seq)) if seq >= flushed => {
+                                    return Ok((first, fresh, reopened));
+                                }
+                                Ok(_) => self.forget(&first, &fresh, &reopened),
+                                Err(error) => {
+                                    self.forget(&first, &fresh, &reopened);
+                                    return Err(error);
+                                }
+                            }
                         }
                     }
                 }
+            } else {
+                self.readers.discard(name, db);
             }
         }
         if let Some(found) = self.elsewhere(cell, &first, parsed, flushed).await? {

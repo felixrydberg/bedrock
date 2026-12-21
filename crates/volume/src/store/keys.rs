@@ -96,11 +96,19 @@ pub(super) fn alarm_actor(prefix: &[u8]) -> Result<pb::Actor, Error> {
 }
 
 pub(super) fn log_key(actor: &Actor, seq: u64) -> Vec<u8> {
-    actor.key(&[b"log/".as_slice(), &seq.to_be_bytes()].concat())
+    let mut out = Vec::with_capacity(actor.prefix.len() + 4 + 8);
+    out.extend_from_slice(&actor.prefix);
+    out.extend_from_slice(b"log/");
+    out.extend_from_slice(&seq.to_be_bytes());
+    out
 }
 
 pub(super) fn data_key(actor: &Actor, key: &[u8]) -> Vec<u8> {
-    actor.key(&[b"data/".as_slice(), key].concat())
+    let mut out = Vec::with_capacity(actor.prefix.len() + 5 + key.len());
+    out.extend_from_slice(&actor.prefix);
+    out.extend_from_slice(b"data/");
+    out.extend_from_slice(key);
+    out
 }
 
 pub(super) fn owed_key(actor: &Actor) -> Vec<u8> {
@@ -141,7 +149,7 @@ pub fn prefix_len(key: &[u8]) -> Option<usize> {
 }
 
 pub(super) fn log_bytes(actor: &Actor, entry: &pb::Entry) -> i64 {
-    (log_key(actor, entry.seq).len() + entry.encoded_len()) as i64
+    (actor.prefix.len() + 12 + entry.encoded_len()) as i64
 }
 
 pub(super) fn overlay_size(key: &[u8], record: Option<&pb::OverlayRecord>) -> i64 {

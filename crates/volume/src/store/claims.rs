@@ -118,9 +118,8 @@ impl Store {
             kind: actor.kind,
             ..old.clone()
         };
-        let mut batch = WriteBatch::default();
-        self.save(&mut batch, actor, &old, &new)?;
-        self.commit(batch)?;
+        let batch = WriteBatch::default();
+        self.save_and_commit(batch, actor, &old, &new)?;
         Ok(answer(refused, &new, voting))
     }
 
@@ -176,9 +175,8 @@ impl Store {
             imported: Some(point),
             ..old.clone()
         };
-        let mut batch = WriteBatch::default();
-        self.save(&mut batch, actor, &old, &new)?;
-        self.commit(batch)?;
+        let batch = WriteBatch::default();
+        self.save_and_commit(batch, actor, &old, &new)?;
         Ok(answer(Refusal::None, &new, voting))
     }
 
@@ -232,9 +230,8 @@ impl Store {
             kind: actor.kind,
             ..old.clone()
         };
-        let mut batch = WriteBatch::default();
-        self.save(&mut batch, actor, &old, &new)?;
-        self.commit(batch)?;
+        let batch = WriteBatch::default();
+        self.save_and_commit(batch, actor, &old, &new)?;
         Ok((answer(refused, &new, voting), other.is_some()))
     }
 
@@ -269,9 +266,8 @@ impl Store {
             ended,
             ..old.clone()
         };
-        let mut batch = WriteBatch::default();
-        self.save(&mut batch, actor, &old, &new)?;
-        self.commit(batch)?;
+        let batch = WriteBatch::default();
+        self.save_and_commit(batch, actor, &old, &new)?;
         Ok(())
     }
 }

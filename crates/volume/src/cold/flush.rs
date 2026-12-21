@@ -19,6 +19,13 @@ use super::{
 };
 use crate::store::{Actor, Pending};
 
+/// Concurrent local slot fsyncs during flush truncation, purge unindexing, and owed settlement so RocksDB
+/// group-commits across actors. Kept sequential under `cfg(madsim)` for deterministic execution.
+#[cfg(not(madsim))]
+const TRUNCATE_CONCURRENCY: usize = 16;
+#[cfg(madsim)]
+const TRUNCATE_CONCURRENCY: usize = 1;
+
 impl Cold {
     /// One flush round: every range this node maintains, then the truncations other slots still owe. Ranges it no
     /// longer maintains are closed. Errors are logged per range; one range's trouble does not hold up the others.
@@ -422,15 +429,27 @@ impl Cold {
             known_points.remove(parsed.name());
         }
         drop(known_points);
-        for (actor, through) in truncate {
-            self.truncate(actor, through).await?;
+        let mut truncations = stream::iter(
+            truncate
+                .into_iter()
+                .map(|(actor, through)| self.truncate(actor, through)),
+        )
+        .buffered(TRUNCATE_CONCURRENCY);
+        while let Some(result) = truncations.next().await {
+            result?;
         }
         // The deletes are durable (or there were none): the tombstone leaves the expiry index.
-        for (parsed, deleted) in purged {
+        let mut unindexes = stream::iter(purged.into_iter().map(|(parsed, deleted)| {
             let store = self.store.clone();
-            crate::serve::blocking(move || store.unindex(&parsed, deleted))
-                .await?
-                .map_err(status)?;
+            async move {
+                crate::serve::blocking(move || store.unindex(&parsed, deleted))
+                    .await?
+                    .map_err(status)
+            }
+        }))
+        .buffered(TRUNCATE_CONCURRENCY);
+        while let Some(result) = unindexes.next().await {
+            result?;
         }
         Ok(Some((more, backlog)))
     }
@@ -490,9 +509,14 @@ impl Cold {
             .collect::<Vec<_>>();
             match tokio::time::timeout(remaining, joined).await {
                 Ok(results) => {
-                    for (actor, through, asked) in results {
-                        self.settle_actor(actor, through, asked).await;
-                    }
+                    stream::iter(
+                        results.into_iter().map(|(actor, through, asked)| {
+                            self.settle_actor(actor, through, asked)
+                        }),
+                    )
+                    .buffered(TRUNCATE_CONCURRENCY)
+                    .for_each(|()| async {})
+                    .await;
                 }
                 Err(_) => {
                     tracing::debug!("owed slot truncations did not finish within the tick");
