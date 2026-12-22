@@ -175,14 +175,10 @@ impl Bulks for Api {
                 request = request.header("if-match", expected.to_string());
             }
             let request = request.body(http_body_util::Full::new(body.clone().into()));
-            let answer = bedrock_lib::http::send(
-                &address,
-                None,
-                request.unwrap(),
-                Duration::from_secs(5),
-            )
-            .await
-            .map(|(status, body)| (status.as_u16(), body));
+            let answer =
+                bedrock_lib::http::send(&address, None, request.unwrap(), Duration::from_secs(5))
+                    .await
+                    .map(|(status, body)| (status.as_u16(), body));
             match answer {
                 Ok((200, body)) => {
                     let sequence = std::str::from_utf8(&body).unwrap().parse().unwrap();

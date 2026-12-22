@@ -19,10 +19,10 @@
 //! [`OPEN`]. `BEDROCK_VOPR_FAULTS=storage,rpc` restricts the classes a seed may pick.
 #![cfg(madsim)]
 
-#[path = "vopr/deploy.rs"]
-mod deploy;
 #[path = "vopr/cdn.rs"]
 mod cdn;
+#[path = "vopr/deploy.rs"]
+mod deploy;
 #[path = "vopr/kv.rs"]
 mod kv;
 
@@ -2338,7 +2338,7 @@ async fn drive(
     let reader = tokio::spawn(reader(run.clone()));
     kv::start(&run);
     cdn::start(&run);
-    deploy::start(&run);
+    deploy::start(&run, &processes);
     let deadline = bedrock_lib::monotonic_now() + profile.safety;
     let drivers: Vec<_> = (0..profile.drivers)
         .map(|_| tokio::spawn(driver(run.clone(), processes.clone(), deadline)))
@@ -2685,16 +2685,40 @@ fn deliberate_bugs_break_their_invariants() {
         (Deliberate::Garble(Garble::Deploy("activate")), "Activated"),
         (Deliberate::Garble(Garble::Deploy("rollback")), "Restored"),
         (Deliberate::Garble(Garble::Deploy("delete")), "Deleted"),
-        (Deliberate::Garble(Garble::Deploy("delete-active")), "Deleted"),
+        (
+            Deliberate::Garble(Garble::Deploy("delete-active")),
+            "Deleted",
+        ),
         (Deliberate::Garble(Garble::Deploy("asset")), "OneDeployment"),
-        (Deliberate::Garble(Garble::Deploy("not-modified")), "OneDeployment"),
-        (Deliberate::Garble(Garble::Deploy("fallback")), "OneDeployment"),
-        (Deliberate::Garble(Garble::Deploy("not-found")), "OneDeployment"),
-        (Deliberate::Garble(Garble::Deploy("worker")), "OneDeployment"),
-        (Deliberate::Garble(Garble::Deploy("worker-first")), "OneDeployment"),
-        (Deliberate::Garble(Garble::Deploy("worker-miss")), "OneDeployment"),
+        (
+            Deliberate::Garble(Garble::Deploy("not-modified")),
+            "OneDeployment",
+        ),
+        (
+            Deliberate::Garble(Garble::Deploy("fallback")),
+            "OneDeployment",
+        ),
+        (
+            Deliberate::Garble(Garble::Deploy("not-found")),
+            "OneDeployment",
+        ),
+        (
+            Deliberate::Garble(Garble::Deploy("worker")),
+            "OneDeployment",
+        ),
+        (
+            Deliberate::Garble(Garble::Deploy("worker-first")),
+            "OneDeployment",
+        ),
+        (
+            Deliberate::Garble(Garble::Deploy("worker-miss")),
+            "OneDeployment",
+        ),
         (Deliberate::Garble(Garble::Deploy("post")), "OneDeployment"),
-        (Deliberate::Garble(Garble::Deploy("not-allowed")), "OneDeployment"),
+        (
+            Deliberate::Garble(Garble::Deploy("not-allowed")),
+            "OneDeployment",
+        ),
         (Deliberate::Garble(Garble::Deploy("final")), "Restored"),
     ] {
         let options = Options {
@@ -2705,6 +2729,8 @@ fn deliberate_bugs_break_their_invariants() {
         // B-58, user decision 2026-12-05).
         let served = match bug {
             Deliberate::Engine(_) => Some("MinRevisionReads"),
+            // The unpublished file's artifact may be asked for before its row is read.
+            Deliberate::Garble(Garble::Publish) => Some("Retained"),
             // A shifted revision lands on another write's sequence, or on none.
             Deliberate::Garble(Garble::KvPut | Garble::KvDelete) => Some("NoLostAck"),
             _ => None,

@@ -14,6 +14,7 @@ use super::*;
 use bedrock_compute::sandbox::{Bundle, Call, HostChannel, Loaded, Sandbox, Target};
 use bedrock_lib::cdn::{File, Hash, PathRow, Publisher};
 use bedrock_lib::client::Client;
+use bedrock_lib::datasets::capabilities::QUICKSILVER;
 use bedrock_lib::deploy::{self, Deploy, Deployer, Deployment, Missing};
 use bedrock_lib::volume as vpb;
 use bedrock_sim::history::check_deployment;
@@ -53,8 +54,6 @@ struct Site {
     activated: BTreeMap<String, Version>,
     /// The one the last acknowledged activation names.
     current: Option<String>,
-    /// When the first activation was acknowledged; before it, a site may answer that it has no deployment.
-    first: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -62,6 +61,8 @@ pub struct Load {
     pub running: AtomicBool,
     pub tasks: AtomicUsize,
     sites: [Mutex<Site>; SITES.len()],
+    /// The Quicksilver nodes.
+    replicas: Mutex<Vec<Process>>,
     /// Answers by request type, so a seed shows what it exercised.
     pub answered: Mutex<BTreeMap<&'static str, u64>>,
 }
@@ -147,7 +148,13 @@ fn record(worker: &str, kind: Kind, version: Version) -> Deployment {
 }
 
 /// What deployment `id` answers, and the request type this is.
-fn answer(kind: Kind, id: &str, version: Version, method: &str, path: &str) -> (&'static str, u16, Bytes) {
+fn answer(
+    kind: Kind,
+    id: &str,
+    version: Version,
+    method: &str,
+    path: &str,
+) -> (&'static str, u16, Bytes) {
     let worker = |request| {
         let body = format!("worker {id} {method} {path}");
         (request, 200, Bytes::from(body))
@@ -159,7 +166,11 @@ fn answer(kind: Kind, id: &str, version: Version, method: &str, path: &str) -> (
             None if version.fallback => ("fallback", 200, page(id, "index.html", version.size)),
             None => ("not-found", 404, Bytes::from_static(b"not found")),
         },
-        (Kind::Assets, _) => ("not-allowed", 405, Bytes::from_static(b"method not allowed")),
+        (Kind::Assets, _) => (
+            "not-allowed",
+            405,
+            Bytes::from_static(b"method not allowed"),
+        ),
         (_, "POST") => worker("post"),
         (Kind::Worker, _) => worker("worker"),
         (Kind::Both, _) if path.starts_with("/api/") => worker("worker-first"),
@@ -179,7 +190,9 @@ async fn send(worker: &str, method: &str, path: &str, etag: Option<&str>) -> Opt
     if let Some(etag) = etag {
         builder = builder.header("if-none-match", etag);
     }
-    let request = builder.body(http_body_util::Full::new(Bytes::new())).unwrap();
+    let request = builder
+        .body(http_body_util::Full::new(Bytes::new()))
+        .unwrap();
     let address = format!("{GATEWAY}:7080");
     let sent = bedrock_lib::http::send(&address, None, request, Duration::from_secs(10)).await;
     let (status, body) = sent.ok()?;
@@ -187,7 +200,12 @@ async fn send(worker: &str, method: &str, path: &str, etag: Option<&str>) -> Opt
 }
 
 fn answered(run: &Run, request: &'static str) {
-    *run.deploy.answered.lock().unwrap().entry(request).or_default() += 1;
+    *run.deploy
+        .answered
+        .lock()
+        .unwrap()
+        .entry(request)
+        .or_default() += 1;
 }
 
 /// Sends one request and checks its answer against every deployment the site may be serving.
@@ -204,10 +222,9 @@ async fn request(run: &Run, n: usize, method: &str, path: &str, conditional: boo
             size: body.len() as u64,
         };
         matches!(request, "asset" | "fallback")
-            .then(|| (bedrock_gateway::deployments::etag(&row), body))
+            .then(|| (bedrock_gateway::deployments::etag(&row), id))
     });
     let tagged = tagged.flatten();
-    let started = bedrock_lib::monotonic_now();
     let etag = tagged.as_ref().map(|(etag, _)| etag.as_str());
     let Some((status, mut body)) = send(worker, method, path, etag).await else {
         return;
@@ -216,25 +233,38 @@ async fn request(run: &Run, n: usize, method: &str, path: &str, conditional: boo
     if status == 502 || status == 503 {
         return;
     }
-    let (mut expected, mut type_of, none) = {
+    let (expected, mut type_of) = {
         let site = run.deploy.sites[n].lock().unwrap();
-        let mut expected = Vec::new();
-        let mut type_of = None;
-        for (id, version) in &site.activated {
-            let (request, status, bytes) = answer(kind, id, *version, method, path);
-            if site.current.as_ref() == Some(id) {
-                type_of = Some(request);
-            }
-            match &tagged {
-                Some((_, matched)) if *matched == bytes => expected.push((304, Vec::new())),
-                _ => expected.push((status, bytes.to_vec())),
-            }
-        }
-        (expected, type_of, site.first.is_none_or(|first| started < first))
+        let current = site.current.as_ref();
+        let type_of = current.map(|id| answer(kind, id, site.activated[id], method, path).0);
+        // A file or a Worker's answer names its deployment, so only that one can have sent it. A refusal names none, and
+        // any that was activated may have.
+        let text = String::from_utf8_lossy(&body);
+        let named = match &tagged {
+            Some((_, id)) if status == 304 => Some(id.clone()),
+            _ => text
+                .trim_start_matches("worker ")
+                .split(' ')
+                .next()
+                .filter(|id| site.activated.contains_key(*id))
+                .map(str::to_owned),
+        };
+        let ids: Vec<&String> = match &named {
+            Some(id) => vec![id],
+            None => site.activated.keys().collect(),
+        };
+        let expected: Vec<_> = ids
+            .into_iter()
+            .map(|id| {
+                let (_, status, bytes) = answer(kind, id, site.activated[id], method, path);
+                match &tagged {
+                    Some((_, matched)) if matched == id => (304, Vec::new()),
+                    _ => (status, bytes.to_vec()),
+                }
+            })
+            .collect();
+        (expected, type_of)
     };
-    if none {
-        expected.push((404, b"not found".to_vec()));
-    }
     if tagged.is_some() && status == 304 {
         type_of = Some("not-modified");
     }
@@ -245,7 +275,12 @@ async fn request(run: &Run, n: usize, method: &str, path: &str, conditional: boo
         }
     }
     let what = format!("{worker} {method} {path}");
-    run.check(check_deployment("OneDeployment", &what, &expected, (status, &body)));
+    run.check(check_deployment(
+        "OneDeployment",
+        &what,
+        &expected,
+        (status, &body),
+    ));
 }
 
 /// A burst of requests over the site's paths.
@@ -261,8 +296,16 @@ async fn requests(run: &Arc<Run>, n: usize) {
                 let (method, mut path, conditional) = match k % 6 {
                     0 => ("GET", "/".to_owned(), false),
                     1 => ("GET", "/app.js".to_owned(), false),
-                    2 => ("GET", format!("/miss/{}", thread_rng().gen_range(0..8)), false),
-                    3 => ("GET", format!("/api/{}", thread_rng().gen_range(0..8)), false),
+                    2 => (
+                        "GET",
+                        format!("/miss/{}", thread_rng().gen_range(0..8)),
+                        false,
+                    ),
+                    3 => (
+                        "GET",
+                        format!("/api/{}", thread_rng().gen_range(0..8)),
+                        false,
+                    ),
                     4 => ("POST", "/api/form".to_owned(), false),
                     _ => ("GET", "/".to_owned(), true),
                 };
@@ -286,7 +329,10 @@ async fn pause() {
 }
 
 /// Runs a control step until it answers, as it converges when rerun. `None` once the run failed.
-async fn retried<T, F>(run: &Run, step: impl Fn() -> F) -> Option<Result<T, bedrock_lib::cdn::Error>>
+async fn retried<T, F>(
+    run: &Run,
+    step: impl Fn() -> F,
+) -> Option<Result<T, bedrock_lib::cdn::Error>>
 where
     F: Future<Output = Result<T, bedrock_lib::cdn::Error>>,
 {
@@ -339,7 +385,11 @@ fn refused<T: std::fmt::Debug>(
     answered(run, step);
     let refused = matches!(result, Err(bedrock_lib::cdn::Error::Invalid(_)))
         && !run.garbles(Garble::Deploy(step));
-    let observed = if refused { "refused".to_owned() } else { format!("{result:?}") };
+    let observed = if refused {
+        "refused".to_owned()
+    } else {
+        format!("{result:?}")
+    };
     run.check(check_deployment(
         "Deleted",
         what,
@@ -355,13 +405,19 @@ async fn activate(run: &Arc<Run>, deployer: &Deployer, n: usize, step: &'static 
     };
     let revision = match result {
         Ok(revision) => revision,
-        Err(error) => return run.check(Err(Violation {
-            invariant: "Activated",
-            detail: format!("{step} of {id} refused: {error}"),
-        })),
+        Err(error) => {
+            return run.check(Err(Violation {
+                invariant: "Activated",
+                detail: format!("{step} of {id} refused: {error}"),
+            }));
+        }
     };
     run.deploy.sites[n].lock().unwrap().current = Some(id.to_owned());
-    let invariant = if step == "rollback" { "Restored" } else { "Activated" };
+    let invariant = if step == "rollback" {
+        "Restored"
+    } else {
+        "Activated"
+    };
     points(run, &deployer.client, step, invariant, worker, id, revision).await;
 }
 
@@ -369,13 +425,20 @@ async fn activate(run: &Arc<Run>, deployer: &Deployer, n: usize, step: &'static 
 async fn restored(run: &Run, n: usize, id: &str) {
     let (worker, kind) = SITES[n];
     let version = run.deploy.sites[n].lock().unwrap().activated[id];
-    let path = if kind == Kind::Worker { "/api/restored" } else { "/app.js" };
+    let path = if kind == Kind::Worker {
+        "/api/restored"
+    } else {
+        "/app.js"
+    };
     let (_, status, body) = answer(kind, id, version, "GET", path);
     let deadline = bedrock_lib::monotonic_now() + LIVENESS_BOUND;
     // Under faults only the end of the load cuts the wait short: the checks after them cover that site.
     while run.deploy.running.load(Ordering::SeqCst) && !run.failed() {
         let got = send(worker, "GET", path, None).await;
-        if got.as_ref().is_some_and(|(s, b)| *s == status && *b == body) {
+        if got
+            .as_ref()
+            .is_some_and(|(s, b)| *s == status && *b == body)
+        {
             return;
         }
         if bedrock_lib::monotonic_now() >= deadline {
@@ -416,7 +479,11 @@ async fn lifecycle_of(run: Arc<Run>, n: usize) {
         };
         let files = files(kind, &id, version);
         cdn::publishing(&run, &files);
-        run.deploy.sites[n].lock().unwrap().activated.insert(id.clone(), version);
+        run.deploy.sites[n]
+            .lock()
+            .unwrap()
+            .activated
+            .insert(id.clone(), version);
         let deploy = || {
             deployer.deploy(Deploy {
                 deployment_id: &id,
@@ -431,17 +498,29 @@ async fn lifecycle_of(run: Arc<Run>, n: usize) {
         };
         let revision = match result {
             Ok(revision) => revision,
-            Err(error) => return run.check(Err(Violation {
-                invariant: "Activated",
-                detail: format!("deploy {id} refused: {error}"),
-            })),
+            Err(error) => {
+                return run.check(Err(Violation {
+                    invariant: "Activated",
+                    detail: format!("deploy {id} refused: {error}"),
+                }));
+            }
         };
-        {
-            let mut site = run.deploy.sites[n].lock().unwrap();
-            site.current = Some(id.clone());
-            site.first.get_or_insert_with(bedrock_lib::monotonic_now);
+        run.deploy.sites[n].lock().unwrap().current = Some(id.clone());
+        points(
+            &run,
+            &deployer.client,
+            "deploy",
+            "Activated",
+            worker,
+            &id,
+            revision,
+        )
+        .await;
+        // A replica still behind the site's first activation rightly answers that it has none, so requests start once
+        // every replica holds it: from then on no answer may be "no deployment".
+        if generation == 1 {
+            replicated(&run, worker, revision).await;
         }
-        points(&run, &deployer.client, "deploy", "Activated", worker, &id, revision).await;
         requests(&run, n).await;
         if let Some(previous) = earlier.back().cloned() {
             activate(&run, &deployer, n, "rollback", &previous).await;
@@ -453,7 +532,12 @@ async fn lifecycle_of(run: Arc<Run>, n: usize) {
             let Some(result) = retried(&run, delete).await else {
                 return;
             };
-            refused(&run, "delete-active", &format!("delete of the active {id}"), result);
+            refused(
+                &run,
+                "delete-active",
+                &format!("delete of the active {id}"),
+                result,
+            );
         }
         earlier.push_back(id);
         if earlier.len() > 2 {
@@ -473,12 +557,49 @@ async fn lifecycle_of(run: Arc<Run>, n: usize) {
             let Some(result) = retried(&run, || deployer.activate(worker, &old)).await else {
                 return;
             };
-            refused(&run, "delete", &format!("activation of the deleted {old}"), result);
+            refused(
+                &run,
+                "delete",
+                &format!("activation of the deleted {old}"),
+                result,
+            );
         }
     }
 }
 
-pub fn start(run: &Arc<Run>) {
+/// Waits until every Quicksilver replica of `worker`'s active pointer has applied `revision`.
+async fn replicated(run: &Run, worker: &str, revision: u64) {
+    let stream = (QUICKSILVER.to_owned(), deploy::NAMESPACE.to_owned());
+    let hash = hash_of(&stream.0, &stream.1, &deploy::active_key(worker).unwrap());
+    let deadline = bedrock_lib::monotonic_now() + LIVENESS_BOUND;
+    while run.deploy.running.load(Ordering::SeqCst) && !run.failed() {
+        let processes = run.deploy.replicas.lock().unwrap().clone();
+        let revisions: Vec<u64> = processes
+            .iter()
+            .flat_map(|process| copies(run, process))
+            .filter(|copy| copy.stream == stream)
+            .filter(|copy| copy.span.is_some_and(|span| within(span, hash)))
+            .map(|copy| copy.revision)
+            .collect();
+        if !revisions.is_empty() && revisions.iter().all(|held| *held >= revision) {
+            return;
+        }
+        if bedrock_lib::monotonic_now() >= deadline {
+            return run.check(Err(Violation {
+                invariant: "Converged",
+                detail: format!("replicas of {worker} hold {revisions:?}, not {revision}"),
+            }));
+        }
+        pause().await;
+    }
+}
+
+pub fn start(run: &Arc<Run>, processes: &[Process]) {
+    *run.deploy.replicas.lock().unwrap() = processes
+        .iter()
+        .filter(|process| process.datasets.contains(&QUICKSILVER))
+        .cloned()
+        .collect();
     run.deploy.running.store(true, Ordering::SeqCst);
     for n in 0..SITES.len() {
         run.deploy.tasks.fetch_add(1, Ordering::SeqCst);
