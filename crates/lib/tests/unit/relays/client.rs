@@ -1937,6 +1937,87 @@ async fn a_held_part_without_a_cursor_is_followed_from_a_fresh_baseline() {
     );
 }
 
+/// #219: splitting a held range that has no consumer opens the kept part's too. Without them the relay started every
+/// namespace at revision 1, and each held one ended the session with a delivery before its baseline.
+#[test]
+fn splitting_a_range_without_a_consumer_follows_its_part_from_a_fresh_baseline() {
+    use pb::relay_request::Kind;
+    let kept = only(b"k");
+    let engine: Arc<dyn StorageEngine> = Arc::new(MemoryEngine::new("quicksilver"));
+    let mut mark = WriteBatch::default();
+    mark.set_revision(marker_prefix("quicksilver", (0, 0)) + "deployments", 1);
+    engine.write(mark).unwrap();
+    let mut pushed = revoke_state(&engine, (0, 0));
+    pushed.groups.clear();
+    let change = ranges::Change {
+        held: (0, 0),
+        kept: vec![kept],
+        dropped: vec![(0, kept.0), (kept.1, 0)],
+    };
+    let mut consumers = BTreeMap::new();
+    let requests = narrow(
+        "quicksilver",
+        &engine,
+        ranges::confirm(Some(&replaced()), "me", &change, &Default::default()).unwrap(),
+        &mut consumers,
+        &mut pushed,
+        &Mutex::new(Progress::default()),
+        &Watched::new(0),
+    )
+    .unwrap();
+    let Some(Kind::Follow(follow)) = requests.last() else {
+        panic!("expected a follow");
+    };
+    assert_eq!(
+        follow.from_namespaces,
+        BTreeMap::from([("deployments".into(), 0)])
+    );
+    let part = &consumers[&("quicksilver".into(), "deployments".into(), Some(kept))];
+    assert!(!part.validated());
+}
+
+/// A held range that could not be read at start has no consumer. Followed again, it resumes after its stored position.
+#[tokio::test]
+async fn a_held_range_without_a_consumer_resumes_after_its_position() {
+    use pb::range::owner::State::Ready;
+    use pb::relay_request::Kind;
+    let range = (1 << 63, 0);
+    let engine: Arc<dyn StorageEngine> = Arc::new(MemoryEngine::new("quicksilver"));
+    let names = Names::of("quicksilver", "deployments", &[], Some(range));
+    let mut stored = WriteBatch::default();
+    stored
+        .set_revision(names.marker.unwrap(), 1)
+        .set_revision(names.active, 1)
+        .set_revision(names.revision, 7);
+    engine.write(stored).unwrap();
+    let mut pushed = revoke_state(&engine, range);
+    pushed.groups.clear();
+    pushed.ranged = BTreeMap::from([("quicksilver".into(), engine.clone())]);
+    let membership = view(8, &[(0, &[("me", Ready)])]);
+    let me = membership.scope();
+    pushed.me = Some(("me".into(), me.clone()));
+    pushed
+        .pending
+        .insert("quicksilver".into(), pushed_ranges(8, &[range]));
+    let (tx, mut rx) = mpsc::channel(8);
+    settle(
+        &tx,
+        &mut BTreeMap::from([(me, membership)]),
+        &mut pushed,
+        &Mutex::new(Progress::default()),
+        &Watched::new(0),
+    )
+    .await
+    .unwrap();
+    let Some(Kind::Follow(follow)) = rx.recv().await.unwrap().kind else {
+        panic!("expected a follow");
+    };
+    assert_eq!(
+        follow.from_namespaces,
+        BTreeMap::from([("deployments".into(), 8)])
+    );
+}
+
 /// Found by the simulation (#25 / B-23): a read failure while creating a split part's consumer left a group with none. A
 /// further split then retired the stored marker and left the parts it kept unmarked, so a restart or revoke missed them.
 #[test]

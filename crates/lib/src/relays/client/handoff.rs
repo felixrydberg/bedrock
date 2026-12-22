@@ -135,13 +135,16 @@ pub(super) async fn settle(
                 }
             }
             for range in plan.added.into_iter().filter(clear) {
-                // Namespaces to start from a fresh baseline; the relay starts the others at their first revision.
+                // Where each namespace resumes; the relay starts the others at their first revision, as a new range does.
                 let mut from_namespaces = BTreeMap::new();
                 for consumer in Consumer::missing(&dataset, range, &engine, |scope| {
                     consumers.contains_key(scope)
                 })? {
-                    if consumer.resume() == 0 {
-                        from_namespaces.insert(consumer.target.selection.namespace.clone(), 0);
+                    if consumer.resume() != 1 {
+                        from_namespaces.insert(
+                            consumer.target.selection.namespace.clone(),
+                            consumer.resume(),
+                        );
                     }
                     let scope = consumer.scope();
                     changed(progress, changes, |state| {
@@ -514,9 +517,12 @@ pub(super) fn narrow(
             .groups
             .insert((dataset.to_owned(), kept), engine.clone());
         let mut from_namespaces = BTreeMap::new();
-        for (_, namespace, _) in &scopes {
-            let consumer = Consumer::in_range(&group, namespace, kept)?;
-            from_namespaces.insert(namespace.clone(), consumer.resume());
+        // Every namespace marked above, also those of a held range that was unreadable and so had no consumers (#219).
+        for consumer in Consumer::resumed(&group, kept)? {
+            from_namespaces.insert(
+                consumer.target.selection.namespace.clone(),
+                consumer.resume(),
+            );
             let scope = consumer.scope();
             changed(progress, changes, |state| {
                 state.scopes.insert(
