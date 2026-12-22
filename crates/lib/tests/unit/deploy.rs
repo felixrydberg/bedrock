@@ -80,12 +80,22 @@ fn a_binding_names_one_target() {
     assert!(with("", "db").settings().is_ok());
     assert!(with("ns", "db").settings().is_err());
     // Without an owner, a D1 binding could reach any tenant's database.
+    let kv = |durable_object: &str| {
+        let mut deployment = with(durable_object, "");
+        let mut settings = Settings::decode(deployment.settings.as_slice()).unwrap();
+        settings.bindings[0].kv = "namespace".into();
+        deployment.settings = settings.encode_to_vec();
+        deployment
+    };
+    assert!(kv("").settings().is_ok());
+    assert!(kv("ns").settings().is_err());
     let unowned = |deployment| Deployment {
         owner: String::new(),
         ..deployment
     };
     assert!(unowned(with("ns", "")).settings().is_ok());
     assert!(unowned(with("", "db")).settings().is_err());
+    assert!(unowned(kv("")).settings().is_err());
 }
 
 /// A name binds once, so the host and the shim resolve it alike, and only a date reaches the sandbox's config.

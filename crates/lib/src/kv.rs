@@ -1,8 +1,11 @@
 //! Customer-KV binding and built-in actor wire contract (#126 / S-18).
-//! Requests use the existing Gateway `Actors.Invoke` path; the Worker sandbox's `env` KV binding is a follow-up to S-10.
+//! Requests use the existing Gateway `Actors.Invoke` path; the REST API and the Worker's `env` KV binding (#191 / S-24)
+//! share the input rules and LIST shapes here.
 
 use crate::actors::{ActorId, Kind, Regions};
 use crate::volume;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::sync::{
@@ -81,6 +84,139 @@ pub fn valid_metadata(metadata: &str) -> Result<(), tonic::Status> {
     serde_json::from_str::<serde_json::Value>(metadata)
         .map_err(|_| tonic::Status::invalid_argument("metadata must be JSON"))?;
     Ok(())
+}
+
+/// Unix seconds for an absolute or relative expiry, zero for none; at least 60 s ahead.
+pub fn expiration(at: Option<u64>, ttl: Option<u64>) -> Result<u64, tonic::Status> {
+    let now = crate::wall_ms() / 1000;
+    let at = match (at, ttl) {
+        (None, None) => return Ok(0),
+        (Some(at), None) => at,
+        (None, Some(ttl)) => now
+            .checked_add(ttl)
+            .ok_or_else(|| tonic::Status::invalid_argument("expiration overflow"))?,
+        _ => {
+            return Err(tonic::Status::invalid_argument(
+                "give expiration or expiration_ttl, not both",
+            ));
+        }
+    };
+    if at < now.saturating_add(60) {
+        return Err(tonic::Status::invalid_argument(
+            "expiration must be at least 60 seconds in the future",
+        ));
+    }
+    Ok(at)
+}
+
+/// A value within its limits.
+pub fn stored(
+    value: Vec<u8>,
+    metadata: Option<String>,
+    expiration: u64,
+) -> Result<Stored, tonic::Status> {
+    let limit = |_| tonic::Status::resource_exhausted("value or metadata exceeds KV limit");
+    valid_value(&value).map_err(limit)?;
+    if let Some(metadata) = &metadata {
+        valid_metadata(metadata).map_err(|error| {
+            if error.code() == tonic::Code::ResourceExhausted {
+                limit(error)
+            } else {
+                error
+            }
+        })?;
+    }
+    Ok(Stored {
+        value,
+        metadata,
+        expiration,
+    })
+}
+
+/// A PUT of a valid `key`. A relative expiry is left to the holder.
+pub fn put(
+    key: &str,
+    value: Vec<u8>,
+    metadata: Option<String>,
+    expiration_at: Option<u64>,
+    expiration_ttl: Option<u64>,
+) -> Result<Mutation, tonic::Status> {
+    valid_key(key.as_bytes())?;
+    let at = expiration(expiration_at, expiration_ttl)?;
+    let at = if expiration_ttl.is_some() { 0 } else { at };
+    Ok(Mutation {
+        key: key.as_bytes().to_vec(),
+        value: Some(stored(value, metadata, at)?),
+        expiration_ttl,
+    })
+}
+
+/// A LIST page after `cursor`, of at most 1000 keys, its default.
+pub fn list(
+    prefix: String,
+    cursor: Option<&str>,
+    limit: Option<u32>,
+    min_revision: u64,
+) -> Result<List, tonic::Status> {
+    let limit = limit.unwrap_or(1000);
+    if !(1..=1000).contains(&limit) || prefix.len() > MAX_KEY {
+        return Err(tonic::Status::invalid_argument(
+            "limit must be 1 to 1000 and prefix at most 512 bytes",
+        ));
+    }
+    let after = cursor
+        .filter(|c| !c.is_empty())
+        .map(|c| {
+            URL_SAFE_NO_PAD
+                .decode(c)
+                .map_err(|_| tonic::Status::invalid_argument("invalid cursor"))
+        })
+        .transpose()?;
+    if let Some(after) = &after {
+        valid_key(after)?;
+    }
+    Ok(List {
+        prefix: prefix.into_bytes(),
+        after,
+        limit,
+        min_revision,
+    })
+}
+
+/// A LIST reply as the API's `keys` and next cursor, empty when complete.
+pub fn listed(reply: Reply) -> Result<(Vec<serde_json::Value>, String), tonic::Status> {
+    let cursor = reply
+        .cursor
+        .map(|c| URL_SAFE_NO_PAD.encode(c))
+        .unwrap_or_default();
+    let keys = reply
+        .items
+        .into_iter()
+        .map(|item| {
+            let name = String::from_utf8(item.key)
+                .map_err(|_| tonic::Status::data_loss("key is not UTF-8"))?;
+            let stored = item
+                .value
+                .ok_or_else(|| tonic::Status::data_loss("LIST returned an absent item"))?;
+            let mut key =
+                serde_json::json!({"name": name, "metadata": metadata(&stored.metadata)?});
+            if stored.expiration != 0 {
+                key["expiration"] = serde_json::json!(stored.expiration);
+            }
+            Ok(key)
+        })
+        .collect::<Result<_, tonic::Status>>()?;
+    Ok((keys, cursor))
+}
+
+/// Stored metadata as JSON, `null` for none.
+pub fn metadata(value: &Option<String>) -> Result<serde_json::Value, tonic::Status> {
+    value
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(|_| tonic::Status::data_loss("stored metadata is not JSON"))
 }
 
 /// One process's observed infrastructure progress, shared by management, caches and holders.
@@ -164,15 +300,17 @@ pub fn purge_grant_hash(grant: &str) -> String {
 }
 
 /// Worker binding read contract: select this cell's KV value cache by HRW; misses reach the actor through that cache.
-/// The host validates the binding's namespace before calling; the KV service rechecks directory deletion on every read.
+/// A namespace of another tenant is not found: this is the binding's ownership check, as the cache checks only the
+/// caller's service. The KV service rechecks directory deletion on every read.
 pub async fn get(
     directory: &DirectoryView,
-    record: &Record,
+    tenant: &str,
+    id: &str,
     key: &[u8],
     min_revision: u64,
 ) -> Result<(Option<Stored>, u64), tonic::Status> {
-    let fresh = directory.record(&record.id, 0).await?;
-    if fresh.tenant != record.tenant || fresh.state != Lifecycle::Active as i32 {
+    let record = directory.record(id, 0).await?;
+    if record.tenant != tenant || record.state != Lifecycle::Active as i32 {
         return Err(tonic::Status::not_found("namespace not found"));
     }
     let client = &directory.client;

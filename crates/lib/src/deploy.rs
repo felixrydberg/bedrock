@@ -111,7 +111,7 @@ pub struct Settings {
     pub compatibility_date: String,
 }
 
-/// An `env` binding: a Durable Object namespace or a D1 database; KV and `ASSETS` add their own fields.
+/// An `env` binding: a Durable Object namespace, a D1 database or a KV namespace; `ASSETS` adds its own field.
 #[derive(Clone, PartialEq, Message)]
 pub struct Binding {
     #[prost(string, tag = "1")]
@@ -125,11 +125,14 @@ pub struct Binding {
     /// The bare database ID of a D1 binding (#119 / S-11), whose record is at `d1/{id}` in Quicksilver.
     #[prost(string, tag = "4")]
     pub d1: String,
+    /// The namespace ID of a KV binding (#191 / S-24), whose record is at `kv/namespaces/{id}` in Quicksilver.
+    #[prost(string, tag = "6")]
+    pub kv: String,
 }
 
 impl Deployment {
     /// The decoded [`Settings`]: a compatibility date that is empty or `YYYY-MM-DD`, binding names used once, and
-    /// every binding naming at most one target, with an owner for a D1 one.
+    /// every binding naming at most one target, with an owner for a D1 or KV one.
     pub fn settings(&self) -> Result<Settings, Status> {
         let settings = Settings::decode(self.settings.as_slice())
             .map_err(|e| Status::data_loss(e.to_string()))?;
@@ -146,18 +149,25 @@ impl Deployment {
                 b.name
             )));
         }
-        if self.owner.is_empty() && settings.bindings.iter().any(|b| !b.d1.is_empty()) {
+        if self.owner.is_empty()
+            && settings
+                .bindings
+                .iter()
+                .any(|b| !b.d1.is_empty() || !b.kv.is_empty())
+        {
             return Err(Status::data_loss(
-                "a D1 binding needs the deployment's owner",
+                "a D1 or KV binding needs the deployment's owner",
             ));
         }
-        match settings
-            .bindings
-            .iter()
-            .find(|b| !b.durable_object.is_empty() && !b.d1.is_empty())
-        {
+        let targets = |b: &&Binding| {
+            [&b.durable_object, &b.d1, &b.kv]
+                .iter()
+                .filter(|target| !target.is_empty())
+                .count()
+        };
+        match settings.bindings.iter().find(|b| targets(b) > 1) {
             Some(b) => Err(Status::data_loss(format!(
-                "binding {} names both a Durable Object namespace and a D1 database",
+                "binding {} names more than one target",
                 b.name
             ))),
             None => Ok(settings),

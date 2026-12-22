@@ -16,13 +16,14 @@
 //!   several round trips is not offered.
 //! - **Bindings** are resolved by name from the deployment's [`Settings`] (decision 15). Customer code never gets an
 //!   address: a Durable Object stub's `fetch`, and a D1 binding's query ([`HostOp::D1`], #119 / S-11, at most
-//!   [`D1_QUERIES`] per call), go through this cell's Gateway to the holder (S-08).
+//!   [`D1_QUERIES`] per call), go through this cell's Gateway to the holder (S-08). A KV binding ([`HostOp::Kv`], #191 /
+//!   S-24, at most [`KV_OPS`] per call) reads this cell's value cache and writes and lists through the holder.
 //! - **Gates.** The actor host's event lock is the input gate. The output gate: every storage op answers after its
 //!   quorum, the reply leaves only once every op of its call has finished, and ops arriving after that are refused. A
 //!   failed storage op fails the event, whatever the code answered.
 //!
 //! Workers are not actors: [`ExecutionSpec::Worker`] reads the Worker's active (or Gateway-pinned, B-51) deployment (B-50) and its bundle from the
-//! CDN (B-35), and its calls have no storage. Customer WebSocket handlers, `ASSETS`, KV bindings, JS RPC on stubs, and
+//! CDN (B-35), and its calls have no storage. Customer WebSocket handlers, `ASSETS`, JS RPC on stubs, and
 //! restarting an awake object on a newly active deployment are follow-ups (user decision 2026-12-13).
 //!
 //! Compiled bundles (#99 / B-48): an adapter with a compiled form ([`Sandbox::runtime`]) launches [`Sandbox::compile`]'s
@@ -54,6 +55,7 @@ use bedrock_lib::cdn::{self, File, Hash, Publisher};
 use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::GATEWAY;
 use bedrock_lib::deploy::{self, Deployment, Settings};
+use bedrock_lib::kv;
 use bedrock_lib::volume as pb;
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
@@ -68,6 +70,7 @@ use tokio::sync::{OnceCell, RwLock, Semaphore};
 use tonic::{Request, Response, Status};
 
 use crate::actors::storage::{self, Storage};
+use crate::bindings::{self, KvOp};
 use crate::runtime::{Error, ExecutionSpec, Executor, Instance};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -231,6 +234,12 @@ pub enum HostOp {
         binding: String,
         path: D1Path,
     },
+    /// A KV binding's call (#191 / S-24); a put's value is the op's body.
+    Kv {
+        binding: String,
+        #[serde(flatten)]
+        call: KvOp,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -242,6 +251,8 @@ pub enum D1Path {
 
 /// Cloudflare's D1 queries per Worker invocation (Workers Paid); a batch counts as one.
 pub const D1_QUERIES: u32 = 1000;
+/// Cloudflare's KV operations per Worker invocation; a get of several keys counts each.
+pub const KV_OPS: u32 = 1000;
 
 #[derive(Debug, Deserialize)]
 pub struct Statement {
@@ -280,6 +291,16 @@ pub trait Services: Send + Sync {
     async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error>;
     /// A binding's event for another actor, through this cell's Gateway; answers the actor's payload.
     async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error>;
+    /// A KV binding's call for `owner` ([`bindings::kv`]).
+    async fn kv(
+        &self,
+        _owner: &str,
+        _namespace: &str,
+        _call: KvOp,
+        _body: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        Err(Error::Unsupported("this host has no KV".into()))
+    }
     /// The compiled output cached under `key` (#99 / B-48), or `None`.
     async fn compiled(&self, _key: &Hash) -> Result<Option<Bytes>, Error> {
         Ok(None)
@@ -292,6 +313,7 @@ pub trait Services: Send + Sync {
 
 pub struct ClientServices {
     pub client: Arc<Client>,
+    pub directory: Arc<kv::DirectoryView>,
     /// Publishes compiled output; without it the host only reads the cache.
     pub publisher: Option<Arc<Publisher>>,
 }
@@ -371,7 +393,19 @@ impl Services for ClientServices {
     }
 
     async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
-        crate::bindings::call(&self.client, actor, payload)
+        bindings::call(&self.client, actor, payload)
+            .await
+            .map_err(unavailable)
+    }
+
+    async fn kv(
+        &self,
+        owner: &str,
+        namespace: &str,
+        call: KvOp,
+        body: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        bindings::kv(&self.directory, owner, namespace, call, body)
             .await
             .map_err(unavailable)
     }
@@ -669,6 +703,7 @@ impl Running {
             open: RwLock::new(true),
             failed: Mutex::new(None),
             d1_queries: AtomicU64::new(0),
+            kv_ops: AtomicU64::new(0),
         });
         let reply = self.loaded.call(&self.target, call, gate.clone()).await;
         // The output gate: wait for every op of this call, refuse later ones, and fail the event if storage failed.
@@ -722,6 +757,7 @@ struct Gate {
     open: RwLock<bool>,
     failed: Mutex<Option<Error>>,
     d1_queries: AtomicU64,
+    kv_ops: AtomicU64,
 }
 
 #[async_trait]
@@ -737,6 +773,13 @@ impl HostChannel for Gate {
             return Ok(HostReply::Response(crate::builtin::d1::refused_response(
                 crate::builtin::d1::sql_error("Too many API requests by single Worker invocation"),
             )));
+        }
+        if matches!(op, HostOp::Kv { .. })
+            && self.kv_ops.fetch_add(1, Ordering::Relaxed) >= u64::from(KV_OPS)
+        {
+            return Err(Error::Handler(
+                "Too many API requests by single Worker invocation".into(),
+            ));
         }
         // The permit is held until a failure is recorded, so the closing gate sees it.
         match self.host.handle(op, body).await {
@@ -758,7 +801,7 @@ struct Host {
     /// `None` for a Worker.
     storage: Option<Storage>,
     settings: Arc<Settings>,
-    /// The deployment's owner, whose databases the D1 bindings reach. The sandbox never sees it.
+    /// The deployment's owner, whose databases and namespaces the D1 and KV bindings reach. The sandbox never sees it.
     owner: String,
     services: Arc<dyn Services>,
     /// Set by an alarm write, so an alarm handler that set one is not cleared after it.
@@ -829,6 +872,7 @@ impl Host {
                 headers,
             } => return self.fetch(&binding, id, method, url, headers, body).await,
             HostOp::D1 { binding, path } => return self.d1(&binding, path, body).await,
+            HostOp::Kv { binding, call } => return self.kv(&binding, call, body).await,
             HostOp::Sql { statements } => {
                 Json::Array(self.transaction(|tx| execute(tx, &statements)).await?)
             }
@@ -889,6 +933,25 @@ impl Host {
         let response = pb::HttpResponse::decode(reply.as_slice())
             .map_err(|e| Error::Handler(format!("the database answered no HTTP response: {e}")))?;
         Ok(HostReply::Response(response))
+    }
+
+    /// A KV binding's call, checked against the deployment's owner.
+    async fn kv(&self, binding: &str, call: KvOp, body: Bytes) -> Result<HostReply, Error> {
+        let binding = self
+            .settings
+            .bindings
+            .iter()
+            .find(|b| b.name == binding && !b.kv.is_empty())
+            .ok_or_else(|| Error::Handler(format!("no KV binding {binding}")))?;
+        let body = self
+            .services
+            .kv(&self.owner, &binding.kv, call, &body)
+            .await?;
+        Ok(HostReply::Response(pb::HttpResponse {
+            status: 200,
+            body,
+            ..Default::default()
+        }))
     }
 
     async fn fetch(

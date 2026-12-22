@@ -1,11 +1,14 @@
 //! The workerd adapter and its shim against a real workerd, over an in-memory host. Skipped, with a note, when no
 //! workerd binary is found (`BEDROCK_WORKERD`, else `workerd` on `PATH`).
 
+use std::collections::BTreeMap;
+
 use bedrock_lib::cdn::Hash;
 use bedrock_lib::deploy::{Binding, Settings};
 use rusqlite::Connection;
 
 use super::*;
+use crate::bindings::{KvOp, kv_value};
 use crate::builtin::d1;
 use crate::sandbox::{execute, kv};
 
@@ -19,6 +22,24 @@ export default {
       return new Response(`${id}|${reply.status}|${reply.headers.get("x-object")}|${await reply.text()}`);
     }
     if (url.pathname === "/throw") throw new Error("boom");
+    if (url.pathname === "/kv") {
+      await env.KV.put("t", "héllo", { metadata: { a: 1 }, expirationTtl: 60 });
+      await env.KV.put("b", new Uint8Array([0, 10, 255]));
+      await env.KV.put("j", new Blob(['{"n":2}']).stream());
+      const bytes = [...new Uint8Array(await env.KV.get("b", "arrayBuffer"))];
+      const many = await env.KV.get(["t", "none"]);
+      let refused = 0;
+      try { await env.KV.put("x", { not: "a value" }); } catch { refused++; }
+      try { await env.KV.get("t", "xml"); } catch { refused++; }
+      const out = [await env.KV.get("t"), await env.KV.getWithMetadata("t"), await env.KV.get("j", { type: "json" }),
+        bytes, await new Response(await env.KV.get("j", "stream")).text(), [...many], refused,
+        await env.KV.list({ limit: 2 })];
+      await env.KV.delete("t");
+      out.push(await env.KV.get("t"), await env.KV.getWithMetadata("t"));
+      // Not awaited: the output gate still waits for it.
+      env.KV.put("late", "1");
+      return Response.json(out);
+    }
     if (url.pathname === "/d1") {
       await env.DB.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v)");
       const insert = env.DB.prepare("INSERT INTO t (v) VALUES (?)");
@@ -160,6 +181,7 @@ struct Memory {
     db: Mutex<Option<Connection>>,
     d1: Mutex<Option<Connection>>,
     alarm: Mutex<Option<u64>>,
+    kv: Mutex<BTreeMap<String, bedrock_lib::kv::Stored>>,
 }
 
 #[async_trait]
@@ -214,6 +236,37 @@ impl HostChannel for Memory {
                         String::from_utf8_lossy(&body)
                     )
                     .into_bytes(),
+                }));
+            }
+            HostOp::Kv { binding, call } => {
+                assert_eq!(binding, "KV");
+                let mut kv = self.kv.lock().unwrap();
+                let answer = match call {
+                    KvOp::Get { key } => kv_value(kv.get(&key).cloned()).unwrap(),
+                    KvOp::Put { key, metadata, .. } => {
+                        let stored = bedrock_lib::kv::Stored {
+                            value: body.to_vec(),
+                            metadata,
+                            expiration: 0,
+                        };
+                        kv.insert(key, stored);
+                        b"{}".to_vec()
+                    }
+                    KvOp::Delete { key } => {
+                        kv.remove(&key);
+                        b"{}".to_vec()
+                    }
+                    KvOp::List { limit, .. } => {
+                        let keys: Vec<_> = kv.keys().take(limit.unwrap() as usize).collect();
+                        json!({"keys": keys, "list_complete": false, "cursor": "c"})
+                            .to_string()
+                            .into_bytes()
+                    }
+                };
+                return Ok(HostReply::Response(pb::HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: answer,
                 }));
             }
             HostOp::GetAlarm => json!(*self.alarm.lock().unwrap()),
@@ -300,6 +353,11 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
                 d1: format!("eu_{}", "a".repeat(26)),
                 ..Default::default()
             },
+            Binding {
+                name: "KV".into(),
+                kv: "namespace".into(),
+                ..Default::default()
+            },
         ],
         vars: [("GREETING".to_owned(), "hello".to_owned())].into(),
         compatibility_date: String::new(),
@@ -347,6 +405,32 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         text(&reply),
         format!("{id}|202|1|OBJ {id} POST http://object/hi ping")
     );
+
+    // A KV binding through the shim: every value type, metadata, a bulk get, a list and an unawaited put.
+    let reply = loaded
+        .call(
+            &Target::Worker,
+            request("GET", "https://example.com/kv", ""),
+            channel.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Json>(&reply.body).unwrap(),
+        json!([
+            "héllo",
+            {"value": "héllo", "metadata": {"a": 1}},
+            {"n": 2},
+            [0, 10, 255],
+            "{\"n\":2}",
+            [["t", "héllo"], ["none", null]],
+            2,
+            {"keys": ["b", "j"], "list_complete": false, "cursor": "c"},
+            null,
+            {"value": null, "metadata": null}
+        ])
+    );
+    assert!(host.kv.lock().unwrap().contains_key("late"));
 
     // The D1 binding through the shim: batches, bound blobs, `first`, `raw`, and Cloudflare's errors.
     let reply = loaded

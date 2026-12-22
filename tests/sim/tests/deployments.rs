@@ -140,6 +140,7 @@ async fn compute() {
         Arc::new(sandbox),
         Arc::new(ClientServices {
             client: Arc::new(client()),
+            directory: Arc::new(bedrock_lib::kv::DirectoryView::new(Arc::new(client()))),
             publisher: None,
         }),
     );

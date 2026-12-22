@@ -4,8 +4,9 @@
 // host's volume-backed SQLite.
 //
 // Differences from Cloudflare: `ctx.storage.sql.exec` is async; `sql.batch` runs statements in one transaction and
-// `transaction()` is refused; KV values are JSON, not structured clones; stubs offer `fetch`, not JS RPC; D1 bindings
-// (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`.
+// `transaction()` is refused; a Durable Object's KV values are JSON, not structured clones; stubs offer `fetch`, not JS
+// RPC; D1 bindings (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`; KV bindings
+// (#191 / S-24) take no `cacheTtl`.
 
 import * as user from "./user.js";
 import { createHash } from "node:crypto";
@@ -130,6 +131,7 @@ function makeEnv(settings, call) {
   for (const binding of settings.bindings) {
     if (binding.durable_object) env[binding.name] = namespace(binding, call);
     if (binding.d1) env[binding.name] = database(binding, call);
+    if (binding.kv) env[binding.name] = kvNamespace(binding, call);
   }
   return env;
 }
@@ -267,6 +269,79 @@ function d1Value(value) {
     return value;
   }
   throw new Error(`D1_TYPE_ERROR: Type '${typeof value}' not supported for value '${value}'`);
+}
+
+// A KV binding (#191 / S-24): each key is one op. A get reads the cell's value cache, so it may be 60 s behind a write.
+function kvNamespace(binding, call) {
+  const op = async (owner, operation, payload) => {
+    const response = await host(owner, { op: "kv", binding: binding.name, ...operation }, payload);
+    return new Uint8Array(await response.arrayBuffer());
+  };
+  const run = async (operation) => JSON.parse(new TextDecoder().decode(await op(call(), operation)));
+  const read = async (owner, key, type) => {
+    const bytes = await op(owner, { kv: "get", key });
+    const end = bytes.indexOf(10);
+    const head = JSON.parse(new TextDecoder().decode(bytes.subarray(0, end)));
+    if (!head.found) return { value: null, metadata: null };
+    const value = bytes.slice(end + 1);
+    const decoded = {
+      text: () => new TextDecoder().decode(value),
+      json: () => JSON.parse(new TextDecoder().decode(value)),
+      arrayBuffer: () => value.buffer,
+      stream: () => new Blob([value]).stream(),
+    }[type]();
+    return { value: decoded, metadata: head.metadata };
+  };
+  const get = async (key, options, withMetadata) => {
+    const type = (typeof options === "string" ? options : options?.type) ?? "text";
+    const many = Array.isArray(key);
+    const types = many ? ["text", "json"] : ["text", "json", "arrayBuffer", "stream"];
+    if (!types.includes(type)) throw new TypeError(`unknown KV value type ${type}`);
+    if (many && key.length > 100) throw new Error("a KV get takes at most 100 keys");
+    const owner = call();
+    const one = async (k) => {
+      const entry = await read(owner, String(k), type);
+      return withMetadata ? entry : entry.value;
+    };
+    if (!many) return one(key);
+    return new Map(await Promise.all(key.map(async (k) => [k, await one(k)])));
+  };
+  return {
+    get: (key, options) => get(key, options, false),
+    getWithMetadata: (key, options) => get(key, options, true),
+    put(key, value, options = {}) {
+      // The call that started the put owns it, and its output gate waits for it from the start.
+      const owner = call();
+      const sent = (async () => {
+        const stream = value instanceof ReadableStream;
+        if (!(stream || typeof value === "string" || value instanceof ArrayBuffer || ArrayBuffer.isView(value))) {
+          throw new TypeError("a KV value is a string, an ArrayBuffer, a view of one or a ReadableStream");
+        }
+        const operation = {
+          kv: "put",
+          key: String(key),
+          metadata: options.metadata == null ? null : JSON.stringify(options.metadata),
+          expiration: options.expiration ?? null,
+          expiration_ttl: options.expirationTtl ?? null,
+        };
+        await op(owner, operation, stream ? await new Response(value).arrayBuffer() : value);
+      })();
+      wait(owner, sent);
+      return sent;
+    },
+    async delete(key) {
+      await run({ kv: "delete", key: String(key) });
+    },
+    async list(options = {}) {
+      const page = await run({
+        kv: "list",
+        prefix: options.prefix ?? "",
+        cursor: options.cursor ?? null,
+        limit: options.limit ?? null,
+      });
+      return page.list_complete ? { keys: page.keys, list_complete: true } : page;
+    },
+  };
 }
 
 function state(o, id) {
