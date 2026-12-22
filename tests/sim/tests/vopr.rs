@@ -5,7 +5,8 @@
 //!
 //! The load writes Quicksilver and CDN keys through the API and reads them back through the shared client, and drives
 //! customer KV through `bedrock-kv` ([`kv`], #77 / B-58). It publishes, reads, retrieves and releases CDN deployments
-//! through the write API and `bedrock-cdn`, with faults in S3 and the artifact caches ([`cdn`], #85 / B-59). An observer follows `quicksilver/infrastructure` event by event
+//! through the write API and `bedrock-cdn`, with faults in S3 and the artifact caches ([`cdn`], #85 / B-59). It deploys,
+//! requests, rolls back and deletes Workers and their assets through the Gateway ([`deploy`], #101 / B-60). An observer follows `quicksilver/infrastructure` event by event
 //! into the history, which so also knows the namespace records `bedrock-kv` commits there.
 //!
 //! Each run has two phases. Safety: faults run continuously. Liveness: faults stop and everything must converge within
@@ -78,8 +79,10 @@ const OPEN: &[(u64, &str)] = &[
     // acknowledged, so a Gateway answers 404 for an active Worker. quicksilver-3 does at 18 s, amid relay restarts; the fix
     // belongs in the readiness of a new range owner. Also soak seed 1 at `BEDROCK_VOPR_SECONDS=3600`.
     (188, ALL),
-    // Presumed product (#101 / B-60): cdn-2 stays unhealthy for `cdn` after faults stop (RedundancyRestored). Also soak seed 9 at
-    // `BEDROCK_VOPR_SECONDS=3600`: a namespace delete answers 404 after only 503s; unclassified.
+    // Product (#101 / B-60): cdn-2 stays unhealthy for `cdn` after faults stop (RedundancyRestored). Five cache failures in a
+    // row quarantined its artifact cache, which nothing rebuilds (`crates/cdn/src/artifact_storage.rs`). Seeds 219 and
+    // 404 fail the same way. Also soak seed 9 at `BEDROCK_VOPR_SECONDS=3600`: a namespace delete answers 404 after only
+    // 503s; unclassified.
     (27, ALL),
 ];
 
@@ -323,7 +326,7 @@ pub enum Garble {
     DeletedRead,
     /// A Quicksilver or CDN read's value, reported missing.
     Get,
-    /// A CDN publish leaves out one file (#85 / B-59).
+    /// A CDN publish leaves out one file's path row (#85 / B-59).
     Publish,
     /// A CDN release leaves one path row and its ref key behind.
     Release,
@@ -1222,7 +1225,7 @@ fn start_cluster(run: &Arc<Run>) -> Vec<Process> {
         };
         let id = spawn(run, &name, ip, move || {
             let builtin = Arc::new(bedrock_compute::runtime::RustExecutor::new([]));
-            bedrock_compute::run_sandboxed(config.clone(), builtin, Arc::new(deploy::Code))
+            bedrock_compute::run_with_workers(config.clone(), builtin, deploy::workers())
         });
         add(name, ip, &[], true, id);
     }
@@ -2728,6 +2731,14 @@ fn deliberate_bugs_break_their_invariants() {
             "OneDeployment",
         ),
         (Deliberate::Garble(Garble::Deploy("final")), "Restored"),
+        (
+            Deliberate::Garble(Garble::Deploy("restored-worker")),
+            "Restored",
+        ),
+        (
+            Deliberate::Garble(Garble::Deploy("restored-miss")),
+            "Restored",
+        ),
     ] {
         let options = Options {
             bug: Some(bug),
@@ -2737,8 +2748,6 @@ fn deliberate_bugs_break_their_invariants() {
         // B-58, user decision 2026-12-05).
         let served = match bug {
             Deliberate::Engine(_) => Some("MinRevisionReads"),
-            // The unpublished file's artifact may be asked for before its row is read.
-            Deliberate::Garble(Garble::Publish) => Some("Retained"),
             // A shifted revision lands on another write's sequence, or on none.
             Deliberate::Garble(Garble::KvPut | Garble::KvDelete) => Some("NoLostAck"),
             _ => None,

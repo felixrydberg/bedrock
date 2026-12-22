@@ -11,7 +11,10 @@
 
 use super::*;
 
-use bedrock_compute::sandbox::{Bundle, Call, HostChannel, Loaded, Sandbox, Target};
+use bedrock_compute::runtime::Executor;
+use bedrock_compute::sandbox::{
+    Bundle, Call, ClientServices, HostChannel, Loaded, Sandbox, SandboxExecutor, Target,
+};
 use bedrock_lib::cdn::{File, Hash, PathRow, Publisher};
 use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::QUICKSILVER;
@@ -24,6 +27,14 @@ pub const DOMAIN: &str = "workers.test";
 const REQUESTS: usize = 12;
 const SIZES: std::ops::RangeInclusive<usize> = 1..=4 * 1024;
 const BULK_MAX_BYTES: usize = 4096;
+/// One request of each type any site answers, which together show the assets, the Worker and the miss policy served.
+const EACH: [(&str, &str); 5] = [
+    ("GET", "/"),
+    ("GET", "/app.js"),
+    ("GET", "/miss/0"),
+    ("GET", "/api/0"),
+    ("POST", "/api/form"),
+];
 /// The asset paths every deployment with assets publishes, and the file each names.
 const ASSET_FILES: [(&str, &str); 2] = [("/", "index.html"), ("/app.js", "app.js")];
 
@@ -68,7 +79,16 @@ pub struct Load {
 }
 
 /// The stand-in for customer code: it answers with the deployment whose bundle it loaded.
-pub struct Code;
+struct Code;
+
+/// What a compute host runs Workers in: [`Code`], with the real loading of records and bundles.
+pub fn workers() -> Arc<dyn Executor> {
+    let services = ClientServices {
+        client: Arc::new(client()),
+        publisher: None,
+    };
+    Arc::new(SandboxExecutor::new(Arc::new(Code), Arc::new(services)))
+}
 
 struct Loads(String);
 
@@ -199,6 +219,12 @@ async fn send(worker: &str, method: &str, path: &str, etag: Option<&str>) -> Opt
     Some((status.as_u16(), body))
 }
 
+/// Whether an answer is an explicit error, never a wrong answer. A path row whose artifact S3 lacks is one: only a
+/// deleted deployment may lose its artifacts.
+fn unavailable(status: u16, body: &[u8]) -> bool {
+    status == 503 || (status == 502 && body != b"asset unavailable")
+}
+
 fn answered(run: &Run, request: &'static str) {
     *run.deploy
         .answered
@@ -229,8 +255,7 @@ async fn request(run: &Run, n: usize, method: &str, path: &str, conditional: boo
     let Some((status, mut body)) = send(worker, method, path, etag).await else {
         return;
     };
-    // Unavailability is an explicit error, never a wrong answer.
-    if status == 502 || status == 503 {
+    if unavailable(status, &body) {
         return;
     }
     let (expected, mut type_of) = {
@@ -421,41 +446,55 @@ async fn activate(run: &Arc<Run>, deployer: &Deployer, n: usize, step: &'static 
     points(run, &deployer.client, step, invariant, worker, id, revision).await;
 }
 
-/// Waits until the Gateway serves `id` again, as a rollback must.
-async fn restored(run: &Run, n: usize, id: &str) {
-    let (worker, kind) = SITES[n];
-    let version = run.deploy.sites[n].lock().unwrap().activated[id];
-    let path = if kind == Kind::Worker {
-        "/api/restored"
-    } else {
-        "/app.js"
+/// A deliberate bug: a rolled-back site with assets and a Worker still runs the newer Worker, or an assets-only one still
+/// has the newer miss policy.
+fn unrestored(run: &Run, kind: Kind, request: &str) -> bool {
+    let garble = match (kind, request) {
+        (Kind::Both, "worker-first" | "worker-miss" | "post") => "restored-worker",
+        (Kind::Assets, "fallback" | "not-found") => "restored-miss",
+        _ => return false,
     };
-    let (_, status, body) = answer(kind, id, version, "GET", path);
-    let mut deadline = bedrock_lib::monotonic_now() + LIVENESS_BOUND;
-    // Faults may keep the site unavailable for any time: only answers of something else count against the bound. The
-    // end of the load cuts the wait short, and the checks after it cover that site.
-    while run.deploy.running.load(Ordering::SeqCst) && !run.failed() {
-        let got = send(worker, "GET", path, None).await;
-        if got
-            .as_ref()
-            .is_some_and(|(s, b)| *s == status && *b == body)
-        {
-            return;
-        }
-        if got.as_ref().is_none_or(|(s, _)| matches!(s, 502 | 503)) {
-            deadline = bedrock_lib::monotonic_now() + LIVENESS_BOUND;
-        }
-        if bedrock_lib::monotonic_now() >= deadline {
-            return run.check(Err(Violation {
-                invariant: "Restored",
-                detail: format!("{worker} {path} does not serve {id} again: {got:?}"),
-            }));
-        }
-        pause().await;
-    }
+    run.garbles(Garble::Deploy(garble))
 }
 
-fn deployer_client() -> Client {
+/// Waits until the Gateway serves all of `id` again, as a rollback must. `false` when the load stopped or the run failed
+/// first.
+async fn restored(run: &Run, n: usize, id: &str) -> bool {
+    let (worker, kind) = SITES[n];
+    let version = run.deploy.sites[n].lock().unwrap().activated[id];
+    for (method, path) in EACH {
+        let (request, status, body) = answer(kind, id, version, method, path);
+        let mut deadline = bedrock_lib::monotonic_now() + LIVENESS_BOUND;
+        // Faults may keep the site unavailable for any time: only answers of something else count against the bound. The
+        // end of the load cuts the wait short; the site then stays rolled back, for [`converge`] to check.
+        loop {
+            if !run.deploy.running.load(Ordering::SeqCst) || run.failed() {
+                return false;
+            }
+            let got = send(worker, method, path, None).await;
+            if got
+                .as_ref()
+                .is_some_and(|(s, b)| *s == status && *b == body)
+                && !unrestored(run, kind, request)
+            {
+                break;
+            }
+            if got.as_ref().is_none_or(|(s, b)| unavailable(*s, b)) {
+                deadline = bedrock_lib::monotonic_now() + LIVENESS_BOUND;
+            }
+            if bedrock_lib::monotonic_now() >= deadline {
+                run.check(Err(Violation {
+                    invariant: "Restored",
+                    detail: format!("{worker} {method} {path} does not serve {id} again: {got:?}"),
+                }));
+            }
+            pause().await;
+        }
+    }
+    true
+}
+
+fn client() -> Client {
     let admin = Admin::new();
     let peers = Arc::new(Peers::new(&admin));
     Client::new(&admin, peers, relay_addresses(), String::new())
@@ -464,7 +503,7 @@ fn deployer_client() -> Client {
 async fn lifecycle_of(run: Arc<Run>, n: usize) {
     let (worker, kind) = SITES[n];
     let deployer = Deployer {
-        client: deployer_client(),
+        client: client(),
         publisher: Publisher {
             origin: run.artifacts.s3.clone(),
             bulks: cdn::api(&run, format!("s{n}")),
@@ -528,7 +567,9 @@ async fn lifecycle_of(run: Arc<Run>, n: usize) {
         requests(&run, n).await;
         if let Some(previous) = earlier.back().cloned() {
             activate(&run, &deployer, n, "rollback", &previous).await;
-            restored(&run, n, &previous).await;
+            if !restored(&run, n, &previous).await {
+                return;
+            }
             requests(&run, n).await;
             activate(&run, &deployer, n, "activate", &id).await;
             requests(&run, n).await;
@@ -637,9 +678,10 @@ pub async fn drain(run: &Arc<Run>, processes: &[Process]) -> Result<(), Violatio
 pub async fn converge(run: &Arc<Run>) -> Result<(), Violation> {
     let deadline = bedrock_lib::monotonic_now() + LIVENESS_BOUND;
     for (n, (worker, kind)) in SITES.into_iter().enumerate() {
-        let current = {
+        let (current, newest) = {
             let site = run.deploy.sites[n].lock().unwrap();
-            site.current.clone().map(|id| (site.activated[&id], id))
+            let current = site.current.clone().map(|id| (site.activated[&id], id));
+            (current, format!("w{n}-{}", site.activated.len()))
         };
         let Some((version, id)) = current else {
             return Err(Violation {
@@ -647,20 +689,16 @@ pub async fn converge(run: &Arc<Run>) -> Result<(), Violation> {
                 detail: format!("{worker} was never deployed"),
             });
         };
-        for (method, path) in [
-            ("GET", "/"),
-            ("GET", "/app.js"),
-            ("GET", "/miss/0"),
-            ("GET", "/api/0"),
-            ("POST", "/api/form"),
-        ] {
-            let (_, status, body) = answer(kind, &id, version, method, path);
+        for (method, path) in EACH {
+            let (request, status, body) = answer(kind, &id, version, method, path);
+            let garbled = run.garbles(Garble::Deploy("final"))
+                || (id != newest && unrestored(run, kind, request));
             loop {
                 let got = send(worker, method, path, None).await;
                 if let Some((got_status, got_body)) = &got
                     && *got_status == status
                     && *got_body == body
-                    && !run.garbles(Garble::Deploy("final"))
+                    && !garbled
                 {
                     break;
                 }

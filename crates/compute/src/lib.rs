@@ -231,20 +231,20 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
     serve(config, builtin, None).await
 }
 
-/// [`run`] with customer code in `sandbox` in place of the configured one, as the simulation does, where no child
-/// process can run.
-pub async fn run_sandboxed(
+/// [`run`] with `workers` running customer code, for simulation, which has no sandbox.
+#[cfg(feature = "test-support")]
+pub async fn run_with_workers(
     config: ComputeConfig,
     builtin: Arc<dyn Executor>,
-    sandbox: Arc<dyn sandbox::Sandbox>,
+    workers: Arc<dyn Executor>,
 ) -> Result<(), ConfigError> {
-    serve(config, builtin, Some(sandbox)).await
+    serve(config, builtin, Some(workers)).await
 }
 
 async fn serve(
     config: ComputeConfig,
     builtin: Arc<dyn Executor>,
-    sandbox: Option<Arc<dyn sandbox::Sandbox>>,
+    workers: Option<Arc<dyn Executor>>,
 ) -> Result<(), ConfigError> {
     if config.relays.is_empty() {
         return Err(ConfigError("relays must not be empty".into()));
@@ -272,14 +272,8 @@ async fn serve(
         host: node.node_id.clone(),
     };
     let placement = Cells::new(client.clone(), &node.location, siblings);
-    let customer: Arc<dyn Executor> = match sandbox {
-        Some(sandbox) => Arc::new(sandbox::SandboxExecutor::new(
-            sandbox,
-            Arc::new(sandbox::ClientServices {
-                client: client.clone(),
-                publisher: None,
-            }),
-        )),
+    let customer = match workers {
+        Some(workers) => workers,
         None => sandbox_executor(&config, &client, tls.clone(), &admin)?,
     };
     let host = ActorHost::new(
