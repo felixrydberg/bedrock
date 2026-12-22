@@ -782,6 +782,11 @@ export default {
       }
       return Response.json({ whole, pieces: await drain(await get(env, "broken")) });
     }
+    if (name === "huge-headers") {
+      const huge = await get(env, "huge");
+      await huge.body.cancel();
+      return new Response("part", huge);
+    }
     return get(env, name.replace("through-", ""));
   }
 };
@@ -954,6 +959,8 @@ async fn assets_stream_through_workerd() {
 
     let error = get("through-huge").await.unwrap_err().to_string();
     assert!(error.contains("message size limit"), "{error}");
+    // Another body under a huge asset's headers is judged by its own bytes.
+    assert_eq!(get("huge-headers").await.unwrap().body, b"part");
     freed().await;
 
     drop(running);

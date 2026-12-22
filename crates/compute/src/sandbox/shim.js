@@ -38,11 +38,10 @@ export default {
     try {
       const response = await current.run(call, () => dispatch(meta, request, env.BEDROCK, call));
       const status = response?.status ?? 204;
-      // An asset passed through says its length, so one too large is refused before it is held here.
-      if (response?.body && Number(response.headers.get("content-length")) > MAX_RESPONSE) {
-        throw new Error("the response exceeds the message size limit");
-      }
-      const body = NULL_BODY.includes(status) ? null : await response.arrayBuffer();
+      // An asset passed through says its length, so one too large is refused before it is all held here. Code may put
+      // an asset's headers on another body, so only the bytes count.
+      const large = response?.body && Number(response.headers.get("content-length")) > MAX_RESPONSE;
+      const body = NULL_BODY.includes(status) ? null : await (large ? bounded(response.body) : response.arrayBuffer());
       // The output gate: the response leaves only after every op of this call has finished.
       await settle(call);
       // A blockConcurrencyWhile callback this call started failed: the object is reset, and the event fails.
@@ -56,6 +55,17 @@ export default {
     }
   },
 };
+
+async function bounded(body) {
+  const pieces = [];
+  let size = 0;
+  for await (const piece of body) {
+    size += piece.byteLength;
+    if (size > MAX_RESPONSE) throw new Error("the response exceeds the message size limit");
+    pieces.push(piece);
+  }
+  return new Blob(pieces);
+}
 
 async function dispatch(meta, request, settings, call) {
   const object = meta.target.object;
