@@ -303,7 +303,7 @@ async fn hot_kv_keys_spread_over_their_first_ranked_caches_by_load() {
     };
     let read = || {
         let chosen = first();
-        spread.found(hash);
+        spread.found("ns", b"hot");
         chosen
     };
 
@@ -346,7 +346,7 @@ async fn hot_kv_keys_spread_over_their_first_ranked_caches_by_load() {
     for key in 0..40 {
         let key = format!("warm-{key}");
         for _ in 0..HOT_READS_PER_SECOND {
-            spread.found(hash_of("kv", "ns", key.as_bytes()));
+            spread.found("ns", key.as_bytes());
         }
     }
     let promotions = SPREAD_MAX - 1 + 40;
@@ -388,7 +388,7 @@ async fn a_late_read_does_not_prolong_kv_heat() {
     let _busy = spread.busy(&ranked[0].address);
     let first = || spread.order(hash, ranked.clone())[0].node_id.clone();
     for _ in 0..3 * HOT_READS_PER_SECOND {
-        spread.found(hash);
+        spread.found("ns", b"deleted");
     }
     sleep(Duration::from_millis(1_900)).await;
     assert_ne!(first(), ranked[0].node_id);
@@ -404,9 +404,9 @@ async fn reads_of_many_cold_kv_keys_heat_none() {
     let spread = Spread::new(&admin);
     let members = members(&[("a", ""), ("b", ""), ("c", ""), ("d", "")]);
     let hash = |key: u32| hash_of("kv", "ns", &key.to_be_bytes());
-    let reads = 200_000;
+    let reads = 200_000u32;
     for key in 0..reads {
-        spread.found(hash(key));
+        spread.found("ns", &key.to_be_bytes());
     }
     let promoted = (reads..reads + 1_000)
         .filter(|&absent| {
@@ -420,6 +420,57 @@ async fn reads_of_many_cold_kv_keys_heat_none() {
         metrics.contains("kv_spread_promotions_total 0\n"),
         "{metrics}"
     );
+}
+
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+#[cfg_attr(madsim, tokio::test)]
+async fn hottest_kv_keys_are_bounded_and_ordered_by_rate() {
+    let spread = Spread::default();
+    assert!(spread.hottest().is_empty());
+    let read = |namespace: &str, key: &[u8], times: u32| {
+        for _ in 0..times {
+            spread.found(namespace, key);
+        }
+    };
+    // Cold keys fill the table first; hotter keys arriving later displace them.
+    for key in 0..10 * HOT_KEYS as u32 {
+        read("ns", &key.to_be_bytes(), 1);
+    }
+    read("ns", b"warm", HOT_READS_PER_SECOND / 2);
+    read("other", b"hottest", 4 * HOT_READS_PER_SECOND);
+    read("ns", b"hot", HOT_READS_PER_SECOND);
+    // Many more cold keys displace none of the hot ones.
+    for key in 10 * HOT_KEYS as u32..20 * HOT_KEYS as u32 {
+        read("ns", &key.to_be_bytes(), 1);
+    }
+    let keys = spread.hottest();
+    assert_eq!(keys.len(), HOT_KEYS);
+    let top: Vec<_> = keys[..3]
+        .iter()
+        .map(|k| (k.namespace.as_str(), k.key.as_slice(), k.caches))
+        .collect();
+    assert_eq!(
+        top,
+        [
+            ("other", b"hottest".as_slice(), SPREAD_MAX),
+            ("ns", b"hot".as_slice(), 2),
+            ("ns", b"warm".as_slice(), 1),
+        ]
+    );
+    assert!(keys.is_sorted_by(|a, b| a.reads_per_second >= b.reads_per_second));
+    // Heat decays, and the list with it.
+    sleep(Duration::from_secs(3)).await;
+    assert!(spread.hottest().is_empty());
+    // Names left from a hotter time hide no key read since.
+    for key in 0..=HOT_KEYS as u32 {
+        read("old", &key.to_be_bytes(), HOT_READS_PER_SECOND);
+    }
+    sleep(Duration::from_secs(3)).await;
+    read("new", b"second", 1);
+    read("new", b"first", 2);
+    let keys = spread.hottest();
+    let keys: Vec<_> = keys.iter().map(|k| k.key.as_slice()).collect();
+    assert_eq!(keys, [b"first".as_slice(), b"second"]);
 }
 
 #[tokio::test]
@@ -436,7 +487,7 @@ async fn spread_allocates_sketch_lazily_on_first_found() {
         spread.state.lock().unwrap().sketch.is_none(),
         "order and busy do not allocate the sketch"
     );
-    spread.found(hash);
+    spread.found("ns", b"cold");
     assert!(spread.state.lock().unwrap().sketch.is_some());
 }
 

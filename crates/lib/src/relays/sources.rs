@@ -209,6 +209,8 @@ pub const SPREAD_MAX: usize = 4;
 /// Reads per second of one key, at one caller, that earn it one more cache.
 // ponytail: a starting value, not a measurement; raise it if real caches serve far more reads than this before they strain.
 pub const HOT_READS_PER_SECOND: u32 = 50;
+/// Most keys [`Spread::hottest`] lists, and so the most key names a caller holds.
+pub const HOT_KEYS: usize = 100;
 const SECOND: Duration = Duration::from_secs(1);
 /// Counters in each of the read-rate sketch's four rows.
 const ROW: usize = 1 << 14;
@@ -251,12 +253,32 @@ impl Default for Spread {
     }
 }
 
+/// One of the hottest keys this caller reads ([`Spread::hottest`]).
+#[derive(Debug)]
+pub struct HotKey {
+    pub namespace: String,
+    pub key: Vec<u8>,
+    /// The sketch's estimate, which only overestimates: the higher of this second's reads so far and last second's.
+    pub reads_per_second: u32,
+    /// Caches the next read of the key is spread over.
+    pub caches: usize,
+}
+
+/// Caches a key read `rate` times a second is spread over, at most `limit`.
+fn spread_over(rate: u32, limit: usize) -> usize {
+    (1 + (rate / HOT_READS_PER_SECOND) as usize).min(limit)
+}
+
 #[derive(Debug)]
 struct Sketch {
     started: Instant,
     /// Reads per key this second and last second, in count-min sketches of four rows.
     current: Vec<u32>,
     previous: Vec<u32>,
+    /// Names of the hottest keys, by hash, because the counters hold none. At most [`HOT_KEYS`].
+    names: BTreeMap<u64, (String, Vec<u8>)>,
+    /// The lowest rate in a full `names` when last scanned this second; keys no hotter skip the scan.
+    floor: u32,
 }
 
 impl Sketch {
@@ -265,6 +287,8 @@ impl Sketch {
             started: crate::monotonic_now(),
             current: vec![0; 4 * ROW],
             previous: vec![0; 4 * ROW],
+            names: BTreeMap::new(),
+            floor: 0,
         }
     }
 
@@ -280,6 +304,35 @@ impl Sketch {
         slots.iter().map(|&s| counts[s]).min().unwrap_or(0)
     }
 
+    fn rate(&self, hash: u64) -> u32 {
+        let slots = Self::slots(hash);
+        Self::estimate(&self.current, &slots).max(Self::estimate(&self.previous, &slots))
+    }
+
+    /// Holds the name of the key hashed to `hash` while it is among the [`HOT_KEYS`] hottest.
+    fn name(&mut self, hash: u64, namespace: &str, key: &[u8]) {
+        if self.names.contains_key(&hash) {
+            return;
+        }
+        if self.names.len() == HOT_KEYS {
+            let rate = self.rate(hash);
+            if rate <= self.floor {
+                return;
+            }
+            let rates = self.names.keys().map(|&held| (self.rate(held), held));
+            let Some((low, coldest)) = rates.min() else {
+                return;
+            };
+            self.floor = low;
+            if rate <= low {
+                return;
+            }
+            self.names.remove(&coldest);
+        }
+        self.names
+            .insert(hash, (namespace.to_owned(), key.to_vec()));
+    }
+
     /// Starts a new second when the current one is over.
     fn roll(&mut self) {
         let now = crate::monotonic_now();
@@ -287,6 +340,7 @@ impl Sketch {
         if elapsed < SECOND {
             return;
         }
+        self.floor = 0;
         std::mem::swap(&mut self.previous, &mut self.current);
         self.current.fill(0);
         if elapsed >= 2 * SECOND {
@@ -345,10 +399,8 @@ impl Spread {
         state.limit = SPREAD_MAX.min(readers.len());
         let chosen = if let Some(sketch) = state.sketch.as_mut() {
             sketch.roll();
-            let slots = Sketch::slots(hash);
-            let found = Sketch::estimate(&sketch.current, &slots);
-            let rate = found.max(Sketch::estimate(&sketch.previous, &slots));
-            let caches = (1 + (rate / HOT_READS_PER_SECOND) as usize).min(state.limit);
+            let found = Sketch::estimate(&sketch.current, &Sketch::slots(hash));
+            let caches = spread_over(sketch.rate(hash), state.limit);
             // Least busy among the first `caches`; ties rotate with the read count, so idle caches share the key too.
             if state.in_flight == 0 || caches == 1 {
                 (found as usize) % caches
@@ -371,9 +423,9 @@ impl Spread {
         readers
     }
 
-    /// A read of the key hashed to `hash` (`hash_of("kv", namespace, key)`) returned a value: the only thing that heats
-    /// a key.
-    pub fn found(&self, hash: u64) {
+    /// A read of `key` of `namespace` returned a value: the only thing that heats a key.
+    pub fn found(&self, namespace: &str, key: &[u8]) {
+        let hash = placement::hash_of("kv", namespace, key);
         let mut state = self.state.lock().unwrap();
         let limit = state.limit;
         let sketch = state.sketch.get_or_insert_with(Sketch::new);
@@ -389,6 +441,37 @@ impl Spread {
         {
             self.promotions.inc();
         }
+        sketch.name(hash, namespace, key);
+    }
+
+    /// The hottest keys this caller has read in this second or the last, at most [`HOT_KEYS`], hottest first.
+    pub fn hottest(&self) -> Vec<HotKey> {
+        let mut state = self.state.lock().unwrap();
+        let limit = state.limit;
+        let Some(sketch) = state.sketch.as_mut() else {
+            return Vec::new();
+        };
+        sketch.roll();
+        let mut keys: Vec<HotKey> = sketch
+            .names
+            .iter()
+            .filter_map(|(&hash, (namespace, key))| {
+                let rate = sketch.rate(hash);
+                (rate > 0).then(|| HotKey {
+                    namespace: namespace.clone(),
+                    key: key.clone(),
+                    reads_per_second: rate,
+                    caches: spread_over(rate, limit),
+                })
+            })
+            .collect();
+        drop(state);
+        keys.sort_by(|a, b| {
+            b.reads_per_second
+                .cmp(&a.reads_per_second)
+                .then_with(|| (&a.namespace, &a.key).cmp(&(&b.namespace, &b.key)))
+        });
+        keys
     }
 
     /// A call to `address` is in flight until the returned guard drops.

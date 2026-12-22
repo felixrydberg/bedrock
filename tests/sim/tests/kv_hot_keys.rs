@@ -667,13 +667,14 @@ async fn scenario() -> Vec<String> {
             assert_eq!(extra, cold.fetches - 1, "every fetch but the preferred cache's fills an extra copy");
 
             // The REST front spreads through its own read path.
-            let path = format!("/client/v4/accounts/tenant/storage/kv/namespaces/{NS}/values/key-0");
-            let reads: Vec<_> = (0..200)
+            let reads: Vec<_> = (0..300)
                 .map(|i| {
-                    let path = path.clone();
+                    // key-0 is read four times as often as key-1.
+                    let key = if i % 5 == 0 { "key-1" } else { "key-0" };
+                    let path = format!("/client/v4/accounts/tenant/storage/kv/namespaces/{NS}/values/{key}");
                     tokio::spawn(async move {
-                        sleep(i * Duration::from_millis(10)).await;
-                        assert_eq!(http_get(CACHES[0], 7003, &path).await, "key-0");
+                        sleep(i * Duration::from_millis(8)).await;
+                        assert_eq!(http_get(CACHES[0], 7003, &path).await, key);
                     })
                 })
                 .collect();
@@ -682,6 +683,17 @@ async fn scenario() -> Vec<String> {
             }
             let metrics = http_get(CACHES[0], 7001, "/metrics").await;
             assert!(metrics.contains("kv_spread_reads_total{cache=\"promoted\"}"), "{metrics}");
+            assert!(!metrics.contains("key-0") && !metrics.contains(NS), "{metrics}");
+            // The node's admin listener lists what its front reads, hottest first.
+            let listed = http_get(CACHES[0], 7001, "/hot-keys").await;
+            let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+            // "key-0" and "key-1" in base64.
+            assert_eq!(listed["keys"][0]["key"], "a2V5LTA=", "{listed}");
+            assert_eq!(listed["keys"][1]["key"], "a2V5LTE=", "{listed}");
+            let (hot, warm) = (&listed["keys"][0], &listed["keys"][1]);
+            assert!(hot["reads_per_second"].as_u64() > warm["reads_per_second"].as_u64(), "{listed}");
+            assert!(hot["caches"].as_u64() > warm["caches"].as_u64(), "{listed}");
+            assert_eq!(listed["namespaces"][0]["namespace"], NS, "{listed}");
             // Counts only: Tokio's `watch`, under the coalescer, wakes waiters in an order seeded by a process-wide
             // counter, so a second run in one process hands the same reply latencies to different readers. With cold
             // caches that order also picks the least busy cache of later reads, so that phase's peak is left out.
