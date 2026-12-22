@@ -828,6 +828,7 @@ async fn gauge(ip: &str, name: &str) -> Option<u64> {
 }
 
 async fn abandon_deletes(disks: Arc<Disks>, first: NodeId) -> Vec<String> {
+    let started = bedrock_lib::monotonic_now();
     let mut trace = Vec::new();
     let minute = Duration::from_secs(60);
     let topology_at = topology_key("eu");
@@ -862,6 +863,20 @@ async fn abandon_deletes(disks: Arc<Disks>, first: NodeId) -> Vec<String> {
     let kept = create("kept").await;
 
     // Stopped after the mark, and after the actor was destroyed.
+    // An ID that names no database gets no marker.
+    let unknown = ActorId::from_name(
+        &BTreeMap::from([("eu".to_owned(), topology())]),
+        "eu",
+        d1::NAMESPACE_ID,
+        "unknown",
+    )
+    .unwrap()
+    .to_string();
+    until("the unknown delete", minute, || async {
+        let deleted = d1::delete(&client, &writes(), OWNER, &unknown).await;
+        matches!(deleted, Ok(None)).then_some(())
+    })
+    .await;
     mark(&client, &marked).await;
     let revision = mark(&client, &purged).await;
     until("the purge", minute, || async {
@@ -895,7 +910,10 @@ async fn abandon_deletes(disks: Arc<Disks>, first: NodeId) -> Vec<String> {
         (count == 0 && oldest == 0).then_some(())
     })
     .await;
-    trace.push("abandoned deletes finished".to_owned());
+    trace.push(format!(
+        "{marked} and {purged} finished by {:?}",
+        started.elapsed()
+    ));
 
     // The only Gateway dies with the DELETE on its way; another one takes over.
     let interrupted = create("interrupted").await;
@@ -917,7 +935,10 @@ async fn abandon_deletes(disks: Arc<Disks>, first: NodeId) -> Vec<String> {
     gateway("gw-2", SECOND_GATEWAY);
     finished(&client, &interrupted, minute * 5).await;
     assert!(tombstones(&disks, &interrupted) >= 2);
-    trace.push("another gateway finished".to_owned());
+    trace.push(format!(
+        "another gateway finished {interrupted} by {:?}",
+        started.elapsed()
+    ));
 
     // Both Gateways finish while a client retries.
     Handle::current().restart(first);
@@ -946,7 +967,10 @@ async fn abandon_deletes(disks: Arc<Disks>, first: NodeId) -> Vec<String> {
     finished(&client, &contested, minute * 5).await;
     finished(&client, &other, minute * 5).await;
     assert!(tombstones(&disks, &other) >= 2);
-    trace.push("concurrent cleanup was harmless".to_owned());
+    trace.push(format!(
+        "{contested} and {other} finished by {:?}",
+        started.elapsed()
+    ));
 
     // What nobody deleted still answers.
     for id in [&kept, &reused] {
