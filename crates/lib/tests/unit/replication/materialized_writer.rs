@@ -595,6 +595,7 @@ async fn a_writer_that_held_a_namespace_empty_fences_itself_on_reopen() {
     let current = open().await.unwrap();
     assert_eq!(current.commit(write(Some("current"), None)).await, Ok(1));
     assert_eq!(stale.fresh_head("kv", "one").await, None);
+    assert!(!stale.serving(), "a fenced writer still serves");
     assert_eq!(
         stale.commit(write(Some("late"), None)).await,
         Err(CommitError::Fenced)
@@ -602,6 +603,45 @@ async fn a_writer_that_held_a_namespace_empty_fences_itself_on_reopen() {
     // The stale writer saw the foreign head before opening the store, so the current writer keeps it.
     assert_eq!(current.commit(write(Some("after"), None)).await, Ok(2));
     assert_eq!(current.fresh_head("kv", "one").await, Some(2));
+}
+
+/// Only another writer can fence a store while this one reopens it, as a leader opens one handle at a time (#205).
+#[tokio::test]
+async fn a_takeover_during_a_reopen_makes_the_writer_unready() {
+    let failing = Arc::new(AtomicBool::new(false));
+    let taken = Arc::new(AtomicBool::new(false));
+    let store = {
+        let (failing, taken) = (failing.clone(), taken.clone());
+        Arc::new(SimFactory::new(Arc::new(move |access| {
+            if access != StoreAccess::Read {
+                return None;
+            }
+            if taken.swap(false, Ordering::SeqCst) {
+                return Some(StoreFault::Fenced { landed: false });
+            }
+            failing
+                .load(Ordering::SeqCst)
+                .then_some(StoreFault::Unavailable)
+        })))
+    };
+    let writer = Writer::open(
+        early,
+        config(store, Retention::default(), PersistenceMetrics::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(writer.commit(write(Some("first"), None)).await, Ok(1));
+    idle_after(&writer, 1).await;
+    failing.store(true, Ordering::SeqCst);
+    assert!(writer.bootstrap("kv", "one").await.is_err());
+    failing.store(false, Ordering::SeqCst);
+    assert!(writer.serving(), "a lost handle is no takeover");
+    taken.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        writer.bootstrap("kv", "one").await,
+        Err(StorageError::Fenced(_))
+    ));
+    assert!(!writer.serving(), "a fenced writer still serves");
 }
 
 /// Another writer's commits are found even after cleanup pruned them all: the stale writer's reopen sees the durable
