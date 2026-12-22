@@ -1,7 +1,8 @@
 //! `bedrock-kv`: customer KV. It hosts no relay-fed datasets; it only joins the cell membership as service `kv`.
 //! It reads the namespace directory from Quicksilver through the shared client and, with `manage_listen` set, serves
 //! namespace management and values. Cache misses route through the Gateway to the namespace actor; this service
-//! never reads a namespace database from S3 or subscribes to its data.
+//! never reads a namespace database from S3 or subscribes to its data. `GET /hot-keys` on `admin_listen` lists the hot
+//! keys this node's readers see ([`operations::hot_keys`]).
 
 // The madsim build's tonic and axum handler types nest past the default limit (`operations::routes`).
 #![recursion_limit = "256"]
@@ -105,6 +106,8 @@ pub async fn run(config: KvConfig) -> Result<(), ConfigError> {
         config.node.location.cell.clone(),
         memory_mb.saturating_mul(1024 * 1024) / 2,
     ));
+    let hot = directory_view.client.clone();
+    admin.route("/hot-keys", move || operations::hot_keys(hot.spread()));
     let router = bedrock_lib::transport::server(tls.as_ref()).add_service(
         bedrock_lib::replication::pb::reads_server::ReadsServer::new((*values).clone())
             .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
