@@ -590,6 +590,30 @@ async fn databases_are_created_listed_and_deleted_only_by_their_owner() {
     );
 }
 
+/// A record this code cannot read, such as a newer version's, fails only its own tenant.
+#[tokio::test]
+async fn an_unreadable_record_fails_only_its_own_tenant() {
+    let h = harness(true).await;
+    let (owner, other) = (h.owner("t1"), h.owner("t2"));
+    let newer = Database {
+        version: d1::FORMAT_VERSION + 1,
+        owner: "t2".into(),
+        name: "orders".into(),
+        ..Default::default()
+    };
+    let key = d1::key(&format!("eu_{}", "a".repeat(26))).unwrap();
+    let entry = (key, newer.encode_to_vec());
+    h.fake.lock().versions[1].extend([entry]);
+    let (status, listed) = h.call("GET", ROOT, &owner, json!({})).await;
+    assert_eq!(status, 200, "{listed}");
+    h.created(&owner, "orders").await;
+    let (_, listed) = h.call("GET", ROOT, &owner, json!({})).await;
+    assert_eq!(names(&listed), ["orders"]);
+    let theirs = "/client/v4/accounts/t2/d1/database";
+    assert_eq!(h.call("GET", theirs, &other, json!({})).await.0, 500);
+    assert_eq!(h.create("t2", &other, "new").await.0, 503);
+}
+
 #[tokio::test]
 async fn an_interrupted_delete_hides_the_database_and_its_retry_finishes() {
     let h = harness(true).await;

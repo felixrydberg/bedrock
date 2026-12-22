@@ -140,7 +140,19 @@ pub async fn list(
             .await?;
         revision = revision.min(page.revision);
         for (key, value) in page.entries {
-            let record = Database::decode_record(&value)?;
+            let record = match Database::decode_record(&value) {
+                Ok(record) => record,
+                // Another tenant's record, say of a newer version, must not fail this tenant's listing.
+                Err(error)
+                    if Database::decode(value.as_slice())
+                        .is_ok_and(|r| !r.owner.is_empty() && r.owner != owner) =>
+                {
+                    tracing::warn!(key = %String::from_utf8_lossy(&key), %error, "skipped another tenant's record");
+                    after = key;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if record.owner == owner && record.active() {
                 let id = String::from_utf8(key[PREFIX.len()..].to_vec())
                     .map_err(|_| Status::data_loss("a D1 database key is not UTF-8"))?;
