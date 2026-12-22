@@ -371,8 +371,8 @@ pub async fn admit_purge(client: &Client, id: &str, revision: u64) -> Result<(),
     Ok(())
 }
 
-/// Removes database `id`'s record and marker, once its actor is deleted. Nothing writes a deleting record and no ID is used twice,
-/// so this expects no revision.
+/// Removes database `id`'s record and marker, once its actor is deleted. Nothing writes a deleting record and no ID is
+/// used twice, so this expects no revision.
 pub async fn remove(bulks: &dyn Bulks, id: &str) -> Result<(), cdn::Error> {
     commit(bulks, id, None, Some(None), None).await.map(|_| ())
 }

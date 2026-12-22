@@ -149,7 +149,9 @@ impl Api {
                 }
             };
             let now = bedrock_lib::wall_ms();
-            let age = |began: u64| Duration::from_millis(now.saturating_sub(began));
+            // How far away, not how long ago: a mark from a clock far ahead would otherwise wait until it is reached.
+            // Neither clock matters for safety, as a purge is admitted by the record alone.
+            let age = |began: u64| Duration::from_millis(now.abs_diff(began));
             unfinished.set(pending.len() as i64);
             oldest.set(
                 pending

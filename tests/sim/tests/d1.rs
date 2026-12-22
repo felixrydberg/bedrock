@@ -25,7 +25,8 @@
 //! - One stopped after the mark, and one stopped after its actor was destroyed, are finished: record and marker gone,
 //!   two slots holding the tombstone. A new database under a reused name, and another one, are untouched.
 //! - The Gateway finishing a delete is killed while its `DELETE` is on the slots. A second Gateway finishes it.
-//! - Two Gateways finish deletes while a client retries one of them.
+//! - Two Gateways finish deletes while a client retries one of them, the other marked by a clock far ahead.
+//! - A marker on a database that is not deleting leaves it untouched.
 //!
 //! Replay one seed with `BEDROCK_D1_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
@@ -789,11 +790,11 @@ async fn mark(client: &Client, id: &str) -> u64 {
     .await
 }
 
-/// Makes `id`'s marker old enough to be taken over now.
-async fn age(id: &str) {
+/// Sets when `id`'s marker says its delete began, so that it is taken over now.
+async fn began(id: &str, at_ms: u64) {
     let marker = format!("d1-delete/{id}");
     until("an old marker", Duration::from_secs(60), || {
-        put(marker.as_bytes(), 0u64.to_be_bytes().to_vec(), "old")
+        put(marker.as_bytes(), at_ms.to_be_bytes().to_vec(), "old")
     })
     .await;
 }
@@ -918,7 +919,7 @@ async fn abandon_deletes(disks: Arc<Disks>, first: NodeId) -> Vec<String> {
     // The only Gateway dies with the DELETE on its way; another one takes over.
     let interrupted = create("interrupted").await;
     mark(&client, &interrupted).await;
-    age(&interrupted).await;
+    began(&interrupted, 0).await;
     let actor = d1::actor(&interrupted);
     let poll = Duration::from_micros(100);
     harness::until_some("the DELETE on the slots", minute * 3, poll, || async {
@@ -944,9 +945,10 @@ async fn abandon_deletes(disks: Arc<Disks>, first: NodeId) -> Vec<String> {
     Handle::current().restart(first);
     let contested = create("contested").await;
     let other = create("other").await;
-    for id in [&contested, &other] {
+    // The second mark is from a clock far ahead.
+    for (id, at_ms) in [(&contested, 0), (&other, u64::MAX)] {
         mark(&client, id).await;
-        age(id).await;
+        began(id, at_ms).await;
     }
     let path = format!("{root}/{contested}");
     let actor = d1::actor(&contested);
@@ -971,6 +973,11 @@ async fn abandon_deletes(disks: Arc<Disks>, first: NodeId) -> Vec<String> {
         "{contested} and {other} finished by {:?}",
         started.elapsed()
     ));
+
+    // A marker alone deletes nothing: the record of this database is active. Three minutes are at least two looks.
+    began(&kept, 0).await;
+    tokio::time::sleep(minute * 3).await;
+    assert_eq!(gauge(GATEWAY, "unfinished_deletes").await, Some(1));
 
     // What nobody deleted still answers.
     for id in [&kept, &reused] {
