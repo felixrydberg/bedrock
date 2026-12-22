@@ -431,8 +431,9 @@ async fn restored(run: &Run, n: usize, id: &str) {
         "/app.js"
     };
     let (_, status, body) = answer(kind, id, version, "GET", path);
-    let deadline = bedrock_lib::monotonic_now() + LIVENESS_BOUND;
-    // Under faults only the end of the load cuts the wait short: the checks after them cover that site.
+    let mut deadline = bedrock_lib::monotonic_now() + LIVENESS_BOUND;
+    // Faults may keep the site unavailable for any time: only answers of something else count against the bound. The
+    // end of the load cuts the wait short, and the checks after it cover that site.
     while run.deploy.running.load(Ordering::SeqCst) && !run.failed() {
         let got = send(worker, "GET", path, None).await;
         if got
@@ -440,6 +441,9 @@ async fn restored(run: &Run, n: usize, id: &str) {
             .is_some_and(|(s, b)| *s == status && *b == body)
         {
             return;
+        }
+        if got.as_ref().is_none_or(|(s, _)| matches!(s, 502 | 503)) {
+            deadline = bedrock_lib::monotonic_now() + LIVENESS_BOUND;
         }
         if bedrock_lib::monotonic_now() >= deadline {
             return run.check(Err(Violation {
