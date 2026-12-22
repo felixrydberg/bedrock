@@ -19,6 +19,11 @@ export default {
       return new Response(`${id}|${reply.status}|${reply.headers.get("x-object")}|${await reply.text()}`);
     }
     if (url.pathname === "/throw") throw new Error("boom");
+    if (url.pathname === "/asset-unread") {
+      const unread = await env.ASSETS.fetch("/large");
+      await env.ASSETS.fetch("/large-held");
+      return new Response(String((await unread.arrayBuffer()).byteLength));
+    }
     if (url.pathname === "/asset-head") return env.ASSETS.fetch("/a%20b.js", { method: "HEAD" });
     if (url.pathname === "/assets") {
       const seen = async (reply) => [
@@ -249,6 +254,18 @@ impl HostChannel for Memory {
                             body: Bytes::from_static(b"js"),
                         });
                     }
+                    ("/large", false) => {
+                        return Ok(HostReply::Asset {
+                            content_type: "text/plain".into(),
+                            body: Bytes::from_owner(Large(vec![0; LARGE])),
+                        });
+                    }
+                    // Time for the transport to take what it will of the body nobody reads.
+                    ("/large-held", false) => {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        assert!(!LARGE_DROPPED.load(Ordering::SeqCst), "freed unread");
+                        (200, vec![], "")
+                    }
                     ("/a%20b.js", true) => (
                         200,
                         vec![
@@ -292,6 +309,24 @@ impl HostChannel for Memory {
 }
 
 use serde_json::{Value as Json, json};
+
+const LARGE: usize = 32 << 20;
+static LARGE_DROPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// An asset's bytes that say when they are freed.
+struct Large(Vec<u8>);
+
+impl AsRef<[u8]> for Large {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Large {
+    fn drop(&mut self) {
+        LARGE_DROPPED.store(true, Ordering::SeqCst);
+    }
+}
 
 /// `BEDROCK_WORKERD`, which must name a file, else `workerd` on `PATH`, else none.
 fn binary() -> Option<PathBuf> {
@@ -420,6 +455,17 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
             [405, "text/plain;charset=UTF-8", null, "method not allowed"]
         ])
     );
+    // The host's share of an asset is held while the code has not read it, and freed once it has.
+    let reply = loaded
+        .call(
+            &Target::Worker,
+            request("GET", "https://example.com/asset-unread", ""),
+            channel.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text(&reply), LARGE.to_string());
+    assert!(LARGE_DROPPED.load(Ordering::SeqCst));
     // A Worker may answer with that HEAD as it is, though its length is not its body's.
     let reply = loaded
         .call(
