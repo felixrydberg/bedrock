@@ -785,6 +785,15 @@ export default {
     }
     // The body in a new response, without the asset's headers.
     if (name === "rewrapped-broken") return new Response((await get(env, "broken")).body);
+    if (name === "rewrapped-huge") return new Response((await get(env, "huge")).body);
+    if (name === "used") {
+      const used = new Response("used");
+      await used.text();
+      return used;
+    }
+    if (name === "text-chunks") {
+      return new Response(new ReadableStream({ start(c) { c.enqueue("text"); c.close(); } }));
+    }
     if (name === "piped-broken") {
       return new Response((await get(env, "broken")).body.pipeThrough(new TransformStream()));
     }
@@ -968,6 +977,16 @@ async fn assets_stream_through_workerd() {
 
     let error = get("through-huge").await.unwrap_err().to_string();
     assert!(error.contains("message size limit"), "{error}");
+    // Without the asset's length, reading still stops at the limit.
+    services.pieces.store(0, Ordering::SeqCst);
+    let error = get("rewrapped-huge").await.unwrap_err().to_string();
+    assert!(error.contains("message size limit"), "{error}");
+    let pieces = services.pieces.load(Ordering::SeqCst);
+    assert!(pieces < 280, "{pieces} pieces");
+    // A body already read, or not of bytes, is an error, not an empty or converted response.
+    for path in ["used", "text-chunks"] {
+        assert!(get(path).await.is_err(), "{path}");
+    }
     // Another body under a huge asset's headers is judged by its own bytes.
     assert_eq!(get("huge-headers").await.unwrap().body, b"part");
     freed().await;

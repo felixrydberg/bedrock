@@ -7,7 +7,9 @@
 // `transaction()` is refused; KV values are JSON, not structured clones; stubs offer `fetch`, not JS RPC; D1 bindings
 // (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`. `ASSETS` (#188 / S-21) takes a path
 // too, and answers no `ETag` or `Cache-Control`; its body ends with its event, and a `fetch` past what one event may
-// leave unread (64 MiB held by the host) throws.
+// leave unread (64 MiB held by the host) throws. Its path is a URL's, as on Cloudflare and in browsers, so `/a/../b` and
+// `/a\b` name `/b` and `/a/b`; the Gateway takes a request's path as sent, which differs only for a client that sends
+// such a path unparsed.
 
 import * as user from "./user.js";
 import { createHash } from "node:crypto";
@@ -38,10 +40,7 @@ export default {
     try {
       const response = await current.run(call, () => dispatch(meta, request, env.BEDROCK, call));
       const status = response?.status ?? 204;
-      // An asset passed through says its length, so one too large is refused before it is all held here. Code may put
-      // an asset's headers on another body, so only the bytes count.
-      const large = response?.body && Number(response.headers.get("content-length")) > MAX_RESPONSE;
-      const body = NULL_BODY.includes(status) ? null : await (large ? bounded(response.body) : response.arrayBuffer());
+      const body = NULL_BODY.includes(status) || !response.body ? null : await bounded(response);
       // The output gate: the response leaves only after every op of this call has finished.
       await settle(call);
       // A blockConcurrencyWhile callback this call started failed: the object is reset, and the event fails.
@@ -56,10 +55,16 @@ export default {
   },
 };
 
-async function bounded(body) {
+// A response's body, refused once it is over the limit, before it is all held here. Only its bytes count: a re-wrapped
+// asset has no `content-length`, and code may put an asset's headers on another body.
+async function bounded(response) {
+  if (response.bodyUsed) throw new TypeError("the response's body has already been used");
   const pieces = [];
   let size = 0;
-  for await (const piece of body) {
+  for await (const piece of response.body) {
+    if (!(piece instanceof ArrayBuffer || ArrayBuffer.isView(piece))) {
+      throw new TypeError("a response's body must be made of bytes");
+    }
     size += piece.byteLength;
     if (size > MAX_RESPONSE) throw new Error("the response exceeds the message size limit");
     pieces.push(piece);
