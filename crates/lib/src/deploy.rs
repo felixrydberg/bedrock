@@ -561,6 +561,9 @@ impl Deployer {
 
     /// Marks `deployment_id` of `worker_id` deleted, refused while it is active, then releases `files`, the same files
     /// its deploy published. A rerun releases again. Returns the release's CDN revision.
+    ///
+    /// A call or an awake Durable Object that started on the deployment keeps running it, but its `ASSETS` reads miss
+    /// (404) once the release applies: delete a deployment only when nothing should still be running it.
     pub async fn delete(
         &self,
         worker_id: &str,
