@@ -19,7 +19,8 @@
 //!   [`D1_QUERIES`] per call), go through this cell's Gateway to the holder (S-08). The `ASSETS` binding (#188 / S-21,
 //!   decision 17) reads the started deployment's path rows and artifacts from the CDN, resolving a path as the Gateway
 //!   does, the fallback page included; a miss is a 404 and never runs the Worker. An asset is streamed in
-//!   [`cdn::CHUNK`] ranges, each read as the code takes it, so the host never holds it whole.
+//!   [`cdn::CHUNK`] ranges, each read as the code takes it, so the host never holds it whole; what is unread is bounded
+//!   per call and per Worker.
 //! - **Gates.** The actor host's event lock is the input gate. The output gate: every storage op answers after its
 //!   quorum, the reply leaves only once every op of its call has finished, and ops arriving after that are refused. A
 //!   failed storage op fails the event, whatever the code answered.
@@ -47,7 +48,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -257,6 +258,29 @@ pub enum D1Path {
 /// wait, as the code may only read the other bodies after this one.
 const ASSET_BUDGET: u32 = 64 << 20;
 const ASSET_FLOOR: u64 = 64 << 10;
+
+/// The same, for all calls of one Worker on this host, as calls are not bounded in number: what one Worker can keep
+/// from the others is this, not [`ASSET_BUDGET`] times its calls. Four calls at their whole budget, or 256 large assets
+/// being read at once: well above what reads that progress hold together, and small beside a host's memory.
+const WORKER_ASSET_BUDGET: u32 = 4 * ASSET_BUDGET;
+
+/// What is left of each Worker's [`WORKER_ASSET_BUDGET`]. Its instances and unfinished bodies hold the semaphore, so an
+/// idle Worker's entry is dead, and dropped when another Worker's is added.
+#[derive(Default)]
+struct WorkerBudgets(Mutex<BTreeMap<String, Weak<Semaphore>>>);
+
+impl WorkerBudgets {
+    fn of(&self, worker: &str) -> Arc<Semaphore> {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(budget) = all.get(worker).and_then(Weak::upgrade) {
+            return budget;
+        }
+        all.retain(|_, budget| budget.strong_count() > 0);
+        let budget = Arc::new(Semaphore::new(WORKER_ASSET_BUDGET as usize));
+        all.insert(worker.to_owned(), Arc::downgrade(&budget));
+        budget
+    }
+}
 
 /// The header with an asset's size in the answer to a HEAD, which the shim turns into `content-length`: the transport
 /// writes its own for the empty body.
@@ -520,6 +544,7 @@ pub struct SandboxExecutor {
     // ponytail: every Worker this host ran stays warm until the process ends; evict the least recently used once a
     // host runs more Workers than fit.
     warm: Mutex<Warm>,
+    asset_budgets: WorkerBudgets,
     instances: AtomicU64,
 }
 
@@ -531,6 +556,7 @@ impl SandboxExecutor {
             cache: Family::default(),
             compiles: Arc::new(Semaphore::new(COMPILES)),
             warm: Mutex::default(),
+            asset_budgets: WorkerBudgets::default(),
             instances: Default::default(),
         }
     }
@@ -727,6 +753,7 @@ impl Executor for SandboxExecutor {
                 deployment_id,
                 record,
                 services: self.services.clone(),
+                worker_assets: self.asset_budgets.of(&worker),
                 alarm_written: AtomicBool::new(false),
             }),
         }))
@@ -853,6 +880,8 @@ struct Host {
     deployment_id: String,
     record: Deployment,
     services: Arc<dyn Services>,
+    /// The Worker's, shared with its other instances on this host.
+    worker_assets: Arc<Semaphore>,
     /// Set by an alarm write, so an alarm handler that set one is not cleared after it.
     alarm_written: AtomicBool,
 }
@@ -1047,8 +1076,18 @@ impl Host {
             .map_err(|_| {
                 Error::Handler("too many unread assets; read or cancel their bodies".into())
             })?;
+        let worker_permit = self
+            .worker_assets
+            .clone()
+            .try_acquire_many_owned(cost)
+            .map_err(|_| {
+                Error::Handler(
+                    "this Worker's calls hold too many unread assets on this host; try again"
+                        .into(),
+                )
+            })?;
         let body = self.services.asset(&row.sha256, row.size).await?.0;
-        let held = (body, permit, bodies.ended.clone());
+        let held = (body, (permit, worker_permit), bodies.ended.clone());
         let body = stream::try_unfold(held, |(mut body, permit, ended)| async move {
             if ended.load(Ordering::Acquire) {
                 return Err(Error::Handler("the event has finished".into()));

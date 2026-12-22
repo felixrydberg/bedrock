@@ -304,6 +304,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
         deployment_id: String::new(),
         record: Deployment::default(),
         services: Arc::new(Slow::default()),
+        worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
         alarm_written: AtomicBool::new(false),
     };
     for op in [
@@ -396,7 +397,12 @@ impl Services for Assets {
         unreachable!()
     }
     async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
-        unreachable!()
+        let record = Deployment {
+            bundle: Hash::of(b"keep").0.to_vec(),
+            settings: assets_settings().encode_to_vec(),
+            ..Default::default()
+        };
+        Ok(("d".into(), record))
     }
     async fn path_row(&self, id: &str, path: &str, _: u64) -> Result<Option<PathRow>, Error> {
         assert_eq!(id, "d");
@@ -415,7 +421,7 @@ impl Services for Assets {
         Ok(AssetBody(Box::pin(body)))
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
-        unreachable!()
+        Ok(Bytes::from_static(b"keep"))
     }
     async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
         unreachable!()
@@ -441,6 +447,7 @@ async fn asset_bodies_are_read_on_demand_within_the_calls_budget() {
         deployment_id: "d".into(),
         record: Deployment::default(),
         services,
+        worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
         alarm_written: AtomicBool::new(false),
     };
     // Room for two of the small bodies, each charged the floor.
@@ -531,6 +538,7 @@ async fn a_call_ends_its_asset_bodies() {
             deployment_id: "d".into(),
             record: Deployment::default(),
             services: Arc::new(Assets::default()),
+            worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: AtomicBool::new(false),
         }),
     };
@@ -540,6 +548,86 @@ async fn a_call_ends_its_asset_bodies() {
         .unwrap();
     let mut body = kept.lock().unwrap().take().unwrap().0;
     assert!(matches!(body.next().await, Some(Err(Error::Handler(_)))));
+}
+
+fn assets_settings() -> Settings {
+    Settings {
+        bindings: vec![Binding {
+            name: "ASSETS".into(),
+            assets: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// A Worker's calls share its budget, however many run at once, and another Worker's is its own. Dropped bodies give it
+/// back, and an idle Worker leaves no entry behind.
+#[tokio::test]
+async fn a_workers_concurrent_calls_share_its_asset_budget() {
+    let kept: Arc<Mutex<Vec<AssetBody>>> = Arc::default();
+    let keep = kept.clone();
+    let mut sandbox = TestSandbox::default();
+    sandbox.code.insert(
+        b"keep".to_vec(),
+        // Asks for as many bodies as one call may hold, and keeps those it gets.
+        Arc::new(move |_, _, host| {
+            let keep = keep.clone();
+            Box::pin(async move {
+                for _ in 0..ASSET_BUDGET / ASSET_FLOOR as u32 {
+                    let op = HostOp::Asset {
+                        binding: "ASSETS".into(),
+                        path: "/a".into(),
+                        head: false,
+                    };
+                    tokio::task::yield_now().await;
+                    match host.handle(op, Bytes::new()).await {
+                        Ok(HostReply::Asset { body, .. }) => keep.lock().unwrap().push(body),
+                        Err(Error::Handler(e)) if e.contains("this Worker's calls") => break,
+                        other => panic!("{other:?}"),
+                    }
+                }
+                Ok(pb::HttpResponse::default())
+            })
+        }),
+    );
+    let executor = SandboxExecutor::new(Arc::new(sandbox), Arc::new(Assets::default()));
+    let call = async |worker: &str| {
+        let spec = ExecutionSpec::Worker {
+            worker: worker.into(),
+            deployment: String::new(),
+            min_revision: 0,
+        };
+        let mut instance = executor.start(spec).await.unwrap();
+        let request = pb::HttpRequest::default().encode_to_vec();
+        instance.invoke(request).await.unwrap();
+    };
+    let held = || kept.lock().unwrap().len() as u64;
+    let whole = u64::from(WORKER_ASSET_BUDGET) / ASSET_FLOOR;
+    futures_util::future::join_all((0..100).map(|_| call("a"))).await;
+    assert_eq!(held(), whole);
+    call("b").await;
+    assert_eq!(held(), whole + u64::from(ASSET_BUDGET) / ASSET_FLOOR);
+    assert_eq!(
+        executor.asset_budgets.of("a").available_permits(),
+        0,
+        "the bodies hold it"
+    );
+    kept.lock().unwrap().clear();
+    assert_eq!(
+        executor.asset_budgets.of("a").available_permits(),
+        WORKER_ASSET_BUDGET as usize
+    );
+    call("c").await;
+    let entries: Vec<String> = executor
+        .asset_budgets
+        .0
+        .lock()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(entries, ["c"]);
 }
 
 /// Answers every D1 query with an empty result and counts them (#119 / S-11).
@@ -593,6 +681,7 @@ async fn d1_bindings_send_query_requests_and_a_call_has_at_most_1000() {
                 ..Default::default()
             },
             services: services.clone(),
+            worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: AtomicBool::new(false),
         }),
         open: RwLock::new(true),

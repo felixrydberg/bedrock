@@ -12,7 +12,8 @@ use futures_util::stream;
 
 use super::*;
 use crate::builtin::d1;
-use crate::sandbox::{AssetBody, Host, Running, Services, execute, kv};
+use crate::sandbox::{AssetBody, Host, Running, Services, WORKER_ASSET_BUDGET, execute, kv};
+use tokio::sync::Semaphore;
 
 const BUNDLE: &str = r#"
 export default {
@@ -902,6 +903,7 @@ async fn assets_stream_through_workerd() {
             deployment_id: "d".into(),
             record: Deployment::default(),
             services: services.clone(),
+            worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: false.into(),
         }),
     };
