@@ -32,7 +32,7 @@ use super::{Operation, pb};
 use crate::storage::{StorageError, StorageResult};
 
 use leader::Leader;
-use types::unavailable;
+use types::{STALE, unavailable, writer_context};
 
 pub use super::quorum::{MemberCommand, MemberError};
 pub use leadership::RaftService;
@@ -83,8 +83,8 @@ impl Writer {
         Self::start(clock, persistence, group).await
     }
 
-    /// Joins `group`. A single voter returns once it leads and has rebuilt its namespaces, or with the error that
-    /// stopped it; a voter of a larger group returns at once.
+    /// Joins `group`. A single voter returns once it leads and has rebuilt its namespaces, even if another writer has
+    /// already fenced it, or with the error that stopped it; a voter of a larger group returns at once.
     pub async fn start(
         clock: fn() -> u64,
         persistence: Persistence,
@@ -178,7 +178,9 @@ impl Writer {
         if single {
             writer
                 .started
-                .wait_until(|_| writer.serving() || writer.failed.lock().unwrap().is_some())
+                .wait_until(|_| {
+                    writer.serving() || writer.fenced() || writer.failed.lock().unwrap().is_some()
+                })
                 .await;
             let failed = writer.failed.lock().unwrap().clone();
             if let Some(error) = failed {
@@ -212,7 +214,18 @@ impl Writer {
     /// Leads and has applied everything committed before its term, so it may answer writes and relay sessions.
     pub fn serving(&self) -> bool {
         self.current()
-            .is_some_and(|leader| leader.ready.load(Ordering::SeqCst) && self.leads(leader.term))
+            .is_some_and(|leader| leader.serves() && self.leads(leader.term))
+    }
+
+    /// Another writer took the store from this leadership. It serves nothing for the rest of its term, so a writer that
+    /// is alone needs a restart (#205).
+    pub fn fenced(&self) -> bool {
+        self.current().is_some_and(|leader| leader.fenced.get())
+    }
+
+    /// Waits until [`Self::fenced`] is `fenced`.
+    pub async fn fenced_is(&self, fenced: bool) {
+        self.started.wait_until(|_| self.fenced() == fenced).await;
     }
 
     /// Where the current leader takes writes, if known.
@@ -283,9 +296,6 @@ impl Writer {
             .unwrap()
             .get(&(dataset.to_owned(), namespace.to_owned()))
             .cloned()?;
-        if ns.state.lock().unwrap().fenced {
-            return None;
-        }
         let open = ns.source.try_lock().ok()?.clone();
         let Some(source) = open else {
             if let Some(stored) = state(self.persistence.factory.as_ref(), dataset, namespace)
@@ -294,7 +304,7 @@ impl Writer {
             {
                 let mut state = ns.state.lock().unwrap();
                 if stored.sequence > state.head {
-                    state.fenced = true;
+                    leader.fence(self, &ns, &mut state);
                     return None;
                 }
             }
@@ -303,7 +313,7 @@ impl Writer {
             return Some(leader.log.head(dataset, namespace).get());
         };
         if let Err(error) = source.owned().await {
-            ns.discard(self, &source, &error).await;
+            ns.discard(self, &leader, &source, &error).await;
             return None;
         }
         Some(leader.log.head(dataset, namespace).get())
@@ -328,9 +338,11 @@ impl Writer {
         if self.closed.load(Ordering::SeqCst) {
             return Err(unavailable("writer closed"));
         }
-        self.current()
-            .filter(|leader| leader.ready.load(Ordering::SeqCst) && self.leads(leader.term))
-            .ok_or_else(|| unavailable("this write API voter is not the leader"))
+        match self.current() {
+            Some(leader) if leader.fenced.get() => Err(StorageError::Fenced(writer_context(STALE))),
+            Some(leader) if leader.serves() && self.leads(leader.term) => Ok(leader),
+            _ => Err(unavailable("this write API voter is not the leader")),
+        }
     }
 
     pub async fn commit(self: &Arc<Self>, write: Write) -> Result<u64, CommitError> {
@@ -344,17 +356,12 @@ impl Writer {
     ) -> Result<u64, CommitError> {
         let write = write.0;
         let started = crate::monotonic_now();
-        let leader = self.serving_leader().map_err(|_| {
-            if self.closed.load(Ordering::SeqCst) {
+        let leader = self.serving_leader().map_err(|error| match error {
+            StorageError::Fenced(_) => CommitError::Fenced,
+            _ if self.closed.load(Ordering::SeqCst) => {
                 CommitError::Unavailable("writer closed".into())
-            } else if self
-                .current()
-                .is_some_and(|leader| leader.fenced.load(Ordering::SeqCst))
-            {
-                CommitError::Fenced
-            } else {
-                CommitError::NotLeader
             }
+            _ => CommitError::NotLeader,
         })?;
         if leader.tail_entries.load(Ordering::SeqCst) >= self.settings.max_tail_entries
             || leader.tail_bytes.load(Ordering::SeqCst) >= self.settings.max_tail_bytes

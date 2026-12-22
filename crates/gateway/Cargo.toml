@@ -14,7 +14,6 @@ humantime = "2"
 hyper.workspace = true
 hyper-util.workspace = true
 lru.workspace = true
-percent-encoding = "2"
 tokio-tungstenite.workspace = true
 prometheus-client.workspace = true
 prost.workspace = true

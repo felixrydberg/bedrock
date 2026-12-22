@@ -25,6 +25,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::http::StatusCode;
+use futures_util::stream::{self, BoxStream, StreamExt};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use tokio_stream::Stream;
@@ -1071,6 +1072,58 @@ pub async fn get_artifact_whole(client: &Client, sha256: &Hash) -> Result<Option
         )));
     }
     Ok(Some(Bytes::from(body)))
+}
+
+/// `sha256`'s artifact of `size` bytes, in ranges of `piece` bytes (at most [`BUDGET`]), or `None` when S3 has none. The
+/// first range is read before this returns, each later one only when the stream is polled for it. A range that cannot
+/// be read, or comes short, is an error.
+pub async fn get_artifact_stream(
+    client: Arc<Client>,
+    sha256: Hash,
+    size: u64,
+    piece: u64,
+) -> Result<Option<BoxStream<'static, Result<Bytes, Status>>>, Status> {
+    if size == 0 {
+        let found = get_artifact(&client, &sha256).await?;
+        return Ok(found.map(|_| stream::empty().boxed()));
+    }
+    let Some(first) = get_piece(&client, &sha256, 0, size, piece).await? else {
+        return Ok(None);
+    };
+    let at = first.len() as u64;
+    let rest = stream::try_unfold(at, move |at| {
+        let client = client.clone();
+        async move {
+            if at == size {
+                return Ok(None);
+            }
+            let next = get_piece(&client, &sha256, at, size, piece)
+                .await?
+                .ok_or_else(|| Status::not_found(format!("artifact {sha256} is gone")))?;
+            let end = at + next.len() as u64;
+            Ok::<_, Status>(Some((next, end)))
+        }
+    });
+    let first = stream::once(async move { Ok(first) });
+    Ok(Some(first.chain(rest).boxed()))
+}
+
+/// Up to `piece` bytes from `at` of an artifact of `size` bytes; a short answer is an error.
+async fn get_piece(
+    client: &Client,
+    sha256: &Hash,
+    at: u64,
+    size: u64,
+    piece: u64,
+) -> Result<Option<Bytes>, Status> {
+    let end = (at + piece).min(size);
+    let got = get_artifact_range(client, sha256, at..end).await?;
+    if got.as_ref().is_some_and(|p| p.len() as u64 != end - at) {
+        return Err(Status::data_loss(format!(
+            "artifact {sha256} is shorter than its path row's {size} bytes"
+        )));
+    }
+    Ok(got)
 }
 
 /// The whole artifact for an empty `range`.

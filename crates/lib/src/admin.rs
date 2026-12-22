@@ -3,9 +3,11 @@
 //!   low-cardinality dimensions (`feature-drafts.md` §4.8).
 //! - `/health`: the process is up.
 //! - `/ready`: 200 once the node has validated its state and serves traffic, 503 otherwise.
+//! - JSON paths a service adds with [`Admin::route`].
 //!
 //! The endpoint has no authentication; bind `admin_listen` to a trusted management network only.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,13 +29,17 @@ const MAX_ADMIN_CONNECTIONS: usize = 128;
 pub struct Admin {
     registry: Mutex<Registry>,
     ready: AtomicBool,
+    routes: Mutex<BTreeMap<&'static str, Route>>,
 }
+
+type Route = Box<dyn Fn() -> String + Send + Sync>;
 
 impl Admin {
     pub fn new() -> Arc<Self> {
         Arc::new(Admin {
             registry: Mutex::new(Registry::with_prefix("bedrock")),
             ready: AtomicBool::new(false),
+            routes: Mutex::default(),
         })
     }
 
@@ -54,6 +60,11 @@ impl Admin {
                 .unwrap()
                 .sub_registry_with_labels(labels),
         );
+    }
+
+    /// Serves the JSON `body` returns at `path`, to anyone who reaches `admin_listen`.
+    pub fn route(&self, path: &'static str, body: impl Fn() -> String + Send + Sync + 'static) {
+        self.routes.lock().unwrap().insert(path, Box::new(body));
     }
 
     pub fn set_ready(&self, ready: bool) {
@@ -107,7 +118,10 @@ impl Admin {
             "/health" => (StatusCode::OK, "ok".into()),
             "/ready" if self.ready.load(Ordering::Relaxed) => (StatusCode::OK, "ready".into()),
             "/ready" => (StatusCode::SERVICE_UNAVAILABLE, "not ready".into()),
-            _ => (StatusCode::NOT_FOUND, "not found".into()),
+            _ => match self.routes.lock().unwrap().get(path) {
+                Some(body) => return Self::response(StatusCode::OK, "application/json", body()),
+                None => (StatusCode::NOT_FOUND, "not found".into()),
+            },
         };
         let content_type = if path == "/metrics" {
             "application/openmetrics-text; version=1.0.0; charset=utf-8"
