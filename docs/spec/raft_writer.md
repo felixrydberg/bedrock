@@ -89,8 +89,13 @@ the writes the stopped one had not persisted are lost (#85 / B-59). Stop the old
 A leader that finds another writer holds one of its namespaces stops serving every namespace, whichever path finds it:
 persisting, a freshness read, cleanup, a recovery, a truncation checkpoint or a reopen. The API's `/ready` answers 503
 until it restarts or leads in a new term (#205). In a group of one a fence counts only on the last handle the leader
-opened, because its own reopen fences the earlier ones; in a larger group the reopened store decides. The model covers
-neither this classification nor readiness.
+opened, because its own reopen fences the earlier ones; in a larger group the reopened store decides. A fenced
+leadership also drops the entries it has yet to apply, opens no other database and truncates nothing: the entries stay
+in the log for a replay, and the writer that replaced it keeps the store. The model covers neither this classification
+nor readiness.
+
+Route traffic by `/ready`; restart on it only once the other writer is stopped. A group of one opens every namespace as
+it starts, which fences the other writer, so two writers restarted by their probes would fence each other for ever.
 
 No fairness or liveness is checked. The model does not prove raft-rs's voting, SlateDB's fencing implementation or
 checkpoint internals, retry expiry (`materialized.tla` checks it), multi-key values, bulk atomicity (also

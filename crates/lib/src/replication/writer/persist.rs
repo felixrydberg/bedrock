@@ -93,13 +93,19 @@ impl Leader {
                     writer.schedule_cleanup(ns.clone());
                     self.maybe_truncate(&writer);
                 }
-                Err(StorageError::Fenced(_)) if ns.state.lock().unwrap().fenced => return,
                 Err(error) => {
                     tracing::warn!(%error, dataset = ns.dataset, namespace = ns.name, "persisting the retained tail");
+                    // A fenced leadership applies nothing more and reopens nothing. Read before the answers are taken,
+                    // so none can join them after.
+                    let stale = matches!(error, StorageError::Fenced(_))
+                        && self.fenced.load(Ordering::SeqCst);
                     // The entries are committed and persistence keeps trying; a caller retries with its key.
                     let waiting = std::mem::take(&mut ns.state.lock().unwrap().waiting);
                     for (_, reply, _) in waiting {
                         let _ = reply.send(Err(CommitError::Unavailable(error.to_string())));
+                    }
+                    if stale {
+                        return;
                     }
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -205,6 +211,10 @@ impl Leader {
     pub(super) fn maybe_truncate(self: &Arc<Self>, writer: &Arc<Writer>) {
         let truncated = writer.store.0.read().unwrap().disk.truncated().0;
         let applied = self.applied.load(Ordering::SeqCst);
+        // A fenced leadership drops entries as it applies them, so only the log holds them. Read after `applied`.
+        if self.fenced.load(Ordering::SeqCst) {
+            return;
+        }
         let window = writer.settings.truncate_entries;
         // A record that never committed (the proposal was dropped) is retried a window later.
         let started = self.truncating.load(Ordering::SeqCst);

@@ -6,7 +6,7 @@ use super::super::materialized::{Committed, Materialized, Progress, Retries};
 use super::super::quorum::Reply;
 use super::Writer;
 use super::leader::Leader;
-use super::types::{CommitError, RecoveryLease, fenced, unavailable};
+use super::types::{CommitError, RecoveryLease, STALE, fenced, unavailable};
 use crate::storage::{StorageError, StorageResult};
 
 pub(super) struct Namespace {
@@ -80,6 +80,10 @@ impl Namespace {
         }
         if let Some(source) = &*slot {
             return Ok(source.clone());
+        }
+        // Another namespace was taken: opening this one would fence the writer that replaced this leader.
+        if leader.fenced.load(Ordering::SeqCst) {
+            return Err(fenced(&self.dataset, &self.name, STALE.into()));
         }
         // Even an open that fails may have fenced the last handle.
         self.state.lock().unwrap().opened = Weak::new();

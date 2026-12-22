@@ -1204,3 +1204,25 @@ async fn a_writer_fenced_while_it_starts_returns_unready() {
     writer.fenced_is(true).await;
     assert!(!writer.serving());
 }
+
+/// A takeover while a namespace first loads is reported too: retrying would take the store back from its new owner.
+#[tokio::test]
+async fn a_takeover_during_a_first_load_makes_the_writer_unready() {
+    let taken = Arc::new(AtomicBool::new(false));
+    let store = {
+        let taken = taken.clone();
+        Arc::new(SimFactory::new(Arc::new(move |access| {
+            (access == StoreAccess::Read && taken.swap(false, Ordering::SeqCst))
+                .then_some(StoreFault::Fenced { landed: false })
+        })))
+    };
+    let writer = Writer::open(
+        early,
+        config(store, Retention::default(), PersistenceMetrics::default()),
+    )
+    .await
+    .unwrap();
+    taken.store(true, Ordering::SeqCst);
+    assert!(writer.commit(write(Some("first"), None)).await.is_err());
+    assert!(writer.fenced() && !writer.serving());
+}

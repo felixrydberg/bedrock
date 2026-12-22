@@ -32,7 +32,7 @@ use super::{Operation, pb};
 use crate::storage::{StorageError, StorageResult};
 
 use leader::Leader;
-use types::{unavailable, writer_context};
+use types::{STALE, unavailable, writer_context};
 
 pub use super::quorum::{MemberCommand, MemberError};
 pub use leadership::RaftService;
@@ -340,9 +340,9 @@ impl Writer {
             return Err(unavailable("writer closed"));
         }
         match self.current() {
-            Some(leader) if leader.fenced.load(Ordering::SeqCst) => Err(StorageError::Fenced(
-                writer_context("another writer took the store from this leader"),
-            )),
+            Some(leader) if leader.fenced.load(Ordering::SeqCst) => {
+                Err(StorageError::Fenced(writer_context(STALE)))
+            }
             Some(leader) if leader.serves() && self.leads(leader.term) => Ok(leader),
             _ => Err(unavailable("this write API voter is not the leader")),
         }

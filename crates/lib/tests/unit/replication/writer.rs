@@ -1218,3 +1218,78 @@ async fn a_takeover_found_by_a_truncation_checkpoint_makes_the_writer_unready() 
     until("the checkpoint finds the takeover", || !old.serving()).await;
     assert_unready(&old).await;
 }
+
+/// A write already committed to the log when the takeover is found is refused, not acknowledged, whether or not its
+/// namespace is open. It stays in the log for the next start, so no truncation may pass it.
+#[tokio::test]
+async fn a_fenced_leader_refuses_queued_writes_and_keeps_them_in_the_log() {
+    let factory = Factory::default();
+    let old = start(
+        factory.clone(),
+        Settings {
+            ack: Ack::Quorum,
+            persist_interval_ms: 1,
+            truncate_entries: 2,
+            ..Settings::default()
+        },
+    )
+    .await;
+    for namespace in ["a", "b"] {
+        assert_eq!(old.commit(set(namespace, "x", "old", None)).await, Ok(1));
+        cleaned(&super::materialized_tests::namespace(&old, "kv", namespace)).await;
+    }
+    until("the log is truncated", || {
+        let at = old.positions();
+        at.applied == at.committed && at.committed - at.truncated < 2
+    })
+    .await;
+    let before = old.positions().committed;
+
+    let leader = old.current().unwrap();
+    let loading = leader.loading.lock().await;
+    let queued = ["new", "b"].map(|namespace| {
+        let old = old.clone();
+        tokio::spawn(async move { old.commit(set(namespace, "x", "late", None)).await })
+    });
+    until("both writes commit", || {
+        old.positions().committed == before + 2
+    })
+    .await;
+    let _new = Materialized::open(&factory, "kv", "a").await.unwrap();
+    assert_eq!(old.fresh_head("kv", "a").await, None);
+    assert_unready(&old).await;
+    drop(loading);
+    for write in queued {
+        let answer = write.await.unwrap();
+        assert!(answer.is_err(), "a fenced leader acknowledged {answer:?}");
+    }
+    until("the queued writes are handled", || {
+        old.positions().applied >= before + 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        old.positions().truncated <= before,
+        "refused writes left the log"
+    );
+    let stored = factory.namespaces().await.unwrap();
+    assert!(!stored.contains(&("kv".into(), "new".into())));
+}
+
+/// Reopening a namespace would fence the replacement, which then turns unready too.
+#[tokio::test]
+async fn a_fenced_leader_reopens_no_other_namespace() {
+    let factory = Factory::default();
+    let old = settled(&factory, 1).await;
+    assert_eq!(old.commit(set("b", "x", "old", None)).await, Ok(1));
+    cleaned(&super::materialized_tests::namespace(&old, "kv", "b")).await;
+    // `b` loses its handle with a write still to persist, which its persist loop retries.
+    factory.controls.flush_fault.store(1, Ordering::SeqCst);
+    assert!(old.commit(set("b", "x", "retained", None)).await.is_err());
+    let _a = Materialized::open(&factory, "kv", "a").await.unwrap();
+    assert_eq!(old.fresh_head("kv", "a").await, None);
+    assert_unready(&old).await;
+    let b = Materialized::open(&factory, "kv", "b").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    b.owned().await.expect("the fenced leader took `b` back");
+}

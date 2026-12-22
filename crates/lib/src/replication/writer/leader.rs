@@ -11,7 +11,7 @@ use super::super::quorum::Reply;
 use super::super::{Event, Operation, pb, stream};
 use super::Writer;
 use super::namespace::{Namespace, State, Tailed};
-use super::types::{Ack, CommitError, MAX_BACKOFF, unavailable};
+use super::types::{Ack, CommitError, MAX_BACKOFF, STALE, fenced, unavailable};
 use crate::storage::{StorageError, StorageResult};
 
 /// One leadership: the state it rebuilt and everything it has applied since.
@@ -67,14 +67,15 @@ impl Leader {
         if std::mem::replace(&mut state.fenced, true) {
             return;
         }
-        tracing::error!(
-            dataset = ns.dataset,
-            namespace = ns.name,
-            "write leader fenced"
-        );
         for (_, reply, _) in std::mem::take(&mut state.waiting) {
             let _ = reply.send(Err(CommitError::Fenced));
         }
+        self.lost(writer, &ns.dataset, &ns.name);
+    }
+
+    /// The leadership half of [`Self::fence`], for a namespace that never finished loading.
+    fn lost(&self, writer: &Writer, dataset: &str, namespace: &str) {
+        tracing::error!(dataset, namespace, "write leader fenced");
         self.fenced.store(true, Ordering::SeqCst);
         writer.started.update(|v| *v += 1);
     }
@@ -119,6 +120,10 @@ impl Leader {
             .get(&(dataset.into(), namespace.into()))
         {
             return Ok(ns.clone());
+        }
+        // Opening would fence the writer that replaced this one.
+        if self.fenced.load(Ordering::SeqCst) {
+            return Err(fenced(dataset, namespace, STALE.into()));
         }
         let source = Arc::new(
             Materialized::open(writer.persistence.factory.as_ref(), dataset, namespace).await?,
@@ -195,7 +200,18 @@ impl Leader {
             match self.load(writer, dataset, namespace).await {
                 Ok(ns) => return Ok(ns),
                 // Role loss reaches the Raft status at once, while the apply queue is held here.
-                Err(error) if self.stopped.get() || !writer.leads(self.term) => return Err(error),
+                Err(error)
+                    if self.stopped.get()
+                        || self.fenced.load(Ordering::SeqCst)
+                        || !writer.leads(self.term) =>
+                {
+                    return Err(error);
+                }
+                // Loads run one at a time, so in a group of one only another writer can have fenced this one.
+                Err(error @ StorageError::Fenced(_)) if !writer.grouped() => {
+                    self.lost(writer, dataset, namespace);
+                    return Err(error);
+                }
                 Err(error) => {
                     tracing::warn!(%error, dataset, namespace, "loading a namespace for the write leader");
                     tokio::time::sleep(backoff).await;
@@ -274,8 +290,9 @@ impl Leader {
         };
         let durable_mode = writer.settings.ack == Ack::Durable;
         let mut state = ns.state.lock().unwrap();
-        if state.fenced {
-            // Another leader holds the database: this leadership is stale.
+        if self.fenced.load(Ordering::SeqCst) {
+            // Another writer holds one of the databases: this leadership is stale. Checked under the state lock, so
+            // the persist loop leaves no answer waiting when it stops.
             drop(state);
             return answer(reply, Err(CommitError::Fenced));
         }
