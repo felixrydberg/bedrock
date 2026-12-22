@@ -87,12 +87,18 @@ everything it acknowledged. In quorum mode both can acknowledge the same revisio
 the writes the stopped one had not persisted are lost (#85 / B-59). Stop the old writer first.
 
 A leader that finds another writer holds one of its namespaces stops serving every namespace, whichever path finds it:
-persisting, a freshness read, cleanup, a recovery, a truncation checkpoint or a reopen. The API's `/ready` answers 503
-until it restarts or leads in a new term (#205). In a group of one a fence counts only on the last handle the leader
+persisting, a freshness read, cleanup, a recovery, a truncation checkpoint, a first load or a reopen. The API's `/ready`
+answers 503 until that leadership ends (#205): a group of one restarts, while a voter of a larger group may also step
+down, and is then as ready as any follower because it holds no database. In a group of one a fence counts only on the last handle the leader
 opened, because its own reopen fences the earlier ones; in a larger group the reopened store decides. A fenced
-leadership also drops the entries it has yet to apply, opens no other database and truncates nothing: the entries stay
-in the log for a replay, and the writer that replaced it keeps the store. The model covers neither this classification
-nor readiness.
+leadership also drops the entries it has yet to apply, starts no open or truncation and gives up those under way, so
+the entries stay in the log for a replay. What it applied before, it still persists and answers through the handles it
+has: a store accepts that only while this leader owns it, so the next owner finds it. The model covers neither this
+classification nor readiness.
+
+This does not fully protect the replacement. Until the old leader finds the fence it may reopen a lost handle, and
+SlateDB takes ownership inside the open: once the request that raises the manifest's writer epoch is sent, giving up the
+open does not recall it. Either way the replacement loses that namespace and turns unready in turn.
 
 Route traffic by `/ready`; restart on it only once the other writer is stopped. A group of one opens every namespace as
 it starts, which fences the other writer, so two writers restarted by their probes would fence each other for ever.

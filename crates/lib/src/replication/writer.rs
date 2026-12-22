@@ -220,8 +220,7 @@ impl Writer {
     /// Another writer took the store from this leadership. It serves nothing for the rest of its term, so a writer that
     /// is alone needs a restart (#205).
     pub fn fenced(&self) -> bool {
-        self.current()
-            .is_some_and(|leader| leader.fenced.load(Ordering::SeqCst))
+        self.current().is_some_and(|leader| leader.fenced.get())
     }
 
     /// Waits until [`Self::fenced`] is `fenced`.
@@ -340,9 +339,7 @@ impl Writer {
             return Err(unavailable("writer closed"));
         }
         match self.current() {
-            Some(leader) if leader.fenced.load(Ordering::SeqCst) => {
-                Err(StorageError::Fenced(writer_context(STALE)))
-            }
+            Some(leader) if leader.fenced.get() => Err(StorageError::Fenced(writer_context(STALE))),
             Some(leader) if leader.serves() && self.leads(leader.term) => Ok(leader),
             _ => Err(unavailable("this write API voter is not the leader")),
         }

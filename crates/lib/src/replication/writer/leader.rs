@@ -21,7 +21,7 @@ pub(super) struct Leader {
     /// It applied an entry of its own term, so everything committed before is applied too.
     pub(super) ready: AtomicBool,
     /// Another writer holds one of its databases: this leadership is stale for its term. Set by [`Self::fence`].
-    pub(super) fenced: AtomicBool,
+    pub(super) fenced: Watched<bool>,
     pub(super) stopped: Watched<bool>,
     pub(super) applied: AtomicU64,
     pub(super) namespaces: Mutex<BTreeMap<(String, String), Arc<Namespace>>>,
@@ -44,7 +44,7 @@ impl Leader {
             term,
             log: Arc::new(MemoryLog::with_retention(clock, event_retention_ms)),
             ready: AtomicBool::new(false),
-            fenced: AtomicBool::new(false),
+            fenced: Watched::new(false),
             stopped: Watched::new(false),
             applied: AtomicU64::new(0),
             namespaces: Mutex::default(),
@@ -58,7 +58,7 @@ impl Leader {
     }
 
     pub(super) fn serves(&self) -> bool {
-        self.ready.load(Ordering::SeqCst) && !self.fenced.load(Ordering::SeqCst)
+        self.ready.load(Ordering::SeqCst) && !self.fenced.get()
     }
 
     /// Another writer took the namespace's store: the leadership is stale, so all of it stops serving (#205). Only for a
@@ -75,8 +75,11 @@ impl Leader {
 
     /// The leadership half of [`Self::fence`], for a namespace that never finished loading.
     fn lost(&self, writer: &Writer, dataset: &str, namespace: &str) {
+        if self.fenced.get() {
+            return;
+        }
         tracing::error!(dataset, namespace, "write leader fenced");
-        self.fenced.store(true, Ordering::SeqCst);
+        self.fenced.update(|fenced| *fenced = true);
         writer.started.update(|v| *v += 1);
     }
 
@@ -105,6 +108,22 @@ impl Leader {
         failure
     }
 
+    /// Opens a database unless the leadership is fenced, or is while the open is under way: it would take the store from
+    /// the writer that replaced this one. Nothing recalls a request already sent, so an open can still win that race.
+    // ponytail: SlateDB has no cancellable open, so one dropped late keeps its background tasks, as a failed one does.
+    pub(super) async fn open(
+        &self,
+        writer: &Writer,
+        dataset: &str,
+        namespace: &str,
+    ) -> StorageResult<Arc<Materialized>> {
+        tokio::select! {
+            biased;
+            _ = self.fenced.wait_until(|fenced| *fenced) => Err(fenced(dataset, namespace, STALE.into())),
+            source = Materialized::open(writer.persistence.factory.as_ref(), dataset, namespace) => source.map(Arc::new),
+        }
+    }
+
     /// Opens a namespace's database and restores its durable state and retained events.
     pub(super) async fn load(
         self: &Arc<Self>,
@@ -121,13 +140,7 @@ impl Leader {
         {
             return Ok(ns.clone());
         }
-        // Opening would fence the writer that replaced this one.
-        if self.fenced.load(Ordering::SeqCst) {
-            return Err(fenced(dataset, namespace, STALE.into()));
-        }
-        let source = Arc::new(
-            Materialized::open(writer.persistence.factory.as_ref(), dataset, namespace).await?,
-        );
+        let source = self.open(writer, dataset, namespace).await?;
         let restored = async {
             let progress = source.progress().await?;
             let events = source.events().await?;
@@ -201,9 +214,7 @@ impl Leader {
                 Ok(ns) => return Ok(ns),
                 // Role loss reaches the Raft status at once, while the apply queue is held here.
                 Err(error)
-                    if self.stopped.get()
-                        || self.fenced.load(Ordering::SeqCst)
-                        || !writer.leads(self.term) =>
+                    if self.stopped.get() || self.fenced.get() || !writer.leads(self.term) =>
                 {
                     return Err(error);
                 }
@@ -290,7 +301,7 @@ impl Leader {
         };
         let durable_mode = writer.settings.ack == Ack::Durable;
         let mut state = ns.state.lock().unwrap();
-        if self.fenced.load(Ordering::SeqCst) {
+        if self.fenced.get() {
             // Another writer holds one of the databases: this leadership is stale. Checked under the state lock, so
             // the persist loop leaves no answer waiting when it stops.
             drop(state);

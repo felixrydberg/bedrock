@@ -6,7 +6,7 @@ use super::super::materialized::{Committed, Materialized, Progress, Retries};
 use super::super::quorum::Reply;
 use super::Writer;
 use super::leader::Leader;
-use super::types::{CommitError, RecoveryLease, STALE, fenced, unavailable};
+use super::types::{CommitError, RecoveryLease, fenced, unavailable};
 use crate::storage::{StorageError, StorageResult};
 
 pub(super) struct Namespace {
@@ -78,16 +78,13 @@ impl Namespace {
                 "another writer owns this namespace".into(),
             ));
         }
+        // Kept even once another namespace was taken: only a store this leader still owns accepts its committed tail.
         if let Some(source) = &*slot {
             return Ok(source.clone());
         }
-        // Another namespace was taken: opening this one would fence the writer that replaced this leader.
-        if leader.fenced.load(Ordering::SeqCst) {
-            return Err(fenced(&self.dataset, &self.name, STALE.into()));
-        }
         // Even an open that fails may have fenced the last handle.
         self.state.lock().unwrap().opened = Weak::new();
-        let (source, progress, landed) = match self.reopen(writer).await {
+        let (source, progress, landed) = match self.reopen(writer, leader).await {
             Ok(opened) => opened,
             Err(error) => {
                 // This leader opens one handle at a time, so in a group of one only another writer can have fenced it.
@@ -152,15 +149,9 @@ impl Namespace {
     async fn reopen(
         &self,
         writer: &Writer,
+        leader: &Leader,
     ) -> StorageResult<(Arc<Materialized>, Progress, Vec<Committed>)> {
-        let source = Arc::new(
-            Materialized::open(
-                writer.persistence.factory.as_ref(),
-                &self.dataset,
-                &self.name,
-            )
-            .await?,
-        );
+        let source = leader.open(writer, &self.dataset, &self.name).await?;
         let read = async {
             let progress = source.progress().await?;
             let durable = self.state.lock().unwrap().durable;

@@ -11,7 +11,7 @@ use super::super::raft::{Input, Machine};
 use super::Writer;
 use super::leader::Leader;
 use super::namespace::Namespace;
-use super::types::{Ack, CommitError, MAX_BACKOFF, unavailable};
+use super::types::{Ack, CommitError, MAX_BACKOFF, STALE, unavailable};
 use crate::storage::{ErrorContext, StorageError, StorageResult};
 
 impl Leader {
@@ -97,8 +97,7 @@ impl Leader {
                     tracing::warn!(%error, dataset = ns.dataset, namespace = ns.name, "persisting the retained tail");
                     // A fenced leadership applies nothing more and reopens nothing. Read before the answers are taken,
                     // so none can join them after.
-                    let stale = matches!(error, StorageError::Fenced(_))
-                        && self.fenced.load(Ordering::SeqCst);
+                    let stale = matches!(error, StorageError::Fenced(_)) && self.fenced.get();
                     // The entries are committed and persistence keeps trying; a caller retries with its key.
                     let waiting = std::mem::take(&mut ns.state.lock().unwrap().waiting);
                     for (_, reply, _) in waiting {
@@ -212,7 +211,7 @@ impl Leader {
         let truncated = writer.store.0.read().unwrap().disk.truncated().0;
         let applied = self.applied.load(Ordering::SeqCst);
         // A fenced leadership drops entries as it applies them, so only the log holds them. Read after `applied`.
-        if self.fenced.load(Ordering::SeqCst) {
+        if self.fenced.get() {
             return;
         }
         let window = writer.settings.truncate_entries;
@@ -306,6 +305,9 @@ impl Leader {
                 "a truncation record naming {} checkpoints exceeds a Raft packet",
                 record.checkpoints.len()
             )));
+        }
+        if self.fenced.get() {
+            return Err(unavailable(STALE));
         }
         writer
             .input

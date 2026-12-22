@@ -22,6 +22,18 @@ pub(super) struct Controls {
     pub(super) release: tokio::sync::Notify,
     pub(super) writes: Mutex<Vec<Changes>>,
     pub(super) fail_cleanup: AtomicBool,
+    block_open: AtomicBool,
+    block_checkpoint_read: AtomicBool,
+}
+
+impl Controls {
+    /// Holds the first call after `block` was set, until released.
+    async fn hold(&self, block: &AtomicBool) {
+        if block.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+    }
 }
 
 struct Database {
@@ -49,6 +61,7 @@ impl NamespaceFactory for Factory {
         dataset: &str,
         namespace: &str,
     ) -> StorageResult<Arc<dyn NamespaceDatabase>> {
+        self.controls.hold(&self.controls.block_open).await;
         Ok(Arc::new(Database {
             inner: self.inner.open(dataset, namespace).await?,
             controls: self.controls.clone(),
@@ -67,6 +80,9 @@ impl NamespaceFactory for Factory {
         namespace: &str,
         id: &str,
     ) -> StorageResult<Arc<dyn NamespaceReader>> {
+        self.controls
+            .hold(&self.controls.block_checkpoint_read)
+            .await;
         self.inner.open_checkpoint(dataset, namespace, id).await
     }
     async fn delete_checkpoint(
@@ -108,10 +124,7 @@ impl NamespaceDatabase for Database {
         self.inner.write(changes).await
     }
     async fn flush(&self) -> StorageResult<()> {
-        if self.controls.block_flush.swap(false, Ordering::SeqCst) {
-            self.controls.entered.notify_one();
-            self.controls.release.notified().await;
-        }
+        self.controls.hold(&self.controls.block_flush).await;
         let fault = self.controls.flush_fault.swap(0, Ordering::SeqCst);
         if fault == 1 {
             return Err(failed());
@@ -1292,4 +1305,134 @@ async fn a_fenced_leader_reopens_no_other_namespace() {
     let b = Materialized::open(&factory, "kv", "b").await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     b.owned().await.expect("the fenced leader took `b` back");
+}
+
+/// A single voter that wrote `kv/a` and `kv/b` and is idle.
+async fn wrote_two(factory: &Factory, settings: Settings) -> Arc<Writer> {
+    let old = start(factory.clone(), settings).await;
+    for namespace in ["a", "b"] {
+        assert_eq!(old.commit(set(namespace, "x", "old", None)).await, Ok(1));
+        cleaned(&super::materialized_tests::namespace(&old, "kv", namespace)).await;
+    }
+    old
+}
+
+/// Another writer takes `kv/a`, and `old` finds out.
+async fn take_a(factory: &Factory, old: &Arc<Writer>) {
+    let _a = Materialized::open(factory, "kv", "a").await.unwrap();
+    assert_eq!(old.fresh_head("kv", "a").await, None);
+    assert_unready(old).await;
+}
+
+/// An open already under way when the leadership is fenced, a reopen (`b`) or a first load (`new`), is given up.
+#[tokio::test]
+async fn a_fence_cancels_an_open_under_way() {
+    for namespace in ["b", "new"] {
+        let factory = Factory::default();
+        let controls = &factory.controls;
+        let old = wrote_two(&factory, Settings::default()).await;
+        controls.block_open.store(true, Ordering::SeqCst);
+        if namespace == "b" {
+            controls.flush_fault.store(1, Ordering::SeqCst);
+        }
+        let late = tokio::spawn({
+            let old = old.clone();
+            async move { old.commit(set(namespace, "x", "late", None)).await }
+        });
+        controls.entered.notified().await;
+        take_a(&factory, &old).await;
+        let new = Materialized::open(&factory, "kv", namespace).await.unwrap();
+        controls.release.notify_one();
+        assert!(late.await.unwrap().is_err());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        new.owned()
+            .await
+            .unwrap_or_else(|_| panic!("the fenced leader took `{namespace}` back"));
+    }
+}
+
+/// Writes applied before the fence, to a namespace nobody took, still reach its store and are answered: the store
+/// accepts them only while this leader owns it, so its next owner finds them. Dropping them would lose what quorum mode
+/// already acknowledged.
+#[tokio::test]
+async fn a_fenced_leader_still_persists_what_it_applied_to_a_store_it_owns() {
+    for ack in [Ack::Quorum, Ack::Durable] {
+        let factory = Factory::default();
+        let old = wrote_two(
+            &factory,
+            Settings {
+                ack,
+                persist_interval_ms: 0,
+                ..Settings::default()
+            },
+        )
+        .await;
+        factory.controls.block_flush.store(true, Ordering::SeqCst);
+        let commit = |value: &'static str| {
+            let old = old.clone();
+            tokio::spawn(async move { old.commit(set("b", "x", value, None)).await })
+        };
+        let first = commit("2");
+        factory.controls.entered.notified().await;
+        let second = commit("3");
+        until("both writes apply", || old.positions().tail == 2).await;
+        take_a(&factory, &old).await;
+        factory.controls.release.notify_one();
+        assert_eq!(first.await.unwrap(), Ok(2));
+        assert_eq!(second.await.unwrap(), Ok(3));
+        until("both writes persist", || old.positions().tail == 0).await;
+        let next = Materialized::open(&factory, "kv", "b").await.unwrap();
+        assert_eq!(next.progress().await.unwrap().sequence, 3);
+    }
+}
+
+/// A truncation pass already reading its checkpoints when the leadership is fenced cuts nothing.
+#[tokio::test]
+async fn a_fence_stops_a_truncation_under_way() {
+    let factory = Factory::default();
+    let controls = &factory.controls;
+    let old = wrote_two(
+        &factory,
+        Settings {
+            truncate_entries: 4,
+            ..Settings::default()
+        },
+    )
+    .await;
+    let truncated = old.positions().truncated;
+    controls.block_checkpoint_read.store(true, Ordering::SeqCst);
+    for _ in 0..4 {
+        old.commit(set("b", "x", "busy", None)).await.unwrap();
+    }
+    controls.entered.notified().await;
+    take_a(&factory, &old).await;
+    controls.release.notify_one();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(old.positions().truncated, truncated);
+}
+
+/// The fence belongs to one leadership. A voter that steps down holds no database, so like any follower it is ready,
+/// and it may lead again.
+#[tokio::test]
+async fn a_fence_ends_with_its_leadership() {
+    let factory = Factory::default();
+    let old = wrote_two(&factory, Settings::default()).await;
+    take_a(&factory, &old).await;
+    let term = old.current().unwrap().term;
+    let (roles, events) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(old.clone().apply_events(events, old.positions().committed));
+    let role = |leader| {
+        let event = super::super::quorum::Event::Role { leader, term };
+        assert!(roles.send(event).is_ok());
+    };
+    role(false);
+    old.fenced_is(false).await;
+    assert!(!old.serving());
+    assert_eq!(
+        old.commit(set("b", "x", "follower", None)).await,
+        Err(CommitError::NotLeader)
+    );
+    role(true);
+    until("it leads again", || old.serving()).await;
+    assert!(!old.fenced());
 }
