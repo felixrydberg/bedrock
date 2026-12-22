@@ -1130,6 +1130,7 @@ async fn settled(factory: &Factory, writes: u64) -> Arc<Writer> {
 /// The whole write API is unready, not only the namespace that was taken (#205).
 async fn assert_unready(old: &Arc<Writer>) {
     assert!(!old.serving(), "a fenced writer still serves");
+    assert!(old.fenced());
     assert_eq!(
         old.commit(set("untouched", "x", "late", None)).await,
         Err(CommitError::Fenced)
