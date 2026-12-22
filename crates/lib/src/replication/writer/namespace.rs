@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 
-use super::super::materialized::{Committed, Materialized, Retries};
+use super::super::materialized::{Committed, Materialized, Progress, Retries};
 use super::super::quorum::Reply;
 use super::Writer;
 use super::leader::Leader;
@@ -78,45 +78,25 @@ impl Namespace {
                 "another writer owns this namespace".into(),
             ));
         }
+        // Kept even once another namespace was taken: only a store this leader still owns accepts its committed tail.
         if let Some(source) = &*slot {
             return Ok(source.clone());
         }
         // Even an open that fails may have fenced the last handle.
         self.state.lock().unwrap().opened = Weak::new();
-        let source = Arc::new(
-            Materialized::open(
-                writer.persistence.factory.as_ref(),
-                &self.dataset,
-                &self.name,
-            )
-            .await?,
-        );
-        let progress = match source.progress().await {
-            Ok(progress) => progress,
+        let (source, progress, landed) = match self.reopen(writer, leader).await {
+            Ok(opened) => opened,
             Err(error) => {
-                let _ = source.close().await;
+                // This leader opens one handle at a time, so in a group of one only another writer can have fenced it.
+                if matches!(error, StorageError::Fenced(_)) && !writer.grouped() {
+                    leader.fence(writer, self, &mut self.state.lock().unwrap());
+                }
                 return Err(error);
             }
         };
         let (index, term) = progress
             .raft
             .map_or((0, 0), |position| (position.index, position.term));
-        // Revisions past `durable` landed from a flush that reported failure, or are another writer's.
-        let durable = self.state.lock().unwrap().durable;
-        let landed = if progress.sequence > durable {
-            match source
-                .events_from(durable + 1, progress.sequence - durable)
-                .await
-            {
-                Ok(landed) => landed,
-                Err(error) => {
-                    let _ = source.close().await;
-                    return Err(error);
-                }
-            }
-        } else {
-            Vec::new()
-        };
         // Only committed entries are persisted. In a group, a store past what this leader applied, written in no newer
         // term, holds entries it has yet to apply (a deposed leader persisted them): wait. A group of one has no other
         // leader, so anything past it is another writer's. A newer term means a newer leader, and
@@ -136,7 +116,7 @@ impl Namespace {
                             .any(|tailed| tailed.entry.as_ref() == Some(event))
                 })
             {
-                state.fenced = true;
+                leader.fence(writer, self, &mut state);
                 Some(true)
             } else {
                 if progress.sequence > state.durable {
@@ -164,6 +144,36 @@ impl Namespace {
         Ok(source)
     }
 
+    /// Opens the database and reads its position and the revisions past `durable`, which landed from a flush that reported
+    /// failure or are another writer's.
+    async fn reopen(
+        &self,
+        writer: &Writer,
+        leader: &Leader,
+    ) -> StorageResult<(Arc<Materialized>, Progress, Vec<Committed>)> {
+        let source = leader.open(writer, &self.dataset, &self.name).await?;
+        let read = async {
+            let progress = source.progress().await?;
+            let durable = self.state.lock().unwrap().durable;
+            let landed = if progress.sequence > durable {
+                source
+                    .events_from(durable + 1, progress.sequence - durable)
+                    .await?
+            } else {
+                Vec::new()
+            };
+            Ok((progress, landed))
+        }
+        .await;
+        match read {
+            Ok((progress, landed)) => Ok((source, progress, landed)),
+            Err(error) => {
+                let _ = source.close().await;
+                Err(error)
+            }
+        }
+    }
+
     /// SlateDB closes a database for good when one of its background tasks fails, which a single failed S3 request can
     /// cause. So a failed handle is dropped, and the next use reopens it, which fences the old handle.
     ///
@@ -174,13 +184,16 @@ impl Namespace {
     pub(super) async fn discard(
         &self,
         writer: &Writer,
+        leader: &Leader,
         failed: &Arc<Materialized>,
         error: &StorageError,
     ) {
         let mut slot = self.source.lock().await;
         if matches!(error, StorageError::Fenced(_)) && !writer.grouped() {
             let mut state = self.state.lock().unwrap();
-            state.fenced |= std::ptr::eq(state.opened.as_ptr(), Arc::as_ptr(failed));
+            if std::ptr::eq(state.opened.as_ptr(), Arc::as_ptr(failed)) {
+                leader.fence(writer, self, &mut state);
+            }
         }
         slot.take_if(|source| Arc::ptr_eq(source, failed));
     }

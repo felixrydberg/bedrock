@@ -208,8 +208,7 @@ impl Client {
 
     /// A read of `key` of `namespace` returned a value ([`Spread::found`]).
     pub fn kv_found(&self, namespace: &str, key: &[u8]) {
-        let hash = placement::hash_of("kv", namespace, key);
-        self.spread.found(hash);
+        self.spread.found(namespace, key);
     }
 
     /// Adds sibling cells' relays, by cell, for [`Client::routes_in`].
