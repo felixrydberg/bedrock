@@ -33,6 +33,11 @@ async fn metrics_health_and_readiness_respond() {
     );
     assert!(get(addr, "/health").await.starts_with("HTTP/1.1 200"));
     assert!(get(addr, "/ready").await.starts_with("HTTP/1.1 503"));
+    admin.route("/listed", || "[1]".into());
+    let listed = get(addr, "/listed").await;
+    assert!(listed.starts_with("HTTP/1.1 200"), "{listed}");
+    assert!(listed.contains("application/json"), "{listed}");
+    assert!(listed.ends_with("[1]"), "{listed}");
     admin.set_ready(true);
     assert!(get(addr, "/ready").await.starts_with("HTTP/1.1 200"));
     assert!(get(addr, "/nope").await.starts_with("HTTP/1.1 404"));

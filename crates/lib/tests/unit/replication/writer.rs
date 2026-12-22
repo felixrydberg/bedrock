@@ -22,6 +22,18 @@ pub(super) struct Controls {
     pub(super) release: tokio::sync::Notify,
     pub(super) writes: Mutex<Vec<Changes>>,
     pub(super) fail_cleanup: AtomicBool,
+    block_open: AtomicBool,
+    block_checkpoint_read: AtomicBool,
+}
+
+impl Controls {
+    /// Holds the first call after `block` was set, until released.
+    async fn hold(&self, block: &AtomicBool) {
+        if block.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+    }
 }
 
 struct Database {
@@ -49,6 +61,7 @@ impl NamespaceFactory for Factory {
         dataset: &str,
         namespace: &str,
     ) -> StorageResult<Arc<dyn NamespaceDatabase>> {
+        self.controls.hold(&self.controls.block_open).await;
         Ok(Arc::new(Database {
             inner: self.inner.open(dataset, namespace).await?,
             controls: self.controls.clone(),
@@ -67,6 +80,9 @@ impl NamespaceFactory for Factory {
         namespace: &str,
         id: &str,
     ) -> StorageResult<Arc<dyn NamespaceReader>> {
+        self.controls
+            .hold(&self.controls.block_checkpoint_read)
+            .await;
         self.inner.open_checkpoint(dataset, namespace, id).await
     }
     async fn delete_checkpoint(
@@ -108,10 +124,7 @@ impl NamespaceDatabase for Database {
         self.inner.write(changes).await
     }
     async fn flush(&self) -> StorageResult<()> {
-        if self.controls.block_flush.swap(false, Ordering::SeqCst) {
-            self.controls.entered.notify_one();
-            self.controls.release.notified().await;
-        }
+        self.controls.hold(&self.controls.block_flush).await;
         let fault = self.controls.flush_fault.swap(0, Ordering::SeqCst);
         if fault == 1 {
             return Err(failed());
@@ -1044,21 +1057,24 @@ async fn a_fence_from_its_own_reopen_does_not_stop_a_single_voter() {
     let leader = writer.current().unwrap();
     let ns = leader.namespaces.lock().unwrap()[&("kv".to_owned(), "a".to_owned())].clone();
     let old = ns.source(&writer, &leader).await.unwrap();
-    ns.discard(&writer, &old, &failed()).await;
+    ns.discard(&writer, &leader, &old, &failed()).await;
     let new = ns.source(&writer, &leader).await.unwrap();
     let late = fenced("kv", "a", "newer writer or crash".into());
-    ns.discard(&writer, &old, &late).await;
+    ns.discard(&writer, &leader, &old, &late).await;
     assert!(!ns.state.lock().unwrap().fenced);
+    assert!(writer.serving());
 
     // The reopened handle may be gone too by the time that fence arrives (#85 / B-59, VOPR seed 161).
-    ns.discard(&writer, &new, &failed()).await;
-    ns.discard(&writer, &old, &late).await;
+    ns.discard(&writer, &leader, &new, &failed()).await;
+    ns.discard(&writer, &leader, &old, &late).await;
     assert!(!ns.state.lock().unwrap().fenced);
+    assert!(writer.serving());
     let new = ns.source(&writer, &leader).await.unwrap();
     assert_eq!(writer.commit(set("a", "x", "2", None)).await, Ok(2));
 
-    ns.discard(&writer, &new, &late).await;
+    ns.discard(&writer, &leader, &new, &late).await;
     assert!(ns.state.lock().unwrap().fenced);
+    assert!(!writer.serving());
 }
 
 // Another writer's open fences the last handle this one opened, and stops it even where a storage error dropped that
@@ -1070,9 +1086,9 @@ async fn a_takeover_seen_on_a_dropped_handle_stops_a_single_voter() {
     let leader = writer.current().unwrap();
     let ns = leader.namespaces.lock().unwrap()[&("kv".to_owned(), "a".to_owned())].clone();
     let old = ns.source(&writer, &leader).await.unwrap();
-    ns.discard(&writer, &old, &failed()).await;
+    ns.discard(&writer, &leader, &old, &failed()).await;
     let late = fenced("kv", "a", "newer writer or crash".into());
-    ns.discard(&writer, &old, &late).await;
+    ns.discard(&writer, &leader, &old, &late).await;
     assert!(ns.source(&writer, &leader).await.is_err());
 }
 
@@ -1086,14 +1102,9 @@ async fn an_old_writer_that_reopens_finds_what_its_replacement_acknowledged() {
     let leader = old.current().unwrap();
     let ns = leader.namespaces.lock().unwrap()[&("kv".to_owned(), "a".to_owned())].clone();
     // The commit's cleanup would reopen the store in the background and displace `new` before it commits.
-    while {
-        let flow = ns.flow.lock().unwrap();
-        flow.requested == 0 || flow.running
-    } {
-        tokio::task::yield_now().await;
-    }
+    cleaned(&ns).await;
     let handle = ns.source(&old, &leader).await.unwrap();
-    ns.discard(&old, &handle, &failed()).await;
+    ns.discard(&old, &leader, &handle, &failed()).await;
 
     let new = open(factory.clone()).await;
     assert_eq!(new.commit(set("a", "x", "new", None)).await, Ok(2));
@@ -1105,4 +1116,319 @@ async fn an_old_writer_that_reopens_finds_what_its_replacement_acknowledged() {
     let events = store.events().await.unwrap();
     assert_eq!(events.len(), 2);
     assert_eq!(events[1].event.operation, Operation::Set(b"new".to_vec()));
+}
+
+/// Waits until a cleanup was requested and none is running.
+async fn cleaned(ns: &Namespace) {
+    while {
+        let flow = ns.flow.lock().unwrap();
+        flow.requested == 0 || flow.running
+    } {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A writer that committed `writes` revisions of `kv/a` and has nothing left to do in the background, so whatever a
+/// test calls next is the first to use the handle after a takeover.
+async fn settled(factory: &Factory, writes: u64) -> Arc<Writer> {
+    let writer = open(factory.clone()).await;
+    for i in 1..=writes {
+        assert_eq!(writer.commit(set("a", "x", "old", None)).await, Ok(i));
+    }
+    cleaned(&super::materialized_tests::namespace(&writer, "kv", "a")).await;
+    assert!(writer.serving());
+    writer
+}
+
+/// The whole write API is unready, not only the namespace that was taken (#205).
+async fn assert_unready(old: &Arc<Writer>) {
+    assert!(!old.serving(), "a fenced writer still serves");
+    assert!(old.fenced());
+    assert_eq!(
+        old.commit(set("untouched", "x", "late", None)).await,
+        Err(CommitError::Fenced)
+    );
+}
+
+#[tokio::test]
+async fn a_takeover_found_by_persisting_makes_the_writer_unready() {
+    let factory = Factory::default();
+    let old = settled(&factory, 1).await;
+    let _new = open(factory).await;
+    assert_eq!(
+        old.commit(set("a", "x", "late", None)).await,
+        Err(CommitError::Fenced)
+    );
+    assert_unready(&old).await;
+}
+
+#[tokio::test]
+async fn a_takeover_found_by_a_freshness_read_makes_the_writer_unready() {
+    let factory = Factory::default();
+    let old = settled(&factory, 1).await;
+    let _new = open(factory).await;
+    assert_eq!(old.fresh_head("kv", "a").await, None);
+    assert_unready(&old).await;
+}
+
+#[tokio::test]
+async fn a_takeover_found_by_cleanup_makes_the_writer_unready() {
+    let factory = Factory::default();
+    let old = settled(&factory, 1).await;
+    let _new = open(factory).await;
+    assert!(old.cleanup("kv", "a").await.is_err());
+    assert_unready(&old).await;
+}
+
+#[tokio::test]
+async fn a_takeover_found_by_a_bootstrap_makes_the_writer_unready() {
+    let factory = Factory::default();
+    let old = settled(&factory, 1).await;
+    let _new = open(factory).await;
+    assert!(old.bootstrap("kv", "a").await.is_err());
+    assert_unready(&old).await;
+}
+
+#[tokio::test]
+async fn a_takeover_found_by_starting_a_recovery_makes_the_writer_unready() {
+    let factory = Factory::default();
+    let old = settled(&factory, 1).await;
+    let _new = open(factory).await;
+    assert!(old.begin_recovery("kv", "a").await.is_err());
+    assert_unready(&old).await;
+}
+
+#[tokio::test]
+async fn a_takeover_found_by_reading_a_recovery_tail_makes_the_writer_unready() {
+    let factory = Factory::default();
+    let old = settled(&factory, 1).await;
+    let (_view, lease) = old.begin_recovery("kv", "a").await.unwrap();
+    assert_eq!(old.commit(set("a", "x", "tail", None)).await, Ok(2));
+    cleaned(&super::materialized_tests::namespace(&old, "kv", "a")).await;
+    let _new = open(factory).await;
+    assert!(old.recovery_events("kv", "a", 2, &lease).await.is_err());
+    assert_unready(&old).await;
+}
+
+/// Only `kv/a` is taken, so the writes that make the log long enough to truncate still succeed.
+#[tokio::test]
+async fn a_takeover_found_by_a_truncation_checkpoint_makes_the_writer_unready() {
+    let factory = Factory::default();
+    let old = start(
+        factory.clone(),
+        Settings {
+            truncate_entries: 4,
+            ..Settings::default()
+        },
+    )
+    .await;
+    assert_eq!(old.commit(set("a", "x", "old", None)).await, Ok(1));
+    cleaned(&super::materialized_tests::namespace(&old, "kv", "a")).await;
+    let _new = Materialized::open(&factory, "kv", "a").await.unwrap();
+    for _ in 0..4 {
+        let _ = old.commit(set("b", "x", "busy", None)).await;
+    }
+    until("the checkpoint finds the takeover", || !old.serving()).await;
+    assert_unready(&old).await;
+}
+
+/// A write already committed to the log when the takeover is found is refused, not acknowledged, whether or not its
+/// namespace is open. It stays in the log for the next start, so no truncation may pass it.
+#[tokio::test]
+async fn a_fenced_leader_refuses_queued_writes_and_keeps_them_in_the_log() {
+    let factory = Factory::default();
+    let old = start(
+        factory.clone(),
+        Settings {
+            ack: Ack::Quorum,
+            persist_interval_ms: 1,
+            truncate_entries: 2,
+            ..Settings::default()
+        },
+    )
+    .await;
+    for namespace in ["a", "b"] {
+        assert_eq!(old.commit(set(namespace, "x", "old", None)).await, Ok(1));
+        cleaned(&super::materialized_tests::namespace(&old, "kv", namespace)).await;
+    }
+    until("the log is truncated", || {
+        let at = old.positions();
+        at.applied == at.committed && at.committed - at.truncated < 2
+    })
+    .await;
+    let before = old.positions().committed;
+
+    let leader = old.current().unwrap();
+    let loading = leader.loading.lock().await;
+    let queued = ["new", "b"].map(|namespace| {
+        let old = old.clone();
+        tokio::spawn(async move { old.commit(set(namespace, "x", "late", None)).await })
+    });
+    until("both writes commit", || {
+        old.positions().committed == before + 2
+    })
+    .await;
+    let _new = Materialized::open(&factory, "kv", "a").await.unwrap();
+    assert_eq!(old.fresh_head("kv", "a").await, None);
+    assert_unready(&old).await;
+    drop(loading);
+    for write in queued {
+        let answer = write.await.unwrap();
+        assert!(answer.is_err(), "a fenced leader acknowledged {answer:?}");
+    }
+    until("the queued writes are handled", || {
+        old.positions().applied >= before + 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        old.positions().truncated <= before,
+        "refused writes left the log"
+    );
+    let stored = factory.namespaces().await.unwrap();
+    assert!(!stored.contains(&("kv".into(), "new".into())));
+}
+
+/// Reopening a namespace would fence the replacement, which then turns unready too.
+#[tokio::test]
+async fn a_fenced_leader_reopens_no_other_namespace() {
+    let factory = Factory::default();
+    let old = settled(&factory, 1).await;
+    assert_eq!(old.commit(set("b", "x", "old", None)).await, Ok(1));
+    cleaned(&super::materialized_tests::namespace(&old, "kv", "b")).await;
+    // `b` loses its handle with a write still to persist, which its persist loop retries.
+    factory.controls.flush_fault.store(1, Ordering::SeqCst);
+    assert!(old.commit(set("b", "x", "retained", None)).await.is_err());
+    let _a = Materialized::open(&factory, "kv", "a").await.unwrap();
+    assert_eq!(old.fresh_head("kv", "a").await, None);
+    assert_unready(&old).await;
+    let b = Materialized::open(&factory, "kv", "b").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    b.owned().await.expect("the fenced leader took `b` back");
+}
+
+/// A single voter that wrote `kv/a` and `kv/b` and is idle.
+async fn wrote_two(factory: &Factory, settings: Settings) -> Arc<Writer> {
+    let old = start(factory.clone(), settings).await;
+    for namespace in ["a", "b"] {
+        assert_eq!(old.commit(set(namespace, "x", "old", None)).await, Ok(1));
+        cleaned(&super::materialized_tests::namespace(&old, "kv", namespace)).await;
+    }
+    old
+}
+
+/// Another writer takes `kv/a`, and `old` finds out.
+async fn take_a(factory: &Factory, old: &Arc<Writer>) {
+    let _a = Materialized::open(factory, "kv", "a").await.unwrap();
+    assert_eq!(old.fresh_head("kv", "a").await, None);
+    assert_unready(old).await;
+}
+
+/// An open already under way when the leadership is fenced, a reopen (`b`) or a first load (`new`), is given up.
+#[tokio::test]
+async fn a_fence_cancels_an_open_under_way() {
+    for namespace in ["b", "new"] {
+        let factory = Factory::default();
+        let controls = &factory.controls;
+        let old = wrote_two(&factory, Settings::default()).await;
+        controls.block_open.store(true, Ordering::SeqCst);
+        if namespace == "b" {
+            controls.flush_fault.store(1, Ordering::SeqCst);
+        }
+        let late = tokio::spawn({
+            let old = old.clone();
+            async move { old.commit(set(namespace, "x", "late", None)).await }
+        });
+        controls.entered.notified().await;
+        take_a(&factory, &old).await;
+        let new = Materialized::open(&factory, "kv", namespace).await.unwrap();
+        controls.release.notify_one();
+        assert!(late.await.unwrap().is_err());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        new.owned()
+            .await
+            .unwrap_or_else(|_| panic!("the fenced leader took `{namespace}` back"));
+    }
+}
+
+/// Writes applied before the fence, to a namespace nobody took, still reach its store and are answered: the store
+/// accepts them only while this leader owns it, so its next owner finds them. Dropping them would lose what quorum mode
+/// already acknowledged.
+#[tokio::test]
+async fn a_fenced_leader_still_persists_what_it_applied_to_a_store_it_owns() {
+    for ack in [Ack::Quorum, Ack::Durable] {
+        let factory = Factory::default();
+        let old = wrote_two(
+            &factory,
+            Settings {
+                ack,
+                persist_interval_ms: 0,
+                ..Settings::default()
+            },
+        )
+        .await;
+        factory.controls.block_flush.store(true, Ordering::SeqCst);
+        let commit = |value: &'static str| {
+            let old = old.clone();
+            tokio::spawn(async move { old.commit(set("b", "x", value, None)).await })
+        };
+        let first = commit("2");
+        factory.controls.entered.notified().await;
+        let second = commit("3");
+        until("both writes apply", || old.positions().tail == 2).await;
+        take_a(&factory, &old).await;
+        factory.controls.release.notify_one();
+        assert_eq!(first.await.unwrap(), Ok(2));
+        assert_eq!(second.await.unwrap(), Ok(3));
+        until("both writes persist", || old.positions().tail == 0).await;
+        let next = Materialized::open(&factory, "kv", "b").await.unwrap();
+        assert_eq!(next.progress().await.unwrap().sequence, 3);
+    }
+}
+
+/// A truncation pass already reading its checkpoints when the leadership is fenced cuts nothing.
+#[tokio::test]
+async fn a_fence_stops_a_truncation_under_way() {
+    let factory = Factory::default();
+    let controls = &factory.controls;
+    let old = wrote_two(
+        &factory,
+        Settings {
+            truncate_entries: 4,
+            ..Settings::default()
+        },
+    )
+    .await;
+    let truncated = old.positions().truncated;
+    controls.block_checkpoint_read.store(true, Ordering::SeqCst);
+    for _ in 0..4 {
+        old.commit(set("b", "x", "busy", None)).await.unwrap();
+    }
+    controls.entered.notified().await;
+    take_a(&factory, &old).await;
+    controls.release.notify_one();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(old.positions().truncated, truncated);
+}
+
+/// The fence belongs to one leadership. A voter that steps down holds no database, so like any follower it is ready.
+#[tokio::test]
+async fn a_fence_ends_with_its_leadership() {
+    let factory = Factory::default();
+    let old = wrote_two(&factory, Settings::default()).await;
+    take_a(&factory, &old).await;
+    let term = old.current().unwrap().term;
+    let (roles, events) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(old.clone().apply_events(events, old.positions().committed));
+    let stepped_down = super::super::quorum::Event::Role {
+        leader: false,
+        term,
+    };
+    assert!(roles.send(stepped_down).is_ok());
+    old.fenced_is(false).await;
+    assert!(!old.serving());
+    assert_eq!(
+        old.commit(set("b", "x", "follower", None)).await,
+        Err(CommitError::NotLeader)
+    );
 }

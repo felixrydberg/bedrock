@@ -5,7 +5,7 @@ use super::super::materialized::{Snapshot, View, validate_scope};
 use super::Writer;
 use super::namespace::Namespace;
 use super::types::{Ack, RECOVERY_LEASE, RECOVERY_MAX, RecoveryLease, unavailable};
-use crate::storage::StorageResult;
+use crate::storage::{StorageError, StorageResult};
 
 impl Writer {
     /// Owns a complete coherent view of the durable state.
@@ -26,7 +26,7 @@ impl Writer {
         let source = ns.source(self, &leader).await?;
         let view = source.view().await;
         if let Err(error) = &view {
-            ns.discard(self, &source, error).await;
+            ns.discard(self, &leader, &source, error).await;
         }
         view
     }
@@ -56,12 +56,12 @@ impl Writer {
         .map_err(|_| unavailable("snapshot capture timed out"))
         .and_then(|view| view);
         if let Err(error) = &view {
-            ns.discard(self, &source, error).await;
+            ns.discard(self, &leader, &source, error).await;
         }
         let view = view?;
         // A failed flush can leave a buffered batch in the handle; in durable mode nothing past `durable` is visible.
         if self.settings.ack == Ack::Durable && view.sequence > ns.state.lock().unwrap().durable {
-            ns.discard(self, &source, &unavailable("buffered state"))
+            ns.discard(self, &leader, &source, &unavailable("buffered state"))
                 .await;
             return Err(unavailable("the namespace has unpersisted writes; retry"));
         }
@@ -106,11 +106,14 @@ impl Writer {
                 .map_err(|status| unavailable(status.message()));
         }
         let source = ns.source(self, &leader).await?;
+        let events = source.events_from(from, 256).await;
+        // Any other error may be about the events asked for, not the handle.
+        if let Err(error @ StorageError::Fenced(_)) = &events {
+            ns.discard(self, &leader, &source, error).await;
+        }
         // The store can also hold batches whose flush has not succeeded, and a crash may yet erase those, so nothing
         // past the durable head goes out.
-        Ok(source
-            .events_from(from, 256)
-            .await?
+        Ok(events?
             .into_iter()
             .map(|entry| entry.event)
             .take_while(|event| event.sequence <= durable)
@@ -160,7 +163,7 @@ impl Writer {
         {
             Ok(removed) => removed,
             Err(error) => {
-                ns.discard(self, &source, &error).await;
+                ns.discard(self, &leader, &source, &error).await;
                 return Err(error);
             }
         };

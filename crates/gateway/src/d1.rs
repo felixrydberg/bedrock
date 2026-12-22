@@ -38,6 +38,7 @@ use bedrock_lib::admin::Admin;
 use bedrock_lib::cdn::{self, WriteApi};
 use bedrock_lib::d1::{self, Database};
 use bedrock_lib::datasets::capabilities::COMPUTE;
+use bedrock_lib::deploy::decode_path;
 use bedrock_lib::http::{Peer, bearer_token};
 use bedrock_lib::ratelimit::RETRY_AFTER_MS;
 use bedrock_lib::volume as pb;
@@ -48,7 +49,7 @@ use serde_json::{Value, json};
 use tonic::{Code, Status};
 
 use crate::Gateway;
-use crate::deployments::{decode_path, host_of, http_response};
+use crate::deployments::{host_of, http_response};
 
 /// The API-key permission to list and read databases.
 pub const READ: &str = "d1:read";

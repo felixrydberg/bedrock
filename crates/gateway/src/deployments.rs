@@ -29,10 +29,10 @@ use axum::response::{IntoResponse, Response};
 use bedrock_lib::cdn::{self, Hash, PathRow};
 use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::COMPUTE;
-use bedrock_lib::deploy::{self, ASSETS, Deployment, Missing};
+use bedrock_lib::deploy::{self, ASSETS, Deployment, Missing, asset_path, decode_path};
 use bedrock_lib::transport::{Class, Peers};
 use bedrock_lib::volume as pb;
-use futures_util::{StreamExt, stream};
+use futures_util::future::BoxFuture;
 use lru::LruCache;
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
@@ -203,16 +203,12 @@ impl Deployments {
         {
             return self.asset(&row, if_none_match.as_deref(), head).await;
         }
-        match Missing::try_from(record.missing) {
-            Ok(Missing::Fallback) => {
-                if let Some(row) = self.row(&id, &record.fallback, record.cdn_revision).await? {
-                    return self.asset(&row, if_none_match.as_deref(), head).await;
-                }
+        if let Some(fallback) = record.fallback_path() {
+            if let Some(row) = self.row(&id, fallback, record.cdn_revision).await? {
+                return self.asset(&row, if_none_match.as_deref(), head).await;
             }
-            Ok(Missing::Worker) if has_worker => {
-                return self.invoke(&worker, &id, revision, request).await;
-            }
-            _ => {}
+        } else if record.missing == Missing::Worker as i32 && has_worker {
+            return self.invoke(&worker, &id, revision, request).await;
         }
         Ok(not_found())
     }
@@ -331,25 +327,14 @@ impl Deployments {
                 Body::from(body)
             }));
         }
-        let Some(first) = piece(&self.client, &sha256, 0, size).await? else {
-            return Ok(None);
-        };
-        let client = self.client.clone();
-        let rest = stream::try_unfold(first.len() as u64, move |at| {
-            let client = client.clone();
-            async move {
-                if at == size {
-                    return Ok(None);
-                }
-                let piece = piece(&client, &sha256, at, size)
-                    .await?
-                    .ok_or_else(|| Status::not_found(format!("artifact {sha256} is gone")))?;
-                let next = at + piece.len() as u64;
-                Ok::<_, Status>(Some((piece, next)))
-            }
-        });
-        let first = stream::once(async move { Ok(first) });
-        Ok(Some(Body::from_stream(first.chain(rest))))
+        // Boxed as `dyn`, so the handler's `Send` check does not recurse into it (it overflows under madsim).
+        let stream: BoxFuture<'_, _> = Box::pin(cdn::get_artifact_stream(
+            self.client.clone(),
+            sha256,
+            size,
+            cdn::BUDGET,
+        ));
+        Ok(stream.await?.map(Body::from_stream))
     }
 
     /// Runs deployment `id` of `worker` on a compute host of this cell.
@@ -513,23 +498,6 @@ fn not_found() -> Answer {
     ("not_found", plain(StatusCode::NOT_FOUND, "not found"))
 }
 
-/// Up to [`cdn::BUDGET`] bytes from `at` of an artifact of `size` bytes; a short answer is an error.
-async fn piece(
-    client: &Client,
-    sha256: &Hash,
-    at: u64,
-    size: u64,
-) -> Result<Option<Bytes>, Status> {
-    let end = (at + cdn::BUDGET).min(size);
-    let piece = cdn::get_artifact_range(client, sha256, at..end).await?;
-    if piece.as_ref().is_some_and(|p| p.len() as u64 != end - at) {
-        return Err(Status::data_loss(format!(
-            "artifact {sha256} is shorter than its path row's {size} bytes"
-        )));
-    }
-    Ok(piece)
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -558,24 +526,6 @@ pub fn route_matches(pattern: &str, path: &str) -> bool {
     match pattern.strip_suffix('*') {
         Some(prefix) => path.starts_with(prefix),
         None => pattern == path,
-    }
-}
-
-/// A request path percent-decoded once; an escape that is not one stays as written. `None` when it is not UTF-8.
-pub fn decode_path(path: &str) -> Option<String> {
-    percent_encoding::percent_decode_str(path)
-        .decode_utf8()
-        .ok()
-        .map(Into::into)
-}
-
-/// The path row a decoded request path is served from: without its leading `/`, and a directory's `index.html`.
-pub fn asset_path(path: &str) -> String {
-    let path = path.strip_prefix('/').unwrap_or(path);
-    if path.is_empty() || path.ends_with('/') {
-        format!("{path}index.html")
-    } else {
-        path.to_owned()
     }
 }
 

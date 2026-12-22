@@ -228,15 +228,22 @@ pub struct Positions {
     pub tail: usize,
 }
 
-pub(super) fn unavailable(detail: &str) -> StorageError {
-    StorageError::Unavailable(ErrorContext {
+pub(super) fn writer_context(detail: &str) -> ErrorContext {
+    ErrorContext {
         engine: "writer",
         instance: "api".into(),
         file: None,
         partition: None,
         detail: detail.into(),
-    })
+    }
 }
+
+pub(super) fn unavailable(detail: &str) -> StorageError {
+    StorageError::Unavailable(writer_context(detail))
+}
+
+/// Why a fenced leadership opens no database.
+pub(super) const STALE: &str = "another writer took the store from this leader";
 
 pub(super) fn fenced(dataset: &str, namespace: &str, detail: String) -> StorageError {
     StorageError::Fenced(ErrorContext {

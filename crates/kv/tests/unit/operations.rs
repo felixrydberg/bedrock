@@ -123,3 +123,30 @@ fn expiration_helper_matches_stored_expired() {
     assert!(expired(now_s.saturating_sub(10)));
     assert!(!expired(now_s.saturating_add(60)));
 }
+
+#[tokio::test(start_paused = true)]
+async fn hot_namespaces_are_ordered_by_the_summed_rate_of_their_listed_keys() {
+    let spread = Spread::default();
+    for (namespace, key, reads) in [
+        ("one-hot-key", "a", 60),
+        ("tie-b", "a", 10),
+        ("tie-a", "a", 10),
+        ("two-warm-keys", "a", 40),
+        ("two-warm-keys", "b", 40),
+    ] {
+        for _ in 0..reads {
+            spread.found(namespace, key.as_bytes());
+        }
+    }
+    let listed: Value = serde_json::from_str(&hot_keys(&spread)).unwrap();
+    assert_eq!(listed["keys"][0]["namespace"], "one-hot-key", "{listed}");
+    assert_eq!(
+        listed["namespaces"],
+        json!([
+            { "namespace": "two-warm-keys", "reads_per_second": 80, "keys": 2 },
+            { "namespace": "one-hot-key", "reads_per_second": 60, "keys": 1 },
+            { "namespace": "tie-a", "reads_per_second": 10, "keys": 1 },
+            { "namespace": "tie-b", "reads_per_second": 10, "keys": 1 },
+        ])
+    );
+}
