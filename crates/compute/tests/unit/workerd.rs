@@ -783,6 +783,11 @@ export default {
       }
       return Response.json({ whole, pieces: await drain(await get(env, "broken")) });
     }
+    // The body in a new response, without the asset's headers.
+    if (name === "rewrapped-broken") return new Response((await get(env, "broken")).body);
+    if (name === "piped-broken") {
+      return new Response((await get(env, "broken")).body.pipeThrough(new TransformStream()));
+    }
     if (name === "huge-headers") {
       const huge = await get(env, "huge");
       await huge.body.cancel();
@@ -955,8 +960,10 @@ async fn assets_stream_through_workerd() {
     let broken = json("broken").await;
     assert_eq!(broken["whole"], "failed");
     assert_eq!(broken["pieces"]["failed"], true, "{broken}");
-    // Passed through as the response, a failed read fails the call.
-    assert!(get("through-broken").await.is_err());
+    // Passed through or wrapped anew as the response, a failed read fails the call.
+    for path in ["through-broken", "rewrapped-broken", "piped-broken"] {
+        assert!(get(path).await.is_err(), "{path}");
+    }
     freed().await;
 
     let error = get("through-huge").await.unwrap_err().to_string();
