@@ -93,21 +93,7 @@ impl Leader {
                     writer.schedule_cleanup(ns.clone());
                     self.maybe_truncate(&writer);
                 }
-                Err(StorageError::Fenced(_)) if ns.state.lock().unwrap().fenced => {
-                    tracing::error!(
-                        dataset = ns.dataset,
-                        namespace = ns.name,
-                        "write leader fenced"
-                    );
-                    let waiting = std::mem::take(&mut ns.state.lock().unwrap().waiting);
-                    for (_, reply, _) in waiting {
-                        let _ = reply.send(Err(CommitError::Fenced));
-                    }
-                    // Another leader holds the store: this leadership is stale.
-                    self.fenced.store(true, Ordering::SeqCst);
-                    self.ready.store(false, Ordering::SeqCst);
-                    return;
-                }
+                Err(StorageError::Fenced(_)) if ns.state.lock().unwrap().fenced => return,
                 Err(error) => {
                     tracing::warn!(%error, dataset = ns.dataset, namespace = ns.name, "persisting the retained tail");
                     // The entries are committed and persistence keeps trying; a caller retries with its key.
@@ -160,7 +146,7 @@ impl Leader {
         let Persisted { sequence, .. } = match persisted {
             Ok(persisted) => persisted,
             Err(error) => {
-                ns.discard(writer, &source, &error).await;
+                ns.discard(writer, self, &source, &error).await;
                 return Err(error);
             }
         };
@@ -262,7 +248,13 @@ impl Leader {
                 continue;
             }
             let source = ns.source(writer, self).await?;
-            let id = source.checkpoint().await?;
+            let id = match source.checkpoint().await {
+                Ok(id) => id,
+                Err(error) => {
+                    ns.discard(writer, self, &source, &error).await;
+                    return Err(error);
+                }
+            };
             let position = checkpoint_position(
                 writer.persistence.factory.as_ref(),
                 &ns.dataset,

@@ -1044,22 +1044,22 @@ async fn a_fence_from_its_own_reopen_does_not_stop_a_single_voter() {
     let leader = writer.current().unwrap();
     let ns = leader.namespaces.lock().unwrap()[&("kv".to_owned(), "a".to_owned())].clone();
     let old = ns.source(&writer, &leader).await.unwrap();
-    ns.discard(&writer, &old, &failed()).await;
+    ns.discard(&writer, &leader, &old, &failed()).await;
     let new = ns.source(&writer, &leader).await.unwrap();
     let late = fenced("kv", "a", "newer writer or crash".into());
-    ns.discard(&writer, &old, &late).await;
+    ns.discard(&writer, &leader, &old, &late).await;
     assert!(!ns.state.lock().unwrap().fenced);
     assert!(writer.serving());
 
     // The reopened handle may be gone too by the time that fence arrives (#85 / B-59, VOPR seed 161).
-    ns.discard(&writer, &new, &failed()).await;
-    ns.discard(&writer, &old, &late).await;
+    ns.discard(&writer, &leader, &new, &failed()).await;
+    ns.discard(&writer, &leader, &old, &late).await;
     assert!(!ns.state.lock().unwrap().fenced);
     assert!(writer.serving());
     let new = ns.source(&writer, &leader).await.unwrap();
     assert_eq!(writer.commit(set("a", "x", "2", None)).await, Ok(2));
 
-    ns.discard(&writer, &new, &late).await;
+    ns.discard(&writer, &leader, &new, &late).await;
     assert!(ns.state.lock().unwrap().fenced);
     assert!(!writer.serving());
 }
@@ -1073,9 +1073,9 @@ async fn a_takeover_seen_on_a_dropped_handle_stops_a_single_voter() {
     let leader = writer.current().unwrap();
     let ns = leader.namespaces.lock().unwrap()[&("kv".to_owned(), "a".to_owned())].clone();
     let old = ns.source(&writer, &leader).await.unwrap();
-    ns.discard(&writer, &old, &failed()).await;
+    ns.discard(&writer, &leader, &old, &failed()).await;
     let late = fenced("kv", "a", "newer writer or crash".into());
-    ns.discard(&writer, &old, &late).await;
+    ns.discard(&writer, &leader, &old, &late).await;
     assert!(ns.source(&writer, &leader).await.is_err());
 }
 
@@ -1091,7 +1091,7 @@ async fn an_old_writer_that_reopens_finds_what_its_replacement_acknowledged() {
     // The commit's cleanup would reopen the store in the background and displace `new` before it commits.
     cleaned(&ns).await;
     let handle = ns.source(&old, &leader).await.unwrap();
-    ns.discard(&old, &handle, &failed()).await;
+    ns.discard(&old, &leader, &handle, &failed()).await;
 
     let new = open(factory.clone()).await;
     assert_eq!(new.commit(set("a", "x", "new", None)).await, Ok(2));

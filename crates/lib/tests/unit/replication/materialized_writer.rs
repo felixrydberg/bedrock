@@ -1157,3 +1157,50 @@ async fn real_engine_truncation_takes_verified_checkpoints() {
     }
     writer.close().await.unwrap();
 }
+
+/// A single voter's start waits until it serves, which a leadership fenced while it replays its log never does (#205).
+#[tokio::test]
+async fn a_writer_fenced_while_it_starts_returns_unready() {
+    let fault = Arc::new(std::sync::Mutex::new(None));
+    let store = {
+        let fault = fault.clone();
+        Arc::new(SimFactory::new(Arc::new(move |access| {
+            (access == StoreAccess::Write)
+                .then(|| *fault.lock().unwrap())
+                .flatten()
+        })))
+    };
+    let log: Arc<dyn crate::storage::StorageEngine> =
+        Arc::new(crate::storage::memory::MemoryEngine::new("raft"));
+    let start = || {
+        Writer::start(
+            early,
+            config(
+                store.clone(),
+                Retention::default(),
+                PersistenceMetrics::default(),
+            ),
+            Group {
+                id: 1,
+                voters: vec!["local".into()],
+                writes: Vec::new(),
+                domain: String::new(),
+                engine: log.clone(),
+                peers: None,
+                bootstrap: false,
+                settings: Settings::default(),
+            },
+        )
+    };
+    let writer = start().await.unwrap();
+    *fault.lock().unwrap() = Some(StoreFault::Unavailable);
+    assert!(writer.commit(write(Some("logged"), None)).await.is_err());
+    super::tests::crash(writer);
+    *fault.lock().unwrap() = Some(StoreFault::Fenced { landed: false });
+    let writer = tokio::time::timeout(Duration::from_secs(10), start())
+        .await
+        .expect("a fenced start waited to serve")
+        .unwrap();
+    writer.fenced_is(true).await;
+    assert!(!writer.serving());
+}

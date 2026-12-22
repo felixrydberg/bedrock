@@ -20,7 +20,7 @@ pub(super) struct Leader {
     pub(super) log: Arc<MemoryLog>,
     /// It applied an entry of its own term, so everything committed before is applied too.
     pub(super) ready: AtomicBool,
-    /// Another writer holds one of its databases: this leadership is stale.
+    /// Another writer holds one of its databases: this leadership is stale for its term. Set by [`Self::fence`].
     pub(super) fenced: AtomicBool,
     pub(super) stopped: Watched<bool>,
     pub(super) applied: AtomicU64,
@@ -55,6 +55,28 @@ impl Leader {
             loading: tokio::sync::Mutex::new(()),
             records: Mutex::default(),
         }
+    }
+
+    pub(super) fn serves(&self) -> bool {
+        self.ready.load(Ordering::SeqCst) && !self.fenced.load(Ordering::SeqCst)
+    }
+
+    /// Another writer took the namespace's store: the leadership is stale, so all of it stops serving (#205). Only for a
+    /// fence known to be another writer's, not one from this leader's own reopen ([`Namespace::discard`]).
+    pub(super) fn fence(&self, writer: &Writer, ns: &Namespace, state: &mut State) {
+        if std::mem::replace(&mut state.fenced, true) {
+            return;
+        }
+        tracing::error!(
+            dataset = ns.dataset,
+            namespace = ns.name,
+            "write leader fenced"
+        );
+        for (_, reply, _) in std::mem::take(&mut state.waiting) {
+            let _ = reply.send(Err(CommitError::Fenced));
+        }
+        self.fenced.store(true, Ordering::SeqCst);
+        writer.started.update(|v| *v += 1);
     }
 
     pub(super) async fn stop(&self) -> Option<StorageError> {
@@ -212,8 +234,7 @@ impl Leader {
                 let _ = reply.send(result);
             }
         };
-        // A fenced leadership stays stale for its term.
-        if entry.term == self.term && !self.fenced.load(Ordering::SeqCst) {
+        if entry.term == self.term {
             self.ready.store(true, Ordering::SeqCst);
         }
         // Membership changes belong to the Raft layer.

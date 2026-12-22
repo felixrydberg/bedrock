@@ -196,3 +196,75 @@ async fn bad_scopes_and_a_writer_not_serving_spend_no_tokens() {
         "no token was spent"
     );
 }
+
+async fn ready(address: std::net::SocketAddr) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(b"GET /ready HTTP/1.1\r\nhost: api\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    answer.starts_with("HTTP/1.1 200")
+}
+
+/// #205: `/ready` turns 503 once another writer takes the store, but not when the writer only reopens a lost handle.
+#[tokio::test]
+async fn ready_follows_a_takeover_but_not_the_writers_own_reopen() {
+    use bedrock_lib::storage::sim::{SimFactory, StoreAccess, StoreFault};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let failing = Arc::new(AtomicBool::new(false));
+    let factory = {
+        let failing = failing.clone();
+        Arc::new(SimFactory::new(Arc::new(move |access| {
+            (access == StoreAccess::Flush && failing.swap(false, Ordering::SeqCst))
+                .then_some(StoreFault::Unavailable)
+        })))
+    };
+    let open = || {
+        Writer::open(
+            || 0,
+            Persistence {
+                factory: factory.clone(),
+                retention: Default::default(),
+                metrics: Default::default(),
+            },
+        )
+    };
+    let put = |retry: &str| Write {
+        dataset: "cdn".into(),
+        namespace: "deployments".into(),
+        key: b"key".to_vec(),
+        operation: Operation::Set(b"value".to_vec()),
+        idempotency_key: Some(retry.into()),
+        expected: None,
+    };
+    let old = open().await.unwrap();
+    let admin = Admin::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(admin.clone().serve(listener));
+    tokio::spawn({
+        let (admin, old) = (admin.clone(), old.clone());
+        async move { follow_fence(&admin, &old).await }
+    });
+    assert_eq!(old.commit(put("first")).await, Ok(1));
+    assert!(ready(address).await);
+
+    failing.store(true, Ordering::SeqCst);
+    assert!(old.commit(put("second")).await.is_err());
+    assert_eq!(old.commit(put("second")).await, Ok(2));
+    assert!(ready(address).await, "its own reopen is no takeover");
+
+    let new = open().await.unwrap();
+    assert_eq!(old.commit(put("late")).await, Err(CommitError::Fenced));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while ready(address).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("/ready stayed 200 after a takeover");
+    assert!(new.serving() && !new.fenced());
+}
