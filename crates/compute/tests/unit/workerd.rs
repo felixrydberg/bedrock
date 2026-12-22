@@ -31,6 +31,11 @@ export default {
       let refused = 0;
       try { await env.KV.put("x", { not: "a value" }); } catch { refused++; }
       try { await env.KV.get("t", "xml"); } catch { refused++; }
+      // JSON would write these as null, which is no expiry and the default limit.
+      for (const options of [{ expirationTtl: NaN }, { expiration: Infinity }]) {
+        try { await env.KV.put("x", "forever", options); } catch { refused++; }
+      }
+      try { await env.KV.list({ limit: NaN }); } catch (e) { if (e instanceof TypeError) refused++; }
       const out = [await env.KV.get("t"), await env.KV.getWithMetadata("t"), await env.KV.get("j", { type: "json" }),
         bytes, await new Response(await env.KV.get("j", "stream")).text(), [...many], refused,
         await env.KV.list({ limit: 2 })];
@@ -157,6 +162,22 @@ export class Stale {
   }
 }
 
+// A KV binding inside an object, kept from its constructor: a failed write is an exception, not a storage failure.
+export class Bound {
+  constructor(state, env) { this.state = state; this.kv = env.KV; this.calls = 0; }
+  async fetch() {
+    this.calls++;
+    const seen = await this.kv.get("object");
+    await this.state.storage.put("bound", this.calls);
+    let error = null;
+    try { await this.kv.put("refused", "1"); } catch (e) { error = e.message; }
+    // Neither is awaited: the output gate waits for both, and the failure fails nothing.
+    this.kv.put("object", String(this.calls));
+    this.kv.put("refused", "2");
+    return Response.json([this.calls, seen, error]);
+  }
+}
+
 // Three levels: the second, not awaited, starts the third after the first has ended.
 export class Deep {
   constructor(state) {
@@ -242,6 +263,9 @@ impl HostChannel for Memory {
                 assert_eq!(binding, "KV");
                 let mut kv = self.kv.lock().unwrap();
                 let answer = match call {
+                    KvOp::Put { key, .. } if key == "refused" => {
+                        return Err(Error::Handler("KV write failed".into()));
+                    }
                     KvOp::Get { key } => kv_value(kv.get(&key).cloned()).unwrap(),
                     KvOp::Put { key, metadata, .. } => {
                         let stored = bedrock_lib::kv::Stored {
@@ -424,7 +448,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
             [0, 10, 255],
             "{\"n\":2}",
             [["t", "héllo"], ["none", null]],
-            2,
+            5,
             {"keys": ["b", "j"], "list_complete": false, "cursor": "c"},
             null,
             {"value": null, "metadata": null}
@@ -608,6 +632,32 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         alarm,
         "a refused alarm changed it"
     );
+    // Each event's KV calls are its own, and the object keeps its memory and its storage write past a failed KV write.
+    for (calls, seen) in [(1, None), (2, Some("1"))] {
+        let reply = loaded
+            .call(
+                &object_of("Bound"),
+                request("GET", "https://do/", ""),
+                channel.clone(),
+            )
+            .await
+            .unwrap();
+        let answer: Json = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!((&answer[0], &answer[1]), (&json!(calls), &json!(seen)));
+        let error = answer[2].as_str().expect("the failed write did not throw");
+        assert!(error.contains("KV write failed"), "{error}");
+        assert_eq!(
+            host.kv.lock().unwrap()["object"].value,
+            calls.to_string().into_bytes(),
+            "the answer left before its KV write"
+        );
+        let stored = host.db.lock().unwrap().as_ref().unwrap().query_row(
+            "SELECT value FROM _cf_KV WHERE key = 'bound'",
+            [],
+            |row| row.get::<_, String>(0),
+        );
+        assert_eq!(stored.unwrap(), calls.to_string());
+    }
     for (path, expected) in [("/start", "started"), ("/wait", "")] {
         let reply = loaded
             .call(

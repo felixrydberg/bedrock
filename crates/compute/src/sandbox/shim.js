@@ -271,6 +271,13 @@ function d1Value(value) {
   throw new Error(`D1_TYPE_ERROR: Type '${typeof value}' not supported for value '${value}'`);
 }
 
+// A KV option for the op's JSON, which writes NaN and Infinity as null: an absent expiry would keep the value forever.
+function kvInteger(name, value) {
+  if (value == null) return null;
+  if (!Number.isInteger(value)) throw new TypeError(`KV ${name} must be an integer, not ${value}`);
+  return value;
+}
+
 // A KV binding (#191 / S-24): each key is one op. A get reads the cell's value cache, so it may be 60 s behind a write.
 function kvNamespace(binding, call) {
   const op = async (owner, operation, payload) => {
@@ -321,8 +328,8 @@ function kvNamespace(binding, call) {
           kv: "put",
           key: String(key),
           metadata: options.metadata == null ? null : JSON.stringify(options.metadata),
-          expiration: options.expiration ?? null,
-          expiration_ttl: options.expirationTtl ?? null,
+          expiration: kvInteger("expiration", options.expiration),
+          expiration_ttl: kvInteger("expirationTtl", options.expirationTtl),
         };
         await op(owner, operation, stream ? await new Response(value).arrayBuffer() : value);
       })();
@@ -337,7 +344,7 @@ function kvNamespace(binding, call) {
         kv: "list",
         prefix: options.prefix ?? "",
         cursor: options.cursor ?? null,
-        limit: options.limit ?? null,
+        limit: kvInteger("limit", options.limit),
       });
       return page.list_complete ? { keys: page.keys, list_complete: true } : page;
     },

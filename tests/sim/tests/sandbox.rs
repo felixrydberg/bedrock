@@ -5,6 +5,8 @@
 //! - Concurrent events on one object never interleave inside a storage transaction.
 //! - A stateless Worker request runs the same bundle through the same adapter and wakes no actor.
 //! - An alarm handler that sets its own time again is not cleared after it.
+//! - A Durable Object's failed KV binding write is an exception: caught, the event answers; uncaught, only that event
+//!   fails. Either way its storage writes stay (#191 / S-24).
 //! - A seed replays its trace.
 #![cfg(madsim)]
 
@@ -16,6 +18,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bedrock_compute::actors::host::{ActorHost, Placement};
 use bedrock_compute::actors::volume::{Host, Slot};
+use bedrock_compute::bindings::KvOp;
 use bedrock_compute::runtime::{Error, ExecutionSpec, Executor, RustExecutor};
 use bedrock_compute::sandbox::test::TestSandbox;
 use bedrock_compute::sandbox::{
@@ -24,7 +27,7 @@ use bedrock_compute::sandbox::{
 use bedrock_lib::actors::{ActorNamespace, Kind};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::cdn::Hash;
-use bedrock_lib::deploy::Deployment;
+use bedrock_lib::deploy::{Binding, Deployment, Settings};
 use bedrock_lib::placement::{Owner, State};
 use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::sim::{Fingerprint, SimEngine};
@@ -115,6 +118,16 @@ impl Services for Platform {
         assert_eq!(worker, "w");
         Ok(Deployment {
             bundle: Hash::of(BUNDLE).0.to_vec(),
+            settings: Settings {
+                bindings: vec![Binding {
+                    name: "KV".into(),
+                    kv: "kv-ns".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            owner: "tenant".into(),
             ..Default::default()
         })
     }
@@ -122,7 +135,11 @@ impl Services for Platform {
         Ok(Bytes::from_static(BUNDLE))
     }
     async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
-        unreachable!("the counter has no bindings")
+        unreachable!("the counter has no actor bindings")
+    }
+    async fn kv(&self, owner: &str, namespace: &str, _: KvOp, _: &[u8]) -> Result<Vec<u8>, Error> {
+        assert_eq!((owner, namespace), ("tenant", "kv-ns"));
+        Err(Error::Handler("KV is down".into()))
     }
 }
 
@@ -201,6 +218,22 @@ fn sandbox() -> TestSandbox {
                 )
                 .await?;
                 let count = results[2]["rows"][0][0].as_u64().unwrap();
+                if url.contains("/kv") {
+                    let put = HostOp::Kv {
+                        binding: "KV".into(),
+                        call: KvOp::Put {
+                            key: "k".into(),
+                            metadata: None,
+                            expiration: None,
+                            expiration_ttl: None,
+                        },
+                    };
+                    let failed = host.handle(put, Bytes::from_static(b"v")).await;
+                    assert!(failed.is_err());
+                    if url.ends_with("/kv-uncaught") {
+                        failed?;
+                    }
+                }
                 Ok(pb::HttpResponse {
                     status: 200,
                     body: count.to_string().into_bytes(),
@@ -319,6 +352,15 @@ async fn scenario() -> u64 {
             let mut both = [x.unwrap(), y.unwrap()];
             both.sort();
             assert_eq!(both, [woken + 1, woken + 2]);
+            assert_eq!(
+                request(&host, "https://object/kv-caught").await.unwrap(),
+                woken + 3
+            );
+            match request(&host, "https://object/kv-uncaught").await {
+                Err(Error::Handler(detail)) => assert_eq!(detail, "KV is down"),
+                other => panic!("an uncaught KV failure answered {other:?}"),
+            }
+            assert_eq!(count(&host).await.unwrap(), woken + 5);
             // A Worker request: same bundle, same adapter, no actor.
             let mut worker = executor
                 .start(ExecutionSpec::Worker {
