@@ -4,8 +4,8 @@
 //!
 //! A cached artifact that fails verification is quarantined alone: evicted, refetched from S3 and reported to the
 //! storage-health manager (B-14) without escalating. Only [`bedrock_lib::health::CONSECUTIVE_FAILURES`] failures with
-//! no verified read between them quarantine the whole cache; reads then bypass it to S3. Nothing rebuilds a quarantined
-//! cache yet, so it stays bypassed until restart.
+//! no verified read between them quarantine the whole cache; reads and fills then bypass it to S3 until a rebuild
+//! ([`Artifacts::rebuild`], #222) has emptied it. Prewarming and reads fill it again.
 //!
 //! An artifact over [`BUDGET`] is never held whole (#96 / B-49): it is read, cached and served in [`CHUNK`]s, each
 //! checked against its [`Manifest`], and its whole SHA-256 is checked as a fill streams into the cache.
@@ -19,9 +19,12 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bedrock_lib::health::storage::{State, StorageHealth};
+use bedrock_lib::reconciliation::rebuild::{INTERVAL, Rebuild, Restore};
+use bedrock_lib::reconciliation::{Config, Metrics, Reconciler};
 use bedrock_lib::storage::{ErrorContext, StorageError, StorageResult};
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -139,6 +142,8 @@ mod memory;
 /// The health manager's source for the artifact cache.
 pub const DATASET: &str = bedrock_lib::datasets::capabilities::CDN;
 pub const LAYER: &str = "artifacts";
+/// A quarantined cache is rebuilt at once, then at most this often, so a failing disk causes no rebuild loop.
+const REBUILD_EVERY: Duration = Duration::from_secs(60);
 
 /// Artifacts in their [`Origin`] by SHA-256, read through a local cache.
 pub struct Artifacts {
@@ -147,6 +152,8 @@ pub struct Artifacts {
     health: Arc<StorageHealth>,
     /// Manifests read from the origin, which never change.
     manifests: Mutex<Manifests>,
+    /// Shared by each fill while it writes to the cache; a rebuild takes it alone to empty the cache.
+    filling: tokio::sync::RwLock<()>,
 }
 
 /// The memo of manifests, and how many chunks they list.
@@ -168,7 +175,26 @@ impl Artifacts {
             cache,
             health,
             manifests: Mutex::default(),
+            filling: Default::default(),
         }
+    }
+
+    /// Rebuilds the cache in the background whenever it is quarantined (#222). It runs apart from the engine's rebuilds,
+    /// so neither waits for the other. `seed` seeds retry jitter (B-23a).
+    pub fn rebuild(self: Arc<Self>, metrics: &Metrics, seed: u64) -> tokio::task::JoinHandle<()> {
+        let health = self.health.clone();
+        let source: Arc<dyn Restore> = self;
+        let rebuild = Rebuild::new(health, [((DATASET.to_owned(), LAYER), source)].into());
+        let config = Config {
+            burst: 1,
+            refill: REBUILD_EVERY,
+            repair_timeout: Duration::from_secs(600),
+            base_backoff: Duration::from_secs(1),
+            max_backoff: REBUILD_EVERY,
+            seed,
+        };
+        let reconciler = Reconciler::new("rebuild_artifacts", Arc::new(rebuild), config, metrics);
+        tokio::spawn(reconciler.run(INTERVAL))
     }
 
     /// Stores `body` in the origin under its SHA-256, which it returns. Uploading an artifact that exists succeeds.
@@ -355,9 +381,9 @@ impl Artifacts {
     /// [`Artifacts::fill`], whose caller has the bytes anyway, a fill that stored nothing is an error. A failure of the
     /// cache is also reported.
     pub(crate) async fn fill_stream(&self, hash: &Hash, body: Body) -> StorageResult<()> {
-        if !self.healthy() {
+        let Some(_filling) = self.filling() else {
             return Err(quarantined());
-        }
+        };
         let source_failed = Arc::new(AtomicBool::new(false));
         let checked = Checked {
             body,
@@ -383,11 +409,18 @@ impl Artifacts {
     /// drop artifacts anyway.
     pub(crate) async fn fill(&self, hash: &Hash, bytes: Bytes) {
         // Rechecked: other fetches may have quarantined the cache meanwhile.
-        if self.healthy()
+        if let Some(_filling) = self.filling()
             && let Err(error) = self.cache.put(hash, body(bytes)).await
         {
             self.health.report_contained(DATASET, LAYER, &error);
         }
+    }
+
+    /// Lets a fill write to the cache while held; `None` when it is out of service. Checked in this order, a rebuild
+    /// waits for the fill or the fill sees the rebuild.
+    fn filling(&self) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+        let filling = self.filling.try_read().ok()?;
+        self.healthy().then_some(filling)
     }
 
     /// Whether the cache is in service; a quarantined one is bypassed.
@@ -481,6 +514,22 @@ impl Artifacts {
         if let Err(error) = self.cache.delete(hash).await {
             tracing::warn!(%hash, %error, "could not evict a damaged cached artifact");
         }
+    }
+}
+
+#[async_trait]
+impl Restore for Artifacts {
+    /// Empties the cache, which has no ranges. An empty cache holds nothing to validate, and each artifact is verified as
+    /// it is filled and read again.
+    async fn restore(&self, _: &[(u64, u64)]) -> StorageResult<()> {
+        // Fills under way write what the emptying must remove.
+        let _emptying = self.filling.write().await;
+        for (hash, _) in self.cache.inventory()? {
+            self.cache.delete(&hash).await?;
+            // The adapters delete without waiting, and a full cache is many files.
+            tokio::task::yield_now().await;
+        }
+        Ok(())
     }
 }
 

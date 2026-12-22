@@ -7,10 +7,14 @@
 //! #91 / B-43 acceptance, with S3 emptied so every copy must come from a peer: a killed holder is replaced and two
 //! verified holders return; a node joining takes ranges and a node drained hands its ranges off; and at every check
 //! through all three, each artifact has a verified copy at one of its range's ready or leaving owners.
+//!
+//! #222 acceptance ([`a_quarantined_cache`]): a holder whose artifact cache fails is healthy and holds its artifacts again
+//! without a restart, with its engine untouched.
 #![cfg(madsim)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bedrock_cdn::artifact_storage::{Artifacts, Hash, Memory, Origin};
@@ -25,10 +29,12 @@ use bedrock_lib::placement::{self, Directory, State};
 use bedrock_lib::reconciliation::drain::{self, Drain, Scope};
 use bedrock_lib::relays::client::Session;
 use bedrock_lib::replication::pb;
-use bedrock_lib::sim::{Hooks, install};
-use bedrock_lib::storage::StorageEngine;
+use bedrock_lib::sim::{Hooks, install, install_artifacts};
 use bedrock_lib::storage::namespace::NamespaceFactory;
-use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
+use bedrock_lib::storage::sim::{
+    ArtifactAccess, ArtifactFault, Disks, Fingerprint, MemoryFactory, SimArtifacts,
+};
+use bedrock_lib::storage::{KeyRange, StorageEngine};
 use bedrock_lib::transport::Peers;
 use bedrock_sim::harness;
 use hyper::body::Bytes;
@@ -88,20 +94,21 @@ fn artifact(i: usize) -> Bytes {
     format!("artifact {i}").repeat(1000).into()
 }
 
-async fn scenario() -> Vec<String> {
+/// Starts the cell's API and relays, and returns the nodes' disks.
+fn start_cell() -> Arc<Disks> {
     let disks = Arc::new(Disks::new(
         Arc::new(|_| None),
         None,
         false,
         Fingerprint::new(),
     ));
+    let opened = disks.clone();
     let namespaces = Arc::new(MemoryFactory::default());
     install(Hooks {
-        engine: Box::new(move |dir, name| disks.open(dir, name) as Arc<dyn StorageEngine>),
+        engine: Box::new(move |dir, name| opened.open(dir, name) as Arc<dyn StorageEngine>),
         namespaces: Box::new(move || namespaces.clone() as Arc<dyn NamespaceFactory>),
         rpc: Box::new(|_| Box::pin(async { Ok(None) })),
     });
-    let handle = Handle::current();
     harness::spawn("api", API, || {
         bedrock_api::run(harness::api(API, TOKEN, S3))
     });
@@ -110,6 +117,12 @@ async fn scenario() -> Vec<String> {
             bedrock_relay::run(harness::cell_relay(ip, CELL, &[API], &RELAYS, TOKEN, GRACE))
         });
     }
+    disks
+}
+
+async fn scenario() -> Vec<String> {
+    start_cell();
+    let handle = Handle::current();
     let mut nodes = BTreeMap::new();
     for (i, ip) in HOLDERS.iter().enumerate() {
         nodes.insert(format!("cdn-{}", i + 1), start_holder(i + 1, ip).id());
@@ -252,6 +265,136 @@ async fn check(handle: Handle, nodes: BTreeMap<String, NodeId>) -> Vec<String> {
         started.elapsed().as_millis()
     ));
     trace
+}
+
+/// #222: every read of `cdn-1`'s artifact cache returns damaged bytes until the disk is replaced, so the cache is
+/// quarantined. Its node then empties it, is healthy and holds every artifact again, all without a restart, and no read
+/// returned damaged bytes. Its path rows, ref keys and relay cursors are as before, and its engine was not rebuilt.
+async fn a_quarantined_cache() {
+    let disks = start_cell();
+    let failing = Arc::new(AtomicBool::new(false));
+    let s3 = Arc::new(SimArtifacts::new(Arc::new(|_| None)));
+    let dir = harness::node("cdn-1", HOLDERS[0], CELL).data_dir;
+    install_artifacts({
+        let (s3, failing, dir) = (s3.clone(), failing.clone(), dir.clone());
+        Box::new(move |opened| match opened {
+            None => s3.clone(),
+            Some(opened) => {
+                let failing = (opened == dir).then(|| failing.clone());
+                Arc::new(SimArtifacts::new(Arc::new(move |access| {
+                    let failing = failing.as_ref()?.load(Ordering::Relaxed);
+                    (failing && access == ArtifactAccess::Read).then_some(ArtifactFault::Garbled)
+                })))
+            }
+        })
+    });
+    let _nodes = [start_holder(1, HOLDERS[0]), start_holder(2, HOLDERS[1])];
+    let stored = move || {
+        let engine = disks.get(&dir, "cdn").unwrap();
+        let rows: Vec<_> = engine
+            .scan(&KeyRange::all())
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let every = ("".to_owned(), "\u{10ffff}".to_owned());
+        (
+            rows,
+            engine.snapshot().unwrap().revisions_in(&[every]).unwrap(),
+        )
+    };
+    let check = async move {
+        let admin = Admin::new();
+        let peers = Arc::new(Peers::new(&admin));
+        let asker = Transfer::new(
+            Arc::new(Artifacts::new(
+                Arc::new(Memory::default()),
+                Arc::new(Memory::default()),
+                StorageHealth::new(&admin),
+            )),
+            peers.clone(),
+            &protection::Metrics::new(&admin),
+            &Default::default(),
+        );
+        let relays = harness::addresses(&RELAYS, 7000);
+        let client = Client::new(&admin, peers, relays, String::new());
+        let mut hashes = Vec::new();
+        for i in 0..ARTIFACTS {
+            let hash = Hash::of(&artifact(i));
+            Origin::put(&*s3, &hash, artifact(i)).await.unwrap();
+            retain(&hash).await;
+            hashes.push(hash);
+        }
+        // How many artifacts `cdn-1` holds verified, and whether its `cdn` storage is `state`.
+        let held = || async {
+            let mut held = 0;
+            for (i, hash) in hashes.iter().enumerate() {
+                if let Ok(Some(bytes)) = asker.held(&peer(HOLDERS[0]), hash, false).await {
+                    assert_eq!(bytes, artifact(i), "never a damaged copy");
+                    held += 1;
+                }
+            }
+            held
+        };
+        let is = |state: &'static str| async move {
+            let line = format!(r#"storage_health{{dataset="cdn",state="{state}"}} "#);
+            let page = metrics(HOLDERS[0]).await;
+            let count = page
+                .lines()
+                .find_map(|l| l.split(&line).nth(1)?.parse().ok());
+            count.unwrap_or(0) > 0
+        };
+        ready_becomes(&client, &hashes, true, "the published set is ready").await;
+        sleep(Duration::from_secs(5)).await;
+        let before = stored();
+
+        failing.store(true, Ordering::Relaxed);
+        let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(30);
+        while !is("Unhealthy").await {
+            held().await;
+            assert!(bedrock_lib::monotonic_now() < deadline, "quarantined");
+        }
+        for (i, hash) in hashes.iter().enumerate() {
+            let got = bedrock_lib::cdn::get_artifact(&client, hash).await;
+            assert_eq!(got.unwrap(), Some(artifact(i)), "read past the cache");
+        }
+
+        failing.store(false, Ordering::Relaxed);
+        let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(180);
+        while is("Unhealthy").await || is("Rebuilding").await || held().await < ARTIFACTS {
+            assert!(
+                bedrock_lib::monotonic_now() < deadline,
+                "cdn-1 is healthy and holds every artifact again within 180 s"
+            );
+            sleep(Duration::from_millis(500)).await;
+        }
+        assert!(before == stored(), "the engine is untouched");
+        let page = metrics(HOLDERS[0]).await;
+        assert!(!page.contains(r#"reconcile_repairs_total{reconciler="rebuild","#));
+    };
+    Handle::current()
+        .create_node()
+        .name("client")
+        .ip("10.0.6.90".parse().unwrap())
+        .build()
+        .spawn(check)
+        .await
+        .unwrap()
+}
+
+/// The `/metrics` page of the process at `ip`.
+async fn metrics(ip: &str) -> String {
+    let (_, body) = harness::http_send(
+        &format!("{ip}:7001"),
+        "GET",
+        "/metrics",
+        None,
+        None,
+        Vec::new(),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    String::from_utf8(body.to_vec()).unwrap()
 }
 
 fn owns(directory: &Directory, node: &str) -> bool {
@@ -431,5 +574,18 @@ fn every_retained_artifact_has_two_verified_holders_and_replays_per_seed() {
         let first = run(seed);
         assert_eq!(first, run(seed), "seed {seed} changed its trace");
         println!("cdn_holders seed {seed}: {first:?}");
+    }
+}
+
+#[test]
+fn a_quarantined_cache_is_rebuilt_without_a_restart() {
+    for seed in [1, 2, 42] {
+        #[allow(clippy::disallowed_methods)] // As in `run`.
+        std::thread::spawn(move || harness::run(seed, a_quarantined_cache()))
+            .join()
+            .unwrap_or_else(|failure| {
+                eprintln!("a_quarantined_cache failed with seed {seed}");
+                std::panic::resume_unwind(failure)
+            });
     }
 }
