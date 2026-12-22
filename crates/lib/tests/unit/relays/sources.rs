@@ -461,6 +461,16 @@ async fn hottest_kv_keys_are_bounded_and_ordered_by_rate() {
     // Heat decays, and the list with it.
     sleep(Duration::from_secs(3)).await;
     assert!(spread.hottest().is_empty());
+    // Names left from a hotter time hide no key read since.
+    for key in 0..=HOT_KEYS as u32 {
+        read("old", &key.to_be_bytes(), HOT_READS_PER_SECOND);
+    }
+    sleep(Duration::from_secs(3)).await;
+    read("new", b"second", 1);
+    read("new", b"first", 2);
+    let keys = spread.hottest();
+    let keys: Vec<_> = keys.iter().map(|k| k.key.as_slice()).collect();
+    assert_eq!(keys, [b"first".as_slice(), b"second"]);
 }
 
 #[tokio::test]
