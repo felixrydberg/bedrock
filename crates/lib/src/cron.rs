@@ -13,22 +13,24 @@ use crate::volume as pb;
 pub const NAMESPACE_ID: &str = "cron";
 /// Cloudflare's Cron Triggers per account (Workers Paid), here per Worker.
 pub const MAX_CRONS: usize = 250;
-/// The longest one `scheduled()` run may take. A schedule update waits behind a run, so callers wait this long too.
+/// The longest one `scheduled()` run may take. A request waits behind a run, so callers wait this long too.
 pub const RUN_LIMIT: Duration = Duration::from_secs(30);
 
-/// A cron actor's request: the Worker's whole schedule set as of one activation, or its deletion.
+/// The longest an actor goes without reading its Worker's active deployment, so schedules follow an activation whose
+/// request never arrived.
+pub const RECHECK: Duration = Duration::from_secs(300);
+
+/// A cron actor's request: to read its Worker's active deployment again, or to be destroyed. It carries no schedules, so
+/// it may repeat, arrive late or never arrive.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Request {
     #[prost(string, tag = "1")]
     pub worker: String,
-    /// The `deployments` namespace revision of the change. A set that is not newer than the stored one is ignored, so
-    /// sends may repeat and arrive in any order.
+    /// The `deployments` namespace revision to read at, or later.
     #[prost(uint64, tag = "2")]
     pub revision: u64,
-    #[prost(string, repeated, tag = "3")]
-    pub crons: Vec<String>,
     /// Destroys the actor; Compute admits it only while the Worker's record says it is being deleted.
-    #[prost(bool, tag = "4")]
+    #[prost(bool, tag = "3")]
     pub delete: bool,
 }
 

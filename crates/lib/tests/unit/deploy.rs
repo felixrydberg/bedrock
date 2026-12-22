@@ -166,15 +166,21 @@ fn the_cron_marker_names_one_actor_in_one_region() {
     };
     let (with, without) = (settings(&["* * * * *"], "eu"), settings(&[], ""));
     let elsewhere = settings(&["* * * * *"], "us");
-    let actor = |marker: Option<&str>, settings, fresh| {
-        cron_actor(marker.map(str::as_bytes), settings, fresh)
+    let actor = |marker: Option<&str>, settings, armed| {
+        cron_actor(marker.map(str::as_bytes), settings, armed)
     };
-    // The first schedules make the actor; later activations send to it, also to empty it.
+    // Schedules activate only with an actor that set its alarm: one seen now, or a marker that says so.
     assert_eq!(actor(None, &without, None).unwrap(), None);
+    assert!(actor(None, &with, None).is_err());
+    assert!(actor(None, &with, Some("eu_a")).is_err());
+    assert!(actor(Some("arming/eu_a"), &with, None).is_err());
+    assert!(actor(Some("arming/eu_b"), &with, Some("eu_a")).is_err());
     assert_eq!(
-        actor(None, &with, Some("eu_a")).unwrap(),
+        actor(Some("arming/eu_a"), &with, Some("eu_a")).unwrap(),
         Some(("eu_a".into(), true))
     );
+    assert_eq!(actor(Some("arming/eu_a"), &without, None).unwrap(), None);
+    // Later activations ask it to read again, also to stop its schedules.
     for settings in [&with, &without] {
         assert_eq!(
             actor(Some("eu_a"), settings, None).unwrap(),

@@ -1,20 +1,23 @@
 //! Cron Triggers (S-13, #121, `statefull/v2.md` §8): one actor of kind `cron` per Worker holds its schedules, with its
 //! alarm (S-09) at the earliest next fire time.
 //!
-//! - **Updates** are [`cron::Request`]s from the deploy control plane, ignored unless newer than the stored revision. A
-//!   schedule that stays keeps its last run, so a due time it has not run yet is not lost.
+//! - **Schedules** are read from the Worker's active deployment, on a [`cron::Request`] and on every alarm, which is set
+//!   at most [`cron::RECHECK`] away: they follow every activation, also one whose request never arrived. A read is
+//!   ignored unless newer than the stored revision. A schedule that stays keeps its last run, so a due time it has not
+//!   run yet is not lost.
 //! - **Runs.** An alarm runs `scheduled()` of the Worker's active deployment for every due schedule at once, then
 //!   records the runs and moves the alarm in one entry: a holder that dies before that commit runs them again, and
 //!   after it does not. Times missed while no holder ran are one run, not one each.
-//! - **Failures.** A Worker that cannot start is retried with the alarm. Once `scheduled()` ran, failed or over
-//!   [`cron::RUN_LIMIT`], the run is recorded and not repeated, as Cloudflare does.
+//! - **Failures.** A Worker that cannot start is retried with the alarm. Once `scheduled()` started, the run is recorded
+//!   and not repeated, as Cloudflare does: also when it failed, passed [`cron::RUN_LIMIT`] or took its sandbox down.
 //! - **Deletion** is admitted and done by `actors/serve.rs`, not here.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bedrock_lib::cron;
+use bedrock_lib::client::Client;
 use bedrock_lib::volume as pb;
+use bedrock_lib::{cron, deploy};
 use futures_util::future::join_all;
 use prost::Message;
 
@@ -24,17 +27,21 @@ use crate::runtime::{self, Error, ExecutionSpec, Executor, Instance};
 const STATE: &[u8] = b"s";
 
 /// Built-in handler for `Kind::Cron`, registered on [`runtime::RustExecutor`]. `workers` runs `scheduled()`.
-pub fn cron_handler(workers: Arc<dyn Executor>) -> runtime::Handler {
-    Arc::new(move |_, storage| {
+pub fn cron_handler(client: Arc<Client>, workers: Arc<dyn Executor>) -> runtime::Handler {
+    Arc::new(move |actor, storage| {
         Box::new(Cron {
+            client: client.clone(),
             workers: workers.clone(),
+            id: actor.id,
             storage,
         })
     })
 }
 
 struct Cron {
+    client: Arc<Client>,
     workers: Arc<dyn Executor>,
+    id: String,
     storage: Storage,
 }
 
@@ -105,14 +112,30 @@ impl Cron {
         }
     }
 
-    /// Commits `state` and the alarm at its next due time as one entry.
+    /// Takes the active deployment's schedules, read at `revision` or later, unless `state` is as new.
+    async fn read(&self, state: &mut State, revision: u64) -> Result<(), Error> {
+        let min_revision = revision.max(state.revision);
+        let (crons, revision) = deploy::crons(&self.client, &state.worker, min_revision)
+            .await
+            .map_err(|e| Error::Handler(format!("reading the schedules: {e}")))?;
+        if revision > state.revision {
+            state.revision = revision;
+            state.set(crons, bedrock_lib::wall_ms());
+        }
+        Ok(())
+    }
+
+    /// Commits `state` and the alarm, at its next due time or the next recheck, as one entry.
     async fn save(&self, state: &State) -> Result<(), Error> {
-        let at = state.next()?.map(|(_, at)| at);
+        let recheck = bedrock_lib::wall_ms() + cron::RECHECK.as_millis() as u64;
+        let at = state.next()?.map_or(recheck, |(_, due)| due.min(recheck));
         let change = pb::Change {
             key: STATE.to_vec(),
             value: Some(state.encode_to_vec()),
         };
-        self.storage.commit_with_alarm(vec![change], at).await?;
+        self.storage
+            .commit_with_alarm(vec![change], Some(at))
+            .await?;
         Ok(())
     }
 }
@@ -128,18 +151,30 @@ impl Instance for Cron {
             ));
         }
         let mut state = self.state().await?;
-        if request.revision > state.revision {
-            state.worker = request.worker;
-            state.revision = request.revision;
-            state.set(request.crons, bedrock_lib::wall_ms());
-            self.save(&state).await?;
+        if state.worker.is_empty() {
+            let named =
+                deploy::is_cron_actor(&self.client, &request.worker, &self.id, request.revision)
+                    .await
+                    .map_err(|e| Error::Handler(format!("reading the Worker's record: {e}")))?;
+            if named {
+                state.worker = request.worker.clone();
+            }
         }
+        if state.worker.is_empty() || state.worker != request.worker {
+            return Err(Error::Refused(format!(
+                "not the cron actor of Worker {}",
+                request.worker
+            )));
+        }
+        self.read(&mut state, request.revision).await?;
+        self.save(&state).await?;
         Ok(Vec::new())
     }
 
     async fn alarm(&mut self, _at_ms: u64) -> Result<(), Error> {
-        let now = bedrock_lib::wall_ms();
         let mut state = self.state().await?;
+        self.read(&mut state, 0).await?;
+        let now = bedrock_lib::wall_ms();
         let mut runs = Vec::new();
         for (i, schedule) in state.schedules.iter().enumerate() {
             let due = schedule.due()?;
@@ -163,16 +198,10 @@ impl Instance for Cron {
                 let run = tokio::time::timeout(cron::RUN_LIMIT, worker.scheduled(&cron, due));
                 (i, run.await)
             });
-        let mut died = None;
         for (i, outcome) in join_all(runs).await {
             let (worker, cron) = (&state.worker, &state.schedules[i].cron);
             match outcome {
                 Ok(Ok(())) => {}
-                // The sandbox died under the run, which says nothing about the code: run it again.
-                Ok(Err(Error::Volume(error))) => {
-                    died = Some(error);
-                    continue;
-                }
                 Ok(Err(error)) => {
                     tracing::warn!(%worker, %cron, %error, "scheduled() failed")
                 }
@@ -180,12 +209,7 @@ impl Instance for Cron {
             }
             state.schedules[i].last_ms = now;
         }
-        // Also when nothing was due, as after a clock step back: it moves the alarm.
-        self.save(&state).await?;
-        match died {
-            Some(error) => Err(Error::Handler(format!("scheduled(): {error}"))),
-            None => Ok(()),
-        }
+        self.save(&state).await
     }
 }
 

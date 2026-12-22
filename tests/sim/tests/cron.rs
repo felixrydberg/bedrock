@@ -5,7 +5,10 @@
 //! - A schedule runs once per due time, and keeps doing so when its holder is killed after a run's commit.
 //! - A holder killed during a run has that due time run again, and no other.
 //! - Schedules due at the same time all run then.
-//! - Activating changed schedules replaces the old ones; a resent or older set changes nothing.
+//! - A run that takes its sandbox down counts as failed: it does not repeat, and the next due time runs.
+//! - Activating changed schedules replaces the old ones; a repeated or older request changes nothing.
+//! - An activation whose request never arrives takes effect all the same: the first one, a later one, a rollback, and one
+//!   made while no Gateway answers. One followed at once by `delete_worker` runs nothing.
 //! - `delete_worker` destroys the actor, also finishing one that stopped after marking it; a later activation makes a
 //!   new actor.
 //!
@@ -14,6 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,7 +27,7 @@ use bedrock_compute::runtime::{Error, RustExecutor};
 use bedrock_compute::sandbox::test::TestSandbox;
 use bedrock_compute::sandbox::{Call, SandboxExecutor, Services};
 use bedrock_gateway::GatewayConfig;
-use bedrock_lib::actors::{self, ActorNamespace, Dc, Topology, topology_key};
+use bedrock_lib::actors::{self, ActorId, ActorNamespace, Dc, Topology, topology_key};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::cdn::{Hash, Origin, Publisher, WriteApi};
 use bedrock_lib::client::{Client, Location};
@@ -109,6 +113,8 @@ struct Log {
     runs: Vec<Run>,
     /// The next call never returns, until its host dies.
     hang: bool,
+    /// The next call takes its sandbox's process down.
+    crash: bool,
 }
 
 struct Platform(Client);
@@ -142,19 +148,27 @@ impl Services for Platform {
 
 fn workers(log: Arc<Mutex<Log>>) -> Arc<SandboxExecutor> {
     let mut sandbox = TestSandbox::default();
+    let dead = sandbox.dead.clone();
     sandbox.code.insert(
         BUNDLE.to_vec(),
         Arc::new(move |_, call, _| {
-            let log = log.clone();
+            let (log, dead) = (log.clone(), dead.clone());
             async move {
                 let Call::Scheduled { cron, at } = call else {
                     panic!("only cron triggers run here");
                 };
-                let hang = {
+                let (hang, crash) = {
                     let mut log = log.lock().unwrap();
                     log.runs.push(Run { cron, at });
-                    std::mem::take(&mut log.hang)
+                    (
+                        std::mem::take(&mut log.hang),
+                        std::mem::take(&mut log.crash),
+                    )
                 };
+                dead.store(crash, Ordering::SeqCst);
+                if crash {
+                    return Err(Error::Handler("the connection closed".into()));
+                }
                 if hang {
                     std::future::pending::<()>().await;
                 }
@@ -270,6 +284,31 @@ async fn activate(deployer: &Deployer, id: &str) {
     until(id, || async { deployer.activate(WORKER, id).await.ok() }).await;
 }
 
+/// What a control plane that stopped right after its activation's commit leaves: `id` active, and nobody asked the cron
+/// actor to read. `attempt` is unique per call.
+async fn activate_silently(attempt: &str, id: &str) {
+    let key = deploy::active_key(WORKER).unwrap();
+    put_as(attempt, deploy::NAMESPACE, &key, id.into()).await;
+}
+
+/// The run after the first `from`, given the time of a whole recheck.
+async fn rechecked(log: &Mutex<Log>, from: usize) -> Run {
+    harness::until_some(
+        "a run after the recheck",
+        cron::RECHECK + Duration::from_secs(150),
+        Duration::from_millis(500),
+        || async { log.lock().unwrap().runs.get(from).cloned() },
+    )
+    .await
+}
+
+/// No schedule runs any more.
+async fn silent(log: &Mutex<Log>, what: &str) {
+    let stopped = log.lock().unwrap().runs.len();
+    sleep(Duration::from_secs(150)).await;
+    assert_eq!(log.lock().unwrap().runs.len(), stopped, "{what}");
+}
+
 /// The Worker's cron actor.
 async fn cron_actor(client: &Client) -> String {
     let key = deploy::cron_key(WORKER).unwrap();
@@ -363,7 +402,7 @@ async fn scenario() -> Vec<String> {
             })
         });
     }
-    harness::spawn("gw", GATEWAY, || {
+    let gateway = harness::spawn("gw", GATEWAY, || {
         bedrock_gateway::run(GatewayConfig {
             node: node("gw", GATEWAY),
             relays: addresses(&RELAYS),
@@ -443,16 +482,23 @@ async fn scenario() -> Vec<String> {
             trace.push(format!("killed {second} during a run: {again:?}"));
             Handle::current().restart(hosts[&second].id());
 
-            // Changed schedules replace the old ones; resent and older sets change nothing.
+            // A run that takes its sandbox down is over: the next one is the next minute's.
+            let from = log.lock().unwrap().runs.len();
+            log.lock().unwrap().crash = true;
+            let crashed = runs(&log, from, 3).await;
+            assert!(!log.lock().unwrap().crash);
+            consecutive(&crashed);
+            trace.push(format!("crashed a sandbox: {crashed:?}"));
+
+            // Changed schedules replace the old ones; repeated and older requests change nothing.
             activate(&deployer, "even").await;
             activate(&deployer, "even").await;
             let stale = cron::Request {
                 worker: WORKER.into(),
                 revision: 1,
-                crons: vec!["* * * * *".into()],
                 delete: false,
             };
-            until("a stale set", || async {
+            until("a stale request", || async {
                 bedrock_compute::bindings::call(&client, actor.clone(), stale.encode_to_vec())
                     .await
                     .ok()
@@ -491,6 +537,16 @@ async fn scenario() -> Vec<String> {
                 "a removed schedule ran"
             );
 
+            // Nobody asks the actor to read these: an activation, then a rollback.
+            activate_silently("silent", "even").await;
+            let followed = rechecked(&log, stopped).await;
+            assert_eq!(followed.cron, "*/2 * * * *");
+            trace.push(format!("followed on its own: {followed:?}"));
+            activate_silently("rollback", "none").await;
+            sleep(cron::RECHECK).await;
+            silent(&log, "a rolled back schedule ran").await;
+            let stopped = log.lock().unwrap().runs.len();
+
             // Both are due on an even minute.
             activate(&deployer, "both").await;
             let both = runs(&log, stopped, 5).await;
@@ -517,9 +573,43 @@ async fn scenario() -> Vec<String> {
                 "a deleted Worker ran"
             );
 
+            // A first activation whose control plane is gone: it armed the actor and committed, no more.
+            let regions = BTreeMap::from([("eu".to_owned(), topology)]);
+            let orphaned = ActorId::unique(&regions, "eu").unwrap().to_string();
+            let key = deploy::cron_key(WORKER).unwrap();
+            let arming = format!("{}{orphaned}", deploy::ARMING).into_bytes();
+            put_as("arming", deploy::NAMESPACE, &key, arming).await;
+            let arm = cron::Request {
+                worker: WORKER.into(),
+                ..Default::default()
+            };
+            until("the actor to arm", || async {
+                let (actor, arm) = (cron::actor(&orphaned), arm.encode_to_vec());
+                bedrock_compute::bindings::call(&client, actor, arm)
+                    .await
+                    .ok()
+            })
+            .await;
+            put_as("armed", deploy::NAMESPACE, &key, orphaned.clone().into()).await;
+            activate_silently("first", "minutely").await;
+            let first = rechecked(&log, stopped).await;
+            trace.push(format!("first activation followed on its own: {first:?}"));
+
+            // Deleted while the actor has yet to read an activation.
+            activate_silently("raced", "both").await;
+            until("delete_worker during a recheck", || async {
+                deployer.delete_worker(WORKER).await.ok()
+            })
+            .await;
+            silent(&log, "a Worker deleted before its recheck ran").await;
+            let stopped = log.lock().unwrap().runs.len();
+
             activate(&deployer, "minutely").await;
             let next = cron_actor(&client).await;
-            assert_ne!(next, id, "a deleted actor is never reused");
+            assert!(
+                next != id && next != orphaned,
+                "a deleted actor is never reused"
+            );
             consecutive(&runs(&log, stopped, 2).await);
 
             // A deletion that stopped after its mark: activation waits for it, and a rerun finishes it.
@@ -539,6 +629,16 @@ async fn scenario() -> Vec<String> {
             activate(&deployer, "minutely").await;
             assert_ne!(cron_actor(&client).await, next);
             consecutive(&runs(&log, stopped, 2).await);
+
+            // An activation needs no answer from the actor once it is armed.
+            Handle::current().kill(gateway.id());
+            activate(&deployer, "even").await;
+            Handle::current().restart(gateway.id());
+            until("the schedules activated without a Gateway", || async {
+                let log = log.lock().unwrap();
+                (log.runs.last()?.cron == "*/2 * * * *").then_some(())
+            })
+            .await;
             trace.push(format!("{:?}", log.lock().unwrap().runs));
             trace
         })
@@ -550,7 +650,7 @@ async fn scenario() -> Vec<String> {
 fn run(seed: u64) -> Vec<String> {
     std::thread::spawn(move || {
         let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
-        runtime.set_time_limit(Duration::from_secs(3600));
+        runtime.set_time_limit(Duration::from_secs(7200));
         runtime.block_on(Box::pin(scenario()))
     })
     .join()

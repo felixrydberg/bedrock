@@ -209,6 +209,9 @@ deploy none NeverActive
 cron activate-deleting LiveMarker
 cron clear-early NoOrphan
 cron apply-any NewestWins
+cron activate-unarmed ArmedBeforeActive
+cron no-recheck Converges
+cron stale-read HeldAsRead
 cron none NeverRecreated
 publisher unconditional NoRegression
 publisher ahead ViewsLag
@@ -364,7 +367,7 @@ bug() {
     sed -e "s/Bug = \"none\"/Bug = \"$value\"/" -e '/^INVARIANTS /d' -e '/^PROPERTIES /d' "$model.cfg" > "$config"
     echo "$kind $invariant" >> "$config"
     out="$(tlc "$model-$value-$invariant" "$config" "$model" || true)"
-    if grep -qE "(Invariant|property) $invariant is violated" <<< "$out"; then
+    if grep -qE "(Invariant|property) $invariant (is|was) violated" <<< "$out"; then
         echo "PASS $model Bug=$value breaks $invariant"
     else
         echo "FAIL $model Bug=$value did not break $invariant"

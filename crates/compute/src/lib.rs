@@ -286,7 +286,10 @@ async fn serve(
             RustExecutor::new([
                 (Kind::Kv, builtin::kv_handler(&admin, directory.clone())),
                 (Kind::D1, builtin::d1_handler(client.clone())),
-                (Kind::Cron, builtin::cron_handler(customer.clone())),
+                (
+                    Kind::Cron,
+                    builtin::cron_handler(client.clone(), customer.clone()),
+                ),
             ])
             .with_fallback(builtin),
         ),
