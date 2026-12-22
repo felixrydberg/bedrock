@@ -38,6 +38,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::routing::{delete, get, post, put};
+use bedrock_lib::admin::Admin;
 use bedrock_lib::node::{self, ApiConfig, ConfigError};
 use bedrock_lib::ratelimit::{self, Limiter};
 use bedrock_lib::replication::writer::{
@@ -155,9 +156,9 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
         );
     let mut replication = transport::serve(router, config.node.listen, tls);
 
-    admin.set_ready(true);
     let result = tokio::select! {
         biased;
+        () = follow_fence(&admin, &writer) => unreachable!("it never ends"),
         () = node::shutdown_signal() => Ok(()),
         () = writer.stopped() => Err(ConfigError("write log stopped; the API must restart to reopen it".into())),
         served = &mut replication => {
@@ -174,6 +175,15 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
         .map_err(|e| ConfigError(format!("closing durable state: {e}")))?;
     tracing::info!("shutting down");
     Ok(())
+}
+
+/// Keeps `/ready` false while another writer holds the store of this node's leadership (#205). A follower stays ready.
+async fn follow_fence(admin: &Admin, writer: &Writer) {
+    loop {
+        let fenced = writer.fenced();
+        admin.set_ready(!fenced);
+        writer.fenced_is(!fenced).await;
+    }
 }
 
 /// Rejects an exact key no write can match: anything but a `{dataset}/{namespace}` the writer accepts, or customer
