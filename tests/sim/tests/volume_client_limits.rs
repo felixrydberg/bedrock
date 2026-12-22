@@ -4,7 +4,7 @@
 #![cfg(not(madsim))]
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use bedrock_compute::actors::volume::{FENCE, HEARTBEAT, Host, Slot, Writer};
 use bedrock_lib::admin::Admin;
@@ -15,8 +15,20 @@ use bedrock_lib::volume::{self as pb, volume_server::VolumeServer};
 use bedrock_volume::serve::Service;
 use bedrock_volume::store::Store;
 use prost::Message;
+use tokio::runtime::Runtime;
+
+/// The volume nodes' runtime, apart from the Compute host's as in production, where they are other processes: moving large
+/// entries through the nodes must not hold up the host's heartbeats (#208).
+static VOLUMES: LazyLock<Runtime> = LazyLock::new(|| Runtime::new().unwrap());
 
 async fn slot(i: usize, message_bytes: usize) -> Slot {
+    VOLUMES
+        .spawn(serve(i, message_bytes))
+        .await
+        .expect("the volume node starts")
+}
+
+async fn serve(i: usize, message_bytes: usize) -> Slot {
     let name = format!("volume-{i}");
     let cell = format!("cell-{i}");
     let store = Arc::new(Store::new(Arc::new(MemoryEngine::new("volume"))));
@@ -235,23 +247,18 @@ async fn a_full_kv_bulk_and_its_retained_event_fit_one_quorum_entry() {
 /// busy for longer than the fence, which stands for a copy that slow whatever the machine's speed.
 #[test]
 fn an_entry_copied_for_longer_than_the_fence_does_not_stop_its_writer() {
-    let runtime = |blocking| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(blocking)
-            .enable_all()
-            .build()
-            .unwrap()
-    };
-    let volumes = runtime(8);
-    let slots = volumes.block_on(async {
-        [
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let slots = [
             slot(0, 4 << 20).await,
             slot(1, 4 << 20).await,
             slot(2, 4 << 20).await,
-        ]
-    });
-    runtime(1).block_on(async {
+        ];
         let holder = pb::Holder {
             cell: "cell-0".into(),
             host: "compute-slow".into(),
