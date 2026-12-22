@@ -70,8 +70,8 @@ disconnection aborts recovery. No readiness follows a partial or corrupt transfe
   and its live siblings' bits (`placement::handoff`), then drops `leaving` owners. A namespace with no writes yet
   counts too, so a member cannot be ready while it still lacks a namespace.
 - **Member side.** A member keeps only the latest pushed set per dataset and applies it once its own membership
-  view has reached the set's revision (`relays::ranges`): it follows added ranges, carries a split range's coverage
-  to the parts it keeps, and drops a revoked range only when its view no longer lists it there and lists another
+  view has reached the set's revision (`relays::ranges`): it follows added ranges, carries a split range's validated
+  coverage to the parts it keeps, recovers the kept parts of an unvalidated one from a fresh baseline, and drops a revoked range only when its view no longer lists it there and lists another
   `ready` owner. A drop deletes the range's span and its consumers' progress in one atomic batch, then compacts the
   span. It acknowledges every set it applied with `RangesAck`, listing the revokes it refused and why; the relay
   then forgets that set and pushes it again on its next publish pass. A range
@@ -103,6 +103,7 @@ disconnect loses and a reconnect resends as the current set. `Receive` follows t
 range or deletes it, restarting coverage from nothing. `Report` is the relay's
 readiness, kept by the directory until a revoke: `ReportedHolds` checks that a
 reported subscriber still follows the range.
+`Split` keeps one part of a followed range, still reported ready, with its coverage only if that was validated.
 It does not prove payload routing, Rust correctness, disk checksums, fairness,
 resource limits, or the complete B-23 gate. Implementation tests must cover those.
 Run TLC with relays.cfg; record actual results separately.
