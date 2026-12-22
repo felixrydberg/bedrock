@@ -204,6 +204,8 @@ async fn ready(address: std::net::SocketAddr) -> bool {
         .write_all(b"GET /ready HTTP/1.1\r\nhost: api\r\nconnection: close\r\n\r\n")
         .await
         .unwrap();
+    // Simulated TCP sends only on flush.
+    stream.flush().await.unwrap();
     let mut answer = String::new();
     stream.read_to_string(&mut answer).await.unwrap();
     answer.starts_with("HTTP/1.1 200")
