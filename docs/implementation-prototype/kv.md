@@ -868,7 +868,16 @@ accepted (user decision 2026-12-12). After a hot key is deleted, such reads can 
 serves a value longer than one window after its actor fetch. Spreading spreads reads; it adds no write capacity to the
 namespace's one writer.
 
-Metrics, none naming a namespace or key (nothing lists the hot keys yet):
+`GET /hot-keys` on a `kv` node's `admin_listen` lists the hot keys (#207), for operators only (user decision
+2026-12-22): at most 100 keys, hottest first, each with its namespace, its base64 name, its reads per second and the
+caches its next read is spread over, then those keys' namespaces with their summed rate. The sketch holds hashed
+counters only, so each caller also keeps the names of its 100 hottest keys, at most about 60 KiB (user decision
+2026-12-22). A namespace's rate sums its listed keys only, so it is a lower bound that can miss a namespace with many
+lukewarm keys. The list is per caller, like the heat: it covers the reads this node's REST front served, so ask every
+`kv` node, and Worker-binding reads from Compute do not appear. `admin_listen` has no authentication and this response
+carries customer key names, so keep it on a trusted management network.
+
+Metrics, none naming a namespace or key:
 
 - `kv_spread_reads{cache=preferred|promoted}`: where callers send reads. `promoted` stops once no key is spread.
 - `kv_spread_promotions`: how often a key's reads within one second earned it one more cache. A key that stays hot counts
