@@ -249,8 +249,17 @@ async fn ready_follows_a_takeover_but_not_the_writers_own_reopen() {
         let (admin, old) = (admin.clone(), old.clone());
         async move { follow_fence(&admin, &old).await }
     });
+    let becomes = async |want: bool| {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while ready(address).await != want {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("/ready never became {want}"));
+    };
     assert_eq!(old.commit(put("first")).await, Ok(1));
-    assert!(ready(address).await);
+    becomes(true).await;
 
     failing.store(true, Ordering::SeqCst);
     assert!(old.commit(put("second")).await.is_err());
@@ -259,12 +268,6 @@ async fn ready_follows_a_takeover_but_not_the_writers_own_reopen() {
 
     let new = open().await.unwrap();
     assert_eq!(old.commit(put("late")).await, Err(CommitError::Fenced));
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while ready(address).await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("/ready stayed 200 after a takeover");
+    becomes(false).await;
     assert!(new.serving() && !new.fenced());
 }

@@ -156,7 +156,6 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
         );
     let mut replication = transport::serve(router, config.node.listen, tls);
 
-    admin.set_ready(!writer.fenced());
     let result = tokio::select! {
         biased;
         () = follow_fence(&admin, &writer) => unreachable!("it never ends"),
