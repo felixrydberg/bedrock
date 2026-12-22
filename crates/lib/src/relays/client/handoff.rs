@@ -135,9 +135,14 @@ pub(super) async fn settle(
                 }
             }
             for range in plan.added.into_iter().filter(clear) {
+                // Namespaces to start from a fresh baseline; the relay starts the others at their first revision.
+                let mut from_namespaces = BTreeMap::new();
                 for consumer in Consumer::missing(&dataset, range, &engine, |scope| {
                     consumers.contains_key(scope)
                 })? {
+                    if consumer.resume() == 0 {
+                        from_namespaces.insert(consumer.target.selection.namespace.clone(), 0);
+                    }
                     let scope = consumer.scope();
                     changed(progress, changes, |state| {
                         state.scopes.insert(
@@ -155,7 +160,7 @@ pub(super) async fn settle(
                     namespace: String::new(),
                     from: 0,
                     span: span(Some(range)),
-                    from_namespaces: BTreeMap::new(),
+                    from_namespaces,
                     ..Default::default()
                 };
                 send(

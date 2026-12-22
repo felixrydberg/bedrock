@@ -132,6 +132,16 @@ Receive == /\ frames # <<>> /\ frames' = Tail(frames)
                    /\ pinned' = FALSE /\ staging' = FALSE /\ pending' = FALSE /\ ready' = FALSE
                    /\ lost' = FALSE /\ target' = [n \in Namespaces |-> 0]
            /\ UNCHANGED <<head, connected, cached, boundary, retained, assigned, reported>>
+\* The directory re-cuts the range and the subscriber keeps this part (#219): its coverage only if that was validated.
+\* An untrusted part stays untrusted and recovers. The old range's transfer is abandoned. The relay still reports the
+\* subscriber, which owned the whole range. Bug "launder" takes an untrusted part without data for a new range, valid at
+\* revision 0.
+Split == LET launder == Bug = "launder" /\ (pending \/ lost) /\ \A n \in Namespaces : projected[n] = {} IN
+         /\ connected /\ following /\ queued' = <<>> /\ staging' = FALSE /\ pinned' = FALSE /\ ready' = FALSE
+         /\ IF launder THEN /\ applied' = [n \in Namespaces |-> 0] /\ pending' = FALSE /\ lost' = FALSE
+                       ELSE UNCHANGED <<applied, pending, lost>>
+         /\ UNCHANGED <<head, connected, cached, boundary, retained, projected, assigned, frames, following,
+                        reported, target>>
 \* The relay's readiness, shared with the publisher: confirmed and caught up, counting only
 \* acknowledgements sent after the subscriber processed every push.
 Report == /\ connected /\ assigned /\ frames = <<>> /\ ~staging /\ ~pending /\ Caught /\ ~reported
@@ -141,7 +151,7 @@ Report == /\ connected /\ assigned /\ frames = <<>> /\ ~staging /\ ~pending /\ C
 Next == \/ \E n \in Namespaces : Commit(n) \/ Send(n) \/ Evict(n) \/ GC(n)
         \/ ApplyCoverage \/ Disconnect \/ Reconnect \/ ExpireLease
         \/ BeginBootstrap \/ InstallValidated \/ Confirm \/ BecomeReady
-        \/ Assign \/ Revoke \/ Receive \/ Report \/ LoseLocal
+        \/ Assign \/ Revoke \/ Receive \/ Report \/ LoseLocal \/ Split
 Spec == Init /\ [][Next]_vars
 TypeOK == /\ \A n \in Namespaces : applied[n] \in 0..head[n] /\ head[n] \in 0..MaxRevision
                                    /\ cached[n] \subseteq 1..head[n]

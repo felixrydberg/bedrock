@@ -1826,6 +1826,117 @@ fn a_revoke_retires_progress_stored_for_part_of_the_range() {
     assert!(held(data.as_ref(), "auth").unwrap().is_empty());
 }
 
+/// Splits an unvalidated copy at revision 9 so that the kept part has none of its data.
+fn split_untrusted_to_an_empty_part(kept: Range) -> (Arc<MemoryEngine>, BTreeMap<Scope, Consumer>) {
+    let data = Arc::new(MemoryEngine::new("auth"));
+    let whole = (0, 0);
+    let mut consumer = ranged(data.clone(), whole);
+    consumer
+        .bootstrap(in_range(
+            bootstrap(9, vec![(b"k", b"value")]),
+            whole,
+            |b, s| b.span = s,
+        ))
+        .unwrap();
+    assert!(!consumer.validated());
+    let engine: Arc<dyn StorageEngine> = data.clone();
+    let mut consumers = BTreeMap::from([(consumer.scope(), consumer)]);
+    let mut pushed = revoke_state(&engine, whole);
+    let change = ranges::Change {
+        held: whole,
+        kept: vec![kept],
+        dropped: vec![(0, kept.0), (kept.1, 0)],
+    };
+    narrow(
+        "auth",
+        &engine,
+        ranges::confirm(Some(&replaced()), "me", &change, &Default::default()).unwrap(),
+        &mut consumers,
+        &mut pushed,
+        &Mutex::new(Progress::default()),
+        &Watched::new(0),
+    )
+    .unwrap();
+    (data, consumers)
+}
+
+/// Found by the simulation (#219, VOPR seed 188): an untrusted copy's kept part without data was taken for a new range,
+/// valid at revision 0, so an owner still listed ready answered that old keys are absent.
+#[test]
+fn splitting_an_untrusted_copy_never_serves_a_kept_part_without_data() {
+    let kept = only(b"other");
+    let (data, consumers) = split_untrusted_to_an_empty_part(kept);
+    let applied = || {
+        let snapshot = data.snapshot().unwrap();
+        applied_at(&*snapshot, "auth", "users", &[], Some(kept)).unwrap()
+    };
+    let part = &consumers[&("auth".into(), "users".into(), Some(kept))];
+    assert_eq!((part.validated(), part.resume()), (false, 0));
+    assert_eq!(applied(), None);
+
+    // A restart finds only the mark that the part is held.
+    let mut resumed = Consumer::resumed(&part.target, kept).unwrap();
+    assert_eq!((resumed[0].validated(), resumed[0].resume()), (false, 0));
+    assert_eq!(applied(), None);
+
+    // Its bootstrap counts once confirmed.
+    let part = &mut resumed[0];
+    part.bootstrap(in_range(bootstrap(9, vec![]), kept, |b, s| b.span = s))
+        .unwrap();
+    assert_eq!(applied(), None);
+    part.range(&in_range(range(9, true), kept, |r, s| r.span = s))
+        .unwrap();
+    assert_eq!(applied(), Some(9));
+}
+
+/// #219: a held part with no consumer follows from a fresh baseline. Followed from revision 1, the relay's first delivery
+/// came before the baseline and ended the session.
+#[tokio::test]
+async fn a_held_part_without_a_cursor_is_followed_from_a_fresh_baseline() {
+    use pb::range::owner::State::Ready;
+    use pb::relay_request::Kind;
+    let range = (1 << 63, 0);
+    let engine: Arc<dyn StorageEngine> = Arc::new(MemoryEngine::new("quicksilver"));
+    let mut mark = WriteBatch::default();
+    mark.set_revision(marker_prefix("quicksilver", range) + "deployments", 1);
+    engine.write(mark).unwrap();
+    let mut pushed = revoke_state(&engine, range);
+    pushed.groups.clear();
+    pushed.ranged = BTreeMap::from([("quicksilver".into(), engine.clone())]);
+    let membership = view(8, &[(0, &[("me", Ready)])]);
+    let me = membership.scope();
+    pushed.me = Some(("me".into(), me.clone()));
+    pushed
+        .pending
+        .insert("quicksilver".into(), pushed_ranges(8, &[range]));
+    let mut consumers = BTreeMap::from([(me, membership)]);
+    let (tx, mut rx) = mpsc::channel(8);
+    settle(
+        &tx,
+        &mut consumers,
+        &mut pushed,
+        &Mutex::new(Progress::default()),
+        &Watched::new(0),
+    )
+    .await
+    .unwrap();
+    let Some(Kind::Follow(follow)) = rx.recv().await.unwrap().kind else {
+        panic!("expected a follow");
+    };
+    // The never held namespace starts from nothing, as a new range does.
+    assert_eq!(
+        follow.from_namespaces,
+        BTreeMap::from([("deployments".into(), 0)])
+    );
+    let validated = |namespace: &str| {
+        consumers[&("quicksilver".into(), namespace.into(), Some(range))].validated()
+    };
+    assert_eq!(
+        (validated("deployments"), validated("infrastructure")),
+        (false, true)
+    );
+}
+
 /// Found by the simulation (#25 / B-23): a read failure while creating a split part's consumer left a group with none. A
 /// further split then retired the stored marker and left the parts it kept unmarked, so a restart or revoke missed them.
 #[test]
