@@ -896,8 +896,8 @@ impl Deployer {
     }
 
     /// Reads `keys` at one revision of the namespace and has `plan` decide from their values: changes to them, or an
-    /// [`Error::Invalid`] refusal. It commits the planned changes only while the namespace is still at that revision
-    /// (`If-Match` covers every key read), and plans again from the newer head otherwise. A refusal or a plan that
+    /// error. It commits the planned changes only while the namespace is still at that revision
+    /// (`If-Match` covers every key read), and plans again from the newer head otherwise. An error or a plan that
     /// changes nothing commits the first key as read, since a bulk needs a change, so every outcome rests on the
     /// namespace's state at the commit, never on an owner that was behind. Returns the commit's revision, from which
     /// the planned state is readable.
@@ -912,8 +912,7 @@ impl Deployer {
             let planned = plan(&found);
             let changes: Changes = match &planned {
                 Ok(planned) if !planned.is_empty() => planned.clone(),
-                Ok(_) | Err(Error::Invalid(_)) => vec![(keys[0].clone(), found[0].clone())],
-                Err(error) => return Err(error.clone()),
+                Ok(_) | Err(_) => vec![(keys[0].clone(), found[0].clone())],
             };
             // A lost acknowledgment retries with the same expectation, finds the namespace moved on, and plans again
             // from a state that holds its own write.

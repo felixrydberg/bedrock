@@ -44,7 +44,9 @@ use bedrock_lib::volume as pb;
 use bedrock_sim::harness;
 use bedrock_volume::{VolumeConfig, store};
 use futures_util::FutureExt;
+use madsim::net::NetSim;
 use madsim::runtime::{Handle, NodeHandle, Runtime};
+use madsim::task::NodeId;
 use madsim::time::sleep;
 use prost::Message;
 use prost::bytes::Bytes;
@@ -281,7 +283,33 @@ async fn record(id: &str, crons: &[&str]) {
 }
 
 async fn activate(deployer: &Deployer, id: &str) {
-    until(id, || async { deployer.activate(WORKER, id).await.ok() }).await;
+    until(id, || async {
+        let activated = deployer.activate(WORKER, id).await;
+        if let Err(error) = &activated {
+            // Nothing deletes the Worker here: an owner that is behind must not look like it.
+            assert!(!error.to_string().contains("changed during"), "{error}");
+        }
+        activated.ok()
+    })
+    .await;
+}
+
+/// [`activate`] while the relays cannot reach one Quicksilver owner, which keeps answering from before it.
+async fn activate_with_a_lagging_owner(
+    deployer: &Deployer,
+    id: &str,
+    relays: &[NodeId],
+    owner: NodeId,
+) {
+    // Both owners apply what came before.
+    sleep(Duration::from_secs(1)).await;
+    for relay in relays {
+        NetSim::current().clog_link(*relay, owner);
+    }
+    activate(deployer, id).await;
+    for relay in relays {
+        NetSim::current().unclog_link(*relay, owner);
+    }
 }
 
 /// What a control plane that stopped right after its activation's commit leaves: `id` active, and nobody asked the cron
@@ -371,8 +399,9 @@ async fn scenario() -> Vec<String> {
         rpc: Box::new(|_| Box::pin(async { Ok(None) })),
     });
     harness::spawn("api", API, || bedrock_api::run(api()));
+    let mut relays = Vec::new();
     for ip in RELAYS {
-        harness::spawn(&format!("relay-{ip}"), ip, move || {
+        let relay = harness::spawn(&format!("relay-{ip}"), ip, move || {
             let mut config = relay(ip);
             config.replay_peers =
                 addresses(&RELAYS.into_iter().filter(|p| *p != ip).collect::<Vec<_>>());
@@ -384,12 +413,15 @@ async fn scenario() -> Vec<String> {
             membership.replicas.insert(VOLUME.into(), 3);
             bedrock_relay::run(config)
         });
+        relays.push(relay.id());
     }
+    let mut owners = Vec::new();
     for ip in QUICKSILVERS {
         let name = format!("qs-{ip}");
-        harness::spawn(&name.clone(), ip, move || {
+        let owner = harness::spawn(&name.clone(), ip, move || {
             bedrock_quicksilver::run(service(&name, ip, &["quicksilver"]))
         });
+        owners.push(owner.id());
     }
     for (i, ip) in VOLUMES.into_iter().enumerate() {
         let name = format!("volume-{i}");
@@ -604,7 +636,7 @@ async fn scenario() -> Vec<String> {
             silent(&log, "a Worker deleted before its recheck ran").await;
             let stopped = log.lock().unwrap().runs.len();
 
-            activate(&deployer, "minutely").await;
+            activate_with_a_lagging_owner(&deployer, "minutely", &relays, owners[0]).await;
             let next = cron_actor(&client).await;
             assert!(
                 next != id && next != orphaned,
@@ -626,7 +658,7 @@ async fn scenario() -> Vec<String> {
             })
             .await;
             let stopped = log.lock().unwrap().runs.len();
-            activate(&deployer, "minutely").await;
+            activate_with_a_lagging_owner(&deployer, "minutely", &relays, owners[1]).await;
             assert_ne!(cron_actor(&client).await, next);
             consecutive(&runs(&log, stopped, 2).await);
 
