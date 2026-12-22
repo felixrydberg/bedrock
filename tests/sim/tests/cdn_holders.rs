@@ -13,8 +13,8 @@
 #![cfg(madsim)]
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bedrock_cdn::artifact_storage::{Artifacts, Hash, Memory, Origin};
@@ -30,11 +30,11 @@ use bedrock_lib::reconciliation::drain::{self, Drain, Scope};
 use bedrock_lib::relays::client::Session;
 use bedrock_lib::replication::pb;
 use bedrock_lib::sim::{Hooks, install, install_artifacts};
+use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::namespace::NamespaceFactory;
 use bedrock_lib::storage::sim::{
-    ArtifactAccess, ArtifactFault, Disks, Fingerprint, MemoryFactory, SimArtifacts,
+    Access, ArtifactAccess, ArtifactFault, Disks, Fingerprint, MemoryFactory, SimArtifacts,
 };
-use bedrock_lib::storage::{KeyRange, StorageEngine};
 use bedrock_lib::transport::Peers;
 use bedrock_sim::harness;
 use hyper::body::Bytes;
@@ -94,18 +94,26 @@ fn artifact(i: usize) -> Bytes {
     format!("artifact {i}").repeat(1000).into()
 }
 
-/// Starts the cell's API and relays, and returns the nodes' disks.
-fn start_cell() -> Arc<Disks> {
+/// Starts the cell's API and relays, and returns how often each node wrote to its engines.
+fn start_cell() -> Arc<Mutex<BTreeMap<NodeId, usize>>> {
+    let writes = Arc::new(Mutex::new(BTreeMap::new()));
+    let counted = writes.clone();
+    let faults = move |access| {
+        if access == Access::Write {
+            let mut writes = counted.lock().unwrap();
+            *writes.entry(madsim::plugin::node()).or_default() += 1;
+        }
+        None
+    };
     let disks = Arc::new(Disks::new(
-        Arc::new(|_| None),
+        Arc::new(faults),
         None,
         false,
         Fingerprint::new(),
     ));
-    let opened = disks.clone();
     let namespaces = Arc::new(MemoryFactory::default());
     install(Hooks {
-        engine: Box::new(move |dir, name| opened.open(dir, name) as Arc<dyn StorageEngine>),
+        engine: Box::new(move |dir, name| disks.open(dir, name) as Arc<dyn StorageEngine>),
         namespaces: Box::new(move || namespaces.clone() as Arc<dyn NamespaceFactory>),
         rpc: Box::new(|_| Box::pin(async { Ok(None) })),
     });
@@ -117,7 +125,7 @@ fn start_cell() -> Arc<Disks> {
             bedrock_relay::run(harness::cell_relay(ip, CELL, &[API], &RELAYS, TOKEN, GRACE))
         });
     }
-    disks
+    writes
 }
 
 async fn scenario() -> Vec<String> {
@@ -269,14 +277,14 @@ async fn check(handle: Handle, nodes: BTreeMap<String, NodeId>) -> Vec<String> {
 
 /// #222: every read of `cdn-1`'s artifact cache returns damaged bytes until the disk is replaced, so the cache is
 /// quarantined. Its node then empties it, is healthy and holds every artifact again, all without a restart, and no read
-/// returned damaged bytes. Its path rows, ref keys and relay cursors are as before, and its engine was not rebuilt.
+/// returned damaged bytes. Its engine, with the path rows, ref keys and relay cursors, was neither rebuilt nor written to.
 async fn a_quarantined_cache() {
-    let disks = start_cell();
+    let writes = start_cell();
     let failing = Arc::new(AtomicBool::new(false));
     let s3 = Arc::new(SimArtifacts::new(Arc::new(|_| None)));
     let dir = harness::node("cdn-1", HOLDERS[0], CELL).data_dir;
     install_artifacts({
-        let (s3, failing, dir) = (s3.clone(), failing.clone(), dir.clone());
+        let (s3, failing) = (s3.clone(), failing.clone());
         Box::new(move |opened| match opened {
             None => s3.clone(),
             Some(opened) => {
@@ -288,20 +296,9 @@ async fn a_quarantined_cache() {
             }
         })
     });
-    let _nodes = [start_holder(1, HOLDERS[0]), start_holder(2, HOLDERS[1])];
-    let stored = move || {
-        let engine = disks.get(&dir, "cdn").unwrap();
-        let rows: Vec<_> = engine
-            .scan(&KeyRange::all())
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        let every = ("".to_owned(), "\u{10ffff}".to_owned());
-        (
-            rows,
-            engine.snapshot().unwrap().revisions_in(&[every]).unwrap(),
-        )
-    };
+    let nodes = [start_holder(1, HOLDERS[0]), start_holder(2, HOLDERS[1])];
+    let holder = nodes[0].id();
+    let written = move || writes.lock().unwrap().get(&holder).copied().unwrap_or(0);
     let check = async move {
         let admin = Admin::new();
         let peers = Arc::new(Peers::new(&admin));
@@ -345,7 +342,8 @@ async fn a_quarantined_cache() {
         };
         ready_becomes(&client, &hashes, true, "the published set is ready").await;
         sleep(Duration::from_secs(5)).await;
-        let before = stored();
+        let before = written();
+        assert!(before > 0);
 
         failing.store(true, Ordering::Relaxed);
         let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(30);
@@ -367,9 +365,12 @@ async fn a_quarantined_cache() {
             );
             sleep(Duration::from_millis(500)).await;
         }
-        assert!(before == stored(), "the engine is untouched");
+        // A relay recovery, a discard or a cursor's move would each write.
+        assert_eq!(written(), before, "the engine is untouched");
         let page = metrics(HOLDERS[0]).await;
-        assert!(!page.contains(r#"reconcile_repairs_total{reconciler="rebuild","#));
+        let repairs = "reconcile_repairs_total{reconciler=";
+        assert!(page.contains(&format!(r#"{repairs}"rebuild_artifacts",outcome="ok"}}"#)));
+        assert!(!page.contains(&format!(r#"{repairs}"rebuild","#)));
     };
     Handle::current()
         .create_node()
