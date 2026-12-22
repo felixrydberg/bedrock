@@ -406,7 +406,7 @@ impl Writer {
                 entry.seq = state.last() + 1;
                 // Counted with its sequence, as the commit releases it.
                 state.pending += entry.encoded_len();
-                state.log.push_back(entry);
+                state.log.push_back(Arc::new(entry));
                 Some(state.last())
             })
             .await?;
@@ -634,7 +634,7 @@ async fn recover(
     };
     // Everything through the flushed point is committed.
     let mut state = State {
-        log: log.into(),
+        log: log.into_iter().map(Arc::new).collect(),
         base,
         base_epoch,
         commit: base,
@@ -644,6 +644,6 @@ async fn recover(
         next: [noop.seq; SLOTS],
         ..State::empty()
     };
-    state.log.push_back(noop);
+    state.log.push_back(Arc::new(noop));
     Ok(state)
 }

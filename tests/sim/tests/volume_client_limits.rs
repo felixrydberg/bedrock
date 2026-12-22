@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use bedrock_compute::actors::volume::{Host, Slot, Writer};
+use bedrock_compute::actors::volume::{FENCE, HEARTBEAT, Host, Slot, Writer};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::placement::{Owner, State};
 use bedrock_lib::storage::memory::MemoryEngine;
@@ -228,6 +228,58 @@ async fn a_full_kv_bulk_and_its_retained_event_fit_one_quorum_entry() {
         commit.as_millis(),
         read_duration.as_millis()
     );
+}
+
+/// #208: when memory is short, copying a large entry for its slots takes seconds. That must not hold an async worker or
+/// the writer's lock, or the host sends no heartbeat and fences a healthy writer. The host's only blocking thread is kept
+/// busy for longer than the fence, which stands for a copy that slow whatever the machine's speed.
+#[test]
+fn an_entry_copied_for_longer_than_the_fence_does_not_stop_its_writer() {
+    let runtime = |blocking| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(blocking)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let volumes = runtime(8);
+    let slots = volumes.block_on(async {
+        [
+            slot(0, 4 << 20).await,
+            slot(1, 4 << 20).await,
+            slot(2, 4 << 20).await,
+        ]
+    });
+    runtime(1).block_on(async {
+        let holder = pb::Holder {
+            cell: "cell-0".into(),
+            host: "compute-slow".into(),
+        };
+        let host = Host::start(Arc::new(Peers::new(&Admin::new())), holder);
+        let actor = pb::Actor {
+            namespace: "slow".into(),
+            id: format!("eu_{}a", "e".repeat(25)),
+            kind: 0,
+        };
+        let writer = Writer::open(host, actor, slots, 0).await.unwrap();
+        let (copy, copying) = std::sync::mpsc::channel::<()>();
+        let busy = tokio::task::spawn_blocking(move || copying.recv());
+        let change = pb::Change {
+            key: b"k".to_vec(),
+            value: Some(vec![1; 1 << 20]),
+        };
+        let mut commit = std::pin::pin!(writer.commit(vec![change], None, 0));
+        let early = tokio::time::timeout(FENCE + 2 * HEARTBEAT, &mut commit).await;
+        assert!(
+            early.is_err(),
+            "the copy ran on an async worker, or the writer stopped: {early:?}"
+        );
+        assert!(writer.serving());
+        copy.send(()).unwrap();
+        commit.await.unwrap();
+        busy.await.unwrap().unwrap();
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

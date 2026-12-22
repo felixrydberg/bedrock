@@ -143,7 +143,7 @@ fn state(n: u64, bytes: usize) -> State {
             ..Default::default()
         };
         state.pending += entry.encoded_len();
-        state.log.push_back(entry);
+        state.log.push_back(Arc::new(entry));
     }
     state
 }
@@ -171,11 +171,11 @@ fn alarms_follow_the_commit_point_and_survive_log_pruning() {
         (6, None),
         (7, Some(300)),
     ] {
-        let entry = &mut state.log[seq - 1];
+        let entry = Arc::make_mut(&mut state.log[seq - 1]);
         entry.kind = Kind::Data as i32;
         entry.alarm = Some(pb::Alarm { at_ms });
     }
-    state.pending = state.log.iter().map(Message::encoded_len).sum();
+    state.pending = state.log.iter().map(|entry| entry.encoded_len()).sum();
 
     state.ack(0, 2, true, 0);
     state.ack(1, 1, true, 0);
