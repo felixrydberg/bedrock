@@ -78,6 +78,46 @@ fn only_a_purge_event_reads_as_one() {
     assert_eq!(purge_revision(b""), None);
 }
 
+/// The changes of each commit.
+#[derive(Default)]
+struct Commits(std::sync::Mutex<Vec<cdn::Changes>>);
+
+#[async_trait::async_trait]
+impl Bulks for Commits {
+    async fn commit(
+        &self,
+        _: &str,
+        _: &str,
+        changes: cdn::Changes,
+        _: Option<u64>,
+    ) -> Result<u64, cdn::Error> {
+        self.0.lock().unwrap().push(changes);
+        Ok(1)
+    }
+}
+
+/// A marker written or removed apart from its record would leave an unfinished delete unseen, or finish it forever.
+#[tokio::test]
+async fn a_marker_changes_in_the_same_commit_as_its_record() {
+    let commits = Commits::default();
+    let marker = format!("d1-delete/{ID}").into_bytes();
+    commit(&commits, ID, None, Some(Some(7)), None)
+        .await
+        .unwrap();
+    remove(&commits, ID).await.unwrap();
+    let record = key(ID).unwrap();
+    assert_eq!(
+        *commits.0.lock().unwrap(),
+        [
+            vec![
+                (record.clone(), None),
+                (marker.clone(), Some(7u64.to_be_bytes().to_vec()))
+            ],
+            vec![(record, None), (marker, None)],
+        ]
+    );
+}
+
 #[test]
 fn only_retryable_topology_reads_are_unavailable() {
     for code in [Code::Unavailable, Code::DeadlineExceeded] {

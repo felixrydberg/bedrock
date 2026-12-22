@@ -18,6 +18,10 @@
 //!   queries are served. That token grants every write `bedrock-api` takes, to a process that faces the public.
 //! - **Delete** answers success only once the actor is deleted and the record removed ([`bedrock_lib::d1`]). There is no
 //!   grace period and no undelete. After a failure, the same request finishes it.
+//! - **Abandoned deletes** (#218). A Gateway with management on looks about once a minute for deletes that began over
+//!   five minutes ago and takes their remaining steps, whoever started them. Several doing so at once only repeat work.
+//!   `gateway_d1_unfinished_deletes` and `gateway_d1_oldest_unfinished_delete_seconds` count every delete still marked,
+//!   on each such Gateway alike.
 //!
 //! Errors use Cloudflare's v4 envelope; only the per-source limit in front of every public route answers plain text.
 
@@ -30,12 +34,14 @@ use axum::extract::{Extension, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use bedrock_lib::admin::Admin;
 use bedrock_lib::cdn::{self, WriteApi};
 use bedrock_lib::d1::{self, Database};
 use bedrock_lib::datasets::capabilities::COMPUTE;
 use bedrock_lib::http::{Peer, bearer_token};
 use bedrock_lib::ratelimit::RETRY_AFTER_MS;
 use bedrock_lib::volume as pb;
+use prometheus_client::metrics::gauge::Gauge;
 use prost::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -53,6 +59,12 @@ pub const BODY_LIMIT: usize = 10 << 20;
 /// Cloudflare's default and largest page of databases.
 const PER_PAGE: usize = 1000;
 const MAX_PER_PAGE: usize = 10_000;
+/// The mean wait between looks for abandoned deletes.
+const SWEEP: Duration = Duration::from_secs(60);
+/// A delete that began this long ago is no longer one a request is still working on.
+const ABANDONED: Duration = Duration::from_secs(300);
+/// The most abandoned deletes one look finishes.
+const PER_SWEEP: usize = 16;
 
 /// The D1 API of a cell Gateway.
 pub struct Api {
@@ -98,8 +110,64 @@ impl Api {
     }
 
     /// `app`, with every request for this API's Host answered here.
-    pub fn over(self, app: axum::Router) -> axum::Router {
-        app.layer(axum::middleware::from_fn_with_state(Arc::new(self), serve))
+    /// With management on, this also starts the task that finishes abandoned deletes.
+    pub fn over(self, admin: &Admin, app: axum::Router) -> axum::Router {
+        let api = Arc::new(self);
+        if api.writes.is_some() {
+            let unfinished = Gauge::<i64>::default();
+            admin.register(
+                "gateway_d1_unfinished_deletes",
+                "D1 databases marked deleting",
+                unfinished.clone(),
+            );
+            let oldest = Gauge::<i64>::default();
+            admin.register(
+                "gateway_d1_oldest_unfinished_delete_seconds",
+                "Age of the oldest delete of a D1 database still marked",
+                oldest.clone(),
+            );
+            tokio::spawn(api.clone().sweep(unfinished, oldest));
+        }
+        app.layer(axum::middleware::from_fn_with_state(api, serve))
+    }
+
+    /// Finishes the deletes nobody did, one at a time, so they take one of the Gateway's internal requests at most.
+    async fn sweep(self: Arc<Self>, unfinished: Gauge, oldest: Gauge) {
+        let Some(writes) = &self.writes else { return };
+        let mut after = String::new();
+        loop {
+            // Jittered, so Gateways started together drift apart.
+            let jitter = u64::from_str_radix(&bedrock_lib::uuid()[..8], 16).unwrap_or(0);
+            let wait = SWEEP / 2 + Duration::from_millis(jitter % SWEEP.as_millis() as u64);
+            tokio::time::sleep(wait).await;
+            let (mut pending, revision) = match d1::deleting(&self.gateway.client).await {
+                Ok(found) => found,
+                Err(status) => {
+                    tracing::warn!(%status, "D1 deletes in progress unreadable");
+                    continue;
+                }
+            };
+            let now = bedrock_lib::wall_ms();
+            let age = |began: u64| Duration::from_millis(now.saturating_sub(began));
+            unfinished.set(pending.len() as i64);
+            oldest.set(
+                pending
+                    .iter()
+                    .map(|(_, at)| age(*at).as_secs() as i64)
+                    .max()
+                    .unwrap_or(0),
+            );
+            pending.retain(|(_, at)| age(*at) >= ABANDONED);
+            // From the one after the last tried, so deletes that keep failing do not starve the rest.
+            let next = pending.partition_point(|(id, _)| *id <= after);
+            pending.rotate_left(next);
+            for (id, _) in pending.into_iter().take(PER_SWEEP) {
+                if let Err(status) = self.finish(writes, &id, revision).await {
+                    tracing::warn!(%status, database = %id, "abandoned D1 delete not finished");
+                }
+                after = id;
+            }
+        }
     }
 
     async fn answer(&self, peer: IpAddr, request: Request) -> Result<Response, Status> {
@@ -238,6 +306,12 @@ impl Api {
             .await
             .map_err(failed)?
             .ok_or_else(no_database)?;
+        self.finish(writes, id, revision).await?;
+        Ok(success(Value::Null, None))
+    }
+
+    /// The steps of a delete after the mark, which is readable from `revision`. Each is safe to repeat.
+    async fn finish(&self, writes: &WriteApi, id: &str, revision: u64) -> Result<(), Status> {
         let purged = self.route(id, d1::purge_event(revision)).await?;
         // A host from before purges refuses the event as a query.
         if purged.status != 200 {
@@ -246,8 +320,7 @@ impl Api {
                 purged.status
             )));
         }
-        d1::remove(writes, id).await.map_err(failed)?;
-        Ok(success(Value::Null, None))
+        d1::remove(writes, id).await.map_err(failed)
     }
 
     /// Sends `payload` to database `id`'s actor and returns its answer.

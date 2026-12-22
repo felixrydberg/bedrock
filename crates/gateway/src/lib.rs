@@ -36,6 +36,9 @@
 //! Actor requests (`Actors.Invoke`, #116 / S-08) are routed by [`actors::Router`] at the cell Gateway they enter and
 //! forwarded through the upper tiers like reads.
 
+// The D1 API's nested handler futures need more than the default 128 to be proven `Send`.
+#![recursion_limit = "256"]
+
 pub mod actors;
 pub mod cells;
 pub mod d1;
@@ -833,7 +836,7 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         });
         let region = config.node.location.region.clone();
         let host = deployments::hostname(host);
-        public_app = d1::Api::new(gateway.clone(), host, region, writes).over(public_app);
+        public_app = d1::Api::new(gateway.clone(), host, region, writes).over(&admin, public_app);
     }
     let fresh = Gauge::<i64>::default();
     admin.register(

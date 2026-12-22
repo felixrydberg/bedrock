@@ -318,7 +318,7 @@ async fn harness(manages: bool) -> Harness {
     let (listener, address) = listen().await;
     tokio::spawn(bedrock_lib::http::serve(
         listener,
-        api.over(site),
+        api.over(&admin, site),
         None,
         None,
     ));
