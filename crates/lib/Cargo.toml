@@ -5,11 +5,14 @@ edition = "2024"
 rust-version.workspace = true
 
 [dependencies]
+base64 = "0.22"
 async-trait.workspace = true
 axum.workspace = true
 figment.workspace = true
 # `uuid()` draws from the runtime RNG, seeded under madsim.
 madsim.workspace = true
+futures-util.workspace = true
+percent-encoding = "2"
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client"] }
 hyper-util = { workspace = true, features = ["service"] }
@@ -39,7 +42,6 @@ slatedb.workspace = true
 object_store.workspace = true
 # #92 / B-44: S3 version deletes, which object_store signs but does not send; already in the tree through object_store.
 reqwest = { version = "0.13", default-features = false }
-percent-encoding = "2"
 # SlateDB checkpoint IDs (#75 / B-09b); already in the tree through slatedb.
 uuid = "1"
 rocksdb.workspace = true

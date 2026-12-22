@@ -97,8 +97,8 @@ pub struct Deployment {
     /// refused. Filled in by [`Deployer::deploy`].
     #[prost(bytes = "vec", tag = "9")]
     pub assets: Vec<u8>,
-    /// The tenant the Worker runs for (#119 / S-11), needed for a D1 binding: its queries reach only this tenant's
-    /// databases. The publisher sets it from the caller it authenticated, never from the caller's settings.
+    /// The tenant the Worker runs for (#119 / S-11), needed for a D1 or KV binding: it reaches only this tenant's
+    /// databases and namespaces. The publisher sets it from the caller it authenticated, never from the caller's settings.
     #[prost(string, tag = "10")]
     pub owner: String,
 }
@@ -123,7 +123,7 @@ pub struct Settings {
     pub cron_region: String,
 }
 
-/// An `env` binding: a Durable Object namespace or a D1 database; KV and `ASSETS` add their own fields.
+/// An `env` binding: a Durable Object namespace, a D1 database, a KV namespace or the deployment's assets.
 #[derive(Clone, PartialEq, Message)]
 pub struct Binding {
     #[prost(string, tag = "1")]
@@ -137,11 +137,17 @@ pub struct Binding {
     /// The bare database ID of a D1 binding (#119 / S-11), whose record is at `d1/{id}` in Quicksilver.
     #[prost(string, tag = "4")]
     pub d1: String,
+    /// The `ASSETS` binding (#188 / S-21): the deployment's own path rows and artifacts.
+    #[prost(bool, tag = "5")]
+    pub assets: bool,
+    /// The namespace ID of a KV binding (#191 / S-24), whose record is at `kv/namespaces/{id}` in Quicksilver.
+    #[prost(string, tag = "6")]
+    pub kv: String,
 }
 
 impl Deployment {
     /// The decoded [`Settings`]: a compatibility date that is empty or `YYYY-MM-DD`, binding names used once, and
-    /// every binding naming at most one target, with an owner for a D1 one.
+    /// every binding naming at most one target, with an owner for a D1 or KV one.
     pub fn settings(&self) -> Result<Settings, Status> {
         let settings = Settings::decode(self.settings.as_slice())
             .map_err(|e| Status::data_loss(e.to_string()))?;
@@ -167,22 +173,35 @@ impl Deployment {
                 b.name
             )));
         }
-        if self.owner.is_empty() && settings.bindings.iter().any(|b| !b.d1.is_empty()) {
+        if self.owner.is_empty()
+            && settings
+                .bindings
+                .iter()
+                .any(|b| !b.d1.is_empty() || !b.kv.is_empty())
+        {
             return Err(Status::data_loss(
-                "a D1 binding needs the deployment's owner",
+                "a D1 or KV binding needs the deployment's owner",
             ));
         }
-        match settings
-            .bindings
-            .iter()
-            .find(|b| !b.durable_object.is_empty() && !b.d1.is_empty())
-        {
+        let targets = |b: &&Binding| {
+            [&b.durable_object, &b.d1, &b.kv]
+                .iter()
+                .filter(|target| !target.is_empty())
+                .count()
+                + usize::from(b.assets)
+        };
+        match settings.bindings.iter().find(|b| targets(b) > 1) {
             Some(b) => Err(Status::data_loss(format!(
-                "binding {} names both a Durable Object namespace and a D1 database",
+                "binding {} names more than one target",
                 b.name
             ))),
             None => Ok(settings),
         }
+    }
+
+    /// The asset path served for a path with no asset, when `missing` is [`Missing::Fallback`].
+    pub fn fallback_path(&self) -> Option<&str> {
+        (self.missing == Missing::Fallback as i32).then_some(&self.fallback)
     }
 
     pub fn bundle(&self) -> Option<Hash> {
@@ -200,6 +219,24 @@ impl Deployment {
 
     fn is(&self, state: State) -> bool {
         self.state == state as i32
+    }
+}
+
+/// A request path percent-decoded once; an escape that is not one stays as written. `None` when it is not UTF-8.
+pub fn decode_path(path: &str) -> Option<String> {
+    percent_encoding::percent_decode_str(path)
+        .decode_utf8()
+        .ok()
+        .map(Into::into)
+}
+
+/// The path row a decoded request path is served from: without its leading `/`, and a directory's `index.html`.
+pub fn asset_path(path: &str) -> String {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    if path.is_empty() || path.ends_with('/') {
+        format!("{path}index.html")
+    } else {
+        path.to_owned()
     }
 }
 
@@ -851,6 +888,9 @@ impl Deployer {
 
     /// Marks `deployment_id` of `worker_id` deleted, refused while it is active, then releases `files`, the same files
     /// its deploy published. A rerun releases again. Returns the release's CDN revision.
+    ///
+    /// A call or an awake Durable Object that started on the deployment keeps running it, but its `ASSETS` reads miss
+    /// (404) once the release applies: delete a deployment only when nothing should still be running it.
     pub async fn delete(
         &self,
         worker_id: &str,

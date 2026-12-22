@@ -79,13 +79,47 @@ fn a_binding_names_one_target() {
     assert!(with("ns", "").settings().is_ok());
     assert!(with("", "db").settings().is_ok());
     assert!(with("ns", "db").settings().is_err());
-    // Without an owner, a D1 binding could reach any tenant's database.
+    let mut both = with("ns", "");
+    let mut settings = Settings::decode(both.settings.as_slice()).unwrap();
+    settings.bindings[0].assets = true;
+    both.settings = settings.encode_to_vec();
+    assert!(both.settings().is_err());
+    let kv = |durable_object: &str| {
+        let mut deployment = with(durable_object, "");
+        let mut settings = Settings::decode(deployment.settings.as_slice()).unwrap();
+        settings.bindings[0].kv = "namespace".into();
+        deployment.settings = settings.encode_to_vec();
+        deployment
+    };
+    assert!(kv("").settings().is_ok());
+    assert!(kv("ns").settings().is_err());
+    // Assets and a KV namespace are two targets on one binding, and fine on two.
+    let mixed = |names: [&str; 2]| {
+        let mut deployment = kv("");
+        let mut settings = Settings::decode(deployment.settings.as_slice()).unwrap();
+        settings.bindings.push(Binding {
+            name: names[1].into(),
+            assets: true,
+            ..Default::default()
+        });
+        if names[0] == names[1] {
+            settings.bindings.pop();
+            settings.bindings[0].assets = true;
+        }
+        deployment.settings = settings.encode_to_vec();
+        deployment
+    };
+    assert!(mixed(["B", "ASSETS"]).settings().is_ok());
+    assert!(mixed(["B", "B"]).settings().is_err());
+    // Without an owner, a D1 or KV binding could reach any tenant's data.
     let unowned = |deployment| Deployment {
         owner: String::new(),
         ..deployment
     };
     assert!(unowned(with("ns", "")).settings().is_ok());
     assert!(unowned(with("", "db")).settings().is_err());
+    assert!(unowned(kv("")).settings().is_err());
+    assert!(unowned(mixed(["B", "ASSETS"])).settings().is_err());
 }
 
 /// A name binds once, so the host and the shim resolve it alike, and only a date reaches the sandbox's config.

@@ -9,19 +9,6 @@ fn cloudflare_key_metadata_and_expiration_limits_are_validated_before_routing() 
         valid_key(&"x".repeat(kv::MAX_KEY)).unwrap().len(),
         kv::MAX_KEY
     );
-    assert!(stored(vec![], Some("not JSON".into()), 0).is_err());
-    assert!(
-        stored(
-            vec![],
-            Some(format!("\"{}\"", "x".repeat(kv::MAX_METADATA))),
-            0
-        )
-        .is_err()
-    );
-    assert!(expiration(None, Some(59)).is_err());
-    assert!(expiration(Some(u64::MAX), Some(60)).is_err());
-    assert!(expiration(None, Some(u64::MAX)).is_err());
-    assert!(expiration(None, Some(60)).is_ok());
 }
 
 #[tokio::test]

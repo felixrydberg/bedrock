@@ -173,7 +173,7 @@ fn placement_error(status: tonic::Status) -> Error {
 /// Customer code's executor: workerd when configured, otherwise one that refuses every spec.
 fn sandbox_executor(
     config: &ComputeConfig,
-    client: &Arc<Client>,
+    directory: &Arc<bedrock_lib::kv::DirectoryView>,
     tls: Option<Arc<bedrock_lib::transport::tls::Tls>>,
     admin: &bedrock_lib::admin::Admin,
 ) -> Result<Arc<dyn Executor>, ConfigError> {
@@ -206,17 +206,19 @@ fn sandbox_executor(
             })),
             None => None,
         };
+        let client = &directory.client;
         let executor = sandbox::SandboxExecutor::new(
             Arc::new(workerd),
             Arc::new(sandbox::ClientServices {
                 client: client.clone(),
+                directory: directory.clone(),
                 publisher,
             }),
         );
         executor.register(admin, &config.node.location.cell);
         return Ok(Arc::new(executor));
     }
-    let _ = (client, tls, admin);
+    let _ = (directory, tls, admin);
     if let Some(compiled) = &config.compiled {
         compiled.validate(None)?;
     }
@@ -274,7 +276,7 @@ async fn serve(
     let placement = Cells::new(client.clone(), &node.location, siblings);
     let customer = match workers {
         Some(workers) => workers,
-        None => sandbox_executor(&config, &client, tls.clone(), &admin)?,
+        None => sandbox_executor(&config, &directory, tls.clone(), &admin)?,
     };
     let host = ActorHost::new(
         &admin,

@@ -137,7 +137,12 @@ impl Services for Platform {
         unreachable!("no Durable Objects")
     }
 
-    async fn deployment(&self, worker: &str, id: &str, at: u64) -> Result<Deployment, Error> {
+    async fn deployment(
+        &self,
+        worker: &str,
+        id: &str,
+        at: u64,
+    ) -> Result<(String, Deployment), Error> {
         let failed = |status: tonic::Status| Error::Handler(status.to_string());
         let overtaken = std::mem::take(&mut self.1.lock().unwrap().overtaken);
         if overtaken {
@@ -155,6 +160,7 @@ impl Services for Platform {
         deploy::get(&self.0, &id, at)
             .await
             .map_err(failed)?
+            .map(|record| (id, record))
             .ok_or_else(|| Error::Unsupported("no live deployment".into()))
     }
 
