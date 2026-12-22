@@ -139,9 +139,18 @@ async fn compute() {
                         let op = HostOp::Asset {
                             binding: "ASSETS".into(),
                             path: path.into(),
+                            head: false,
                         };
                         return match host.handle(op, Default::default()).await? {
                             HostReply::Response(response) => Ok(response),
+                            HostReply::Asset { content_type, body } => Ok(pb::HttpResponse {
+                                status: 200,
+                                headers: vec![pb::Header {
+                                    name: "content-type".into(),
+                                    value: content_type,
+                                }],
+                                body: body.to_vec(),
+                            }),
                             HostReply::Json(json) => panic!("an asset answered {json}"),
                         };
                     }

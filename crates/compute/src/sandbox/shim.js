@@ -218,8 +218,15 @@ function assets(binding, call) {
         const path = typeof input === "string" && input.startsWith("/");
         const request = new Request(path ? `http://assets${input}` : input, init);
         if (!["GET", "HEAD"].includes(request.method)) return new Response("method not allowed", { status: 405 });
-        const response = await host(owner, { op: "asset", binding: binding.name, path: new URL(request.url).pathname });
-        return request.method === "HEAD" ? new Response(null, response) : response;
+        const head = request.method === "HEAD";
+        const { pathname } = new URL(request.url);
+        const response = await host(owner, { op: "asset", binding: binding.name, path: pathname, head });
+        if (!head) return response;
+        const reply = new Response(null, response);
+        const size = response.headers.get("bedrock-asset-size");
+        if (size !== null) reply.headers.set("content-length", size);
+        reply.headers.delete("bedrock-asset-size");
+        return reply;
       })();
       wait(owner, sent);
       return sent;

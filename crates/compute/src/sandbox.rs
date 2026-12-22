@@ -66,7 +66,7 @@ use rusqlite::types::{Value, ValueRef};
 use rusqlite::{OptionalExtension, Transaction};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
-use tokio::sync::{OnceCell, RwLock, Semaphore};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, RwLock, Semaphore};
 use tonic::{Request, Response, Status};
 
 use crate::actors::storage::{self, Storage};
@@ -234,10 +234,12 @@ pub enum HostOp {
         path: D1Path,
     },
     /// The `ASSETS` binding's `fetch` (#188 / S-21); `path` is the URL's, still percent-encoded. Answers the asset, or
-    /// a 404.
+    /// a 404. For a HEAD, a found asset answers its headers and [`ASSET_SIZE`] without being read.
     Asset {
         binding: String,
         path: String,
+        #[serde(default)]
+        head: bool,
     },
 }
 
@@ -246,6 +248,27 @@ pub enum HostOp {
 pub enum D1Path {
     Query,
     Raw,
+}
+
+/// The asset bytes the `ASSETS` binding holds at once on one host, over all its Workers. A read over it fails at once
+/// rather than wait, as the code that holds the rest may itself be waiting for this read.
+// ponytail: one Worker can take all of it; stream assets as the Gateway does once reads are refused in practice.
+const ASSET_MEMORY: usize = 1 << 30;
+
+/// The header with an asset's size in the answer to a HEAD, which the shim turns into `content-length`: the transport
+/// writes its own for the empty body.
+const ASSET_SIZE: &str = "bedrock-asset-size";
+
+/// An asset's bytes and their share of [`ASSET_MEMORY`].
+struct Held {
+    body: Bytes,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
+    }
 }
 
 /// Cloudflare's D1 queries per Worker invocation (Workers Paid); a batch counts as one.
@@ -262,6 +285,11 @@ pub struct Statement {
 pub enum HostReply {
     Json(Json),
     Response(pb::HttpResponse),
+    /// An asset's bytes, which count against the host's [`ASSET_MEMORY`] until the last reference to them is dropped.
+    Asset {
+        content_type: String,
+        body: Bytes,
+    },
 }
 
 /// The host side of the storage channel and the bindings, served outside the sandbox.
@@ -461,6 +489,8 @@ pub struct SandboxExecutor {
     /// Compiled-cache lookups and background compiles by outcome.
     cache: Family<Outcome, Counter>,
     compiles: Arc<Semaphore>,
+    /// [`ASSET_MEMORY`], in bytes.
+    asset_memory: Arc<Semaphore>,
     // ponytail: every Worker this host ran stays warm until the process ends; evict the least recently used once a
     // host runs more Workers than fit.
     warm: Mutex<Warm>,
@@ -474,6 +504,7 @@ impl SandboxExecutor {
             services,
             cache: Family::default(),
             compiles: Arc::new(Semaphore::new(COMPILES)),
+            asset_memory: Arc::new(Semaphore::new(ASSET_MEMORY)),
             warm: Mutex::default(),
             instances: Default::default(),
         }
@@ -671,6 +702,7 @@ impl Executor for SandboxExecutor {
                 deployment_id,
                 record,
                 services: self.services.clone(),
+                asset_memory: self.asset_memory.clone(),
                 alarm_written: AtomicBool::new(false),
             }),
         }))
@@ -794,6 +826,8 @@ struct Host {
     deployment_id: String,
     record: Deployment,
     services: Arc<dyn Services>,
+    /// The executor's.
+    asset_memory: Arc<Semaphore>,
     /// Set by an alarm write, so an alarm handler that set one is not cleared after it.
     alarm_written: AtomicBool,
 }
@@ -862,7 +896,11 @@ impl Host {
                 headers,
             } => return self.fetch(&binding, id, method, url, headers, body).await,
             HostOp::D1 { binding, path } => return self.d1(&binding, path, body).await,
-            HostOp::Asset { binding, path } => return self.asset(&binding, &path).await,
+            HostOp::Asset {
+                binding,
+                path,
+                head,
+            } => return self.asset(&binding, &path, head).await,
             HostOp::Sql { statements } => {
                 Json::Array(self.transaction(|tx| execute(tx, &statements)).await?)
             }
@@ -927,24 +965,23 @@ impl Host {
 
     /// The `ASSETS` binding's answer for `path`, resolved as the Gateway resolves it. An unavailable read is an error,
     /// never a 404.
-    async fn asset(&self, binding: &str, path: &str) -> Result<HostReply, Error> {
+    async fn asset(&self, binding: &str, path: &str, head: bool) -> Result<HostReply, Error> {
         self.settings
             .bindings
             .iter()
             .find(|b| b.name == binding && b.assets)
             .ok_or_else(|| Error::Handler(format!("no assets binding {binding}")))?;
-        let answer = |status, content_type: String, body| {
+        let header = |name: &str, value: String| pb::Header {
+            name: name.into(),
+            value,
+        };
+        let plain = |status, body: &str| {
             Ok(HostReply::Response(pb::HttpResponse {
                 status,
-                headers: vec![pb::Header {
-                    name: "content-type".into(),
-                    value: content_type,
-                }],
-                body,
+                headers: vec![header("content-type", "text/plain; charset=utf-8".into())],
+                body: body.into(),
             }))
         };
-        let plain =
-            |status, body: &str| answer(status, "text/plain; charset=utf-8".into(), body.into());
         let Some(path) = deploy::decode_path(path) else {
             return plain(400, "path is not UTF-8");
         };
@@ -961,6 +998,16 @@ impl Host {
         let Some(row) = row else {
             return plain(404, "not found");
         };
+        if head {
+            return Ok(HostReply::Response(pb::HttpResponse {
+                status: 200,
+                headers: vec![
+                    header("content-type", row.content_type),
+                    header(ASSET_SIZE, row.size.to_string()),
+                ],
+                body: Vec::new(),
+            }));
+        }
         // ponytail: held whole, where the Gateway streams; stream it once a Worker needs an asset it cannot answer.
         if row.size > bedrock_lib::kv::MAX_MESSAGE_BYTES as u64 {
             return Err(Error::Handler(format!(
@@ -968,8 +1015,18 @@ impl Host {
                 row.size
             )));
         }
+        let _permit = self
+            .asset_memory
+            .clone()
+            .try_acquire_many_owned(row.size as u32)
+            .map_err(|_| {
+                Error::Handler("this host is reading too many assets at once; try again".into())
+            })?;
         let body = self.services.bundle(&row.sha256).await?;
-        answer(200, row.content_type, body.to_vec())
+        Ok(HostReply::Asset {
+            content_type: row.content_type,
+            body: Bytes::from_owner(Held { body, _permit }),
+        })
     }
 
     async fn fetch(

@@ -146,7 +146,7 @@ async fn sql(host: &dyn HostChannel, statements: &[&str]) -> Result<serde_json::
         .await?
     {
         HostReply::Json(results) => Ok(results),
-        HostReply::Response(_) => unreachable!(),
+        HostReply::Response(_) | HostReply::Asset { .. } => unreachable!(),
     }
 }
 

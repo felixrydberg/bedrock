@@ -19,8 +19,14 @@ export default {
       return new Response(`${id}|${reply.status}|${reply.headers.get("x-object")}|${await reply.text()}`);
     }
     if (url.pathname === "/throw") throw new Error("boom");
+    if (url.pathname === "/asset-head") return env.ASSETS.fetch("/a%20b.js", { method: "HEAD" });
     if (url.pathname === "/assets") {
-      const seen = async (reply) => [reply.status, reply.headers.get("content-type"), await reply.text()];
+      const seen = async (reply) => [
+        reply.status,
+        reply.headers.get("content-type"),
+        reply.headers.get("content-length"),
+        await reply.text(),
+      ];
       return Response.json([
         await seen(await env.ASSETS.fetch("/a%20b.js?v=1")),
         await seen(await env.ASSETS.fetch(new Request("https://example.com/missing"))),
@@ -226,18 +232,36 @@ impl HostChannel for Memory {
                 }));
             }
             // The path arrives still encoded, without the query.
-            HostOp::Asset { binding, path } => {
+            HostOp::Asset {
+                binding,
+                path,
+                head,
+            } => {
                 assert_eq!(binding, "ASSETS");
-                let (status, content_type, body) = match path.as_str() {
-                    "/a%20b.js" => (200, "text/javascript", "js"),
-                    _ => (404, "text/plain", "not found"),
+                let header = |name: &str, value: &str| pb::Header {
+                    name: name.into(),
+                    value: value.into(),
+                };
+                let (status, headers, body) = match (path.as_str(), head) {
+                    ("/a%20b.js", false) => {
+                        return Ok(HostReply::Asset {
+                            content_type: "text/javascript".into(),
+                            body: Bytes::from_static(b"js"),
+                        });
+                    }
+                    ("/a%20b.js", true) => (
+                        200,
+                        vec![
+                            header("content-type", "text/javascript"),
+                            header(crate::sandbox::ASSET_SIZE, "2"),
+                        ],
+                        "",
+                    ),
+                    _ => (404, vec![header("content-type", "text/plain")], "not found"),
                 };
                 return Ok(HostReply::Response(pb::HttpResponse {
                     status,
-                    headers: vec![pb::Header {
-                        name: "content-type".into(),
-                        value: content_type.into(),
-                    }],
+                    headers,
                     body: body.into(),
                 }));
             }
@@ -390,11 +414,27 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
     assert_eq!(
         serde_json::from_slice::<Json>(&reply.body).unwrap(),
         json!([
-            [200, "text/javascript", "js"],
-            [404, "text/plain", "not found"],
-            [200, "text/javascript", ""],
-            [405, "text/plain;charset=UTF-8", "method not allowed"]
+            [200, "text/javascript", "2", "js"],
+            [404, "text/plain", "9", "not found"],
+            [200, "text/javascript", "2", ""],
+            [405, "text/plain;charset=UTF-8", null, "method not allowed"]
         ])
+    );
+    // A Worker may answer with that HEAD as it is, though its length is not its body's.
+    let reply = loaded
+        .call(
+            &Target::Worker,
+            request("GET", "https://example.com/asset-head", ""),
+            channel.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!((reply.status, reply.body.len()), (200, 0));
+    assert!(
+        reply
+            .headers
+            .iter()
+            .all(|h| h.name != crate::sandbox::ASSET_SIZE)
     );
 
     // The D1 binding through the shim: batches, bound blobs, `first`, `raw`, and Cloudflare's errors.

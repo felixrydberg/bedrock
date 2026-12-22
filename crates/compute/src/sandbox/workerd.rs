@@ -521,6 +521,9 @@ async fn op(
             }
             builder.body(Full::new(Bytes::from(response.body)))
         }
+        Ok(HostReply::Asset { content_type, body }) => hyper::Response::builder()
+            .header("content-type", content_type)
+            .body(Full::new(body)),
         Err(error) => hyper::Response::builder()
             .status(500)
             .header("bedrock-error", "1")

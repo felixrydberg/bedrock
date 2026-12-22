@@ -304,6 +304,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
         deployment_id: String::new(),
         record: Deployment::default(),
         services: Arc::new(Slow::default()),
+        asset_memory: Arc::new(Semaphore::new(0)),
         alarm_written: AtomicBool::new(false),
     };
     for op in [
@@ -383,6 +384,90 @@ async fn a_dead_process_fails_its_call_as_lost_and_is_launched_again() {
     assert_eq!(sandbox.launches.load(Ordering::SeqCst), 2);
 }
 
+/// One deployment, `d`, whose every asset is 6 bytes, except `huge`, of 1 GiB; reading that one is a bug.
+struct Assets;
+
+#[async_trait]
+impl Services for Assets {
+    async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
+        unreachable!()
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+        unreachable!()
+    }
+    async fn path_row(&self, id: &str, path: &str, _: u64) -> Result<Option<PathRow>, Error> {
+        assert_eq!(id, "d");
+        Ok(Some(PathRow {
+            sha256: Hash::of(path.as_bytes()),
+            content_type: "text/plain".into(),
+            size: if path == "huge" { 1 << 30 } else { 6 },
+        }))
+    }
+    async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
+        assert_ne!(*hash, Hash::of(b"huge"));
+        Ok(Bytes::from_static(b"asset!"))
+    }
+    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+        unreachable!()
+    }
+}
+
+/// Assets count against the host's memory for as long as their bytes are held, and a read over it is refused at once.
+/// A HEAD reads no asset, so it needs none and has no size limit.
+#[tokio::test]
+async fn held_assets_are_bounded_and_a_head_reads_none() {
+    let host = Host {
+        storage: None,
+        settings: Arc::new(Settings {
+            bindings: vec![Binding {
+                name: "ASSETS".into(),
+                assets: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        deployment_id: "d".into(),
+        record: Deployment::default(),
+        services: Arc::new(Assets),
+        asset_memory: Arc::new(Semaphore::new(12)),
+        alarm_written: AtomicBool::new(false),
+    };
+    let fetch = |path: &str, head| {
+        let op = HostOp::Asset {
+            binding: "ASSETS".into(),
+            path: path.into(),
+            head,
+        };
+        host.handle(op, Bytes::new())
+    };
+    let body = |reply| match reply {
+        Ok(HostReply::Asset { body, .. }) => body,
+        other => panic!("{other:?}"),
+    };
+    let first = body(fetch("/a", false).await);
+    let second = body(fetch("/b", false).await);
+    assert_eq!(first, "asset!");
+    assert!(matches!(fetch("/c", false).await, Err(Error::Handler(_))));
+    match fetch("/huge", true).await {
+        Ok(HostReply::Response(response)) => {
+            assert_eq!((response.status, response.body.len()), (200, 0));
+            let size = response.headers.iter().find(|h| h.name == ASSET_SIZE);
+            assert_eq!(size.unwrap().value, (1u64 << 30).to_string());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        fetch("/huge", false).await,
+        Err(Error::Handler(_))
+    ));
+    // A slice still holds the whole asset.
+    let slice = second.slice(1..2);
+    drop(second);
+    assert!(fetch("/c", false).await.is_err());
+    drop(slice);
+    body(fetch("/c", false).await);
+}
+
 /// Answers every D1 query with an empty result and counts them (#119 / S-11).
 #[derive(Default)]
 struct Databases(Mutex<Vec<(pb::Actor, pb::HttpRequest)>>);
@@ -434,6 +519,7 @@ async fn d1_bindings_send_query_requests_and_a_call_has_at_most_1000() {
                 ..Default::default()
             },
             services: services.clone(),
+            asset_memory: Arc::new(Semaphore::new(0)),
             alarm_written: AtomicBool::new(false),
         }),
         open: RwLock::new(true),
