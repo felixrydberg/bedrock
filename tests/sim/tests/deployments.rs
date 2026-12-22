@@ -37,7 +37,7 @@ use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
 use bedrock_lib::transport::Peers;
 use bedrock_lib::volume as pb;
 use bedrock_sim::harness::{self, spawn};
-use futures_util::FutureExt;
+use futures_util::{FutureExt, TryStreamExt};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use madsim::runtime::Handle;
@@ -143,13 +143,15 @@ async fn compute() {
                         };
                         return match host.handle(op, Default::default()).await? {
                             HostReply::Response(response) => Ok(response),
-                            HostReply::Asset { content_type, body } => Ok(pb::HttpResponse {
+                            HostReply::Asset {
+                                content_type, body, ..
+                            } => Ok(pb::HttpResponse {
                                 status: 200,
                                 headers: vec![pb::Header {
                                     name: "content-type".into(),
                                     value: content_type,
                                 }],
-                                body: body.to_vec(),
+                                body: body.0.try_collect::<Vec<_>>().await?.concat(),
                             }),
                             HostReply::Json(json) => panic!("an asset answered {json}"),
                         };

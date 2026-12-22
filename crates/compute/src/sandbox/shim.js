@@ -15,6 +15,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 const objects = new Map();
 const ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
 const NULL_BODY = [101, 204, 205, 304];
+// The most a response may hold (`kv::MAX_MESSAGE_BYTES`): the host refuses more once it has it all.
+const MAX_RESPONSE = 256 << 20;
 // The call whose code is running: work an event left behind keeps its own call, so it never acts as a later event.
 const current = new AsyncLocalStorage();
 
@@ -35,6 +37,10 @@ export default {
     try {
       const response = await current.run(call, () => dispatch(meta, request, env.BEDROCK, call));
       const status = response?.status ?? 204;
+      // An asset passed through says its length, so one too large is refused before it is held here.
+      if (response?.body && Number(response.headers.get("content-length")) > MAX_RESPONSE) {
+        throw new Error("the response exceeds the message size limit");
+      }
       const body = NULL_BODY.includes(status) ? null : await response.arrayBuffer();
       // The output gate: the response leaves only after every op of this call has finished.
       await settle(call);

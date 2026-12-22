@@ -10,6 +10,7 @@ axum.workspace = true
 figment.workspace = true
 # `uuid()` draws from the runtime RNG, seeded under madsim.
 madsim.workspace = true
+futures-util.workspace = true
 percent-encoding = "2"
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client"] }

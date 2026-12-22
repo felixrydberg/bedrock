@@ -11,6 +11,9 @@
 //!   names its call `id`, a newline, then the op's payload (a stub `fetch`'s request body). The answer is JSON, a stub's
 //!   response, or a `bedrock-error` header and the error.
 //!
+//! An asset's answer is streamed with its `content-length`, so a read that fails closes the connection short and the
+//! code's read of the body fails. workerd closes the connection of one still unread when the event ends.
+//!
 //! The process, its files and its sockets go when the [`Loaded`] is dropped. File and process access stays here.
 // Adapter code: the bundle's files and the workerd child process are OS resources by design (B-23a); the module is not
 // built under madsim.
@@ -27,8 +30,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bedrock_lib::volume as pb;
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use futures_util::TryStreamExt;
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
 use hyper_util::rt::TokioIo;
 use prost::bytes::Bytes;
 use serde::Deserialize;
@@ -483,10 +488,18 @@ struct Envelope {
     op: HostOp,
 }
 
+type Reply = UnsyncBoxBody<Bytes, Error>;
+
+fn full(body: impl Into<Bytes>) -> Reply {
+    Full::new(body.into())
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
+
 async fn op(
     request: hyper::Request<Incoming>,
     calls: Calls,
-) -> Result<hyper::Response<Full<Bytes>>, Infallible> {
+) -> Result<hyper::Response<Reply>, Infallible> {
     let reply = async {
         // Bounded while it arrives: the code chooses an op's size, and it is held before any check.
         let body =
@@ -511,7 +524,7 @@ async fn op(
     let response = match reply {
         Ok(HostReply::Json(value)) => hyper::Response::builder()
             .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(value.to_string()))),
+            .body(full(value.to_string())),
         Ok(HostReply::Response(response)) => {
             let mut builder = hyper::Response::builder().status(response.status as u16);
             for header in response.headers {
@@ -519,21 +532,26 @@ async fn op(
                     builder = builder.header(header.name, header.value);
                 }
             }
-            builder.body(Full::new(Bytes::from(response.body)))
+            builder.body(full(response.body))
         }
-        Ok(HostReply::Asset { content_type, body }) => hyper::Response::builder()
+        Ok(HostReply::Asset {
+            content_type,
+            size,
+            body,
+        }) => hyper::Response::builder()
             .header("content-type", content_type)
-            .body(Full::new(body)),
+            .header("content-length", size)
+            .body(StreamBody::new(body.0.map_ok(Frame::data)).boxed_unsync()),
         Err(error) => hyper::Response::builder()
             .status(500)
             .header("bedrock-error", "1")
-            .body(Full::new(Bytes::from(error.to_string()))),
+            .body(full(error.to_string())),
     };
     Ok(response.unwrap_or_else(|e| {
         hyper::Response::builder()
             .status(500)
             .header("bedrock-error", "1")
-            .body(Full::new(Bytes::from(e.to_string())))
+            .body(full(e.to_string()))
             .expect("a fixed response")
     }))
 }

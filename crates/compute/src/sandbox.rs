@@ -18,7 +18,8 @@
 //!   address: a Durable Object stub's `fetch`, and a D1 binding's query ([`HostOp::D1`], #119 / S-11, at most
 //!   [`D1_QUERIES`] per call), go through this cell's Gateway to the holder (S-08). The `ASSETS` binding (#188 / S-21,
 //!   decision 17) reads the started deployment's path rows and artifacts from the CDN, resolving a path as the Gateway
-//!   does, the fallback page included; a miss is a 404 and never runs the Worker.
+//!   does, the fallback page included; a miss is a 404 and never runs the Worker. An asset is streamed in
+//!   [`cdn::CHUNK`] ranges, each read as the code takes it, so the host never holds it whole.
 //! - **Gates.** The actor host's event lock is the input gate. The output gate: every storage op answers after its
 //!   quorum, the reply leaves only once every op of its call has finished, and ops arriving after that are refused. A
 //!   failed storage op fails the event, whatever the code answered.
@@ -57,6 +58,7 @@ use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::GATEWAY;
 use bedrock_lib::deploy::{self, Deployment, Settings};
 use bedrock_lib::volume as pb;
+use futures_util::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -66,7 +68,7 @@ use rusqlite::types::{Value, ValueRef};
 use rusqlite::{OptionalExtension, Transaction};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
-use tokio::sync::{OnceCell, OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::sync::{OnceCell, RwLock, Semaphore};
 use tonic::{Request, Response, Status};
 
 use crate::actors::storage::{self, Storage};
@@ -250,24 +252,37 @@ pub enum D1Path {
     Raw,
 }
 
-/// The asset bytes the `ASSETS` binding holds at once on one host, over all its Workers. A read over it fails at once
-/// rather than wait, as the code that holds the rest may itself be waiting for this read.
-// ponytail: one Worker can take all of it; stream assets as the Gateway does once reads are refused in practice.
-const ASSET_MEMORY: usize = 1 << 30;
+/// What one call's unfinished `ASSETS` bodies may cost together. Each costs its size, at least [`ASSET_FLOOR`] and at
+/// most one [`cdn::CHUNK`], which is what the host holds of it. A `fetch` over the budget fails at once rather than
+/// wait, as the code may only read the other bodies after this one.
+const ASSET_BUDGET: u32 = 64 << 20;
+const ASSET_FLOOR: u64 = 64 << 10;
 
 /// The header with an asset's size in the answer to a HEAD, which the shim turns into `content-length`: the transport
 /// writes its own for the empty body.
 const ASSET_SIZE: &str = "bedrock-asset-size";
 
-/// An asset's bytes and their share of [`ASSET_MEMORY`].
-struct Held {
-    body: Bytes,
-    _permit: OwnedSemaphorePermit,
+/// An asset's bytes, read from the CDN as they are polled for.
+pub struct AssetBody(pub BoxStream<'static, Result<Bytes, Error>>);
+
+impl std::fmt::Debug for AssetBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AssetBody")
+    }
 }
 
-impl AsRef<[u8]> for Held {
-    fn as_ref(&self) -> &[u8] {
-        &self.body
+/// One call's `ASSETS` bodies: what is left of its [`ASSET_BUDGET`], and whether it has ended.
+struct Bodies {
+    budget: Arc<Semaphore>,
+    ended: Arc<AtomicBool>,
+}
+
+impl Bodies {
+    fn new(budget: u32) -> Self {
+        Self {
+            budget: Arc::new(Semaphore::new(budget as usize)),
+            ended: Arc::default(),
+        }
     }
 }
 
@@ -285,10 +300,11 @@ pub struct Statement {
 pub enum HostReply {
     Json(Json),
     Response(pb::HttpResponse),
-    /// An asset's bytes, which count against the host's [`ASSET_MEMORY`] until the last reference to them is dropped.
+    /// An asset of `size` bytes. Its `body` fails if a read does, and once the call has ended.
     Asset {
         content_type: String,
-        body: Bytes,
+        size: u64,
+        body: AssetBody,
     },
 }
 
@@ -321,7 +337,11 @@ pub trait Services: Send + Sync {
     ) -> Result<Option<PathRow>, Error> {
         Err(Error::Unsupported("these services have no assets".into()))
     }
-    /// The artifact with this SHA-256: a bundle or an asset.
+    /// The artifact with this SHA-256 and `size` in [`cdn::CHUNK`] ranges, the first already read.
+    async fn asset(&self, _hash: &Hash, _size: u64) -> Result<AssetBody, Error> {
+        Err(Error::Unsupported("these services have no assets".into()))
+    }
+    /// The bundle with this SHA-256.
     async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error>;
     /// A binding's event for another actor, through this cell's Gateway; answers the actor's payload.
     async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error>;
@@ -420,6 +440,14 @@ impl Services for ClientServices {
             .map_err(unavailable)
     }
 
+    async fn asset(&self, hash: &Hash, size: u64) -> Result<AssetBody, Error> {
+        let body = cdn::get_artifact_stream(self.client.clone(), *hash, size, cdn::CHUNK)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| Error::Handler("the CDN has no such artifact".into()))?;
+        Ok(AssetBody(body.map_err(unavailable).boxed()))
+    }
+
     async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
         cdn::get_artifact_whole(&self.client, hash)
             .await
@@ -489,8 +517,6 @@ pub struct SandboxExecutor {
     /// Compiled-cache lookups and background compiles by outcome.
     cache: Family<Outcome, Counter>,
     compiles: Arc<Semaphore>,
-    /// [`ASSET_MEMORY`], in bytes.
-    asset_memory: Arc<Semaphore>,
     // ponytail: every Worker this host ran stays warm until the process ends; evict the least recently used once a
     // host runs more Workers than fit.
     warm: Mutex<Warm>,
@@ -504,7 +530,6 @@ impl SandboxExecutor {
             services,
             cache: Family::default(),
             compiles: Arc::new(Semaphore::new(COMPILES)),
-            asset_memory: Arc::new(Semaphore::new(ASSET_MEMORY)),
             warm: Mutex::default(),
             instances: Default::default(),
         }
@@ -702,7 +727,6 @@ impl Executor for SandboxExecutor {
                 deployment_id,
                 record,
                 services: self.services.clone(),
-                asset_memory: self.asset_memory.clone(),
                 alarm_written: AtomicBool::new(false),
             }),
         }))
@@ -732,10 +756,12 @@ impl Running {
             open: RwLock::new(true),
             failed: Mutex::new(None),
             d1_queries: AtomicU64::new(0),
+            bodies: Bodies::new(ASSET_BUDGET),
         });
         let reply = self.loaded.call(&self.target, call, gate.clone()).await;
         // The output gate: wait for every op of this call, refuse later ones, and fail the event if storage failed.
         *gate.open.write().await = false;
+        gate.bodies.ended.store(true, Ordering::Release);
         // A dead process lost the instance: the actor host drops this wake on a volume error, so the next event starts
         // a new one. The failed event is answered, not replayed.
         if reply.is_err() && !self.loaded.alive() {
@@ -785,6 +811,7 @@ struct Gate {
     open: RwLock<bool>,
     failed: Mutex<Option<Error>>,
     d1_queries: AtomicU64,
+    bodies: Bodies,
 }
 
 #[async_trait]
@@ -802,7 +829,7 @@ impl HostChannel for Gate {
             )));
         }
         // The permit is held until a failure is recorded, so the closing gate sees it.
-        match self.host.handle(op, body).await {
+        match self.host.handle(op, body, &self.bodies).await {
             Err(Error::Volume(error)) => {
                 let detail = format!("storage failed: {error}");
                 self.failed
@@ -826,8 +853,6 @@ struct Host {
     deployment_id: String,
     record: Deployment,
     services: Arc<dyn Services>,
-    /// The executor's.
-    asset_memory: Arc<Semaphore>,
     /// Set by an alarm write, so an alarm handler that set one is not cleared after it.
     alarm_written: AtomicBool,
 }
@@ -886,7 +911,7 @@ impl Host {
         Ok(self.storage()?.sql_until(at, f).await?.map_err(sql)?.0)
     }
 
-    async fn handle(&self, op: HostOp, body: Bytes) -> Result<HostReply, Error> {
+    async fn handle(&self, op: HostOp, body: Bytes, bodies: &Bodies) -> Result<HostReply, Error> {
         let reply = match op {
             HostOp::Fetch {
                 binding,
@@ -900,7 +925,7 @@ impl Host {
                 binding,
                 path,
                 head,
-            } => return self.asset(&binding, &path, head).await,
+            } => return self.asset(&binding, &path, head, bodies).await,
             HostOp::Sql { statements } => {
                 Json::Array(self.transaction(|tx| execute(tx, &statements)).await?)
             }
@@ -965,7 +990,13 @@ impl Host {
 
     /// The `ASSETS` binding's answer for `path`, resolved as the Gateway resolves it. An unavailable read is an error,
     /// never a 404.
-    async fn asset(&self, binding: &str, path: &str, head: bool) -> Result<HostReply, Error> {
+    async fn asset(
+        &self,
+        binding: &str,
+        path: &str,
+        head: bool,
+        bodies: &Bodies,
+    ) -> Result<HostReply, Error> {
         self.settings
             .bindings
             .iter()
@@ -1008,24 +1039,27 @@ impl Host {
                 body: Vec::new(),
             }));
         }
-        // ponytail: held whole, where the Gateway streams; stream it once a Worker needs an asset it cannot answer.
-        if row.size > bedrock_lib::kv::MAX_MESSAGE_BYTES as u64 {
-            return Err(Error::Handler(format!(
-                "an asset of {} bytes is too large for the ASSETS binding",
-                row.size
-            )));
-        }
-        let _permit = self
-            .asset_memory
+        let cost = row.size.clamp(ASSET_FLOOR, cdn::CHUNK) as u32;
+        let permit = bodies
+            .budget
             .clone()
-            .try_acquire_many_owned(row.size as u32)
+            .try_acquire_many_owned(cost)
             .map_err(|_| {
-                Error::Handler("this host is reading too many assets at once; try again".into())
+                Error::Handler("too many unread assets; read or cancel their bodies".into())
             })?;
-        let body = self.services.bundle(&row.sha256).await?;
+        let body = self.services.asset(&row.sha256, row.size).await?.0;
+        let held = (body, permit, bodies.ended.clone());
+        let body = stream::try_unfold(held, |(mut body, permit, ended)| async move {
+            if ended.load(Ordering::Acquire) {
+                return Err(Error::Handler("the event has finished".into()));
+            }
+            let piece = body.try_next().await?;
+            Ok(piece.map(|piece| (piece, (body, permit, ended))))
+        });
         Ok(HostReply::Asset {
             content_type: row.content_type,
-            body: Bytes::from_owner(Held { body, _permit }),
+            size: row.size,
+            body: AssetBody(body.boxed()),
         })
     }
 

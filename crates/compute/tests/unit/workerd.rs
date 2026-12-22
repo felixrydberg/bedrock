@@ -1,13 +1,18 @@
 //! The workerd adapter and its shim against a real workerd, over an in-memory host. Skipped, with a note, when no
 //! workerd binary is found (`BEDROCK_WORKERD`, else `workerd` on `PATH`).
 
-use bedrock_lib::cdn::Hash;
-use bedrock_lib::deploy::{Binding, Settings};
+use bedrock_lib::cdn::{Hash, PathRow};
+use bedrock_lib::deploy::{Binding, Deployment, Settings};
 use rusqlite::Connection;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use bedrock_lib::actors::ActorNamespace;
+use futures_util::stream;
 
 use super::*;
 use crate::builtin::d1;
-use crate::sandbox::{execute, kv};
+use crate::sandbox::{AssetBody, Host, Running, Services, execute, kv};
 
 const BUNDLE: &str = r#"
 export default {
@@ -19,11 +24,6 @@ export default {
       return new Response(`${id}|${reply.status}|${reply.headers.get("x-object")}|${await reply.text()}`);
     }
     if (url.pathname === "/throw") throw new Error("boom");
-    if (url.pathname === "/asset-unread") {
-      const unread = await env.ASSETS.fetch("/large");
-      await env.ASSETS.fetch("/large-held");
-      return new Response(String((await unread.arrayBuffer()).byteLength));
-    }
     if (url.pathname === "/asset-head") return env.ASSETS.fetch("/a%20b.js", { method: "HEAD" });
     if (url.pathname === "/assets") {
       const seen = async (reply) => [
@@ -249,22 +249,12 @@ impl HostChannel for Memory {
                 };
                 let (status, headers, body) = match (path.as_str(), head) {
                     ("/a%20b.js", false) => {
+                        let piece = Ok(Bytes::from_static(b"js"));
                         return Ok(HostReply::Asset {
                             content_type: "text/javascript".into(),
-                            body: Bytes::from_static(b"js"),
+                            size: 2,
+                            body: AssetBody(Box::pin(futures_util::stream::iter([piece]))),
                         });
-                    }
-                    ("/large", false) => {
-                        return Ok(HostReply::Asset {
-                            content_type: "text/plain".into(),
-                            body: Bytes::from_owner(Large(vec![0; LARGE])),
-                        });
-                    }
-                    // Time for the transport to take what it will of the body nobody reads.
-                    ("/large-held", false) => {
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        assert!(!LARGE_DROPPED.load(Ordering::SeqCst), "freed unread");
-                        (200, vec![], "")
                     }
                     ("/a%20b.js", true) => (
                         200,
@@ -309,24 +299,6 @@ impl HostChannel for Memory {
 }
 
 use serde_json::{Value as Json, json};
-
-const LARGE: usize = 32 << 20;
-static LARGE_DROPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// An asset's bytes that say when they are freed.
-struct Large(Vec<u8>);
-
-impl AsRef<[u8]> for Large {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl Drop for Large {
-    fn drop(&mut self) {
-        LARGE_DROPPED.store(true, Ordering::SeqCst);
-    }
-}
 
 /// `BEDROCK_WORKERD`, which must name a file, else `workerd` on `PATH`, else none.
 fn binary() -> Option<PathBuf> {
@@ -455,17 +427,6 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
             [405, "text/plain;charset=UTF-8", null, "method not allowed"]
         ])
     );
-    // The host's share of an asset is held while the code has not read it, and freed once it has.
-    let reply = loaded
-        .call(
-            &Target::Worker,
-            request("GET", "https://example.com/asset-unread", ""),
-            channel.clone(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(text(&reply), LARGE.to_string());
-    assert!(LARGE_DROPPED.load(Ordering::SeqCst));
     // A Worker may answer with that HEAD as it is, though its length is not its body's.
     let reply = loaded
         .call(
@@ -760,4 +721,231 @@ fn workerd_dies_with_its_host() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+const ASSET_BUNDLE: &str = r#"
+const get = (env, name) => env.ASSETS.fetch(`/${name}`);
+// Reads a body piece by piece: its length and whether every byte is its megabyte's number, or how it failed.
+async function drain(reply) {
+  let length = 0;
+  let intact = true;
+  try {
+    for await (const chunk of reply.body) {
+      for (let i = 0; i < chunk.length; i += 4093) intact &&= chunk[i] === ((length + i) >> 20) % 251;
+      length += chunk.length;
+    }
+  } catch {
+    return { length, failed: true };
+  }
+  return { length, intact };
+}
+export default {
+  async fetch(request, env) {
+    const name = new URL(request.url).pathname.slice(1);
+    if (name === "read") return Response.json(await drain(await get(env, "big")));
+    if (name === "unread") {
+      const open = (globalThis.kept = []);
+      let refused;
+      try {
+        for (let i = 0; i < 100; i++) open.push(await get(env, "big"));
+      } catch (error) {
+        refused = error.message;
+      }
+      // A cancelled body gives its share back, once the host has seen the connection close.
+      await open[0].body.cancel();
+      let again = false;
+      for (let i = 0; i < 100 && !again; i++) {
+        try {
+          open.push(await get(env, "big"));
+          again = true;
+        } catch {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      }
+      return Response.json({ opened: open.length - (again ? 1 : 0), refused, again });
+    }
+    if (name === "broken") {
+      let whole;
+      try {
+        await (await get(env, "broken")).arrayBuffer();
+        whole = "complete";
+      } catch {
+        whole = "failed";
+      }
+      return Response.json({ whole, pieces: await drain(await get(env, "broken")) });
+    }
+    return get(env, name.replace("through-", ""));
+  }
+};
+"#;
+
+/// `big` is over the budget of a call, `broken` fails after its first piece, `huge` is over any response.
+#[derive(Default)]
+struct Streamed {
+    /// Bodies alive.
+    live: Arc<AtomicUsize>,
+    /// Pieces read, of all bodies.
+    pieces: Arc<AtomicUsize>,
+}
+
+const MIB: usize = 1 << 20;
+const BIG: usize = 80 * MIB;
+
+struct Live(Arc<AtomicUsize>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl Services for Streamed {
+    async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
+        unreachable!()
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+        unreachable!()
+    }
+    async fn path_row(&self, _: &str, path: &str, _: u64) -> Result<Option<PathRow>, Error> {
+        let size = match path {
+            "big" => BIG,
+            "broken" => 4 * MIB,
+            "huge" => 300 * MIB,
+            _ => return Ok(None),
+        };
+        Ok(Some(PathRow {
+            sha256: Hash::of(path.as_bytes()),
+            content_type: "application/octet-stream".into(),
+            size: size as u64,
+        }))
+    }
+    async fn asset(&self, hash: &Hash, size: u64) -> Result<AssetBody, Error> {
+        self.live.fetch_add(1, Ordering::SeqCst);
+        let held = (Live(self.live.clone()), self.pieces.clone());
+        let broken = *hash == Hash::of(b"broken");
+        let body = stream::unfold((0, held), move |(at, held)| async move {
+            if at == size as usize / MIB {
+                return None;
+            }
+            held.1.fetch_add(1, Ordering::SeqCst);
+            let piece = if broken && at > 0 {
+                // After the headers and the first piece have gone.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Err(Error::Handler("the read failed".into()))
+            } else {
+                Ok(Bytes::from(vec![(at % 251) as u8; MIB]))
+            };
+            Some((piece, (at + 1, held)))
+        });
+        Ok(AssetBody(Box::pin(body)))
+    }
+    async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
+        unreachable!()
+    }
+    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+        unreachable!()
+    }
+}
+
+/// The host's `ASSETS` streaming under a real workerd: an asset over a call's budget arrives intact, unread bodies are
+/// bounded and go with their call, and a body whose read fails never looks complete.
+#[tokio::test]
+async fn assets_stream_through_workerd() {
+    let Some(binary) = binary() else {
+        eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("bws-{}", std::process::id()));
+    let sandbox = Workerd::new(WorkerdConfig {
+        binary,
+        dir: dir.clone(),
+        compatibility_date: "2025-09-01".into(),
+    });
+    let settings = Settings {
+        bindings: vec![Binding {
+            name: "ASSETS".into(),
+            assets: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let loaded = sandbox
+        .launch(Arc::new(Bundle {
+            hash: Hash::of(ASSET_BUNDLE.as_bytes()),
+            code: Bytes::from_static(ASSET_BUNDLE.as_bytes()),
+            settings: settings.clone(),
+            compiled: None,
+        }))
+        .await
+        .unwrap();
+    let services = Arc::new(Streamed::default());
+    let running = Running {
+        loaded,
+        target: Target::Worker,
+        host: Arc::new(Host {
+            storage: None,
+            settings: Arc::new(settings),
+            deployment_id: "d".into(),
+            record: Deployment::default(),
+            services: services.clone(),
+            alarm_written: false.into(),
+        }),
+    };
+    let get = async |path: &str| {
+        let url = format!("https://example.com/{path}");
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            running.run(request("GET", &url, "")),
+        )
+        .await
+        .expect("an answer")
+    };
+    let json =
+        async |path: &str| serde_json::from_slice::<Json>(&get(path).await.unwrap().body).unwrap();
+    let freed = async || {
+        for _ in 0..500 {
+            if services.live.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("bodies outlive their call: {:?}", services.live);
+    };
+
+    assert_eq!(json("read").await, json!({ "length": BIG, "intact": true }));
+    freed().await;
+
+    services.pieces.store(0, Ordering::SeqCst);
+    let unread = json("unread").await;
+    assert_eq!(
+        (&unread["opened"], &unread["again"]),
+        (&json!(64), &json!(true))
+    );
+    assert!(
+        unread["refused"]
+            .as_str()
+            .unwrap()
+            .contains("too many unread assets"),
+        "{unread}"
+    );
+    freed().await;
+    // Backpressure: what nobody reads is not fetched.
+    let pieces = services.pieces.load(Ordering::SeqCst);
+    assert!(pieces < 65 * 8, "{pieces} pieces");
+
+    let broken = json("broken").await;
+    assert_eq!(broken["whole"], "failed");
+    assert_eq!(broken["pieces"]["failed"], true, "{broken}");
+    // Passed through as the response, a failed read fails the call.
+    assert!(get("through-broken").await.is_err());
+    freed().await;
+
+    let error = get("through-huge").await.unwrap_err().to_string();
+    assert!(error.contains("message size limit"), "{error}");
+    freed().await;
+
+    drop(running);
+    drop(sandbox);
+    let _ = std::fs::remove_dir_all(dir);
 }

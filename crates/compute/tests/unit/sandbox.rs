@@ -304,7 +304,6 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
         deployment_id: String::new(),
         record: Deployment::default(),
         services: Arc::new(Slow::default()),
-        asset_memory: Arc::new(Semaphore::new(0)),
         alarm_written: AtomicBool::new(false),
     };
     for op in [
@@ -315,7 +314,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
         HostOp::Get { keys: vec![] },
     ] {
         assert!(matches!(
-            host.handle(op, Bytes::new()).await,
+            host.handle(op, Bytes::new(), &Bodies::new(0)).await,
             Err(Error::Handler(_))
         ));
     }
@@ -343,7 +342,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
         fetch("OBJ", "not-an-id"),
     ] {
         assert!(matches!(
-            host.handle(op, Bytes::new()).await,
+            host.handle(op, Bytes::new(), &Bodies::new(0)).await,
             Err(Error::Handler(_))
         ));
     }
@@ -384,8 +383,12 @@ async fn a_dead_process_fails_its_call_as_lost_and_is_launched_again() {
     assert_eq!(sandbox.launches.load(Ordering::SeqCst), 2);
 }
 
-/// One deployment, `d`, whose every asset is 6 bytes, except `huge`, of 1 GiB; reading that one is a bug.
-struct Assets;
+/// One deployment, `d`, whose assets are 6 bytes in two pieces, except `huge`, of 1 GiB.
+#[derive(Default)]
+struct Assets {
+    /// Pieces read.
+    pieces: Arc<AtomicUsize>,
+}
 
 #[async_trait]
 impl Services for Assets {
@@ -403,19 +406,28 @@ impl Services for Assets {
             size: if path == "huge" { 1 << 30 } else { 6 },
         }))
     }
-    async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
-        assert_ne!(*hash, Hash::of(b"huge"));
-        Ok(Bytes::from_static(b"asset!"))
+    async fn asset(&self, _: &Hash, _: u64) -> Result<AssetBody, Error> {
+        let pieces = self.pieces.clone();
+        let body = futures_util::stream::iter(["ass", "et!"]).map(move |piece| {
+            pieces.fetch_add(1, Ordering::SeqCst);
+            Ok(Bytes::from(piece))
+        });
+        Ok(AssetBody(Box::pin(body)))
+    }
+    async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
+        unreachable!()
     }
     async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
         unreachable!()
     }
 }
 
-/// Assets count against the host's memory for as long as their bytes are held, and a read over it is refused at once.
-/// A HEAD reads no asset, so it needs none and has no size limit.
+/// An asset is read as its body is polled. A call's unfinished bodies share its budget, freed as each ends or is
+/// dropped, and they fail once the call has ended. A HEAD reads nothing.
 #[tokio::test]
-async fn held_assets_are_bounded_and_a_head_reads_none() {
+async fn asset_bodies_are_read_on_demand_within_the_calls_budget() {
+    let services = Arc::new(Assets::default());
+    let pieces = services.pieces.clone();
     let host = Host {
         storage: None,
         settings: Arc::new(Settings {
@@ -428,25 +440,26 @@ async fn held_assets_are_bounded_and_a_head_reads_none() {
         }),
         deployment_id: "d".into(),
         record: Deployment::default(),
-        services: Arc::new(Assets),
-        asset_memory: Arc::new(Semaphore::new(12)),
+        services,
         alarm_written: AtomicBool::new(false),
     };
+    // Room for two of the small bodies, each charged the floor.
+    let bodies = Bodies::new(2 * ASSET_FLOOR as u32);
     let fetch = |path: &str, head| {
         let op = HostOp::Asset {
             binding: "ASSETS".into(),
             path: path.into(),
             head,
         };
-        host.handle(op, Bytes::new())
+        host.handle(op, Bytes::new(), &bodies)
     };
     let body = |reply| match reply {
-        Ok(HostReply::Asset { body, .. }) => body,
+        Ok(HostReply::Asset { body, .. }) => body.0,
         other => panic!("{other:?}"),
     };
-    let first = body(fetch("/a", false).await);
+    let mut first = body(fetch("/a", false).await);
     let second = body(fetch("/b", false).await);
-    assert_eq!(first, "asset!");
+    assert_eq!(pieces.load(Ordering::SeqCst), 0);
     assert!(matches!(fetch("/c", false).await, Err(Error::Handler(_))));
     match fetch("/huge", true).await {
         Ok(HostReply::Response(response)) => {
@@ -456,16 +469,17 @@ async fn held_assets_are_bounded_and_a_head_reads_none() {
         }
         other => panic!("{other:?}"),
     }
-    assert!(matches!(
-        fetch("/huge", false).await,
-        Err(Error::Handler(_))
-    ));
-    // A slice still holds the whole asset.
-    let slice = second.slice(1..2);
     drop(second);
-    assert!(fetch("/c", false).await.is_err());
-    drop(slice);
-    body(fetch("/c", false).await);
+    let third = body(fetch("/c", false).await);
+    assert_eq!(first.next().await.unwrap().unwrap(), "ass");
+    assert_eq!(pieces.load(Ordering::SeqCst), 1);
+    assert_eq!(first.next().await.unwrap().unwrap(), "et!");
+    assert!(first.next().await.is_none());
+    let mut fourth = body(fetch("/d", false).await);
+    bodies.ended.store(true, Ordering::SeqCst);
+    assert!(matches!(fourth.next().await, Some(Err(Error::Handler(_)))));
+    assert!(fourth.next().await.is_none());
+    drop(third);
 }
 
 /// Answers every D1 query with an empty result and counts them (#119 / S-11).
@@ -519,10 +533,10 @@ async fn d1_bindings_send_query_requests_and_a_call_has_at_most_1000() {
                 ..Default::default()
             },
             services: services.clone(),
-            asset_memory: Arc::new(Semaphore::new(0)),
             alarm_written: AtomicBool::new(false),
         }),
         open: RwLock::new(true),
+        bodies: Bodies::new(0),
         failed: Mutex::new(None),
         d1_queries: Default::default(),
     };
