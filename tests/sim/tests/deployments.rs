@@ -8,6 +8,8 @@
 //! - An asset miss on a deployment whose missing assets go to its Worker, and a `worker_first` route, reach `Invoke`.
 //! - Activating another deployment changes what both Gateways serve; its misses serve its fallback page, not the
 //!   Worker. `Invoke` pinned to the earlier deployment still runs its bundle, and refuses another Worker's.
+//! - The `ASSETS` binding (#188 / S-21) answers a path as the Gateway does, in bytes and content type, from the
+//!   pinned deployment's assets only; a miss is that deployment's fallback page, or else 404.
 //! - With no compute host a Worker request answers 503 while assets are still served.
 //! - A warm asset is served with every CDN node down: the Gateway makes no CDN lookup for it.
 //!
@@ -20,13 +22,13 @@ use std::time::Duration;
 
 use bedrock_cdn::artifact_storage::Memory;
 use bedrock_compute::sandbox::test::TestSandbox;
-use bedrock_compute::sandbox::{ClientServices, SandboxExecutor, Workers};
+use bedrock_compute::sandbox::{Call, ClientServices, HostOp, HostReply, SandboxExecutor, Workers};
 use bedrock_gateway::GatewayConfig;
 use bedrock_lib::admin::Admin;
 use bedrock_lib::cdn::{self, File, Hash, PathRow, Publisher, WriteApi};
 use bedrock_lib::client::{Client, Location};
 use bedrock_lib::datasets::capabilities::COMPUTE;
-use bedrock_lib::deploy::{Deploy, Deployer, Deployment, Missing};
+use bedrock_lib::deploy::{Binding, Deploy, Deployer, Deployment, Missing, Settings};
 use bedrock_lib::replication::pb as rpb;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
@@ -35,10 +37,11 @@ use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
 use bedrock_lib::transport::Peers;
 use bedrock_lib::volume as pb;
 use bedrock_sim::harness::{self, spawn};
-use futures_util::FutureExt;
-use http_body_util::Full;
+use futures_util::{FutureExt, TryStreamExt};
+use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use madsim::runtime::Handle;
+use prost::Message;
 
 const API: &str = "10.0.9.1";
 const S3: &str = "http://10.0.9.99:9000";
@@ -104,6 +107,14 @@ fn files(version: &str) -> Vec<File> {
         },
         asset("index.html", "text/html"),
         asset("app.js", "text/javascript"),
+        asset("docs/index.html", "text/html; charset=utf-8"),
+        asset("a b.txt", "text/plain"),
+        File {
+            path: Some("empty.txt".into()),
+            content_type: "text/plain".into(),
+            bytes: Default::default(),
+        },
+        asset(&format!("only-{version}.txt"), "text/plain"),
         File {
             path: Some("large.bin".into()),
             content_type: "application/octet-stream".into(),
@@ -122,10 +133,34 @@ async fn compute() {
         let answer = format!("worker {version}");
         sandbox.code.insert(
             bundle(version).to_vec(),
-            Arc::new(move |_, _, _| {
+            // `/api/assets{path}` answers what the `ASSETS` binding gives `{path}`; anything else names the bundle.
+            Arc::new(move |_, call, host| {
                 INVOKED.fetch_add(1, Ordering::SeqCst);
                 let body = answer.clone().into_bytes();
                 async move {
+                    if let Call::Fetch(request) = call
+                        && let Some((_, path)) = request.url.split_once("/api/assets")
+                    {
+                        let op = HostOp::Asset {
+                            binding: "ASSETS".into(),
+                            path: path.into(),
+                            head: false,
+                        };
+                        return match host.handle(op, Default::default()).await? {
+                            HostReply::Response(response) => Ok(response),
+                            HostReply::Asset {
+                                content_type, body, ..
+                            } => Ok(pb::HttpResponse {
+                                status: 200,
+                                headers: vec![pb::Header {
+                                    name: "content-type".into(),
+                                    value: content_type,
+                                }],
+                                body: body.0.try_collect::<Vec<_>>().await?.concat(),
+                            }),
+                            HostReply::Json(json) => panic!("an asset answered {json}"),
+                        };
+                    }
                     Ok(pb::HttpResponse {
                         status: 200,
                         body,
@@ -193,6 +228,18 @@ async fn get(
     path: &str,
     etag: Option<&str>,
 ) -> Option<(u16, Bytes)> {
+    let (status, _, body) = answer(gateway, method, host, path, etag).await?;
+    Some((status, body))
+}
+
+/// [`get`], with the answer's content type.
+async fn answer(
+    gateway: &str,
+    method: &str,
+    host: &str,
+    path: &str,
+    etag: Option<&str>,
+) -> Option<(u16, String, Bytes)> {
     let mut builder = hyper::Request::builder()
         .method(method)
         .uri(path)
@@ -201,15 +248,26 @@ async fn get(
         builder = builder.header("if-none-match", etag);
     }
     let request = builder.body(Full::new(Bytes::new())).unwrap();
-    let (status, body) = bedrock_lib::http::send(
-        &format!("{gateway}:7080"),
-        None,
-        request,
-        Duration::from_secs(30),
-    )
-    .await
-    .ok()?;
-    Some((status.as_u16(), body))
+    let exchange = async {
+        let stream = tokio::net::TcpStream::connect(format!("{gateway}:7080"))
+            .await
+            .ok()?;
+        let io = hyper_util::rt::TokioIo::new(stream);
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await.ok()?;
+        tokio::spawn(connection);
+        let response = sender.send_request(request).await.ok()?;
+        let status = response.status().as_u16();
+        let content_type = response.headers().get("content-type");
+        let content_type = content_type
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        let content_type = content_type.to_owned();
+        let body = response.into_body().collect().await.ok()?.to_bytes();
+        Some((status, content_type, body))
+    };
+    tokio::time::timeout(Duration::from_secs(30), exchange)
+        .await
+        .ok()?
 }
 
 /// The answer once `gateway` gives `status` and `body` for the request, while the services start and Quicksilver
@@ -248,6 +306,15 @@ fn record(missing: Missing) -> Deployment {
         worker_first: vec!["/api/*".into()],
         missing: missing as i32,
         fallback: "index.html".into(),
+        settings: Settings {
+            bindings: vec![Binding {
+                name: "ASSETS".into(),
+                assets: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec(),
         ..Default::default()
     }
 }
@@ -275,6 +342,16 @@ async fn deploy(deployer: &Deployer, id: &str, missing: Missing, files: &[File])
 
 /// `Invoke` on the compute host directly, pinned to `deployment` of `worker`.
 async fn pinned(worker: &str, deployment: &str, revision: u64) -> Result<String, tonic::Code> {
+    let response = invoke(worker, deployment, revision, "").await?;
+    Ok(String::from_utf8(response.body).unwrap())
+}
+
+async fn invoke(
+    worker: &str,
+    deployment: &str,
+    revision: u64,
+    url: &str,
+) -> Result<pb::HttpResponse, tonic::Code> {
     let channel = tonic::transport::Endpoint::from_shared(format!("http://{COMPUTE_IP}:7000"))
         .unwrap()
         .connect()
@@ -285,12 +362,15 @@ async fn pinned(worker: &str, deployment: &str, revision: u64) -> Result<String,
             worker: worker.into(),
             deployment_id: deployment.into(),
             min_revision: revision,
-            request: Some(pb::HttpRequest::default()),
+            request: Some(pb::HttpRequest {
+                url: url.into(),
+                ..Default::default()
+            }),
         })
         .await
         .map_err(|status| status.code())?
         .into_inner();
-    Ok(String::from_utf8(reply.response.unwrap_or_default().body).unwrap())
+    Ok(reply.response.unwrap_or_default())
 }
 
 async fn scenario() -> Vec<String> {
@@ -410,6 +490,30 @@ async fn check(
     assert!(INVOKED.load(Ordering::SeqCst) >= 2);
     trace.push("misses and worker routes reach Invoke".to_owned());
 
+    // The binding answers as the Gateway does.
+    for path in [
+        "/",
+        "/app.js",
+        "/docs/",
+        "/a%20b.txt",
+        "/large.bin",
+        "/empty.txt",
+    ] {
+        let direct = answer(first, "GET", CUSTOM, path, None).await.unwrap();
+        let bound = format!("/api/assets{path}");
+        let bound = answer(first, "GET", CUSTOM, &bound, None).await.unwrap();
+        assert!(direct.0 == 200 && !direct.1.is_empty(), "{path}");
+        assert!(direct == bound, "{path}: {} {}", bound.0, bound.1);
+    }
+    // No such asset: 404 from the binding, though the Gateway would run the Worker.
+    for path in ["/missing", "/only-b.txt", "/..%2Fapp.js"] {
+        let (status, _) = get(first, "GET", CUSTOM, &format!("/api/assets{path}"), None)
+            .await
+            .unwrap();
+        assert_eq!(status, 404, "{path}");
+    }
+    trace.push("the assets binding answers as the gateway".to_owned());
+
     // Activating b changes what both Gateways serve; b's misses serve its fallback page.
     let revision_b = deploy(&deployer, "b", Missing::Fallback, &b).await;
     for gateway in GATEWAYS {
@@ -441,6 +545,30 @@ async fn check(
         Err(tonic::Code::NotFound)
     );
     trace.push("invocations run the pinned deployment".to_owned());
+
+    // b's binding misses serve b's fallback page, never a's file; pinned to a, it still reads a's assets alone.
+    let fallback = answer(first, "GET", CUSTOM, "/index.html", None)
+        .await
+        .unwrap();
+    let missed = answer(first, "GET", CUSTOM, "/api/assets/only-a.txt", None)
+        .await
+        .unwrap();
+    assert_eq!((fallback.0, &fallback.2[..]), (200, &b"b index.html"[..]));
+    assert_eq!(fallback, missed);
+    let asset = |path: &str| format!("http://{CUSTOM}/api/assets{path}");
+    assert_eq!(
+        invoke(WORKER, "a", revision_b, &asset("/only-a.txt"))
+            .await
+            .map(|r| (r.status, r.body)),
+        Ok((200, b"a only-a.txt".to_vec()))
+    );
+    assert_eq!(
+        invoke(WORKER, "a", revision_b, &asset("/only-b.txt"))
+            .await
+            .map(|r| r.status),
+        Ok(404)
+    );
+    trace.push("the assets binding reads its own deployment".to_owned());
 
     // Without a compute host a Worker request is unavailable, while assets are still served.
     Handle::current().kill(compute.id());

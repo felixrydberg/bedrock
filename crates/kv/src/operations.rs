@@ -1,5 +1,7 @@
 //! Customer KV REST and per-cell value-cache front (#126 / S-18).
 
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Router;
@@ -16,6 +18,7 @@ use bedrock_lib::kv::{
 };
 use bedrock_lib::membership;
 use bedrock_lib::placement;
+use bedrock_lib::relays::sources::Spread;
 use bedrock_lib::replication::pb;
 use bedrock_lib::transport::Caller;
 use prometheus_client::metrics::counter::Counter;
@@ -763,6 +766,39 @@ fn metadata(value: &Option<String>) -> Result<Value, Status> {
 fn expired(expiration: u64) -> bool {
     expiration != 0 && expiration <= bedrock_lib::wall_ms() / 1000
 }
+
+/// The `admin_listen` `/hot-keys` body: the hottest keys this node has read, and their namespaces, hottest first. A
+/// namespace's rate sums its listed keys only, so it is a lower bound. Keys are base64.
+pub fn hot_keys(spread: &Spread) -> String {
+    let hot = spread.hottest();
+    let mut sums = BTreeMap::<&str, (u64, usize)>::new();
+    for key in &hot {
+        let sum = sums.entry(&key.namespace).or_default();
+        sum.0 += u64::from(key.reads_per_second);
+        sum.1 += 1;
+    }
+    let mut namespaces: Vec<_> = sums.into_iter().collect();
+    namespaces.sort_by_key(|&(namespace, (rate, _))| (Reverse(rate), namespace));
+    let keys: Vec<Value> = hot
+        .iter()
+        .map(|hot| {
+            json!({
+                "namespace": hot.namespace,
+                "key": base64::engine::general_purpose::STANDARD.encode(&hot.key),
+                "reads_per_second": hot.reads_per_second,
+                "caches": hot.caches,
+            })
+        })
+        .collect();
+    let namespaces: Vec<Value> = namespaces
+        .into_iter()
+        .map(|(namespace, (rate, keys))| {
+            json!({ "namespace": namespace, "reads_per_second": rate, "keys": keys })
+        })
+        .collect();
+    json!({ "keys": keys, "namespaces": namespaces }).to_string()
+}
+
 fn node_score(hash: u64, node: &str) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325_u64;
     for byte in node.bytes() {

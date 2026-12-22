@@ -140,7 +140,7 @@ The I/O rules in `clippy.toml` apply to every crate; adapters opt out with an ex
 
 | Module           | Responsibility                                                        |
 | ---------------- | --------------------------------------------------------------------- |
-| `admin`          | Shared metrics registry and `/health`, `/ready`, `/metrics` endpoints |
+| `admin`          | Shared metrics registry and `/health`, `/ready`, `/metrics` endpoints, plus read-only JSON paths a service adds (`kv`: `/hot-keys`) |
 | `membership`     | Cell membership and the L2 placement directory from relay streams, published as one namespace |
 | `health`         | Per-peer reachability from real traffic, storage health and scrubbing, availability |
 | `buckets`        | 64-bit key hash, hash ranges and owner checks (`feature-drafts.md` §4 decision 13) |

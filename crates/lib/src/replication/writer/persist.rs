@@ -11,7 +11,7 @@ use super::super::raft::{Input, Machine};
 use super::Writer;
 use super::leader::Leader;
 use super::namespace::Namespace;
-use super::types::{Ack, CommitError, MAX_BACKOFF, unavailable};
+use super::types::{Ack, CommitError, MAX_BACKOFF, STALE, unavailable};
 use crate::storage::{ErrorContext, StorageError, StorageResult};
 
 impl Leader {
@@ -93,27 +93,18 @@ impl Leader {
                     writer.schedule_cleanup(ns.clone());
                     self.maybe_truncate(&writer);
                 }
-                Err(StorageError::Fenced(_)) if ns.state.lock().unwrap().fenced => {
-                    tracing::error!(
-                        dataset = ns.dataset,
-                        namespace = ns.name,
-                        "write leader fenced"
-                    );
-                    let waiting = std::mem::take(&mut ns.state.lock().unwrap().waiting);
-                    for (_, reply, _) in waiting {
-                        let _ = reply.send(Err(CommitError::Fenced));
-                    }
-                    // Another leader holds the store: this leadership is stale.
-                    self.fenced.store(true, Ordering::SeqCst);
-                    self.ready.store(false, Ordering::SeqCst);
-                    return;
-                }
                 Err(error) => {
                     tracing::warn!(%error, dataset = ns.dataset, namespace = ns.name, "persisting the retained tail");
+                    // A fenced leadership applies nothing more and reopens nothing. Read before the answers are taken,
+                    // so none can join them after.
+                    let stale = matches!(error, StorageError::Fenced(_)) && self.fenced.get();
                     // The entries are committed and persistence keeps trying; a caller retries with its key.
                     let waiting = std::mem::take(&mut ns.state.lock().unwrap().waiting);
                     for (_, reply, _) in waiting {
                         let _ = reply.send(Err(CommitError::Unavailable(error.to_string())));
+                    }
+                    if stale {
+                        return;
                     }
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -160,7 +151,7 @@ impl Leader {
         let Persisted { sequence, .. } = match persisted {
             Ok(persisted) => persisted,
             Err(error) => {
-                ns.discard(writer, &source, &error).await;
+                ns.discard(writer, self, &source, &error).await;
                 return Err(error);
             }
         };
@@ -219,6 +210,10 @@ impl Leader {
     pub(super) fn maybe_truncate(self: &Arc<Self>, writer: &Arc<Writer>) {
         let truncated = writer.store.0.read().unwrap().disk.truncated().0;
         let applied = self.applied.load(Ordering::SeqCst);
+        // A fenced leadership drops entries as it applies them, so only the log holds them. Read after `applied`.
+        if self.fenced.get() {
+            return;
+        }
         let window = writer.settings.truncate_entries;
         // A record that never committed (the proposal was dropped) is retried a window later.
         let started = self.truncating.load(Ordering::SeqCst);
@@ -262,7 +257,13 @@ impl Leader {
                 continue;
             }
             let source = ns.source(writer, self).await?;
-            let id = source.checkpoint().await?;
+            let id = match source.checkpoint().await {
+                Ok(id) => id,
+                Err(error) => {
+                    ns.discard(writer, self, &source, &error).await;
+                    return Err(error);
+                }
+            };
             let position = checkpoint_position(
                 writer.persistence.factory.as_ref(),
                 &ns.dataset,
@@ -304,6 +305,9 @@ impl Leader {
                 "a truncation record naming {} checkpoints exceeds a Raft packet",
                 record.checkpoints.len()
             )));
+        }
+        if self.fenced.get() {
+            return Err(unavailable(STALE));
         }
         writer
             .input
