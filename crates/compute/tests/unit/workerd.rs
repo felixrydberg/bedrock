@@ -3,14 +3,20 @@
 
 use std::collections::BTreeMap;
 
-use bedrock_lib::cdn::Hash;
-use bedrock_lib::deploy::{Binding, Settings};
+use bedrock_lib::cdn::{Hash, PathRow};
+use bedrock_lib::deploy::{Binding, Deployment, Settings};
 use rusqlite::Connection;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use bedrock_lib::actors::ActorNamespace;
+use futures_util::stream;
 
 use super::*;
 use crate::bindings::{KvOp, kv_value};
 use crate::builtin::d1;
-use crate::sandbox::{execute, kv};
+use crate::sandbox::{AssetBody, Host, Running, Services, WORKER_ASSET_BUDGET, execute, kv};
+use tokio::sync::Semaphore;
 
 const BUNDLE: &str = r#"
 export default {
@@ -44,6 +50,21 @@ export default {
       // Not awaited: the output gate still waits for it.
       env.KV.put("late", "1");
       return Response.json(out);
+    }
+    if (url.pathname === "/asset-head") return env.ASSETS.fetch("/a%20b.js", { method: "HEAD" });
+    if (url.pathname === "/assets") {
+      const seen = async (reply) => [
+        reply.status,
+        reply.headers.get("content-type"),
+        reply.headers.get("content-length"),
+        await reply.text(),
+      ];
+      return Response.json([
+        await seen(await env.ASSETS.fetch("/a%20b.js?v=1")),
+        await seen(await env.ASSETS.fetch(new Request("https://example.com/missing"))),
+        await seen(await env.ASSETS.fetch("/a%20b.js", { method: "HEAD" })),
+        await seen(await env.ASSETS.fetch("/a%20b.js", { method: "POST" })),
+      ]);
     }
     if (url.pathname === "/d1") {
       await env.DB.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v)");
@@ -293,6 +314,42 @@ impl HostChannel for Memory {
                     body: answer,
                 }));
             }
+            // The path arrives still encoded, without the query.
+            HostOp::Asset {
+                binding,
+                path,
+                head,
+            } => {
+                assert_eq!(binding, "ASSETS");
+                let header = |name: &str, value: &str| pb::Header {
+                    name: name.into(),
+                    value: value.into(),
+                };
+                let (status, headers, body) = match (path.as_str(), head) {
+                    ("/a%20b.js", false) => {
+                        let piece = Ok(Bytes::from_static(b"js"));
+                        return Ok(HostReply::Asset {
+                            content_type: "text/javascript".into(),
+                            size: 2,
+                            body: AssetBody(Box::pin(futures_util::stream::iter([piece]))),
+                        });
+                    }
+                    ("/a%20b.js", true) => (
+                        200,
+                        vec![
+                            header("content-type", "text/javascript"),
+                            header(crate::sandbox::ASSET_SIZE, "2"),
+                        ],
+                        "",
+                    ),
+                    _ => (404, vec![header("content-type", "text/plain")], "not found"),
+                };
+                return Ok(HostReply::Response(pb::HttpResponse {
+                    status,
+                    headers,
+                    body: body.into(),
+                }));
+            }
             HostOp::GetAlarm => json!(*self.alarm.lock().unwrap()),
             HostOp::SetAlarm { at } => {
                 *self.alarm.lock().unwrap() = at;
@@ -382,6 +439,11 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
                 kv: "namespace".into(),
                 ..Default::default()
             },
+            Binding {
+                name: "ASSETS".into(),
+                assets: true,
+                ..Default::default()
+            },
         ],
         vars: [("GREETING".to_owned(), "hello".to_owned())].into(),
         compatibility_date: String::new(),
@@ -428,6 +490,41 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
     assert_eq!(
         text(&reply),
         format!("{id}|202|1|OBJ {id} POST http://object/hi ping")
+    );
+
+    // The ASSETS binding through the shim: a path or a Request, HEAD without a body, and reads only.
+    let reply = loaded
+        .call(
+            &Target::Worker,
+            request("GET", "https://example.com/assets", ""),
+            channel.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Json>(&reply.body).unwrap(),
+        json!([
+            [200, "text/javascript", "2", "js"],
+            [404, "text/plain", "9", "not found"],
+            [200, "text/javascript", "2", ""],
+            [405, "text/plain;charset=UTF-8", null, "method not allowed"]
+        ])
+    );
+    // A Worker may answer with that HEAD as it is, though its length is not its body's.
+    let reply = loaded
+        .call(
+            &Target::Worker,
+            request("GET", "https://example.com/asset-head", ""),
+            channel.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!((reply.status, reply.body.len()), (200, 0));
+    assert!(
+        reply
+            .headers
+            .iter()
+            .all(|h| h.name != crate::sandbox::ASSET_SIZE)
     );
 
     // A KV binding through the shim: every value type, metadata, a bulk get, a list and an unawaited put.
@@ -759,4 +856,257 @@ fn workerd_dies_with_its_host() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+const ASSET_BUNDLE: &str = r#"
+import { waitUntil } from "cloudflare:workers";
+const get = (env, name) => env.ASSETS.fetch(`/${name}`);
+// Reads a body piece by piece: its length and whether every byte is its megabyte's number, or how it failed.
+async function drain(reply) {
+  let length = 0;
+  let intact = true;
+  try {
+    for await (const chunk of reply.body) {
+      for (let i = 0; i < chunk.length; i += 4093) intact &&= chunk[i] === ((length + i) >> 20) % 251;
+      length += chunk.length;
+    }
+  } catch {
+    return { length, failed: true };
+  }
+  return { length, intact };
+}
+export default {
+  async fetch(request, env) {
+    const name = new URL(request.url).pathname.slice(1);
+    if (name === "read") return Response.json(await drain(await get(env, "big")));
+    if (name === "unread") {
+      const open = (globalThis.kept = []);
+      let refused;
+      try {
+        for (let i = 0; i < 100; i++) open.push(await get(env, "big"));
+      } catch (error) {
+        refused = error.message;
+      }
+      // A cancelled body gives its share back, once the host has seen the connection close.
+      await open[0].body.cancel();
+      let again = false;
+      for (let i = 0; i < 100 && !again; i++) {
+        try {
+          open.push(await get(env, "big"));
+          again = true;
+        } catch {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      }
+      return Response.json({ opened: open.length - (again ? 1 : 0), refused, again });
+    }
+    if (name === "lingering") {
+      // Keeps the event's I/O alive past the response, behind the shim's back.
+      waitUntil(new Promise((resolve) => setTimeout(resolve, 20000)));
+      const open = (globalThis.lingering = []);
+      for (let i = 0; i < 4; i++) open.push(await get(env, "big"));
+      return Response.json(open.length);
+    }
+    if (name === "broken") {
+      let whole;
+      try {
+        await (await get(env, "broken")).arrayBuffer();
+        whole = "complete";
+      } catch {
+        whole = "failed";
+      }
+      return Response.json({ whole, pieces: await drain(await get(env, "broken")) });
+    }
+    // The body in a new response, without the asset's headers.
+    if (name === "rewrapped-broken") return new Response((await get(env, "broken")).body);
+    if (name === "piped-broken") {
+      return new Response((await get(env, "broken")).body.pipeThrough(new TransformStream()));
+    }
+    if (name === "huge-headers") {
+      const huge = await get(env, "huge");
+      await huge.body.cancel();
+      return new Response("part", huge);
+    }
+    return get(env, name.replace("through-", ""));
+  }
+};
+"#;
+
+/// `big` is over the budget of a call, `broken` fails after its first piece, `huge` is over any response.
+#[derive(Default)]
+struct Streamed {
+    /// Bodies alive.
+    live: Arc<AtomicUsize>,
+    /// Pieces read, of all bodies.
+    pieces: Arc<AtomicUsize>,
+}
+
+const MIB: usize = 1 << 20;
+const BIG: usize = 80 * MIB;
+
+struct Live(Arc<AtomicUsize>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl Services for Streamed {
+    async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
+        unreachable!()
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+        unreachable!()
+    }
+    async fn path_row(&self, _: &str, path: &str, _: u64) -> Result<Option<PathRow>, Error> {
+        let size = match path {
+            "big" => BIG,
+            "broken" => 4 * MIB,
+            "huge" => 300 * MIB,
+            _ => return Ok(None),
+        };
+        Ok(Some(PathRow {
+            sha256: Hash::of(path.as_bytes()),
+            content_type: "application/octet-stream".into(),
+            size: size as u64,
+        }))
+    }
+    async fn asset(&self, hash: &Hash, size: u64) -> Result<AssetBody, Error> {
+        self.live.fetch_add(1, Ordering::SeqCst);
+        let held = (Live(self.live.clone()), self.pieces.clone());
+        let broken = *hash == Hash::of(b"broken");
+        let body = stream::unfold((0, held), move |(at, held)| async move {
+            if at == size as usize / MIB {
+                return None;
+            }
+            held.1.fetch_add(1, Ordering::SeqCst);
+            let piece = if broken && at > 0 {
+                // After the headers and the first piece have gone.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Err(Error::Handler("the read failed".into()))
+            } else {
+                Ok(Bytes::from(vec![(at % 251) as u8; MIB]))
+            };
+            Some((piece, (at + 1, held)))
+        });
+        Ok(AssetBody(Box::pin(body)))
+    }
+    async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
+        unreachable!()
+    }
+    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+        unreachable!()
+    }
+}
+
+/// The host's `ASSETS` streaming under a real workerd: an asset over a call's budget arrives intact, unread bodies are
+/// bounded and go with their call, and a body whose read fails never looks complete.
+#[tokio::test]
+async fn assets_stream_through_workerd() {
+    let Some(binary) = binary() else {
+        eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("bws-{}", std::process::id()));
+    let sandbox = Workerd::new(WorkerdConfig {
+        binary,
+        dir: dir.clone(),
+        compatibility_date: "2025-09-01".into(),
+    });
+    let settings = Settings {
+        bindings: vec![Binding {
+            name: "ASSETS".into(),
+            assets: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let loaded = sandbox
+        .launch(Arc::new(Bundle {
+            hash: Hash::of(ASSET_BUNDLE.as_bytes()),
+            code: Bytes::from_static(ASSET_BUNDLE.as_bytes()),
+            settings: settings.clone(),
+            compiled: None,
+        }))
+        .await
+        .unwrap();
+    let services = Arc::new(Streamed::default());
+    let running = Running {
+        loaded,
+        target: Target::Worker,
+        host: Arc::new(Host {
+            storage: None,
+            settings: Arc::new(settings),
+            deployment_id: "d".into(),
+            record: Deployment::default(),
+            services: services.clone(),
+            worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
+            alarm_written: false.into(),
+        }),
+    };
+    let get = async |path: &str| {
+        let url = format!("https://example.com/{path}");
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            running.run(request("GET", &url, "")),
+        )
+        .await
+        .expect("an answer")
+    };
+    let json =
+        async |path: &str| serde_json::from_slice::<Json>(&get(path).await.unwrap().body).unwrap();
+    let freed = async || {
+        for _ in 0..500 {
+            if services.live.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("bodies outlive their call: {:?}", services.live);
+    };
+
+    assert_eq!(json("read").await, json!({ "length": BIG, "intact": true }));
+    freed().await;
+
+    services.pieces.store(0, Ordering::SeqCst);
+    let unread = json("unread").await;
+    assert_eq!(
+        (&unread["opened"], &unread["again"]),
+        (&json!(64), &json!(true))
+    );
+    assert!(
+        unread["refused"]
+            .as_str()
+            .unwrap()
+            .contains("too many unread assets"),
+        "{unread}"
+    );
+    freed().await;
+    // Backpressure: what nobody reads is not fetched.
+    let pieces = services.pieces.load(Ordering::SeqCst);
+    assert!(pieces < 65 * 8, "{pieces} pieces");
+
+    assert_eq!(json("lingering").await, json!(4));
+    freed().await;
+
+    let broken = json("broken").await;
+    assert_eq!(broken["whole"], "failed");
+    assert_eq!(broken["pieces"]["failed"], true, "{broken}");
+    // Passed through or wrapped anew as the response, a failed read fails the call.
+    for path in ["through-broken", "rewrapped-broken", "piped-broken"] {
+        assert!(get(path).await.is_err(), "{path}");
+    }
+    freed().await;
+
+    let error = get("through-huge").await.unwrap_err().to_string();
+    assert!(error.contains("message size limit"), "{error}");
+    // Another body under a huge asset's headers is judged by its own bytes.
+    assert_eq!(get("huge-headers").await.unwrap().body, b"part");
+    freed().await;
+
+    drop(running);
+    drop(sandbox);
+    let _ = std::fs::remove_dir_all(dir);
 }

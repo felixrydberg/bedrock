@@ -114,9 +114,14 @@ impl Services for Platform {
             kind: Kind::Do as i32,
         })
     }
-    async fn deployment(&self, worker: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(
+        &self,
+        worker: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<(String, Deployment), Error> {
         assert_eq!(worker, "w");
-        Ok(Deployment {
+        let record = Deployment {
             bundle: Hash::of(BUNDLE).0.to_vec(),
             settings: Settings {
                 bindings: vec![Binding {
@@ -129,7 +134,8 @@ impl Services for Platform {
             .encode_to_vec(),
             owner: "tenant".into(),
             ..Default::default()
-        })
+        };
+        Ok(("d".into(), record))
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(BUNDLE))
@@ -157,7 +163,7 @@ async fn sql(host: &dyn HostChannel, statements: &[&str]) -> Result<serde_json::
         .await?
     {
         HostReply::Json(results) => Ok(results),
-        HostReply::Response(_) => unreachable!(),
+        HostReply::Response(_) | HostReply::Asset { .. } => unreachable!(),
     }
 }
 

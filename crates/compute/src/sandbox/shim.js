@@ -6,7 +6,8 @@
 // Differences from Cloudflare: `ctx.storage.sql.exec` is async; `sql.batch` runs statements in one transaction and
 // `transaction()` is refused; a Durable Object's KV values are JSON, not structured clones; stubs offer `fetch`, not JS
 // RPC; D1 bindings (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`; KV bindings
-// (#191 / S-24) take no `cacheTtl`.
+// (#191 / S-24) take no `cacheTtl`. `ASSETS` (#188 / S-21) takes a path too, and answers no `ETag` or `Cache-Control`;
+// its body ends with its event, and a `fetch` past what one event may leave unread (64 MiB held by the host) throws.
 
 import * as user from "./user.js";
 import { createHash } from "node:crypto";
@@ -15,6 +16,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 const objects = new Map();
 const ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
 const NULL_BODY = [101, 204, 205, 304];
+// The most a response may hold (`kv::MAX_MESSAGE_BYTES`): the host refuses more once it has it all.
+const MAX_RESPONSE = 256 << 20;
 // The call whose code is running: work an event left behind keeps its own call, so it never acts as a later event.
 const current = new AsyncLocalStorage();
 
@@ -35,7 +38,10 @@ export default {
     try {
       const response = await current.run(call, () => dispatch(meta, request, env.BEDROCK, call));
       const status = response?.status ?? 204;
-      const body = NULL_BODY.includes(status) ? null : await response.arrayBuffer();
+      // An asset passed through says its length, so one too large is refused before it is all held here. Code may put
+      // an asset's headers on another body, so only the bytes count.
+      const large = response?.body && Number(response.headers.get("content-length")) > MAX_RESPONSE;
+      const body = NULL_BODY.includes(status) ? null : await (large ? bounded(response.body) : response.arrayBuffer());
       // The output gate: the response leaves only after every op of this call has finished.
       await settle(call);
       // A blockConcurrencyWhile callback this call started failed: the object is reset, and the event fails.
@@ -49,6 +55,17 @@ export default {
     }
   },
 };
+
+async function bounded(body) {
+  const pieces = [];
+  let size = 0;
+  for await (const piece of body) {
+    size += piece.byteLength;
+    if (size > MAX_RESPONSE) throw new Error("the response exceeds the message size limit");
+    pieces.push(piece);
+  }
+  return new Blob(pieces);
+}
 
 async function dispatch(meta, request, settings, call) {
   const object = meta.target.object;
@@ -132,6 +149,7 @@ function makeEnv(settings, call) {
     if (binding.durable_object) env[binding.name] = namespace(binding, call);
     if (binding.d1) env[binding.name] = database(binding, call);
     if (binding.kv) env[binding.name] = kvNamespace(binding, call);
+    if (binding.assets) env[binding.name] = assets(binding, call);
   }
   return env;
 }
@@ -202,6 +220,31 @@ function stub(binding, id, call) {
           headers: [...request.headers],
         };
         return host(owner, operation, await request.arrayBuffer());
+      })();
+      wait(owner, sent);
+      return sent;
+    },
+  };
+}
+
+// The deployment's static assets (#188 / S-21): the host resolves the URL's path as the Gateway does.
+function assets(binding, call) {
+  return {
+    fetch(input, init) {
+      const owner = call();
+      const sent = (async () => {
+        const path = typeof input === "string" && input.startsWith("/");
+        const request = new Request(path ? `http://assets${input}` : input, init);
+        if (!["GET", "HEAD"].includes(request.method)) return new Response("method not allowed", { status: 405 });
+        const head = request.method === "HEAD";
+        const { pathname } = new URL(request.url);
+        const response = await host(owner, { op: "asset", binding: binding.name, path: pathname, head });
+        if (!head) return response;
+        const reply = new Response(null, response);
+        const size = response.headers.get("bedrock-asset-size");
+        if (size !== null) reply.headers.set("content-length", size);
+        reply.headers.delete("bedrock-asset-size");
+        return reply;
       })();
       wait(owner, sent);
       return sent;

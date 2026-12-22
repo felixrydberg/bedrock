@@ -111,7 +111,7 @@ pub struct Settings {
     pub compatibility_date: String,
 }
 
-/// An `env` binding: a Durable Object namespace, a D1 database or a KV namespace; `ASSETS` adds its own field.
+/// An `env` binding: a Durable Object namespace, a D1 database, a KV namespace or the deployment's assets.
 #[derive(Clone, PartialEq, Message)]
 pub struct Binding {
     #[prost(string, tag = "1")]
@@ -125,6 +125,9 @@ pub struct Binding {
     /// The bare database ID of a D1 binding (#119 / S-11), whose record is at `d1/{id}` in Quicksilver.
     #[prost(string, tag = "4")]
     pub d1: String,
+    /// The `ASSETS` binding (#188 / S-21): the deployment's own path rows and artifacts.
+    #[prost(bool, tag = "5")]
+    pub assets: bool,
     /// The namespace ID of a KV binding (#191 / S-24), whose record is at `kv/namespaces/{id}` in Quicksilver.
     #[prost(string, tag = "6")]
     pub kv: String,
@@ -164,6 +167,7 @@ impl Deployment {
                 .iter()
                 .filter(|target| !target.is_empty())
                 .count()
+                + usize::from(b.assets)
         };
         match settings.bindings.iter().find(|b| targets(b) > 1) {
             Some(b) => Err(Status::data_loss(format!(
@@ -172,6 +176,11 @@ impl Deployment {
             ))),
             None => Ok(settings),
         }
+    }
+
+    /// The asset path served for a path with no asset, when `missing` is [`Missing::Fallback`].
+    pub fn fallback_path(&self) -> Option<&str> {
+        (self.missing == Missing::Fallback as i32).then_some(&self.fallback)
     }
 
     pub fn bundle(&self) -> Option<Hash> {
@@ -189,6 +198,24 @@ impl Deployment {
 
     fn is(&self, state: State) -> bool {
         self.state == state as i32
+    }
+}
+
+/// A request path percent-decoded once; an escape that is not one stays as written. `None` when it is not UTF-8.
+pub fn decode_path(path: &str) -> Option<String> {
+    percent_encoding::percent_decode_str(path)
+        .decode_utf8()
+        .ok()
+        .map(Into::into)
+}
+
+/// The path row a decoded request path is served from: without its leading `/`, and a directory's `index.html`.
+pub fn asset_path(path: &str) -> String {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    if path.is_empty() || path.ends_with('/') {
+        format!("{path}index.html")
+    } else {
+        path.to_owned()
     }
 }
 
