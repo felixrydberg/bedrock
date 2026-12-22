@@ -524,8 +524,13 @@ async fn check(
     trace.push("invocations run the pinned deployment".to_owned());
 
     // b's binding misses serve b's fallback page, never a's file; pinned to a, it still reads a's assets alone.
-    let fallback = answer(first, "GET", CUSTOM, "/index.html", None).await;
-    let missed = answer(first, "GET", CUSTOM, "/api/assets/only-a.txt", None).await;
+    let fallback = answer(first, "GET", CUSTOM, "/index.html", None)
+        .await
+        .unwrap();
+    let missed = answer(first, "GET", CUSTOM, "/api/assets/only-a.txt", None)
+        .await
+        .unwrap();
+    assert_eq!((fallback.0, &fallback.2[..]), (200, &b"b index.html"[..]));
     assert_eq!(fallback, missed);
     let asset = |path: &str| format!("http://{CUSTOM}/api/assets{path}");
     assert_eq!(

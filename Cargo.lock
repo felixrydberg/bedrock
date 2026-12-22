@@ -357,7 +357,6 @@ dependencies = [
  "lru",
  "madsim-tokio",
  "madsim-tonic",
- "percent-encoding",
  "prometheus-client",
  "serde",
  "tokio-stream",
