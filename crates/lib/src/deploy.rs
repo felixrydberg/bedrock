@@ -91,8 +91,8 @@ pub struct Deployment {
     /// refused. Filled in by [`Deployer::deploy`].
     #[prost(bytes = "vec", tag = "9")]
     pub assets: Vec<u8>,
-    /// The tenant the Worker runs for (#119 / S-11), needed for a D1 binding: its queries reach only this tenant's
-    /// databases. The publisher sets it from the caller it authenticated, never from the caller's settings.
+    /// The tenant the Worker runs for (#119 / S-11), needed for a D1 or KV binding: it reaches only this tenant's
+    /// databases and namespaces. The publisher sets it from the caller it authenticated, never from the caller's settings.
     #[prost(string, tag = "10")]
     pub owner: String,
 }
