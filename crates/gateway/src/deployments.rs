@@ -29,7 +29,7 @@ use axum::response::{IntoResponse, Response};
 use bedrock_lib::cdn::{self, Hash, PathRow};
 use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::COMPUTE;
-use bedrock_lib::deploy::{self, ASSETS, Deployment, Missing};
+use bedrock_lib::deploy::{self, ASSETS, Deployment, Missing, asset_path, decode_path};
 use bedrock_lib::transport::{Class, Peers};
 use bedrock_lib::volume as pb;
 use futures_util::{StreamExt, stream};
@@ -210,16 +210,12 @@ impl Deployments {
         {
             return self.asset(&row, if_none_match.as_deref(), head).await;
         }
-        match Missing::try_from(record.missing) {
-            Ok(Missing::Fallback) => {
-                if let Some(row) = self.row(&id, &record.fallback, record.cdn_revision).await? {
-                    return self.asset(&row, if_none_match.as_deref(), head).await;
-                }
+        if let Some(fallback) = record.fallback_path() {
+            if let Some(row) = self.row(&id, fallback, record.cdn_revision).await? {
+                return self.asset(&row, if_none_match.as_deref(), head).await;
             }
-            Ok(Missing::Worker) if has_worker => {
-                return self.invoke(&worker, &id, revision, request).await;
-            }
-            _ => {}
+        } else if record.missing == Missing::Worker as i32 && has_worker {
+            return self.invoke(&worker, &id, revision, request).await;
         }
         Ok(not_found())
     }
@@ -554,24 +550,6 @@ pub fn route_matches(pattern: &str, path: &str) -> bool {
     match pattern.strip_suffix('*') {
         Some(prefix) => path.starts_with(prefix),
         None => pattern == path,
-    }
-}
-
-/// A request path percent-decoded once; an escape that is not one stays as written. `None` when it is not UTF-8.
-pub fn decode_path(path: &str) -> Option<String> {
-    percent_encoding::percent_decode_str(path)
-        .decode_utf8()
-        .ok()
-        .map(Into::into)
-}
-
-/// The path row a decoded request path is served from: without its leading `/`, and a directory's `index.html`.
-pub fn asset_path(path: &str) -> String {
-    let path = path.strip_prefix('/').unwrap_or(path);
-    if path.is_empty() || path.ends_with('/') {
-        format!("{path}index.html")
-    } else {
-        path.to_owned()
     }
 }
 

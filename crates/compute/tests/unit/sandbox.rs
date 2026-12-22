@@ -199,7 +199,7 @@ impl Services for Slow {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
         let settings = Settings {
             bindings: vec![Binding {
                 name: "OBJ".into(),
@@ -209,11 +209,12 @@ impl Services for Slow {
             }],
             ..Default::default()
         };
-        Ok(Deployment {
+        let record = Deployment {
             bundle: Hash::of(b"fire").0.to_vec(),
             settings: settings.encode_to_vec(),
             ..Default::default()
-        })
+        };
+        Ok(("d".into(), record))
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(b"fire"))
@@ -300,7 +301,8 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
     let host = Host {
         storage: None,
         settings: Arc::new(Settings::default()),
-        owner: String::new(),
+        deployment_id: String::new(),
+        record: Deployment::default(),
         services: Arc::new(Slow::default()),
         alarm_written: AtomicBool::new(false),
     };
@@ -329,6 +331,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
                 .deployment("w", "", 0)
                 .await
                 .unwrap()
+                .1
                 .settings()
                 .unwrap(),
         ),
@@ -389,7 +392,7 @@ impl Services for Databases {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
         unreachable!()
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
@@ -425,7 +428,11 @@ async fn d1_bindings_send_query_requests_and_a_call_has_at_most_1000() {
                 bindings: vec![binding("DB", &id), binding("BAD", "not-an-id")],
                 ..Default::default()
             }),
-            owner: "tenant".into(),
+            deployment_id: String::new(),
+            record: Deployment {
+                owner: "tenant".into(),
+                ..Default::default()
+            },
             services: services.clone(),
             alarm_written: AtomicBool::new(false),
         }),
@@ -515,16 +522,17 @@ impl Services for Cache {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
         let settings = Settings {
             compatibility_date: self.date.lock().unwrap().clone(),
             ..Default::default()
         };
-        Ok(Deployment {
+        let record = Deployment {
             bundle: Hash::of(CODE).0.to_vec(),
             settings: settings.encode_to_vec(),
             ..Default::default()
-        })
+        };
+        Ok(("d".into(), record))
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(CODE))

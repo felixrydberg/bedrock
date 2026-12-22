@@ -5,7 +5,8 @@
 //
 // Differences from Cloudflare: `ctx.storage.sql.exec` is async; `sql.batch` runs statements in one transaction and
 // `transaction()` is refused; KV values are JSON, not structured clones; stubs offer `fetch`, not JS RPC; D1 bindings
-// (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`.
+// (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`. `ASSETS` (#188 / S-21) takes a path
+// too, and answers no `ETag` or `Cache-Control`.
 
 import * as user from "./user.js";
 import { createHash } from "node:crypto";
@@ -130,6 +131,7 @@ function makeEnv(settings, call) {
   for (const binding of settings.bindings) {
     if (binding.durable_object) env[binding.name] = namespace(binding, call);
     if (binding.d1) env[binding.name] = database(binding, call);
+    if (binding.assets) env[binding.name] = assets(binding, call);
   }
   return env;
 }
@@ -200,6 +202,24 @@ function stub(binding, id, call) {
           headers: [...request.headers],
         };
         return host(owner, operation, await request.arrayBuffer());
+      })();
+      wait(owner, sent);
+      return sent;
+    },
+  };
+}
+
+// The deployment's static assets (#188 / S-21): the host resolves the URL's path as the Gateway does.
+function assets(binding, call) {
+  return {
+    fetch(input, init) {
+      const owner = call();
+      const sent = (async () => {
+        const path = typeof input === "string" && input.startsWith("/");
+        const request = new Request(path ? `http://assets${input}` : input, init);
+        if (!["GET", "HEAD"].includes(request.method)) return new Response("method not allowed", { status: 405 });
+        const response = await host(owner, { op: "asset", binding: binding.name, path: new URL(request.url).pathname });
+        return request.method === "HEAD" ? new Response(null, response) : response;
       })();
       wait(owner, sent);
       return sent;

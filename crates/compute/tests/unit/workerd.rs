@@ -19,6 +19,15 @@ export default {
       return new Response(`${id}|${reply.status}|${reply.headers.get("x-object")}|${await reply.text()}`);
     }
     if (url.pathname === "/throw") throw new Error("boom");
+    if (url.pathname === "/assets") {
+      const seen = async (reply) => [reply.status, reply.headers.get("content-type"), await reply.text()];
+      return Response.json([
+        await seen(await env.ASSETS.fetch("/a%20b.js?v=1")),
+        await seen(await env.ASSETS.fetch(new Request("https://example.com/missing"))),
+        await seen(await env.ASSETS.fetch("/a%20b.js", { method: "HEAD" })),
+        await seen(await env.ASSETS.fetch("/a%20b.js", { method: "POST" })),
+      ]);
+    }
     if (url.pathname === "/d1") {
       await env.DB.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v)");
       const insert = env.DB.prepare("INSERT INTO t (v) VALUES (?)");
@@ -216,6 +225,22 @@ impl HostChannel for Memory {
                     .into_bytes(),
                 }));
             }
+            // The path arrives still encoded, without the query.
+            HostOp::Asset { binding, path } => {
+                assert_eq!(binding, "ASSETS");
+                let (status, content_type, body) = match path.as_str() {
+                    "/a%20b.js" => (200, "text/javascript", "js"),
+                    _ => (404, "text/plain", "not found"),
+                };
+                return Ok(HostReply::Response(pb::HttpResponse {
+                    status,
+                    headers: vec![pb::Header {
+                        name: "content-type".into(),
+                        value: content_type.into(),
+                    }],
+                    body: body.into(),
+                }));
+            }
             HostOp::GetAlarm => json!(*self.alarm.lock().unwrap()),
             HostOp::SetAlarm { at } => {
                 *self.alarm.lock().unwrap() = at;
@@ -300,6 +325,11 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
                 d1: format!("eu_{}", "a".repeat(26)),
                 ..Default::default()
             },
+            Binding {
+                name: "ASSETS".into(),
+                assets: true,
+                ..Default::default()
+            },
         ],
         vars: [("GREETING".to_owned(), "hello".to_owned())].into(),
         compatibility_date: String::new(),
@@ -346,6 +376,25 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
     assert_eq!(
         text(&reply),
         format!("{id}|202|1|OBJ {id} POST http://object/hi ping")
+    );
+
+    // The ASSETS binding through the shim: a path or a Request, HEAD without a body, and reads only.
+    let reply = loaded
+        .call(
+            &Target::Worker,
+            request("GET", "https://example.com/assets", ""),
+            channel.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Json>(&reply.body).unwrap(),
+        json!([
+            [200, "text/javascript", "js"],
+            [404, "text/plain", "not found"],
+            [200, "text/javascript", ""],
+            [405, "text/plain;charset=UTF-8", "method not allowed"]
+        ])
     );
 
     // The D1 binding through the shim: batches, bound blobs, `first`, `raw`, and Cloudflare's errors.

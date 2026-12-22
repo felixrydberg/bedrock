@@ -16,13 +16,15 @@
 //!   several round trips is not offered.
 //! - **Bindings** are resolved by name from the deployment's [`Settings`] (decision 15). Customer code never gets an
 //!   address: a Durable Object stub's `fetch`, and a D1 binding's query ([`HostOp::D1`], #119 / S-11, at most
-//!   [`D1_QUERIES`] per call), go through this cell's Gateway to the holder (S-08).
+//!   [`D1_QUERIES`] per call), go through this cell's Gateway to the holder (S-08). The `ASSETS` binding (#188 / S-21,
+//!   decision 17) reads the started deployment's path rows and artifacts from the CDN, resolving a path as the Gateway
+//!   does, the fallback page included; a miss is a 404 and never runs the Worker.
 //! - **Gates.** The actor host's event lock is the input gate. The output gate: every storage op answers after its
 //!   quorum, the reply leaves only once every op of its call has finished, and ops arriving after that are refused. A
 //!   failed storage op fails the event, whatever the code answered.
 //!
 //! Workers are not actors: [`ExecutionSpec::Worker`] reads the Worker's active (or Gateway-pinned, B-51) deployment (B-50) and its bundle from the
-//! CDN (B-35), and its calls have no storage. Customer WebSocket handlers, `ASSETS`, KV bindings, JS RPC on stubs, and
+//! CDN (B-35), and its calls have no storage. Customer WebSocket handlers, KV bindings, JS RPC on stubs, and
 //! restarting an awake object on a newly active deployment are follow-ups (user decision 2026-12-13).
 //!
 //! Compiled bundles (#99 / B-48): an adapter with a compiled form ([`Sandbox::runtime`]) launches [`Sandbox::compile`]'s
@@ -50,7 +52,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bedrock_lib::actors::{ActorId, ActorNamespace, Kind};
 use bedrock_lib::admin::Admin;
-use bedrock_lib::cdn::{self, File, Hash, Publisher};
+use bedrock_lib::cdn::{self, File, Hash, PathRow, Publisher};
 use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::GATEWAY;
 use bedrock_lib::deploy::{self, Deployment, Settings};
@@ -231,6 +233,12 @@ pub enum HostOp {
         binding: String,
         path: D1Path,
     },
+    /// The `ASSETS` binding's `fetch` (#188 / S-21); `path` is the URL's, still percent-encoded. Answers the asset, or
+    /// a 404.
+    Asset {
+        binding: String,
+        path: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -268,15 +276,24 @@ pub trait HostChannel: Send + Sync {
 pub trait Services: Send + Sync {
     /// `actor_ns/{id}`.
     async fn namespace(&self, id: &str) -> Result<ActorNamespace, Error>;
-    /// The live deployment of `worker` at `min_revision` or later: `deployment` when it is not empty, otherwise the
-    /// active one.
+    /// The live deployment of `worker` at `min_revision` or later, and its ID: `deployment` when it is not empty,
+    /// otherwise the active one.
     async fn deployment(
         &self,
         worker: &str,
         deployment: &str,
         min_revision: u64,
-    ) -> Result<Deployment, Error>;
-    /// The bundle with this SHA-256.
+    ) -> Result<(String, Deployment), Error>;
+    /// `path`'s row in deployment `id`, readable from `cdn_revision`, or `None` when it has none.
+    async fn path_row(
+        &self,
+        _id: &str,
+        _path: &str,
+        _cdn_revision: u64,
+    ) -> Result<Option<PathRow>, Error> {
+        Err(Error::Unsupported("these services have no assets".into()))
+    }
+    /// The artifact with this SHA-256: a bundle or an asset.
     async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error>;
     /// A binding's event for another actor, through this cell's Gateway; answers the actor's payload.
     async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error>;
@@ -342,7 +359,7 @@ impl Services for ClientServices {
         worker: &str,
         deployment: &str,
         min_revision: u64,
-    ) -> Result<Deployment, Error> {
+    ) -> Result<(String, Deployment), Error> {
         // A pinned id comes with the revision its caller saw it active at, so `min_revision` already reads its live record.
         let (id, revision) = if deployment.is_empty() {
             deploy::active_at(&self.client, worker, min_revision)
@@ -358,16 +375,28 @@ impl Services for ClientServices {
             .await
             .map_err(unavailable)?
             .filter(|record| record.worker_id == worker)
+            .map(|record| (id.clone(), record))
             .ok_or_else(|| {
                 Error::Unsupported(format!("no live deployment {id} of Worker {worker}"))
             })
+    }
+
+    async fn path_row(
+        &self,
+        id: &str,
+        path: &str,
+        cdn_revision: u64,
+    ) -> Result<Option<PathRow>, Error> {
+        cdn::get_path(&self.client, deploy::ASSETS, id, path, cdn_revision)
+            .await
+            .map_err(unavailable)
     }
 
     async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
         cdn::get_artifact_whole(&self.client, hash)
             .await
             .map_err(unavailable)?
-            .ok_or_else(|| Error::Handler("the CDN has no such bundle".into()))
+            .ok_or_else(|| Error::Handler("the CDN has no such artifact".into()))
     }
 
     async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
@@ -559,14 +588,14 @@ impl SandboxExecutor {
         });
     }
 
-    /// The warm load of `worker`'s `deployment`, or of its active one when that is empty, and that deployment's owner.
+    /// The warm load of `worker`'s `deployment`, or of its active one when that is empty, and that deployment with its ID.
     async fn load(
         &self,
         worker: &str,
         deployment: &str,
         min_revision: u64,
-    ) -> Result<(Load, String), Error> {
-        let deployment = self
+    ) -> Result<(Load, String, Deployment), Error> {
+        let (id, deployment) = self
             .services
             .deployment(worker, deployment, min_revision)
             .await?;
@@ -596,7 +625,7 @@ impl SandboxExecutor {
                 Ok::<_, Error>((loaded, Arc::new(settings)))
             })
             .await?;
-        Ok((loaded.clone(), deployment.owner))
+        Ok((loaded.clone(), id, deployment))
     }
 }
 
@@ -631,14 +660,16 @@ impl Executor for SandboxExecutor {
                 (target, namespace.worker, String::new(), 0, Some(storage))
             }
         };
-        let ((loaded, settings), owner) = self.load(&worker, &deployment, min_revision).await?;
+        let ((loaded, settings), deployment_id, record) =
+            self.load(&worker, &deployment, min_revision).await?;
         Ok(Box::new(Running {
             loaded,
             target,
             host: Arc::new(Host {
                 storage,
                 settings,
-                owner,
+                deployment_id,
+                record,
                 services: self.services.clone(),
                 alarm_written: AtomicBool::new(false),
             }),
@@ -758,8 +789,10 @@ struct Host {
     /// `None` for a Worker.
     storage: Option<Storage>,
     settings: Arc<Settings>,
-    /// The deployment's owner, whose databases the D1 bindings reach. The sandbox never sees it.
-    owner: String,
+    /// The deployment this instance started with, whose assets the `ASSETS` binding reads. The D1 bindings reach its
+    /// owner's databases. The sandbox never sees either.
+    deployment_id: String,
+    record: Deployment,
     services: Arc<dyn Services>,
     /// Set by an alarm write, so an alarm handler that set one is not cleared after it.
     alarm_written: AtomicBool,
@@ -829,6 +862,7 @@ impl Host {
                 headers,
             } => return self.fetch(&binding, id, method, url, headers, body).await,
             HostOp::D1 { binding, path } => return self.d1(&binding, path, body).await,
+            HostOp::Asset { binding, path } => return self.asset(&binding, &path).await,
             HostOp::Sql { statements } => {
                 Json::Array(self.transaction(|tx| execute(tx, &statements)).await?)
             }
@@ -877,7 +911,7 @@ impl Host {
                 },
                 pb::Header {
                     name: crate::builtin::d1::OWNER.into(),
-                    value: self.owner.clone(),
+                    value: self.record.owner.clone(),
                 },
             ],
             body: body.to_vec(),
@@ -889,6 +923,53 @@ impl Host {
         let response = pb::HttpResponse::decode(reply.as_slice())
             .map_err(|e| Error::Handler(format!("the database answered no HTTP response: {e}")))?;
         Ok(HostReply::Response(response))
+    }
+
+    /// The `ASSETS` binding's answer for `path`, resolved as the Gateway resolves it. An unavailable read is an error,
+    /// never a 404.
+    async fn asset(&self, binding: &str, path: &str) -> Result<HostReply, Error> {
+        self.settings
+            .bindings
+            .iter()
+            .find(|b| b.name == binding && b.assets)
+            .ok_or_else(|| Error::Handler(format!("no assets binding {binding}")))?;
+        let answer = |status, content_type: String, body| {
+            Ok(HostReply::Response(pb::HttpResponse {
+                status,
+                headers: vec![pb::Header {
+                    name: "content-type".into(),
+                    value: content_type,
+                }],
+                body,
+            }))
+        };
+        let plain =
+            |status, body: &str| answer(status, "text/plain; charset=utf-8".into(), body.into());
+        let Some(path) = deploy::decode_path(path) else {
+            return plain(400, "path is not UTF-8");
+        };
+        let (id, revision) = (&self.deployment_id, self.record.cdn_revision);
+        let mut row = self
+            .services
+            .path_row(id, &deploy::asset_path(&path), revision)
+            .await?;
+        if row.is_none()
+            && let Some(fallback) = self.record.fallback_path()
+        {
+            row = self.services.path_row(id, fallback, revision).await?;
+        }
+        let Some(row) = row else {
+            return plain(404, "not found");
+        };
+        // ponytail: held whole, where the Gateway streams; stream it once a Worker needs an asset it cannot answer.
+        if row.size > bedrock_lib::kv::MAX_MESSAGE_BYTES as u64 {
+            return Err(Error::Handler(format!(
+                "an asset of {} bytes is too large for the ASSETS binding",
+                row.size
+            )));
+        }
+        let body = self.services.bundle(&row.sha256).await?;
+        answer(200, row.content_type, body.to_vec())
     }
 
     async fn fetch(

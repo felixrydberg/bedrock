@@ -79,6 +79,11 @@ fn a_binding_names_one_target() {
     assert!(with("ns", "").settings().is_ok());
     assert!(with("", "db").settings().is_ok());
     assert!(with("ns", "db").settings().is_err());
+    let mut both = with("ns", "");
+    let mut settings = Settings::decode(both.settings.as_slice()).unwrap();
+    settings.bindings[0].assets = true;
+    both.settings = settings.encode_to_vec();
+    assert!(both.settings().is_err());
     // Without an owner, a D1 binding could reach any tenant's database.
     let unowned = |deployment| Deployment {
         owner: String::new(),

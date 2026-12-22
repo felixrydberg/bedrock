@@ -111,12 +111,18 @@ impl Services for Platform {
             kind: Kind::Do as i32,
         })
     }
-    async fn deployment(&self, worker: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(
+        &self,
+        worker: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<(String, Deployment), Error> {
         assert_eq!(worker, "w");
-        Ok(Deployment {
+        let record = Deployment {
             bundle: Hash::of(BUNDLE).0.to_vec(),
             ..Default::default()
-        })
+        };
+        Ok(("d".into(), record))
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(BUNDLE))
