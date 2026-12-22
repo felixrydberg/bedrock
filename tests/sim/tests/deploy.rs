@@ -162,17 +162,19 @@ fn home() -> Location {
 
 /// A deployment's files: a Worker bundle and assets, distinct per `version`.
 fn files(version: &str) -> Vec<File> {
-    let asset = |path: &str, content_type: &str| File {
-        path: Some(path.into()),
-        content_type: content_type.into(),
-        bytes: Bytes::from(format!("{version} {path} ").repeat(200)),
+    let asset = |path: &str, content_type: &str| {
+        File::new(
+            Some(path.into()),
+            content_type,
+            Bytes::from(format!("{version} {path} ").repeat(200)),
+        )
     };
     vec![
-        File {
-            path: None,
-            content_type: "application/javascript".into(),
-            bytes: Bytes::from(format!("export default {{}} // {version}").repeat(50)),
-        },
+        File::new(
+            None,
+            "application/javascript",
+            Bytes::from(format!("export default {{}} // {version}").repeat(50)),
+        ),
         asset("index.html", "text/html"),
         asset("app.js", "text/javascript"),
         asset("style.css", "text/css"),
@@ -208,7 +210,7 @@ fn request<'a>(id: &'a str, files: &'a [File], wait: bool) -> Deploy<'a> {
 async fn retained(client: &Client, id: &str, files: &[File]) -> Option<Deployment> {
     let record = ok(|| deploy::get(client, id, 0)).await?;
     for file in files {
-        let sha256 = Hash::of(&file.bytes);
+        let sha256 = file.sha256;
         let key = cdn::ref_key(&sha256, id).unwrap();
         let found = ok(|| client.get(CDN, CDN, ASSETS, &key, record.cdn_revision)).await;
         assert!(
@@ -512,14 +514,14 @@ async fn check() -> Vec<String> {
         Some("a")
     );
     let expected = retained(&client, "a", &a).await.unwrap();
-    trace.push(worker_request(revision, &a[0].bytes).await);
+    trace.push(worker_request(revision, &bytes_of(&a[0])).await);
     trace.push(compiled_cache(revision).await);
     // A reused ID with the same bundle but other asset bytes or content type is refused before any CDN write; the
     // same files in another order are the same request.
     for changed in [
         {
             let mut files = a.clone();
-            files[1].bytes = Bytes::from_static(b"other bytes");
+            bytes_of(&files[1]) = Bytes::from_static(b"other bytes");
             files
         },
         {
@@ -575,7 +577,7 @@ async fn check() -> Vec<String> {
             );
             let stored = retained(&client, &id, &site).await.unwrap();
             assert_eq!(stored.worker_first, expected.worker_first);
-            assert_eq!(stored.bundle(), Some(Hash::of(&site[0].bytes)));
+            assert_eq!(stored.bundle(), Some(site[0].sha256));
             trace.push(format!("{id} converged at {revision}"));
         }
     }
@@ -601,7 +603,11 @@ async fn check() -> Vec<String> {
             None => record.bundle().unwrap(),
         };
         let bytes = ok(|| cdn::get_artifact(&client, &sha256)).await;
-        assert_eq!(bytes.as_ref(), Some(&file.bytes), "{sha256} without S3");
+        assert_eq!(
+            bytes.as_ref(),
+            Some(&bytes_of(&file)),
+            "{sha256} without S3"
+        );
     }
     *Memory::shared().0.lock().unwrap() = s3;
     trace.push(format!("rolled back to a at {revision} without S3"));
@@ -717,7 +723,7 @@ async fn check() -> Vec<String> {
     )
     .await;
     for file in &site {
-        let key = cdn::ref_key(&Hash::of(&file.bytes), id).unwrap();
+        let key = cdn::ref_key(&file.sha256, id).unwrap();
         let found = ok(|| client.get(CDN, CDN, ASSETS, &key, released)).await;
         assert!(found.value.is_none(), "{id} still retains its files");
         if let Some(path) = &file.path {
@@ -756,4 +762,11 @@ fn killed_deploys_converge_and_rollbacks_need_no_s3_per_seed() {
         assert_eq!(first, run(seed), "seed {seed} changed its trace");
         println!("deploy seed {seed}: {first:?}");
     }
+}
+
+/// The bytes of a file made from bytes, whose source answers at once.
+fn bytes_of(file: &File) -> Bytes {
+    futures_util::FutureExt::now_or_never(bedrock_lib::cdn::collect((file.source)()))
+        .expect("an in-memory source")
+        .unwrap()
 }

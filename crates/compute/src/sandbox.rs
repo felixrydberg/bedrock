@@ -512,11 +512,11 @@ impl Services for ClientServices {
         let Some(publisher) = &self.publisher else {
             return Ok(0);
         };
-        let file = File {
-            path: Some(COMPILED_PATH.into()),
-            content_type: "application/octet-stream".into(),
-            bytes: compiled,
-        };
+        let file = File::new(
+            Some(COMPILED_PATH.into()),
+            "application/octet-stream",
+            compiled,
+        );
         publisher
             .publish(deploy::ASSETS, &cdn::compiled_id(key), &[file])
             .await

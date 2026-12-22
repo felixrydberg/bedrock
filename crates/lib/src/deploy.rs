@@ -341,7 +341,7 @@ pub struct Wait {
 pub const MAX_BUNDLE: usize = 64 << 20;
 
 /// The Worker bundle among `files`, the one without a path: at most one, of at most [`MAX_BUNDLE`] bytes.
-pub fn bundle_of(files: &[File]) -> Result<Option<&[u8]>, Error> {
+pub fn bundle_of(files: &[File]) -> Result<Option<&File>, Error> {
     let mut bundles = files.iter().filter(|f| f.path.is_none());
     let bundle = bundles.next();
     if bundles.next().is_some() {
@@ -350,11 +350,11 @@ pub fn bundle_of(files: &[File]) -> Result<Option<&[u8]>, Error> {
         ));
     }
     match bundle {
-        Some(f) if f.bytes.len() > MAX_BUNDLE => Err(Error::Invalid(format!(
+        Some(f) if f.size > MAX_BUNDLE as u64 => Err(Error::Invalid(format!(
             "the Worker bundle is {} bytes, over the {MAX_BUNDLE}-byte limit",
-            f.bytes.len()
+            f.size
         ))),
-        bundle => Ok(bundle.map(|f| &f.bytes[..])),
+        bundle => Ok(bundle),
     }
 }
 
@@ -401,10 +401,10 @@ impl Deployer {
         record
             .settings()
             .map_err(|e| Error::Invalid(format!("settings: {}", e.message())))?;
-        record.bundle = bundle_of(files)?.map_or_else(Vec::new, |b| Hash::of(b).0.to_vec());
+        record.bundle = bundle_of(files)?.map_or_else(Vec::new, |b| b.sha256.0.to_vec());
         let mut assets: Vec<_> = files
             .iter()
-            .filter_map(|f| Some((f.path.as_deref()?, &f.content_type, Hash::of(&f.bytes))))
+            .filter_map(|f| Some((f.path.as_deref()?, &f.content_type, f.sha256)))
             .collect();
         assets.sort();
         let mut digest = Vec::new();
@@ -498,7 +498,7 @@ impl Deployer {
     ) -> Result<(), Error> {
         record.cdn_revision = self.publisher.publish(ASSETS, deployment_id, files).await?;
         if let Some(wait) = wait {
-            let hashes: Vec<Hash> = files.iter().map(|f| Hash::of(&f.bytes)).collect();
+            let hashes: Vec<Hash> = files.iter().map(|f| f.sha256).collect();
             // Type-erased: the readiness chain's future type is deep enough to exceed callers' recursion limit when
             // they check it is `Send`.
             let ready: Pin<Box<dyn Future<Output = Vec<bool>> + Send + '_>> =
@@ -586,7 +586,7 @@ impl Deployer {
         })
         .await?;
         let paths: Vec<String> = files.iter().filter_map(|f| f.path.clone()).collect();
-        let artifacts: Vec<Hash> = files.iter().map(|f| Hash::of(&f.bytes)).collect();
+        let artifacts: Vec<Hash> = files.iter().map(|f| f.sha256).collect();
         self.publisher
             .release(ASSETS, deployment_id, &paths, &artifacts)
             .await

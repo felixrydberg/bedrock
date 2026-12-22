@@ -142,20 +142,22 @@ fn a_repeated_cell_counts_once() {
 
 #[test]
 fn a_bundle_is_refused_over_the_limit_and_only_one_is_taken() {
-    let file = |path: Option<&str>, len: usize| File {
-        path: path.map(Into::into),
-        content_type: "application/javascript".into(),
-        bytes: vec![b'/'; len].into(),
+    let file = |path: Option<&str>, len: usize| {
+        File::new(
+            path.map(Into::into),
+            "application/javascript",
+            vec![b'/'; len],
+        )
     };
     let at_limit = [
         file(None, MAX_BUNDLE),
         file(Some("big.bin"), MAX_BUNDLE + 1),
     ];
     assert_eq!(
-        bundle_of(&at_limit).unwrap().map(<[u8]>::len),
+        bundle_of(&at_limit).unwrap().map(|f| f.size as usize),
         Some(MAX_BUNDLE)
     );
-    assert_eq!(bundle_of(&at_limit[1..]).unwrap(), None);
+    assert!(bundle_of(&at_limit[1..]).unwrap().is_none());
     let over = [file(None, MAX_BUNDLE + 1)];
     assert!(matches!(bundle_of(&over), Err(Error::Invalid(m)) if m.contains("limit")));
     let two = [file(None, 1), file(None, 1)];

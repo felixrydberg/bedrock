@@ -81,6 +81,23 @@ mod live {
         None => return,
     });
 
+    /// Over the budget, so the origin sends it in parts (#200 / B-49b), with the checksum metadata a read verifies.
+    #[tokio::test]
+    async fn a_multipart_upload_round_trips() {
+        use crate::cdn::{Hash, Origin, S3, object_path};
+        let Some(mut h) = live_s3() else { return };
+        let store = h.open().await;
+        let body: Vec<u8> = (0..17u32 << 20).map(|i| (i % 251) as u8).collect();
+        let sha256 = Hash::of(&body);
+        S3::new(store.clone(), None)
+            .put_bytes(&sha256, body.clone().into())
+            .await
+            .unwrap();
+        let path = Path::from(object_path(&sha256));
+        let stored = get_checked(store.as_ref(), &path).await.unwrap();
+        assert!(stored == Some(body), "the object differs from what was sent");
+    }
+
     #[tokio::test]
     async fn missing_bucket_is_an_error_not_a_miss() {
         let Some(h) = live_s3() else { return };

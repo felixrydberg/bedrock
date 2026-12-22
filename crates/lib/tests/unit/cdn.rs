@@ -110,13 +110,14 @@ struct TestOrigin(Arc<Store>, Arc<Faults>);
 
 #[async_trait]
 impl Origin for TestOrigin {
-    async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()> {
+    async fn put(&self, hash: &Hash, _: u64, body: Body) -> StorageResult<()> {
         if self.1.fail() {
             return Err(down());
         }
         self.0.puts.fetch_add(1, Ordering::SeqCst);
         let delay = *self.0.delay.lock().unwrap();
         tokio::time::sleep(delay).await;
+        let bytes = collect(body).await?;
         self.0.objects.lock().unwrap().insert(*hash, bytes);
         Ok(())
     }
@@ -208,11 +209,11 @@ impl World {
 }
 
 fn file(path: Option<&str>, body: &str) -> File {
-    File {
-        path: path.map(Into::into),
-        content_type: "text/plain".into(),
-        bytes: Bytes::from(body.to_owned()),
-    }
+    File::new(
+        path.map(Into::into),
+        "text/plain",
+        Bytes::from(body.to_owned()),
+    )
 }
 
 /// Twelve assets over ten artifacts, and a Worker bundle that is also one of the assets.
@@ -511,4 +512,290 @@ fn hash_from_proto_and_hashes_of_reject_wrong_lengths() {
     let err = hashes_of(&[h1.0.to_vec(), vec![1u8; 33]]).unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument);
     assert_eq!(err.message(), "hash must be 32 bytes");
+}
+
+/// Streaming uploads to S3 (#200 / B-49b), against an in-memory object store that records multipart calls.
+#[cfg(not(madsim))]
+mod multipart {
+    use std::sync::atomic::AtomicU64;
+
+    use futures_util::stream::BoxStream;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
+    };
+
+    use super::*;
+
+    const PART: u64 = BUDGET;
+    /// Over the budget and no multiple of it, in pieces that straddle parts.
+    const SIZE: u64 = 100 * CHUNK + 5;
+    const PIECE: u64 = 3 * CHUNK;
+
+    #[derive(Default, Debug)]
+    struct Seen {
+        uploaded: AtomicU64,
+        parts: Mutex<Vec<u64>>,
+        aborts: AtomicUsize,
+        completes: AtomicUsize,
+    }
+
+    #[derive(Debug)]
+    struct Recorded(InMemory, Arc<Seen>);
+
+    #[derive(Debug)]
+    struct Upload(Box<dyn MultipartUpload>, Arc<Seen>);
+
+    #[async_trait]
+    impl MultipartUpload for Upload {
+        fn put_part(&mut self, data: PutPayload) -> UploadPart {
+            let size = data.content_length() as u64;
+            let seen = self.1.clone();
+            let put = self.0.put_part(data);
+            Box::pin(async move {
+                put.await?;
+                seen.parts.lock().unwrap().push(size);
+                seen.uploaded.fetch_add(size, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+        async fn complete(&mut self) -> object_store::Result<PutResult> {
+            self.1.completes.fetch_add(1, Ordering::SeqCst);
+            self.0.complete().await
+        }
+        async fn abort(&mut self) -> object_store::Result<()> {
+            self.1.aborts.fetch_add(1, Ordering::SeqCst);
+            self.0.abort().await
+        }
+    }
+
+    impl std::fmt::Display for Recorded {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.0.fmt(f)
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for Recorded {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            options: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.0.put_opts(location, payload, options).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            options: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            let upload = self.0.put_multipart_opts(location, options).await?;
+            Ok(Box::new(Upload(upload, self.1.clone())))
+        }
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            self.0.get_opts(location, options).await
+        }
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.0.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.0.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.0.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.0.copy_opts(from, to, options).await
+        }
+    }
+
+    /// Commits everything and counts the bulks: a refused publish sends none.
+    #[derive(Default)]
+    struct Commits(AtomicUsize);
+
+    #[async_trait]
+    impl Bulks for Commits {
+        async fn commit(&self, _: &str, _: &str, _: Changes, _: Option<u64>) -> Result<u64, Error> {
+            Ok(self.0.fetch_add(1, Ordering::SeqCst) as u64 + 1)
+        }
+    }
+
+    struct World {
+        seen: Arc<Seen>,
+        store: Arc<Recorded>,
+        origin: Arc<S3>,
+        bulks: Arc<Commits>,
+    }
+
+    impl World {
+        fn new() -> Self {
+            let seen = Arc::<Seen>::default();
+            let store = Arc::new(Recorded(InMemory::new(), seen.clone()));
+            World {
+                origin: Arc::new(S3::new(store.clone(), None)),
+                seen,
+                store,
+                bulks: Arc::default(),
+            }
+        }
+
+        async fn publish(&self, file: File) -> Result<u64, Error> {
+            let publisher = Publisher {
+                origin: self.origin.clone(),
+                bulks: self.bulks.clone(),
+                bulk_max_bytes: CAP,
+            };
+            publisher.publish(NS, "d1", &[file]).await
+        }
+
+        /// Nothing under any name, and no ref key or path row committed.
+        async fn assert_nothing_published(&self) {
+            // A dropped upload's abort runs on its own task.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(self.store.list(None).next().await.is_none());
+            assert_eq!(self.seen.completes.load(Ordering::SeqCst), 0);
+            assert_eq!(self.bulks.0.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    fn piece(index: u64, size: u64) -> Bytes {
+        let len = PIECE.min(size - index * PIECE);
+        (index * PIECE..index * PIECE + len)
+            .map(|at| (at % 251) as u8 ^ (at >> 20) as u8)
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    fn sha_of(size: u64) -> Hash {
+        let mut chunker = Chunker::default();
+        (0..size.div_ceil(PIECE)).for_each(|i| chunker.update(&piece(i, size)));
+        chunker.finish().sha256
+    }
+
+    /// A file made piece by piece as it is read, never whole.
+    fn generated(sha256: Hash, size: u64, pulled: Arc<AtomicU64>, seen: Arc<Seen>) -> File {
+        File {
+            path: Some("big.bin".into()),
+            content_type: "application/octet-stream".into(),
+            sha256,
+            size,
+            source: Arc::new(move || {
+                let (pulled, seen) = (pulled.clone(), seen.clone());
+                let pieces = stream::iter(0..size.div_ceil(PIECE)).map(move |i| {
+                    let next = piece(i, size);
+                    let so_far =
+                        pulled.fetch_add(next.len() as u64, Ordering::SeqCst) + next.len() as u64;
+                    let held = so_far - seen.uploaded.load(Ordering::SeqCst);
+                    assert!(held <= BUDGET + PIECE, "{held} bytes held");
+                    Ok(next)
+                });
+                Box::pin(pieces)
+            }),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_large_artifact_goes_up_in_parts_within_the_budget_and_reads_back() {
+        let world = World::new();
+        let (sha256, pulled) = (sha_of(SIZE), Arc::<AtomicU64>::default());
+        let file = generated(sha256, SIZE, pulled.clone(), world.seen.clone());
+        world.publish(file).await.unwrap();
+
+        assert_eq!(pulled.load(Ordering::SeqCst), SIZE);
+        let parts = world.seen.parts.lock().unwrap().clone();
+        assert_eq!(parts.len() as u64, SIZE.div_ceil(PART));
+        assert!(parts[..parts.len() - 1].iter().all(|p| *p == PART));
+        assert_eq!(parts.iter().sum::<u64>(), SIZE);
+        assert_eq!(world.seen.aborts.load(Ordering::SeqCst), 0);
+
+        // Read as #96 reads it: by range, against the manifest, then whole.
+        let manifest = world.origin.manifest(&sha256).await.unwrap().unwrap();
+        assert_eq!((manifest.sha256, manifest.size), (sha256, SIZE));
+        let range = manifest.chunk(8);
+        let body = world
+            .origin
+            .get_range(&sha256, range)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(manifest.verify(8, &collect(body).await.unwrap()));
+        let body = world
+            .origin
+            .get_range(&sha256, 0..SIZE)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(Hash::of(&collect(body).await.unwrap()), sha256);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bytes_that_do_not_match_are_never_published() {
+        for size in [5, SIZE] {
+            let right = sha_of(size);
+            for (sha256, claimed) in [(Hash([7; 32]), size), (right, size + 1), (right, size - 1)] {
+                let world = World::new();
+                let mut file = generated(sha256, size, Arc::default(), world.seen.clone());
+                file.size = claimed;
+                let refused = world.publish(file).await;
+                assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+                world.assert_nothing_published().await;
+                let multipart = claimed > BUDGET;
+                assert_eq!(
+                    world.seen.aborts.load(Ordering::SeqCst),
+                    usize::from(multipart)
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_or_cancelled_upload_is_aborted_and_leaves_nothing() {
+        // `then` what the source does after two pieces past the first part.
+        for hangs in [false, true] {
+            let world = World::new();
+            let file = File {
+                source: Arc::new(move || {
+                    let head = stream::iter((0..4).map(|i| Ok(piece(i, SIZE))));
+                    let tail: Body = match hangs {
+                        true => Box::pin(stream::pending()),
+                        false => Box::pin(stream::iter([Err(StorageError::Unavailable(
+                            error_context("source", &Hash([1; 32]), "gone"),
+                        ))])),
+                    };
+                    Box::pin(head.chain(tail))
+                }),
+                ..generated(Hash([1; 32]), SIZE, Arc::default(), world.seen.clone())
+            };
+            let outcome = tokio::time::timeout(Duration::from_secs(60), world.publish(file)).await;
+            match hangs {
+                true => assert!(outcome.is_err(), "the publish was dropped"),
+                false => assert!(matches!(outcome, Ok(Err(Error::Unavailable(_))))),
+            }
+            world.assert_nothing_published().await;
+            assert!(!world.seen.parts.lock().unwrap().is_empty());
+            let attempts = if hangs { 1 } else { ATTEMPTS as usize };
+            assert_eq!(world.seen.aborts.load(Ordering::SeqCst), attempts);
+        }
+    }
 }

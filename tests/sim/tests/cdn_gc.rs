@@ -62,8 +62,8 @@ struct Slow(Arc<Memory>);
 
 #[async_trait::async_trait]
 impl Origin for Slow {
-    async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()> {
-        Origin::put(&*self.0, hash, bytes).await?;
+    async fn put(&self, hash: &Hash, size: u64, body: bedrock_lib::cdn::Body) -> StorageResult<()> {
+        Origin::put(&*self.0, hash, size, body).await?;
         sleep(RECLAIMED * 2 + Duration::from_secs(10)).await;
         Ok(())
     }
@@ -296,7 +296,7 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
     for (name, sha256) in [
         released, shared, raced, pending, orphan, idle, outage, cold, slow,
     ] {
-        s3.put(&sha256, artifact(name)).await.unwrap();
+        s3.put_bytes(&sha256, artifact(name)).await.unwrap();
     }
     // And a publish died after its manifest.
     let stranded = Hash::of(&artifact("stranded"));
@@ -362,14 +362,14 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
 
         // Released by d1 and retained by d2 within the grace (a publish uploads, then writes its ref key): kept.
         reference(&shared.1, "d1", false).await;
-        s3.put(&shared.1, artifact("shared")).await.unwrap();
+        s3.put_bytes(&shared.1, artifact("shared")).await.unwrap();
         reference(&shared.1, "d2", true).await;
         // Released, then a publish that uploads after the release and writes its ref key only once the old version went.
         reference(&raced.1, "d1", false).await;
         let at = bedrock_lib::monotonic_now();
         check.held_by(&raced.1, 0, "raced evicted").await;
         sleep(2 * gc::PASS).await;
-        s3.put(&raced.1, artifact("raced")).await.unwrap();
+        s3.put_bytes(&raced.1, artifact("raced")).await.unwrap();
         assert_eq!(s3.versions(&raced.1), [2; 2]);
         let mut newer = Vec::new();
         for object in Object::of(raced.1) {
@@ -439,11 +439,7 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
         }),
         bulk_max_bytes: 1 << 20,
     };
-    let files = [File {
-        path: None,
-        content_type: "text/plain".into(),
-        bytes: artifact("slow"),
-    }];
+    let files = [File::new(None, "text/plain", artifact("slow"))];
     let (published, ()) = tokio::join!(publisher.publish("deployments", "d5", &files), async {
         sleep(Duration::from_secs(1)).await;
         assert_eq!(s3.versions(&slow.1), [2; 2]);
@@ -464,7 +460,7 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
     // A relay goes down; a release and a new retention still converge, before and after it returns.
     Handle::current().kill(relays[0]);
     reference(&outage.1, "d1", false).await;
-    s3.put(&late.1, artifact("late")).await.unwrap();
+    s3.put_bytes(&late.1, artifact("late")).await.unwrap();
     reference(&late.1, "d4", true).await;
     let released = bedrock_lib::monotonic_now();
     let converging = async {
@@ -485,7 +481,9 @@ async fn check(relays: Vec<NodeId>, holders: Vec<NodeId>) -> Vec<String> {
     // Every collector goes down, the artifact is released meanwhile, and they restart well within the membership grace:
     // their stores still name it retained, so it is collected within the grace, long before the orphan grace.
     let restarted = ("restarted", Hash::of(&artifact("restarted")));
-    s3.put(&restarted.1, artifact("restarted")).await.unwrap();
+    s3.put_bytes(&restarted.1, artifact("restarted"))
+        .await
+        .unwrap();
     let uploaded = bedrock_lib::monotonic_now();
     reference(&restarted.1, "d1", true).await;
     check

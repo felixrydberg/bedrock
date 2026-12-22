@@ -246,9 +246,13 @@ pub fn span(offset: u64, length: u64, size: u64) -> Result<Range<u64>, Status> {
 /// methods with `Unsupported`, and nothing is collected.
 #[async_trait]
 pub trait Origin: Send + Sync {
-    /// Stores `bytes` under `hash`, and its [`Manifest`], each as a new version; storing an artifact that exists
-    /// succeeds.
-    async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()>;
+    /// Stores the `size` bytes of `body` under `hash`, and their [`Manifest`], each as a new version; storing an artifact
+    /// that exists succeeds. Nothing is stored unless `body` ends without an error.
+    async fn put(&self, hash: &Hash, size: u64, body: Body) -> StorageResult<()>;
+    /// [`Origin::put`] of bytes already in memory.
+    async fn put_bytes(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()> {
+        self.put(hash, bytes.len() as u64, once(bytes)).await
+    }
     /// The bytes stored under `hash`, or `Ok(None)`. An artifact over [`BUDGET`] is `Unsupported`: read it in ranges.
     async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>>;
     /// `range` of the bytes stored under `hash`, or `Ok(None)`. Readers check each chunk against the manifest.
@@ -279,6 +283,45 @@ pub trait Origin: Send + Sync {
         let error = unsupported(&Hash([0; 32]), "this origin cannot list");
         Box::pin(tokio_stream::once(Err(error)))
     }
+}
+
+/// `bytes` as a body of one piece.
+fn once(bytes: Bytes) -> Body {
+    Box::pin(stream::iter([Ok(bytes)]))
+}
+
+/// All of `body` in one buffer: only for a body known to be small.
+pub async fn collect(mut body: Body) -> StorageResult<Bytes> {
+    let mut whole = Vec::new();
+    while let Some(piece) = body.next().await {
+        whole.extend_from_slice(&piece?);
+    }
+    Ok(whole.into())
+}
+
+/// `body`, ending in [`StorageError::Corruption`] unless it is exactly the `size` bytes named `sha256`.
+fn verified(sha256: Hash, size: u64, body: Body) -> Body {
+    let mismatch = move || {
+        let detail = "bytes do not match the expected SHA-256 and size";
+        StorageError::Corruption(error_context("publisher", &sha256, detail))
+    };
+    let state = Some((body, Sha256::new(), 0));
+    Box::pin(stream::unfold(state, move |state| async move {
+        let (mut body, mut hasher, mut read) = state?;
+        match body.next().await {
+            Some(Ok(piece)) => {
+                read += piece.len() as u64;
+                hasher.update(&piece);
+                if read > size {
+                    return Some((Err(mismatch()), None));
+                }
+                Some((Ok(piece), Some((body, hasher, read))))
+            }
+            Some(Err(error)) => Some((Err(error), None)),
+            None => (read != size || Hash(hasher.finalize().into()) != sha256)
+                .then(|| (Err(mismatch()), None)),
+        }
+    }))
 }
 
 /// The objects of an [`Origin`], read as they are taken.
@@ -391,12 +434,15 @@ mod s3 {
     use axum::body::Bytes;
     use object_store::path::Path;
     use object_store::signer::{Method, SignedUrlOptions, Signer};
-    use object_store::{GetOptions, ObjectStore, ObjectStoreExt, PutMode};
+    use object_store::{
+        Attribute, GetOptions, MultipartUpload, ObjectStore, ObjectStoreExt, PutMode,
+        PutMultipartOptions, PutPayload,
+    };
     use tokio_stream::StreamExt;
 
     use super::{
-        BUDGET, Body, Hash, Listing, Manifest, Object, Origin, Version, error_context,
-        manifest_path, object_path, over_budget,
+        BUDGET, Body, Chunker, Hash, Listing, Manifest, Object, Origin, Version, collect,
+        error_context, manifest_path, object_path, over_budget,
     };
     use crate::s3::{get_checked, get_checked_within, put_checked};
     use crate::storage::{StorageError, StorageResult};
@@ -438,9 +484,92 @@ mod s3 {
             .unwrap_or_default()
     }
 
+    /// S3's cap on the parts of one upload.
+    const PARTS: u64 = 10_000;
+
+    /// A multipart upload, aborted when dropped before it completes: on an error, or when the publish is cancelled.
+    /// The bucket's lifecycle rule aborts what a crash leaves (`cdn.md` §3).
+    struct Unfinished(Option<Box<dyn MultipartUpload>>);
+
+    impl Drop for Unfinished {
+        fn drop(&mut self) {
+            if let (Some(mut upload), Ok(runtime)) =
+                (self.0.take(), tokio::runtime::Handle::try_current())
+            {
+                runtime.spawn(async move {
+                    if upload.abort().await.is_err() {
+                        tracing::warn!("abort failed; the bucket lifecycle rule removes the parts");
+                    }
+                });
+            }
+        }
+    }
+
+    impl S3 {
+        /// Uploads `body` in [`BUDGET`] parts, holding one at a time, and builds its manifest as the bytes pass.
+        async fn put_parts(&self, hash: &Hash, size: u64, mut body: Body) -> StorageResult<()> {
+            if size > PARTS * BUDGET {
+                return Err(StorageError::Unsupported(error_context(
+                    "object_store",
+                    hash,
+                    "larger than a multipart upload holds",
+                )));
+            }
+            let failed = || unavailable(hash, "artifact upload failed");
+            let mut options = PutMultipartOptions::default();
+            options.attributes.insert(
+                Attribute::Metadata("sha256".into()),
+                hash.to_string().into(),
+            );
+            let upload = self
+                .store
+                .put_multipart_opts(&object_path(hash).into(), options)
+                .await
+                .map_err(|_| failed())?;
+            let mut upload = Unfinished(Some(upload));
+            let mut chunker = Chunker::default();
+            let mut part: Vec<Bytes> = Vec::new();
+            let mut held = 0;
+            loop {
+                let next = body.next().await.transpose()?;
+                let last = next.is_none();
+                let mut piece = next.unwrap_or_default();
+                chunker.update(&piece);
+                while held + piece.len() >= BUDGET as usize || (last && held > 0) {
+                    part.push(piece.split_to(piece.len().min(BUDGET as usize - held)));
+                    let payload = PutPayload::from_iter(std::mem::take(&mut part));
+                    let upload = upload.0.as_mut().expect("unfinished");
+                    upload.put_part(payload).await.map_err(|_| failed())?;
+                    held = 0;
+                }
+                if last {
+                    break;
+                }
+                if !piece.is_empty() {
+                    held += piece.len();
+                    part.push(piece);
+                }
+            }
+            // The manifest before the artifact appears, so every artifact stored has one.
+            let manifest = chunker.finish().encode();
+            let path = manifest_path(hash).into();
+            put_checked(&*self.store, &path, manifest, PutMode::Overwrite)
+                .await
+                .map_err(|_| failed())?;
+            let pending = upload.0.as_mut().expect("unfinished");
+            pending.complete().await.map_err(|_| failed())?;
+            upload.0 = None;
+            Ok(())
+        }
+    }
+
     #[async_trait]
     impl Origin for S3 {
-        async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()> {
+        async fn put(&self, hash: &Hash, size: u64, body: Body) -> StorageResult<()> {
+            if size > BUDGET {
+                return self.put_parts(hash, size, body).await;
+            }
+            let bytes = collect(body).await?;
             // The manifest first, so every artifact stored from now on has one. Both overwrite, so each publish makes
             // versions a concurrent GC never deletes (#92 / B-44).
             let manifest = Manifest::of(&bytes).encode();
@@ -788,11 +917,46 @@ impl Bulks for WriteApi {
 
 /// One artifact of a deployment: a static asset served at `path`, or the Worker bundle (`path: None`), which gets a ref
 /// key and no path row.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct File {
     pub path: Option<String>,
     pub content_type: String,
-    pub bytes: Bytes,
+    /// What `source` must yield: a publish of other bytes is refused.
+    pub sha256: Hash,
+    pub size: u64,
+    pub source: Source,
+}
+
+/// Opens an artifact's bytes from the start; a publish opens it again to retry or repeat an upload.
+pub type Source = Arc<dyn Fn() -> Body + Send + Sync>;
+
+impl File {
+    /// A file already in memory.
+    pub fn new(
+        path: Option<String>,
+        content_type: impl Into<String>,
+        bytes: impl Into<Bytes>,
+    ) -> Self {
+        let bytes = bytes.into();
+        File {
+            path,
+            content_type: content_type.into(),
+            sha256: Hash::of(&bytes),
+            size: bytes.len() as u64,
+            source: Arc::new(move || once(bytes.clone())),
+        }
+    }
+}
+
+impl fmt::Debug for File {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("File")
+            .field("path", &self.path)
+            .field("content_type", &self.content_type)
+            .field("sha256", &self.sha256)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Attempts per upload or bulk before the step fails.
@@ -836,13 +1000,19 @@ impl Publisher {
         let mut artifacts = BTreeMap::new();
         let mut paths = BTreeMap::new();
         for file in files {
-            let sha256 = Hash::of(&file.bytes);
-            artifacts.insert(sha256, file.bytes.clone());
+            let sha256 = file.sha256;
+            // Only one source per hash is read and checked, so the others must claim the same size.
+            if artifacts
+                .insert(sha256, file)
+                .is_some_and(|other: &File| other.size != file.size)
+            {
+                return Err(Error::Invalid(format!("{sha256} appears with two sizes")));
+            }
             let Some(path) = &file.path else { continue };
             let row = PathRow {
                 sha256,
                 content_type: file.content_type.clone(),
-                size: file.bytes.len() as u64,
+                size: file.size,
             };
             let value = Some(row.encode()?);
             if paths
@@ -867,27 +1037,31 @@ impl Publisher {
         // Never skipped because the object exists: that would tell one tenant another stored the file (decision 14).
         // ponytail: one upload at a time; bound concurrency if large deployments publish too slowly.
         let mut uploads = Vec::new();
-        for (sha256, bytes) in &artifacts {
-            uploads.push((crate::monotonic_now(), sha256, bytes));
-            self.upload(sha256, bytes).await?;
+        for file in artifacts.values() {
+            uploads.push((crate::monotonic_now(), file));
+            self.upload(file).await?;
         }
         let retained = self.write(namespace, refs).await?;
         let committed = crate::monotonic_now();
-        for (began, sha256, bytes) in uploads {
+        for (began, file) in uploads {
             if committed.saturating_duration_since(began) >= RETAIN_WITHIN {
-                tracing::info!(%sha256, "artifact retained late; uploading it again");
-                self.upload(sha256, bytes).await?;
+                tracing::info!(sha256 = %file.sha256, "artifact retained late; uploading it again");
+                self.upload(file).await?;
             }
         }
         Ok(self.write(namespace, paths).await?.max(retained))
     }
 
-    async fn upload(&self, sha256: &Hash, bytes: &Bytes) -> Result<(), Error> {
+    async fn upload(&self, file: &File) -> Result<(), Error> {
         retry(|| async {
+            let body = verified(file.sha256, file.size, (file.source)());
             self.origin
-                .put(sha256, bytes.clone())
+                .put(&file.sha256, file.size, body)
                 .await
-                .map_err(|e| Error::Unavailable(e.to_string()))
+                .map_err(|e| match e {
+                    StorageError::Corruption(_) => Error::Invalid(e.to_string()),
+                    e => Error::Unavailable(e.to_string()),
+                })
         })
         .await
     }
