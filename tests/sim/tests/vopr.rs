@@ -78,8 +78,8 @@ const OPEN: &[(u64, &str)] = &[
     // acknowledged, so a Gateway answers 404 for an active Worker. quicksilver-3 does at 18 s, amid relay restarts; the fix
     // belongs in the readiness of a new range owner. Also soak seed 1 at `BEDROCK_VOPR_SECONDS=3600`.
     (188, ALL),
-    // Product (#101 / B-60): cdn-2 stays unhealthy for `cdn` after faults stop (RedundancyRestored). Also soak seed 9 at
-    // `BEDROCK_VOPR_SECONDS=3600`: a namespace delete answers 404 after only 503s, likely the bug of seed 188.
+    // Presumed product (#101 / B-60): cdn-2 stays unhealthy for `cdn` after faults stop (RedundancyRestored). Also soak seed 9 at
+    // `BEDROCK_VOPR_SECONDS=3600`: a namespace delete answers 404 after only 503s; unclassified.
     (27, ALL),
 ];
 
