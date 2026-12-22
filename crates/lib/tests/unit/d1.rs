@@ -22,6 +22,7 @@ fn records_round_trip_and_invalid_ones_are_refused() {
         owner: "t1".into(),
         name: "db".into(),
         state: State::Active as i32,
+        created_at: 1,
     };
     assert_eq!(
         Database::decode_record(&record.encode_to_vec()).unwrap(),
@@ -53,6 +54,24 @@ fn records_round_trip_and_invalid_ones_are_refused() {
             tonic::Code::DataLoss
         );
     }
+}
+
+/// A host must tell a purge from every query a client could send, and an alarm's or socket event's empty payload.
+#[test]
+fn only_a_purge_event_reads_as_one() {
+    assert_eq!(purge_revision(&purge_event(7)), Some(7));
+    let request = |method: &str, body: &str| {
+        let request = pb::HttpRequest {
+            method: method.into(),
+            url: "/query".into(),
+            body: body.into(),
+            ..Default::default()
+        };
+        purge_revision(&request.encode_to_vec())
+    };
+    assert_eq!(request("POST", "7"), None);
+    assert_eq!(request("DELETE", ""), None);
+    assert_eq!(purge_revision(b""), None);
 }
 
 #[test]

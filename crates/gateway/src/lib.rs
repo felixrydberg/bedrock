@@ -12,7 +12,8 @@
 //!
 //! The public listener (`public_listen`, plain HTTP) has its own connection limit, so a public flood cannot starve the
 //! internal listener. Public deployment traffic needs no API key: a cell Gateway serves a deployment's assets and
-//! forwards to its Worker ([`deployments`], #98 / B-51, decision 17); an upper-tier Gateway answers 404.
+//! forwards to its Worker ([`deployments`], #98 / B-51, decision 17); an upper-tier Gateway answers 404. Requests for
+//! `api_host` do need one: they are Cloudflare's D1 API ([`d1`], #203 / S-11b).
 //!
 //! **Freshness.** A cell Gateway follows `auth/keys` and asks its relays every 5 seconds how current the writer's head
 //! is ([`bedrock_lib::relays::fresh`], `docs/spec/freshness.tla`). Without a proof younger than 30 seconds whose head
@@ -26,8 +27,8 @@
 //!
 //! **Rate limits** (#102 / B-56). [`Gateway::admit`] checks a key and then limits its tenant under the `gateway`
 //! entries of `rate_limits`, answering `RESOURCE_EXHAUSTED` with `retry-after-ms`; the internal listener's own limit
-//! answers the same code without one. The public listener calls it once it serves keyed requests (deployments, #98 /
-//! B-51, take no key); until then a `gateway` policy would limit nothing, so the config refuses one.
+//! answers the same code without one. Only the D1 API takes keys, so without `api_host` a `gateway` policy would limit
+//! nothing and the config refuses one.
 //! Every public request, keyed or not, is first limited by source under the `gateway-public` entries: the TCP peer's
 //! address, or its /64 for IPv6, answering 429 with `Retry-After`. Behind a proxy that hides the client's address,
 //! every caller shares the proxy's bucket, so leave `gateway-public` unset there.
@@ -37,6 +38,7 @@
 
 pub mod actors;
 pub mod cells;
+pub mod d1;
 pub mod deployments;
 pub mod sockets;
 
@@ -76,7 +78,8 @@ pub const KEYS: &str = "keys";
 const RETRY: Duration = Duration::from_secs(1);
 const WELCOME: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, Deserialize)]
+/// Not `Debug`: `write_token` is a credential.
+#[derive(Clone, Deserialize)]
 pub struct GatewayConfig {
     /// `listen` is the internal mTLS listener.
     #[serde(flatten)]
@@ -93,8 +96,8 @@ pub struct GatewayConfig {
     /// [`PUBLIC_LIFETIME`].
     #[serde(default = "public_limit")]
     pub public_limit: usize,
-    /// Request rate limits for the public listener (`gateway-public` / [`PUBLIC_SERVICE`], scoped by source IP;
-    /// `gateway` / [`SERVICE`] is rejected until a public route enforces tenant admission, #102 / B-56).
+    /// Request rate limits for the public listener (#102 / B-56): `gateway-public` / [`PUBLIC_SERVICE`], scoped by
+    /// source IP, and with `api_host` also `gateway` / [`SERVICE`], scoped by the API key's tenant.
     #[serde(default)]
     pub rate_limits: Vec<bedrock_lib::ratelimit::Policy>,
     /// Actor locations a cell Gateway caches.
@@ -110,6 +113,37 @@ pub struct GatewayConfig {
     /// Megabytes of deployment assets a cell Gateway caches in memory.
     #[serde(default = "asset_cache_mb")]
     pub asset_cache_mb: usize,
+    /// The Host under which a cell Gateway's public listener serves Cloudflare's D1 API ([`d1`]); without it, none does.
+    /// It hides a deployment of the same hostname.
+    #[serde(default)]
+    pub api_host: Option<String>,
+    /// The write API's addresses, tried in turn; required with `write_token`.
+    #[serde(default)]
+    pub api: Vec<String>,
+    /// The write API's bearer token, which grants every write. It turns on creating, listing and deleting databases.
+    #[serde(default)]
+    pub write_token: Option<String>,
+}
+
+impl GatewayConfig {
+    /// Checks `api_host`, `api`, `write_token` and `rate_limits` against each other.
+    fn validate_api(&self) -> Result<(), String> {
+        let host = self.api_host.as_deref().map(deployments::hostname);
+        if host.as_ref().is_some_and(String::is_empty) {
+            return Err("api_host must name a host".into());
+        }
+        if let Some(token) = &self.write_token
+            && (host.is_none() || self.api.is_empty() || token.is_empty())
+        {
+            return Err("write_token must not be empty, and needs api_host and api".into());
+        }
+        let services: &[&str] = match host {
+            Some(_) => &[PUBLIC_SERVICE, SERVICE],
+            None => &[PUBLIC_SERVICE],
+        };
+        bedrock_lib::ratelimit::validate(&self.rate_limits, services)?;
+        validate_sources(&self.rate_limits)
+    }
 }
 
 fn asset_cache_mb() -> usize {
@@ -533,9 +567,8 @@ impl bedrock_lib::volume::actors_server::Actors for Gateway {
     }
 }
 
-/// The public listener's routes `app` (deployments at a cell Gateway, 404 above), every request first limited by
-/// its source.
-// TODO(#102 / B-56): keyed public routes call `Gateway::admit` after this per-source limit.
+/// The public listener's routes `app` (deployments and the D1 API at a cell Gateway, 404 above), every request first
+/// limited by its source.
 fn public_router(app: axum::Router, limits: Arc<bedrock_lib::ratelimit::Limiter>) -> axum::Router {
     app.layer(axum::middleware::from_fn_with_state(limits, limit_source))
 }
@@ -559,7 +592,7 @@ async fn limit_source(
 pub fn validate_sources(policies: &[bedrock_lib::ratelimit::Policy]) -> Result<(), String> {
     for p in policies
         .iter()
-        .filter(|p| p.key != bedrock_lib::ratelimit::ANY)
+        .filter(|p| p.service == PUBLIC_SERVICE && p.key != bedrock_lib::ratelimit::ANY)
     {
         let ip = p.key.parse::<IpAddr>().ok();
         let ip = ip.or_else(|| p.key.strip_suffix("/64")?.parse().ok());
@@ -687,10 +720,7 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         .sockets
         .validate()
         .map_err(|e| ConfigError(e.to_string()))?;
-    // TODO(#102 / B-56): accept `SERVICE` and build the tenant limiter once a public route calls `Gateway::admit`.
-    bedrock_lib::ratelimit::validate(&config.rate_limits, &[PUBLIC_SERVICE])
-        .and_then(|()| validate_sources(&config.rate_limits))
-        .map_err(ConfigError)?;
+    config.validate_api().map_err(ConfigError)?;
     tracing::info!(node_id = %config.node.node_id, relays = ?config.relays, "starting bedrock-gateway");
     let admin = node::start_admin(&config.node).await?;
     let tls = bedrock_lib::transport::tls::start(&config.node, GATEWAY, &admin).await?;
@@ -715,6 +745,9 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
             },
         }
     };
+    if tier != 1 && config.api_host.is_some() {
+        return Err(ConfigError("api_host is only for a cell gateway".into()));
+    }
     let (role, session, members, keys_engine) = match tier {
         1 => {
             let engine = auth_engine(&config.node)?;
@@ -752,12 +785,12 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         }
     };
     tracing::info!(role = role.label(), "gateway role");
-    let public_limits = Arc::new(bedrock_lib::ratelimit::Limiter::new(
-        &bedrock_lib::ratelimit::Metrics::new(&admin),
-        PUBLIC_SERVICE,
-        &config.rate_limits,
-    ));
-    let mut gateway = Gateway::new(&admin, role, client.clone(), config.internal_limit);
+    let limits = bedrock_lib::ratelimit::Metrics::new(&admin);
+    let limiter =
+        |service| bedrock_lib::ratelimit::Limiter::new(&limits, service, &config.rate_limits);
+    let public_limits = Arc::new(limiter(PUBLIC_SERVICE));
+    let mut gateway = Gateway::new(&admin, role, client.clone(), config.internal_limit)
+        .with_rate_limits(limiter(SERVICE));
     let mut public_app =
         axum::Router::new().fallback(|| async { axum::http::StatusCode::NOT_FOUND });
     if let Role::Cell(cell) = &gateway.role {
@@ -792,6 +825,16 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         gateway = gateway.with_keys(session.proven(), engine);
     }
     let gateway = Arc::new(gateway);
+    if let (Role::Cell(_), Some(host)) = (&gateway.role, &config.api_host) {
+        let writes = config.write_token.map(|token| bedrock_lib::cdn::WriteApi {
+            addresses: config.api,
+            token,
+            tls: tls.clone(),
+        });
+        let region = config.node.location.region.clone();
+        let host = deployments::hostname(host);
+        public_app = d1::Api::new(gateway.clone(), host, region, writes).over(public_app);
+    }
     let fresh = Gauge::<i64>::default();
     admin.register(
         "gateway_fresh",
