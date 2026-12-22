@@ -169,24 +169,37 @@ fn the_cron_marker_names_one_actor_in_one_region() {
     let actor = |marker: Option<&str>, settings, armed| {
         cron_actor(marker.map(str::as_bytes), settings, armed)
     };
+    let armed = |id: &str, arming| CronActor::Armed {
+        id: id.into(),
+        arming,
+    };
     // Schedules activate only with an actor that set its alarm: one seen now, or a marker that says so.
-    assert_eq!(actor(None, &without, None).unwrap(), None);
-    assert!(actor(None, &with, None).is_err());
-    assert!(actor(None, &with, Some("eu_a")).is_err());
-    assert!(actor(Some("arming/eu_a"), &with, None).is_err());
-    assert!(actor(Some("arming/eu_b"), &with, Some("eu_a")).is_err());
+    assert_eq!(actor(None, &without, None).unwrap(), CronActor::Unneeded);
+    for (marker, seen) in [
+        (None, None),
+        (None, Some("eu_a")),
+        (Some("arming/eu_a"), None),
+        (Some("arming/eu_b"), Some("eu_a")),
+    ] {
+        assert_eq!(actor(marker, &with, seen).unwrap(), CronActor::Unarmed);
+    }
     assert_eq!(
         actor(Some("arming/eu_a"), &with, Some("eu_a")).unwrap(),
-        Some(("eu_a".into(), true))
+        armed("eu_a", true)
     );
-    assert_eq!(actor(Some("arming/eu_a"), &without, None).unwrap(), None);
+    assert_eq!(
+        actor(Some("arming/eu_a"), &without, None).unwrap(),
+        CronActor::Unneeded
+    );
     // Later activations ask it to read again, also to stop its schedules.
     for settings in [&with, &without] {
         assert_eq!(
             actor(Some("eu_a"), settings, None).unwrap(),
-            Some(("eu_a".into(), false))
+            armed("eu_a", false)
         );
     }
+    // Refused before anything waits for an actor in the wrong region.
+    assert!(actor(Some("arming/eu_a"), &elsewhere, None).is_err());
     assert!(actor(Some("eu_a"), &elsewhere, None).is_err());
     assert!(actor(Some("deleting/eu_a"), &without, None).is_err());
 }

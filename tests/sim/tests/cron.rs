@@ -10,14 +10,15 @@
 //! - An activation whose request never arrives takes effect all the same: the first one, a later one, a rollback, and one
 //!   made while no Gateway answers. One followed at once by `delete_worker` runs nothing.
 //! - `delete_worker` destroys the actor, also finishing one that stopped after marking it; a later activation makes a
-//!   new actor.
+//!   new actor, also when the deletion lands inside that activation.
+//! - A refused activation leaves no actor.
 //!
 //! Replay one seed with `BEDROCK_CRON_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
 
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,7 +30,7 @@ use bedrock_compute::sandbox::{Call, SandboxExecutor, Services};
 use bedrock_gateway::GatewayConfig;
 use bedrock_lib::actors::{self, ActorId, ActorNamespace, Dc, Topology, topology_key};
 use bedrock_lib::admin::Admin;
-use bedrock_lib::cdn::{Hash, Origin, Publisher, WriteApi};
+use bedrock_lib::cdn::{self, Bulks, Changes, Hash, Origin, Publisher, WriteApi};
 use bedrock_lib::client::{Client, Location};
 use bedrock_lib::cron;
 use bedrock_lib::datasets::capabilities::{QUICKSILVER, VOLUME};
@@ -216,18 +217,51 @@ impl Origin for NoOrigin {
     }
 }
 
+fn write_api() -> WriteApi {
+    WriteApi {
+        addresses: vec![format!("{API}:7002")],
+        token: TOKEN.into(),
+        tls: None,
+    }
+}
+
 fn deployer() -> Deployer {
+    deployer_with(Arc::new(write_api()))
+}
+
+fn deployer_with(bulks: Arc<dyn Bulks>) -> Deployer {
     Deployer {
         client: client(),
         publisher: Publisher {
             origin: Arc::new(NoOrigin),
-            bulks: Arc::new(WriteApi {
-                addresses: vec![format!("{API}:7002")],
-                token: TOKEN.into(),
-                tls: None,
-            }),
+            bulks,
             bulk_max_bytes: 1 << 20,
         },
+    }
+}
+
+/// The write API, with one whole `delete_worker` right before the first commit that would make a deployment active.
+struct DeletedFirst(WriteApi, AtomicBool);
+
+#[async_trait]
+impl Bulks for DeletedFirst {
+    async fn commit(
+        &self,
+        dataset: &str,
+        namespace: &str,
+        changes: Changes,
+        expected: Option<u64>,
+    ) -> Result<u64, cdn::Error> {
+        let active = deploy::active_key(WORKER).unwrap();
+        if changes.iter().any(|(k, v)| *k == active && v.is_some())
+            && !self.1.swap(true, Ordering::SeqCst)
+        {
+            until("delete_worker inside an activation", || async {
+                deployer().delete_worker(WORKER).await.ok()
+            })
+            .await;
+        }
+        self.0.commit(dataset, namespace, changes, expected).await
     }
 }
 
@@ -294,7 +328,8 @@ async fn activate(deployer: &Deployer, id: &str) {
     .await;
 }
 
-/// [`activate`] while the relays cannot reach one Quicksilver owner, which keeps answering from before it.
+/// [`activate`] of a new deployment `id`, running every minute, while the relays cannot reach one Quicksilver owner,
+/// which keeps answering from before the deployment.
 async fn activate_with_a_lagging_owner(
     deployer: &Deployer,
     id: &str,
@@ -306,6 +341,7 @@ async fn activate_with_a_lagging_owner(
     for relay in relays {
         NetSim::current().clog_link(*relay, owner);
     }
+    record(id, &["* * * * *"]).await;
     activate(deployer, id).await;
     for relay in relays {
         NetSim::current().unclog_link(*relay, owner);
@@ -636,7 +672,7 @@ async fn scenario() -> Vec<String> {
             silent(&log, "a Worker deleted before its recheck ran").await;
             let stopped = log.lock().unwrap().runs.len();
 
-            activate_with_a_lagging_owner(&deployer, "minutely", &relays, owners[0]).await;
+            activate_with_a_lagging_owner(&deployer, "lagging-0", &relays, owners[0]).await;
             let next = cron_actor(&client).await;
             assert!(
                 next != id && next != orphaned,
@@ -658,8 +694,36 @@ async fn scenario() -> Vec<String> {
             })
             .await;
             let stopped = log.lock().unwrap().runs.len();
-            activate_with_a_lagging_owner(&deployer, "minutely", &relays, owners[1]).await;
+            activate_with_a_lagging_owner(&deployer, "lagging-1", &relays, owners[1]).await;
             assert_ne!(cron_actor(&client).await, next);
+            consecutive(&runs(&log, stopped, 2).await);
+
+            // Another Worker's deployment is refused before an actor is made for it.
+            until("the refusal of another Worker's deployment", || async {
+                let refused = deployer.activate("other", "minutely").await.err()?;
+                refused.to_string().contains("another Worker").then_some(())
+            })
+            .await;
+            sleep(Duration::from_secs(1)).await;
+            let other = deploy::cron_key("other").unwrap();
+            let marker = until("the other Worker's marker", || async {
+                client
+                    .get(QUICKSILVER, QUICKSILVER, deploy::NAMESPACE, &other, 0)
+                    .await
+                    .ok()
+            })
+            .await;
+            assert_eq!(marker.value, None, "a refused activation made an actor");
+
+            // A deletion that lands between an activation's armed actor and its commit: it arms another.
+            until("delete_worker before the race", || async {
+                deployer.delete_worker(WORKER).await.ok()
+            })
+            .await;
+            let stopped = log.lock().unwrap().runs.len();
+            let racing = Arc::new(DeletedFirst(write_api(), AtomicBool::new(false)));
+            activate(&deployer_with(racing.clone()), "minutely").await;
+            assert!(racing.1.load(Ordering::SeqCst), "the deletion ran");
             consecutive(&runs(&log, stopped, 2).await);
 
             // An activation needs no answer from the actor once it is armed.

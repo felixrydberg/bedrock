@@ -241,44 +241,58 @@ pub const DELETING: &str = "deleting/";
 /// Before the actor ID while no activation has seen the actor set its alarm.
 pub const ARMING: &str = "arming/";
 
-/// The cron actor an activation with `settings` asks to read, given the stored marker, and whether the marker still says
-/// `arming`. `armed` is the actor this activation saw set its alarm.
+/// What an activation needs of the Worker's cron actor.
+#[derive(Debug, PartialEq)]
+enum CronActor {
+    /// Nothing: no schedules, and no actor that may hold some.
+    Unneeded,
+    /// To see an actor set its alarm, before it can commit.
+    Unarmed,
+    /// To ask `id` to read, and to drop its `arming` prefix when the marker still has one.
+    Armed { id: String, arming: bool },
+}
+
+/// What an activation with `settings` needs, given the stored marker. `armed` is the actor this activation saw set its
+/// alarm.
 fn cron_actor(
     marker: Option<&[u8]>,
     settings: &Settings,
     armed: Option<&str>,
-) -> Result<Option<(String, bool)>, Error> {
-    let marker = marker
-        .map(|m| std::str::from_utf8(m).map_err(|e| Error::Unavailable(e.to_string())))
-        .transpose()?;
-    if marker.is_some_and(|m| m.starts_with(DELETING)) {
+) -> Result<CronActor, Error> {
+    let scheduled = !settings.crons.is_empty();
+    let Some(marker) = marker else {
+        return Ok(if scheduled {
+            CronActor::Unarmed
+        } else {
+            CronActor::Unneeded
+        });
+    };
+    let marker = std::str::from_utf8(marker).map_err(|e| Error::Unavailable(e.to_string()))?;
+    if marker.starts_with(DELETING) {
         return Err(Error::Invalid(
             "the Worker is being deleted; finish deleting it first".into(),
         ));
     }
-    let arming = marker.and_then(|m| m.strip_prefix(ARMING));
-    if settings.crons.is_empty() {
-        return Ok(marker
-            .filter(|_| arming.is_none())
-            .map(|id| (id.to_owned(), false)));
-    }
-    let id = match (marker, arming) {
-        (Some(id), None) => id,
-        (_, Some(id)) if armed == Some(id) => id,
-        // Deleted, or first seen here, since this activation looked for the actor.
-        _ => {
-            return Err(Error::Unavailable(
-                "the Worker's cron actor changed during activation".into(),
-            ));
-        }
+    let (id, arming) = match marker.strip_prefix(ARMING) {
+        Some(id) => (id, true),
+        None => (marker, false),
     };
-    if id.rsplit_once('_').map(|(region, _)| region) != Some(&settings.cron_region) {
+    if !scheduled && arming {
+        return Ok(CronActor::Unneeded);
+    }
+    if scheduled && id.rsplit_once('_').map(|(region, _)| region) != Some(&settings.cron_region) {
         return Err(Error::Invalid(format!(
             "the Worker's cron actor is not in region {}",
             settings.cron_region
         )));
     }
-    Ok(Some((id.to_owned(), arming.is_some())))
+    if arming && armed != Some(id) {
+        return Ok(CronActor::Unarmed);
+    }
+    Ok(CronActor::Armed {
+        id: id.to_owned(),
+        arming,
+    })
 }
 
 /// `host/{hostname}`. A hostname is canonical, as the Gateway looks it up: lowercase, without a port or a trailing dot.
@@ -452,6 +466,9 @@ pub struct Deploy<'a> {
 /// Transactions planned again after a conflict before a step fails as unavailable.
 const PLANS: u32 = 16;
 
+/// Cron actors one activation arms before it fails as unavailable: more than one only when `delete_worker` took the last.
+const ARMS: u32 = 3;
+
 /// Publishes, activates, rolls back and deletes deployments. Any of these may run concurrently, from any number of
 /// callers, also on the same deployment.
 ///
@@ -507,11 +524,6 @@ impl Deployer {
         // The finalize must fit one bulk, at its largest `cdn_revision`, or the claim would stay pending. It reads, and
         // so rewrites, the active pointer only when it sets it.
         let cron_key = cron_key(&record.worker_id)?;
-        let finalize_keys = if activate {
-            vec![record_key.clone(), active_key.clone(), cron_key.clone()]
-        } else {
-            vec![record_key.clone()]
-        };
         let largest = Deployment {
             cdn_revision: u64::MAX,
             state: State::Deleted as i32,
@@ -561,34 +573,25 @@ impl Deployer {
         }
         record.state = State::Live as i32;
         let value = record.encode_to_vec();
-        let armed = self.arm_cron_actor(&record.worker_id, fresh).await?;
-        let mut actor = None;
-        let revision = self
-            .transact(&finalize_keys, |found| {
-                let mut changes = Vec::new();
-                match stored(&found[0])? {
-                    Some(stored) if stored.is(State::Live) => {}
-                    Some(_) => changes.push((record_key.clone(), Some(value.clone()))),
-                    None => {
-                        return Err(Error::Invalid(format!(
-                            "deployment {deployment_id} has no record"
-                        )));
-                    }
-                }
-                if activate {
-                    changes.push((active_key.clone(), Some(deployment_id.into())));
-                    actor = cron_actor(found[2].as_deref(), &settings, armed.as_deref())?;
-                    if let Some((id, true)) = &actor {
-                        changes.push((cron_key.clone(), Some(id.clone().into_bytes())));
-                    }
-                }
-                Ok(changes)
-            })
-            .await?;
-        if let Some((id, _)) = actor {
-            self.reread_crons(&id, &record.worker_id, revision).await;
+        let finalize = |found: &[Option<Vec<u8>>]| match stored(&found[0])? {
+            Some(stored) if stored.is(State::Live) => Ok(Vec::new()),
+            Some(_) => Ok(vec![(record_key.clone(), Some(value.clone()))]),
+            None => Err(Error::Invalid(format!(
+                "deployment {deployment_id} has no record"
+            ))),
+        };
+        if !activate {
+            return self
+                .transact(std::slice::from_ref(&record_key), finalize)
+                .await;
         }
-        Ok(revision)
+        // Type-erased for the same reason as `read`, here and in `activate`.
+        let committed: Pin<Box<dyn Future<Output = _> + Send + '_>> = Box::pin(self.commit_active(
+            &record.worker_id,
+            deployment_id,
+            |found| Ok((finalize(found)?, settings.clone())),
+        ));
+        committed.await
     }
 
     async fn publish(
@@ -626,58 +629,83 @@ impl Deployer {
     /// the record is read: its artifacts are as warm as their last request left them (B-44, B-45). Returns the revision
     /// from which the pointer is readable.
     pub async fn activate(&self, worker_id: &str, deployment_id: &str) -> Result<u64, Error> {
-        let record_key = deployment_key(deployment_id)?;
-        let active_key = active_key(worker_id)?;
-        let cron_key = cron_key(worker_id)?;
-        // A live record's settings never change, so they are read once, to make the new actor's ID in their region.
-        // The transaction below checks the record itself.
-        let settings = decode(
-            read(&self.client, &record_key, 0)
-                .await
-                .map_err(unavailable)?
-                .value,
-        )
-        .map_err(unavailable)?
-        .and_then(|record| record.settings().ok())
-        .unwrap_or_default();
-        let fresh = self.new_cron_actor(&settings).await?;
-        let armed = self.arm_cron_actor(worker_id, fresh).await?;
-        let mut actor = None;
-        let revision = self
-            .transact(
-                &[record_key, active_key.clone(), cron_key.clone()],
-                |found| {
-                    match decode(found[0].clone()).map_err(unavailable)? {
-                        Some(record) if record.worker_id != worker_id => Err(Error::Invalid(
-                            format!("deployment {deployment_id} belongs to another Worker"),
-                        )),
-                        // A record from before its settings were checked could not start.
-                        Some(record) if record.is(State::Live) => {
-                            let settings = record.settings().map_err(|e| {
-                                Error::Invalid(format!(
-                                    "deployment {deployment_id}: settings: {}",
-                                    e.message()
-                                ))
-                            })?;
-                            let mut changes =
-                                vec![(active_key.clone(), Some(deployment_id.into()))];
-                            actor = cron_actor(found[2].as_deref(), &settings, armed.as_deref())?;
-                            if let Some((id, true)) = &actor {
-                                changes.push((cron_key.clone(), Some(id.clone().into_bytes())));
-                            }
-                            Ok(changes)
+        let plan = |found: &[Option<Vec<u8>>]| {
+            match decode(found[0].clone()).map_err(unavailable)? {
+                Some(record) if record.worker_id != worker_id => Err(Error::Invalid(format!(
+                    "deployment {deployment_id} belongs to another Worker"
+                ))),
+                // A record from before its settings were checked could not start.
+                Some(record) if record.is(State::Live) => {
+                    let settings = record.settings().map_err(|e| {
+                        Error::Invalid(format!(
+                            "deployment {deployment_id}: settings: {}",
+                            e.message()
+                        ))
+                    })?;
+                    Ok((Vec::new(), settings))
+                }
+                _ => Err(Error::Invalid(format!(
+                    "no live deployment {deployment_id}"
+                ))),
+            }
+        };
+        let committed: Pin<Box<dyn Future<Output = _> + Send + '_>> =
+            Box::pin(self.commit_active(worker_id, deployment_id, plan));
+        committed.await
+    }
+
+    /// Makes `deployment_id` active for `worker_id`. `plan` decides from the deployment's record: other changes and the
+    /// settings that become active, or a refusal. A cron actor is armed only once a plan, confirmed at the namespace's
+    /// head, needs one, so a refused activation leaves none. Then it plans again, and arms another when `delete_worker`
+    /// took that one meanwhile.
+    async fn commit_active(
+        &self,
+        worker_id: &str,
+        deployment_id: &str,
+        mut plan: impl FnMut(&[Option<Vec<u8>>]) -> Result<(Changes, Settings), Error>,
+    ) -> Result<u64, Error> {
+        let keys = [
+            deployment_key(deployment_id)?,
+            active_key(worker_id)?,
+            cron_key(worker_id)?,
+        ];
+        let mut armed: Option<String> = None;
+        for arms in 0..=ARMS {
+            let (mut unarmed, mut actor) = (None, None);
+            let revision = self
+                .transact(&keys, |found| {
+                    (unarmed, actor) = (None, None);
+                    let (mut changes, settings) = plan(found)?;
+                    match cron_actor(found[2].as_deref(), &settings, armed.as_deref())? {
+                        CronActor::Unneeded => {}
+                        CronActor::Unarmed => {
+                            unarmed = Some(settings);
+                            return Ok(Vec::new());
                         }
-                        _ => Err(Error::Invalid(format!(
-                            "no live deployment {deployment_id}"
-                        ))),
+                        CronActor::Armed { id, arming } => {
+                            if arming {
+                                changes.push((keys[2].clone(), Some(id.clone().into_bytes())));
+                            }
+                            actor = Some(id);
+                        }
                     }
-                },
-            )
-            .await?;
-        if let Some((id, _)) = actor {
-            self.reread_crons(&id, worker_id, revision).await;
+                    changes.push((keys[1].clone(), Some(deployment_id.into())));
+                    Ok(changes)
+                })
+                .await?;
+            let Some(settings) = unarmed else {
+                if let Some(id) = actor {
+                    self.reread_crons(&id, worker_id, revision).await;
+                }
+                return Ok(revision);
+            };
+            if arms < ARMS {
+                armed = self.arm_cron_actor(worker_id, &settings).await?;
+            }
         }
-        Ok(revision)
+        Err(Error::Unavailable(format!(
+            "the Worker's cron actor changed during activation {ARMS} times in a row"
+        )))
     }
 
     /// Removes `worker_id`'s active deployment and destroys its cron actor. Its deployments stay until deleted, and it
@@ -742,14 +770,14 @@ impl Deployer {
             .map_err(|e| Error::Invalid(e.to_string()))
     }
 
-    /// Before the first activation with schedules: records `fresh`, or takes the actor an earlier activation recorded, and
-    /// waits until it has set its alarm. `None` when no actor is needed or it was already armed.
+    /// Before the first activation with schedules: records a new actor, or takes the one an earlier activation recorded,
+    /// and waits until it has set its alarm. `None` when it was already armed, or is being deleted.
     async fn arm_cron_actor(
         &self,
         worker: &str,
-        fresh: Option<String>,
+        settings: &Settings,
     ) -> Result<Option<String>, Error> {
-        let Some(fresh) = fresh else {
+        let Some(fresh) = self.new_cron_actor(settings).await? else {
             return Ok(None);
         };
         let key = cron_key(worker)?;
@@ -757,10 +785,6 @@ impl Deployer {
             let id = marker.strip_prefix(ARMING.as_bytes())?;
             Some(String::from_utf8_lossy(id).into_owned())
         };
-        let known = read(&self.client, &key, 0).await.map_err(unavailable)?;
-        if known.value.is_some_and(|m| arming(&m).is_none()) {
-            return Ok(None);
-        }
         let mut actor = None;
         let revision = self
             .transact(std::slice::from_ref(&key), |found| {
