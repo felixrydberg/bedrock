@@ -73,7 +73,12 @@ use tokio::time::{Instant, sleep};
 /// Seeds that still fail: the bugs left to fix. The check fails until this is empty. A failing seed goes here first, with what
 /// it found and where the fix belongs, then moves to [`REGRESSIONS`] with its fix. A failure that turns out to be a harness
 /// mistake is fixed in the harness, and its seed leaves the list.
-const OPEN: &[(u64, &str)] = &[];
+const OPEN: &[(u64, &str)] = &[
+    // Product (#101 / B-60): a Quicksilver owner serves its placed range at revision 0 ("absent") after writes to it were
+    // acknowledged, so a Gateway answers 404 for an active Worker. quicksilver-3 does at 18 s, amid relay restarts; the fix
+    // belongs in the readiness of a new range owner. Also soak seed 1 at `BEDROCK_VOPR_SECONDS=3600`.
+    (188, ALL),
+];
 
 /// Representative seeds that found a product or harness bug, now fixed, under the bug and the directed regression test
 /// that holds the fix without the seed. Harness changes move what a seed does, so that test is the lasting proof.
