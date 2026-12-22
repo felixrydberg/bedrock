@@ -39,7 +39,7 @@ export default {
     if (url.pathname === "/throw") throw new Error("boom");
     if (url.pathname === "/kv") {
       await env.KV.put("t", "héllo", { metadata: { a: 1 }, expirationTtl: 60 });
-      await env.KV.put("b", new Uint8Array([0, 10, 255]));
+      await env.KV.put("b", new Uint8Array([0, 10, 255]), { metadata: { b: 1 }, expiration: 4000000000 });
       await env.KV.put("j", new Blob(['{"n":2}']).stream());
       const bytes = [...new Uint8Array(await env.KV.get("b", "arrayBuffer"))];
       const many = await env.KV.get(["t", "none"]);
@@ -59,6 +59,26 @@ export default {
       // Not awaited: the output gate still waits for it.
       env.KV.put("late", "1");
       return Response.json(out);
+    }
+    if (url.pathname === "/kv-stream") {
+      // `size` MiB, then the end, or nothing more ever.
+      let cancelled = false;
+      const megabytes = (size, ends) => new ReadableStream({
+        pull(controller) {
+          if (size-- > 0) return controller.enqueue(new Uint8Array(1 << 20));
+          if (ends) return controller.close();
+          return new Promise(() => {});
+        },
+        cancel() { cancelled = true; },
+      });
+      const refused = async (stream) => {
+        try { await env.KV.put("over", stream); } catch (e) { return e.message; }
+      };
+      await env.KV.put("whole", megabytes(25, true));
+      const over = await refused(megabytes(26, false));
+      const used = new Blob(["x"]).stream();
+      await new Response(used).text();
+      return Response.json([over, cancelled, (await refused(used)) !== undefined]);
     }
     if (url.pathname === "/asset-head") return env.ASSETS.fetch("/a%20b.js", { method: "HEAD" });
     if (url.pathname === "/assets") {
@@ -297,11 +317,16 @@ impl HostChannel for Memory {
                         return Err(Error::Handler("KV write failed".into()));
                     }
                     KvOp::Get { key } => kv_value(kv.get(&key).cloned()).unwrap(),
-                    KvOp::Put { key, metadata, .. } => {
+                    KvOp::Put {
+                        key,
+                        metadata,
+                        expiration,
+                        ..
+                    } => {
                         let stored = bedrock_lib::kv::Stored {
                             value: body.to_vec(),
                             metadata,
-                            expiration: 0,
+                            expiration: expiration.unwrap_or(0),
                         };
                         kv.insert(key, stored);
                         b"{}".to_vec()
@@ -311,7 +336,18 @@ impl HostChannel for Memory {
                         b"{}".to_vec()
                     }
                     KvOp::List { limit, .. } => {
-                        let keys: Vec<_> = kv.keys().take(limit.unwrap() as usize).collect();
+                        // The entries as the holder's answer becomes them.
+                        let items = kv.iter().take(limit.unwrap() as usize);
+                        let reply = bedrock_lib::kv::Reply {
+                            items: items
+                                .map(|(key, value)| bedrock_lib::kv::Item {
+                                    key: key.clone().into_bytes(),
+                                    value: Some(value.clone()),
+                                })
+                                .collect(),
+                            ..Default::default()
+                        };
+                        let (keys, _) = bedrock_lib::kv::listed(reply).unwrap();
                         json!({"keys": keys, "list_complete": false, "cursor": "c"})
                             .to_string()
                             .into_bytes()
@@ -556,12 +592,41 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
             "{\"n\":2}",
             [["t", "héllo"], ["none", null]],
             5,
-            {"keys": ["b", "j"], "list_complete": false, "cursor": "c"},
+            {
+                "keys": [
+                    {"name": "b", "metadata": {"b": 1}, "expiration": 4_000_000_000_u64},
+                    {"name": "j", "metadata": null}
+                ],
+                "list_complete": false,
+                "cursor": "c"
+            },
             null,
             {"value": null, "metadata": null}
         ])
     );
     assert!(host.kv.lock().unwrap().contains_key("late"));
+
+    // A streamed value is refused once it is over the limit, not at its end, which may never come; so is a used one.
+    let reply = tokio::time::timeout(
+        Duration::from_secs(30),
+        loaded.call(
+            &Target::Worker,
+            request("GET", "https://example.com/kv-stream", ""),
+            channel.clone(),
+        ),
+    )
+    .await
+    .expect("an oversized stream that stalls is refused")
+    .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Json>(&reply.body).unwrap(),
+        json!(["the KV value exceeds the 25 MiB size limit", true, true])
+    );
+    {
+        let kv = host.kv.lock().unwrap();
+        assert_eq!(kv["whole"].value.len(), bedrock_lib::kv::MAX_VALUE);
+        assert!(!kv.contains_key("over"));
+    }
 
     // The D1 binding through the shim: batches, bound blobs, `first`, `raw`, and Cloudflare's errors.
     let reply = loaded
@@ -1166,11 +1231,17 @@ async fn assets_stream_through_workerd() {
     freed().await;
 
     let error = get("through-huge").await.unwrap_err().to_string();
-    assert!(error.contains("message size limit"), "{error}");
+    assert!(
+        error.contains("the response exceeds the 256 MiB size limit"),
+        "{error}"
+    );
     // Without the asset's length, reading still stops at the limit.
     services.pieces.store(0, Ordering::SeqCst);
     let error = get("rewrapped-huge").await.unwrap_err().to_string();
-    assert!(error.contains("message size limit"), "{error}");
+    assert!(
+        error.contains("the response exceeds the 256 MiB size limit"),
+        "{error}"
+    );
     let pieces = services.pieces.load(Ordering::SeqCst);
     assert!(pieces < 280, "{pieces} pieces");
     // A body already read, or not of bytes, is an error, not an empty or converted response.
