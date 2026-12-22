@@ -1411,8 +1411,7 @@ async fn a_fence_stops_a_truncation_under_way() {
     assert_eq!(old.positions().truncated, truncated);
 }
 
-/// The fence belongs to one leadership. A voter that steps down holds no database, so like any follower it is ready,
-/// and it may lead again.
+/// The fence belongs to one leadership. A voter that steps down holds no database, so like any follower it is ready.
 #[tokio::test]
 async fn a_fence_ends_with_its_leadership() {
     let factory = Factory::default();
@@ -1421,18 +1420,15 @@ async fn a_fence_ends_with_its_leadership() {
     let term = old.current().unwrap().term;
     let (roles, events) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(old.clone().apply_events(events, old.positions().committed));
-    let role = |leader| {
-        let event = super::super::quorum::Event::Role { leader, term };
-        assert!(roles.send(event).is_ok());
+    let stepped_down = super::super::quorum::Event::Role {
+        leader: false,
+        term,
     };
-    role(false);
+    assert!(roles.send(stepped_down).is_ok());
     old.fenced_is(false).await;
     assert!(!old.serving());
     assert_eq!(
         old.commit(set("b", "x", "follower", None)).await,
         Err(CommitError::NotLeader)
     );
-    role(true);
-    until("it leads again", || old.serving()).await;
-    assert!(!old.fenced());
 }

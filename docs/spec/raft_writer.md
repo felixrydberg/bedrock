@@ -98,7 +98,8 @@ classification nor readiness.
 
 This does not fully protect the replacement. Until the old leader finds the fence it may reopen a lost handle, and
 SlateDB takes ownership inside the open: once the request that raises the manifest's writer epoch is sent, giving up the
-open does not recall it. Either way the replacement loses that namespace and turns unready in turn.
+open does not recall it. An open given up after that owns the store without a handle to close, and its background tasks
+run until another writer opens the namespace or the process exits. Either way the replacement loses that namespace and turns unready in turn.
 
 Route traffic by `/ready`; restart on it only once the other writer is stopped. A group of one opens every namespace as
 it starts, which fences the other writer, so two writers restarted by their probes would fence each other for ever.
