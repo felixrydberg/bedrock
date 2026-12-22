@@ -6,7 +6,8 @@
 // Differences from Cloudflare: `ctx.storage.sql.exec` is async; `sql.batch` runs statements in one transaction and
 // `transaction()` is refused; KV values are JSON, not structured clones; stubs offer `fetch`, not JS RPC; D1 bindings
 // (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`. `ASSETS` (#188 / S-21) takes a path
-// too, and answers no `ETag` or `Cache-Control`.
+// too, and answers no `ETag` or `Cache-Control`; its body ends with its event, and a `fetch` past what one event may
+// leave unread (64 MiB held by the host) throws.
 
 import * as user from "./user.js";
 import { createHash } from "node:crypto";

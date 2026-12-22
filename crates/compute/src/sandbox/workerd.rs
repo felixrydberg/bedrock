@@ -12,7 +12,8 @@
 //!   response, or a `bedrock-error` header and the error.
 //!
 //! An asset's answer is streamed with its `content-length`, so a read that fails closes the connection short and the
-//! code's read of the body fails. workerd closes the connection of one still unread when the event ends.
+//! code's read of the body fails. It closes its connection too, and the call's end drops one still unread: workerd
+//! itself keeps it while the event's `waitUntil` lasts.
 //!
 //! The process, its files and its sockets go when the [`Loaded`] is dropped. File and process access stays here.
 // Adapter code: the bundle's files and the workerd child process are OS resources by design (B-23a); the module is not
@@ -39,6 +40,7 @@ use prost::bytes::Bytes;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, watch};
 
 use super::{Bundle, Call, HostChannel, HostOp, HostReply, Loaded, Sandbox, Target, WorkerdConfig};
 use crate::runtime::Error;
@@ -93,7 +95,8 @@ fn io(context: &str) -> impl Fn(std::io::Error) -> Error + '_ {
     move |e| Error::Handler(format!("workerd {context}: {e}"))
 }
 
-type Calls = Arc<Mutex<BTreeMap<u64, Arc<dyn HostChannel>>>>;
+/// The calls in progress. A call's `watch` closes when its entry goes.
+type Calls = Arc<Mutex<BTreeMap<u64, (Arc<dyn HostChannel>, watch::Sender<()>)>>>;
 
 #[async_trait]
 impl Sandbox for Workerd {
@@ -361,7 +364,7 @@ impl Loaded for Process {
         self.calls
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, host);
+            .insert(id, (host, watch::channel(()).0));
         let _registered = Registered(&self.calls, id);
         self.send(target, request, json!({ "id": id, "alarm": alarm }))
             .await
@@ -473,10 +476,24 @@ async fn serve(listener: UnixListener, calls: Calls) {
         while connections.try_join_next().is_some() {}
         let calls = calls.clone();
         connections.spawn(async move {
-            let service = hyper::service::service_fn(move |request| op(request, calls.clone()));
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(TokioIo::new(stream), service)
-                .await;
+            let (streaming, mut streamed) = mpsc::unbounded_channel::<watch::Receiver<()>>();
+            let service = hyper::service::service_fn(move |request| {
+                op(request, calls.clone(), streaming.clone())
+            });
+            let connection = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service);
+            // A connection with an asset on it goes with its call: a body nobody reads would otherwise stay.
+            let ended = async {
+                match streamed.recv().await {
+                    Some(mut call) => while call.changed().await.is_ok() {},
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = connection => {}
+                _ = ended => {}
+            }
         });
     }
 }
@@ -499,7 +516,9 @@ fn full(body: impl Into<Bytes>) -> Reply {
 async fn op(
     request: hyper::Request<Incoming>,
     calls: Calls,
+    streaming: mpsc::UnboundedSender<watch::Receiver<()>>,
 ) -> Result<hyper::Response<Reply>, Infallible> {
+    let mut call = None;
     let reply = async {
         // Bounded while it arrives: the code chooses an op's size, and it is held before any check.
         let body =
@@ -515,7 +534,10 @@ async fn op(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&envelope.call)
-            .cloned()
+            .map(|(host, ended)| {
+                call = Some(ended.subscribe());
+                host.clone()
+            })
             .ok_or_else(|| Error::Handler("the event has finished".into()))?;
         host.handle(envelope.op, body.slice((split + 1).min(body.len())..))
             .await
@@ -538,10 +560,16 @@ async fn op(
             content_type,
             size,
             body,
-        }) => hyper::Response::builder()
-            .header("content-type", content_type)
-            .header("content-length", size)
-            .body(StreamBody::new(body.0.map_ok(Frame::data)).boxed_unsync()),
+        }) => {
+            if let Some(call) = call {
+                let _ = streaming.send(call);
+            }
+            hyper::Response::builder()
+                .header("content-type", content_type)
+                .header("content-length", size)
+                .header("connection", "close")
+                .body(StreamBody::new(body.0.map_ok(Frame::data)).boxed_unsync())
+        }
         Err(error) => hyper::Response::builder()
             .status(500)
             .header("bedrock-error", "1")

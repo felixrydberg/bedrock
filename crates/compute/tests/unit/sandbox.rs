@@ -482,6 +482,66 @@ async fn asset_bodies_are_read_on_demand_within_the_calls_budget() {
     drop(third);
 }
 
+/// A body an adapter kept fails once its call has ended.
+#[tokio::test]
+async fn a_call_ends_its_asset_bodies() {
+    let kept = Arc::new(Mutex::new(None));
+    let keep = kept.clone();
+    let mut sandbox = TestSandbox::default();
+    sandbox.code.insert(
+        b"keep".to_vec(),
+        Arc::new(move |_, _, host| {
+            let keep = keep.clone();
+            Box::pin(async move {
+                let op = HostOp::Asset {
+                    binding: "ASSETS".into(),
+                    path: "/a".into(),
+                    head: false,
+                };
+                let HostReply::Asset { body, .. } = host.handle(op, Bytes::new()).await? else {
+                    panic!("no asset");
+                };
+                *keep.lock().unwrap() = Some(body);
+                Ok(pb::HttpResponse::default())
+            })
+        }),
+    );
+    let loaded = sandbox
+        .launch(Arc::new(Bundle {
+            hash: Hash::of(b"keep"),
+            code: Bytes::from_static(b"keep"),
+            settings: Settings::default(),
+            compiled: None,
+        }))
+        .await
+        .unwrap();
+    let running = Running {
+        loaded,
+        target: Target::Worker,
+        host: Arc::new(Host {
+            storage: None,
+            settings: Arc::new(Settings {
+                bindings: vec![Binding {
+                    name: "ASSETS".into(),
+                    assets: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            deployment_id: "d".into(),
+            record: Deployment::default(),
+            services: Arc::new(Assets::default()),
+            alarm_written: AtomicBool::new(false),
+        }),
+    };
+    running
+        .run(Call::Fetch(pb::HttpRequest::default()))
+        .await
+        .unwrap();
+    let mut body = kept.lock().unwrap().take().unwrap().0;
+    assert!(matches!(body.next().await, Some(Err(Error::Handler(_)))));
+}
+
 /// Answers every D1 query with an empty result and counts them (#119 / S-11).
 #[derive(Default)]
 struct Databases(Mutex<Vec<(pb::Actor, pb::HttpRequest)>>);

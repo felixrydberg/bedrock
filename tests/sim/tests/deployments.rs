@@ -109,6 +109,11 @@ fn files(version: &str) -> Vec<File> {
         asset("app.js", "text/javascript"),
         asset("docs/index.html", "text/html; charset=utf-8"),
         asset("a b.txt", "text/plain"),
+        File {
+            path: Some("empty.txt".into()),
+            content_type: "text/plain".into(),
+            bytes: Default::default(),
+        },
         asset(&format!("only-{version}.txt"), "text/plain"),
         File {
             path: Some("large.bin".into()),
@@ -486,7 +491,14 @@ async fn check(
     trace.push("misses and worker routes reach Invoke".to_owned());
 
     // The binding answers as the Gateway does.
-    for path in ["/", "/app.js", "/docs/", "/a%20b.txt", "/large.bin"] {
+    for path in [
+        "/",
+        "/app.js",
+        "/docs/",
+        "/a%20b.txt",
+        "/large.bin",
+        "/empty.txt",
+    ] {
         let direct = answer(first, "GET", CUSTOM, path, None).await.unwrap();
         let bound = format!("/api/assets{path}");
         let bound = answer(first, "GET", CUSTOM, &bound, None).await.unwrap();

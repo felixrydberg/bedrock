@@ -724,6 +724,7 @@ fn workerd_dies_with_its_host() {
 }
 
 const ASSET_BUNDLE: &str = r#"
+import { waitUntil } from "cloudflare:workers";
 const get = (env, name) => env.ASSETS.fetch(`/${name}`);
 // Reads a body piece by piece: its length and whether every byte is its megabyte's number, or how it failed.
 async function drain(reply) {
@@ -763,6 +764,13 @@ export default {
         }
       }
       return Response.json({ opened: open.length - (again ? 1 : 0), refused, again });
+    }
+    if (name === "lingering") {
+      // Keeps the event's I/O alive past the response, behind the shim's back.
+      waitUntil(new Promise((resolve) => setTimeout(resolve, 20000)));
+      const open = (globalThis.lingering = []);
+      for (let i = 0; i < 4; i++) open.push(await get(env, "big"));
+      return Response.json(open.length);
     }
     if (name === "broken") {
       let whole;
@@ -933,6 +941,9 @@ async fn assets_stream_through_workerd() {
     // Backpressure: what nobody reads is not fetched.
     let pieces = services.pieces.load(Ordering::SeqCst);
     assert!(pieces < 65 * 8, "{pieces} pieces");
+
+    assert_eq!(json("lingering").await, json!(4));
+    freed().await;
 
     let broken = json("broken").await;
     assert_eq!(broken["whole"], "failed");
