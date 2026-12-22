@@ -407,6 +407,23 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         other => panic!("an exception answered {other:?}"),
     }
 
+    // A call that cannot connect never reached the code, and says so.
+    let socket = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("worker.sock"))
+        .find(|path| path.exists())
+        .unwrap();
+    let moved = socket.with_extension("moved");
+    std::fs::rename(&socket, &moved).unwrap();
+    let unreachable = loaded
+        .call(&Target::Worker, scheduled(5), channel.clone())
+        .await;
+    assert!(
+        matches!(unreachable, Err(Error::Refused(_))),
+        "{unreachable:?}"
+    );
+    std::fs::rename(&moved, &socket).unwrap();
+
     let object = |instance| Target::Object {
         class: "Counter".into(),
         id: id.to_string(),

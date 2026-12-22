@@ -4,12 +4,16 @@
 //! - **Schedules** are read from the Worker's active deployment, on a [`cron::Request`] and on every alarm, which is set
 //!   at most [`cron::RECHECK`] away: they follow every activation, also one whose request never arrived. A read is
 //!   ignored unless newer than the stored revision. A schedule that stays keeps its last run, so a due time it has not
-//!   run yet is not lost.
-//! - **Runs.** An alarm runs `scheduled()` of the Worker's active deployment for every due schedule at once, then
-//!   records the runs and moves the alarm in one entry: a holder that dies before that commit runs them again, and
-//!   after it does not. Times missed while no holder ran are one run, not one each.
-//! - **Failures.** A Worker that cannot start is retried with the alarm. Once `scheduled()` started, the run is recorded
-//!   and not repeated, as Cloudflare does: also when it failed, passed [`cron::RUN_LIMIT`] or took its sandbox down.
+//!   run yet is not lost. An added one counts from the read that first saw it: due times between its activation and
+//!   that read never run.
+//! - **Runs.** An alarm runs `scheduled()` for every due schedule at once, of the deployment it read them from, also when
+//!   another was activated since. Then it records the runs and moves the alarm in one entry: a holder that dies before
+//!   that commit runs them again, and after it does not. A schedule's times missed while no holder ran are one run, not
+//!   one each.
+//! - **Failures.** A Worker that cannot start, or that its sandbox could not be reached to run ([`Error::Refused`]), is
+//!   retried with the alarm. Any other run is recorded and not repeated, as Cloudflare does: also when it failed, passed
+//!   [`cron::RUN_LIMIT`] or took its sandbox down. The limit ends the wait, not the code: a handler that never yields
+//!   keeps its Worker's sandbox busy, as one in `fetch` does (`sandbox.rs`, limits).
 //! - **Deletion** is admitted and done by `actors/serve.rs`, not here.
 
 use std::sync::Arc;
@@ -112,17 +116,19 @@ impl Cron {
         }
     }
 
-    /// Takes the active deployment's schedules, read at `revision` or later, unless `state` is as new.
-    async fn read(&self, state: &mut State, revision: u64) -> Result<(), Error> {
+    /// Takes the active deployment's schedules, read at `revision` or later, unless `state` is as new. Returns that
+    /// deployment.
+    async fn read(&self, state: &mut State, revision: u64) -> Result<String, Error> {
         let min_revision = revision.max(state.revision);
-        let (crons, revision) = deploy::crons(&self.client, &state.worker, min_revision)
-            .await
-            .map_err(|e| Error::Handler(format!("reading the schedules: {e}")))?;
+        let (deployment, crons, revision) =
+            deploy::crons(&self.client, &state.worker, min_revision)
+                .await
+                .map_err(|e| Error::Handler(format!("reading the schedules: {e}")))?;
         if revision > state.revision {
             state.revision = revision;
             state.set(crons, bedrock_lib::wall_ms());
         }
-        Ok(())
+        Ok(deployment)
     }
 
     /// Commits `state` and the alarm, at its next due time or the next recheck, as one entry.
@@ -173,7 +179,7 @@ impl Instance for Cron {
 
     async fn alarm(&mut self, _at_ms: u64) -> Result<(), Error> {
         let mut state = self.state().await?;
-        self.read(&mut state, 0).await?;
+        let deployment = self.read(&mut state, 0).await?;
         let now = bedrock_lib::wall_ms();
         let mut runs = Vec::new();
         for (i, schedule) in state.schedules.iter().enumerate() {
@@ -185,7 +191,7 @@ impl Instance for Cron {
                 .workers
                 .start(ExecutionSpec::Worker {
                     worker: state.worker.clone(),
-                    deployment: String::new(),
+                    deployment: deployment.clone(),
                     min_revision: state.revision,
                 })
                 .await?;
@@ -202,6 +208,11 @@ impl Instance for Cron {
             let (worker, cron) = (&state.worker, &state.schedules[i].cron);
             match outcome {
                 Ok(Ok(())) => {}
+                // Nothing ran: still due, so the alarm retries it.
+                Ok(Err(Error::Refused(error))) => {
+                    tracing::warn!(%worker, %cron, %error, "scheduled() was not delivered");
+                    continue;
+                }
                 Ok(Err(error)) => {
                     tracing::warn!(%worker, %cron, %error, "scheduled() failed")
                 }

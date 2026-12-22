@@ -401,7 +401,7 @@ impl Process {
             .map_err(|e| Error::Handler(format!("invalid request: {e}")))?;
         let stream = UnixStream::connect(self.dir.join("worker.sock"))
             .await
-            .map_err(io("connect"))?;
+            .map_err(|e| Error::Refused(format!("workerd connect: {e}")))?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|e| Error::Handler(format!("workerd: {e}")))?;

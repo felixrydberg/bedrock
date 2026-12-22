@@ -6,6 +6,9 @@
 //! - A holder killed during a run has that due time run again, and no other.
 //! - Schedules due at the same time all run then.
 //! - A run that takes its sandbox down counts as failed: it does not repeat, and the next due time runs.
+//! - A run that never reached its sandbox is retried for the same due time.
+//! - A due schedule runs the deployment that declared it, also when another is activated before it starts.
+//! - A deploy with an armed cron actor does not need its region's topology.
 //! - Activating changed schedules replaces the old ones; a repeated or older request changes nothing.
 //! - An activation whose request never arrives takes effect all the same: the first one, a later one, a rollback, and one
 //!   made while no Gateway answers. One followed at once by `delete_worker` runs nothing.
@@ -30,11 +33,11 @@ use bedrock_compute::sandbox::{Call, SandboxExecutor, Services};
 use bedrock_gateway::GatewayConfig;
 use bedrock_lib::actors::{self, ActorId, ActorNamespace, Dc, Topology, topology_key};
 use bedrock_lib::admin::Admin;
-use bedrock_lib::cdn::{self, Bulks, Changes, Hash, Origin, Publisher, WriteApi};
+use bedrock_lib::cdn::{self, Bulks, Changes, File, Hash, Origin, Publisher, WriteApi};
 use bedrock_lib::client::{Client, Location};
 use bedrock_lib::cron;
 use bedrock_lib::datasets::capabilities::{QUICKSILVER, VOLUME};
-use bedrock_lib::deploy::{self, Deployer, Deployment, Settings, State};
+use bedrock_lib::deploy::{self, Deploy, Deployer, Deployment, Settings, State};
 use bedrock_lib::node::{ApiConfig, NodeConfig, RelayConfig, ServiceConfig};
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::namespace::NamespaceFactory;
@@ -118,9 +121,15 @@ struct Log {
     hang: bool,
     /// The next call takes its sandbox's process down.
     crash: bool,
+    /// The next call finds its sandbox's process dead and never reaches the code.
+    undelivered: bool,
+    /// `none` becomes active right before the next Worker start.
+    overtaken: bool,
+    /// The deployment each start ran.
+    started: Vec<String>,
 }
 
-struct Platform(Client);
+struct Platform(Client, Arc<Mutex<Log>>);
 
 #[async_trait]
 impl Services for Platform {
@@ -128,12 +137,21 @@ impl Services for Platform {
         unreachable!("no Durable Objects")
     }
 
-    async fn deployment(&self, worker: &str, _: &str, at: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, worker: &str, id: &str, at: u64) -> Result<Deployment, Error> {
         let failed = |status: tonic::Status| Error::Handler(status.to_string());
-        let (id, at) = deploy::active_at(&self.0, worker, at)
-            .await
-            .map_err(failed)?
-            .ok_or_else(|| Error::Unsupported("no active deployment".into()))?;
+        let overtaken = std::mem::take(&mut self.1.lock().unwrap().overtaken);
+        if overtaken {
+            activate_silently("overtaking", "none").await;
+            sleep(Duration::from_secs(1)).await;
+        }
+        let (id, at) = match id {
+            "" => deploy::active_at(&self.0, worker, at)
+                .await
+                .map_err(failed)?
+                .ok_or_else(|| Error::Unsupported("no active deployment".into()))?,
+            id => (id.to_owned(), at),
+        };
+        self.1.lock().unwrap().started.push(id.clone());
         deploy::get(&self.0, &id, at)
             .await
             .map_err(failed)?
@@ -152,6 +170,7 @@ impl Services for Platform {
 fn workers(log: Arc<Mutex<Log>>) -> Arc<SandboxExecutor> {
     let mut sandbox = TestSandbox::default();
     let dead = sandbox.dead.clone();
+    let platform = Platform(client(), log.clone());
     sandbox.code.insert(
         BUNDLE.to_vec(),
         Arc::new(move |_, call, _| {
@@ -162,6 +181,10 @@ fn workers(log: Arc<Mutex<Log>>) -> Arc<SandboxExecutor> {
                 };
                 let (hang, crash) = {
                     let mut log = log.lock().unwrap();
+                    if std::mem::take(&mut log.undelivered) {
+                        dead.store(true, Ordering::SeqCst);
+                        return Err(Error::Refused("nothing listens".into()));
+                    }
                     log.runs.push(Run { cron, at });
                     (
                         std::mem::take(&mut log.hang),
@@ -180,10 +203,7 @@ fn workers(log: Arc<Mutex<Log>>) -> Arc<SandboxExecutor> {
             .boxed()
         }),
     );
-    Arc::new(SandboxExecutor::new(
-        Arc::new(sandbox),
-        Arc::new(Platform(client())),
-    ))
+    Arc::new(SandboxExecutor::new(Arc::new(sandbox), Arc::new(platform)))
 }
 
 fn compute(ip: &'static str, log: Arc<Mutex<Log>>) -> NodeHandle {
@@ -298,22 +318,35 @@ async fn until<T, F: Future<Output = Option<T>>>(what: &str, attempt: impl FnMut
     .await
 }
 
-/// A live deployment `id` of the Worker with `crons`.
-async fn record(id: &str, crons: &[&str]) {
+/// A live deployment of the Worker with `crons`, as [`Deployer::deploy`] writes it for [`bundle`].
+fn deployment(crons: &[&str]) -> Deployment {
     let settings = Settings {
         crons: crons.iter().map(|c| c.to_string()).collect(),
         cron_region: "eu".into(),
         ..Default::default()
     };
-    let record = Deployment {
+    Deployment {
         worker_id: WORKER.into(),
         bundle: Hash::of(BUNDLE).0.to_vec(),
+        assets: Hash::of(b"").0.to_vec(),
         settings: settings.encode_to_vec(),
         state: State::Live as i32,
         ..Default::default()
-    };
+    }
+}
+
+fn bundle() -> File {
+    File {
+        path: None,
+        content_type: "application/javascript".into(),
+        bytes: Bytes::from_static(BUNDLE),
+    }
+}
+
+/// A live deployment `id` of the Worker with `crons`.
+async fn record(id: &str, crons: &[&str]) {
     let key = deploy::deployment_key(id).unwrap();
-    put(deploy::NAMESPACE, &key, record.encode_to_vec()).await;
+    put(deploy::NAMESPACE, &key, deployment(crons).encode_to_vec()).await;
 }
 
 async fn activate(deployer: &Deployer, id: &str) {
@@ -558,6 +591,22 @@ async fn scenario() -> Vec<String> {
             consecutive(&crashed);
             trace.push(format!("crashed a sandbox: {crashed:?}"));
 
+            // A run that never reached the code is still due.
+            let from = log.lock().unwrap().runs.len();
+            log.lock().unwrap().undelivered = true;
+            let delivered = runs(&log, from, 2).await;
+            assert!(!log.lock().unwrap().undelivered);
+            assert_eq!(delivered[0].at, crashed[2].at + MINUTE);
+            consecutive(&delivered);
+            trace.push(format!("retried an undelivered run: {delivered:?}"));
+
+            // An activation between a due schedule's read and its run: the deployment that declared it runs.
+            let from = log.lock().unwrap().runs.len();
+            log.lock().unwrap().overtaken = true;
+            runs(&log, from, 1).await;
+            assert!(!log.lock().unwrap().overtaken);
+            assert_eq!(log.lock().unwrap().started.last().unwrap(), "minutely");
+
             // Changed schedules replace the old ones; repeated and older requests change nothing.
             activate(&deployer, "even").await;
             activate(&deployer, "even").await;
@@ -733,6 +782,23 @@ async fn scenario() -> Vec<String> {
             until("the schedules activated without a Gateway", || async {
                 let log = log.lock().unwrap();
                 (log.runs.last()?.cron == "*/2 * * * *").then_some(())
+            })
+            .await;
+
+            // The armed actor is reused, so a topology nobody can read does not fail a deploy.
+            put_as("broken", "infrastructure", &topology_key("eu"), b"?".into()).await;
+            sleep(Duration::from_secs(1)).await;
+            until("a deploy without a topology", || async {
+                deployer
+                    .deploy(Deploy {
+                        deployment_id: "minutely",
+                        record: deployment(&["* * * * *"]),
+                        files: &[bundle()],
+                        wait: None,
+                        activate: true,
+                    })
+                    .await
+                    .ok()
             })
             .await;
             trace.push(format!("{:?}", log.lock().unwrap().runs));

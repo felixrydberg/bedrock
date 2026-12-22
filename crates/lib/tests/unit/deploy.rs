@@ -175,13 +175,16 @@ fn the_cron_marker_names_one_actor_in_one_region() {
     };
     // Schedules activate only with an actor that set its alarm: one seen now, or a marker that says so.
     assert_eq!(actor(None, &without, None).unwrap(), CronActor::Unneeded);
-    for (marker, seen) in [
-        (None, None),
-        (None, Some("eu_a")),
-        (Some("arming/eu_a"), None),
-        (Some("arming/eu_b"), Some("eu_a")),
+    for (marker, seen, recorded) in [
+        (None, None, None),
+        (None, Some("eu_a"), None),
+        (Some("arming/eu_a"), None, Some("eu_a")),
+        (Some("arming/eu_b"), Some("eu_a"), Some("eu_b")),
     ] {
-        assert_eq!(actor(marker, &with, seen).unwrap(), CronActor::Unarmed);
+        assert_eq!(
+            actor(marker, &with, seen).unwrap(),
+            CronActor::Unarmed(recorded.map(str::to_owned))
+        );
     }
     assert_eq!(
         actor(Some("arming/eu_a"), &with, Some("eu_a")).unwrap(),

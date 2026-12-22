@@ -246,8 +246,8 @@ pub const ARMING: &str = "arming/";
 enum CronActor {
     /// Nothing: no schedules, and no actor that may hold some.
     Unneeded,
-    /// To see an actor set its alarm, before it can commit.
-    Unarmed,
+    /// To see an actor set its alarm, before it can commit: the one the marker names as `arming`, or a new one.
+    Unarmed(Option<String>),
     /// To ask `id` to read, and to drop its `arming` prefix when the marker still has one.
     Armed { id: String, arming: bool },
 }
@@ -262,7 +262,7 @@ fn cron_actor(
     let scheduled = !settings.crons.is_empty();
     let Some(marker) = marker else {
         return Ok(if scheduled {
-            CronActor::Unarmed
+            CronActor::Unarmed(None)
         } else {
             CronActor::Unneeded
         });
@@ -287,7 +287,7 @@ fn cron_actor(
         )));
     }
     if arming && armed != Some(id) {
-        return Ok(CronActor::Unarmed);
+        return Ok(CronActor::Unarmed(Some(id.to_owned())));
     }
     Ok(CronActor::Armed {
         id: id.to_owned(),
@@ -353,22 +353,23 @@ pub async fn active_at(
     Ok(utf8(found.value)?.map(|id| (id, found.revision)))
 }
 
-/// The cron schedules of `worker_id`'s active deployment at `min_revision` or later, none without one, and the revision
-/// they were active at.
+/// `worker_id`'s active deployment at `min_revision` or later (empty without one), its cron schedules, and the revision
+/// it was active at.
 pub async fn crons(
     client: &Client,
     worker_id: &str,
     min_revision: u64,
-) -> Result<(Vec<String>, u64), Status> {
+) -> Result<(String, Vec<String>, u64), Status> {
     let key = active_key(worker_id).map_err(|e| Status::invalid_argument(e.to_string()))?;
     let found = read(client, &key, min_revision).await?;
     let Some(id) = utf8(found.value)? else {
-        return Ok((Vec::new(), found.revision));
+        return Ok((String::new(), Vec::new(), found.revision));
     };
     let record = get(client, &id, found.revision)
         .await?
         .ok_or_else(|| Status::aborted(format!("deployment {id} was replaced; read again")))?;
-    Ok((record.settings()?.crons, found.revision))
+    let crons = record.settings()?.crons;
+    Ok((id, crons, found.revision))
 }
 
 /// Whether `actor_id` is `worker_id`'s cron actor at `min_revision` or later, and not being deleted.
@@ -513,8 +514,15 @@ impl Deployer {
         if !settings.crons.is_empty() && record.bundle.is_empty() {
             return Err(Error::Invalid("cron schedules need a Worker bundle".into()));
         }
-        let fresh = if activate {
-            self.new_cron_actor(&settings).await?
+        let cron_key = cron_key(&record.worker_id)?;
+        // The marker the finalize may write. A Worker without one gets a new actor, whose region is checked before
+        // anything is published; only its ID's length counts here.
+        let marker = if activate && !settings.crons.is_empty() {
+            let (_, mut found) = self.snapshot(std::slice::from_ref(&cron_key), 0).await?;
+            match found.pop().flatten() {
+                Some(marker) => Some(marker),
+                None => Some(self.new_cron_actor(&settings.cron_region).await?.into()),
+            }
         } else {
             None
         };
@@ -523,7 +531,6 @@ impl Deployer {
         let active_key = active_key(&record.worker_id)?;
         // The finalize must fit one bulk, at its largest `cdn_revision`, or the claim would stay pending. It reads, and
         // so rewrites, the active pointer only when it sets it.
-        let cron_key = cron_key(&record.worker_id)?;
         let largest = Deployment {
             cdn_revision: u64::MAX,
             state: State::Deleted as i32,
@@ -532,9 +539,8 @@ impl Deployer {
         let mut finalize = encoded_change_len(&record_key, Some(&largest.encode_to_vec()));
         if activate {
             finalize += encoded_change_len(&active_key, Some(deployment_id.as_bytes()));
-            if let Some(id) = &fresh {
-                // An actor recorded before has an ID of the same length, as it is in the same region.
-                finalize += encoded_change_len(&cron_key, Some(id.as_bytes()));
+            if let Some(marker) = &marker {
+                finalize += encoded_change_len(&cron_key, Some(marker));
             }
         }
         if finalize > self.publisher.bulk_max_bytes {
@@ -678,8 +684,8 @@ impl Deployer {
                     let (mut changes, settings) = plan(found)?;
                     match cron_actor(found[2].as_deref(), &settings, armed.as_deref())? {
                         CronActor::Unneeded => {}
-                        CronActor::Unarmed => {
-                            unarmed = Some(settings);
+                        CronActor::Unarmed(recorded) => {
+                            unarmed = Some((recorded, settings.cron_region));
                             return Ok(Vec::new());
                         }
                         CronActor::Armed { id, arming } => {
@@ -693,14 +699,16 @@ impl Deployer {
                     Ok(changes)
                 })
                 .await?;
-            let Some(settings) = unarmed else {
+            let Some((recorded, region)) = unarmed else {
                 if let Some(id) = actor {
                     self.reread_crons(&id, worker_id, revision).await;
                 }
                 return Ok(revision);
             };
             if arms < ARMS {
-                armed = self.arm_cron_actor(worker_id, &settings).await?;
+                armed = self
+                    .arm_cron_actor(worker_id, &region, recorded, revision)
+                    .await?;
             }
         }
         Err(Error::Unavailable(format!(
@@ -755,60 +763,56 @@ impl Deployer {
         .await
     }
 
-    /// A new cron actor's ID in the settings' region, when they have schedules.
-    async fn new_cron_actor(&self, settings: &Settings) -> Result<Option<String>, Error> {
-        if settings.crons.is_empty() {
-            return Ok(None);
-        }
-        let region = &settings.cron_region;
+    /// A new cron actor's ID in `region`.
+    async fn new_cron_actor(&self, region: &str) -> Result<String, Error> {
         let (topology, _) = Topology::read(&self.client, region, 0)
             .await
             .map_err(|e| Error::Unavailable(format!("region {region}: {e}")))?;
-        let regions = std::collections::BTreeMap::from([(region.clone(), topology)]);
+        let regions = std::collections::BTreeMap::from([(region.to_owned(), topology)]);
         ActorId::unique(&regions, region)
-            .map(|id| Some(id.to_string()))
+            .map(|id| id.to_string())
             .map_err(|e| Error::Invalid(e.to_string()))
     }
 
-    /// Before the first activation with schedules: records a new actor, or takes the one an earlier activation recorded,
-    /// and waits until it has set its alarm. `None` when it was already armed, or is being deleted.
+    /// Before the first activation with schedules: waits until the Worker's cron actor has set its alarm. That is
+    /// `recorded`, seen `arming` at `revision`, or else a new one in `region`. `None` when another was recorded meanwhile.
     async fn arm_cron_actor(
         &self,
         worker: &str,
-        settings: &Settings,
+        region: &str,
+        recorded: Option<String>,
+        revision: u64,
     ) -> Result<Option<String>, Error> {
-        let Some(fresh) = self.new_cron_actor(settings).await? else {
-            return Ok(None);
+        let (id, revision) = match recorded {
+            Some(id) => (id, revision),
+            None => {
+                let id = self.new_cron_actor(region).await?;
+                let key = cron_key(worker)?;
+                let arming = format!("{ARMING}{id}").into_bytes();
+                let mut taken = false;
+                let revision = self
+                    .transact(std::slice::from_ref(&key), |found| {
+                        // Its own write, when an acknowledgment was lost, is not another's.
+                        taken = found[0].as_ref().is_some_and(|m| *m != arming);
+                        Ok(match &found[0] {
+                            Some(_) => Vec::new(),
+                            None => vec![(key.clone(), Some(arming.clone()))],
+                        })
+                    })
+                    .await?;
+                if taken {
+                    return Ok(None);
+                }
+                (id, revision)
+            }
         };
-        let key = cron_key(worker)?;
-        let arming = |marker: &[u8]| {
-            let id = marker.strip_prefix(ARMING.as_bytes())?;
-            Some(String::from_utf8_lossy(id).into_owned())
+        let request = cron::Request {
+            worker: worker.into(),
+            revision,
+            delete: false,
         };
-        let mut actor = None;
-        let revision = self
-            .transact(std::slice::from_ref(&key), |found| {
-                Ok(match &found[0] {
-                    Some(marker) => {
-                        actor = arming(marker);
-                        Vec::new()
-                    }
-                    None => {
-                        actor = Some(fresh.clone());
-                        vec![(key.clone(), Some(format!("{ARMING}{fresh}").into_bytes()))]
-                    }
-                })
-            })
-            .await?;
-        if let Some(id) = &actor {
-            let request = cron::Request {
-                worker: worker.into(),
-                revision,
-                delete: false,
-            };
-            self.send(id, request).await?;
-        }
-        Ok(actor)
+        self.send(&id, request).await?;
+        Ok(Some(id))
     }
 
     /// Asks the cron actor `id` to read the activation at `revision` now. It reads on its own too, so a failure only
