@@ -19,6 +19,8 @@
 //! [`OPEN`]. `BEDROCK_VOPR_FAULTS=storage,rpc` restricts the classes a seed may pick.
 #![cfg(madsim)]
 
+#[path = "vopr/deploy.rs"]
+mod deploy;
 #[path = "vopr/cdn.rs"]
 mod cdn;
 #[path = "vopr/kv.rs"]
@@ -329,6 +331,8 @@ pub enum Garble {
     Held,
     /// Answers to artifact retrievals, once faults stop, reported failed.
     Served,
+    /// #101 / B-60: one answer of a deployment request or control step, by its type.
+    Deploy(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -871,6 +875,8 @@ struct Run {
     kv: kv::Load,
     /// The CDN load (#85 / B-59).
     cdn: cdn::Load,
+    /// The deploy load (#101 / B-60).
+    deploy: deploy::Load,
     /// S3's artifacts and the CDN nodes' caches.
     artifacts: Arc<cdn::Artifacts>,
     bug: Option<Deliberate>,
@@ -1208,7 +1214,7 @@ fn start_cluster(run: &Arc<Run>) -> Vec<Process> {
         };
         let id = spawn(run, &name, ip, move || {
             let builtin = Arc::new(bedrock_compute::runtime::RustExecutor::new([]));
-            bedrock_compute::run(config.clone(), builtin)
+            bedrock_compute::run_sandboxed(config.clone(), builtin, Arc::new(deploy::Code))
         });
         add(name, ip, &[], true, id);
     }
@@ -1221,7 +1227,7 @@ fn start_cluster(run: &Arc<Run>) -> Vec<Process> {
         rate_limits: Vec::new(),
         actor_cache: bedrock_gateway::actors::CACHE,
         sockets: Default::default(),
-        deployments_domain: None,
+        deployments_domain: Some(deploy::DOMAIN.into()),
         asset_cache_mb: bedrock_gateway::deployments::ASSET_CACHE_MB,
     };
     let id = spawn(run, "gateway", GATEWAY, move || {
@@ -2230,6 +2236,8 @@ struct Outcome {
     kv: BTreeMap<&'static str, u64>,
     /// CDN answers by request type (#85 / B-59).
     cdn: BTreeMap<&'static str, u64>,
+    /// Deployment answers by request type (#101 / B-60).
+    deploy: BTreeMap<&'static str, u64>,
     /// Checks skipped because a bootstrap left their revision unknown (#77 / B-58).
     blind: u64,
 }
@@ -2296,6 +2304,7 @@ async fn scenario(options: Options) -> Result<Outcome, Violation> {
         pending: Mutex::default(),
         kv: kv::Load::default(),
         cdn: cdn::Load::default(),
+        deploy: deploy::Load::default(),
         artifacts,
         bug: options.bug,
         writes: Mutex::default(),
@@ -2329,6 +2338,7 @@ async fn drive(
     let reader = tokio::spawn(reader(run.clone()));
     kv::start(&run);
     cdn::start(&run);
+    deploy::start(&run);
     let deadline = bedrock_lib::monotonic_now() + profile.safety;
     let drivers: Vec<_> = (0..profile.drivers)
         .map(|_| tokio::spawn(driver(run.clone(), processes.clone(), deadline)))
@@ -2368,6 +2378,9 @@ async fn drive(
         run.check(Err(violation));
     }
     if let Err(violation) = cdn::drain(&run, &processes).await {
+        run.check(Err(violation));
+    }
+    if let Err(violation) = deploy::drain(&run, &processes).await {
         run.check(Err(violation));
     }
     let kv = || processes.iter().filter(|p| stays_down(&run, p));
@@ -2423,7 +2436,10 @@ async fn drive(
             })?;
     }
     let converged = match kv::converge(&run).await {
-        Ok(()) => cdn::converge(&run).await,
+        Ok(()) => match deploy::converge(&run).await {
+            Ok(()) => cdn::converge(&run).await,
+            failed => failed,
+        },
         failed => failed,
     };
     if let Err(violation) = &converged {
@@ -2442,6 +2458,7 @@ async fn drive(
         arrival: format!("{:?}", profile.arrival),
         kv: run.kv.answered.lock().unwrap().clone(),
         cdn: run.cdn.answered.lock().unwrap().clone(),
+        deploy: run.deploy.answered.lock().unwrap().clone(),
         blind: history.skipped(),
     })
 }
@@ -2478,13 +2495,14 @@ fn run_seed(seed: u64, faults: &str) -> Outcome {
         panic!("seed {seed} broke {violation}\n{}", replay(seed, faults))
     });
     println!(
-        "VOPR seed={seed} trace={:016x} acknowledged={} injected={:?} arrival={} kv={:?} cdn={:?} blind={} simulated={:?}",
+        "VOPR seed={seed} trace={:016x} acknowledged={} injected={:?} arrival={} kv={:?} cdn={:?} deploy={:?} blind={} simulated={:?}",
         outcome.trace,
         outcome.acknowledged,
         outcome.injected,
         outcome.arrival,
         outcome.kv,
         outcome.cdn,
+        outcome.deploy,
         outcome.blind,
         outcome.simulated
     );
@@ -2575,6 +2593,29 @@ fn a_restart_keeps_acknowledged_data() {
             outcome.cdn
         );
     }
+    // Every deployment request type was answered (#101 / B-60).
+    for request in [
+        "deploy",
+        "rollback",
+        "activate",
+        "delete",
+        "delete-active",
+        "asset",
+        "not-modified",
+        "fallback",
+        "not-found",
+        "worker",
+        "worker-first",
+        "worker-miss",
+        "post",
+        "not-allowed",
+    ] {
+        assert!(
+            outcome.deploy.contains_key(request),
+            "no {request} answered: {:?}",
+            outcome.deploy
+        );
+    }
 }
 
 /// Found by seed 21641 (#25 / B-23): damage only shows when something reads the record, and a cold record is read by
@@ -2640,6 +2681,21 @@ fn deliberate_bugs_break_their_invariants() {
         (Deliberate::Garble(Garble::Held), "Retained"),
         (Deliberate::Garble(Garble::Served), "Converged"),
         (Deliberate::LostArtifact, "Retained"),
+        (Deliberate::Garble(Garble::Deploy("deploy")), "Activated"),
+        (Deliberate::Garble(Garble::Deploy("activate")), "Activated"),
+        (Deliberate::Garble(Garble::Deploy("rollback")), "Restored"),
+        (Deliberate::Garble(Garble::Deploy("delete")), "Deleted"),
+        (Deliberate::Garble(Garble::Deploy("delete-active")), "Deleted"),
+        (Deliberate::Garble(Garble::Deploy("asset")), "OneDeployment"),
+        (Deliberate::Garble(Garble::Deploy("not-modified")), "OneDeployment"),
+        (Deliberate::Garble(Garble::Deploy("fallback")), "OneDeployment"),
+        (Deliberate::Garble(Garble::Deploy("not-found")), "OneDeployment"),
+        (Deliberate::Garble(Garble::Deploy("worker")), "OneDeployment"),
+        (Deliberate::Garble(Garble::Deploy("worker-first")), "OneDeployment"),
+        (Deliberate::Garble(Garble::Deploy("worker-miss")), "OneDeployment"),
+        (Deliberate::Garble(Garble::Deploy("post")), "OneDeployment"),
+        (Deliberate::Garble(Garble::Deploy("not-allowed")), "OneDeployment"),
+        (Deliberate::Garble(Garble::Deploy("final")), "Restored"),
     ] {
         let options = Options {
             bug: Some(bug),

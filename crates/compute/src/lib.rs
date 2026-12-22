@@ -228,6 +228,24 @@ fn sandbox_executor(
 // ponytail: awake actors are not released on shutdown; their slots' 5 s lease lets another host claim them. Events
 // accepted before shutdown get [`bedrock_lib::transport::DRAIN`] to finish.
 pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<(), ConfigError> {
+    serve(config, builtin, None).await
+}
+
+/// [`run`] with customer code in `sandbox` in place of the configured one, as the simulation does, where no child
+/// process can run.
+pub async fn run_sandboxed(
+    config: ComputeConfig,
+    builtin: Arc<dyn Executor>,
+    sandbox: Arc<dyn sandbox::Sandbox>,
+) -> Result<(), ConfigError> {
+    serve(config, builtin, Some(sandbox)).await
+}
+
+async fn serve(
+    config: ComputeConfig,
+    builtin: Arc<dyn Executor>,
+    sandbox: Option<Arc<dyn sandbox::Sandbox>>,
+) -> Result<(), ConfigError> {
     if config.relays.is_empty() {
         return Err(ConfigError("relays must not be empty".into()));
     }
@@ -254,7 +272,16 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
         host: node.node_id.clone(),
     };
     let placement = Cells::new(client.clone(), &node.location, siblings);
-    let customer = sandbox_executor(&config, &client, tls.clone(), &admin)?;
+    let customer: Arc<dyn Executor> = match sandbox {
+        Some(sandbox) => Arc::new(sandbox::SandboxExecutor::new(
+            sandbox,
+            Arc::new(sandbox::ClientServices {
+                client: client.clone(),
+                publisher: None,
+            }),
+        )),
+        None => sandbox_executor(&config, &client, tls.clone(), &admin)?,
+    };
     let host = ActorHost::new(
         &admin,
         cell,
