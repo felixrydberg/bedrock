@@ -29,6 +29,8 @@ pub const FORMAT_VERSION: u32 = 1;
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// The header a request's owner travels in: the tenant of a binding's deployment, or of a public request's API key.
 pub const OWNER: &str = "bedrock-owner";
+/// The year 10000 in Unix milliseconds, which RFC 3339 cannot represent.
+const YEAR_10000_MS: u64 = 253_402_300_800_000;
 /// The longest database name, in bytes.
 const MAX_NAME: usize = 512;
 /// Conflicting writes tolerated before a write gives up.
@@ -69,6 +71,7 @@ impl Database {
             || State::try_from(record.state).is_err()
             || record.owner.is_empty()
             || record.name.is_empty()
+            || record.created_at >= YEAR_10000_MS
         {
             return Err(Status::data_loss("invalid D1 database record"));
         }
@@ -142,7 +145,7 @@ pub async fn list(
         for (key, value) in page.entries {
             let record = match Database::decode_record(&value) {
                 Ok(record) => record,
-                // Another tenant's record, say of a newer version, must not fail this tenant's listing.
+                // Another tenant's record, invalid or of a newer version, must not fail this tenant's listing.
                 Err(error)
                     if Database::decode(value.as_slice())
                         .is_ok_and(|r| !r.owner.is_empty() && r.owner != owner) =>

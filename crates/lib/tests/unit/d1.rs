@@ -46,6 +46,10 @@ fn records_round_trip_and_invalid_ones_are_refused() {
             state: 7,
             ..record.clone()
         },
+        Database {
+            created_at: YEAR_10000_MS,
+            ..record.clone()
+        },
     ] {
         assert_eq!(
             Database::decode_record(&bad.encode_to_vec())

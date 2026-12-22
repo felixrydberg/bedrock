@@ -10,6 +10,8 @@
 //! - **Admission.** Every request carries an API key (`Authorization: Bearer`), which [`Gateway::admit`] checks before the
 //!   body is read. `{account}` must be the key's tenant. Another tenant's database answers 404, like one that does not
 //!   exist. The listener is plain HTTP, so keys are readable on the way unless TLS ends in front of it.
+//!   A key's `allowed_ips` is checked against the TCP peer, so behind a proxy that hides the client's address it admits
+//!   or refuses the proxy, and only the proxy can restrict clients by address.
 //! - **Queries** go to the database's actor as a new request: no header of the client's is in it, and its `bedrock-owner`
 //!   is the key's tenant.
 //! - **Management** writes the `d1/{id}` records through the write API, so it needs `write_token`; without one only
