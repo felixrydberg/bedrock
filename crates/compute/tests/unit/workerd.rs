@@ -11,6 +11,10 @@ use crate::sandbox::{execute, kv};
 
 const BUNDLE: &str = r#"
 export default {
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(env.DB.exec("SELECT 1"));
+    if (controller.scheduledTime !== 5) throw new Error(`cron ${controller.cron} at ${controller.scheduledTime}`);
+  },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname === "/stub") {
@@ -303,6 +307,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         ],
         vars: [("GREETING".to_owned(), "hello".to_owned())].into(),
         compatibility_date: String::new(),
+        ..Default::default()
     };
     let loaded = sandbox
         .launch(Arc::new(Bundle {
@@ -380,6 +385,25 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         .await
     {
         Err(Error::Handler(detail)) => assert!(detail.contains("boom"), "{detail}"),
+        other => panic!("an exception answered {other:?}"),
+    }
+
+    // A Cron Trigger reaches `scheduled()` with its expression and due time.
+    let scheduled = |at| Call::Scheduled {
+        cron: "*/5 * * * *".into(),
+        at,
+    };
+    loaded
+        .call(&Target::Worker, scheduled(5), channel.clone())
+        .await
+        .unwrap();
+    match loaded
+        .call(&Target::Worker, scheduled(6), channel.clone())
+        .await
+    {
+        Err(Error::Handler(detail)) => {
+            assert!(detail.contains("cron */5 * * * * at 6"), "{detail}")
+        }
         other => panic!("an exception answered {other:?}"),
     }
 

@@ -43,6 +43,9 @@ pub const TIMEOUT: Duration = Duration::from_secs(5);
 pub fn event_timeout(kind: i32) -> Duration {
     if kind == Kind::D1 as i32 {
         crate::d1::TIMEOUT + 3 * TIMEOUT
+    } else if kind == Kind::Cron as i32 {
+        // A schedule update waits behind a running `scheduled()`.
+        crate::cron::RUN_LIMIT + 3 * TIMEOUT
     } else {
         TIMEOUT
     }

@@ -33,6 +33,39 @@ impl Actors {
         self
     }
 
+    /// A cron actor is destroyed only while its Worker's record says so (S-13): no schedule update can ask for it.
+    async fn admit_cron_delete(
+        &self,
+        actor: &pb::Actor,
+        request: &bedrock_lib::cron::Request,
+    ) -> Result<(), Status> {
+        use bedrock_lib::datasets::capabilities::QUICKSILVER;
+        use bedrock_lib::deploy;
+        let client = &self
+            .kv
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("cron deletion is not configured"))?
+            .client;
+        let key = deploy::cron_key(&request.worker)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let found = client
+            .get(
+                QUICKSILVER,
+                QUICKSILVER,
+                deploy::NAMESPACE,
+                &key,
+                request.revision,
+            )
+            .await?;
+        let deleting = format!("{}{}", deploy::DELETING, actor.id).into_bytes();
+        if found.revision < request.revision || found.value != Some(deleting) {
+            return Err(Status::failed_precondition(
+                "the Worker's cron actor is not being deleted",
+            ));
+        }
+        Ok(())
+    }
+
     async fn admit_purge(
         &self,
         actor: &pb::Actor,
@@ -139,6 +172,35 @@ impl pb::actors_server::Actors for Actors {
                     ..Default::default()
                 },
                 Err(error) => failed(&self.holder, error),
+            };
+            return Ok(Response::new(reply));
+        }
+        if actor.kind == bedrock_lib::actors::Kind::Cron as i32
+            && request.socket.is_none()
+            && request.alarm_ms.is_none()
+            && let Ok(cron) = bedrock_lib::cron::Request::decode(request.payload.as_slice())
+            && cron.delete
+        {
+            let admitted = self.admit_cron_delete(&actor, &cron).await;
+            let reply = match admitted {
+                Ok(()) => match self.host.delete(&actor).await {
+                    Ok(()) => pb::InvokeReply {
+                        holder: Some(self.holder.clone()),
+                        ..Default::default()
+                    },
+                    Err(Error::Redirect(holder)) => pb::InvokeReply {
+                        holder: Some(holder),
+                        redirect: true,
+                        ..Default::default()
+                    },
+                    Err(error) => failed(&self.holder, error),
+                },
+                Err(error) => pb::InvokeReply {
+                    holder: Some(self.holder.clone()),
+                    code: error.code() as i32,
+                    message: error.message().into(),
+                    ..Default::default()
+                },
             };
             return Ok(Response::new(reply));
         }

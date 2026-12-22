@@ -340,15 +340,17 @@ impl Loaded for Process {
         call: Call,
         host: Arc<dyn HostChannel>,
     ) -> Result<pb::HttpResponse, Error> {
-        let (request, alarm) = match call {
-            Call::Fetch(request) => (request, None),
-            Call::Alarm(at) => (
-                pb::HttpRequest {
-                    method: "POST".into(),
-                    url: "http://alarm/".into(),
-                    ..Default::default()
-                },
-                Some(at),
+        let event = |url: &str| pb::HttpRequest {
+            method: "POST".into(),
+            url: url.into(),
+            ..Default::default()
+        };
+        let (request, mut meta) = match call {
+            Call::Fetch(request) => (request, json!({})),
+            Call::Alarm(at) => (event("http://alarm/"), json!({ "alarm": at })),
+            Call::Scheduled { cron, at } => (
+                event("http://scheduled/"),
+                json!({ "scheduled": { "cron": cron, "time": at } }),
             ),
         };
         let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -357,8 +359,8 @@ impl Loaded for Process {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id, host);
         let _registered = Registered(&self.calls, id);
-        self.send(target, request, json!({ "id": id, "alarm": alarm }))
-            .await
+        meta["id"] = json!(id);
+        self.send(target, request, meta).await
     }
 }
 

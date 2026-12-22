@@ -156,3 +156,53 @@ fn a_bundle_is_refused_over_the_limit_and_only_one_is_taken() {
     let two = [file(None, 1), file(None, 1)];
     assert!(matches!(bundle_of(&two), Err(Error::Invalid(_))));
 }
+
+#[test]
+fn the_cron_marker_names_one_actor_in_one_region() {
+    let settings = |crons: &[&str], region: &str| Settings {
+        crons: crons.iter().map(|c| c.to_string()).collect(),
+        cron_region: region.into(),
+        ..Default::default()
+    };
+    let (with, without) = (settings(&["* * * * *"], "eu"), settings(&[], ""));
+    let elsewhere = settings(&["* * * * *"], "us");
+    let actor = |marker: Option<&str>, settings, fresh| {
+        cron_actor(marker.map(str::as_bytes), settings, fresh)
+    };
+    // The first schedules make the actor; later activations send to it, also to empty it.
+    assert_eq!(actor(None, &without, None).unwrap(), None);
+    assert_eq!(
+        actor(None, &with, Some("eu_a")).unwrap(),
+        Some(("eu_a".into(), true))
+    );
+    for settings in [&with, &without] {
+        assert_eq!(
+            actor(Some("eu_a"), settings, None).unwrap(),
+            Some(("eu_a".into(), false))
+        );
+    }
+    assert!(actor(Some("eu_a"), &elsewhere, None).is_err());
+    assert!(actor(Some("deleting/eu_a"), &without, None).is_err());
+}
+
+#[test]
+fn settings_refuse_bad_schedules() {
+    let settings = |crons: Vec<String>, region: &str| Deployment {
+        settings: Settings {
+            crons,
+            cron_region: region.into(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        ..Default::default()
+    };
+    let every = "* * * * *".to_owned();
+    assert!(settings(vec![every.clone()], "eu").settings().is_ok());
+    assert!(settings(vec![every.clone()], "").settings().is_err());
+    assert!(settings(vec!["* * *".into()], "eu").settings().is_err());
+    assert!(
+        settings(vec![every; cron::MAX_CRONS + 1], "eu")
+            .settings()
+            .is_err()
+    );
+}

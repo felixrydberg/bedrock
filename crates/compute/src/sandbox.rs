@@ -141,6 +141,11 @@ pub enum Target {
 pub enum Call {
     Fetch(pb::HttpRequest),
     Alarm(u64),
+    /// A Cron Trigger (S-13) and the time it was due; its response is ignored.
+    Scheduled {
+        cron: String,
+        at: u64,
+    },
 }
 
 /// The adapter contract.
@@ -698,6 +703,12 @@ impl Instance for Running {
         let request = pb::HttpRequest::decode(request.as_slice())
             .map_err(|e| Error::Handler(format!("not an HTTP request: {e}")))?;
         Ok(self.run(Call::Fetch(request)).await?.encode_to_vec())
+    }
+
+    async fn scheduled(&mut self, cron: &str, at_ms: u64) -> Result<(), Error> {
+        let cron = cron.to_owned();
+        self.run(Call::Scheduled { cron, at: at_ms }).await?;
+        Ok(())
     }
 
     async fn alarm(&mut self, at_ms: u64) -> Result<(), Error> {

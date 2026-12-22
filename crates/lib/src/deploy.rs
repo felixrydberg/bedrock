@@ -8,6 +8,7 @@
 //! | `deployment/{deployment_id}` | [`Deployment`] |
 //! | `worker/{worker_id}/active` | the active `deployment_id` |
 //! | `host/{hostname}` | the `worker_id` a custom hostname serves (#98 / B-51) |
+//! | `worker/{worker_id}/cron` | the ID of the Worker's cron actor (S-13), `deleting/{id}` while the Worker is deleted |
 //!
 //! A record is [`State::Pending`] while its files may be publishing, [`State::Live`] once they all are, and
 //! [`State::Deleted`] before any of them is released. [`Deployer::deploy`] writes it pending, publishes to the CDN
@@ -20,7 +21,9 @@
 //! rests on an owner that was behind. Every step is keyed by `deployment_id` and converges when rerun after a failure
 //! or a kill. A publish still landing after its caller gave up only adds rows; deleting again releases them.
 //!
-//! Sending a deployment's cron schedules to its Worker's cron actor on activation is added with that actor (S-13, #121).
+//! Activating a deployment with cron schedules also records the Worker's cron actor, then sends it the whole set with the
+//! activation's revision (S-13, #121). A failed send fails the activation; a rerun sends again, and the actor ignores a
+//! set that is not newer than its own. A Worker with a cron actor sends on every activation, so removed schedules stop.
 
 use std::pin::Pin;
 use std::time::Duration;
@@ -28,8 +31,10 @@ use std::time::Duration;
 use prost::Message;
 use tonic::Status;
 
+use crate::actors::{ActorId, Topology};
 use crate::cdn::{self, Changes, Error, File, Hash, Publisher, retry};
 use crate::client::{Client, Found, Location};
+use crate::cron;
 use crate::datasets::capabilities::QUICKSILVER;
 use crate::replication::writer::encoded_change_len;
 
@@ -109,6 +114,12 @@ pub struct Settings {
     /// workerd's compatibility date, `YYYY-MM-DD`; empty takes the sandbox's default.
     #[prost(string, tag = "3")]
     pub compatibility_date: String,
+    /// Cron Triggers (S-13): when the Worker's `scheduled()` runs.
+    #[prost(string, repeated, tag = "4")]
+    pub crons: Vec<String>,
+    /// The region of the Worker's cron actor, needed with `crons` and fixed while the actor exists.
+    #[prost(string, tag = "5")]
+    pub cron_region: String,
 }
 
 /// An `env` binding: a Durable Object namespace or a D1 database; KV and `ASSETS` add their own fields.
@@ -138,6 +149,15 @@ impl Deployment {
             return Err(Status::data_loss(
                 "the compatibility date is not YYYY-MM-DD",
             ));
+        }
+        if settings.crons.len() > cron::MAX_CRONS {
+            return Err(Status::data_loss("too many cron schedules"));
+        }
+        if !settings.crons.is_empty() && settings.cron_region.is_empty() {
+            return Err(Status::data_loss("cron schedules need a cron region"));
+        }
+        for expression in &settings.crons {
+            cron::next_after(expression, 0).map_err(Status::data_loss)?;
         }
         let mut names = std::collections::BTreeSet::new();
         if let Some(b) = settings.bindings.iter().find(|b| !names.insert(&b.name)) {
@@ -206,6 +226,42 @@ pub fn deployment_key(deployment_id: &str) -> Result<Vec<u8>, Error> {
 pub fn active_key(worker_id: &str) -> Result<Vec<u8>, Error> {
     id("worker", worker_id)?;
     Ok(format!("worker/{worker_id}/active").into_bytes())
+}
+
+/// `worker/{worker_id}/cron`.
+pub fn cron_key(worker_id: &str) -> Result<Vec<u8>, Error> {
+    id("worker", worker_id)?;
+    Ok(format!("worker/{worker_id}/cron").into_bytes())
+}
+
+/// Before the actor ID in `worker/{worker_id}/cron` while the Worker is being deleted.
+pub const DELETING: &str = "deleting/";
+
+/// The cron actor an activation with `settings` sends its schedules to, given the stored marker, and whether the marker
+/// is new. `fresh` is the ID of a new actor, when the settings have schedules.
+fn cron_actor(
+    marker: Option<&[u8]>,
+    settings: &Settings,
+    fresh: Option<&str>,
+) -> Result<Option<(String, bool)>, Error> {
+    let Some(marker) = marker else {
+        return Ok(fresh.map(|id| (id.to_owned(), true)));
+    };
+    let id = std::str::from_utf8(marker).map_err(|e| Error::Unavailable(e.to_string()))?;
+    if id.starts_with(DELETING) {
+        return Err(Error::Invalid(
+            "the Worker is being deleted; finish deleting it first".into(),
+        ));
+    }
+    if !settings.crons.is_empty()
+        && id.rsplit_once('_').map(|(region, _)| region) != Some(&settings.cron_region)
+    {
+        return Err(Error::Invalid(format!(
+            "the Worker's cron actor is not in region {}",
+            settings.cron_region
+        )));
+    }
+    Ok(Some((id.to_owned(), false)))
 }
 
 /// `host/{hostname}`. A hostname is canonical, as the Gateway looks it up: lowercase, without a port or a trailing dot.
@@ -373,7 +429,7 @@ impl Deployer {
             wait,
             activate,
         } = deploy;
-        record
+        let settings = record
             .settings()
             .map_err(|e| Error::Invalid(format!("settings: {}", e.message())))?;
         record.bundle = bundle_of(files)?.map_or_else(Vec::new, |b| Hash::of(b).0.to_vec());
@@ -390,13 +446,22 @@ impl Deployer {
             }
         }
         record.assets = Hash::of(&digest).0.to_vec();
+        if !settings.crons.is_empty() && record.bundle.is_empty() {
+            return Err(Error::Invalid("cron schedules need a Worker bundle".into()));
+        }
+        let fresh = if activate {
+            self.new_cron_actor(&settings).await?
+        } else {
+            None
+        };
         let wait = wait.map(distinct).transpose()?;
         let record_key = deployment_key(deployment_id)?;
         let active_key = active_key(&record.worker_id)?;
         // The finalize must fit one bulk, at its largest `cdn_revision`, or the claim would stay pending. It reads, and
         // so rewrites, the active pointer only when it sets it.
+        let cron_key = cron_key(&record.worker_id)?;
         let finalize_keys = if activate {
-            vec![record_key.clone(), active_key.clone()]
+            vec![record_key.clone(), active_key.clone(), cron_key.clone()]
         } else {
             vec![record_key.clone()]
         };
@@ -408,6 +473,9 @@ impl Deployer {
         let mut finalize = encoded_change_len(&record_key, Some(&largest.encode_to_vec()));
         if activate {
             finalize += encoded_change_len(&active_key, Some(deployment_id.as_bytes()));
+            if let Some(id) = &fresh {
+                finalize += encoded_change_len(&cron_key, Some(id.as_bytes()));
+            }
         }
         if finalize > self.publisher.bulk_max_bytes {
             return Err(Error::Invalid(format!(
@@ -445,23 +513,34 @@ impl Deployer {
         }
         record.state = State::Live as i32;
         let value = record.encode_to_vec();
-        self.transact(&finalize_keys, |found| {
-            let mut changes = Vec::new();
-            match stored(&found[0])? {
-                Some(stored) if stored.is(State::Live) => {}
-                Some(_) => changes.push((record_key.clone(), Some(value.clone()))),
-                None => {
-                    return Err(Error::Invalid(format!(
-                        "deployment {deployment_id} has no record"
-                    )));
+        let mut actor = None;
+        let revision = self
+            .transact(&finalize_keys, |found| {
+                let mut changes = Vec::new();
+                match stored(&found[0])? {
+                    Some(stored) if stored.is(State::Live) => {}
+                    Some(_) => changes.push((record_key.clone(), Some(value.clone()))),
+                    None => {
+                        return Err(Error::Invalid(format!(
+                            "deployment {deployment_id} has no record"
+                        )));
+                    }
                 }
-            }
-            if activate {
-                changes.push((active_key.clone(), Some(deployment_id.into())));
-            }
-            Ok(changes)
-        })
-        .await
+                if activate {
+                    changes.push((active_key.clone(), Some(deployment_id.into())));
+                    actor = cron_actor(found[2].as_deref(), &settings, fresh.as_deref())?;
+                    if let Some((id, true)) = &actor {
+                        changes.push((cron_key.clone(), Some(id.clone().into_bytes())));
+                    }
+                }
+                Ok(changes)
+            })
+            .await?;
+        if let Some((id, _)) = actor {
+            self.send_crons(&id, &record.worker_id, revision, settings.crons)
+                .await?;
+        }
+        Ok(revision)
     }
 
     async fn publish(
@@ -501,25 +580,161 @@ impl Deployer {
     pub async fn activate(&self, worker_id: &str, deployment_id: &str) -> Result<u64, Error> {
         let record_key = deployment_key(deployment_id)?;
         let active_key = active_key(worker_id)?;
-        self.transact(&[record_key, active_key.clone()], |found| {
-            match decode(found[0].clone()).map_err(unavailable)? {
-                Some(record) if record.worker_id != worker_id => Err(Error::Invalid(format!(
-                    "deployment {deployment_id} belongs to another Worker"
-                ))),
-                // A record from before its settings were checked could not start.
-                Some(record) if record.is(State::Live) => match record.settings() {
-                    Ok(_) => Ok(vec![(active_key.clone(), Some(deployment_id.into()))]),
-                    Err(e) => Err(Error::Invalid(format!(
-                        "deployment {deployment_id}: settings: {}",
-                        e.message()
-                    ))),
+        let cron_key = cron_key(worker_id)?;
+        // A live record's settings never change, so they are read once, to make the new actor's ID in their region.
+        // The transaction below checks the record itself.
+        let settings = decode(
+            read(&self.client, &record_key, 0)
+                .await
+                .map_err(unavailable)?
+                .value,
+        )
+        .map_err(unavailable)?
+        .and_then(|record| record.settings().ok())
+        .unwrap_or_default();
+        let fresh = self.new_cron_actor(&settings).await?;
+        let mut actor = None;
+        let mut crons = Vec::new();
+        let revision = self
+            .transact(
+                &[record_key, active_key.clone(), cron_key.clone()],
+                |found| {
+                    match decode(found[0].clone()).map_err(unavailable)? {
+                        Some(record) if record.worker_id != worker_id => Err(Error::Invalid(
+                            format!("deployment {deployment_id} belongs to another Worker"),
+                        )),
+                        // A record from before its settings were checked could not start.
+                        Some(record) if record.is(State::Live) => {
+                            let settings = record.settings().map_err(|e| {
+                                Error::Invalid(format!(
+                                    "deployment {deployment_id}: settings: {}",
+                                    e.message()
+                                ))
+                            })?;
+                            if !settings.crons.is_empty() && fresh.is_none() && found[2].is_none() {
+                                // The record went live after the read above.
+                                return Err(Error::Unavailable(
+                                    "the deployment changed during activation".into(),
+                                ));
+                            }
+                            let mut changes =
+                                vec![(active_key.clone(), Some(deployment_id.into()))];
+                            actor = cron_actor(found[2].as_deref(), &settings, fresh.as_deref())?;
+                            if let Some((id, true)) = &actor {
+                                changes.push((cron_key.clone(), Some(id.clone().into_bytes())));
+                            }
+                            crons = settings.crons;
+                            Ok(changes)
+                        }
+                        _ => Err(Error::Invalid(format!(
+                            "no live deployment {deployment_id}"
+                        ))),
+                    }
                 },
-                _ => Err(Error::Invalid(format!(
-                    "no live deployment {deployment_id}"
-                ))),
-            }
+            )
+            .await?;
+        if let Some((id, _)) = actor {
+            self.send_crons(&id, worker_id, revision, crons).await?;
+        }
+        Ok(revision)
+    }
+
+    /// Removes `worker_id`'s active deployment and destroys its cron actor. Its deployments stay until deleted, and it
+    /// may be activated again, with a new cron actor. A rerun finishes what an earlier one started.
+    pub async fn delete_worker(&self, worker_id: &str) -> Result<u64, Error> {
+        let active_key = active_key(worker_id)?;
+        let cron_key = cron_key(worker_id)?;
+        let mut actor = None;
+        let revision = self
+            .transact(&[active_key.clone(), cron_key.clone()], |found| {
+                let mut changes = Vec::new();
+                if found[0].is_some() {
+                    changes.push((active_key.clone(), None));
+                }
+                actor = None;
+                if let Some(marker) = &found[1] {
+                    let marker = std::str::from_utf8(marker)
+                        .map_err(|e| Error::Unavailable(e.to_string()))?;
+                    let id = marker.strip_prefix(DELETING);
+                    if id.is_none() {
+                        let deleting = format!("{DELETING}{marker}");
+                        changes.push((cron_key.clone(), Some(deleting.into_bytes())));
+                    }
+                    actor = Some(id.unwrap_or(marker).to_owned());
+                }
+                Ok(changes)
+            })
+            .await?;
+        let Some(id) = actor else {
+            return Ok(revision);
+        };
+        let request = cron::Request {
+            worker: worker_id.into(),
+            revision,
+            delete: true,
+            ..Default::default()
+        };
+        self.send(&id, request).await?;
+        let deleting = format!("{DELETING}{id}").into_bytes();
+        self.transact(std::slice::from_ref(&cron_key), |found| {
+            Ok(if found[0].as_ref() == Some(&deleting) {
+                vec![(cron_key.clone(), None)]
+            } else {
+                Vec::new()
+            })
         })
         .await
+    }
+
+    /// A new cron actor's ID in the settings' region, when they have schedules.
+    async fn new_cron_actor(&self, settings: &Settings) -> Result<Option<String>, Error> {
+        if settings.crons.is_empty() {
+            return Ok(None);
+        }
+        let region = &settings.cron_region;
+        let (topology, _) = Topology::read(&self.client, region, 0)
+            .await
+            .map_err(|e| Error::Unavailable(format!("region {region}: {e}")))?;
+        let regions = std::collections::BTreeMap::from([(region.clone(), topology)]);
+        ActorId::unique(&regions, region)
+            .map(|id| Some(id.to_string()))
+            .map_err(|e| Error::Invalid(e.to_string()))
+    }
+
+    async fn send_crons(
+        &self,
+        id: &str,
+        worker: &str,
+        revision: u64,
+        crons: Vec<String>,
+    ) -> Result<(), Error> {
+        let request = cron::Request {
+            worker: worker.into(),
+            revision,
+            crons,
+            delete: false,
+        };
+        self.send(id, request).await
+    }
+
+    /// One request to the cron actor `id`; the caller reruns after a failure.
+    async fn send(&self, id: &str, request: cron::Request) -> Result<(), Error> {
+        let request = crate::volume::InvokeRequest {
+            actor: Some(cron::actor(id)),
+            payload: request.encode_to_vec(),
+            ..Default::default()
+        };
+        // Type-erased for the same reason as `read`.
+        let reply: Pin<Box<dyn Future<Output = _> + Send + '_>> =
+            Box::pin(self.client.invoke_actor(request));
+        let reply = reply.await.map_err(unavailable)?;
+        if reply.code != 0 {
+            return Err(Error::Unavailable(format!(
+                "cron actor {id}: {}",
+                reply.message
+            )));
+        }
+        Ok(())
     }
 
     /// Marks `deployment_id` of `worker_id` deleted, refused while it is active, then releases `files`, the same files
