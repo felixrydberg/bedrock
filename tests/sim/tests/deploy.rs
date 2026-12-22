@@ -521,7 +521,11 @@ async fn check() -> Vec<String> {
     for changed in [
         {
             let mut files = a.clone();
-            bytes_of(&files[1]) = Bytes::from_static(b"other bytes");
+            files[1] = File::new(
+                files[1].path.clone(),
+                files[1].content_type.clone(),
+                Bytes::from_static(b"other bytes"),
+            );
             files
         },
         {

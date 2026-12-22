@@ -747,6 +747,10 @@ mod multipart {
             .unwrap()
             .unwrap();
         assert_eq!(Hash::of(&collect(body).await.unwrap()), sha256);
+        // The checksum metadata a whole read verifies.
+        let path = Path::from(object_path(&sha256));
+        let stored = crate::s3::get_checked(world.store.as_ref(), &path);
+        assert!(stored.await.unwrap().is_some());
     }
 
     #[tokio::test(start_paused = true)]
