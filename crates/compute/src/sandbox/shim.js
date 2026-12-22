@@ -20,6 +20,8 @@ const ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
 const NULL_BODY = [101, 204, 205, 304];
 // The most a response may hold (`kv::MAX_MESSAGE_BYTES`): the host refuses more once it has it all.
 const MAX_RESPONSE = 256 << 20;
+// The most a KV value may hold (`kv::MAX_VALUE`), which the host checks too.
+const MAX_KV_VALUE = 25 << 20;
 // The call whose code is running: work an event left behind keeps its own call, so it never acts as a later event.
 const current = new AsyncLocalStorage();
 
@@ -55,18 +57,18 @@ export default {
   },
 };
 
-// A response's body, refused once it is over the limit, before it is all held here. Only its bytes count: a re-wrapped
-// asset has no `content-length`, and code may put an asset's headers on another body.
-async function bounded(response) {
-  if (response.bodyUsed) throw new TypeError("the response's body has already been used");
+// The body of `response`, which `what` names, refused once it is over `limit`, before it is all held here. Only its bytes
+// count: a re-wrapped asset has no `content-length`, and code may put an asset's headers on another body.
+async function bounded(response, limit = MAX_RESPONSE, what = "the response") {
+  if (response.bodyUsed) throw new TypeError(`${what}'s body has already been used`);
   const pieces = [];
   let size = 0;
   for await (const piece of response.body) {
     if (!(piece instanceof ArrayBuffer || ArrayBuffer.isView(piece))) {
-      throw new TypeError("a response's body must be made of bytes");
+      throw new TypeError(`${what}'s body must be made of bytes`);
     }
     size += piece.byteLength;
-    if (size > MAX_RESPONSE) throw new Error("the response exceeds the message size limit");
+    if (size > limit) throw new Error(`${what} exceeds the ${limit >> 20} MiB size limit`);
     pieces.push(piece);
   }
   return new Blob(pieces);
@@ -379,7 +381,7 @@ function kvNamespace(binding, call) {
           expiration: kvInteger("expiration", options.expiration),
           expiration_ttl: kvInteger("expirationTtl", options.expirationTtl),
         };
-        await op(owner, operation, stream ? await new Response(value).arrayBuffer() : value);
+        await op(owner, operation, stream ? await bounded(new Response(value), MAX_KV_VALUE, "the KV value") : value);
       })();
       wait(owner, sent);
       return sent;
