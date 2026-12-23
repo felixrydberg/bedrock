@@ -891,7 +891,8 @@ Per-cache hit distribution is `kv_value_cache_lookups` per node, actor load is `
 for source `kv_holder`, and latency is `kv_read_seconds`.
 
 That `kv_holder` permit is per cell and covers holder GETs only. LISTs and writes are limited per namespace at the holder
-(#223, `statefull/v2.md`), so one namespace's scans take no other tenant's places.
+(#223, `statefull/v2.md`), so one namespace's scans take no other tenant's places. A LIST over its limit is refused at
+once; a write first waits briefly in a bounded queue. `compute_kv_limit_refusals{op}` counts both.
 
 The L1 recent-update window (`l1_recent_window_seconds`) is for pushed datasets and belongs in `quicksilver/storage`.
 Nothing evicts pushed data yet (Quicksilver is `full_replica`), so the window takes effect when pushed-data eviction
