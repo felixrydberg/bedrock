@@ -2402,11 +2402,12 @@ async fn a_range_rebuild_recovers_only_the_overlapping_scopes() {
 
 /// Found by the simulation (#103 / B-62, seed 67): a node restarted with a narrowed quarantine, its rebuild discarded the
 /// range before the session had a consumer for it, and the consumer then resumed from a position whose data was gone.
-/// Forgetting the range's revisions makes it bootstrap; other ranges keep theirs.
+/// Forgetting the range's progress makes it bootstrap; other ranges keep theirs. Its marker stays: without it, the emptied
+/// range was opened as a new one, valid at revision 0 (#227).
 #[tokio::test]
-async fn forgetting_a_range_removes_only_its_subscriptions_revisions() {
+async fn forgetting_a_range_keeps_only_the_mark_that_it_is_held() {
     const HALF: u64 = 1 << 63;
-    let engine = MemoryEngine::new("auth");
+    let engine = Arc::new(MemoryEngine::new("auth"));
     let mut batch = WriteBatch::default();
     for range in [(0, HALF), (HALF, 0)] {
         let names = Names::of("auth", "users", &[], Some(range));
@@ -2431,18 +2432,13 @@ async fn forgetting_a_range_removes_only_its_subscriptions_revisions() {
     // Damage in a held range quarantines and rebuilds that whole range (found by seeds 35 and 328).
     let rebuilder = session.rebuilder("auth");
     assert_eq!(
-        rebuilder.widen(&engine, &[(10, 20)]).unwrap(),
+        rebuilder.widen(engine.as_ref(), &[(10, 20)]).unwrap(),
         vec![(10, 20), (0, HALF)]
     );
-    rebuilder.forget(&engine, &[(10, 20)]).unwrap();
+    rebuilder.forget(engine.as_ref(), &[(10, 20)]).unwrap();
     let low = Names::of("auth", "users", &[], Some((0, HALF)));
     let high = Names::of("auth", "users", &[], Some((HALF, 0)));
-    for name in [
-        &low.active,
-        &low.revision,
-        &low.pending,
-        low.marker.as_ref().unwrap(),
-    ] {
+    for name in [&low.active, &low.revision, &low.pending] {
         assert_eq!(engine.revision(name).unwrap(), None, "{name}");
     }
     for name in [
@@ -2453,6 +2449,8 @@ async fn forgetting_a_range_removes_only_its_subscriptions_revisions() {
     ] {
         assert_eq!(engine.revision(name).unwrap(), Some(1), "{name}");
     }
+    let resumed = Consumer::resumed(&ranged(engine, (0, HALF)).target, (0, HALF)).unwrap();
+    assert_eq!((resumed[0].validated(), resumed[0].resume()), (false, 0));
 }
 
 /// A session whose task does nothing, following `scopes` that are not validated yet.

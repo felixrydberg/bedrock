@@ -209,6 +209,12 @@ async fn reinitialise_recreates_the_instance_without_old_data_or_revisions() {
         .unwrap();
     assert_eq!(engine.get(b"a").unwrap(), None);
     assert_eq!(engine.revision("artifacts").unwrap(), None);
+    // Validated, so the record the wipe left is released (#227).
+    assert_eq!(engine.revision("health:quarantined").unwrap(), None);
+    assert_eq!(
+        engine.revision("health:quarantined:0000000000000000-0000000000000000"),
+        Ok(None)
+    );
 
     // A record that cannot be read back fails validation.
     engine.corrupt(b"b");
