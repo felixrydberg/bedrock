@@ -98,7 +98,12 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
     let factory = bedrock_lib::sim::namespaces();
     let peers = Arc::new(transport::Peers::new(&admin).with_tls(tls.clone()));
     let engine = bedrock_lib::storage::open_log(&config.node.data_dir, "raft")
-        .map_err(|e| ConfigError(format!("opening the Raft log: {e}")))?;
+        .map_err(|e| {
+            ConfigError(format!(
+                "opening the Raft log in {}: {e}; if it is damaged, follow \"A refused log\" in docs/spec/raft_writer.md",
+                config.node.data_dir.join("raft").display()
+            ))
+        })?;
     if config.raft.join
         && quorum::fresh(&*engine, GROUP)
             .map_err(|e| ConfigError(format!("reading the Raft log: {e}")))?

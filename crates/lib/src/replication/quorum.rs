@@ -15,7 +15,8 @@
 //! the batches that several groups write at once into one fsync. The API runs one group so far.
 //!
 //! A log written before #106 / B-65 has no group ID in its keys. That layout is not supported: [`fresh`] and `open`
-//! refuse it, and the node's write log and namespace databases are reset before it starts again.
+//! refuse it before anything changes. Only the write log is replaced, never the namespace databases: see "A refused
+//! log" in `docs/spec/raft_writer.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -475,7 +476,9 @@ fn holds(engine: &dyn StorageEngine, prefix: Vec<u8>) -> Result<bool, String> {
 fn identity(engine: &dyn StorageEngine, group: u64) -> Result<Option<Vec<u8>>, String> {
     if holds(engine, UNGROUPED.to_vec())? {
         return Err(
-            "a write log from before B-65 has no writer group ID and is unsupported; reset the node".into(),
+            "a write log from before B-65 has no writer group ID and is unsupported; keep the namespace databases and \
+             follow \"A refused log\" in docs/spec/raft_writer.md"
+                .into(),
         );
     }
     engine.get(&key(group, IDENTITY)).map_err(|e| e.to_string())

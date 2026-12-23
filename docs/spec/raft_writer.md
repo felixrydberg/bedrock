@@ -83,13 +83,24 @@ checksum and is refused too. Synced writes can still go unnoticed where RocksDB 
 disk that drops the end of the log, zeroes part of it, or garbles a record's length near the end. An entry missing
 between others is caught when its group's log opens.
 
-A refused voter of a larger group is replaced: wipe its log and rejoin it as a new member. A refused group of one is
-reset, which in quorum mode loses what its databases did not hold yet. A log written before B-65 has no group ID in its
-keys and is refused; reset that node's write log and the namespace databases.
+### A refused log
 
-In the code, a voter of a group creates an empty
-log only while `raft.bootstrap` is set, which is for the group's first start: set it back to false once every voter has
-created its log. With it off, a voter that kept its disk restarts as usual, and one with an empty replacement disk
+A node refuses to start on a damaged log, and on one written before B-65, which has no group ID in its keys. The log is
+the `raft` folder in the node's `data_dir`. Never delete the namespace databases: a new log starts from them.
+
+- **Group of one that never added a member:** stop the node, delete the folder and start it again. In durable mode (the
+  default) this loses no acknowledged write. In quorum mode it loses what the databases did not hold yet, and stopping
+  the node does not write that out. Before an upgrade, stop the writes and wait until
+  `bedrock_writer_persistence_lag_entries` stays at 0.
+- **Any other voter:** remove the member, delete the folder, set `raft.join` and add it again as a new member (B-67).
+  For an upgrade, do this one voter at a time. A removal must leave `raft.min_voters` voters, so a group at that minimum
+  adds a new member first.
+
+### A new log
+
+In the code, a voter of a group creates an empty log only while `raft.bootstrap` is set, which is for the group's first
+start: set it back to false once every voter has created its log. With it off, a voter that kept its disk restarts as
+usual, and one with an empty replacement disk
 refuses to start rather than vote again or lead without the committed entries it lost; it rejoins as a new member
 with `raft.join` (B-67). While `raft.bootstrap` stays on, nothing stops a replaced disk from starting a new log. A group of one creates
 its log over existing databases after the highest Raft position any of them represents, as if truncated there; in
