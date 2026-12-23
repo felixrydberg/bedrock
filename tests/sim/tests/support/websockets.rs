@@ -97,7 +97,7 @@ impl StorageEngine for ObservedEngine {
                         .flat_map(|entry| entry.changes)
                         .filter_map(|change| {
                             let value = change.value?;
-                            let connection = pb::SocketConnection::decode(value.as_slice()).ok()?;
+                            let connection = pb::SocketConnection::decode(value.as_ref()).ok()?;
                             (change.key
                                 == [b"bedrock/socket/".as_slice(), connection.id.as_bytes()]
                                     .concat())
@@ -460,7 +460,7 @@ impl Fixture {
                                 changes: vec![pb::Change {
                                     key: [b"bedrock/socket/".as_slice(), reference.id.as_bytes()]
                                         .concat(),
-                                    value: Some(reference.encode_to_vec()),
+                                    value: Some(reference.encode_to_vec().into()),
                                 }],
                                 ..Default::default()
                             },

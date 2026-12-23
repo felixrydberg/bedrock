@@ -15,8 +15,34 @@ use bedrock_lib::volume::{self as pb, volume_server::VolumeServer};
 use bedrock_volume::serve::Service;
 use bedrock_volume::store::Store;
 use prost::Message;
+use tokio::runtime::Runtime;
 
-async fn slot(i: usize, message_bytes: usize) -> Slot {
+/// The volume nodes' runtime, apart from the Compute host's as in production, where they are other processes: moving large
+/// entries through the nodes must not hold up the host's heartbeats (#208). Dropping it stops them and frees their stores.
+struct Volumes(Option<Runtime>);
+
+impl Volumes {
+    fn start() -> Self {
+        Volumes(Some(Runtime::new().unwrap()))
+    }
+
+    async fn slot(&self, i: usize, message_bytes: usize) -> Slot {
+        let runtime = self.0.as_ref().expect("taken on drop");
+        runtime
+            .spawn(serve(i, message_bytes))
+            .await
+            .expect("the volume node starts")
+    }
+}
+
+impl Drop for Volumes {
+    fn drop(&mut self) {
+        // A test is async, where dropping a runtime itself would panic.
+        self.0.take().expect("dropped once").shutdown_background();
+    }
+}
+
+async fn serve(i: usize, message_bytes: usize) -> Slot {
     let name = format!("volume-{i}");
     let cell = format!("cell-{i}");
     let store = Arc::new(Store::new(Arc::new(MemoryEngine::new("volume"))));
@@ -56,10 +82,11 @@ async fn slot(i: usize, message_bytes: usize) -> Slot {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_kv_bulk_and_its_retained_event_fit_one_quorum_entry() {
     use bedrock_lib::kv;
+    let volumes = Volumes::start();
     let slots = [
-        slot(0, kv::MAX_MESSAGE_BYTES).await,
-        slot(1, kv::MAX_MESSAGE_BYTES).await,
-        slot(2, kv::MAX_MESSAGE_BYTES).await,
+        volumes.slot(0, kv::MAX_MESSAGE_BYTES).await,
+        volumes.slot(1, kv::MAX_MESSAGE_BYTES).await,
+        volumes.slot(2, kv::MAX_MESSAGE_BYTES).await,
     ];
     let recovery_slots = slots.clone();
     let holder = pb::Holder {
@@ -89,12 +116,12 @@ async fn a_full_kv_bulk_and_its_retained_event_fit_one_quorum_entry() {
         });
         changes.push(pb::Change {
             key,
-            value: Some(value),
+            value: Some(value.into()),
         });
     }
     changes.push(pb::Change {
         key: b"e/1".to_vec(),
-        value: Some(original.encode_to_vec()),
+        value: Some(original.encode_to_vec().into()),
     });
     drop(original);
     let entry = pb::Entry {
@@ -232,10 +259,11 @@ async fn a_full_kv_bulk_and_its_retained_event_fit_one_quorum_entry() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn values_that_together_exceed_the_decode_limit_are_read_in_parts() {
+    let volumes = Volumes::start();
     let slots = [
-        slot(0, 4 << 20).await,
-        slot(1, 4 << 20).await,
-        slot(2, 4 << 20).await,
+        volumes.slot(0, 4 << 20).await,
+        volumes.slot(1, 4 << 20).await,
+        volumes.slot(2, 4 << 20).await,
     ];
     let holder = pb::Holder {
         cell: "cell-0".into(),
@@ -254,7 +282,7 @@ async fn values_that_together_exceed_the_decode_limit_are_read_in_parts() {
     for (n, key) in keys.iter().enumerate() {
         let change = pb::Change {
             key: key.clone(),
-            value: Some(value(n as u8)),
+            value: Some(value(n as u8).into()),
         };
         writer.commit(vec![change], None, 0).await.unwrap();
     }

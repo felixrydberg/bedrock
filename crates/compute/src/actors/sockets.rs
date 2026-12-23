@@ -495,7 +495,7 @@ impl<'a> Context<'a> {
         {
             changes.push(pb::Change {
                 key: key(&reference.id),
-                value: Some(reference.encode_to_vec()),
+                value: Some(reference.encode_to_vec().into()),
             });
         }
         if !changes.is_empty() {
