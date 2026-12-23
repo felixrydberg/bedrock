@@ -2454,3 +2454,148 @@ async fn forgetting_a_range_removes_only_its_subscriptions_revisions() {
         assert_eq!(engine.revision(name).unwrap(), Some(1), "{name}");
     }
 }
+
+/// A session whose task does nothing, following `scopes` that are not validated yet.
+fn idle_session(scopes: &[Scope]) -> Session {
+    let progress = Progress {
+        scopes: scopes
+            .iter()
+            .map(|scope| (scope.clone(), (0, None, false)))
+            .collect(),
+        ..Default::default()
+    };
+    Session {
+        progress: Arc::new(Mutex::new(progress)),
+        changes: Arc::new(Watched::new(0)),
+        rebuilds: Rebuilds::default(),
+        task: tokio::spawn(std::future::pending()),
+        member: None,
+        reports: Default::default(),
+    }
+}
+
+/// #227: a full rebuild of a copy at revision 9 stops right after it emptied the engine. Returns the emptied disk, and
+/// the health manager and rebuild of the process that stopped waiting.
+async fn abandoned_after_the_wipe(
+    range: Range,
+) -> (
+    Arc<crate::storage::sim::SimEngine>,
+    Arc<crate::health::storage::StorageHealth>,
+    crate::reconciliation::rebuild::Reinitialise,
+    Consumer,
+) {
+    use crate::health::storage::StorageHealth;
+    use crate::reconciliation::rebuild::{Reinitialise, Restore};
+    let disk = Arc::new(crate::storage::sim::SimEngine::new(
+        "auth",
+        Arc::new(|_| None),
+        None,
+        false,
+    ));
+    let health = StorageHealth::new(&crate::admin::Admin::new());
+    let engine = health.wrap_replication("auth", "engine", disk.clone());
+    let mut consumer = ranged(engine.clone(), range);
+    consumer
+        .bootstrap(in_range(
+            bootstrap(9, vec![(b"k", b"value")]),
+            range,
+            |b, s| b.span = s,
+        ))
+        .unwrap();
+    consumer
+        .range(&in_range(self::range(9, true), range, |r, s| r.span = s))
+        .unwrap();
+    assert!(consumer.validated());
+
+    // Damage outside the ranges, so the whole instance is rebuilt.
+    disk.put(b"meta", b"m").unwrap();
+    disk.damage(b"meta");
+    assert!(engine.get(b"meta").is_err());
+    assert!(health.rebuilding("auth", "engine"));
+    let session = idle_session(&[consumer.scope()]);
+    let restore = Reinitialise::new(engine, Some(session.rebuilder("auth")));
+    assert_eq!(restore.narrow().await.unwrap(), None);
+    tokio::select! {
+        biased;
+        _ = restore.restore(&[]) => panic!("nothing was validated again"),
+        () = tokio::task::yield_now() => {}
+    }
+    assert_eq!(disk.get(&stored_at(b"k")).unwrap(), None, "wiped");
+    (disk, health, restore, consumer)
+}
+
+/// #227: the wipe erased the record that the copy is incomplete. After a restart the emptied range counted as a new one,
+/// valid at revision 0, or after its first commit if the failed recovery had left a "pending" marker.
+#[tokio::test]
+async fn a_restart_after_an_abandoned_full_rebuild_serves_nothing_until_validated() {
+    use crate::health::storage::{State, StorageHealth};
+    use crate::reconciliation::rebuild::{Rebuild, Reinitialise, Restore};
+    let whole = (0, 0);
+    // The marker is missing if the process stopped before it was written, or if its write failed.
+    for marked in [true, false] {
+        let (disk, _, _, mut consumer) = abandoned_after_the_wipe(whole).await;
+        if marked {
+            let scope = consumer.scope();
+            Intake::default().fail(&scope, &mut consumer, Status::aborted("recovery failed"));
+        }
+        drop(consumer);
+
+        let health = StorageHealth::new(&crate::admin::Admin::new());
+        let engine = health.wrap_replication("auth", "engine", disk.clone());
+        let serving = health.wrap("auth", "engine", disk.clone());
+        assert_eq!(health.state("auth", "engine"), Some(State::Unhealthy));
+        assert!(serving.get(&stored_at(b"k")).is_err());
+
+        // The session could not read which ranges it held, so nothing is followed and the rebuild has nothing to wait for.
+        let session = idle_session(&[]);
+        let restore: Arc<dyn Restore> = Arc::new(Reinitialise::new(
+            engine.clone(),
+            Some(session.rebuilder("auth")),
+        ));
+        let source = ("auth".to_owned(), "engine");
+        let rebuild = Rebuild::new(health.clone(), BTreeMap::from([(source.clone(), restore)]));
+        crate::reconciliation::Reconcile::repair(&rebuild, &source, &())
+            .await
+            .unwrap();
+        assert_eq!(health.state("auth", "engine"), Some(State::Healthy));
+
+        // The relays then push the range, which the directory still lists this node as ready for.
+        let applied = || {
+            let snapshot = serving.snapshot().unwrap();
+            applied_at(&*snapshot, "auth", "users", &[], Some(whole)).unwrap()
+        };
+        let mut consumer = ranged(engine, whole);
+        assert_eq!((consumer.validated(), consumer.resume()), (false, 0));
+        assert_eq!(applied(), None);
+        consumer
+            .bootstrap(in_range(
+                bootstrap(9, vec![(b"k", b"value")]),
+                whole,
+                |b, s| b.span = s,
+            ))
+            .unwrap();
+        assert_eq!(applied(), None, "installed but not confirmed");
+        consumer
+            .range(&in_range(range(9, true), whole, |r, s| r.span = s))
+            .unwrap();
+        assert_eq!(applied(), Some(9));
+        assert_eq!(
+            serving.get(&stored_at(b"k")).unwrap(),
+            Some(b"value".to_vec())
+        );
+    }
+}
+
+/// #227 (seed 1 of #101's load): new damage in the emptied engine let the retry narrow the quarantine to that damage and
+/// release every other range, all still empty.
+#[tokio::test]
+async fn a_retry_after_an_abandoned_full_rebuild_does_not_narrow_it() {
+    use crate::reconciliation::rebuild::Restore;
+    let (disk, health, restore, _) = abandoned_after_the_wipe((1 << 63, 0)).await;
+    let key = l2_key(5, "users", b"new");
+    disk.put(&key, b"v").unwrap();
+    disk.damage(&key);
+    assert!(health.rebuild_failed("auth", "engine"));
+    assert!(health.rebuilding("auth", "engine"));
+    assert_eq!(restore.narrow().await.unwrap(), None);
+}
