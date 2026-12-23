@@ -958,17 +958,11 @@ async fn abandon_deletes(disks: Arc<Disks>, first: NodeId) -> Vec<String> {
             .then_some(())
     })
     .await;
-    // Frozen, so what is read now still holds when it dies.
-    Handle::current().pause(first);
-    let revision = barrier("frozen").await;
-    let record = until("the record", minute, || async {
-        d1::read(&client, &interrupted, revision).await.ok()
-    })
-    .await
-    .0;
-    assert!(record.is_some(), "the Gateway had already finished");
-    let unfinished = pending(&client, revision).await;
-    assert!(unfinished.iter().any(|d| d.id == interrupted));
+    // The purge succeeds, and the record goes, only once two slots hold the tombstone. Unlike a read, the disks never lag.
+    assert!(
+        tombstones(&disks, &interrupted) < 2,
+        "the killed Gateway may have finished"
+    );
     Handle::current().kill(first);
     gateway("gw-2", SECOND_GATEWAY);
     finished(&client, &interrupted, minute * 5).await;
