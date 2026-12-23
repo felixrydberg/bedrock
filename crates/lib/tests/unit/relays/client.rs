@@ -567,7 +567,9 @@ fn splitting_unconfirmed_coverage_requires_the_kept_range_to_recover() {
     assert_eq!(data.get(&stored_at(b"k")).unwrap(), Some(b"value".to_vec()));
     // Found by the simulation (#25 / B-23): the data stays, so a restart has to know the part is held or a revoke misses it.
     assert_eq!(held(data.as_ref(), "auth").unwrap(), BTreeSet::from([kept]));
-    let resumed = Consumer::resumed(&replacement.target, kept).unwrap();
+    let mut resumed = Consumer::resumed(&replacement.target, kept).unwrap();
+    // The split opened the dataset's own namespace in the part too.
+    resumed.retain(|consumer| consumer.target.selection.namespace == "users");
     assert!(!resumed[0].validated());
     assert_eq!(resumed[0].resume(), 0);
 }
@@ -1876,6 +1878,7 @@ fn splitting_an_untrusted_copy_never_serves_a_kept_part_without_data() {
 
     // A restart finds only the mark that the part is held.
     let mut resumed = Consumer::resumed(&part.target, kept).unwrap();
+    resumed.retain(|consumer| consumer.target.selection.namespace == "users");
     assert_eq!((resumed[0].validated(), resumed[0].resume()), (false, 0));
     assert_eq!(applied(), None);
 
