@@ -197,7 +197,15 @@ impl Writer {
                         call(&peers, &slot, |mut c| async move { c.claim(request).await }).await
                     }
                 });
-            let answers = gather(claims, |a| quorum(a) >= 2).await;
+            // Two of the slots that promised must also answer heartbeats, or the writer would stop as it opens.
+            let leased = |answers: &[(usize, Result<pb::Answer, Status>)]| {
+                let promised = answers
+                    .iter()
+                    .filter(|(_, a)| a.as_ref().is_ok_and(|a| refused(a) == Some(Refusal::None)));
+                let promised: Vec<_> = promised.map(|(i, _)| (slots[*i].clone(), sent)).collect();
+                host.live(&promised) >= 2
+            };
+            let answers = gather(claims, |a| quorum(a) >= 2 && leased(a)).await;
             buried(kind, &answers)?;
             if quorum(&answers) >= 2 {
                 let granted = answers.iter().filter(|(_, a)| counts(a)).map(|(i, a)| {

@@ -264,6 +264,12 @@ async fn prove(shared: &Shared, i: usize) -> bool {
     });
     let answer = match claim.await {
         Ok(answer) => answer,
+        // A node that just restarted answers heartbeats before it knows its ranges. The slot holds no lease until it
+        // shows its promise, so it is asked again rather than dropped for good.
+        Err(status) if status.code() == Code::FailedPrecondition => {
+            sleep(HEARTBEAT).await;
+            return true;
+        }
         Err(status) => return failed(shared, i, status).await,
     };
     let slot = slot_of(&answer);

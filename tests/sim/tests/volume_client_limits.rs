@@ -57,6 +57,9 @@ impl Drop for Volumes {
     }
 }
 
+/// As a [`Slow`] method: the node answers at once, but knows its ranges only after the delay, as after a restart.
+const RANGES: &str = "ranges";
+
 /// A volume node that handles each call of `method` only after `delay`, and everything else at once.
 #[derive(Clone)]
 struct Slow<S> {
@@ -98,13 +101,22 @@ async fn serve(i: usize, message_bytes: usize, method: &'static str, delay: Dura
     let cell = format!("cell-{i}");
     let store = Arc::new(Store::new(Arc::new(MemoryEngine::new("volume"))));
     let service = Service::new(&Admin::new(), store, &name, &cell, "dc1").unwrap();
-    *service.directory.write().unwrap() = BTreeMap::from([(
-        0,
-        vec![Owner {
-            node: name.clone(),
-            state: State::Ready,
-        }],
-    )]);
+    let owner = Owner {
+        node: name.clone(),
+        state: State::Ready,
+    };
+    let (directory, ranges) = (
+        service.directory.clone(),
+        BTreeMap::from([(0, vec![owner])]),
+    );
+    if method == RANGES {
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            *directory.write().unwrap() = ranges;
+        });
+    } else {
+        *directory.write().unwrap() = ranges;
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     tokio::spawn(
@@ -428,6 +440,38 @@ async fn a_slot_late_to_take_the_claim_catches_up_and_counts() {
     catches_up_and_counts(slots, second).await;
 }
 
+/// #217: a slot whose node restarted and does not know its ranges yet when the claim arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slot_not_ready_for_the_claim_catches_up_and_counts() {
+    let (volumes, second) = (Volumes::start(), Volumes::start());
+    let slots = [
+        volumes.slot(0, 4 << 20).await,
+        second.slot(1, 4 << 20).await,
+        volumes
+            .slow_slot(2, 4 << 20, RANGES, Duration::from_secs(1))
+            .await,
+    ];
+    catches_up_and_counts(slots, second).await;
+}
+
+/// #217: the first two slots to take the claim are not the two that answered a heartbeat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_writer_opens_on_two_slots_that_both_promised_and_answer_heartbeats() {
+    let volumes = Volumes::start();
+    let slots = [
+        volumes
+            .slow_slot(0, 4 << 20, "/Heartbeat", Duration::from_secs(3))
+            .await,
+        volumes
+            .slow_slot(1, 4 << 20, "/Claim", Duration::from_secs(1))
+            .await,
+        volumes.slot(2, 4 << 20).await,
+    ];
+    let host = Host::start(Arc::new(Peers::new(&Admin::new())), holder("compute-split"));
+    let writer = Writer::open(host, late_actor(), slots, 0).await.unwrap();
+    assert!(writer.serving());
+}
+
 /// #217: a slot where the previous holder's lease ends later than at the other two. A slot treats every holder as live
 /// for its first 5 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -485,13 +529,15 @@ async fn catches_up_and_counts(slots: [Slot; 3], second: Volumes) {
         min_seq: writer.committed(),
     };
     let mut late = client(&late).await;
-    let reply = late.read(request.clone()).await.unwrap().into_inner();
-    assert_ne!(reply.answer.unwrap().refused, pb::Refusal::None as i32);
+    let mut held = async || {
+        let reply = late.read(request.clone()).await.ok()?.into_inner();
+        (reply.answer?.refused == pb::Refusal::None as i32).then_some(reply.values)
+    };
+    assert_eq!(held().await, None);
     let caught_up = async {
         loop {
-            let reply = late.read(request.clone()).await.unwrap().into_inner();
-            if reply.answer.unwrap().refused == pb::Refusal::None as i32 {
-                break reply.values;
+            if let Some(values) = held().await {
+                break values;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
