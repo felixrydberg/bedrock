@@ -128,7 +128,7 @@ async fn writes_wait_in_order_and_not_past_their_time() {
     };
     let write = Operation::Write(Write::default());
     let take = || admission.place("n", Some(&write)).unwrap().unwrap();
-    let later = Instant::now() + Duration::from_secs(60);
+    let later = bedrock_lib::monotonic_now() + Duration::from_secs(60);
     let (mut a, mut b, mut c) = (take(), take(), take());
     assert!(a.turn(later).await);
     {
@@ -141,7 +141,11 @@ async fn writes_wait_in_order_and_not_past_their_time() {
         assert!(second.await);
     }
     let mut late = take();
-    assert!(!late.turn(Instant::now() + Duration::from_millis(1)).await);
+    assert!(
+        !late
+            .turn(bedrock_lib::monotonic_now() + Duration::from_millis(1))
+            .await
+    );
     drop(late);
     drop(b);
     assert!(c.turn(later).await);

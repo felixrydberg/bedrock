@@ -89,7 +89,7 @@ struct Place<'a> {
 impl Place<'_> {
     /// Waits until `by` for this call's turn; false when it did not come.
     async fn turn(&mut self, by: Instant) -> bool {
-        let left = by.saturating_duration_since(Instant::now());
+        let left = by.saturating_duration_since(bedrock_lib::monotonic_now());
         let permit = timeout(left, self.turn.clone().acquire_owned()).await;
         self.permit = permit.ok().and_then(Result::ok);
         self.permit.is_some()
@@ -349,14 +349,18 @@ impl pb::actors_server::Actors for Actors {
         // Taken before the wake and event locks, and held until the event is over.
         let write = matches!(operation, Some(Operation::Write(_)));
         // When a write must have started.
-        let start_by = write
-            .then(|| Instant::now() + Duration::from_millis(self.admission.limits.write_wait_ms));
+        let start_by = write.then(|| {
+            bedrock_lib::monotonic_now()
+                + Duration::from_millis(self.admission.limits.write_wait_ms)
+        });
         let mut place = match self.admission.place(&actor.namespace, operation) {
             Ok(place) => place,
             Err(busy) => return Ok(Response::new(self.busy(busy))),
         };
         if let Some(place) = &mut place
-            && !place.turn(start_by.unwrap_or_else(Instant::now)).await
+            && !place
+                .turn(start_by.unwrap_or_else(bedrock_lib::monotonic_now))
+                .await
         {
             return Ok(Response::new(self.busy(self.admission.refuse(write))));
         }

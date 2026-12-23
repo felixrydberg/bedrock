@@ -609,7 +609,7 @@ impl Awake {
                 // A caller that gives up here never held the gate; a free gate is taken even past `start_by`.
                 let mut instance = match start_by {
                     Some(by) => timeout(
-                        by.saturating_duration_since(Instant::now()),
+                        by.saturating_duration_since(bedrock_lib::monotonic_now()),
                         self.instance.lock(),
                     )
                     .await

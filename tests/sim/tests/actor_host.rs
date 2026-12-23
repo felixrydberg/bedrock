@@ -431,7 +431,7 @@ async fn cancelled(fingerprint: &Fingerprint, next: &mut usize, sandbox: &Arc<At
             let awake = host.acquire(&target).await.unwrap();
             // #223: an event still waiting for the actor at its start time is refused and leaves the actor alone. One
             // that finds the actor free runs, however late.
-            let by = tokio::time::Instant::now();
+            let by = bedrock_lib::monotonic_now();
             {
                 let mut running = std::pin::pin!(awake.invoke_by(b"peek".to_vec(), by));
                 let slow = awake.invoke(b"incr".to_vec());
