@@ -429,28 +429,6 @@ async fn cancelled(fingerprint: &Fingerprint, next: &mut usize, sandbox: &Arc<At
             let host = host("cancel", s);
             let first = number(&call(&host, &target, b"incr").await);
             let awake = host.acquire(&target).await.unwrap();
-            // #223: an event that has not started at its start time is refused and leaves the actor alone, whether the
-            // actor was still busy or is free by then, as after a slow wake.
-            let by = bedrock_lib::monotonic_now() + Duration::from_millis(1);
-            {
-                let mut running = std::pin::pin!(awake.invoke_by(b"peek".to_vec(), by));
-                let slow = awake.invoke(b"incr".to_vec());
-                let mut slow = std::pin::pin!(slow);
-                assert!(running.as_mut().await.is_ok(), "a free actor refused");
-                assert!(futures_util::poll!(&mut slow).is_pending());
-                let asked = bedrock_lib::monotonic_now();
-                let late = awake.invoke_by(b"peek".to_vec(), by).await;
-                assert!(
-                    asked.elapsed() < Duration::from_secs(1),
-                    "waited past its start time"
-                );
-                assert!(matches!(late, Err(Error::Busy)), "{late:?}");
-                slow.await.unwrap();
-                sleep(Duration::from_millis(2)).await;
-                let late = awake.invoke_by(b"peek".to_vec(), by).await;
-                assert!(matches!(late, Err(Error::Busy)), "{late:?}");
-            }
-            assert!(awake.serving());
             let cut =
                 tokio::time::timeout(Duration::from_micros(1), awake.invoke(b"incr".to_vec()))
                     .await;
@@ -459,7 +437,7 @@ async fn cancelled(fingerprint: &Fingerprint, next: &mut usize, sandbox: &Arc<At
             let after = number(&call(&host, &target, b"incr").await);
             let again = number(&call(&host, &target, b"incr").await);
             assert!(
-                (3..=4).contains(&after) && again == after + 1,
+                (2..=3).contains(&after) && again == after + 1,
                 "counted {first}, {after}, {again}"
             );
             sleep(Duration::from_secs(12)).await;

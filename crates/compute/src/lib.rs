@@ -254,7 +254,6 @@ async fn serve(
     if config.relays.is_empty() {
         return Err(ConfigError("relays must not be empty".into()));
     }
-    config.kv_limits.validate()?;
     let node = &config.node;
     let (cell, dc) = (&node.location.cell, &node.location.dc);
     tracing::info!(node_id = %node.node_id, relays = ?config.relays, "starting bedrock-compute");

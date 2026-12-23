@@ -683,15 +683,13 @@ async fn limits_hold(client: &kv::DirectoryView, root: &str) {
     };
     tokio::join!(flood, probe);
 
-    // A small burst of writes at once waits its turn: every one commits.
-    for n in [3, 10] {
-        let puts = (0..n).map(|_| bound(client, bound_put("burst", None, None), "v"));
-        for put in join_all(puts).await {
-            put.unwrap();
-        }
+    // Ten writes at once are all admitted.
+    let puts = (0..10).map(|_| bound(client, bound_put("burst", None, None), "v"));
+    for put in join_all(puts).await {
+        put.unwrap();
     }
 
-    // A flood over either path is refused past the limit and the queue, and the rest hear why.
+    // A flood over either path is refused past the limit, and the rest hear why.
     let refusal = |body: &[u8], message: &str| String::from_utf8_lossy(body).contains(message);
     let paths: Vec<String> = (0..24)
         .map(|i| format!("{root}/values/burst-{i}"))

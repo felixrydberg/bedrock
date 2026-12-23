@@ -25,7 +25,7 @@ use bedrock_lib::volume as pb;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep};
 
 use super::sockets::{Context, Settings};
 use super::storage::Storage;
@@ -573,31 +573,22 @@ impl Awake {
     /// is cancelled, or whose handler panics, may leave the instance's memory ahead of or behind its commits, so the
     /// actor stops and the next `Acquire` wakes it again from its slots.
     pub async fn invoke(&self, request: Vec<u8>) -> Result<Vec<u8>, Error> {
-        self.event(Event::Request(request), None).await
-    }
-
-    /// [`Self::invoke`], refused with [`Error::Busy`] if it has not started at `start_by` (#223).
-    pub async fn invoke_by(&self, request: Vec<u8>, start_by: Instant) -> Result<Vec<u8>, Error> {
-        self.event(Event::Request(request), Some(start_by)).await
+        self.event(Event::Request(request)).await
     }
 
     /// A Wake hint: stale, duplicate and future alarms do nothing. Validation shares the request input gate.
     pub async fn alarm(&self, at_ms: u64) -> Result<(), Error> {
-        self.event(Event::Alarm(at_ms), None).await.map(|_| ())
+        self.event(Event::Alarm(at_ms)).await.map(|_| ())
     }
 
     pub fn socket(
         &self,
         event: pb::SocketEvent,
     ) -> futures_util::future::BoxFuture<'_, Result<Vec<u8>, Error>> {
-        self.event(Event::Socket(Box::new(event)), None)
+        self.event(Event::Socket(Box::new(event)))
     }
 
-    fn event(
-        &self,
-        event: Event,
-        start_by: Option<Instant>,
-    ) -> futures_util::future::BoxFuture<'_, Result<Vec<u8>, Error>> {
+    fn event(&self, event: Event) -> futures_util::future::BoxFuture<'_, Result<Vec<u8>, Error>> {
         // Bound the future type exposed to simulated callers with nested task/time adapters.
         Box::pin(async move {
             self.busy.fetch_add(1, Ordering::Relaxed);
@@ -606,20 +597,7 @@ impl Awake {
                 armed: false,
             };
             let result = {
-                // A caller that gives up here never held the gate.
-                let mut instance = match start_by {
-                    Some(by) => timeout(
-                        by.saturating_duration_since(bedrock_lib::monotonic_now()),
-                        self.instance.lock(),
-                    )
-                    .await
-                    .map_err(|_| Error::Busy)?,
-                    None => self.instance.lock().await,
-                };
-                // `timeout` takes a free gate at any time, but a slow wake may have used up the wait.
-                if start_by.is_some_and(|by| bedrock_lib::monotonic_now() > by) {
-                    return Err(Error::Busy);
-                }
+                let mut instance = self.instance.lock().await;
                 // Register before checking serving, so stop cannot miss an alarm entering its handler.
                 let stopped = self.stopped.notified();
                 tokio::pin!(stopped);
