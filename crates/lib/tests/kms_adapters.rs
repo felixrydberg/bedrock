@@ -138,6 +138,34 @@ fn region_key_providers_routes_and_enforces_pinning() {
 }
 
 #[test]
+fn region_key_providers_rejects_malformed_regional_kek_refs() {
+    let eu_default: Arc<dyn KeyProvider> = Arc::new(SimKeyProvider::new("eu-default"));
+    let router = RegionKeyProviders::new().with_region("eu-central-1", eu_default);
+
+    for bad in [
+        "openbao:///transit/k",
+        "openbao://eu-central-1",
+        "openbao://eu central/transit/k",
+        "openbao://eu?x/transit/k",
+        "sim://",
+        "sim://eu-central-1",
+        "arn:aws:kms::123456789012:key/abc",
+        "arn:aws:kms:eu-central-1",
+        "arn:aws-us-gov:kms:us-gov-west-1:123456789012:key/abc",
+        "arn:aws-cn:kms:cn-north-1:123456789012:key/abc",
+    ] {
+        let kek = KekRef::new(bad).unwrap();
+        assert!(
+            matches!(
+                router.resolve("eu-central-1", &kek),
+                Err(CryptoError::InvalidInput(_))
+            ),
+            "expected InvalidInput for malformed regional kek_ref={bad}"
+        );
+    }
+}
+
+#[test]
 fn parse_openbao_kek_ref_validates_format_and_region() {
     let ok = KekRef::new("openbao://eu-central-1/transit/bedrock-kek").unwrap();
     let parsed = parse_openbao_kek_ref(&ok, "eu-central-1").unwrap();
@@ -237,13 +265,22 @@ fn openbao_json_helpers_and_status_mapping() {
         decode_ciphertext_response(br#"{"data":{"ciphertext":"vault:v1:abc123"}}"#).unwrap();
     assert_eq!(wrapped.as_bytes(), b"vault:v1:abc123");
     assert_eq!(
-        encode_decrypt_body(&wrapped),
+        encode_decrypt_body(&wrapped).unwrap(),
         r#"{"ciphertext":"vault:v1:abc123"}"#
     );
     assert_eq!(
-        encode_rewrap_body(&wrapped),
+        encode_rewrap_body(&wrapped).unwrap(),
         r#"{"ciphertext":"vault:v1:abc123"}"#
     );
+    let bad_utf8 = WrappedDek::new(vec![0xff, 0xfe, 0x00]).unwrap();
+    assert!(matches!(
+        encode_decrypt_body(&bad_utf8),
+        Err(CryptoError::Corruption(_))
+    ));
+    assert!(matches!(
+        encode_rewrap_body(&bad_utf8),
+        Err(CryptoError::Corruption(_))
+    ));
 
     for bad in [
         br#"{"data":{"ciphertext":""}}"#.as_slice(),
@@ -297,6 +334,10 @@ fn openbao_json_helpers_and_status_mapping() {
         CryptoError::NotFound(_)
     ));
     assert!(matches!(
+        map_openbao_status(400, r#"{"errors":["encryption key not found"]}"#),
+        CryptoError::NotFound(_)
+    ));
+    assert!(matches!(
         map_openbao_status(
             400,
             r#"{"errors":["invalid ciphertext: version not found"]}"#
@@ -309,6 +350,14 @@ fn openbao_json_helpers_and_status_mapping() {
     ));
     assert!(matches!(
         map_openbao_status(429, "rate limited"),
+        CryptoError::Unavailable(_)
+    ));
+    assert!(matches!(
+        map_openbao_status(472, "dr secondary"),
+        CryptoError::Unavailable(_)
+    ));
+    assert!(matches!(
+        map_openbao_status(473, "performance standby"),
         CryptoError::Unavailable(_)
     ));
     assert!(matches!(
@@ -403,6 +452,13 @@ fn aws_kms_json_helpers_and_error_mapping() {
         ),
         CryptoError::NotFound(_)
     ));
+    assert!(matches!(
+        map_aws_kms_error(
+            400,
+            br#"{"__type":"NotFoundException","Message":"capitalized detail"}"#
+        ),
+        CryptoError::NotFound(ref msg) if msg.contains("capitalized detail")
+    ));
     for code in ["InvalidCiphertextException", "IncorrectKeyException"] {
         let body = format!(r#"{{"__type":"{code}","message":"bad"}}"#);
         assert!(matches!(
@@ -414,6 +470,10 @@ fn aws_kms_json_helpers_and_error_mapping() {
         "ThrottlingException",
         "DependencyTimeoutException",
         "KMSInternalException",
+        "KeyUnavailableException",
+        "TooManyRequestsException",
+        "RequestLimitExceeded",
+        "ExpiredTokenException",
     ] {
         let body = format!(r#"{{"__type":"{code}","message":"retry"}}"#);
         assert!(matches!(
@@ -526,7 +586,7 @@ fn configs_redact_secrets_in_debug() {
         token_file: None,
         tls_ca_pem: Some(b"ca-cert-bytes".to_vec()),
         tls_client_cert_pem: Some(b"client-cert-bytes".to_vec()),
-        tls_client_key_pem: Some(b"PRIVATE-KEY-SECRET".to_vec()),
+        tls_client_key_pem: Some(Zeroizing::new(b"PRIVATE-KEY-SECRET".to_vec())),
         timeout: Duration::from_secs(5),
     };
     let bao_dbg = format!("{bao_cfg:?}");
@@ -551,22 +611,37 @@ fn configs_redact_secrets_in_debug() {
 
 #[cfg(not(madsim))]
 mod http_tests {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use axum::Router;
     use axum::body::Bytes;
     use axum::extract::{Path, State};
-    use axum::http::{HeaderMap, StatusCode};
+    use axum::http::{HeaderMap, StatusCode, Uri, header};
     use axum::response::{IntoResponse, Response};
     use axum::routing::post;
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
-    use bedrock_lib::crypto::aws_kms::{AwsKmsConfig, AwsKmsProvider};
+    use bedrock_lib::crypto::aws_kms::{AwsKmsConfig, AwsKmsProvider, sign_kms_request};
     use bedrock_lib::crypto::openbao::{OpenBaoTransit, OpenBaoTransitConfig};
     use bedrock_lib::crypto::{CryptoError, Dek, KekRef, KeyProvider, WrappedDek};
+    use hmac::{Hmac, Mac};
+    use rcgen::{
+        BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+        KeyUsagePurpose, SanType,
+    };
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::server::WebPkiClientVerifier;
+    use rustls::{RootCertStore, ServerConfig};
+    use sha2::{Digest, Sha256};
     use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
     use zeroize::Zeroizing;
+
+    use super::hex_lower;
 
     #[derive(Clone)]
     struct MockState {
@@ -598,6 +673,146 @@ mod http_tests {
         (format!("http://{addr}"), handle)
     }
 
+    fn make_ca() -> (Issuer<'static, KeyPair>, String) {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let pem = params.self_signed(&key).unwrap().pem();
+        (Issuer::new(params, key), pem)
+    }
+
+    fn issue_cert(
+        issuer: &Issuer<'static, KeyPair>,
+        eku: ExtendedKeyUsagePurpose,
+    ) -> (String, String) {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.subject_alt_names = vec![SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST))];
+        params.extended_key_usages = vec![eku];
+        let cert = params.signed_by(&key, issuer).unwrap();
+        (cert.pem(), key.serialize_pem())
+    }
+
+    fn make_mtls_acceptor(
+        ca_pem: &str,
+        server_cert_pem: &str,
+        server_key_pem: &str,
+    ) -> TlsAcceptor {
+        let chain = CertificateDer::pem_slice_iter(server_cert_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(server_key_pem.as_bytes()).unwrap();
+        let mut roots = RootCertStore::empty();
+        for root in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+            roots.add(root.unwrap()).unwrap();
+        }
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                .build()
+                .unwrap();
+        let server_cfg = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(chain, key)
+            .unwrap();
+        TlsAcceptor::from(Arc::new(server_cfg))
+    }
+
+    async fn spawn_mtls_mock(
+        app: Router,
+        acceptor: TlsAcceptor,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let app = app.clone();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(tls_stream) = acceptor.accept(stream).await {
+                        let svc = hyper_util::service::TowerToHyperService::new(app);
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(tls_stream), svc)
+                            .await;
+                    }
+                });
+            }
+        });
+        (format!("https://{addr}"), handle)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expected_sigv4_auth(
+        access_key_id: &str,
+        secret_access_key: &str,
+        region: &str,
+        host: &str,
+        canonical_uri: &str,
+        target: &str,
+        amz_date: &str,
+        session_token: Option<&str>,
+        body: &[u8],
+    ) -> String {
+        let date_stamp = &amz_date[..8];
+        let payload_hash = hex_lower(&Sha256::digest(body));
+        let (canonical_headers, signed_headers) = match session_token {
+            Some(tok) => (
+                format!(
+                    "content-type:application/x-amz-json-1.1\n\
+                     host:{host}\n\
+                     x-amz-content-sha256:{payload_hash}\n\
+                     x-amz-date:{amz_date}\n\
+                     x-amz-security-token:{tok}\n\
+                     x-amz-target:{target}\n"
+                ),
+                "content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-amz-target",
+            ),
+            None => (
+                format!(
+                    "content-type:application/x-amz-json-1.1\n\
+                     host:{host}\n\
+                     x-amz-content-sha256:{payload_hash}\n\
+                     x-amz-date:{amz_date}\n\
+                     x-amz-target:{target}\n"
+                ),
+                "content-type;host;x-amz-content-sha256;x-amz-date;x-amz-target",
+            ),
+        };
+        let canonical_request = format!(
+            "POST\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+        );
+        let scope = format!("{date_stamp}/{region}/kms/aws4_request");
+        let sts = format!(
+            "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+            hex_lower(&Sha256::digest(canonical_request.as_bytes()))
+        );
+        let hmac = |k: &[u8], m: &[u8]| {
+            let mut mac = Hmac::<Sha256>::new_from_slice(k).unwrap();
+            mac.update(m);
+            mac.finalize().into_bytes().to_vec()
+        };
+        let k_date = hmac(
+            format!("AWS4{secret_access_key}").as_bytes(),
+            date_stamp.as_bytes(),
+        );
+        let k_region = hmac(&k_date, region.as_bytes());
+        let k_service = hmac(&k_region, b"kms");
+        let k_signing = hmac(&k_service, b"aws4_request");
+        let sig = hex_lower(&hmac(&k_signing, sts.as_bytes()));
+        format!(
+            "AWS4-HMAC-SHA256 Credential={access_key_id}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+        )
+    }
+
     async fn bao_handler(
         State(state): State<MockState>,
         Path((mount, op, key)): Path<(String, String, String)>,
@@ -613,6 +828,13 @@ mod http_tests {
         match *state.mode.lock().unwrap() {
             "403" => (StatusCode::FORBIDDEN, r#"{"errors":["permission denied"]}"#).into_response(),
             "404" => (StatusCode::NOT_FOUND, r#"{"errors":["missing"]}"#).into_response(),
+            "400_missing_key" => (
+                StatusCode::BAD_REQUEST,
+                r#"{"errors":["encryption key not found"]}"#,
+            )
+                .into_response(),
+            "472" => (StatusCode::from_u16(472).unwrap(), "dr secondary").into_response(),
+            "473" => (StatusCode::from_u16(473).unwrap(), "perf standby").into_response(),
             "503" => (StatusCode::SERVICE_UNAVAILABLE, "sealed").into_response(),
             "bad_b64" => (StatusCode::OK, r#"{"data":{"plaintext":"@@@"}}"#).into_response(),
             _ => {
@@ -681,11 +903,26 @@ mod http_tests {
 
         let kek = KekRef::new("openbao://eu-central-1/transit/bedrock-kek").unwrap();
         let wrong_kek = KekRef::new("openbao://us-east-1/transit/bedrock-kek").unwrap();
+        let wrong_mount_kek = KekRef::new("openbao://eu-central-1/other/bedrock-kek").unwrap();
         let dek = Dek::from_bytes([0x5a; 32]);
 
         assert!(matches!(
             provider.wrap(&wrong_kek, &dek).await,
             Err(CryptoError::RegionDenied { .. })
+        ));
+        assert!(matches!(
+            provider.wrap(&wrong_mount_kek, &dek).await,
+            Err(CryptoError::InvalidInput(_))
+        ));
+
+        let bad_utf8 = WrappedDek::new(vec![0xff, 0xfe, 0x00]).unwrap();
+        assert!(matches!(
+            provider.unwrap(&kek, &bad_utf8).await,
+            Err(CryptoError::Corruption(_))
+        ));
+        assert!(matches!(
+            provider.rewrap(&kek, &bad_utf8).await,
+            Err(CryptoError::Corruption(_))
         ));
 
         let wrapped = provider.wrap(&kek, &dek).await.unwrap();
@@ -725,6 +962,24 @@ mod http_tests {
             Err(CryptoError::NotFound(_))
         ));
 
+        *state.mode.lock().unwrap() = "400_missing_key";
+        assert!(matches!(
+            provider.unwrap(&kek, &wrapped).await,
+            Err(CryptoError::NotFound(_))
+        ));
+
+        *state.mode.lock().unwrap() = "472";
+        assert!(matches!(
+            provider.unwrap(&kek, &wrapped).await,
+            Err(CryptoError::Unavailable(_))
+        ));
+
+        *state.mode.lock().unwrap() = "473";
+        assert!(matches!(
+            provider.unwrap(&kek, &wrapped).await,
+            Err(CryptoError::Unavailable(_))
+        ));
+
         *state.mode.lock().unwrap() = "503";
         assert!(matches!(
             provider.unwrap(&kek, &wrapped).await,
@@ -742,6 +997,7 @@ mod http_tests {
 
     async fn kms_handler(
         State(state): State<MockState>,
+        uri: Uri,
         headers: HeaderMap,
         body: Bytes,
     ) -> Response {
@@ -749,20 +1005,49 @@ mod http_tests {
             headers.get("content-type").and_then(|v| v.to_str().ok()),
             Some("application/x-amz-json-1.1")
         );
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert_eq!(host, host.to_ascii_lowercase());
+        let amz_date = headers
+            .get("x-amz-date")
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        let payload_hash = headers
+            .get("x-amz-content-sha256")
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert_eq!(payload_hash, hex_lower(&Sha256::digest(&body)));
+
         let target = headers
             .get("x-amz-target")
             .and_then(|v| v.to_str().ok())
             .unwrap()
             .to_owned();
-        *state.last_target.lock().unwrap() = Some(target.clone());
-        *state.last_auth.lock().unwrap() = headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        *state.last_sec_token.lock().unwrap() = headers
+        let sec_token = headers
             .get("x-amz-security-token")
+            .and_then(|v| v.to_str().ok());
+        let auth = headers
+            .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+            .unwrap();
+        let expected_auth = expected_sigv4_auth(
+            "AKIATEST",
+            "SECRETTEST",
+            "eu-central-1",
+            host,
+            uri.path(),
+            &target,
+            amz_date,
+            sec_token,
+            &body,
+        );
+        assert_eq!(auth, expected_auth, "SigV4 signature mismatch on wire");
+
+        *state.last_target.lock().unwrap() = Some(target.clone());
+        *state.last_auth.lock().unwrap() = Some(auth.to_owned());
+        *state.last_sec_token.lock().unwrap() = sec_token.map(str::to_owned);
 
         match *state.mode.lock().unwrap() {
             "disabled" => (
@@ -899,5 +1184,420 @@ mod http_tests {
         ));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn aws_kms_sigv4_endpoint_normalization_and_custom_path() {
+        // Explicit default port (:443 / :80) is stripped and host is lowercased for SigV4.
+        let cfg_443 = AwsKmsConfig {
+            region: "eu-central-1".into(),
+            endpoint_override: Some("https://KMS.EU-CENTRAL-1.AMAZONAWS.COM:443/v1".into()),
+            access_key_id: Zeroizing::new("AKIATEST".into()),
+            secret_access_key: Zeroizing::new("SECRETTEST".into()),
+            session_token: None,
+            timeout: Duration::from_secs(5),
+        };
+        let provider_443 = AwsKmsProvider::new(cfg_443.clone()).unwrap();
+        assert_eq!(provider_443.host(), "kms.eu-central-1.amazonaws.com");
+        assert_eq!(provider_443.canonical_uri(), "/v1");
+
+        let body = br#"{"KeyId":"arn:aws:kms:eu-central-1:123456789012:key/k1"}"#;
+        let signed = sign_kms_request(
+            &cfg_443,
+            provider_443.host(),
+            provider_443.canonical_uri(),
+            "TrentService.Encrypt",
+            body,
+            "20261223T114500Z",
+        )
+        .unwrap();
+        assert_eq!(
+            signed.get("authorization").map(String::as_str),
+            Some(
+                expected_sigv4_auth(
+                    "AKIATEST",
+                    "SECRETTEST",
+                    "eu-central-1",
+                    "kms.eu-central-1.amazonaws.com",
+                    "/v1",
+                    "TrentService.Encrypt",
+                    "20261223T114500Z",
+                    None,
+                    body,
+                )
+                .as_str()
+            )
+        );
+
+        let provider_80 = AwsKmsProvider::new(AwsKmsConfig {
+            endpoint_override: Some("http://KMS.LOCAL:80".into()),
+            ..cfg_443.clone()
+        })
+        .unwrap();
+        assert_eq!(provider_80.host(), "kms.local");
+        assert_eq!(provider_80.canonical_uri(), "/");
+
+        let provider_custom_port = AwsKmsProvider::new(AwsKmsConfig {
+            endpoint_override: Some("https://KMS.LOCAL:8443/proxy".into()),
+            ..cfg_443
+        })
+        .unwrap();
+        assert_eq!(provider_custom_port.host(), "kms.local:8443");
+        assert_eq!(provider_custom_port.canonical_uri(), "/proxy");
+
+        // Live wire verification against a non-root endpoint path without session token.
+        let state = MockState::new();
+        let app = Router::new()
+            .route("/custom/kms", post(kms_handler))
+            .with_state(state.clone());
+        let (addr, server) = spawn_mock(app).await;
+        let provider = AwsKmsProvider::new(AwsKmsConfig {
+            region: "eu-central-1".into(),
+            endpoint_override: Some(format!("{addr}/custom/kms")),
+            access_key_id: Zeroizing::new("AKIATEST".into()),
+            secret_access_key: Zeroizing::new("SECRETTEST".into()),
+            session_token: None,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let kek = KekRef::new("arn:aws:kms:eu-central-1:123456789012:key/k1").unwrap();
+        let dek = Dek::from_bytes([0x19; 32]);
+        let wrapped = provider.wrap(&kek, &dek).await.unwrap();
+        assert_eq!(
+            provider.unwrap(&kek, &wrapped).await.unwrap().as_bytes(),
+            dek.as_bytes()
+        );
+        assert_eq!(state.last_sec_token.lock().unwrap().as_deref(), None);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn providers_fail_closed_on_http_redirects() {
+        let followed = Arc::new(AtomicBool::new(false));
+        let target_app = Router::new().fallback({
+            let followed = Arc::clone(&followed);
+            move || {
+                let followed = Arc::clone(&followed);
+                async move {
+                    followed.store(true, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }
+        });
+        let (target_addr, target_server) = spawn_mock(target_app).await;
+
+        let bao_location = format!("{target_addr}/v1/transit/encrypt/bedrock-kek");
+        let bao_redirect_app = Router::new().route(
+            "/v1/{mount}/{op}/{key}",
+            post(move || {
+                let loc = bao_location.clone();
+                async move { (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, loc)]) }
+            }),
+        );
+        let (bao_addr, bao_server) = spawn_mock(bao_redirect_app).await;
+
+        let bao = OpenBaoTransit::new(OpenBaoTransitConfig {
+            region: "eu-central-1".into(),
+            addr: bao_addr,
+            mount: "transit".into(),
+            token: Some(Zeroizing::new("s.do-not-leak".into())),
+            token_file: None,
+            tls_ca_pem: None,
+            tls_client_cert_pem: None,
+            tls_client_key_pem: None,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let bao_kek = KekRef::new("openbao://eu-central-1/transit/bedrock-kek").unwrap();
+        let dek = Dek::from_bytes([0x77; 32]);
+        assert!(matches!(
+            bao.wrap(&bao_kek, &dek).await,
+            Err(CryptoError::Unavailable(_))
+        ));
+        assert!(
+            !followed.load(Ordering::SeqCst),
+            "OpenBao client must never follow redirects"
+        );
+
+        let kms_location = format!("{target_addr}/");
+        let kms_redirect_app = Router::new().route(
+            "/",
+            post(move || {
+                let loc = kms_location.clone();
+                async move { (StatusCode::FOUND, [(header::LOCATION, loc)]) }
+            }),
+        );
+        let (kms_addr, kms_server) = spawn_mock(kms_redirect_app).await;
+
+        let kms = AwsKmsProvider::new(AwsKmsConfig {
+            region: "eu-central-1".into(),
+            endpoint_override: Some(kms_addr),
+            access_key_id: Zeroizing::new("AKIATEST".into()),
+            secret_access_key: Zeroizing::new("SECRETTEST".into()),
+            session_token: Some(Zeroizing::new("SESSIONTEST".into())),
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let kms_kek = KekRef::new("arn:aws:kms:eu-central-1:123456789012:key/k1").unwrap();
+        assert!(matches!(
+            kms.wrap(&kms_kek, &dek).await,
+            Err(CryptoError::Unavailable(_))
+        ));
+        assert!(
+            !followed.load(Ordering::SeqCst),
+            "AWS KMS client must never follow redirects"
+        );
+
+        bao_server.abort();
+        kms_server.abort();
+        target_server.abort();
+    }
+
+    #[tokio::test]
+    async fn openbao_mtls_handshake_and_private_ca_pinning() {
+        let (ca_a, ca_a_pem) = make_ca();
+        let (ca_b, ca_b_pem) = make_ca();
+        let (server_cert_a, server_key_a) = issue_cert(&ca_a, ExtendedKeyUsagePurpose::ServerAuth);
+        let (client_cert_a, client_key_a) = issue_cert(&ca_a, ExtendedKeyUsagePurpose::ClientAuth);
+        let (client_cert_b, client_key_b) = issue_cert(&ca_b, ExtendedKeyUsagePurpose::ClientAuth);
+
+        let state = MockState::new();
+        let app = Router::new()
+            .route("/v1/{mount}/{op}/{key}", post(bao_handler))
+            .with_state(state);
+        let acceptor = make_mtls_acceptor(&ca_a_pem, &server_cert_a, &server_key_a);
+        let (addr, server) = spawn_mtls_mock(app, acceptor).await;
+
+        let kek = KekRef::new("openbao://eu-central-1/transit/bedrock-kek").unwrap();
+        let dek = Dek::from_bytes([0xa5; 32]);
+
+        // Matching private CA + valid client certificate succeeds end-to-end.
+        let ok_client = OpenBaoTransit::new(OpenBaoTransitConfig {
+            region: "eu-central-1".into(),
+            addr: addr.clone(),
+            mount: "transit".into(),
+            token: Some(Zeroizing::new("s.mtls-token".into())),
+            token_file: None,
+            tls_ca_pem: Some(ca_a_pem.as_bytes().to_vec()),
+            tls_client_cert_pem: Some(client_cert_a.as_bytes().to_vec()),
+            tls_client_key_pem: Some(Zeroizing::new(client_key_a.as_bytes().to_vec())),
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let wrapped = ok_client.wrap(&kek, &dek).await.unwrap();
+        assert_eq!(
+            ok_client.unwrap(&kek, &wrapped).await.unwrap().as_bytes(),
+            dek.as_bytes()
+        );
+
+        // Pinning a different CA fails server certificate verification.
+        let wrong_ca = OpenBaoTransit::new(OpenBaoTransitConfig {
+            region: "eu-central-1".into(),
+            addr: addr.clone(),
+            mount: "transit".into(),
+            token: Some(Zeroizing::new("s.mtls-token".into())),
+            token_file: None,
+            tls_ca_pem: Some(ca_b_pem.as_bytes().to_vec()),
+            tls_client_cert_pem: Some(client_cert_a.as_bytes().to_vec()),
+            tls_client_key_pem: Some(Zeroizing::new(client_key_a.as_bytes().to_vec())),
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        assert!(matches!(
+            wrong_ca.wrap(&kek, &dek).await,
+            Err(CryptoError::Unavailable(_))
+        ));
+
+        // Omitting client certificate fails mTLS server verification.
+        let no_client_cert = OpenBaoTransit::new(OpenBaoTransitConfig {
+            region: "eu-central-1".into(),
+            addr: addr.clone(),
+            mount: "transit".into(),
+            token: Some(Zeroizing::new("s.mtls-token".into())),
+            token_file: None,
+            tls_ca_pem: Some(ca_a_pem.as_bytes().to_vec()),
+            tls_client_cert_pem: None,
+            tls_client_key_pem: None,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        assert!(matches!(
+            no_client_cert.wrap(&kek, &dek).await,
+            Err(CryptoError::Unavailable(_))
+        ));
+
+        // Client certificate signed by an untrusted CA fails mTLS server verification.
+        let wrong_client_cert = OpenBaoTransit::new(OpenBaoTransitConfig {
+            region: "eu-central-1".into(),
+            addr,
+            mount: "transit".into(),
+            token: Some(Zeroizing::new("s.mtls-token".into())),
+            token_file: None,
+            tls_ca_pem: Some(ca_a_pem.as_bytes().to_vec()),
+            tls_client_cert_pem: Some(client_cert_b.as_bytes().to_vec()),
+            tls_client_key_pem: Some(Zeroizing::new(client_key_b.as_bytes().to_vec())),
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        assert!(matches!(
+            wrong_client_cert.wrap(&kek, &dek).await,
+            Err(CryptoError::Unavailable(_))
+        ));
+
+        server.abort();
+    }
+
+    #[test]
+    fn constructors_reject_invalid_configs() {
+        let base_bao = || OpenBaoTransitConfig {
+            region: "eu-central-1".into(),
+            addr: "https://bao.eu.internal".into(),
+            mount: "transit".into(),
+            token: Some(Zeroizing::new("s.valid".into())),
+            token_file: None,
+            tls_ca_pem: None,
+            tls_client_cert_pem: None,
+            tls_client_key_pem: None,
+            timeout: Duration::from_secs(5),
+        };
+
+        for bad_region in ["", ".", "..", "eu%2f1", "eu central", "eu\n1", "eu/1"] {
+            let mut cfg = base_bao();
+            cfg.region = bad_region.into();
+            assert!(
+                matches!(OpenBaoTransit::new(cfg), Err(CryptoError::InvalidInput(_))),
+                "expected InvalidInput for bao region={bad_region:?}"
+            );
+        }
+        for bad_mount in ["", ".", "..", "a/b", "transit%2f", "tr ansit", "transit\r"] {
+            let mut cfg = base_bao();
+            cfg.mount = bad_mount.into();
+            assert!(
+                matches!(OpenBaoTransit::new(cfg), Err(CryptoError::InvalidInput(_))),
+                "expected InvalidInput for bao mount={bad_mount:?}"
+            );
+        }
+        for bad_addr in [
+            "ftp://bao.eu.internal",
+            "bao.eu.internal",
+            "https://",
+            "https://bao.eu.internal?q=1",
+            "https://bao.eu.internal#frag",
+            "https://user:pass@bao.eu.internal",
+            "https://user@bao.eu.internal",
+            "https://bao.eu.internal /v1",
+            "https://bao.eu.internal\n",
+        ] {
+            let mut cfg = base_bao();
+            cfg.addr = bad_addr.into();
+            assert!(
+                matches!(OpenBaoTransit::new(cfg), Err(CryptoError::InvalidInput(_))),
+                "expected InvalidInput for bao addr={bad_addr:?}"
+            );
+        }
+        for bad_token in ["", "   ", "\t\n"] {
+            let mut cfg = base_bao();
+            cfg.token = Some(Zeroizing::new(bad_token.into()));
+            assert!(
+                matches!(OpenBaoTransit::new(cfg), Err(CryptoError::InvalidInput(_))),
+                "expected InvalidInput for bao token={bad_token:?}"
+            );
+        }
+        {
+            let mut cfg = base_bao();
+            cfg.timeout = Duration::ZERO;
+            assert!(matches!(
+                OpenBaoTransit::new(cfg),
+                Err(CryptoError::InvalidInput(_))
+            ));
+        }
+        {
+            let mut cfg = base_bao();
+            cfg.tls_client_cert_pem = Some(b"cert".to_vec());
+            assert!(matches!(
+                OpenBaoTransit::new(cfg),
+                Err(CryptoError::InvalidInput(_))
+            ));
+        }
+        {
+            let mut cfg = base_bao();
+            cfg.tls_client_key_pem = Some(Zeroizing::new(b"key".to_vec()));
+            assert!(matches!(
+                OpenBaoTransit::new(cfg),
+                Err(CryptoError::InvalidInput(_))
+            ));
+        }
+        {
+            let mut cfg = base_bao();
+            cfg.tls_ca_pem = Some(Vec::new());
+            assert!(matches!(
+                OpenBaoTransit::new(cfg),
+                Err(CryptoError::InvalidInput(_))
+            ));
+        }
+
+        let base_aws = || AwsKmsConfig {
+            region: "eu-central-1".into(),
+            endpoint_override: None,
+            access_key_id: Zeroizing::new("AKIATEST".into()),
+            secret_access_key: Zeroizing::new("SECRETTEST".into()),
+            session_token: Some(Zeroizing::new("SESSIONTEST".into())),
+            timeout: Duration::from_secs(5),
+        };
+        for bad_region in ["", "eu central", "eu\n1"] {
+            let mut cfg = base_aws();
+            cfg.region = bad_region.into();
+            assert!(
+                matches!(AwsKmsProvider::new(cfg), Err(CryptoError::InvalidInput(_))),
+                "expected InvalidInput for aws region={bad_region:?}"
+            );
+        }
+        for bad_cred in ["", "   "] {
+            let mut cfg = base_aws();
+            cfg.access_key_id = Zeroizing::new(bad_cred.into());
+            assert!(matches!(
+                AwsKmsProvider::new(cfg),
+                Err(CryptoError::InvalidInput(_))
+            ));
+
+            let mut cfg = base_aws();
+            cfg.secret_access_key = Zeroizing::new(bad_cred.into());
+            assert!(matches!(
+                AwsKmsProvider::new(cfg),
+                Err(CryptoError::InvalidInput(_))
+            ));
+
+            let mut cfg = base_aws();
+            cfg.session_token = Some(Zeroizing::new(bad_cred.into()));
+            assert!(matches!(
+                AwsKmsProvider::new(cfg),
+                Err(CryptoError::InvalidInput(_))
+            ));
+        }
+        {
+            let mut cfg = base_aws();
+            cfg.timeout = Duration::ZERO;
+            assert!(matches!(
+                AwsKmsProvider::new(cfg),
+                Err(CryptoError::InvalidInput(_))
+            ));
+        }
+        for bad_ep in [
+            "ftp://kms.local",
+            "https://",
+            "https://user:pass@kms.local",
+            "https://user@kms.local",
+            "https://kms.local/?a=1",
+            "https://kms.local/#frag",
+            "https://kms.local /",
+            "https://kms.local\n",
+        ] {
+            let mut cfg = base_aws();
+            cfg.endpoint_override = Some(bad_ep.into());
+            assert!(
+                matches!(AwsKmsProvider::new(cfg), Err(CryptoError::InvalidInput(_))),
+                "expected InvalidInput for aws endpoint={bad_ep:?}"
+            );
+        }
     }
 }

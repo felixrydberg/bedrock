@@ -198,7 +198,11 @@ pub fn sign_kms_request(
         canonical.insert("x-amz-security-token", session_token.as_str());
     }
 
-    let mut canonical_headers = String::new();
+    let canonical_headers_cap: usize = canonical
+        .iter()
+        .map(|(name, value)| name.len() + 1 + value.trim().len() + 1)
+        .sum();
+    let mut canonical_headers = Zeroizing::new(String::with_capacity(canonical_headers_cap));
     let mut signed_headers = String::new();
     for (idx, (name, value)) in canonical.iter().enumerate() {
         if idx > 0 {
@@ -211,14 +215,32 @@ pub fn sign_kms_request(
         canonical_headers.push('\n');
     }
 
-    let canonical_request =
-        format!("POST\n{uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+    let canonical_request_cap = 5
+        + uri.len()
+        + 2
+        + canonical_headers.len()
+        + 1
+        + signed_headers.len()
+        + 1
+        + payload_hash.len();
+    let mut canonical_request = Zeroizing::new(String::with_capacity(canonical_request_cap));
+    canonical_request.push_str("POST\n");
+    canonical_request.push_str(uri);
+    canonical_request.push_str("\n\n");
+    canonical_request.push_str(canonical_headers.as_str());
+    canonical_request.push('\n');
+    canonical_request.push_str(&signed_headers);
+    canonical_request.push('\n');
+    canonical_request.push_str(&payload_hash);
+
     let credential_scope = format!("{date_stamp}/{}/kms/aws4_request", config.region);
     let canonical_hash = hex_lower(&Sha256::digest(canonical_request.as_bytes()));
     let string_to_sign =
         format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_hash}");
 
-    let k_secret = Zeroizing::new(format!("AWS4{}", config.secret_access_key.as_str()));
+    let mut k_secret = Zeroizing::new(String::with_capacity(4 + config.secret_access_key.len()));
+    k_secret.push_str("AWS4");
+    k_secret.push_str(config.secret_access_key.as_str());
     let k_date = hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes());
     let k_region = hmac_sha256(&*k_date, config.region.as_bytes());
     let k_service = hmac_sha256(&*k_region, b"kms");
@@ -244,14 +266,22 @@ pub fn sign_kms_request(
 
 /// Encodes an AWS KMS `Encrypt` request body with zeroized plaintext buffers.
 pub fn encode_encrypt_body(arn: &AwsKmsArn, dek: &Dek) -> Zeroizing<String> {
+    const PREFIX: &str = "{\"KeyId\":";
+    const MID: &str = ",\"Plaintext\":\"";
+    const SUFFIX: &str = "\"}";
     let key_id_json =
         serde_json::to_string(&arn.raw).expect("serializing a string field cannot fail");
     let mut b64 = Zeroizing::new(String::with_capacity(44));
     STANDARD.encode_string(dek.as_bytes(), &mut b64);
-    Zeroizing::new(format!(
-        "{{\"KeyId\":{key_id_json},\"Plaintext\":\"{}\"}}",
-        b64.as_str()
-    ))
+    let mut out = Zeroizing::new(String::with_capacity(
+        PREFIX.len() + key_id_json.len() + MID.len() + b64.len() + SUFFIX.len(),
+    ));
+    out.push_str(PREFIX);
+    out.push_str(&key_id_json);
+    out.push_str(MID);
+    out.push_str(b64.as_str());
+    out.push_str(SUFFIX);
+    out
 }
 
 #[derive(Serialize)]
@@ -353,7 +383,7 @@ pub fn decode_plaintext_response(body: &[u8]) -> Result<Dek, CryptoError> {
 struct AwsErrorBody {
     #[serde(rename = "__type", default)]
     error_type: String,
-    #[serde(default)]
+    #[serde(alias = "Message", default)]
     message: String,
 }
 
@@ -387,7 +417,13 @@ pub fn map_aws_kms_error(status: u16, body: &[u8]) -> CryptoError {
             "InvalidCiphertextException" | "IncorrectKeyException" => {
                 return CryptoError::Corruption(format!("AWS KMS rejected ciphertext: {detail}"));
             }
-            "ThrottlingException" | "DependencyTimeoutException" | "KMSInternalException" => {
+            "ThrottlingException"
+            | "DependencyTimeoutException"
+            | "KMSInternalException"
+            | "KeyUnavailableException"
+            | "TooManyRequestsException"
+            | "RequestLimitExceeded"
+            | "ExpiredTokenException" => {
                 return CryptoError::Unavailable(format!("AWS KMS error ({code}): {detail}"));
             }
             _ => {}
@@ -411,7 +447,9 @@ pub fn map_aws_kms_error(status: u16, body: &[u8]) -> CryptoError {
 #[cfg(not(madsim))]
 mod client {
     use async_trait::async_trait;
+    use axum::body::Bytes;
     use reqwest::header::{HeaderName, HeaderValue};
+    use zeroize::Zeroizing;
 
     use super::{
         AwsKmsArn, AwsKmsConfig, decode_ciphertext_blob_response, decode_plaintext_response,
@@ -420,30 +458,50 @@ mod client {
     };
     use crate::crypto::{CryptoError, Dek, KekRef, KeyProvider, WrappedDek};
 
-    fn parse_endpoint(endpoint: &str) -> Result<(String, String), CryptoError> {
-        let rest = endpoint
-            .strip_prefix("https://")
-            .or_else(|| endpoint.strip_prefix("http://"))
-            .ok_or_else(|| {
-                CryptoError::InvalidInput(
-                    "AWS KMS endpoint must start with https:// or http://".into(),
-                )
-            })?;
-        if rest.contains(['?', '#']) || rest.chars().any(char::is_whitespace) {
+    const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+    struct ZeroizingPayload(Zeroizing<String>);
+
+    impl AsRef<[u8]> for ZeroizingPayload {
+        fn as_ref(&self) -> &[u8] {
+            self.0.as_bytes()
+        }
+    }
+
+    fn parse_endpoint(endpoint: &str) -> Result<(String, String, String), CryptoError> {
+        if endpoint.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(CryptoError::InvalidInput(
-                "AWS KMS endpoint must not contain query, fragment, or whitespace".into(),
+                "AWS KMS endpoint must not contain whitespace or control characters".into(),
             ));
         }
-        let (host, path) = match rest.split_once('/') {
-            Some((host, tail)) => (host, format!("/{tail}")),
-            None => (rest, "/".to_owned()),
-        };
-        if host.is_empty() {
+        let url = reqwest::Url::parse(endpoint)
+            .map_err(|_| CryptoError::InvalidInput("invalid AWS KMS endpoint URL".into()))?;
+        if !matches!(url.scheme(), "https" | "http") {
+            return Err(CryptoError::InvalidInput(
+                "AWS KMS endpoint must start with https:// or http://".into(),
+            ));
+        }
+        let Some(host_str) = url.host_str().filter(|h| !h.is_empty()) else {
             return Err(CryptoError::InvalidInput(
                 "AWS KMS endpoint must include a host".into(),
             ));
+        };
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(CryptoError::InvalidInput(
+                "AWS KMS endpoint must not contain credentials, query, or fragment".into(),
+            ));
         }
-        Ok((host.to_owned(), path))
+        let lower_host = host_str.to_ascii_lowercase();
+        let host = match url.port() {
+            Some(port) => format!("{lower_host}:{port}"),
+            None => lower_host,
+        };
+        let canonical_uri = url.path().to_owned();
+        Ok((url.as_str().to_owned(), host, canonical_uri))
     }
 
     /// Native HTTPS/SigV4 client for customer BYOK AWS KMS operations in one region.
@@ -457,14 +515,27 @@ mod client {
 
     impl AwsKmsProvider {
         pub fn new(config: AwsKmsConfig) -> Result<Self, CryptoError> {
-            if config.region.is_empty() {
+            if config.region.is_empty()
+                || config
+                    .region
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
                 return Err(CryptoError::InvalidInput(
-                    "AWS KMS region must not be empty".into(),
+                    "AWS KMS region must not be empty or contain whitespace".into(),
                 ));
             }
-            if config.access_key_id.is_empty() || config.secret_access_key.is_empty() {
+            if config.access_key_id.trim().is_empty() || config.secret_access_key.trim().is_empty()
+            {
                 return Err(CryptoError::InvalidInput(
                     "AWS KMS credentials must not be empty".into(),
+                ));
+            }
+            if let Some(session_token) = &config.session_token
+                && session_token.trim().is_empty()
+            {
+                return Err(CryptoError::InvalidInput(
+                    "AWS KMS session token must not be empty or whitespace".into(),
                 ));
             }
             if config.timeout.is_zero() {
@@ -472,13 +543,14 @@ mod client {
                     "AWS KMS timeout must be positive".into(),
                 ));
             }
-            let endpoint = config
+            let raw_endpoint = config
                 .endpoint_override
                 .clone()
                 .unwrap_or_else(|| format!("https://kms.{}.amazonaws.com/", config.region));
-            let (host, canonical_uri) = parse_endpoint(&endpoint)?;
+            let (endpoint, host, canonical_uri) = parse_endpoint(&raw_endpoint)?;
             let http = reqwest::Client::builder()
                 .tls_backend_rustls()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(config.timeout)
                 .build()
                 .map_err(|_| {
@@ -493,14 +565,24 @@ mod client {
             })
         }
 
+        /// Canonical lowercase `Host` header value derived from the configured endpoint.
+        pub fn host(&self) -> &str {
+            &self.host
+        }
+
+        /// Canonical URI path derived from the configured endpoint.
+        pub fn canonical_uri(&self) -> &str {
+            &self.canonical_uri
+        }
+
         async fn call_kms(
             &self,
             arn: &AwsKmsArn,
             target: &str,
-            body: Vec<u8>,
-        ) -> Result<axum::body::Bytes, CryptoError> {
+            body: Bytes,
+        ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
             let amz_date = format_amz_date_ms(crate::wall_ms());
-            let signed = sign_kms_request(
+            let mut signed = sign_kms_request(
                 &self.config,
                 &self.host,
                 &self.canonical_uri,
@@ -508,6 +590,7 @@ mod client {
                 &body,
                 &amz_date,
             )?;
+            let security_token = signed.remove("x-amz-security-token").map(Zeroizing::new);
             let mut req = self.http.post(&self.endpoint).body(body);
             for (name, value) in signed {
                 let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
@@ -516,18 +599,35 @@ mod client {
                 let mut header_value = HeaderValue::from_str(&value).map_err(|_| {
                     CryptoError::InvalidInput(format!("invalid KMS header value for {name}"))
                 })?;
-                if matches!(name.as_str(), "authorization" | "x-amz-security-token") {
+                if name == "authorization" {
                     header_value.set_sensitive(true);
                 }
                 req = req.header(header_name, header_value);
             }
-            let response = req.send().await.map_err(|err| {
+            if let Some(token) = security_token {
+                let mut header_value = HeaderValue::from_str(token.as_str()).map_err(|_| {
+                    CryptoError::InvalidInput(
+                        "invalid KMS header value for x-amz-security-token".into(),
+                    )
+                })?;
+                header_value.set_sensitive(true);
+                req = req.header(HeaderName::from_static("x-amz-security-token"), header_value);
+            }
+            let mut response = req.send().await.map_err(|err| {
                 CryptoError::Unavailable(format!("AWS KMS request failed: {err}"))
             })?;
             let status = response.status();
-            let bytes = response.bytes().await.map_err(|_| {
+            let initial_cap = response
+                .content_length()
+                .and_then(|n| usize::try_from(n).ok())
+                .map_or(512, |n| n.min(MAX_RESPONSE_BYTES));
+            let mut bytes = Zeroizing::new(Vec::with_capacity(initial_cap));
+            while let Some(chunk) = response.chunk().await.map_err(|_| {
                 CryptoError::Unavailable("failed to read AWS KMS response body".into())
-            })?;
+            })? {
+                bytes.extend_from_slice(&chunk);
+                drop(chunk);
+            }
             if !status.is_success() {
                 let err = map_aws_kms_error(status.as_u16(), &bytes);
                 return Err(match err {
@@ -550,9 +650,7 @@ mod client {
 
         async fn wrap(&self, kek_ref: &KekRef, dek: &Dek) -> Result<WrappedDek, CryptoError> {
             let arn = parse_kms_arn(kek_ref, &self.config.region)?;
-            let body = encode_encrypt_body(&arn, dek);
-            let payload = body.as_bytes().to_vec();
-            drop(body);
+            let payload = Bytes::from_owner(ZeroizingPayload(encode_encrypt_body(&arn, dek)));
             let resp = self.call_kms(&arn, "TrentService.Encrypt", payload).await?;
             decode_ciphertext_blob_response(&resp)
         }
@@ -561,7 +659,7 @@ mod client {
             let arn = parse_kms_arn(kek_ref, &self.config.region)?;
             let body = encode_decrypt_body(&arn, wrapped);
             let resp = self
-                .call_kms(&arn, "TrentService.Decrypt", body.into_bytes())
+                .call_kms(&arn, "TrentService.Decrypt", Bytes::from(body))
                 .await?;
             decode_plaintext_response(&resp)
         }
@@ -574,7 +672,7 @@ mod client {
             let arn = parse_kms_arn(kek_ref, &self.config.region)?;
             let body = encode_reencrypt_body(&arn, wrapped);
             let resp = self
-                .call_kms(&arn, "TrentService.ReEncrypt", body.into_bytes())
+                .call_kms(&arn, "TrentService.ReEncrypt", Bytes::from(body))
                 .await?;
             decode_ciphertext_blob_response(&resp)
         }

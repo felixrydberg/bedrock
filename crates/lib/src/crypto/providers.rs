@@ -30,6 +30,13 @@ pub fn kek_ref_region(kek_ref: &KekRef) -> Option<&str> {
     None
 }
 
+fn has_regional_scheme(raw: &str) -> bool {
+    raw.starts_with("openbao://")
+        || raw.starts_with("sim://")
+        || raw.starts_with("arn:aws:kms:")
+        || raw.starts_with("arn:aws-")
+}
+
 /// Deterministic router mapping `(region, &KekRef)` to a [`KeyProvider`] while enforcing regional pinning.
 #[derive(Default)]
 pub struct RegionKeyProviders {
@@ -80,13 +87,21 @@ impl RegionKeyProviders {
         if region.is_empty() {
             return Err(CryptoError::InvalidInput("region must not be empty".into()));
         }
-        if let Some(ref_region) = kek_ref_region(kek_ref)
-            && ref_region != region
-        {
-            return Err(CryptoError::RegionDenied {
-                worker: kek_ref.as_str().to_owned(),
-                region: region.to_owned(),
-            });
+        match kek_ref_region(kek_ref) {
+            Some(ref_region) if ref_region != region => {
+                return Err(CryptoError::RegionDenied {
+                    worker: kek_ref.as_str().to_owned(),
+                    region: region.to_owned(),
+                });
+            }
+            Some(_) => {}
+            None if has_regional_scheme(kek_ref.as_str()) => {
+                return Err(CryptoError::InvalidInput(format!(
+                    "malformed regional KEK ref: {}",
+                    kek_ref.as_str()
+                )));
+            }
+            None => {}
         }
         if let Some(by_prefix) = self.prefixes.get(region)
             && let Some((_, provider)) = by_prefix

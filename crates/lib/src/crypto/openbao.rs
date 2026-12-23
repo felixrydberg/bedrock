@@ -21,7 +21,7 @@ pub struct OpenBaoTransitConfig {
     pub token_file: Option<PathBuf>,
     pub tls_ca_pem: Option<Vec<u8>>,
     pub tls_client_cert_pem: Option<Vec<u8>>,
-    pub tls_client_key_pem: Option<Vec<u8>>,
+    pub tls_client_key_pem: Option<Zeroizing<Vec<u8>>>,
     pub timeout: Duration,
 }
 
@@ -118,9 +118,17 @@ pub fn parse_openbao_kek_ref(
 
 /// Encodes a Transit `encrypt` request body (`{"plaintext":"<base64>"}`), zeroizing plaintext buffers on drop.
 pub fn encode_encrypt_body(dek: &Dek) -> Zeroizing<String> {
+    const PREFIX: &str = "{\"plaintext\":\"";
+    const SUFFIX: &str = "\"}";
     let mut b64 = Zeroizing::new(String::with_capacity(44));
     STANDARD.encode_string(dek.as_bytes(), &mut b64);
-    Zeroizing::new(format!("{{\"plaintext\":\"{}\"}}", b64.as_str()))
+    let mut out = Zeroizing::new(String::with_capacity(
+        PREFIX.len() + b64.len() + SUFFIX.len(),
+    ));
+    out.push_str(PREFIX);
+    out.push_str(b64.as_str());
+    out.push_str(SUFFIX);
+    out
 }
 
 #[derive(Serialize)]
@@ -128,17 +136,17 @@ struct CiphertextRequest<'a> {
     ciphertext: &'a str,
 }
 
-/// Encodes a Transit `decrypt` request body (`{"ciphertext":"..."}`).
-pub fn encode_decrypt_body(wrapped: &WrappedDek) -> String {
-    let ciphertext = String::from_utf8_lossy(wrapped.as_bytes());
-    serde_json::to_string(&CiphertextRequest {
-        ciphertext: ciphertext.as_ref(),
-    })
-    .expect("serializing a single string field cannot fail")
+/// Encodes a Transit `decrypt` request body (`{"ciphertext":"..."}`), rejecting non-UTF-8 ciphertexts.
+pub fn encode_decrypt_body(wrapped: &WrappedDek) -> Result<String, CryptoError> {
+    let ciphertext = std::str::from_utf8(wrapped.as_bytes()).map_err(|_| {
+        CryptoError::Corruption("openbao wrapped DEK is not valid UTF-8".into())
+    })?;
+    Ok(serde_json::to_string(&CiphertextRequest { ciphertext })
+        .expect("serializing a single string field cannot fail"))
 }
 
-/// Encodes a Transit `rewrap` request body (`{"ciphertext":"..."}`).
-pub fn encode_rewrap_body(wrapped: &WrappedDek) -> String {
+/// Encodes a Transit `rewrap` request body (`{"ciphertext":"..."}`), rejecting non-UTF-8 ciphertexts.
+pub fn encode_rewrap_body(wrapped: &WrappedDek) -> Result<String, CryptoError> {
     encode_decrypt_body(wrapped)
 }
 
@@ -243,6 +251,9 @@ pub fn map_openbao_status(status: u16, body: &str) -> CryptoError {
             region: "unknown".into(),
         },
         404 => CryptoError::NotFound(format!("openbao key not found: {summary}")),
+        400 if lower.contains("encryption key not found") => {
+            CryptoError::NotFound(format!("openbao key not found: {summary}"))
+        }
         400 if lower.contains("invalid ciphertext")
             || lower.contains("unable to decrypt")
             || lower.contains("bad ciphertext")
@@ -251,7 +262,7 @@ pub fn map_openbao_status(status: u16, body: &str) -> CryptoError {
         {
             CryptoError::Corruption(format!("openbao rejected ciphertext: {summary}"))
         }
-        429 | 500..=599 => {
+        429 | 472 | 473 | 500..=599 => {
             CryptoError::Unavailable(format!("openbao returned HTTP {status}: {summary}"))
         }
         400..=499 => {
@@ -263,7 +274,10 @@ pub fn map_openbao_status(status: u16, body: &str) -> CryptoError {
 
 #[cfg(not(madsim))]
 mod client {
+    use std::path::PathBuf;
+
     use async_trait::async_trait;
+    use axum::body::Bytes;
     use reqwest::header::{CONTENT_TYPE, HeaderValue};
     use zeroize::Zeroizing;
 
@@ -275,42 +289,102 @@ mod client {
     use crate::crypto::{CryptoError, Dek, KekRef, KeyProvider, WrappedDek};
 
     const VAULT_TOKEN_HEADER: &str = "x-vault-token";
+    const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+    struct ZeroizingPayload(Zeroizing<String>);
+
+    impl AsRef<[u8]> for ZeroizingPayload {
+        fn as_ref(&self) -> &[u8] {
+            self.0.as_bytes()
+        }
+    }
+
+    fn is_valid_segment(s: &str) -> bool {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && !s.contains(['/', '?', '#', '\\', '%'])
+            && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+    }
 
     /// Native HTTP/mTLS client for one regional OpenBao Transit engine.
     pub struct OpenBaoTransit {
-        config: OpenBaoTransitConfig,
+        region: String,
+        mount: String,
         addr: String,
+        token: Option<Zeroizing<String>>,
+        token_file: Option<PathBuf>,
         http: reqwest::Client,
     }
 
     impl OpenBaoTransit {
         pub fn new(config: OpenBaoTransitConfig) -> Result<Self, CryptoError> {
-            if config.region.is_empty() {
+            let OpenBaoTransitConfig {
+                region,
+                addr,
+                mount,
+                token,
+                token_file,
+                tls_ca_pem,
+                tls_client_cert_pem,
+                tls_client_key_pem,
+                timeout,
+            } = config;
+            if !is_valid_segment(&region) {
                 return Err(CryptoError::InvalidInput(
-                    "openbao region must not be empty".into(),
+                    "openbao region must be a valid single path segment".into(),
                 ));
             }
-            if config.mount.is_empty() || config.mount.contains(['/', '?', '#', '\\']) {
+            if !is_valid_segment(&mount) {
                 return Err(CryptoError::InvalidInput(
-                    "openbao mount must be a single path segment".into(),
+                    "openbao mount must be a valid single path segment".into(),
                 ));
             }
-            if config.timeout.is_zero() {
+            if timeout.is_zero() {
                 return Err(CryptoError::InvalidInput(
                     "openbao timeout must be positive".into(),
                 ));
             }
-            let addr = config.addr.trim_end_matches('/').to_owned();
-            if !(addr.starts_with("https://") || addr.starts_with("http://")) {
+            if let Some(tok) = &token
+                && tok.trim().is_empty()
+            {
+                return Err(CryptoError::InvalidInput(
+                    "openbao token must not be empty or whitespace".into(),
+                ));
+            }
+            if addr.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(CryptoError::InvalidInput(
+                    "openbao addr must not contain whitespace or control characters".into(),
+                ));
+            }
+            let parsed_addr = reqwest::Url::parse(&addr)
+                .map_err(|_| CryptoError::InvalidInput("invalid openbao addr URL".into()))?;
+            if !matches!(parsed_addr.scheme(), "https" | "http") {
                 return Err(CryptoError::InvalidInput(
                     "openbao addr must start with https:// or http://".into(),
                 ));
             }
+            if parsed_addr.host_str().is_none_or(str::is_empty) {
+                return Err(CryptoError::InvalidInput(
+                    "openbao addr must include a host".into(),
+                ));
+            }
+            if !parsed_addr.username().is_empty()
+                || parsed_addr.password().is_some()
+                || parsed_addr.query().is_some()
+                || parsed_addr.fragment().is_some()
+            {
+                return Err(CryptoError::InvalidInput(
+                    "openbao addr must not contain credentials, query, or fragment".into(),
+                ));
+            }
+            let addr = parsed_addr.as_str().trim_end_matches('/').to_owned();
             let mut builder = reqwest::Client::builder()
                 .tls_backend_rustls()
-                .timeout(config.timeout);
-            if let Some(ca_pem) = &config.tls_ca_pem {
-                let certs = reqwest::Certificate::from_pem_bundle(ca_pem).map_err(|_| {
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(timeout);
+            if let Some(ca_pem) = tls_ca_pem {
+                let certs = reqwest::Certificate::from_pem_bundle(&ca_pem).map_err(|_| {
                     CryptoError::InvalidInput("invalid openbao TLS CA PEM bundle".into())
                 })?;
                 if certs.is_empty() {
@@ -318,19 +392,17 @@ mod client {
                         "openbao TLS CA PEM bundle is empty".into(),
                     ));
                 }
-                for cert in certs {
-                    builder = builder.add_root_certificate(cert);
-                }
+                builder = builder.tls_certs_only(certs);
             }
-            match (&config.tls_client_cert_pem, &config.tls_client_key_pem) {
+            match (tls_client_cert_pem, tls_client_key_pem) {
                 (Some(cert_pem), Some(key_pem)) => {
                     let mut combined =
                         Zeroizing::new(Vec::with_capacity(cert_pem.len() + key_pem.len() + 1));
-                    combined.extend_from_slice(cert_pem);
+                    combined.extend_from_slice(&cert_pem);
                     if !cert_pem.ends_with(b"\n") {
                         combined.push(b'\n');
                     }
-                    combined.extend_from_slice(key_pem);
+                    combined.extend_from_slice(&key_pem);
                     let identity = reqwest::Identity::from_pem(&combined).map_err(|_| {
                         CryptoError::InvalidInput("invalid openbao mTLS client identity".into())
                     })?;
@@ -346,11 +418,18 @@ mod client {
             let http = builder.build().map_err(|_| {
                 CryptoError::InvalidInput("failed to build openbao HTTP client".into())
             })?;
-            Ok(Self { config, addr, http })
+            Ok(Self {
+                region,
+                mount,
+                addr,
+                token,
+                token_file,
+                http,
+            })
         }
 
         async fn read_token(&self) -> Result<Option<Zeroizing<String>>, CryptoError> {
-            if let Some(path) = self.config.token_file.clone() {
+            if let Some(path) = self.token_file.clone() {
                 // Adapter code: reload the OpenBao token file on demand so rotation applies live.
                 #[allow(clippy::disallowed_methods)]
                 let raw =
@@ -370,19 +449,28 @@ mod client {
                 }
                 return Ok(Some(Zeroizing::new(trimmed.to_owned())));
             }
-            Ok(self.config.token.clone())
+            Ok(self.token.clone())
         }
 
         async fn post_transit(
             &self,
             op: &str,
             key_ref: &OpenBaoKeyRef,
-            body: Vec<u8>,
-        ) -> Result<axum::body::Bytes, CryptoError> {
-            if key_ref.mount != self.config.mount {
+            body: Bytes,
+        ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+            if key_ref.region != self.region {
+                return Err(CryptoError::RegionDenied {
+                    worker: format!(
+                        "openbao://{}/{}/{}",
+                        key_ref.region, key_ref.mount, key_ref.key_name
+                    ),
+                    region: self.region.clone(),
+                });
+            }
+            if key_ref.mount != self.mount {
                 return Err(CryptoError::InvalidInput(format!(
                     "openbao mount {} does not match configured mount {}",
-                    key_ref.mount, self.config.mount
+                    key_ref.mount, self.mount
                 )));
             }
             let url = format!(
@@ -401,33 +489,34 @@ mod client {
                 val.set_sensitive(true);
                 req = req.header(VAULT_TOKEN_HEADER, val);
             }
-            let response = req.send().await.map_err(|err| {
+            let mut response = req.send().await.map_err(|err| {
                 CryptoError::Unavailable(format!("openbao request failed: {err}"))
             })?;
             let status = response.status();
-            let bytes = response.bytes().await.map_err(|_| {
+            let initial_cap = response
+                .content_length()
+                .and_then(|n| usize::try_from(n).ok())
+                .map_or(512, |n| n.min(MAX_RESPONSE_BYTES));
+            let mut bytes = Zeroizing::new(Vec::with_capacity(initial_cap));
+            while let Some(chunk) = response.chunk().await.map_err(|_| {
                 CryptoError::Unavailable("failed to read openbao response body".into())
-            })?;
+            })? {
+                bytes.extend_from_slice(&chunk);
+                drop(chunk);
+            }
             if !status.is_success() {
                 let text = String::from_utf8_lossy(&bytes);
                 let err = map_openbao_status(status.as_u16(), &text);
                 return Err(match err {
                     CryptoError::Revoked { .. } => CryptoError::Revoked {
                         tenant: key_ref.key_name.clone(),
-                        region: self.config.region.clone(),
+                        region: self.region.clone(),
                     },
                     other => other,
                 });
             }
             Ok(bytes)
         }
-    }
-
-    fn validate_wrapped_utf8(wrapped: &WrappedDek) -> Result<(), CryptoError> {
-        std::str::from_utf8(wrapped.as_bytes()).map_err(|_| {
-            CryptoError::Corruption("openbao wrapped DEK is not valid UTF-8".into())
-        })?;
-        Ok(())
     }
 
     #[async_trait]
@@ -437,20 +526,17 @@ mod client {
         }
 
         async fn wrap(&self, kek_ref: &KekRef, dek: &Dek) -> Result<WrappedDek, CryptoError> {
-            let key_ref = parse_openbao_kek_ref(kek_ref, &self.config.region)?;
-            let body = encode_encrypt_body(dek);
-            let payload = body.as_bytes().to_vec();
-            drop(body);
+            let key_ref = parse_openbao_kek_ref(kek_ref, &self.region)?;
+            let payload = Bytes::from_owner(ZeroizingPayload(encode_encrypt_body(dek)));
             let resp = self.post_transit("encrypt", &key_ref, payload).await?;
             decode_ciphertext_response(&resp)
         }
 
         async fn unwrap(&self, kek_ref: &KekRef, wrapped: &WrappedDek) -> Result<Dek, CryptoError> {
-            let key_ref = parse_openbao_kek_ref(kek_ref, &self.config.region)?;
-            validate_wrapped_utf8(wrapped)?;
-            let body = encode_decrypt_body(wrapped);
+            let key_ref = parse_openbao_kek_ref(kek_ref, &self.region)?;
+            let body = encode_decrypt_body(wrapped)?;
             let resp = self
-                .post_transit("decrypt", &key_ref, body.into_bytes())
+                .post_transit("decrypt", &key_ref, Bytes::from(body))
                 .await?;
             decode_plaintext_response(&resp)
         }
@@ -460,11 +546,10 @@ mod client {
             kek_ref: &KekRef,
             wrapped: &WrappedDek,
         ) -> Result<WrappedDek, CryptoError> {
-            let key_ref = parse_openbao_kek_ref(kek_ref, &self.config.region)?;
-            validate_wrapped_utf8(wrapped)?;
-            let body = encode_rewrap_body(wrapped);
+            let key_ref = parse_openbao_kek_ref(kek_ref, &self.region)?;
+            let body = encode_rewrap_body(wrapped)?;
             let resp = self
-                .post_transit("rewrap", &key_ref, body.into_bytes())
+                .post_transit("rewrap", &key_ref, Bytes::from(body))
                 .await?;
             decode_ciphertext_response(&resp)
         }
