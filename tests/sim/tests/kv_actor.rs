@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use bedrock_compute::actors::host::{ActorHost, IDLE, Placement};
 use bedrock_compute::actors::serve::Actors;
 use bedrock_compute::actors::volume::{Host, Slot};
+use bedrock_compute::bindings::{self, KvOp};
 use bedrock_compute::builtin::kv_handler;
 use bedrock_compute::runtime::{Error, RustExecutor};
 use bedrock_gateway::GatewayConfig;
@@ -38,6 +39,7 @@ use hyper::body::Bytes;
 use madsim::runtime::{Handle, NodeHandle, Runtime};
 use prost::Message;
 use tokio::time::sleep;
+use tonic::Status;
 
 const API: &str = "10.0.18.1";
 const TOKEN: &str = "simulation-writer-token";
@@ -486,6 +488,165 @@ async fn call(client: &kv::DirectoryView, namespace: &Record, operation: Operati
         .unwrap()
 }
 
+async fn bound(client: &kv::DirectoryView, op: KvOp, body: &str) -> Result<Vec<u8>, Status> {
+    bindings::kv(client, "tenant", REST_NS, op, body.as_bytes()).await
+}
+
+fn bound_get(key: &str) -> KvOp {
+    KvOp::Get { key: key.into() }
+}
+
+fn bound_put(key: &str, metadata: Option<&str>, expiration_ttl: Option<u64>) -> KvOp {
+    KvOp::Put {
+        key: key.into(),
+        metadata: metadata.map(Into::into),
+        expiration: None,
+        expiration_ttl,
+    }
+}
+
+fn bound_list(cursor: Option<&str>) -> KvOp {
+    KvOp::List {
+        prefix: "b-".into(),
+        cursor: cursor.map(Into::into),
+        limit: Some(1),
+    }
+}
+
+/// A get's answer as its metadata and value; `None` when absent.
+fn answer(bytes: &[u8]) -> Option<(serde_json::Value, Vec<u8>)> {
+    let end = bytes.iter().position(|b| *b == b'\n').unwrap();
+    let mut head: serde_json::Value = serde_json::from_slice(&bytes[..end]).unwrap();
+    head["found"]
+        .as_bool()
+        .unwrap()
+        .then(|| (head["metadata"].take(), bytes[end + 1..].to_vec()))
+}
+
+/// #191 / S-24: a Worker's KV binding against the REST API on the same namespace; its warm reads need no Gateway.
+async fn binding_matches_rest(client: &kv::DirectoryView, root: &str, gateway: NodeHandle) {
+    let json = |bytes: &[u8]| -> serde_json::Value { serde_json::from_slice(bytes).unwrap() };
+    bound(
+        client,
+        bound_put("b-1", Some(r#"{"m":1}"#), Some(3600)),
+        "one",
+    )
+    .await
+    .unwrap();
+    bound(client, bound_put("b-2", None, None), "two")
+        .await
+        .unwrap();
+    assert_eq!(
+        rest(CACHES[0], "GET", &format!("{root}/values/b-1"), "").await,
+        (200, b"one".to_vec())
+    );
+    let (status, body) = rest(CACHES[1], "GET", &format!("{root}/metadata/b-1"), "").await;
+    assert_eq!(
+        (status, &json(&body)["result"]),
+        (200, &serde_json::json!({"m":1}))
+    );
+    // Both page alike, and either's cursor continues the other's.
+    let mut cursor: Option<String> = None;
+    for _ in 0..2 {
+        let query = cursor
+            .as_ref()
+            .map(|c| format!("&cursor={c}"))
+            .unwrap_or_default();
+        let (status, body) = rest(
+            CACHES[0],
+            "GET",
+            &format!("{root}/keys?prefix=b-&limit=1{query}"),
+            "",
+        )
+        .await;
+        assert_eq!(status, 200);
+        let listed = json(&body);
+        let page = json(
+            &bound(client, bound_list(cursor.as_deref()), "")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(page["keys"], listed["result"]);
+        assert_eq!(page["cursor"], listed["result_info"]["cursor"]);
+        assert_eq!(
+            page["list_complete"],
+            listed["result_info"]["list_complete"]
+        );
+        cursor = page["cursor"].as_str().map(Into::into);
+    }
+    assert_eq!(cursor.as_deref(), Some(""), "two pages hold both keys");
+    let read = |key: &'static str| async move {
+        answer(&bound(client, bound_get(key), "").await.unwrap())
+    };
+    assert_eq!(
+        read("cached").await,
+        Some((serde_json::Value::Null, b"new-value".to_vec()))
+    );
+    assert_eq!(read("b-none").await, None);
+    let warm = Some((serde_json::json!({"m":1}), b"one".to_vec()));
+    assert_eq!(read("b-1").await, warm);
+
+    // The REST API's limits.
+    for (op, path) in [
+        (
+            bound_put("b-3", None, Some(59)),
+            "values/b-3?expiration_ttl=59",
+        ),
+        (bound_put(".", None, None), "values/%2E%2E"),
+    ] {
+        assert_eq!(
+            bound(client, op, "x").await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            rest(CACHES[0], "PUT", &format!("{root}/{path}"), "x")
+                .await
+                .0,
+            400
+        );
+    }
+    assert!(
+        bound(client, bound_put("b-3", Some("not JSON"), None), "x")
+            .await
+            .is_err()
+    );
+
+    // Another tenant's namespace is as absent as a missing one, for every op.
+    for (tenant, namespace) in [
+        ("intruder", REST_NS),
+        ("tenant", "00000000000000000000000000000000"),
+    ] {
+        for op in [
+            bound_get("b-1"),
+            bound_put("b-1", None, None),
+            KvOp::Delete { key: "b-1".into() },
+            bound_list(None),
+        ] {
+            let error = bindings::kv(client, tenant, namespace, op, b"intruder")
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::NotFound, "{error}");
+        }
+    }
+
+    Handle::current().kill(gateway.id());
+    assert_eq!(read("b-1").await, warm, "a cached read skips the Gateway");
+    assert!(bound(client, bound_list(None), "").await.is_err());
+    Handle::current().restart(gateway.id());
+    until("the Gateway is back", || async {
+        bound(client, KvOp::Delete { key: "b-2".into() }, "")
+            .await
+            .ok()
+    })
+    .await;
+    assert_eq!(
+        rest(CACHES[0], "GET", &format!("{root}/values/b-2"), "")
+            .await
+            .0,
+        404
+    );
+}
+
 #[allow(clippy::disallowed_methods)] // madsim's simulated system clock supplies API expiry timestamps.
 fn now_seconds() -> u64 {
     std::time::SystemTime::now()
@@ -659,7 +820,7 @@ async fn scenario() -> Vec<String> {
             bedrock_quicksilver::run(service(&name, ip))
         });
     }
-    spawn("gateway", GATEWAY, || {
+    let gateway = spawn("gateway", GATEWAY, || {
         bedrock_gateway::run(GatewayConfig {
             node: node("gateway", GATEWAY),
             relays: addresses(&RELAYS),
@@ -852,7 +1013,7 @@ async fn scenario() -> Vec<String> {
                 (200, b"rest-value".to_vec()),
                 "the cell cache serves without an awake holder"
             );
-            let (bound_value, revision) = kv::get(&client, &rest_namespace, b"cached", 1)
+            let (bound_value, revision) = kv::get(&client, "tenant", REST_NS, b"cached", 1)
                 .await
                 .unwrap();
             assert_eq!(revision, 1);
@@ -927,6 +1088,8 @@ async fn scenario() -> Vec<String> {
                     .0,
                 404
             );
+            binding_matches_rest(&client, &root, gateway).await;
+            trace.push("Worker binding matches REST".into());
             sleep(Duration::from_secs(61)).await;
             assert_eq!(rest(CACHES[0], "GET", &format!("{root}/values/ttl?min_revision=5"), "").await.0, 404);
             let warm_started = bedrock_lib::monotonic_now();

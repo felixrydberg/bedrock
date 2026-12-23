@@ -254,6 +254,7 @@ async fn worker_request(revision: u64, bundle: &Bytes) -> String {
         sandbox.clone(),
         Arc::new(ClientServices {
             client: Arc::new(client()),
+            directory: Arc::new(bedrock_lib::kv::DirectoryView::new(Arc::new(client()))),
             publisher: None,
         }),
     );
@@ -362,6 +363,9 @@ async fn compiled_cache(revision: u64) -> String {
             let services = Published {
                 inner: ClientServices {
                     client: Arc::new(self::client()),
+                    directory: Arc::new(bedrock_lib::kv::DirectoryView::new(Arc::new(
+                        self::client(),
+                    ))),
                     publisher: Some(Arc::new(Publisher {
                         origin: Memory::shared(),
                         bulks: Arc::new(WriteApi {

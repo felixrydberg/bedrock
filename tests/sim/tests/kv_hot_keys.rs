@@ -346,7 +346,7 @@ async fn read(
     let client = &directory.client;
     let reply = match route {
         Route::Binding => {
-            let (value, _) = kv::get(directory, &record(), key, 0).await?;
+            let (value, _) = kv::get(directory, &record().tenant, NS, key, 0).await?;
             return Ok(value.map(|stored| stored.value));
         }
         Route::Preferred => preferred(client, key).await?,
