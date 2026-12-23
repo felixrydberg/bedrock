@@ -519,6 +519,7 @@ async fn a_call_ends_its_asset_bodies() {
             code: Bytes::from_static(b"keep"),
             settings: Settings::default(),
             compiled: None,
+            secrets: ResolvedSecrets::default(),
         }))
         .await
         .unwrap();
@@ -1064,6 +1065,7 @@ async fn a_hung_compile_holds_no_request() {
         code: Bytes::from_static(CODE),
         settings: Settings::default(),
         compiled: None,
+        secrets: ResolvedSecrets::default(),
     });
     for _ in 0..COMPILES {
         executor.compile(Hash::of(CODE), source.clone());

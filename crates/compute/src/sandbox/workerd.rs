@@ -41,6 +41,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch};
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{Bundle, Call, HostChannel, HostOp, HostReply, Loaded, Sandbox, Target, WorkerdConfig};
 use crate::runtime::Error;
@@ -165,18 +166,32 @@ impl Sandbox for Workerd {
                 "invalid compatibility date {date:?}"
             )));
         }
-        let env = json!({
-            "vars": settings.vars,
+        // Secrets are merged solely into this ephemeral isolate config; never persisted or logged.
+        let merged_vars = bundle.secrets.merge_vars(&settings.vars);
+        let mut env = json!({
+            "vars": merged_vars.as_map(),
             "bindings": settings.bindings.iter().map(|b| json!({
                 "name": b.name, "durable_object": b.durable_object, "region": b.region, "d1": b.d1,
                 "kv": b.kv,
                 "assets": b.assets,
             })).collect::<Vec<_>>(),
         });
+        let env_bytes = Zeroizing::new(env.to_string().into_bytes());
+        if let Some(vars) = env
+            .get_mut("vars")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for value in vars.values_mut() {
+                if let serde_json::Value::String(mut text) = std::mem::take(value) {
+                    text.zeroize();
+                }
+            }
+        }
+        drop(merged_vars);
         for (name, contents) in [
             ("shim.js", SHIM.as_bytes()),
             ("user.js", bundle.code.as_ref()),
-            ("settings.json", env.to_string().as_bytes()),
+            ("settings.json", env_bytes.as_slice()),
             ("config.capnp", config(&dir, date).as_bytes()),
         ] {
             std::fs::write(dir.join(name), contents).map_err(io("files"))?;
@@ -285,6 +300,22 @@ impl Drop for Process {
         }
         if let Some(server) = &self.server {
             server.abort();
+        }
+        // Scrub `settings.json` (which holds merged plaintext secrets) before removing the directory.
+        let settings_path = self.dir.join("settings.json");
+        if let Ok(meta) = std::fs::metadata(&settings_path)
+            && let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(&settings_path)
+        {
+            use std::io::Write;
+            let zeros = [0u8; 4096];
+            let mut remaining = meta.len();
+            while remaining > 0 {
+                let chunk = remaining.min(zeros.len() as u64) as usize;
+                if file.write_all(&zeros[..chunk]).is_err() {
+                    break;
+                }
+                remaining -= chunk as u64;
+            }
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }

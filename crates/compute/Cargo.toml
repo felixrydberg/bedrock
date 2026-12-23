@@ -30,10 +30,13 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 libc = "0.2"
+zeroize.workspace = true
 
 [dev-dependencies]
+bedrock-compute = { path = ".", features = ["test-support"] }
 bedrock-lib = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
+tokio-stream = { version = "0.1", features = ["net"] }
 
 [lints]
 workspace = true

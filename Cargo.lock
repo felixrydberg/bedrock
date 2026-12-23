@@ -322,6 +322,7 @@ name = "bedrock-compute"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bedrock-compute",
  "bedrock-lib",
  "futures-util",
  "http-body-util",
@@ -336,6 +337,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlite-plugin",
+ "tokio-stream",
  "tracing",
  "zeroize",
 ]
