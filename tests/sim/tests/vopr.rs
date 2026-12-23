@@ -74,17 +74,7 @@ use tokio::time::{Instant, sleep};
 /// Seeds that still fail: the bugs left to fix. The check fails until this is empty. A failing seed goes here first, with what
 /// it found and where the fix belongs, then moves to [`REGRESSIONS`] with its fix. A failure that turns out to be a harness
 /// mistake is fixed in the harness, and its seed leaves the list.
-const OPEN: &[(u64, &str)] = &[
-    // Product (#101 / B-60): a Quicksilver owner serves its placed range at revision 0 ("absent") after writes to it were
-    // acknowledged, so a Gateway answers 404 for an active Worker. quicksilver-3 does at 18 s, amid relay restarts; the fix
-    // belongs in the readiness of a new range owner. Also soak seed 1 at `BEDROCK_VOPR_SECONDS=3600`.
-    (188, ALL),
-    // Product (#101 / B-60): cdn-2 stays unhealthy for `cdn` after faults stop (RedundancyRestored). Five cache failures in a
-    // row quarantined its artifact cache, which nothing rebuilds (`crates/cdn/src/artifact_storage.rs`). Seeds 219 and
-    // 404 fail the same way. Also soak seed 9 at `BEDROCK_VOPR_SECONDS=3600`: a namespace delete answers 404 after only
-    // 503s; unclassified.
-    (27, ALL),
-];
+const OPEN: &[(u64, &str)] = &[];
 
 /// Representative seeds that found a product or harness bug, now fixed, under the bug and the directed regression test
 /// that holds the fix without the seed. Harness changes move what a seed does, so that test is the lasting proof.
@@ -101,7 +91,17 @@ const OPEN: &[(u64, &str)] = &[
 ///   seed 2 to `a_fence_from_its_own_reopen_does_not_stop_a_single_voter`.
 /// - 90003 was traced only at `BEDROCK_VOPR_SECONDS=86400` (`only_the_relay_a_recovery_entered_needs_a_slot`). It
 ///   passes at 43200 with the fix; the full day was never rerun.
+/// - Soak seed 1 (#219) and soak seed 9 (the #222 run) at `BEDROCK_VOPR_SECONDS=3600`, under the deployment load
+///   (#101 / B-60).
 const REGRESSIONS: &[(u64, &str)] = &[
+    // relays/client (#219): a split turned an untrusted copy into an empty one that answered "absent" at revision 0, so a
+    // Gateway answered 404 for an active Worker. `splitting_an_untrusted_copy_never_serves_a_kept_part_without_data`.
+    (188, ALL),
+    // cdn/artifact_storage (#222): a quarantined artifact cache was not rebuilt until the node restarted.
+    // `a_quarantined_cache_is_rebuilt_without_a_restart`.
+    (27, ALL),
+    (219, ALL),
+    (404, ALL),
     // relays.rs (#77 / B-58): recovery confirmed only at live head stalled slots under steady KV writes.
     // `a_recovery_under_steady_writes_is_confirmed_at_its_target`.
     (229, ALL),
@@ -2748,16 +2748,17 @@ fn deliberate_bugs_break_their_invariants() {
             ..Options::default()
         };
         // A served read can meet an engine bug before the sampled copies do, whichever the schedule gives first (#77 /
-        // B-58, user decision 2026-12-05).
-        let served = match bug {
-            Deliberate::Engine(_) => Some("MinRevisionReads"),
+        // B-58, user decision 2026-12-05). The deployer is such a reader: it finds the record it just wrote gone.
+        let served: &[&str] = match bug {
+            Deliberate::Engine(Bug::DropData) => &["MinRevisionReads", "Activated"],
+            Deliberate::Engine(_) => &["MinRevisionReads"],
             // A shifted revision lands on another write's sequence, or on none.
-            Deliberate::Garble(Garble::KvPut | Garble::KvDelete) => Some("NoLostAck"),
-            _ => None,
+            Deliberate::Garble(Garble::KvPut | Garble::KvDelete) => &["NoLostAck"],
+            _ => &[],
         };
         match simulate(11, options) {
             Err(violation) => assert!(
-                violation.invariant == invariant || Some(violation.invariant) == served,
+                violation.invariant == invariant || served.contains(&violation.invariant),
                 "{bug:?}: {violation}"
             ),
             Ok(_) => panic!("{bug:?} went unnoticed"),
