@@ -18,8 +18,9 @@
 //! The process, its files and its sockets go when the [`Loaded`] is dropped. File and process access stays here.
 //!
 //! Limits (S-26, Linux only): a watchdog kills the process when its anonymous and swapped memory passes the bundle's
-//! limit by [`RUNTIME_MB`], or when its main thread burns the CPU stall limit without answering a ping. An rlimit set
-//! once it listens catches a single allocation between two looks. workerd can enforce none of these itself.
+//! limit by [`RUNTIME_MB`], when its main thread burns the CPU stall limit without answering a ping, or when code an event
+//! left behind (workerd's own `waitUntil`) keeps burning CPU with no call in progress. An rlimit set once it listens
+//! catches a single allocation between two looks. workerd can enforce none of these itself.
 // Adapter code: the bundle's files and the workerd child process are OS resources by design (B-23a); the module is not
 // built under madsim.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -60,6 +61,8 @@ const RUNTIME_MB: u64 = 64;
 /// The CPU a process burns after an answered ping before it is pinged again: more than a ping costs, so an idle process
 /// is left alone.
 const PING_AFTER: Duration = Duration::from_millis(20);
+/// The CPU a process may burn after its last call ended, plus a tenth of the time since: garbage collection, not work.
+const LEFT_BEHIND: Duration = Duration::from_secs(1);
 
 pub struct Workerd {
     config: WorkerdConfig,
@@ -162,7 +165,7 @@ impl Sandbox for Workerd {
             child: Arc::default(),
             stopped: Arc::default(),
             calls: Calls::default(),
-            next: AtomicU64::new(0),
+            next: Arc::default(),
             server: None,
             watchdog: None,
         };
@@ -218,6 +221,8 @@ impl Sandbox for Workerd {
                 process.child.clone(),
                 process.stopped.clone(),
                 process.dir.clone(),
+                process.next.clone(),
+                process.calls.clone(),
                 (memory + RUNTIME_MB) << 10,
                 limits.cpu_stall(),
             )));
@@ -238,7 +243,8 @@ impl Sandbox for Workerd {
         }
         backstop(pid, memory);
         // It listens before it has run the bundle's top level: wait for that too, so a kill while loading fails the
-        // launch.
+        // launch. The stall limit runs out first, so code that spins there is stopped by it, not retried on another host.
+        let deadline = deadline + limits.cpu_stall();
         let loaded = tokio::time::timeout_at(deadline, ping(&process.dir)).await;
         if let Some(limit) = process.limit_hit().await {
             return Err(Error::Limit(limit));
@@ -312,11 +318,14 @@ async fn ping(dir: &Path) -> Result<(), Error> {
 }
 
 /// Kills the process once it passes a limit, noting which; ends with the process.
+#[allow(clippy::too_many_arguments)] // What it watches, and the limits.
 async fn watchdog(
     pid: u32,
     child: Arc<Mutex<Option<Child>>>,
     stopped: Arc<OnceLock<Limit>>,
     dir: PathBuf,
+    started: Arc<AtomicU64>,
+    calls: Calls,
     memory_kib: u64,
     stall: Duration,
 ) {
@@ -332,13 +341,37 @@ async fn watchdog(
         }
     };
     let (mut seen, mut answered) = (Duration::ZERO, Duration::ZERO);
-    let mut pinged: Option<(tokio::task::JoinHandle<()>, Duration)> = None;
+    // Dropped with the process, which aborts it.
+    let mut pinged: Option<(tokio::task::JoinSet<()>, Duration)> = None;
+    // The calls started so far, and when and at what CPU time the last one was seen running.
+    let (mut count, mut last) = (0, None);
     loop {
         tokio::time::sleep(WATCH).await;
-        let Some(now) = cpu(pid) else { return };
-        if pinged.as_ref().is_some_and(|(p, _)| p.is_finished()) {
+        let exited = child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .is_none_or(|child| !matches!(child.try_wait(), Ok(None)));
+        if exited {
+            return;
+        }
+        // A host out of file descriptors cannot look, and looks again.
+        let Some(now) = cpu(pid) else { continue };
+        if pinged
+            .as_mut()
+            .is_some_and(|(ping, _)| ping.try_join_next().is_some())
+        {
             pinged = None;
             answered = now;
+        }
+        let begun = started.load(Ordering::Relaxed);
+        if std::mem::replace(&mut count, begun) != begun
+            || !calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        {
+            last = Some((bedrock_lib::monotonic_now(), now));
         }
         // Nothing ran, so nothing was allocated or stalled.
         if std::mem::replace(&mut seen, now) == now {
@@ -347,12 +380,23 @@ async fn watchdog(
         if status_kib(pid, &["RssAnon:", "VmSwap:"]).is_some_and(|used| used > memory_kib) {
             return kill(Limit::Memory);
         }
+        if last.is_some_and(|(at, then)| now.saturating_sub(then) > LEFT_BEHIND + at.elapsed() / 10)
+        {
+            return kill(Limit::Cpu);
+        }
         match &pinged {
             Some((_, sent)) if now.saturating_sub(*sent) > stall => return kill(Limit::Cpu),
-            None if now.saturating_sub(answered) > PING_AFTER => {
+            // Until it has its socket it runs no code of the bundle.
+            None if now.saturating_sub(answered) > PING_AFTER
+                && dir.join("worker.sock").exists() =>
+            {
                 let dir = dir.clone();
-                let task = tokio::spawn(async move {
-                    let _ = ping(&dir).await;
+                let mut task = tokio::task::JoinSet::new();
+                // Only an answer ends it: a stalled process refuses connections once its queue is full.
+                task.spawn(async move {
+                    while ping(&dir).await.is_err() {
+                        tokio::time::sleep(WATCH).await;
+                    }
                 });
                 pinged = Some((task, now));
             }
@@ -431,7 +475,7 @@ struct Process {
     /// The limit the watchdog killed it for.
     stopped: Arc<OnceLock<Limit>>,
     calls: Calls,
-    next: AtomicU64,
+    next: Arc<AtomicU64>,
     server: Option<tokio::task::JoinHandle<()>>,
     watchdog: Option<tokio::task::JoinHandle<()>>,
 }

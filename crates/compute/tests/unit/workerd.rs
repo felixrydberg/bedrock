@@ -1401,6 +1401,7 @@ async fn assets_stream_through_workerd() {
 }
 
 const LIMIT_BUNDLE: &str = r#"
+import { waitUntil } from "cloudflare:workers";
 const kept = [];
 export default {
   async fetch(request) {
@@ -1411,6 +1412,9 @@ export default {
         for (const slice = Date.now() + 20; Date.now() < slice; ) {}
       }
     }
+    if (kind === "leave") waitUntil((async () => {
+      for (;; await new Promise((r) => setTimeout(r, 0))) for (const slice = Date.now() + 20; Date.now() < slice; ) {}
+    })());
     if (kind === "sleep") await new Promise((r) => setTimeout(r, 3000));
     if (kind === "hang") await new Promise(() => {});
     if (kind === "buffers") for (;;) kept.push(new Uint8Array(1 << 20).fill(1));
@@ -1430,6 +1434,39 @@ export default {
   },
 };
 "#;
+
+/// A stalled process whose queue is full refuses the ping: that is no answer, so it is killed all the same.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_refused_ping_does_not_hide_a_stall() {
+    let dir = std::env::temp_dir().join(format!("bwp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("worker.sock"), "").unwrap();
+    let spinning = Command::new("sh")
+        .args(["-c", "while :; do :; done"])
+        .spawn()
+        .unwrap();
+    let pid = spinning.id();
+    let child = Arc::new(Mutex::new(Some(spinning)));
+    let stopped = Arc::default();
+    let watch = watchdog(
+        pid,
+        child.clone(),
+        Arc::clone(&stopped),
+        dir.clone(),
+        Arc::default(),
+        Arc::default(),
+        1 << 20,
+        Duration::from_millis(300),
+    );
+    let ended = tokio::time::timeout(Duration::from_secs(20), watch).await;
+    let mut child = child.lock().unwrap().take().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(ended.is_ok(), "never killed");
+    assert_eq!(stopped.get(), Some(&Limit::Cpu));
+}
 
 /// A real workerd under the host's watchdog (S-26): a stall, or memory past the limit, kills the process with every
 /// call in it, and no other; code that yields, and garbage, are left alone.
@@ -1486,6 +1523,19 @@ async fn limits_kill_the_process_that_passes_them() {
     assert_eq!(loaded.limit_hit().await, Some(Limit::Cpu));
     assert!(!loaded.alive());
 
+    // workerd's own `waitUntil` outlives the event, and yields: nothing waits for it and no ping fails.
+    let left = launch(LIMIT_BUNDLE, 64, 0).await.unwrap();
+    assert_eq!(text(&call(&left, "leave").await.unwrap()), "ok");
+    for _ in 0..100 {
+        if !left.alive() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(left.limit_hit().await, Some(Limit::Cpu));
+    // The shortest stall limit still lets a bundle start.
+    drop(launch(LIMIT_BUNDLE, 64, 50).await.unwrap());
+
     for path in ["buffers", "wasm", "heap"] {
         let loaded = launch(LIMIT_BUNDLE, 64, 500).await.unwrap();
         let answer = call(&loaded, path).await;
@@ -1494,6 +1544,10 @@ async fn limits_kill_the_process_that_passes_them() {
     }
     const AT_LOAD: &str =
         "const kept = []; for (;;) kept.push(new Uint8Array(1 << 20).fill(1)); export default {};";
+    assert!(matches!(
+        launch("for (;;) {}", 64, 500).await,
+        Err(Error::Limit(Limit::Cpu))
+    ));
     match launch(AT_LOAD, 64, 500).await {
         Err(Error::Limit(Limit::Memory)) => {}
         Err(other) => panic!("loading over the limit: {other}"),

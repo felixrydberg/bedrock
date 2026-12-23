@@ -133,7 +133,8 @@ pub struct Limits {
     /// alarm handler has [`ALARM_WALL`] instead.
     #[prost(uint32, tag = "1")]
     pub wall_ms: u32,
-    /// How long the code may run without yielding.
+    /// How long the bundle's process may run code without going idle or answering its host: one event that never yields,
+    /// or events whose code is ready at once, together.
     #[prost(uint32, tag = "2")]
     pub cpu_stall_ms: u32,
     /// The resident memory of the Worker's process on one host, in MiB.

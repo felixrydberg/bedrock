@@ -1220,6 +1220,73 @@ async fn customer_sql_has_a_deadline_and_a_result_budget() {
     });
 }
 
+/// An event that waited past its wall time runs nothing, and is no limit stop, which would end a sound object's wake.
+/// One with less than a second left can still call an object.
+#[tokio::test]
+async fn an_event_out_of_time_never_starts_and_a_short_one_calls_out() {
+    let services = Arc::new(Slow::default());
+    let (_, record) = services.deployment("", "", 0).await.unwrap();
+    let settings = Settings {
+        limits: Some(deploy::Limits {
+            wall_ms: 900,
+            ..Default::default()
+        }),
+        ..record.settings().unwrap()
+    };
+    let mut sandbox = TestSandbox::default();
+    sandbox.code.insert(
+        b"call".to_vec(),
+        Arc::new(|_, _, host| {
+            Box::pin(async move {
+                let op = HostOp::Fetch {
+                    binding: "OBJ".into(),
+                    id: format!("eu_{}", "a".repeat(26)),
+                    method: "GET".into(),
+                    url: "https://object/".into(),
+                    headers: Vec::new(),
+                };
+                match host.handle(op, Bytes::new()).await? {
+                    HostReply::Response(response) => Ok(response),
+                    other => panic!("{other:?}"),
+                }
+            })
+        }),
+    );
+    let loaded = sandbox
+        .launch(Arc::new(Bundle {
+            hash: Hash::of(b"call"),
+            code: Bytes::from_static(b"call"),
+            settings: settings.clone(),
+            compiled: None,
+        }))
+        .await
+        .unwrap();
+    let mut running = Running {
+        arrived: Some(bedrock_lib::monotonic_now()),
+        loaded,
+        target: Target::Worker,
+        host: Arc::new(Host {
+            storage: None,
+            settings: Arc::new(settings),
+            deployment_id: String::new(),
+            record,
+            services: services.clone(),
+            worker_assets: Semaphore::new(0).into(),
+            alarm_written: AtomicBool::new(false),
+            object: None,
+        }),
+    };
+    let fetch = || Call::Fetch(pb::HttpRequest::default());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    match running.run(fetch(), Vec::new()).await {
+        Err(Error::Handler(detail)) => assert!(detail.contains("waited"), "{detail}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!services.finished.load(Ordering::SeqCst), "it ran");
+    running.arrived = None;
+    running.run(fetch(), Vec::new()).await.unwrap();
+}
+
 /// A deadline no test reaches.
 fn later() -> tokio::time::Instant {
     bedrock_lib::monotonic_now() + Duration::from_secs(3600)

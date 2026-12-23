@@ -866,7 +866,14 @@ impl Running {
             Call::Scheduled { .. } => limits.wall().min(bedrock_lib::cron::RUN_LIMIT),
             Call::Fetch(_) => limits.wall(),
         };
-        let deadline = self.arrived.unwrap_or_else(bedrock_lib::monotonic_now) + wall;
+        let now = bedrock_lib::monotonic_now();
+        let deadline = self.arrived.unwrap_or(now) + wall;
+        // Nothing ran, so the instance is sound: not a limit stop, which would end its wake.
+        if deadline <= now {
+            return Err(Error::Handler(
+                "the event waited for the object past its wall-time limit".into(),
+            ));
+        }
         let gate = Arc::new(Gate {
             host: self.host.clone(),
             open: RwLock::new(true),
@@ -933,7 +940,6 @@ impl Instance for Running {
     async fn invoke(&mut self, request: Vec<u8>) -> Result<Vec<u8>, Error> {
         let mut request = pb::HttpRequest::decode(request.as_slice())
             .map_err(|e| Error::Handler(format!("not an HTTP request: {e}")))?;
-        // The chain is the host's: the code never sees it, and a Worker starts its own.
         let mut callers = Vec::new();
         // An object answers only its owner's deployments, as a D1 database does (#206). The code never sees the owner.
         if matches!(self.target, Target::Object { .. }) {
@@ -1072,15 +1078,18 @@ impl HostChannel for Gate {
             ));
         }
         // The permit is held until a failure is recorded, so the closing gate sees it.
-        // A call out ends with the event; a stub's a second sooner, so the code can still answer its failure. Storage ops are not cancelled: a commit left half-way fences the storage.
+        // A call out ends with the event; a stub's sooner, by a second or half of a shorter time left, so the code can
+        // still answer its failure. Storage ops are not cancelled: a commit left half-way fences the storage.
         let remote = matches!(
             op,
             HostOp::Fetch { .. } | HostOp::D1 { .. } | HostOp::Kv { .. } | HostOp::Asset { .. }
         );
-        let until = match op {
-            HostOp::Fetch { .. } => self.deadline - STUB_MARGIN,
-            _ => self.deadline,
-        };
+        let mut left = self
+            .deadline
+            .saturating_duration_since(bedrock_lib::monotonic_now());
+        if matches!(op, HostOp::Fetch { .. }) {
+            left -= STUB_MARGIN.min(left / 2);
+        }
         // Boxed: a stub's call nests another event's future in this one.
         let handled =
             Box::pin(
@@ -1088,8 +1097,6 @@ impl HostChannel for Gate {
                     .handle(op, body, &self.bodies, self.deadline, &self.callers),
             );
         let handled = if remote {
-            // madsim has no `timeout_at`.
-            let left = until.saturating_duration_since(bedrock_lib::monotonic_now());
             tokio::time::timeout(left, handled)
                 .await
                 .unwrap_or_else(|_| {
