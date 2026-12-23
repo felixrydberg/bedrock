@@ -9,6 +9,7 @@ use serde::Deserialize;
 
 use super::super::Operation;
 use super::super::materialized::{Retention, validate_scope};
+use super::super::quorum::LogMetrics;
 use crate::admin::Admin;
 use crate::storage::namespace::NamespaceFactory;
 use crate::storage::{ErrorContext, StorageEngine, StorageError};
@@ -153,7 +154,9 @@ pub struct Group {
     pub writes: Vec<String>,
     /// This node's failure domain, which a removal checks.
     pub domain: String,
-    /// The local fsynced log.
+    /// Which writer group this is on its node: the logical log it owns in `engine`.
+    pub group: u64,
+    /// The node's fsynced log store, which every group on it shares.
     pub engine: Arc<dyn StorageEngine>,
     /// Raft traffic to the other members; `None` for a writer that never has any.
     pub peers: Option<Arc<Peers>>,
@@ -167,13 +170,17 @@ pub struct Group {
 pub struct PersistenceMetrics {
     pub(super) commit: Option<Histogram>,
     pub(super) persistence_lag: Gauge,
+    pub(in crate::replication) log: LogMetrics,
 }
 
 impl PersistenceMetrics {
     pub fn new(admin: &Admin) -> Self {
         let commit = Histogram::new(exponential_buckets(0.0005, 2.0, 16));
+        let fsync = Histogram::new(exponential_buckets(0.000_05, 2.0, 16));
+        let entries = Histogram::new(exponential_buckets(1.0, 2.0, 11));
         let metrics = Self {
             commit: Some(commit.clone()),
+            log: LogMetrics(Some((fsync.clone(), entries.clone()))),
             ..Self::default()
         };
         admin.register(
@@ -185,6 +192,16 @@ impl PersistenceMetrics {
             "writer_persistence_lag_entries",
             "Log entries between the leader's applied index and the oldest unpersisted one",
             metrics.persistence_lag.clone(),
+        );
+        admin.register(
+            "write_log_fsync_seconds",
+            "Time of each synced write of the Raft log",
+            fsync,
+        );
+        admin.register(
+            "write_log_fsync_entries",
+            "Log entries saved by each synced write of the Raft log",
+            entries,
         );
         metrics
     }
@@ -228,15 +245,22 @@ pub struct Positions {
     pub tail: usize,
 }
 
-pub(super) fn unavailable(detail: &str) -> StorageError {
-    StorageError::Unavailable(ErrorContext {
+pub(super) fn writer_context(detail: &str) -> ErrorContext {
+    ErrorContext {
         engine: "writer",
         instance: "api".into(),
         file: None,
         partition: None,
         detail: detail.into(),
-    })
+    }
 }
+
+pub(super) fn unavailable(detail: &str) -> StorageError {
+    StorageError::Unavailable(writer_context(detail))
+}
+
+/// Why a fenced leadership opens no database.
+pub(super) const STALE: &str = "another writer took the store from this leader";
 
 pub(super) fn fenced(dataset: &str, namespace: &str, detail: String) -> StorageError {
     StorageError::Fenced(ErrorContext {

@@ -25,7 +25,7 @@ are deployment choices; this guide covers Kubernetes, Docker hosts and bare meta
   write listener has no age limit. A long-lived session can therefore outlive its peer's certificate. Cut a machine off
   at the network layer when that matters.
 - **Not covered:** the admin endpoint (`/metrics`, `/health`, `/ready`) stays plain HTTP without
-  authentication. Bind `admin_listen` to loopback or a private interface. S3 traffic uses the provider's HTTPS.
+  authentication. Bind `admin_listen` to loopback or a private interface. A `kv` node's `/hot-keys` there names customer keys (#207). S3 traffic uses the provider's HTTPS.
 
 ```toml
 [tls]

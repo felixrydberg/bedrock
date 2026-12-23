@@ -161,7 +161,7 @@ run them.
 
 - **Not modelled:** the root itself (`raft_writer.tla` and `raft_members.tla` do that), failure detection, fsync of
   replica logs (accepted appends are durable here; `raft_writer.tla` checks the buffered-versus-fsynced boundary and
-  B-65 owns the shared log store), retries and revisions (`raft_writer.tla`), and log truncation.
+  B-65 built the shared log store), retries and revisions (`raft_writer.tla`), and log truncation.
 - **No liveness.** `CanFailOver` shows that a retry is possible, not that the refused sequencer's report starts one.
 - **Two-entry logs.** Every term needs its own entry before it can commit or read, so once two terms have committed, a
   third can be appointed but do neither. Three successive terms that each commit are not covered.
@@ -192,6 +192,6 @@ system datasets (Quicksilver, CDN retention), which have a far lower write rate.
 | Risk | A Bedrock-owned replication protocol in the write path; this model checks it only within the bounds above | Multi-raft plumbing around a single-group library, plus a root for assignment anyway, so two authorities in the write path |
 
 Decision: record appointed sequencers as the design for more than one writer group, and build none of it now.
-One group serves the remaining system datasets; measure before adding a second. B-65 proceeds with the single group
-and keys its log store by group id, which is all it needs to support more groups later. Building it needs its own
+One group serves the remaining system datasets; measure before adding a second. B-65 keeps the single group
+and keys its log store by group ID, which is all the store needs to hold more groups later. Building it needs its own
 issue; `future-development.md` points here.

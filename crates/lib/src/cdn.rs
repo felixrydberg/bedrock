@@ -25,6 +25,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::http::StatusCode;
+use futures_util::stream::{self, BoxStream, StreamExt};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use tokio_stream::Stream;
@@ -245,9 +246,13 @@ pub fn span(offset: u64, length: u64, size: u64) -> Result<Range<u64>, Status> {
 /// methods with `Unsupported`, and nothing is collected.
 #[async_trait]
 pub trait Origin: Send + Sync {
-    /// Stores `bytes` under `hash`, and its [`Manifest`], each as a new version; storing an artifact that exists
-    /// succeeds.
-    async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()>;
+    /// Stores the `size` bytes of `body` under `hash`, and their [`Manifest`], each as a new version; storing an artifact
+    /// that exists succeeds. Nothing is stored unless `body` ends without an error.
+    async fn put(&self, hash: &Hash, size: u64, body: Body) -> StorageResult<()>;
+    /// [`Origin::put`] of bytes already in memory.
+    async fn put_bytes(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()> {
+        self.put(hash, bytes.len() as u64, once(bytes)).await
+    }
     /// The bytes stored under `hash`, or `Ok(None)`. An artifact over [`BUDGET`] is `Unsupported`: read it in ranges.
     async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>>;
     /// `range` of the bytes stored under `hash`, or `Ok(None)`. Readers check each chunk against the manifest.
@@ -278,6 +283,45 @@ pub trait Origin: Send + Sync {
         let error = unsupported(&Hash([0; 32]), "this origin cannot list");
         Box::pin(tokio_stream::once(Err(error)))
     }
+}
+
+/// `bytes` as a body of one piece.
+fn once(bytes: Bytes) -> Body {
+    Box::pin(stream::iter([Ok(bytes)]))
+}
+
+/// All of `body` in one buffer: only for a body known to be small.
+pub async fn collect(mut body: Body) -> StorageResult<Bytes> {
+    let mut whole = Vec::new();
+    while let Some(piece) = body.next().await {
+        whole.extend_from_slice(&piece?);
+    }
+    Ok(whole.into())
+}
+
+/// `body`, ending in [`StorageError::Corruption`] unless it is exactly the `size` bytes named `sha256`.
+fn verified(sha256: Hash, size: u64, body: Body) -> Body {
+    let mismatch = move || {
+        let detail = "bytes do not match the expected SHA-256 and size";
+        StorageError::Corruption(error_context("publisher", &sha256, detail))
+    };
+    let state = Some((body, Sha256::new(), 0));
+    Box::pin(stream::unfold(state, move |state| async move {
+        let (mut body, mut hasher, mut read) = state?;
+        match body.next().await {
+            Some(Ok(piece)) => {
+                read += piece.len() as u64;
+                hasher.update(&piece);
+                if read > size {
+                    return Some((Err(mismatch()), None));
+                }
+                Some((Ok(piece), Some((body, hasher, read))))
+            }
+            Some(Err(error)) => Some((Err(error), None)),
+            None => (read != size || Hash(hasher.finalize().into()) != sha256)
+                .then(|| (Err(mismatch()), None)),
+        }
+    }))
 }
 
 /// The objects of an [`Origin`], read as they are taken.
@@ -390,12 +434,15 @@ mod s3 {
     use axum::body::Bytes;
     use object_store::path::Path;
     use object_store::signer::{Method, SignedUrlOptions, Signer};
-    use object_store::{GetOptions, ObjectStore, ObjectStoreExt, PutMode};
+    use object_store::{
+        Attribute, GetOptions, MultipartUpload, ObjectStore, ObjectStoreExt, PutMode,
+        PutMultipartOptions, PutPayload,
+    };
     use tokio_stream::StreamExt;
 
     use super::{
-        BUDGET, Body, Hash, Listing, Manifest, Object, Origin, Version, error_context,
-        manifest_path, object_path, over_budget,
+        BUDGET, Body, Chunker, Hash, Listing, Manifest, Object, Origin, Version, collect,
+        error_context, manifest_path, object_path, over_budget,
     };
     use crate::s3::{get_checked, get_checked_within, put_checked};
     use crate::storage::{StorageError, StorageResult};
@@ -437,9 +484,81 @@ mod s3 {
             .unwrap_or_default()
     }
 
+    /// A multipart upload, aborted when dropped before it completes: on an error, or when the publish is cancelled.
+    /// The bucket's lifecycle rule aborts what a crash leaves (`cdn.md` §3).
+    struct Unfinished(Option<Box<dyn MultipartUpload>>);
+
+    impl Drop for Unfinished {
+        fn drop(&mut self) {
+            if let (Some(mut upload), Ok(runtime)) =
+                (self.0.take(), tokio::runtime::Handle::try_current())
+            {
+                runtime.spawn(async move {
+                    if upload.abort().await.is_err() {
+                        tracing::warn!("abort failed; the bucket lifecycle rule removes the parts");
+                    }
+                });
+            }
+        }
+    }
+
+    impl S3 {
+        /// Uploads `body` in [`BUDGET`] parts, holding one at a time, and builds its manifest as the bytes pass.
+        /// [`super::LARGEST`] takes 640 of the 10,000 parts S3 allows.
+        async fn put_parts(&self, hash: &Hash, mut body: Body) -> StorageResult<()> {
+            let failed = || unavailable(hash, "artifact upload failed");
+            let mut options = PutMultipartOptions::default();
+            options.attributes.insert(
+                Attribute::Metadata("sha256".into()),
+                hash.to_string().into(),
+            );
+            let upload = self
+                .store
+                .put_multipart_opts(&object_path(hash).into(), options)
+                .await
+                .map_err(|_| failed())?;
+            let mut upload = Unfinished(Some(upload));
+            let mut chunker = Chunker::default();
+            // Copied into one buffer, so a source of tiny pieces costs no more than its bytes.
+            let mut part = Vec::with_capacity(BUDGET as usize);
+            loop {
+                let next = body.next().await.transpose()?;
+                let last = next.is_none();
+                let mut piece = next.unwrap_or_default();
+                chunker.update(&piece);
+                while part.len() + piece.len() >= BUDGET as usize || (last && !part.is_empty()) {
+                    let room = BUDGET as usize - part.len();
+                    part.extend_from_slice(&piece.split_to(piece.len().min(room)));
+                    let payload = PutPayload::from(std::mem::take(&mut part));
+                    let upload = upload.0.as_mut().expect("unfinished");
+                    upload.put_part(payload).await.map_err(|_| failed())?;
+                    part.reserve_exact(BUDGET as usize);
+                }
+                if last {
+                    break;
+                }
+                part.extend_from_slice(&piece);
+            }
+            // The manifest before the artifact appears, so every artifact stored has one.
+            let manifest = chunker.finish().encode();
+            let path = manifest_path(hash).into();
+            put_checked(&*self.store, &path, manifest, PutMode::Overwrite)
+                .await
+                .map_err(|_| failed())?;
+            let pending = upload.0.as_mut().expect("unfinished");
+            pending.complete().await.map_err(|_| failed())?;
+            upload.0 = None;
+            Ok(())
+        }
+    }
+
     #[async_trait]
     impl Origin for S3 {
-        async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()> {
+        async fn put(&self, hash: &Hash, size: u64, body: Body) -> StorageResult<()> {
+            if size > BUDGET {
+                return self.put_parts(hash, body).await;
+            }
+            let bytes = collect(body).await?;
             // The manifest first, so every artifact stored from now on has one. Both overwrite, so each publish makes
             // versions a concurrent GC never deletes (#92 / B-44).
             let manifest = Manifest::of(&bytes).encode();
@@ -655,7 +774,8 @@ pub type Changes = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 /// Why a publish or release stopped. Nothing it wrote needs undoing: rerun it, or release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    /// The request can never succeed: a malformed key or row, a duplicate path, or a change over the bulk cap.
+    /// The request can never succeed: a malformed key or row, a duplicate path, a change over the bulk cap, or an artifact
+    /// that is not the bytes claimed or is over [`LARGEST`].
     Invalid(String),
     /// S3 or the write API failed after every attempt; a rerun may succeed.
     Unavailable(String),
@@ -787,11 +907,47 @@ impl Bulks for WriteApi {
 
 /// One artifact of a deployment: a static asset served at `path`, or the Worker bundle (`path: None`), which gets a ref
 /// key and no path row.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct File {
     pub path: Option<String>,
     pub content_type: String,
-    pub bytes: Bytes,
+    /// What `source` must yield: a publish of other bytes is refused.
+    pub sha256: Hash,
+    pub size: u64,
+    pub source: Source,
+}
+
+/// Opens an artifact's bytes from the start; a publish opens it again to retry or repeat an upload. It must yield the same
+/// bytes each time: a repeat runs after the ref keys are written, which stay when it fails.
+pub type Source = Arc<dyn Fn() -> Body + Send + Sync>;
+
+impl File {
+    /// A file already in memory.
+    pub fn new(
+        path: Option<String>,
+        content_type: impl Into<String>,
+        bytes: impl Into<Bytes>,
+    ) -> Self {
+        let bytes = bytes.into();
+        File {
+            path,
+            content_type: content_type.into(),
+            sha256: Hash::of(&bytes),
+            size: bytes.len() as u64,
+            source: Arc::new(move || once(bytes.clone())),
+        }
+    }
+}
+
+impl fmt::Debug for File {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("File")
+            .field("path", &self.path)
+            .field("content_type", &self.content_type)
+            .field("sha256", &self.sha256)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Attempts per upload or bulk before the step fails.
@@ -835,13 +991,26 @@ impl Publisher {
         let mut artifacts = BTreeMap::new();
         let mut paths = BTreeMap::new();
         for file in files {
-            let sha256 = Hash::of(&file.bytes);
-            artifacts.insert(sha256, file.bytes.clone());
+            let sha256 = file.sha256;
+            // The upload stops at the claimed size, so no more than this is ever stored.
+            if file.size > LARGEST {
+                return Err(Error::Invalid(format!(
+                    "{sha256} is {} bytes, over the {LARGEST}-byte limit",
+                    file.size
+                )));
+            }
+            // Only one source per hash is read and checked, so the others must claim the same size.
+            if artifacts
+                .insert(sha256, file)
+                .is_some_and(|other: &File| other.size != file.size)
+            {
+                return Err(Error::Invalid(format!("{sha256} appears with two sizes")));
+            }
             let Some(path) = &file.path else { continue };
             let row = PathRow {
                 sha256,
                 content_type: file.content_type.clone(),
-                size: file.bytes.len() as u64,
+                size: file.size,
             };
             let value = Some(row.encode()?);
             if paths
@@ -866,27 +1035,31 @@ impl Publisher {
         // Never skipped because the object exists: that would tell one tenant another stored the file (decision 14).
         // ponytail: one upload at a time; bound concurrency if large deployments publish too slowly.
         let mut uploads = Vec::new();
-        for (sha256, bytes) in &artifacts {
-            uploads.push((crate::monotonic_now(), sha256, bytes));
-            self.upload(sha256, bytes).await?;
+        for file in artifacts.values() {
+            uploads.push((crate::monotonic_now(), file));
+            self.upload(file).await?;
         }
         let retained = self.write(namespace, refs).await?;
         let committed = crate::monotonic_now();
-        for (began, sha256, bytes) in uploads {
+        for (began, file) in uploads {
             if committed.saturating_duration_since(began) >= RETAIN_WITHIN {
-                tracing::info!(%sha256, "artifact retained late; uploading it again");
-                self.upload(sha256, bytes).await?;
+                tracing::info!(sha256 = %file.sha256, "artifact retained late; uploading it again");
+                self.upload(file).await?;
             }
         }
         Ok(self.write(namespace, paths).await?.max(retained))
     }
 
-    async fn upload(&self, sha256: &Hash, bytes: &Bytes) -> Result<(), Error> {
+    async fn upload(&self, file: &File) -> Result<(), Error> {
         retry(|| async {
+            let body = verified(file.sha256, file.size, (file.source)());
             self.origin
-                .put(sha256, bytes.clone())
+                .put(&file.sha256, file.size, body)
                 .await
-                .map_err(|e| Error::Unavailable(e.to_string()))
+                .map_err(|e| match e {
+                    StorageError::Corruption(_) => Error::Invalid(e.to_string()),
+                    e => Error::Unavailable(e.to_string()),
+                })
         })
         .await
     }
@@ -983,7 +1156,8 @@ pub mod pb {
 pub const DEADLINE: Duration = Duration::from_secs(120);
 /// The slowest rate, in bytes a second, that a large transfer is given time for.
 const SLOWEST: u64 = 8 << 20;
-/// The largest artifact that transfers are given time for: 5 GiB, S3's largest single-request copy.
+/// The largest artifact: 5 GiB. [`Publisher::publish`] refuses a larger one, and `bedrock-cdn` gives a repair time for one
+/// this large.
 pub const LARGEST: u64 = 5 << 30;
 
 /// How long moving `size` bytes may take: [`DEADLINE`], plus time for what passes [`BUDGET`] at the slowest rate.
@@ -1071,6 +1245,58 @@ pub async fn get_artifact_whole(client: &Client, sha256: &Hash) -> Result<Option
         )));
     }
     Ok(Some(Bytes::from(body)))
+}
+
+/// `sha256`'s artifact of `size` bytes, in ranges of `piece` bytes (at most [`BUDGET`]), or `None` when S3 has none. The
+/// first range is read before this returns, each later one only when the stream is polled for it. A range that cannot
+/// be read, or comes short, is an error.
+pub async fn get_artifact_stream(
+    client: Arc<Client>,
+    sha256: Hash,
+    size: u64,
+    piece: u64,
+) -> Result<Option<BoxStream<'static, Result<Bytes, Status>>>, Status> {
+    if size == 0 {
+        let found = get_artifact(&client, &sha256).await?;
+        return Ok(found.map(|_| stream::empty().boxed()));
+    }
+    let Some(first) = get_piece(&client, &sha256, 0, size, piece).await? else {
+        return Ok(None);
+    };
+    let at = first.len() as u64;
+    let rest = stream::try_unfold(at, move |at| {
+        let client = client.clone();
+        async move {
+            if at == size {
+                return Ok(None);
+            }
+            let next = get_piece(&client, &sha256, at, size, piece)
+                .await?
+                .ok_or_else(|| Status::not_found(format!("artifact {sha256} is gone")))?;
+            let end = at + next.len() as u64;
+            Ok::<_, Status>(Some((next, end)))
+        }
+    });
+    let first = stream::once(async move { Ok(first) });
+    Ok(Some(first.chain(rest).boxed()))
+}
+
+/// Up to `piece` bytes from `at` of an artifact of `size` bytes; a short answer is an error.
+async fn get_piece(
+    client: &Client,
+    sha256: &Hash,
+    at: u64,
+    size: u64,
+    piece: u64,
+) -> Result<Option<Bytes>, Status> {
+    let end = (at + piece).min(size);
+    let got = get_artifact_range(client, sha256, at..end).await?;
+    if got.as_ref().is_some_and(|p| p.len() as u64 != end - at) {
+        return Err(Status::data_loss(format!(
+            "artifact {sha256} is shorter than its path row's {size} bytes"
+        )));
+    }
+    Ok(got)
 }
 
 /// The whole artifact for an empty `range`.

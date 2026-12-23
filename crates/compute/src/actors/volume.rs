@@ -67,6 +67,8 @@ use slot::{
 };
 #[cfg(test)]
 use state::{Next, Shared, State};
+#[cfg(test)]
+use writer::extend;
 
 #[cfg(test)]
 #[path = "../../tests/unit/volume.rs"]
