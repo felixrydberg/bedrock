@@ -18,6 +18,7 @@
 
 pub mod cdn;
 pub mod deploy;
+pub mod encryption;
 pub mod kv;
 pub mod operations;
 mod proxy;

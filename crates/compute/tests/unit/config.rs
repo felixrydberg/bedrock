@@ -21,3 +21,12 @@ fn compiled_needs_a_sandbox_with_a_compiled_form() {
     config.write_api.clear();
     assert!(config.validate(runtime()).is_err());
 }
+
+#[test]
+fn worker_secrets_resolver_region_must_match_node_region() {
+    assert!(validate_worker_secrets_region("eu", None).is_ok());
+    assert!(validate_worker_secrets_region("", Some("eu")).is_ok());
+    assert!(validate_worker_secrets_region("eu", Some("eu")).is_ok());
+    let err = validate_worker_secrets_region("eu", Some("us")).unwrap_err();
+    assert!(err.0.contains("us") && err.0.contains("eu"), "{err:?}");
+}

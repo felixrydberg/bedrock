@@ -8,6 +8,7 @@ pub mod metrics;
 pub mod openbao;
 pub mod providers;
 pub mod records;
+pub mod secrets;
 /// Simulated KMS/KEK provider for tests and madsim simulations; excluded from production builds.
 #[cfg(any(test, madsim, feature = "test-support"))]
 pub mod sim;

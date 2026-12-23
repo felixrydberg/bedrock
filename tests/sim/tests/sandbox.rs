@@ -119,7 +119,7 @@ impl Services for Platform {
         worker: &str,
         _: &str,
         _: u64,
-    ) -> Result<(String, Deployment), Error> {
+    ) -> Result<(String, Deployment, u64), Error> {
         assert_eq!(worker, "w");
         let record = Deployment {
             bundle: Hash::of(BUNDLE).0.to_vec(),
@@ -135,7 +135,7 @@ impl Services for Platform {
             owner: "tenant".into(),
             ..Default::default()
         };
-        Ok(("d".into(), record))
+        Ok(("d".into(), record, 0))
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(BUNDLE))
