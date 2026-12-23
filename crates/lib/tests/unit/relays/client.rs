@@ -1976,6 +1976,79 @@ fn splitting_a_range_without_a_consumer_follows_its_part_from_a_fresh_baseline()
     assert!(!part.validated());
 }
 
+/// A held range without a consumer that stored a confirmed position keeps it through a split, as it would through a restart.
+/// If the parts cannot be read back after the split committed, no group is left without its consumers: a reconnect would
+/// follow it from revision 1. The next pushed set adds the part again, and it still has its position.
+#[test]
+fn splitting_a_range_without_a_consumer_keeps_its_confirmed_position() {
+    use crate::storage::sim::{Access, Fault, SimEngine};
+    use pb::relay_request::Kind;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let kept = only(b"k");
+    for unreadable in [false, true] {
+        let armed = Arc::new(AtomicBool::new(false));
+        let written = Arc::new(AtomicBool::new(false));
+        let (fails, wrote) = (armed.clone(), written.clone());
+        let engine: Arc<dyn StorageEngine> = Arc::new(SimEngine::new(
+            "quicksilver",
+            Arc::new(move |access| {
+                if access == Access::Write {
+                    wrote.store(true, Ordering::SeqCst);
+                    return None;
+                }
+                (fails.load(Ordering::SeqCst) && wrote.load(Ordering::SeqCst))
+                    .then_some(Fault::Unavailable)
+            }),
+            None,
+            false,
+        ));
+        let names = Names::of("quicksilver", "deployments", &[], Some((0, 0)));
+        let mut stored = WriteBatch::default();
+        stored
+            .set_revision(names.marker.unwrap(), 1)
+            .set_revision(names.active, 1)
+            .set_revision(names.revision, 7);
+        engine.write(stored).unwrap();
+        written.store(false, Ordering::SeqCst);
+        armed.store(unreadable, Ordering::SeqCst);
+        let mut pushed = revoke_state(&engine, (0, 0));
+        pushed.groups.clear();
+        let change = ranges::Change {
+            held: (0, 0),
+            kept: vec![kept],
+            dropped: vec![(0, kept.0), (kept.1, 0)],
+        };
+        let requests = narrow(
+            "quicksilver",
+            &engine,
+            ranges::confirm(Some(&replaced()), "me", &change, &Default::default()).unwrap(),
+            &mut BTreeMap::new(),
+            &mut pushed,
+            &Mutex::new(Progress::default()),
+            &Watched::new(0),
+        );
+        armed.store(false, Ordering::SeqCst);
+        let group = ("quicksilver".to_owned(), kept);
+        assert_eq!(pushed.groups.contains_key(&group), !unreadable);
+        assert_eq!(requests.is_err(), unreadable);
+        if let Ok(requests) = requests {
+            let Some(Kind::Follow(follow)) = requests.last() else {
+                panic!("expected a follow");
+            };
+            assert_eq!(
+                follow.from_namespaces,
+                BTreeMap::from([("deployments".into(), 8)])
+            );
+        }
+        let part = Consumer::missing("quicksilver", kept, &engine, |(_, namespace, _)| {
+            namespace != "deployments"
+        })
+        .unwrap();
+        assert_eq!((part[0].validated(), part[0].resume()), (true, 8));
+    }
+}
+
 /// A held range that could not be read at start has no consumer. Followed again, it resumes after its stored position.
 #[tokio::test]
 async fn a_held_range_without_a_consumer_resumes_after_its_position() {

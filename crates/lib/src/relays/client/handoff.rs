@@ -465,9 +465,16 @@ pub(super) fn narrow(
             resumed => resumed?,
         };
         for consumer in resumed {
+            // The held range's own progress counts when no consumer knows better, as it would after a restart (#219). What
+            // an earlier attempt left on parts never does.
+            let trusted = range == change.held && !consumers.contains_key(&consumer.scope());
             consumer.retire(&mut batch);
             for &kept in &change.kept {
-                consumer.mark(&mut batch, kept);
+                if trusted {
+                    consumer.carry(&mut batch, kept);
+                } else {
+                    consumer.mark(&mut batch, kept);
+                }
             }
         }
     }
@@ -513,12 +520,14 @@ pub(super) fn narrow(
         if pushed.groups.contains_key(&(dataset.to_owned(), kept)) {
             continue;
         }
+        // Every namespace marked above, also those of a held range that was unreadable and so had no consumers (#219).
+        // Read before the group exists: if this fails, the next pushed set still adds the part and asks where it resumes.
+        let resumed = Consumer::resumed(&group, kept)?;
         pushed
             .groups
             .insert((dataset.to_owned(), kept), engine.clone());
         let mut from_namespaces = BTreeMap::new();
-        // Every namespace marked above, also those of a held range that was unreadable and so had no consumers (#219).
-        for consumer in Consumer::resumed(&group, kept)? {
+        for consumer in resumed {
             from_namespaces.insert(
                 consumer.target.selection.namespace.clone(),
                 consumer.resume(),
