@@ -171,22 +171,96 @@ fn a_repeated_cell_counts_once() {
 
 #[test]
 fn a_bundle_is_refused_over_the_limit_and_only_one_is_taken() {
-    let file = |path: Option<&str>, len: usize| File {
-        path: path.map(Into::into),
-        content_type: "application/javascript".into(),
-        bytes: vec![b'/'; len].into(),
+    let file = |path: Option<&str>, len: usize| {
+        File::new(
+            path.map(Into::into),
+            "application/javascript",
+            vec![b'/'; len],
+        )
     };
     let at_limit = [
         file(None, MAX_BUNDLE),
         file(Some("big.bin"), MAX_BUNDLE + 1),
     ];
     assert_eq!(
-        bundle_of(&at_limit).unwrap().map(<[u8]>::len),
+        bundle_of(&at_limit).unwrap().map(|f| f.size as usize),
         Some(MAX_BUNDLE)
     );
-    assert_eq!(bundle_of(&at_limit[1..]).unwrap(), None);
+    assert!(bundle_of(&at_limit[1..]).unwrap().is_none());
     let over = [file(None, MAX_BUNDLE + 1)];
     assert!(matches!(bundle_of(&over), Err(Error::Invalid(m)) if m.contains("limit")));
     let two = [file(None, 1), file(None, 1)];
     assert!(matches!(bundle_of(&two), Err(Error::Invalid(_))));
+}
+
+#[test]
+fn the_cron_marker_names_one_actor_in_one_region() {
+    let settings = |crons: &[&str], region: &str| Settings {
+        crons: crons.iter().map(|c| c.to_string()).collect(),
+        cron_region: region.into(),
+        ..Default::default()
+    };
+    let (with, without) = (settings(&["* * * * *"], "eu"), settings(&[], ""));
+    let elsewhere = settings(&["* * * * *"], "us");
+    let actor = |marker: Option<&str>, settings, armed| {
+        cron_actor(marker.map(str::as_bytes), settings, armed)
+    };
+    let armed = |id: &str, arming| CronActor::Armed {
+        id: id.into(),
+        arming,
+    };
+    // Schedules activate only with an actor that set its alarm: one seen now, or a marker that says so.
+    assert_eq!(actor(None, &without, None).unwrap(), CronActor::Unneeded);
+    for (marker, seen, recorded) in [
+        (None, None, None),
+        (None, Some("eu_a"), None),
+        (Some("arming/eu_a"), None, Some("eu_a")),
+        (Some("arming/eu_b"), Some("eu_a"), Some("eu_b")),
+    ] {
+        assert_eq!(
+            actor(marker, &with, seen).unwrap(),
+            CronActor::Unarmed(recorded.map(str::to_owned))
+        );
+    }
+    assert_eq!(
+        actor(Some("arming/eu_a"), &with, Some("eu_a")).unwrap(),
+        armed("eu_a", true)
+    );
+    assert_eq!(
+        actor(Some("arming/eu_a"), &without, None).unwrap(),
+        CronActor::Unneeded
+    );
+    // Later activations ask it to read again, also to stop its schedules.
+    for settings in [&with, &without] {
+        assert_eq!(
+            actor(Some("eu_a"), settings, None).unwrap(),
+            armed("eu_a", false)
+        );
+    }
+    // Refused before anything waits for an actor in the wrong region.
+    assert!(actor(Some("arming/eu_a"), &elsewhere, None).is_err());
+    assert!(actor(Some("eu_a"), &elsewhere, None).is_err());
+    assert!(actor(Some("deleting/eu_a"), &without, None).is_err());
+}
+
+#[test]
+fn settings_refuse_bad_schedules() {
+    let settings = |crons: Vec<String>, region: &str| Deployment {
+        settings: Settings {
+            crons,
+            cron_region: region.into(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        ..Default::default()
+    };
+    let every = "* * * * *".to_owned();
+    assert!(settings(vec![every.clone()], "eu").settings().is_ok());
+    assert!(settings(vec![every.clone()], "").settings().is_err());
+    assert!(settings(vec!["* * *".into()], "eu").settings().is_err());
+    assert!(
+        settings(vec![every; cron::MAX_CRONS + 1], "eu")
+            .settings()
+            .is_err()
+    );
 }

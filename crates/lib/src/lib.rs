@@ -5,6 +5,7 @@ pub mod admin;
 pub mod auth;
 pub mod cdn;
 pub mod client;
+pub mod cron;
 pub mod d1;
 pub mod datasets;
 pub mod deploy;

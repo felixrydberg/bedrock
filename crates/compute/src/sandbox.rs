@@ -149,6 +149,11 @@ pub enum Target {
 pub enum Call {
     Fetch(pb::HttpRequest),
     Alarm(u64),
+    /// A Cron Trigger (S-13) and the time it was due; its response is ignored.
+    Scheduled {
+        cron: String,
+        at: u64,
+    },
 }
 
 /// The adapter contract.
@@ -185,6 +190,7 @@ pub trait Loaded: Send + Sync {
     async fn release(&self, _target: &Target) {}
 
     /// Runs `call`; every call the code makes back out goes to `host`. An alarm's response is ignored.
+    /// [`Error::Refused`] says the call certainly never reached the code.
     async fn call(
         &self,
         target: &Target,
@@ -546,11 +552,11 @@ impl Services for ClientServices {
         let Some(publisher) = &self.publisher else {
             return Ok(0);
         };
-        let file = File {
-            path: Some(COMPILED_PATH.into()),
-            content_type: "application/octet-stream".into(),
-            bytes: compiled,
-        };
+        let file = File::new(
+            Some(COMPILED_PATH.into()),
+            "application/octet-stream",
+            compiled,
+        );
         publisher
             .publish(deploy::ASSETS, &cdn::compiled_id(key), &[file])
             .await
@@ -824,6 +830,13 @@ impl Running {
         // The output gate: wait for every op of this call, refuse later ones, and fail the event if storage failed.
         *gate.open.write().await = false;
         gate.bodies.ended.store(true, Ordering::Release);
+        // Nothing ran, and a Worker keeps no instance in the process that could be lost.
+        if matches!(
+            (&self.target, &reply),
+            (Target::Worker, Err(Error::Refused(_)))
+        ) {
+            return reply;
+        }
         // A dead process lost the instance: the actor host drops this wake on a volume error, so the next event starts
         // a new one. The failed event is answered, not replayed.
         if reply.is_err() && !self.loaded.alive() {
@@ -849,6 +862,12 @@ impl Instance for Running {
         let request = pb::HttpRequest::decode(request.as_slice())
             .map_err(|e| Error::Handler(format!("not an HTTP request: {e}")))?;
         Ok(self.run(Call::Fetch(request)).await?.encode_to_vec())
+    }
+
+    async fn scheduled(&mut self, cron: &str, at_ms: u64) -> Result<(), Error> {
+        let cron = cron.to_owned();
+        self.run(Call::Scheduled { cron, at: at_ms }).await?;
+        Ok(())
     }
 
     async fn alarm(&mut self, at_ms: u64) -> Result<(), Error> {
