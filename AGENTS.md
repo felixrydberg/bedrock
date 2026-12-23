@@ -98,7 +98,9 @@ The lead session plans, creates issues and starts issue sessions. Each issue is 
 
 ## Power and host resources
 
-- We want to limit power and resource use on the development PC.
+- We want to limit power, resource use and SSD writes on the development PC. Run heavy checks on GitHub: the repository is public, so its runners are free.
+- Push the branch and let the PR's CI run formatting, clippy, `cargo test --workspace`, the simulations and `scripts/vopr.sh quick`, on the merge with `main`. A failing push to a draft PR is fine. Anything longer or more specific (seed sweeps, soaks, TLC, crash tests, a run without the fix) goes through `gh workflow run run.yml --ref <branch> -f command='<command>'`; start several at once with separate seed ranges or models. Read results with `gh run view <id> --log-failed`.
+- Build locally only for a single focused test while writing code, or when GitHub cannot run the check. Say in the report which checks ran where. The rules below are for those local runs.
 - Run at most one heavy job at a time: TLC (`scripts/tlc.sh`), a full `cargo test --workspace`, or a madsim seed sweep. Do not start a second one while another is running.
 - Cap parallelism for every heavy run: use `cargo ... -j 4` or `CARGO_BUILD_JOBS=4`, and do not pass `-workers auto` to TLC. Use a fixed TLC worker count of at most 4, and bound the JVM heap (for example `JDK_JAVA_OPTIONS=-Xmx4g`).
 - Do not run seed sweeps or long TLC checks in a worker alongside the lead's own builds. Run them in sequence and report the cap used.
