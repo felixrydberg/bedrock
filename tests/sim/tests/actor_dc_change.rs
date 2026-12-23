@@ -163,7 +163,7 @@ fn host(name: &str, cell: &str) -> Arc<Host> {
 fn change(n: u64) -> Vec<pb::Change> {
     vec![pb::Change {
         key: b"k".to_vec(),
-        value: Some(n.to_be_bytes().to_vec()),
+        value: Some(n.to_be_bytes().to_vec().into()),
     }]
 }
 
