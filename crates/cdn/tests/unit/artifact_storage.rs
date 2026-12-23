@@ -804,6 +804,31 @@ async fn failed_filesystem_writes_account_for_the_surviving_destination() {
     }
 }
 
+/// A replacement that cannot make room leaves the old file listed, so a rebuild that empties the cache finds it (#222).
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // the test makes an artifact file undeletable
+async fn a_replacement_that_cannot_make_room_keeps_the_old_file_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Filesystem::open(dir.path(), 1).unwrap();
+    let (stuck, hash) = (Hash::of(b"stuck"), Hash::of(b"artifact"));
+    let large = body(Bytes::from(vec![0; 700 << 10]));
+    cache.put(&stuck, large).await.unwrap();
+    cache
+        .put(&hash, body(Bytes::from_static(b"old")))
+        .await
+        .unwrap();
+    let file = dir.path().join("files").join(stuck.to_string());
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+
+    let larger = body(Bytes::from(vec![0; 600 << 10]));
+    let failed = cache.put(&hash, larger).await;
+    assert!(matches!(failed, Err(StorageError::IoError(_))));
+    assert!(cache.get(&hash).await.unwrap().is_some(), "still readable");
+    assert_eq!(cache.size(&hash).await.unwrap(), Some(3));
+    assert_eq!(cache.usage().unwrap(), (700 << 10) + 3);
+}
+
 /// A file removed outside the cache reads as a miss and is no longer listed.
 #[tokio::test]
 #[allow(clippy::disallowed_methods)] // the test removes an artifact file
