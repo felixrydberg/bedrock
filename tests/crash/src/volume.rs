@@ -149,7 +149,7 @@ impl Holder {
         let next = *value + 1;
         let change = pb::Change {
             key: b"n".to_vec(),
-            value: Some(next.to_be_bytes().to_vec()),
+            value: Some(next.to_be_bytes().to_vec().into()),
         };
         let committed = tokio::time::timeout(
             within.min(Duration::from_secs(10)),

@@ -801,13 +801,13 @@ impl Pages {
             }
             changes.push(pb::Change {
                 key: page.to_be_bytes().to_vec(),
-                value: bytes,
+                value: bytes.map(Into::into),
             });
         }
         if !changes.is_empty() || self.size != self.synced_size {
             changes.push(pb::Change {
                 key: SIZE_KEY.to_vec(),
-                value: Some(self.size.to_be_bytes().to_vec()),
+                value: Some(self.size.to_be_bytes().to_vec().into()),
             });
             self.synced_size = self.size;
         }

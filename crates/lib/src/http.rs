@@ -82,6 +82,8 @@ pub async fn serve(
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                // As in `Tls::accept` (#249); it fails only on a connection that is already gone.
+                let _ = stream.set_nodelay(true);
                 let permit = match &limit {
                     None => None,
                     Some(limit) => match limit.permits.clone().try_acquire_owned() {
