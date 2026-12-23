@@ -862,18 +862,14 @@ impl Drop for Running {
 
 impl Running {
     /// `callers` are the objects whose events wait for this one.
-    async fn run(&mut self, call: Call, callers: Vec<ActorKey>) -> Result<pb::HttpResponse, Error> {
+    async fn run(&self, call: Call, callers: Vec<ActorKey>) -> Result<pb::HttpResponse, Error> {
         let limits = self.host.settings.limits.unwrap_or_default();
         let wall = match call {
             Call::Alarm(_) => ALARM_WALL,
             Call::Scheduled { .. } => limits.wall().min(bedrock_lib::cron::RUN_LIMIT),
             Call::Fetch(_) => limits.wall(),
         };
-        let deadline = self
-            .arrived
-            .take()
-            .unwrap_or_else(bedrock_lib::monotonic_now)
-            + wall;
+        let deadline = self.arrived.unwrap_or_else(bedrock_lib::monotonic_now) + wall;
         let gate = Arc::new(Gate {
             host: self.host.clone(),
             open: RwLock::new(true),
@@ -942,15 +938,14 @@ impl Instance for Running {
             .map_err(|e| Error::Handler(format!("not an HTTP request: {e}")))?;
         // The chain is the host's: the code never sees it, and a Worker starts its own.
         let mut callers = Vec::new();
-        if matches!(self.target, Target::Object { .. }) {
-            if let Some(header) = request
+        if matches!(self.target, Target::Object { .. })
+            && let Some(header) = request
                 .headers
                 .iter()
                 .find(|h| h.name.eq_ignore_ascii_case(CALLERS))
-            {
-                callers = serde_json::from_str(&header.value)
-                    .map_err(|e| Error::Handler(format!("invalid caller chain: {e}")))?;
-            }
+        {
+            callers = serde_json::from_str(&header.value)
+                .map_err(|e| Error::Handler(format!("invalid caller chain: {e}")))?;
         }
         request
             .headers
@@ -1089,7 +1084,9 @@ impl HostChannel for Gate {
             HostOp::D1 { .. } | HostOp::Kv { .. } | HostOp::Asset { .. } => Some(self.deadline),
             _ => None,
         };
-        let handled = self.host.handle(op, body, self);
+        let handled = self
+            .host
+            .handle(op, body, &self.bodies, self.deadline, &self.callers);
         let handled = match until {
             Some(until) => tokio::time::timeout_at(until, handled)
                 .await
@@ -1196,8 +1193,14 @@ impl Host {
         Ok(self.storage()?.sql_until(at, f).await?.map_err(sql)?.0)
     }
 
-    async fn handle(&self, op: HostOp, body: Bytes, gate: &Gate) -> Result<HostReply, Error> {
-        let (bodies, until) = (&gate.bodies, gate.deadline);
+    async fn handle(
+        &self,
+        op: HostOp,
+        body: Bytes,
+        bodies: &Bodies,
+        until: tokio::time::Instant,
+        callers: &[ActorKey],
+    ) -> Result<HostReply, Error> {
         let reply = match op {
             HostOp::Fetch {
                 binding,
@@ -1207,7 +1210,7 @@ impl Host {
                 headers,
             } => {
                 return self
-                    .fetch(&binding, id, method, url, headers, body, &gate.callers)
+                    .fetch(&binding, id, method, url, headers, body, callers)
                     .await;
             }
             HostOp::D1 { binding, path } => return self.d1(&binding, path, body).await,
@@ -1384,6 +1387,7 @@ impl Host {
         })
     }
 
+    #[allow(clippy::too_many_arguments)] // The op's fields and the chain.
     async fn fetch(
         &self,
         binding: &str,

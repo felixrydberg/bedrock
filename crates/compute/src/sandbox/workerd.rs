@@ -237,6 +237,22 @@ impl Sandbox for Workerd {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         backstop(pid, memory);
+        // It listens before it has run the bundle's top level: wait for that too, so a kill while loading fails the
+        // launch.
+        let request = pb::HttpRequest {
+            method: "POST".into(),
+            url: "http://ping/".into(),
+            ..Default::default()
+        };
+        let loading = process.send(&Target::Worker, request, json!({ "ping": true }));
+        let loaded = tokio::time::timeout_at(deadline, loading).await;
+        if let Some(limit) = process.limit_hit().await {
+            return Err(Error::Limit(limit));
+        }
+        if !matches!(loaded, Ok(Ok(_))) {
+            let log = std::fs::read_to_string(process.dir.join("log")).unwrap_or_default();
+            return Err(Error::Handler(format!("workerd did not start: {log}")));
+        }
         Ok(Arc::new(process))
     }
 }

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use bedrock_lib::cdn::{Hash, PathRow};
-use bedrock_lib::deploy::{Binding, Deployment, Settings};
+use bedrock_lib::deploy::{Binding, Deployment, Limit, Limits, Settings};
 use rusqlite::Connection;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1205,6 +1205,7 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
         .await
         .unwrap();
     let running = |target, namespace: &str, owner: &str, services: Arc<dyn Services>| Running {
+        arrived: None,
         loaded: loaded.clone(),
         target,
         namespace: namespace.into(),
@@ -1219,6 +1220,7 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
             services,
             worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: false.into(),
+            object: None,
         }),
     };
     let target = Target::Object {
@@ -1231,7 +1233,7 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
     let ask = async |owner: &str| {
         let worker = running(Target::Worker, "", owner, services.clone());
         let reply = worker
-            .run(request("GET", "https://example.com/", ""))
+            .run(request("GET", "https://example.com/", ""), Vec::new())
             .await
             .unwrap();
         text(&reply)
@@ -1282,6 +1284,11 @@ async fn assets_stream_through_workerd() {
             assets: true,
             ..Default::default()
         }],
+        // A response up to the message size limit is held in the process (S-26).
+        limits: Some(Limits {
+            memory_mb: 1024,
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let loaded = sandbox
@@ -1295,6 +1302,7 @@ async fn assets_stream_through_workerd() {
         .unwrap();
     let services = Arc::new(Streamed::default());
     let running = Running {
+        arrived: None,
         namespace: String::new(),
         loaded,
         target: Target::Worker,
@@ -1306,13 +1314,14 @@ async fn assets_stream_through_workerd() {
             services: services.clone(),
             worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: false.into(),
+            object: None,
         }),
     };
     let get = async |path: &str| {
         let url = format!("https://example.com/{path}");
         tokio::time::timeout(
             Duration::from_secs(60),
-            running.run(request("GET", &url, "")),
+            running.run(request("GET", &url, ""), Vec::new()),
         )
         .await
         .expect("an answer")
@@ -1385,6 +1394,119 @@ async fn assets_stream_through_workerd() {
     freed().await;
 
     drop(running);
+    drop(sandbox);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+const LIMIT_BUNDLE: &str = r#"
+const kept = [];
+export default {
+  async fetch(request) {
+    const [, kind] = new URL(request.url).pathname.split("/");
+    if (kind === "spin") for (;;) {}
+    if (kind === "yield") {
+      for (const end = Date.now() + 2000; Date.now() < end; await new Promise((r) => setTimeout(r, 0))) {
+        for (const slice = Date.now() + 20; Date.now() < slice; ) {}
+      }
+    }
+    if (kind === "sleep") await new Promise((r) => setTimeout(r, 3000));
+    if (kind === "hang") await new Promise(() => {});
+    if (kind === "buffers") for (;;) kept.push(new Uint8Array(1 << 20).fill(1));
+    if (kind === "wasm") for (const m = new WebAssembly.Memory({ initial: 1 }); ; ) {
+      m.grow(16);
+      new Uint8Array(m.buffer).fill(1, m.buffer.byteLength - (1 << 20));
+    }
+    if (kind === "heap") for (;;) kept.push(new Array(1 << 17).fill(1.5));
+    if (kind === "churn") {
+      // Bodies read and dropped, between yields and not: 2 GiB of garbage each.
+      for (let i = 0; i < 1024; i++) {
+        await new Response(new Uint8Array(4 << 20)).arrayBuffer();
+        if (i >= 512) await new Promise((r) => setTimeout(r, 0));
+      }
+    }
+    return new Response("ok");
+  },
+};
+"#;
+
+/// A real workerd under the host's watchdog (S-26): a stall, or memory past the limit, kills the process with every
+/// call in it, and no other; code that yields, and garbage, are left alone.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn limits_kill_the_process_that_passes_them() {
+    let Some(binary) = binary() else {
+        eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("bwl-{}", std::process::id()));
+    let sandbox = Workerd::new(WorkerdConfig {
+        binary,
+        dir: dir.clone(),
+        compatibility_date: "2025-09-01".into(),
+    });
+    let launch = async |code: &'static str, memory_mb, cpu_stall_ms| {
+        sandbox
+            .launch(Arc::new(Bundle {
+                hash: Hash::of(code.as_bytes()),
+                code: Bytes::from_static(code.as_bytes()),
+                settings: Settings {
+                    limits: Some(Limits {
+                        cpu_stall_ms,
+                        memory_mb,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                compiled: None,
+            }))
+            .await
+    };
+    let call = async |loaded: &Arc<dyn Loaded>, path: &str| {
+        let url = format!("https://example.com/{path}");
+        let host = Arc::new(Memory::default());
+        loaded
+            .call(&Target::Worker, request("GET", &url, ""), host)
+            .await
+    };
+
+    let other = launch(LIMIT_BUNDLE, 64, 500).await.unwrap();
+    let loaded = launch(LIMIT_BUNDLE, 64, 500).await.unwrap();
+    assert_eq!(text(&call(&loaded, "yield").await.unwrap()), "ok");
+    // Not a limit: workerd answers a promise nothing can settle.
+    let hung = call(&loaded, "hang").await;
+    assert!(
+        hung.as_ref().map_or(true, |r| r.status == 500),
+        "a hung promise answered {hung:?}"
+    );
+    assert_eq!(loaded.limit_hit().await, None);
+    let (sibling, spun) = tokio::join!(call(&loaded, "sleep"), call(&loaded, "spin"));
+    assert!(sibling.is_err() && spun.is_err(), "{sibling:?} {spun:?}");
+    assert_eq!(loaded.limit_hit().await, Some(Limit::Cpu));
+    assert!(!loaded.alive());
+
+    for path in ["buffers", "wasm", "heap"] {
+        let loaded = launch(LIMIT_BUNDLE, 64, 500).await.unwrap();
+        let answer = call(&loaded, path).await;
+        assert!(answer.is_err(), "{path}: {answer:?}");
+        assert_eq!(loaded.limit_hit().await, Some(Limit::Memory), "{path}");
+    }
+    const AT_LOAD: &str =
+        "const kept = []; for (;;) kept.push(new Uint8Array(1 << 20).fill(1)); export default {};";
+    match launch(AT_LOAD, 64, 500).await {
+        Err(Error::Limit(Limit::Memory)) => {}
+        Err(other) => panic!("loading over the limit: {other}"),
+        Ok(_) => panic!("loaded over the limit"),
+    }
+    for memory_mb in [64, 256] {
+        // Half of the churn never yields: the default stall limit, not this test's short one.
+        let loaded = launch(LIMIT_BUNDLE, memory_mb, 0).await.unwrap();
+        let answer = call(&loaded, "churn").await;
+        assert!(answer.is_ok(), "{memory_mb} MiB: {answer:?}");
+        assert_eq!(loaded.limit_hit().await, None);
+    }
+    assert_eq!(text(&call(&other, "ok").await.unwrap()), "ok");
+
+    drop((other, loaded));
     drop(sandbox);
     let _ = std::fs::remove_dir_all(dir);
 }

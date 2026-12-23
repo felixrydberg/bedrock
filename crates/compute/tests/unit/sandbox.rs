@@ -307,6 +307,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
         services: Arc::new(Slow::default()),
         worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
         alarm_written: AtomicBool::new(false),
+        object: None,
     };
     for op in [
         HostOp::GetAlarm,
@@ -316,7 +317,8 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
         HostOp::Get { keys: vec![] },
     ] {
         assert!(matches!(
-            host.handle(op, Bytes::new(), &Bodies::new(0)).await,
+            host.handle(op, Bytes::new(), &Bodies::new(0), later(), &[])
+                .await,
             Err(Error::Handler(_))
         ));
     }
@@ -344,7 +346,8 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
         fetch("OBJ", "not-an-id"),
     ] {
         assert!(matches!(
-            host.handle(op, Bytes::new(), &Bodies::new(0)).await,
+            host.handle(op, Bytes::new(), &Bodies::new(0), later(), &[])
+                .await,
             Err(Error::Handler(_))
         ));
     }
@@ -450,6 +453,7 @@ async fn asset_bodies_are_read_on_demand_within_the_calls_budget() {
         services,
         worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
         alarm_written: AtomicBool::new(false),
+        object: None,
     };
     // Room for two of the small bodies, each charged the floor.
     let bodies = Bodies::new(2 * ASSET_FLOOR as u32);
@@ -459,7 +463,7 @@ async fn asset_bodies_are_read_on_demand_within_the_calls_budget() {
             path: path.into(),
             head,
         };
-        host.handle(op, Bytes::new(), &bodies)
+        host.handle(op, Bytes::new(), &bodies, later(), &[])
     };
     let body = |reply| match reply {
         Ok(HostReply::Asset { body, .. }) => body.0,
@@ -524,6 +528,7 @@ async fn a_call_ends_its_asset_bodies() {
         .await
         .unwrap();
     let running = Running {
+        arrived: None,
         namespace: String::new(),
         loaded,
         target: Target::Worker,
@@ -542,10 +547,11 @@ async fn a_call_ends_its_asset_bodies() {
             services: Arc::new(Assets::default()),
             worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: AtomicBool::new(false),
+            object: None,
         }),
     };
     running
-        .run(Call::Fetch(pb::HttpRequest::default()))
+        .run(Call::Fetch(pb::HttpRequest::default()), Vec::new())
         .await
         .unwrap();
     let mut body = kept.lock().unwrap().take().unwrap().0;
@@ -687,12 +693,15 @@ async fn kv_bindings_carry_the_owner_and_a_call_has_at_most_1000() {
             worker_assets: Semaphore::new(0).into(),
             services: services.clone(),
             alarm_written: AtomicBool::new(false),
+            object: None,
         }),
         open: RwLock::new(true),
         failed: Mutex::new(None),
         d1_queries: Default::default(),
         kv_ops: Default::default(),
         bodies: Bodies::new(0),
+        deadline: later(),
+        callers: Vec::new(),
     };
     let op = |binding: &str| {
         serde_json::from_value::<HostOp>(
@@ -769,9 +778,12 @@ async fn d1_bindings_send_query_requests_and_a_call_has_at_most_1000() {
             services: services.clone(),
             worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: AtomicBool::new(false),
+            object: None,
         }),
         open: RwLock::new(true),
         bodies: Bodies::new(0),
+        deadline: later(),
+        callers: Vec::new(),
         failed: Mutex::new(None),
         d1_queries: Default::default(),
         kv_ops: Default::default(),
@@ -1203,4 +1215,9 @@ async fn customer_sql_has_a_deadline_and_a_result_budget() {
             );
         }
     });
+}
+
+/// A deadline no test reaches.
+fn later() -> tokio::time::Instant {
+    bedrock_lib::monotonic_now() + Duration::from_secs(3600)
 }
