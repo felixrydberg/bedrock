@@ -429,9 +429,9 @@ async fn cancelled(fingerprint: &Fingerprint, next: &mut usize, sandbox: &Arc<At
             let host = host("cancel", s);
             let first = number(&call(&host, &target, b"incr").await);
             let awake = host.acquire(&target).await.unwrap();
-            // #223: an event still waiting for the actor at its start time is refused and leaves the actor alone. One
-            // that finds the actor free runs, however late.
-            let by = bedrock_lib::monotonic_now();
+            // #223: an event that has not started at its start time is refused and leaves the actor alone, whether the
+            // actor was still busy or is free by then, as after a slow wake.
+            let by = bedrock_lib::monotonic_now() + Duration::from_millis(1);
             {
                 let mut running = std::pin::pin!(awake.invoke_by(b"peek".to_vec(), by));
                 let slow = awake.invoke(b"incr".to_vec());
@@ -446,6 +446,9 @@ async fn cancelled(fingerprint: &Fingerprint, next: &mut usize, sandbox: &Arc<At
                 );
                 assert!(matches!(late, Err(Error::Busy)), "{late:?}");
                 slow.await.unwrap();
+                sleep(Duration::from_millis(2)).await;
+                let late = awake.invoke_by(b"peek".to_vec(), by).await;
+                assert!(matches!(late, Err(Error::Busy)), "{late:?}");
             }
             assert!(awake.serving());
             let cut =

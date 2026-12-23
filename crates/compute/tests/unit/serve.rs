@@ -32,6 +32,19 @@ fn each_namespace_admits_its_own_lists_and_writes() {
     assert!(admission.taken.lock().unwrap().is_empty());
 }
 
+/// #223: a write may not wait as long as its caller does.
+#[test]
+fn a_wait_as_long_as_the_callers_is_refused() {
+    let limits = |write_wait_ms| KvLimits {
+        write_wait_ms,
+        ..Default::default()
+    };
+    let timeout = event_timeout(Kind::Kv as i32).as_millis() as u64;
+    assert!(KvLimits::default().validate().is_ok());
+    assert!(limits(timeout - 1).validate().is_ok());
+    assert!(limits(timeout).validate().is_err());
+}
+
 /// #223: a call's place is freed when its caller gives up while it waits, and when it fails.
 #[cfg(not(madsim))]
 #[tokio::test]

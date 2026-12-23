@@ -576,7 +576,7 @@ impl Awake {
         self.event(Event::Request(request), None).await
     }
 
-    /// [`Self::invoke`], refused with [`Error::Busy`] if earlier events still run at `start_by` (#223).
+    /// [`Self::invoke`], refused with [`Error::Busy`] if it has not started at `start_by` (#223).
     pub async fn invoke_by(&self, request: Vec<u8>, start_by: Instant) -> Result<Vec<u8>, Error> {
         self.event(Event::Request(request), Some(start_by)).await
     }
@@ -606,7 +606,7 @@ impl Awake {
                 armed: false,
             };
             let result = {
-                // A caller that gives up here never held the gate; a free gate is taken even past `start_by`.
+                // A caller that gives up here never held the gate.
                 let mut instance = match start_by {
                     Some(by) => timeout(
                         by.saturating_duration_since(bedrock_lib::monotonic_now()),
@@ -616,6 +616,10 @@ impl Awake {
                     .map_err(|_| Error::Busy)?,
                     None => self.instance.lock().await,
                 };
+                // `timeout` takes a free gate at any time, but a slow wake may have used up the wait.
+                if start_by.is_some_and(|by| bedrock_lib::monotonic_now() > by) {
+                    return Err(Error::Busy);
+                }
                 // Register before checking serving, so stop cannot miss an alarm entering its handler.
                 let stopped = self.stopped.notified();
                 tokio::pin!(stopped);

@@ -4,9 +4,11 @@
 
 use bedrock_lib::actors::Kind;
 use bedrock_lib::admin::Admin;
+use bedrock_lib::client::event_timeout;
 use bedrock_lib::d1;
 use bedrock_lib::datasets::capabilities::GATEWAY;
 use bedrock_lib::kv::{self, request::Operation};
+use bedrock_lib::node::ConfigError;
 use bedrock_lib::transport::Caller;
 use bedrock_lib::volume as pb;
 use prometheus_client::encoding::EncodeLabelSet;
@@ -55,6 +57,19 @@ impl Default for KvLimits {
     }
 }
 
+impl KvLimits {
+    /// Refuses a wait that lets a write start once its caller has given up.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let limit = event_timeout(Kind::Kv as i32);
+        if Duration::from_millis(self.write_wait_ms) >= limit {
+            return Err(ConfigError(format!(
+                "kv_limits.write_wait_ms must be below a caller's {limit:?}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
 struct RefusalLabels {
     op: &'static str,
@@ -98,6 +113,8 @@ impl Place<'_> {
 
 impl Drop for Place<'_> {
     fn drop(&mut self) {
+        // First, so a call admitted once this one is not counted finds the permit free.
+        self.permit = None;
         let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(gate) = taken.get_mut(&self.key) {
             gate.calls -= 1;
@@ -357,6 +374,8 @@ impl pb::actors_server::Actors for Actors {
             Ok(place) => place,
             Err(busy) => return Ok(Response::new(self.busy(busy))),
         };
+        // Its bytes need not stay in memory while the event waits.
+        drop(event);
         if let Some(place) = &mut place
             && !place
                 .turn(start_by.unwrap_or_else(bedrock_lib::monotonic_now))
@@ -364,8 +383,6 @@ impl pb::actors_server::Actors for Actors {
         {
             return Ok(Response::new(self.busy(self.admission.refuse(write))));
         }
-        // Its bytes need not stay in memory while the event waits.
-        drop(event);
         let reply = match self.host.acquire(&actor).await {
             Ok(awake) => match match request.alarm_ms {
                 Some(at_ms) => awake.alarm(at_ms).await.map(|()| Vec::new()),
