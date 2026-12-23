@@ -121,6 +121,108 @@ pub struct Settings {
     /// The region of the Worker's cron actor, needed with `crons` and fixed while the actor exists.
     #[prost(string, tag = "5")]
     pub cron_region: String,
+    /// The bundle's resource limits (S-26); unset fields take the defaults.
+    #[prost(message, optional, tag = "6")]
+    pub limits: Option<Limits>,
+}
+
+/// A bundle's limits, 0 meaning the default.
+#[derive(Clone, Copy, PartialEq, Eq, Message)]
+pub struct Limits {
+    /// How long one event may run, `waitUntil` included. Cron runs are bounded by [`cron::RUN_LIMIT`] too, and an
+    /// alarm handler has [`ALARM_WALL`] instead.
+    #[prost(uint32, tag = "1")]
+    pub wall_ms: u32,
+    /// How long the code may run without yielding.
+    #[prost(uint32, tag = "2")]
+    pub cpu_stall_ms: u32,
+    /// The resident memory of the Worker's process on one host, in MiB.
+    #[prost(uint32, tag = "3")]
+    pub memory_mb: u32,
+}
+
+const WALL_MS: u32 = 30_000;
+pub const MAX_WALL_MS: u32 = 55_000;
+const CPU_STALL_MS: (u32, u32, u32) = (50, 10_000, 30_000);
+const MEMORY_MB: (u32, u32, u32) = (64, 256, 1024);
+/// An alarm handler's wall-time limit.
+pub const ALARM_WALL: Duration = Duration::from_secs(15 * 60);
+
+impl Limits {
+    pub fn wall(self) -> Duration {
+        let ms = if self.wall_ms == 0 {
+            WALL_MS
+        } else {
+            self.wall_ms
+        };
+        Duration::from_millis(ms.min(MAX_WALL_MS).into())
+    }
+
+    pub fn cpu_stall(self) -> Duration {
+        let (min, default, max) = CPU_STALL_MS;
+        let ms = if self.cpu_stall_ms == 0 {
+            default
+        } else {
+            self.cpu_stall_ms.clamp(min, max)
+        };
+        Duration::from_millis(ms.into())
+    }
+
+    pub fn memory_mb(self) -> u32 {
+        let (min, default, max) = MEMORY_MB;
+        if self.memory_mb == 0 {
+            default
+        } else {
+            self.memory_mb.clamp(min, max)
+        }
+    }
+
+    fn validate(self) -> Result<(), Status> {
+        let within =
+            |value: u32, (min, max): (u32, u32)| value == 0 || (min..=max).contains(&value);
+        if !within(self.wall_ms, (1, MAX_WALL_MS))
+            || !within(self.cpu_stall_ms, (CPU_STALL_MS.0, CPU_STALL_MS.2))
+            || !within(self.memory_mb, (MEMORY_MB.0, MEMORY_MB.2))
+        {
+            return Err(Status::data_loss(format!(
+                "limits out of range: wall 1 to {MAX_WALL_MS} ms, CPU stall {} to {} ms, memory {} to {} MiB",
+                CPU_STALL_MS.0, CPU_STALL_MS.2, MEMORY_MB.0, MEMORY_MB.2
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// A limit that stopped an event. Its code and message are what the caller gets, and it is never re-sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    Cpu,
+    Wall,
+    Memory,
+}
+
+impl Limit {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Cpu => "exceeded the CPU time limit",
+            Self::Wall => "exceeded the wall-time limit",
+            Self::Memory => "exceeded the memory limit",
+        }
+    }
+
+    pub fn code(self) -> tonic::Code {
+        match self {
+            Self::Cpu | Self::Memory => tonic::Code::ResourceExhausted,
+            Self::Wall => tonic::Code::DeadlineExceeded,
+        }
+    }
+
+    /// The limit a reply's code and message name.
+    pub fn of(code: i32, message: &str) -> Option<Self> {
+        [Self::Cpu, Self::Wall, Self::Memory]
+            .into_iter()
+            .find(|limit| limit.code() as i32 == code && limit.message() == message)
+    }
 }
 
 /// An `env` binding: a Durable Object namespace, a D1 database, a KV namespace or the deployment's assets.
@@ -166,6 +268,7 @@ impl Deployment {
         for expression in &settings.crons {
             cron::next_after(expression, 0).map_err(Status::data_loss)?;
         }
+        settings.limits.unwrap_or_default().validate()?;
         let mut names = std::collections::BTreeSet::new();
         if let Some(b) = settings.bindings.iter().find(|b| !names.insert(&b.name)) {
             return Err(Status::data_loss(format!(

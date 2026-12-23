@@ -29,7 +29,7 @@ use axum::response::{IntoResponse, Response};
 use bedrock_lib::cdn::{self, Hash, PathRow};
 use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::COMPUTE;
-use bedrock_lib::deploy::{self, ASSETS, Deployment, Missing, asset_path, decode_path};
+use bedrock_lib::deploy::{self, ASSETS, Deployment, Limit, Missing, asset_path, decode_path};
 use bedrock_lib::transport::{Class, Peers};
 use bedrock_lib::volume as pb;
 use futures_util::future::BoxFuture;
@@ -462,6 +462,23 @@ impl Deployments {
 fn worker_reply(reply: pb::WorkerReply) -> Answer {
     if reply.code != 0 {
         tracing::warn!(code = reply.code, message = %reply.message, "worker failed");
+        if let Some(limit) = Limit::of(reply.code, &reply.message) {
+            let (status, body) = match limit {
+                Limit::Cpu => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "worker exceeded the CPU time limit",
+                ),
+                Limit::Memory => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "worker exceeded the memory limit",
+                ),
+                Limit::Wall => (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "worker exceeded the wall-time limit",
+                ),
+            };
+            return ("limit", plain(status, body));
+        }
         return ("failed", plain(StatusCode::BAD_GATEWAY, "worker failed"));
     }
     ("worker", http_response(reply.response.unwrap_or_default()))
