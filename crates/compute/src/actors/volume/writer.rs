@@ -515,7 +515,7 @@ impl Writer {
                 biased;
                 // A writer that stopped serving may be behind a newer holder. Its read ends now, as the actor's gate and
                 // its next wake wait for it.
-                () = self.wait_stopped() => return Err(shared.lock().stopped()),
+                Err(error) = self.wait::<()>(|_| None) => return Err(error),
                 reply = call_moving(&shared.joined.host.peers, slot, bytes, &f) => reply,
             };
             match reply {

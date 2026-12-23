@@ -8,6 +8,8 @@
 //!   never call the sandbox.
 //! - A seed replays its trace.
 #![cfg(madsim)]
+// The boxed async trait methods nest storage and its volume reads past the default 128.
+#![recursion_limit = "256"]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
