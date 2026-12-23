@@ -597,10 +597,7 @@ fn previous_rows(
     Ok(rows)
 }
 
-fn decode_retained(
-    bytes: &[u8],
-    meta: &Meta,
-) -> std::result::Result<Retained, Status> {
+fn decode_retained(bytes: &[u8], meta: &Meta) -> std::result::Result<Retained, Status> {
     let row = Retained::decode(bytes).map_err(corrupt)?;
     if row.version != 1
         || row.revision == 0
