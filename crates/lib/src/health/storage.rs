@@ -602,6 +602,20 @@ impl Monitored {
         result
     }
 
+    /// Writes a batch that removes the quarantine record, unless new damage quarantined the source meanwhile. Such damage
+    /// is recorded only after the state changed, which waits for this write: the removal never takes the newer record with
+    /// it (#227).
+    fn release(&self, batch: WriteBatch) -> StorageResult<()> {
+        let written = {
+            let status = self.source.status.lock().unwrap();
+            if status.state == State::Unhealthy {
+                return Err(self.quarantined_error());
+            }
+            self.inner.write(batch)
+        };
+        self.call(|| written)
+    }
+
     fn failed(&self, error: &StorageError) {
         if self.health.failed(&self.source, error, false)
             && let Err(error) = quarantine(self.inner.as_ref())
@@ -646,6 +660,9 @@ impl StorageEngine for Monitored {
                     WriteOp::DeleteRange(range) => self.gate(Some(range))?,
                 }
             }
+        }
+        if batch.revisions.get(QUARANTINED) == Some(&None) {
+            return self.release(batch);
         }
         self.call(|| self.inner.write(batch))
     }
