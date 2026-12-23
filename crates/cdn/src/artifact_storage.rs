@@ -152,8 +152,8 @@ pub struct Artifacts {
     health: Arc<StorageHealth>,
     /// Manifests read from the origin, which never change.
     manifests: Mutex<Manifests>,
-    /// Shared by each fill while it writes to the cache; a rebuild takes it alone to empty the cache.
-    filling: tokio::sync::RwLock<()>,
+    /// Shared by each fill and read while it uses the cache; a rebuild takes it alone to empty the cache.
+    using: tokio::sync::RwLock<()>,
 }
 
 /// The memo of manifests, and how many chunks they list.
@@ -175,7 +175,7 @@ impl Artifacts {
             cache,
             health,
             manifests: Mutex::default(),
-            filling: Default::default(),
+            using: Default::default(),
         }
     }
 
@@ -341,9 +341,7 @@ impl Artifacts {
     /// then evicted and reported.
     pub(crate) async fn cached_chunk(&self, manifest: &Manifest, index: u64) -> Option<Bytes> {
         let hash = &manifest.sha256;
-        if !self.healthy() {
-            return None;
-        }
+        let _using = self.using()?;
         let error = match self.cache.get_range(hash, manifest.chunk(index)).await {
             Ok(None) => return None,
             Ok(Some(bytes)) if manifest.verify(index, &bytes) => {
@@ -381,7 +379,7 @@ impl Artifacts {
     /// [`Artifacts::fill`], whose caller has the bytes anyway, a fill that stored nothing is an error. A failure of the
     /// cache is also reported.
     pub(crate) async fn fill_stream(&self, hash: &Hash, body: Body) -> StorageResult<()> {
-        let Some(_filling) = self.filling() else {
+        let Some(_using) = self.using() else {
             return Err(quarantined());
         };
         let source_failed = Arc::new(AtomicBool::new(false));
@@ -394,7 +392,7 @@ impl Artifacts {
         match self.cache.put(hash, Box::pin(checked)).await {
             Err(error) if source_failed.load(Ordering::Relaxed) => Err(error),
             Err(error) => {
-                self.health.report_contained(DATASET, LAYER, &error);
+                self.failed(&error);
                 Err(error)
             }
             // A cache may drop an artifact; then it is not held.
@@ -409,18 +407,26 @@ impl Artifacts {
     /// drop artifacts anyway.
     pub(crate) async fn fill(&self, hash: &Hash, bytes: Bytes) {
         // Rechecked: other fetches may have quarantined the cache meanwhile.
-        if let Some(_filling) = self.filling()
+        if let Some(_using) = self.using()
             && let Err(error) = self.cache.put(hash, body(bytes)).await
         {
-            self.health.report_contained(DATASET, LAYER, &error);
+            self.failed(&error);
         }
     }
 
-    /// Lets a fill write to the cache while held; `None` when it is out of service. Checked in this order, a rebuild
-    /// waits for the fill or the fill sees the rebuild.
-    fn filling(&self) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
-        let filling = self.filling.try_read().ok()?;
-        self.healthy().then_some(filling)
+    /// Lets a fill or read use the cache while held; `None` when it is out of service. Checked in this order, a rebuild
+    /// waits for the caller or the caller sees the rebuild.
+    fn using(&self) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+        let using = self.using.try_read().ok()?;
+        self.healthy().then_some(using)
+    }
+
+    /// Reports a failure of the cache. One that ends after the quarantine says nothing about the cache once emptied, so
+    /// it does not count: enough of them would quarantine it again and cost the rebuild its turn.
+    fn failed(&self, error: &StorageError) {
+        if self.healthy() {
+            self.health.report_contained(DATASET, LAYER, error);
+        }
     }
 
     /// Whether the cache is in service; a quarantined one is bypassed.
@@ -466,9 +472,9 @@ impl Artifacts {
     /// [`Artifacts::lookup`], keeping the bytes only if `keep`; otherwise an artifact of any size is checked as it
     /// streams through its SHA-256, and a verified one is `Some` of nothing.
     async fn read(&self, hash: &Hash, keep: bool) -> StorageResult<Option<Bytes>> {
-        if !self.healthy() {
+        let Some(_using) = self.using() else {
             return Err(quarantined());
-        }
+        };
         if keep
             && let Ok(Some(size)) = self.cache.size(hash).await
             && size > BUDGET
@@ -510,7 +516,7 @@ impl Artifacts {
     /// Evicts and reports a damaged or unreadable cached artifact.
     async fn evict_damaged(&self, hash: &Hash, error: &StorageError) {
         tracing::warn!(%hash, %error, "evicting a damaged cached artifact");
-        self.health.report_contained(DATASET, LAYER, error);
+        self.failed(error);
         if let Err(error) = self.cache.delete(hash).await {
             tracing::warn!(%hash, %error, "could not evict a damaged cached artifact");
         }
@@ -522,8 +528,8 @@ impl Restore for Artifacts {
     /// Empties the cache, which has no ranges. An empty cache holds nothing to validate, and each artifact is verified as
     /// it is filled and read again.
     async fn restore(&self, _: &[(u64, u64)]) -> StorageResult<()> {
-        // Fills under way write what the emptying must remove.
-        let _emptying = self.filling.write().await;
+        // Fills under way write what the emptying must remove, and reads would evict what is filled after it.
+        let _emptying = self.using.write().await;
         for (hash, _) in self.cache.inventory()? {
             self.cache.delete(&hash).await?;
             // The adapters delete without waiting, and a full cache is many files.

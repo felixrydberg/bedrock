@@ -26,6 +26,8 @@ struct Damaged {
     listings: AtomicUsize,
     /// A put stores its bytes only once it gets a permit, while this is set.
     gate: Option<tokio::sync::Semaphore>,
+    /// The same for a read, before it returns.
+    read_gate: Option<tokio::sync::Semaphore>,
 }
 
 #[async_trait]
@@ -40,6 +42,9 @@ impl CacheStorage for Damaged {
     }
     async fn get(&self, hash: &Hash) -> StorageResult<Option<Body>> {
         self.reads.fetch_add(1, Ordering::Relaxed);
+        if let Some(gate) = &self.read_gate {
+            gate.acquire().await.unwrap().forget();
+        }
         if self.broken.load(Ordering::Relaxed) {
             return Err(StorageError::IoError(error_context(
                 "cache",
@@ -345,6 +350,43 @@ async fn no_fill_lands_in_a_cache_being_rebuilt() {
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     assert_eq!(health.state(DATASET, LAYER), Some(State::Healthy));
     assert!(artifacts.inventory().unwrap().is_empty());
+}
+
+/// Reads under way when the cache was quarantined end before it is emptied, and their failures, however many, do not
+/// quarantine it again: they say nothing about the emptied cache.
+#[tokio::test(start_paused = true)]
+async fn late_read_failures_do_not_quarantine_a_rebuilt_cache() {
+    let cache = Arc::new(Damaged {
+        read_gate: Some(tokio::sync::Semaphore::new(0)),
+        broken: true.into(),
+        ..Damaged::default()
+    });
+    let (artifacts, health) = rebuilt(&cache, &[]).await;
+    let page = Hash::of(b"page");
+    let late = CONSECUTIVE_FAILURES as usize;
+    let reads: Vec<_> = (0..=late)
+        .map(|_| {
+            let artifacts = artifacts.clone();
+            tokio::spawn(async move { artifacts.lookup(&page).await })
+        })
+        .collect();
+    tokio::task::yield_now().await;
+    quarantine(&health, &page);
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    let gate = cache.read_gate.as_ref().unwrap();
+    gate.add_permits(late);
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    assert_eq!(
+        health.state(DATASET, LAYER),
+        Some(State::Rebuilding),
+        "waits for the last read"
+    );
+    gate.add_permits(1);
+    for read in reads {
+        assert!(read.await.unwrap().is_err());
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(health.state(DATASET, LAYER), Some(State::Healthy));
 }
 
 #[tokio::test]
