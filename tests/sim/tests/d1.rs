@@ -930,9 +930,12 @@ async fn abandon_deletes(disks: Arc<Disks>, first: NodeId) -> Vec<String> {
             .then_some(())
     })
     .await;
+    // The purge succeeds, and the record goes, only once two slots hold the tombstone. Unlike a read, the disks never lag.
+    assert!(
+        tombstones(&disks, &interrupted) < 2,
+        "the killed Gateway may have finished"
+    );
     Handle::current().kill(first);
-    let (record, _) = d1::read(&client, &interrupted, 0).await.unwrap();
-    assert!(record.is_some(), "the killed Gateway had already finished");
     gateway("gw-2", SECOND_GATEWAY);
     finished(&client, &interrupted, minute * 5).await;
     assert!(tombstones(&disks, &interrupted) >= 2);
