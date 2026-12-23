@@ -41,10 +41,6 @@ fn records_round_trip_and_invalid_ones_are_refused() {
             ..record.clone()
         },
         Database {
-            state: 7,
-            ..record.clone()
-        },
-        Database {
             created_at: YEAR_10000_MS,
             ..record.clone()
         },

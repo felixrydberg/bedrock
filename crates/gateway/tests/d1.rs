@@ -610,7 +610,6 @@ async fn an_unreadable_record_fails_only_its_own_tenant() {
             owner: "t2".into(),
             name: "orders".into(),
             created_at,
-            ..Default::default()
         };
         let entry = (d1::key(&id).unwrap(), unreadable.encode_to_vec());
         h.fake.lock().versions[1].extend([entry]);

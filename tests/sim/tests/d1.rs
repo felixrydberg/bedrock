@@ -841,7 +841,10 @@ async fn stop_deletes(cluster: Cluster) -> Vec<String> {
         (delete(&id).await.unwrap()?.0 == 200).then_some(())
     })
     .await;
-    assert!(!kept(id.clone()).await);
+    until("the record removed", minute, || async {
+        (!kept(id.clone()).await).then_some(())
+    })
+    .await;
     trace.push("finished after no host was reached".to_owned());
 
     // Stopped after: the record cannot be removed, so the database stays listed, though its data is gone.
@@ -857,7 +860,11 @@ async fn stop_deletes(cluster: Cluster) -> Vec<String> {
         (delete(&id).await.unwrap()?.0 == 200).then_some(())
     })
     .await;
-    assert!(!kept(id.clone()).await);
+    // The client's replica may show the removal later than the answer.
+    until("the record removed", minute, || async {
+        (!kept(id.clone()).await).then_some(())
+    })
+    .await;
     trace.push("finished after the record could not be removed".to_owned());
 
     // The Gateway dies between the two.
@@ -880,7 +887,10 @@ async fn stop_deletes(cluster: Cluster) -> Vec<String> {
         || async { (delete(&id).await.unwrap()?.0 == 200).then_some(()) },
     )
     .await;
-    assert!(!kept(id.clone()).await);
+    until("the record removed", minute, || async {
+        (!kept(id.clone()).await).then_some(())
+    })
+    .await;
     trace.push("finished after the Gateway died".to_owned());
     trace
 }
