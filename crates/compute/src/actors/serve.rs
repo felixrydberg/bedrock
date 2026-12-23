@@ -1,7 +1,10 @@
 //! The host's `Actors` service (#116 / S-08, `statefull/v2.md` §6 step 4): a cell Gateway delivers an event here, and
-//! [`ActorHost::acquire`] serves the running actor, claims and wakes it, or names the live holder in a redirect.
+//! [`ActorHost::acquire`] serves the running actor, claims and wakes it, or names the live holder in a redirect. A purge
+//! of a KV namespace or a D1 database deletes the actor instead, once its record admits that.
 
+use bedrock_lib::actors::Kind;
 use bedrock_lib::admin::Admin;
+use bedrock_lib::d1;
 use bedrock_lib::datasets::capabilities::GATEWAY;
 use bedrock_lib::kv::{self, request::Operation};
 use bedrock_lib::transport::Caller;
@@ -17,6 +20,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tonic::{Request, Response, Status};
 
 use super::host::ActorHost;
+use super::volume;
+use crate::builtin::d1::{not_found, refused_response};
 use crate::runtime::Error;
 
 /// How many LISTs and writes one KV namespace may have at its holder, running or waiting for its event lock (#223).
@@ -106,6 +111,7 @@ pub struct Actors {
     admission: Admission,
     /// This host, as its claims name it.
     holder: pb::Holder,
+    /// Reads the records that admit a purge, a D1 database's included.
     kv: Option<Arc<bedrock_lib::kv::DirectoryView>>,
 }
 
@@ -177,6 +183,44 @@ impl Actors {
         }
         crate::builtin::verify_kv_actor(&directory.client, actor, &record).await
     }
+
+    async fn admit_d1_purge(&self, actor: &pb::Actor, revision: u64) -> Result<(), Status> {
+        let directory = self
+            .kv
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("D1 purges are not configured"))?;
+        d1::admit_purge(&directory.client, &actor.id, revision).await
+    }
+
+    /// Deletes `actor` once `admitted`, answering `payload`, or names the live holder that must do it.
+    async fn purge(
+        &self,
+        actor: &pb::Actor,
+        admitted: Result<(), Status>,
+        payload: Vec<u8>,
+    ) -> pb::InvokeReply {
+        if let Err(error) = admitted {
+            return pb::InvokeReply {
+                holder: Some(self.holder.clone()),
+                code: error.code() as i32,
+                message: error.message().into(),
+                ..Default::default()
+            };
+        }
+        match self.host.delete(actor).await {
+            Ok(()) => pb::InvokeReply {
+                holder: Some(self.holder.clone()),
+                payload,
+                ..Default::default()
+            },
+            Err(Error::Redirect(holder)) => pb::InvokeReply {
+                holder: Some(holder),
+                redirect: true,
+                ..Default::default()
+            },
+            Err(error) => failed(&self.holder, error),
+        }
+    }
 }
 
 /// A failure once this host took the event, carried in the reply so no Gateway re-sends it. A volume failure or lost
@@ -212,8 +256,19 @@ impl pb::actors_server::Actors for Actors {
         let actor = request
             .actor
             .ok_or_else(|| Status::invalid_argument("missing actor"))?;
+        if actor == d1::actor(&actor.id)
+            && let Some(revision) = d1::purge_revision(&request.payload)
+        {
+            let admitted = self.admit_d1_purge(&actor, revision).await;
+            let done = pb::HttpResponse {
+                status: 200,
+                ..Default::default()
+            };
+            let reply = self.purge(&actor, admitted, done.encode_to_vec()).await;
+            return Ok(Response::new(reply));
+        }
         // A KV event's operation, for admission. One that does not decode is the actor's to refuse.
-        let event = (actor.kind == bedrock_lib::actors::Kind::Kv as i32
+        let event = (actor.kind == Kind::Kv as i32
             && request.socket.is_none()
             && request.alarm_ms.is_none())
         .then(|| kv::Request::decode(request.payload.as_slice()).ok())
@@ -221,28 +276,9 @@ impl pb::actors_server::Actors for Actors {
         if let Some(kv) = &event
             && matches!(kv.operation, Some(Operation::Purge(_)))
         {
-            if let Err(error) = self.admit_purge(&actor, kv).await {
-                return Ok(Response::new(pb::InvokeReply {
-                    holder: Some(self.holder.clone()),
-                    code: error.code() as i32,
-                    message: error.message().into(),
-                    ..Default::default()
-                }));
-            }
-            let reply = match self.host.delete(&actor).await {
-                Ok(()) => pb::InvokeReply {
-                    holder: Some(self.holder.clone()),
-                    payload: bedrock_lib::kv::Reply::default().encode_to_vec(),
-                    ..Default::default()
-                },
-                Err(Error::Redirect(holder)) => pb::InvokeReply {
-                    holder: Some(holder),
-                    redirect: true,
-                    ..Default::default()
-                },
-                Err(error) => failed(&self.holder, error),
-            };
-            return Ok(Response::new(reply));
+            let admitted = self.admit_purge(&actor, kv).await;
+            let payload = bedrock_lib::kv::Reply::default().encode_to_vec();
+            return Ok(Response::new(self.purge(&actor, admitted, payload).await));
         }
         let operation = event.as_ref().and_then(|kv| kv.operation.as_ref());
         // Taken before the wake and event locks, and held until the event is over.
@@ -279,6 +315,14 @@ impl pb::actors_server::Actors for Actors {
                 redirect: true,
                 ..Default::default()
             },
+            // A purged database's tombstone. Its record may still be active in a replica that lags.
+            Err(Error::Volume(volume::Error::Deleted)) if actor.kind == Kind::D1 as i32 => {
+                pb::InvokeReply {
+                    holder: Some(self.holder.clone()),
+                    payload: refused_response(not_found()).encode_to_vec(),
+                    ..Default::default()
+                }
+            }
             Err(error) => failed(&self.holder, error),
         };
         Ok(Response::new(reply))
