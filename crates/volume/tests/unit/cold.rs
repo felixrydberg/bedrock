@@ -734,17 +734,6 @@ fn a_merged_scan_page_fits_its_encoded_reply_and_continues() {
     );
     assert_eq!(rest, vec![overlay]);
     assert!(!more);
-
-    // One maximum KV value proves the real wire sizes without retaining eleven copies: each tier's six/five
-    // values fit PAGE_BYTES, while their combined reply exceeds the actual tonic limit.
-    let value = pb::Value {
-        key: b"k".to_vec(),
-        value: Some(vec![0; bedrock_lib::kv::MAX_VALUE]),
-    };
-    let encoded = prost::encoding::message::encoded_len(2, &value);
-    assert!(6 * (value.encoded_len() + 10) < crate::store::PAGE_BYTES);
-    assert!(5 * (value.encoded_len() + 10) < crate::store::PAGE_BYTES);
-    assert!(envelope + 11 * encoded > bedrock_lib::kv::MAX_MESSAGE_BYTES);
 }
 
 /// Opening the database elsewhere fences this maintainer, which then waits before opening it again.

@@ -727,6 +727,15 @@ async fn reduced_quota(
     );
     let actor =
         bedrock_volume::store::Actor::new(&kv::actor(regions, "eu", QUOTA_NS).unwrap()).unwrap();
+    // #247: a write stores no second copy of itself (it used to, under `e/{revision}`).
+    let copies: Vec<_> = (1..=deletion.revision)
+        .map(|revision| [b"e/".as_slice(), &revision.to_be_bytes()].concat())
+        .collect();
+    for slot in slots {
+        let (answer, values, _) = slot.read(&actor, &copies, 0).unwrap();
+        assert_eq!(answer.refused, pb::Refusal::None as i32);
+        assert!(values.iter().all(|value| value.value.is_none()));
+    }
     let physical_expired = |present| {
         slots
             .iter()

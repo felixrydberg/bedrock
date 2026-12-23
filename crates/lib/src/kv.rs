@@ -18,12 +18,10 @@ pub const MAX_VALUE: usize = 25 << 20;
 pub const MAX_METADATA: usize = 1024;
 pub const MAX_BULK: usize = 10_000;
 pub const MAX_REQUEST: usize = 100 << 20;
-/// Room for protobuf envelopes, keys, metadata, quota/revision, retry and retention records.
-// Each atomic entry includes both current values and the original retained event payload.
-pub const MAX_ENTRY_BYTES: usize = 224 << 20;
+/// One volume entry: a [`MAX_REQUEST`] write with its envelopes, cleanup deletes, retry row and metadata.
+pub const MAX_ENTRY_BYTES: usize = MAX_REQUEST + (4 << 20);
 pub const MAX_MESSAGE_BYTES: usize = 256 << 20;
 pub const RETRY_MS: u64 = 24 * 60 * 60 * 1000;
-pub const EVENT_MS: u64 = 60 * 1000;
 pub const PURGE_GRACE: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 pub const DIRECTORY_REVISION: &str = "bedrock-kv-directory-revision";
 pub const NAMESPACE_PREFIX: &str = "kv/namespaces/";
@@ -552,7 +550,7 @@ pub mod request {
         Get(super::Get),
         #[prost(message, tag = "4")]
         List(super::List),
-        /// Event-triggered expiry/retry/event reclamation, without changing the namespace revision.
+        /// Event-triggered expiry and retry reclamation, without changing the namespace revision.
         #[prost(bool, tag = "5")]
         Compact(bool),
         /// Administrative lifecycle operation; Compute authorizes it before acquiring an instance.
