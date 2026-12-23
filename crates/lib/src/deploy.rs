@@ -360,7 +360,8 @@ pub fn bundle_of(files: &[File]) -> Result<Option<&File>, Error> {
 
 /// One deploy.
 pub struct Deploy<'a> {
-    /// A new UUID per deployment; a rerun passes the same one.
+    /// A new UUID per deployment; a rerun passes the same one. Files with other hashes are another deployment, also when
+    /// they correct a wrong hash that made this one fail: its pending record stays until [`Deployer::delete`].
     pub deployment_id: &'a str,
     /// The record to write; [`Deployer::deploy`] fills in `bundle`, `assets`, `cdn_revision` and `state`.
     pub record: Deployment,

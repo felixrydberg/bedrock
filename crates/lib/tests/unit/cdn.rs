@@ -773,24 +773,29 @@ mod multipart {
         }
     }
 
-    /// S3 takes at most 10,000 parts, and no retry changes that.
+    /// The claimed size decides before a source is opened; `verified` holds the source to it.
     #[tokio::test(start_paused = true)]
-    async fn an_artifact_too_large_for_s3_is_refused_without_a_retry() {
-        let world = World::new();
-        let opened = Arc::<AtomicUsize>::default();
-        let opens = opened.clone();
-        let file = File {
-            size: 10_000 * PART + 1,
-            source: Arc::new(move || {
-                opens.fetch_add(1, Ordering::SeqCst);
-                Box::pin(stream::pending())
-            }),
-            ..file(Some("huge.bin"), "")
-        };
-        let refused = world.publish(file).await;
-        assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
-        assert_eq!(opened.load(Ordering::SeqCst), 1);
-        world.assert_nothing_published().await;
+    async fn only_an_artifact_over_the_largest_is_refused_before_any_upload() {
+        for (size, opens) in [(LARGEST, 1), (LARGEST + 1, 0)] {
+            let world = World::new();
+            let opened = Arc::<AtomicUsize>::default();
+            let count = opened.clone();
+            let big = File {
+                size,
+                source: Arc::new(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(stream::pending())
+                }),
+                ..file(Some("big.bin"), "")
+            };
+            let outcome = tokio::time::timeout(Duration::from_secs(60), world.publish(big)).await;
+            match opens {
+                0 => assert!(matches!(outcome, Ok(Err(Error::Invalid(_)))), "{outcome:?}"),
+                _ => assert!(outcome.is_err(), "still uploading: {outcome:?}"),
+            }
+            assert_eq!(opened.load(Ordering::SeqCst), opens);
+            world.assert_nothing_published().await;
+        }
     }
 
     #[tokio::test(start_paused = true)]

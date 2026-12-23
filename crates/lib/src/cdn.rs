@@ -484,9 +484,6 @@ mod s3 {
             .unwrap_or_default()
     }
 
-    /// S3's cap on the parts of one upload.
-    const PARTS: u64 = 10_000;
-
     /// A multipart upload, aborted when dropped before it completes: on an error, or when the publish is cancelled.
     /// The bucket's lifecycle rule aborts what a crash leaves (`cdn.md` §3).
     struct Unfinished(Option<Box<dyn MultipartUpload>>);
@@ -507,14 +504,8 @@ mod s3 {
 
     impl S3 {
         /// Uploads `body` in [`BUDGET`] parts, holding one at a time, and builds its manifest as the bytes pass.
-        async fn put_parts(&self, hash: &Hash, size: u64, mut body: Body) -> StorageResult<()> {
-            if size > PARTS * BUDGET {
-                return Err(StorageError::Unsupported(error_context(
-                    "object_store",
-                    hash,
-                    "larger than a multipart upload holds",
-                )));
-            }
+        /// [`super::LARGEST`] takes 640 of the 10,000 parts S3 allows.
+        async fn put_parts(&self, hash: &Hash, mut body: Body) -> StorageResult<()> {
             let failed = || unavailable(hash, "artifact upload failed");
             let mut options = PutMultipartOptions::default();
             options.attributes.insert(
@@ -567,7 +558,7 @@ mod s3 {
     impl Origin for S3 {
         async fn put(&self, hash: &Hash, size: u64, body: Body) -> StorageResult<()> {
             if size > BUDGET {
-                return self.put_parts(hash, size, body).await;
+                return self.put_parts(hash, body).await;
             }
             let bytes = collect(body).await?;
             // The manifest first, so every artifact stored from now on has one. Both overwrite, so each publish makes
@@ -786,7 +777,7 @@ pub type Changes = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// The request can never succeed: a malformed key or row, a duplicate path, a change over the bulk cap, or an artifact
-    /// that is not the bytes claimed or is larger than the origin takes.
+    /// that is not the bytes claimed or is over [`LARGEST`].
     Invalid(String),
     /// S3 or the write API failed after every attempt; a rerun may succeed.
     Unavailable(String),
@@ -1002,6 +993,13 @@ impl Publisher {
         let mut paths = BTreeMap::new();
         for file in files {
             let sha256 = file.sha256;
+            // The upload stops at the claimed size, so no more than this is ever stored.
+            if file.size > LARGEST {
+                return Err(Error::Invalid(format!(
+                    "{sha256} is {} bytes, over the {LARGEST}-byte limit",
+                    file.size
+                )));
+            }
             // Only one source per hash is read and checked, so the others must claim the same size.
             if artifacts
                 .insert(sha256, file)
@@ -1060,10 +1058,7 @@ impl Publisher {
                 .put(&file.sha256, file.size, body)
                 .await
                 .map_err(|e| match e {
-                    // Other bytes than claimed, or an artifact larger than the origin takes.
-                    StorageError::Corruption(_) | StorageError::Unsupported(_) => {
-                        Error::Invalid(e.to_string())
-                    }
+                    StorageError::Corruption(_) => Error::Invalid(e.to_string()),
                     e => Error::Unavailable(e.to_string()),
                 })
         })
@@ -1162,7 +1157,8 @@ pub mod pb {
 pub const DEADLINE: Duration = Duration::from_secs(120);
 /// The slowest rate, in bytes a second, that a large transfer is given time for.
 const SLOWEST: u64 = 8 << 20;
-/// The largest artifact that transfers are given time for: 5 GiB, S3's largest single-request copy.
+/// The largest artifact: 5 GiB. [`Publisher::publish`] refuses a larger one, and `bedrock-cdn` gives a repair time for one
+/// this large.
 pub const LARGEST: u64 = 5 << 30;
 
 /// How long moving `size` bytes may take: [`DEADLINE`], plus time for what passes [`BUDGET`] at the slowest rate.

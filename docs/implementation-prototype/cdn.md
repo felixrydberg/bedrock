@@ -181,8 +181,11 @@ then reads the path row and the artifact from the CDN.
   they cannot be read.
 - Streaming uploads (#200 / B-49b). The caller gives each file's SHA-256, size and a source that can be opened again.
   `Publisher` checks the bytes as they pass and stores nothing that differs. An artifact over the budget is uploaded to
-  S3 in 8 MiB parts, one at a time (at most 10,000), its manifest built from the same pass and stored before the upload
-  completes.
+  S3 in 8 MiB parts, one at a time, its manifest built from the same pass and stored before the upload completes. An
+  artifact over 5 GiB (`LARGEST`, which also sizes the repair timeout) is refused before any upload.
+- A deploy given a wrong hash or size fails at upload, and no path row or ref key is written. Its deployment ID stays
+  taken by the pending record, which names the hashes claimed: a deploy with corrected hashes needs a new ID, and the
+  pending record stays until its deployment is deleted.
 - Additional storage adapters.
 
 ---
