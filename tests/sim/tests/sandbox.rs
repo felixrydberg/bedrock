@@ -7,12 +7,14 @@
 //! - An alarm handler that sets its own time again is not cleared after it.
 //! - A Durable Object's failed KV binding write is an exception: caught, the event answers; uncaught, only that event
 //!   fails. Either way its storage writes stay (#191 / S-24).
+//! - An object answers only deployments of its namespace's owner, though nothing checked them when they were deployed,
+//!   and starts only over such a deployment (#206).
 //! - A seed replays its trace.
 #![cfg(madsim)]
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -100,18 +102,26 @@ impl Placement for Fixed {
     }
 }
 
-/// Namespace `ns` runs class `Counter` of Worker `w`, whose active deployment is the `counter` bundle.
-struct Platform;
+/// Every Worker's active deployment is the `counter` bundle, bound to namespace `ns` of `tenant`, which runs class
+/// `Counter` of Worker `w`. Worker `intruder` is of tenant `other`; `lost` is `tenant`'s namespace that names it. Calls go
+/// to the host.
+#[derive(Default)]
+struct Platform(OnceLock<ActorHost>);
 
 #[async_trait]
 impl Services for Platform {
     async fn namespace(&self, id: &str) -> Result<ActorNamespace, Error> {
-        assert_eq!(id, "ns");
+        let worker = match id {
+            "ns" => "w",
+            "lost" => "intruder",
+            other => panic!("namespace {other}"),
+        };
         Ok(ActorNamespace {
             format_version: 1,
-            worker: "w".into(),
+            worker: worker.into(),
             class: "Counter".into(),
             kind: Kind::Do as i32,
+            owner: "tenant".into(),
         })
     }
     async fn deployment(
@@ -120,19 +130,31 @@ impl Services for Platform {
         _: &str,
         _: u64,
     ) -> Result<(String, Deployment), Error> {
-        assert_eq!(worker, "w");
+        let owner = match worker {
+            "w" | "peer" => "tenant",
+            "intruder" => "other",
+            other => panic!("Worker {other}"),
+        };
         let record = Deployment {
             bundle: Hash::of(BUNDLE).0.to_vec(),
             settings: Settings {
-                bindings: vec![Binding {
-                    name: "KV".into(),
-                    kv: "kv-ns".into(),
-                    ..Default::default()
-                }],
+                bindings: vec![
+                    Binding {
+                        name: "KV".into(),
+                        kv: "kv-ns".into(),
+                        ..Default::default()
+                    },
+                    Binding {
+                        name: "OBJ".into(),
+                        durable_object: "ns".into(),
+                        region: "eu".into(),
+                        ..Default::default()
+                    },
+                ],
                 ..Default::default()
             }
             .encode_to_vec(),
-            owner: "tenant".into(),
+            owner: owner.into(),
             ..Default::default()
         };
         Ok(("d".into(), record))
@@ -140,8 +162,9 @@ impl Services for Platform {
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(BUNDLE))
     }
-    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
-        unreachable!("the counter has no actor bindings")
+    async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let host = self.0.get().expect("a host");
+        host.acquire(&actor).await?.invoke(payload).await
     }
     async fn kv(&self, owner: &str, namespace: &str, _: KvOp, _: &[u8]) -> Result<Vec<u8>, Error> {
         assert_eq!((owner, namespace), ("tenant", "kv-ns"));
@@ -181,7 +204,7 @@ fn sandbox() -> TestSandbox {
         BUNDLE.to_vec(),
         Arc::new(|target, call: Call, host: Arc<dyn HostChannel>| {
             async move {
-                let url = match call {
+                let request = match call {
                     Call::Alarm(at) => {
                         let runs = sql(&*host, &ALARMS).await?;
                         if runs[2]["rows"][0][0] == 1 {
@@ -191,8 +214,9 @@ fn sandbox() -> TestSandbox {
                         return Ok(pb::HttpResponse::default());
                     }
                     Call::Scheduled { .. } => unreachable!("no cron triggers"),
-                    Call::Fetch(request) => request.url,
+                    Call::Fetch(request) => request,
                 };
+                let url = request.url;
                 if url.ends_with("/arm") {
                     let at = Some(bedrock_lib::wall_ms() + 500);
                     host.handle(HostOp::SetAlarm { at }, Bytes::new()).await?;
@@ -208,6 +232,19 @@ fn sandbox() -> TestSandbox {
                         ..Default::default()
                     });
                 }
+                if target == Target::Worker && url.ends_with("/stub") {
+                    let fetch = HostOp::Fetch {
+                        binding: "OBJ".into(),
+                        id: object().id,
+                        method: "GET".into(),
+                        url: "https://object/".into(),
+                        headers: vec![("Bedrock-Owner".into(), "tenant".into())],
+                    };
+                    return match host.handle(fetch, Bytes::new()).await? {
+                        HostReply::Response(response) => Ok(response),
+                        other => panic!("{other:?}"),
+                    };
+                }
                 if target == Target::Worker {
                     return Ok(pb::HttpResponse {
                         status: 200,
@@ -215,6 +252,7 @@ fn sandbox() -> TestSandbox {
                         ..Default::default()
                     });
                 }
+                assert!(request.headers.is_empty(), "the object saw its owner");
                 let results = sql(
                     &*host,
                     &[
@@ -254,7 +292,7 @@ fn sandbox() -> TestSandbox {
 }
 
 fn executor(sandbox: Arc<TestSandbox>) -> Arc<SandboxExecutor> {
-    Arc::new(SandboxExecutor::new(sandbox, Arc::new(Platform)))
+    Arc::new(SandboxExecutor::new(sandbox, Arc::new(Platform::default())))
 }
 
 fn host(name: &str, executor: Arc<SandboxExecutor>) -> ActorHost {
@@ -283,6 +321,13 @@ fn compute(n: usize) -> NodeHandle {
         .build()
 }
 
+fn owner(tenant: &str) -> pb::Header {
+    pb::Header {
+        name: "bedrock-owner".into(),
+        value: tenant.into(),
+    }
+}
+
 /// One request to the object; its count.
 async fn count(host: &ActorHost) -> Result<u64, Error> {
     request(host, "https://object/").await
@@ -292,6 +337,7 @@ async fn request(host: &ActorHost, url: &str) -> Result<u64, Error> {
     let request = pb::HttpRequest {
         method: "POST".into(),
         url: url.into(),
+        headers: vec![owner("tenant")],
         ..Default::default()
     };
     let reply = host
@@ -408,6 +454,90 @@ async fn scenario() -> u64 {
     fingerprint.value()
 }
 
+/// `worker`'s answer to a request for which it calls the object, claiming to be `tenant`.
+async fn stub(executor: &SandboxExecutor, worker: &str) -> Result<String, Error> {
+    let spec = ExecutionSpec::Worker {
+        worker: worker.into(),
+        deployment: String::new(),
+        min_revision: 0,
+    };
+    let request = pb::HttpRequest {
+        url: "https://worker/stub".into(),
+        ..Default::default()
+    };
+    let mut worker = executor.start(spec).await?;
+    let reply = worker.invoke(request.encode_to_vec()).await?;
+    let response = pb::HttpResponse::decode(reply.as_slice()).unwrap();
+    Ok(String::from_utf8(response.body).unwrap())
+}
+
+fn assert_unsupported<T>(result: Result<T, Error>, expected: &str) {
+    match result {
+        Err(Error::Unsupported(detail)) => assert_eq!(detail, expected),
+        Err(other) => panic!("{other}, not {expected}"),
+        Ok(_) => panic!("answered, not {expected}"),
+    }
+}
+
+async fn ownership() {
+    const REFUSED: &str = "no actor namespace ns";
+    let _slots: Vec<NodeHandle> = (0..3)
+        .map(|i| {
+            let disk = SimEngine::new(&format!("volume-{i}"), Arc::new(|_| None), None, false);
+            slot_node(i, Arc::new(disk))
+        })
+        .collect();
+    sleep(Duration::from_secs(6)).await;
+    compute(0)
+        .spawn(async move {
+            let platform = Arc::new(Platform::default());
+            let executor = Arc::new(SandboxExecutor::new(Arc::new(sandbox()), platform.clone()));
+            let host = host("first", executor.clone());
+            assert!(platform.0.set(host.clone()).is_ok());
+
+            // Asleep, then awake.
+            assert_unsupported(stub(&executor, "intruder").await, REFUSED);
+            assert_eq!(stub(&executor, "w").await.unwrap(), "1");
+            assert_unsupported(stub(&executor, "intruder").await, REFUSED);
+            // Another Worker of the tenant, and no refused call counted.
+            assert_eq!(stub(&executor, "peer").await.unwrap(), "2");
+
+            let awake = host.acquire(&object()).await.unwrap();
+            for headers in [
+                vec![],
+                vec![owner("")],
+                vec![owner("other")],
+                vec![owner("tenant"), owner("other")],
+            ] {
+                let request = pb::HttpRequest {
+                    headers,
+                    ..Default::default()
+                };
+                assert_unsupported(awake.invoke(request.encode_to_vec()).await, REFUSED);
+            }
+            let kv = pb::Actor {
+                kind: Kind::Kv as i32,
+                ..object()
+            };
+            assert_unsupported(
+                host.acquire(&kv).await,
+                &format!("the actor is not of kind {}", kv.kind),
+            );
+            // `tenant`'s namespace, whose Worker is now another tenant's.
+            let lost = pb::Actor {
+                namespace: "lost".into(),
+                ..object()
+            };
+            assert_unsupported(
+                host.acquire(&lost).await,
+                "Worker intruder is not of the owner of actor namespace lost",
+            );
+            assert_eq!(count(&host).await.unwrap(), 3);
+        })
+        .await
+        .unwrap();
+}
+
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run(seed: u64) -> u64 {
     std::thread::spawn(move || {
@@ -433,4 +563,19 @@ fn durable_objects_lose_no_acknowledged_write_and_workers_wake_no_actor() {
         let trace = run(seed);
         assert_eq!(run(seed), trace, "seed {seed} did not replay its trace");
     }
+}
+
+#[allow(clippy::disallowed_methods)] // The Worker's and the object's debug-build futures nest on one stack.
+#[test]
+fn objects_answer_only_their_namespace_owners_deployments() {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            let mut runtime = Runtime::with_seed_and_config(1, madsim::Config::default());
+            runtime.set_time_limit(Duration::from_secs(300));
+            runtime.block_on(ownership());
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|failure| std::panic::resume_unwind(failure));
 }

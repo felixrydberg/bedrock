@@ -111,12 +111,12 @@ fn a_binding_names_one_target() {
     };
     assert!(mixed(["B", "ASSETS"]).settings().is_ok());
     assert!(mixed(["B", "B"]).settings().is_err());
-    // Without an owner, a D1 or KV binding could reach any tenant's data.
+    // A Durable Object, D1 or KV binding reaches its owner's data, so it needs one.
     let unowned = |deployment| Deployment {
         owner: String::new(),
         ..deployment
     };
-    assert!(unowned(with("ns", "")).settings().is_ok());
+    assert!(unowned(with("ns", "")).settings().is_err());
     assert!(unowned(with("", "db")).settings().is_err());
     assert!(unowned(kv("")).settings().is_err());
     assert!(unowned(mixed(["B", "ASSETS"])).settings().is_err());
@@ -139,6 +139,7 @@ fn binding_names_are_unique_and_the_date_is_a_date() {
             ..Default::default()
         }
         .encode_to_vec(),
+        owner: "tenant".into(),
         ..Default::default()
     };
     assert!(deployment(&["A", "B"], "").settings().is_ok());

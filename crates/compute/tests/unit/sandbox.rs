@@ -212,6 +212,7 @@ impl Services for Slow {
         let record = Deployment {
             bundle: Hash::of(b"fire").0.to_vec(),
             settings: settings.encode_to_vec(),
+            owner: "tenant".into(),
             ..Default::default()
         };
         Ok(("d".into(), record))
@@ -523,6 +524,7 @@ async fn a_call_ends_its_asset_bodies() {
         .await
         .unwrap();
     let running = Running {
+        namespace: String::new(),
         loaded,
         target: Target::Worker,
         host: Arc::new(Host {

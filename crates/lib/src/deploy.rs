@@ -97,8 +97,8 @@ pub struct Deployment {
     /// refused. Filled in by [`Deployer::deploy`].
     #[prost(bytes = "vec", tag = "9")]
     pub assets: Vec<u8>,
-    /// The tenant the Worker runs for (#119 / S-11), needed for a D1 or KV binding: it reaches only this tenant's
-    /// databases and namespaces. The publisher sets it from the caller it authenticated, never from the caller's settings.
+    /// The tenant the Worker runs for (#119 / S-11), needed for a Durable Object, D1 or KV binding, which reaches only
+    /// this tenant's namespaces and databases, and for a Worker whose Durable Objects run (#206). The publisher sets it from the caller it authenticated, never from the caller's settings.
     #[prost(string, tag = "10")]
     pub owner: String,
 }
@@ -147,7 +147,7 @@ pub struct Binding {
 
 impl Deployment {
     /// The decoded [`Settings`]: a compatibility date that is empty or `YYYY-MM-DD`, binding names used once, and
-    /// every binding naming at most one target, with an owner for a D1 or KV one.
+    /// every binding naming at most one target, with an owner for a Durable Object, D1 or KV one.
     pub fn settings(&self) -> Result<Settings, Status> {
         let settings = Settings::decode(self.settings.as_slice())
             .map_err(|e| Status::data_loss(e.to_string()))?;
@@ -177,10 +177,10 @@ impl Deployment {
             && settings
                 .bindings
                 .iter()
-                .any(|b| !b.d1.is_empty() || !b.kv.is_empty())
+                .any(|b| !b.durable_object.is_empty() || !b.d1.is_empty() || !b.kv.is_empty())
         {
             return Err(Status::data_loss(
-                "a D1 or KV binding needs the deployment's owner",
+                "a Durable Object, D1 or KV binding needs the deployment's owner",
             ));
         }
         let targets = |b: &&Binding| {
@@ -510,8 +510,8 @@ const ARMS: u32 = 3;
 /// Publishes, activates, rolls back and deletes deployments. Any of these may run concurrently, from any number of
 /// callers, also on the same deployment.
 ///
-/// A D1 binding reaches only databases of [`Deployment::owner`], checked by the database on every query. A Durable Object
-/// namespace has no owner to check: a caller that takes [`Settings`] from a tenant must check those bindings itself.
+/// A binding reaches only databases and namespaces of [`Deployment::owner`]. That is checked on every call, not here: a
+/// deployment may name another tenant's, and its calls are refused.
 pub struct Deployer {
     pub client: Client,
     /// Its bulks also commit the Quicksilver transactions.
