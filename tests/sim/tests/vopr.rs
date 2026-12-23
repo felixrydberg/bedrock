@@ -2651,6 +2651,8 @@ fn deliberate_bugs_break_their_invariants() {
             Deliberate::Engine(_) => Some("MinRevisionReads"),
             // A shifted revision lands on another write's sequence, or on none.
             Deliberate::Garble(Garble::KvPut | Garble::KvDelete) => Some("NoLostAck"),
+            // The file left out has no row and no artifact; either read can come first.
+            Deliberate::Garble(Garble::Publish) => Some("Retained"),
             _ => None,
         };
         match simulate(11, options) {
