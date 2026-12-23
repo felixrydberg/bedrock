@@ -111,6 +111,9 @@ fn gateway(name: &str, ip: &str, cell: &str, relays: &[&str]) -> GatewayConfig {
         sockets: Default::default(),
         deployments_domain: None,
         asset_cache_mb: bedrock_gateway::deployments::ASSET_CACHE_MB,
+        api_host: None,
+        api: Vec::new(),
+        write_token: None,
     }
 }
 
@@ -244,7 +247,7 @@ impl Instance for Counter {
         self.storage
             .commit(vec![pb::Change {
                 key: b"n".to_vec(),
-                value: Some(next.to_be_bytes().to_vec()),
+                value: Some(next.to_be_bytes().to_vec().into()),
             }])
             .await?;
         self.value = Some(next);
@@ -268,7 +271,7 @@ impl Instance for Counter {
             .commit_with_alarm(
                 vec![pb::Change {
                     key: b"alarm-count".to_vec(),
-                    value: Some((previous + 1).to_be_bytes().to_vec()),
+                    value: Some((previous + 1).to_be_bytes().to_vec().into()),
                 }],
                 None,
             )

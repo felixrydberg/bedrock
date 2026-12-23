@@ -62,6 +62,8 @@ alarms stale CurrentAlarmOnly
 alarms early-fallback LateFallbackOnly
 alarms released-only CrashRecoverable
 alarms committed-only CrashRecoverable
+alarms volatile-strikes BoundedRetry
+alarms early-drop DropOnlyExhausted
 cell buffered DurableCommit
 cell uncommitted CommittedApply
 cell cas OrderedCAS
@@ -77,6 +79,7 @@ relays unconfirmed ReadyAfterConfirmation
 relays report ReportedHolds
 relays lost ReadyNotLost
 relays untargeted ConfirmedThroughTarget
+relays launder ConfirmedThroughTarget
 materialized torn AtomicBuffered
 materialized partial AtomicDurable
 materialized half AtomicBuffered

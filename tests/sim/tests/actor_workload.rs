@@ -234,7 +234,7 @@ impl Counter {
     fn change(value: u64) -> Vec<pb::Change> {
         vec![pb::Change {
             key: b"n".to_vec(),
-            value: Some(value.to_be_bytes().to_vec()),
+            value: Some(value.to_be_bytes().to_vec().into()),
         }]
     }
 
@@ -857,6 +857,9 @@ async fn scenario(bug: Option<Bug>, faulted: bool) -> Result<Vec<String>, Violat
             sockets: Default::default(),
             deployments_domain: None,
             asset_cache_mb: bedrock_gateway::deployments::ASSET_CACHE_MB,
+            api_host: None,
+            api: Vec::new(),
+            write_token: None,
         })
     });
     let shared = Arc::new(Shared::default());

@@ -97,8 +97,8 @@ pub struct Deployment {
     /// refused. Filled in by [`Deployer::deploy`].
     #[prost(bytes = "vec", tag = "9")]
     pub assets: Vec<u8>,
-    /// The tenant the Worker runs for (#119 / S-11), needed for a D1 or KV binding: it reaches only this tenant's
-    /// databases and namespaces. The publisher sets it from the caller it authenticated, never from the caller's settings.
+    /// The tenant the Worker runs for (#119 / S-11), needed for a Durable Object, D1 or KV binding, which reaches only
+    /// this tenant's namespaces and databases, and for a Worker whose Durable Objects run (#206). The publisher sets it from the caller it authenticated, never from the caller's settings.
     #[prost(string, tag = "10")]
     pub owner: String,
 }
@@ -121,6 +121,98 @@ pub struct Settings {
     /// The region of the Worker's cron actor, needed with `crons` and fixed while the actor exists.
     #[prost(string, tag = "5")]
     pub cron_region: String,
+    /// The bundle's resource limits (S-26); unset fields take the defaults.
+    #[prost(message, optional, tag = "6")]
+    pub limits: Option<Limits>,
+}
+
+/// A bundle's limits, 0 meaning the default.
+#[derive(Clone, Copy, PartialEq, Eq, Message)]
+pub struct Limits {
+    /// How long one event may run, `waitUntil` included. Cron runs are bounded by [`cron::RUN_LIMIT`] too, and an
+    /// alarm handler has [`ALARM_WALL`] instead.
+    #[prost(uint32, tag = "1")]
+    pub wall_ms: u32,
+    /// How long the bundle's process may run code without going idle or answering its host: one event that never yields,
+    /// or events whose code is ready at once, together.
+    #[prost(uint32, tag = "2")]
+    pub cpu_stall_ms: u32,
+    /// The resident memory of the Worker's process on one host, in MiB.
+    #[prost(uint32, tag = "3")]
+    pub memory_mb: u32,
+}
+
+const WALL_MS: u32 = 30_000;
+pub const MAX_WALL_MS: u32 = 55_000;
+const CPU_STALL_MS: (u32, u32, u32) = (50, 10_000, 30_000);
+const MEMORY_MB: (u32, u32, u32) = (64, 256, 1024);
+/// An alarm handler's wall-time limit.
+pub const ALARM_WALL: Duration = Duration::from_secs(15 * 60);
+
+impl Limits {
+    pub fn wall(self) -> Duration {
+        Duration::from_millis(or(self.wall_ms, WALL_MS).into())
+    }
+
+    pub fn cpu_stall(self) -> Duration {
+        Duration::from_millis(or(self.cpu_stall_ms, CPU_STALL_MS.1).into())
+    }
+
+    pub fn memory_mb(self) -> u32 {
+        or(self.memory_mb, MEMORY_MB.1)
+    }
+
+    fn validate(self) -> Result<(), Status> {
+        let within =
+            |value: u32, (min, max): (u32, u32)| value == 0 || (min..=max).contains(&value);
+        if !within(self.wall_ms, (1, MAX_WALL_MS))
+            || !within(self.cpu_stall_ms, (CPU_STALL_MS.0, CPU_STALL_MS.2))
+            || !within(self.memory_mb, (MEMORY_MB.0, MEMORY_MB.2))
+        {
+            return Err(Status::data_loss(format!(
+                "limits out of range: wall 1 to {MAX_WALL_MS} ms, CPU stall {} to {} ms, memory {} to {} MiB",
+                CPU_STALL_MS.0, CPU_STALL_MS.2, MEMORY_MB.0, MEMORY_MB.2
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// An unset (0) limit's default; [`Deployment::settings`] checks the range of a set one.
+fn or(set: u32, default: u32) -> u32 {
+    if set == 0 { default } else { set }
+}
+
+/// A limit that stopped an event. Its code and message are what the caller gets, and it is never re-sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    Cpu,
+    Wall,
+    Memory,
+}
+
+impl Limit {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Cpu => "exceeded the CPU time limit",
+            Self::Wall => "exceeded the wall-time limit",
+            Self::Memory => "exceeded the memory limit",
+        }
+    }
+
+    pub fn code(self) -> tonic::Code {
+        match self {
+            Self::Cpu | Self::Memory => tonic::Code::ResourceExhausted,
+            Self::Wall => tonic::Code::DeadlineExceeded,
+        }
+    }
+
+    /// The limit a reply's code and message name.
+    pub fn of(code: i32, message: &str) -> Option<Self> {
+        [Self::Cpu, Self::Wall, Self::Memory]
+            .into_iter()
+            .find(|limit| limit.code() as i32 == code && limit.message() == message)
+    }
 }
 
 /// An `env` binding: a Durable Object namespace, a D1 database, a KV namespace or the deployment's assets.
@@ -147,7 +239,7 @@ pub struct Binding {
 
 impl Deployment {
     /// The decoded [`Settings`]: a compatibility date that is empty or `YYYY-MM-DD`, binding names used once, and
-    /// every binding naming at most one target, with an owner for a D1 or KV one.
+    /// every binding naming at most one target, with an owner for a Durable Object, D1 or KV one.
     pub fn settings(&self) -> Result<Settings, Status> {
         let settings = Settings::decode(self.settings.as_slice())
             .map_err(|e| Status::data_loss(e.to_string()))?;
@@ -166,6 +258,7 @@ impl Deployment {
         for expression in &settings.crons {
             cron::next_after(expression, 0).map_err(Status::data_loss)?;
         }
+        settings.limits.unwrap_or_default().validate()?;
         let mut names = std::collections::BTreeSet::new();
         if let Some(b) = settings.bindings.iter().find(|b| !names.insert(&b.name)) {
             return Err(Status::data_loss(format!(
@@ -177,10 +270,10 @@ impl Deployment {
             && settings
                 .bindings
                 .iter()
-                .any(|b| !b.d1.is_empty() || !b.kv.is_empty())
+                .any(|b| !b.durable_object.is_empty() || !b.d1.is_empty() || !b.kv.is_empty())
         {
             return Err(Status::data_loss(
-                "a D1 or KV binding needs the deployment's owner",
+                "a Durable Object, D1 or KV binding needs the deployment's owner",
             ));
         }
         let targets = |b: &&Binding| {
@@ -471,7 +564,7 @@ pub struct Wait {
 pub const MAX_BUNDLE: usize = 64 << 20;
 
 /// The Worker bundle among `files`, the one without a path: at most one, of at most [`MAX_BUNDLE`] bytes.
-pub fn bundle_of(files: &[File]) -> Result<Option<&[u8]>, Error> {
+pub fn bundle_of(files: &[File]) -> Result<Option<&File>, Error> {
     let mut bundles = files.iter().filter(|f| f.path.is_none());
     let bundle = bundles.next();
     if bundles.next().is_some() {
@@ -480,17 +573,18 @@ pub fn bundle_of(files: &[File]) -> Result<Option<&[u8]>, Error> {
         ));
     }
     match bundle {
-        Some(f) if f.bytes.len() > MAX_BUNDLE => Err(Error::Invalid(format!(
+        Some(f) if f.size > MAX_BUNDLE as u64 => Err(Error::Invalid(format!(
             "the Worker bundle is {} bytes, over the {MAX_BUNDLE}-byte limit",
-            f.bytes.len()
+            f.size
         ))),
-        bundle => Ok(bundle.map(|f| &f.bytes[..])),
+        bundle => Ok(bundle),
     }
 }
 
 /// One deploy.
 pub struct Deploy<'a> {
-    /// A new UUID per deployment; a rerun passes the same one.
+    /// A new UUID per deployment; a rerun passes the same one. Files with other hashes are another deployment, also when
+    /// they correct a wrong hash that made this one fail: its pending record stays until [`Deployer::delete`].
     pub deployment_id: &'a str,
     /// The record to write; [`Deployer::deploy`] fills in `bundle`, `assets`, `cdn_revision` and `state`.
     pub record: Deployment,
@@ -510,8 +604,8 @@ const ARMS: u32 = 3;
 /// Publishes, activates, rolls back and deletes deployments. Any of these may run concurrently, from any number of
 /// callers, also on the same deployment.
 ///
-/// A D1 binding reaches only databases of [`Deployment::owner`], checked by the database on every query. A Durable Object
-/// namespace has no owner to check: a caller that takes [`Settings`] from a tenant must check those bindings itself.
+/// A binding reaches only databases and namespaces of [`Deployment::owner`]. That is checked on every call, not here: a
+/// deployment may name another tenant's, and its calls are refused.
 pub struct Deployer {
     pub client: Client,
     /// Its bulks also commit the Quicksilver transactions.
@@ -534,10 +628,10 @@ impl Deployer {
         let settings = record
             .settings()
             .map_err(|e| Error::Invalid(format!("settings: {}", e.message())))?;
-        record.bundle = bundle_of(files)?.map_or_else(Vec::new, |b| Hash::of(b).0.to_vec());
+        record.bundle = bundle_of(files)?.map_or_else(Vec::new, |b| b.sha256.0.to_vec());
         let mut assets: Vec<_> = files
             .iter()
-            .filter_map(|f| Some((f.path.as_deref()?, &f.content_type, Hash::of(&f.bytes))))
+            .filter_map(|f| Some((f.path.as_deref()?, &f.content_type, f.sha256)))
             .collect();
         assets.sort();
         let mut digest = Vec::new();
@@ -646,7 +740,7 @@ impl Deployer {
     ) -> Result<(), Error> {
         record.cdn_revision = self.publisher.publish(ASSETS, deployment_id, files).await?;
         if let Some(wait) = wait {
-            let hashes: Vec<Hash> = files.iter().map(|f| Hash::of(&f.bytes)).collect();
+            let hashes: Vec<Hash> = files.iter().map(|f| f.sha256).collect();
             // Type-erased: the readiness chain's future type is deep enough to exceed callers' recursion limit when
             // they check it is `Send`.
             let ready: Pin<Box<dyn Future<Output = Vec<bool>> + Send + '_>> =
@@ -925,7 +1019,7 @@ impl Deployer {
         })
         .await?;
         let paths: Vec<String> = files.iter().filter_map(|f| f.path.clone()).collect();
-        let artifacts: Vec<Hash> = files.iter().map(|f| Hash::of(&f.bytes)).collect();
+        let artifacts: Vec<Hash> = files.iter().map(|f| f.sha256).collect();
         self.publisher
             .release(ASSETS, deployment_id, &paths, &artifacts)
             .await

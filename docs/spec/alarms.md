@@ -22,6 +22,11 @@ never committed is not modeled. Waking a crashed holder claims the actor, and it
 recovery tells the slots the commit point. A hint the recovered alarm rejects runs no
 handler but still recovers the holder (`Recover`), whose timer then owns the alarm.
 
+A handler stopped by a resource limit (#193 / S-26) commits a durable strike and a later alarm (`Stop`); after
+`MaxRetries` retries the next stop clears it. The product retries six times, the model twice. A handler that finishes,
+or code that sets an alarm, starts the count again. `BoundedRetry` and `DropOnlyExhausted` have the bugs
+`volatile-strikes` (the count is lost with the holder) and `early-drop`. An exception keeps the alarm, as before.
+
 `CommitOnly`, `CurrentAlarmOnly`, `LateFallbackOnly` and `CrashRecoverable` have
 deliberate bugs `consume`, `stale`, `early-fallback` and `released-only`, registered
 in `scripts/tlc.sh`. `committed-only`, which hints only committed alarms the slots
@@ -29,7 +34,7 @@ know, also breaks `CrashRecoverable`. Existing volume configurations and bounds 
 This safety/enabledness abstraction does not prove network progress, retry delay
 bounds or the one-second scan latency; runtime and simulation tests cover them.
 
-Run `scripts/tlc.sh alarms` for this model and its five deliberate bugs. The
+Run `scripts/tlc.sh alarms` for this model and its seven deliberate bugs. The
 normal transport contract is `cargo test -p bedrock-sim --test actor_alarms`.
 With `RUSTFLAGS="--cfg madsim"`, run `actor_alarms`, `actor_routing`, `actor_host`
 and `compute_binary` in that crate. The alarm contract replays seeds 1–3 and the

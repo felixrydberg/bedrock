@@ -26,7 +26,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bedrock_lib::cdn::{self, Bulks, Changes, Error, File, Hash, Origin, Publisher, S3, WriteApi};
+use bedrock_lib::cdn::{self, Bulks, Changes, Error, File, Origin, Publisher, S3, WriteApi};
 use bedrock_lib::client::Location;
 use bedrock_lib::datasets::capabilities::{CDN, QUICKSILVER};
 use bedrock_lib::deploy::{self, ASSETS, Deploy, Deployer, Deployment, Missing, Wait};
@@ -95,26 +95,26 @@ fn location(cell: &str) -> Location {
 
 /// A Worker bundle answering every request with its deployment ID and the path.
 fn bundle(id: &str) -> File {
-    File {
-        path: None,
-        content_type: "application/javascript".into(),
-        bytes: Bytes::from(format!(
+    File::new(
+        None,
+        "application/javascript",
+        Bytes::from(format!(
             "export default {{ async fetch(request) {{ return new Response(\"{id} \" + new URL(request.url).pathname); }} }};\n"
         )),
-    }
+    )
 }
 
 /// An asset of deployment `id`, its body `"{id} {path}"`.
 fn asset(id: &str, path: &str) -> File {
-    File {
-        path: Some(path.into()),
-        content_type: "text/plain".into(),
-        bytes: Bytes::from(format!("{id} {path}")),
-    }
+    File::new(
+        Some(path.into()),
+        "text/plain",
+        Bytes::from(format!("{id} {path}")),
+    )
 }
 
 fn asset_body(id: &str, path: &str) -> Bytes {
-    asset(id, path).bytes
+    bytes_of(&asset(id, path))
 }
 
 /// The three shapes (decision 17).
@@ -561,7 +561,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
                 ));
             }
             for file in &app2 {
-                let key = cdn::ref_key(&Hash::of(&file.bytes), "app-2").unwrap();
+                let key = cdn::ref_key(&file.sha256, "app-2").unwrap();
                 let found = side
                     .client
                     .get(CDN, CDN, ASSETS, &key, released)
@@ -637,7 +637,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
                 )));
             }
             if let Some(rows) = last(CDN) {
-                let key = cdn::ref_key(&Hash::of(&app3[0].bytes), "app-3").unwrap();
+                let key = cdn::ref_key(&app3[0].sha256, "app-3").unwrap();
                 side.client
                     .get(CDN, CDN, ASSETS, &key, rows)
                     .await
@@ -765,4 +765,11 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         acknowledged: deployed,
         kills,
     })
+}
+
+/// The bytes of a file made from bytes, whose source answers at once.
+fn bytes_of(file: &File) -> Bytes {
+    futures_util::FutureExt::now_or_never(bedrock_lib::cdn::collect((file.source)()))
+        .expect("an in-memory source")
+        .unwrap()
 }

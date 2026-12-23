@@ -7,12 +7,14 @@
 //! - An alarm handler that sets its own time again is not cleared after it.
 //! - A Durable Object's failed KV binding write is an exception: caught, the event answers; uncaught, only that event
 //!   fails. Either way its storage writes stay (#191 / S-24).
+//! - An object answers only deployments of its namespace's owner, though nothing checked them when they were deployed,
+//!   and starts only over such a deployment (#206).
 //! - A seed replays its trace.
 #![cfg(madsim)]
 
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -27,7 +29,7 @@ use bedrock_compute::sandbox::{
 use bedrock_lib::actors::{ActorNamespace, Kind};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::cdn::Hash;
-use bedrock_lib::deploy::{Binding, Deployment, Settings};
+use bedrock_lib::deploy::{Binding, Deployment, Limit, Settings};
 use bedrock_lib::placement::{Owner, State};
 use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::sim::{Fingerprint, SimEngine};
@@ -100,18 +102,36 @@ impl Placement for Fixed {
     }
 }
 
-/// Namespace `ns` runs class `Counter` of Worker `w`, whose active deployment is the `counter` bundle.
-struct Platform;
+/// Every Worker's active deployment is the `counter` bundle, bound to namespace `ns` of `tenant`, which runs class
+/// `Counter` of Worker `w`. Worker `intruder` is of tenant `other`; `lost` is `tenant`'s namespace that names it. Calls go
+/// to the host and are counted.
+#[derive(Default)]
+struct Platform {
+    host: OnceLock<ActorHost>,
+    calls: AtomicUsize,
+}
+
+/// Namespaces a Durable Object binding must not reach, bound under their own names: two built-in actors' without a
+/// record, `tenant`'s own of another kind, and one whose record cannot be read.
+const UNREACHABLE: [&str; 4] = ["cron", "kv-ns", "queue", "unreadable"];
 
 #[async_trait]
 impl Services for Platform {
     async fn namespace(&self, id: &str) -> Result<ActorNamespace, Error> {
-        assert_eq!(id, "ns");
+        let worker = match id {
+            "ns" => "w",
+            "lost" => "intruder",
+            "queue" => "w",
+            "unreadable" => return Err(Error::Handler("Quicksilver is down".into())),
+            // As `ClientServices` answers without a record.
+            _ => return Err(Error::Unsupported(format!("no actor namespace {id}"))),
+        };
         Ok(ActorNamespace {
             format_version: 1,
-            worker: "w".into(),
+            worker: worker.into(),
             class: "Counter".into(),
-            kind: Kind::Do as i32,
+            kind: if id == "queue" { Kind::Queue } else { Kind::Do } as i32,
+            owner: "tenant".into(),
         })
     }
     async fn deployment(
@@ -120,19 +140,35 @@ impl Services for Platform {
         _: &str,
         _: u64,
     ) -> Result<(String, Deployment), Error> {
-        assert_eq!(worker, "w");
+        let owner = match worker {
+            "w" | "peer" => "tenant",
+            "intruder" => "other",
+            other => panic!("Worker {other}"),
+        };
+        let object = |name: &str| Binding {
+            name: name.into(),
+            durable_object: name.into(),
+            region: "eu".into(),
+            ..Default::default()
+        };
         let record = Deployment {
             bundle: Hash::of(BUNDLE).0.to_vec(),
             settings: Settings {
-                bindings: vec![Binding {
-                    name: "KV".into(),
-                    kv: "kv-ns".into(),
-                    ..Default::default()
-                }],
+                bindings: vec![
+                    Binding {
+                        name: "KV".into(),
+                        kv: "kv-ns".into(),
+                        ..Default::default()
+                    },
+                    object("ns"),
+                ]
+                .into_iter()
+                .chain(UNREACHABLE.map(object))
+                .collect(),
                 ..Default::default()
             }
             .encode_to_vec(),
-            owner: "tenant".into(),
+            owner: owner.into(),
             ..Default::default()
         };
         Ok(("d".into(), record))
@@ -140,8 +176,10 @@ impl Services for Platform {
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(BUNDLE))
     }
-    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
-        unreachable!("the counter has no actor bindings")
+    async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let host = self.host.get().expect("a host");
+        host.acquire(&actor).await?.invoke(payload).await
     }
     async fn kv(&self, owner: &str, namespace: &str, _: KvOp, _: &[u8]) -> Result<Vec<u8>, Error> {
         assert_eq!((owner, namespace), ("tenant", "kv-ns"));
@@ -181,8 +219,16 @@ fn sandbox() -> TestSandbox {
         BUNDLE.to_vec(),
         Arc::new(|target, call: Call, host: Arc<dyn HostChannel>| {
             async move {
-                let url = match call {
+                let request = match call {
                     Call::Alarm(at) => {
+                        let doomed = [
+                            "CREATE TABLE IF NOT EXISTS doom (n INTEGER)",
+                            "SELECT count(*) FROM doom",
+                        ];
+                        if sql(&*host, &doomed).await?[1]["rows"][0][0] != 0 {
+                            sql(&*host, &ALARMS).await?;
+                            return Err(Error::Limit(Limit::Memory));
+                        }
                         let runs = sql(&*host, &ALARMS).await?;
                         if runs[2]["rows"][0][0] == 1 {
                             let rearm = HostOp::SetAlarm { at: Some(at) };
@@ -191,8 +237,64 @@ fn sandbox() -> TestSandbox {
                         return Ok(pb::HttpResponse::default());
                     }
                     Call::Scheduled { .. } => unreachable!("no cron triggers"),
-                    Call::Fetch(request) => request.url,
+                    Call::Fetch(request) => request,
                 };
+                let url = request.url;
+                if url.ends_with("/doom") {
+                    sql(
+                        &*host,
+                        &[
+                            "CREATE TABLE IF NOT EXISTS doom (n INTEGER)",
+                            "INSERT INTO doom VALUES (1)",
+                        ],
+                    )
+                    .await?;
+                    let at = Some(bedrock_lib::wall_ms() + 500);
+                    host.handle(HostOp::SetAlarm { at }, Bytes::new()).await?;
+                    return Ok(pb::HttpResponse {
+                        body: b"0".to_vec(),
+                        ..Default::default()
+                    });
+                }
+                if url.ends_with("/alarm-at") {
+                    let HostReply::Json(at) = host.handle(HostOp::GetAlarm, Bytes::new()).await?
+                    else {
+                        unreachable!()
+                    };
+                    return Ok(pb::HttpResponse {
+                        body: at.as_u64().unwrap_or(0).to_string().into_bytes(),
+                        ..Default::default()
+                    });
+                }
+                // `ring/a,b`: call object `a`, which calls `b`. `later/a` waits first, so two objects can cross.
+                let ids = url.split_once("/ring/").map(|(_, ids)| (ids, false));
+                let later = url.split_once("/later/").map(|(_, ids)| (ids, true));
+                if target != Target::Worker
+                    && let Some((ids, wait)) = ids.or(later)
+                {
+                    if wait {
+                        sleep(Duration::from_millis(100)).await;
+                    }
+                    let (next, rest) = ids.split_once(',').unwrap_or((ids, ""));
+                    if next.is_empty() {
+                        return Ok(pb::HttpResponse {
+                            body: b"0".to_vec(),
+                            ..Default::default()
+                        });
+                    }
+                    let fetch = HostOp::Fetch {
+                        binding: "ns".into(),
+                        id: next.into(),
+                        method: "GET".into(),
+                        url: format!("https://object/ring/{rest}"),
+                        // The code cannot forge the chain.
+                        headers: vec![("Bedrock-Callers".into(), "[]".into())],
+                    };
+                    return match host.handle(fetch, Bytes::new()).await? {
+                        HostReply::Response(response) => Ok(response),
+                        other => panic!("{other:?}"),
+                    };
+                }
                 if url.ends_with("/arm") {
                     let at = Some(bedrock_lib::wall_ms() + 500);
                     host.handle(HostOp::SetAlarm { at }, Bytes::new()).await?;
@@ -208,6 +310,19 @@ fn sandbox() -> TestSandbox {
                         ..Default::default()
                     });
                 }
+                if let Some((_, binding)) = url.split_once("/stub/") {
+                    let fetch = HostOp::Fetch {
+                        binding: binding.into(),
+                        id: object().id,
+                        method: "GET".into(),
+                        url: "https://object/".into(),
+                        headers: vec![("Bedrock-Owner".into(), "tenant".into())],
+                    };
+                    return match host.handle(fetch, Bytes::new()).await? {
+                        HostReply::Response(response) => Ok(response),
+                        other => panic!("{other:?}"),
+                    };
+                }
                 if target == Target::Worker {
                     return Ok(pb::HttpResponse {
                         status: 200,
@@ -215,6 +330,7 @@ fn sandbox() -> TestSandbox {
                         ..Default::default()
                     });
                 }
+                assert!(request.headers.is_empty(), "the object saw its owner");
                 let results = sql(
                     &*host,
                     &[
@@ -225,6 +341,15 @@ fn sandbox() -> TestSandbox {
                 )
                 .await?;
                 let count = results[2]["rows"][0][0].as_u64().unwrap();
+                if url.ends_with("/slow") {
+                    let late = host.clone();
+                    tokio::spawn(async move {
+                        sleep(Duration::from_secs(40)).await;
+                        let write = sql(&*late, &["INSERT INTO c VALUES (1)"]).await;
+                        assert!(write.is_err(), "a stopped event wrote");
+                    });
+                    sleep(Duration::from_secs(60)).await;
+                }
                 if url.contains("/kv") {
                     let put = HostOp::Kv {
                         binding: "KV".into(),
@@ -254,7 +379,7 @@ fn sandbox() -> TestSandbox {
 }
 
 fn executor(sandbox: Arc<TestSandbox>) -> Arc<SandboxExecutor> {
-    Arc::new(SandboxExecutor::new(sandbox, Arc::new(Platform)))
+    Arc::new(SandboxExecutor::new(sandbox, Arc::new(Platform::default())))
 }
 
 fn host(name: &str, executor: Arc<SandboxExecutor>) -> ActorHost {
@@ -283,6 +408,13 @@ fn compute(n: usize) -> NodeHandle {
         .build()
 }
 
+fn owner(tenant: &str) -> pb::Header {
+    pb::Header {
+        name: "bedrock-owner".into(),
+        value: tenant.into(),
+    }
+}
+
 /// One request to the object; its count.
 async fn count(host: &ActorHost) -> Result<u64, Error> {
     request(host, "https://object/").await
@@ -292,6 +424,7 @@ async fn request(host: &ActorHost, url: &str) -> Result<u64, Error> {
     let request = pb::HttpRequest {
         method: "POST".into(),
         url: url.into(),
+        headers: vec![owner("tenant")],
         ..Default::default()
     };
     let reply = host
@@ -312,6 +445,15 @@ async fn eventually(host: &ActorHost) -> u64 {
         }
     }
     panic!("the object never answered");
+}
+
+/// Stands in for `volume`'s alarm hints: a limit stop ends the wake, and a due alarm needs another.
+async fn woken(host: &ActorHost, seconds: u32) {
+    for _ in 0..seconds {
+        // Refused while another host's claim is live.
+        let _ = host.acquire(&object()).await;
+        sleep(Duration::from_secs(1)).await;
+    }
 }
 
 async fn scenario() -> u64 {
@@ -408,6 +550,212 @@ async fn scenario() -> u64 {
     fingerprint.value()
 }
 
+/// `worker`'s answer to a request for which it calls the object in `namespace`, claiming to be `tenant`.
+async fn stub(executor: &SandboxExecutor, worker: &str, namespace: &str) -> Result<String, Error> {
+    let spec = ExecutionSpec::Worker {
+        worker: worker.into(),
+        deployment: String::new(),
+        min_revision: 0,
+    };
+    let request = pb::HttpRequest {
+        url: format!("https://worker/stub/{namespace}"),
+        ..Default::default()
+    };
+    let mut worker = executor.start(spec).await?;
+    let reply = worker.invoke(request.encode_to_vec()).await?;
+    let response = pb::HttpResponse::decode(reply.as_slice()).unwrap();
+    Ok(String::from_utf8(response.body).unwrap())
+}
+
+async fn limits() {
+    let _slots: Vec<NodeHandle> = (0..3)
+        .map(|i| {
+            let disk = SimEngine::new(&format!("volume-{i}"), Arc::new(|_| None), None, false);
+            slot_node(i, Arc::new(disk))
+        })
+        .collect();
+    sleep(Duration::from_secs(6)).await;
+    let other = format!("eu_{}a", "c".repeat(25));
+    let serving = |name: &'static str| async move {
+        let platform = Arc::new(Platform::default());
+        let executor = Arc::new(SandboxExecutor::new(Arc::new(sandbox()), platform.clone()));
+        let host = host(name, executor);
+        assert!(platform.host.set(host.clone()).is_ok());
+        host
+    };
+    let first = compute(0);
+    first
+        .spawn(async move {
+            let host = serving("first").await;
+            assert_eq!(count(&host).await.unwrap(), 1);
+
+            // Past the wall time: what it committed stays, and it writes nothing after.
+            let started = bedrock_lib::monotonic_now();
+            match request(&host, "https://object/slow").await {
+                Err(Error::Limit(Limit::Wall)) => {}
+                other => panic!("a slow event answered {other:?}"),
+            }
+            assert_eq!(started.elapsed().as_secs(), 30);
+            sleep(Duration::from_secs(15)).await;
+            assert_eq!(eventually(&host).await, 3);
+
+            // A call to itself, or back to a caller, is refused at once.
+            let me = object().id;
+            for ring in [me.clone(), format!("{other},{me}")] {
+                let started = bedrock_lib::monotonic_now();
+                match request(&host, &format!("https://object/ring/{ring}")).await {
+                    Err(Error::Handler(detail)) => {
+                        assert!(detail.contains("would deadlock"), "{detail}")
+                    }
+                    other => panic!("a ring answered {other:?}"),
+                }
+                assert!(started.elapsed() < Duration::from_secs(5));
+            }
+            // Two events that call each other's object are in no one chain: the time limit ends them.
+            let asked = |actor: &str, next: &str| {
+                let actor = pb::Actor {
+                    id: actor.into(),
+                    ..object()
+                };
+                let request = pb::HttpRequest {
+                    url: format!("https://object/later/{next}"),
+                    headers: vec![owner("tenant")],
+                    ..Default::default()
+                };
+                let host = host.clone();
+                async move {
+                    host.acquire(&actor)
+                        .await?
+                        .invoke(request.encode_to_vec())
+                        .await
+                }
+            };
+            let started = bedrock_lib::monotonic_now();
+            let (a, b) = tokio::join!(asked(&me, &other), asked(&other, &me));
+            assert!(a.is_err() || b.is_err(), "{a:?} {b:?}");
+            assert!(started.elapsed() <= Duration::from_secs(31));
+            sleep(Duration::from_secs(2)).await;
+            eventually(&host).await;
+
+            request(&host, "https://object/doom").await.unwrap();
+            // Three of the seven runs: at 0.5 s, then 2 s and 4 s later.
+            woken(&host, 10).await;
+        })
+        .await
+        .unwrap();
+    // The count of retries is the alarm's, not the host's.
+    Handle::current().kill(first.id());
+    compute(1)
+        .spawn(async move {
+            let host = serving("second").await;
+            eventually(&host).await;
+            woken(&host, 150).await;
+            let runs = request(&host, "https://object/alarms").await.unwrap();
+            let next = request(&host, "https://object/alarm-at").await.unwrap();
+            assert_eq!((runs, next), (7, 0), "six retries, then dropped");
+        })
+        .await
+        .unwrap();
+}
+
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // As above: nested stubs need the stack.
+#[test]
+fn limits_end_slow_events_deadlocks_and_alarm_retries() {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            let mut runtime = Runtime::with_seed_and_config(1, madsim::Config::default());
+            runtime.set_time_limit(Duration::from_secs(600));
+            runtime.block_on(limits());
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|failure| std::panic::resume_unwind(failure));
+}
+
+fn assert_unsupported<T>(result: Result<T, Error>, expected: &str) {
+    match result {
+        Err(Error::Unsupported(detail)) => assert_eq!(detail, expected),
+        Err(other) => panic!("{other}, not {expected}"),
+        Ok(_) => panic!("answered, not {expected}"),
+    }
+}
+
+async fn ownership() {
+    const REFUSED: &str = "no actor namespace ns";
+    let _slots: Vec<NodeHandle> = (0..3)
+        .map(|i| {
+            let disk = SimEngine::new(&format!("volume-{i}"), Arc::new(|_| None), None, false);
+            slot_node(i, Arc::new(disk))
+        })
+        .collect();
+    sleep(Duration::from_secs(6)).await;
+    compute(0)
+        .spawn(async move {
+            let platform = Arc::new(Platform::default());
+            let executor = Arc::new(SandboxExecutor::new(Arc::new(sandbox()), platform.clone()));
+            let host = host("first", executor.clone());
+            assert!(platform.host.set(host.clone()).is_ok());
+
+            // A refused call never leaves the caller's host, so it wakes and claims nothing.
+            assert_unsupported(stub(&executor, "intruder", "ns").await, REFUSED);
+            for namespace in ["cron", "kv-ns", "queue"] {
+                assert_unsupported(
+                    stub(&executor, "w", namespace).await,
+                    &format!("no actor namespace {namespace}"),
+                );
+            }
+            match stub(&executor, "w", "unreadable").await {
+                Err(Error::Handler(detail)) => assert_eq!(detail, "Quicksilver is down"),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(platform.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(host.awake().await, 0, "a refused call woke an object");
+
+            assert_eq!(stub(&executor, "w", "ns").await.unwrap(), "1");
+            assert_unsupported(stub(&executor, "intruder", "ns").await, REFUSED);
+            // Another Worker of the tenant, and no refused call counted.
+            assert_eq!(stub(&executor, "peer", "ns").await.unwrap(), "2");
+            // Only the owner's calls were sent.
+            assert_eq!(platform.calls.load(Ordering::SeqCst), 2);
+
+            // The object's host refuses by itself, whatever the caller's host let through.
+            let awake = host.acquire(&object()).await.unwrap();
+            for headers in [
+                vec![],
+                vec![owner("")],
+                vec![owner("other")],
+                vec![owner("tenant"), owner("other")],
+            ] {
+                let request = pb::HttpRequest {
+                    headers,
+                    ..Default::default()
+                };
+                assert_unsupported(awake.invoke(request.encode_to_vec()).await, REFUSED);
+            }
+            let kv = pb::Actor {
+                kind: Kind::Kv as i32,
+                ..object()
+            };
+            assert_unsupported(host.acquire(&kv).await, REFUSED);
+            // `tenant`'s namespace, whose Worker is now another tenant's. The caller is not told about the Worker.
+            let lost = pb::Actor {
+                namespace: "lost".into(),
+                ..object()
+            };
+            match host.acquire(&lost).await {
+                Err(Error::Handler(detail)) => {
+                    assert_eq!(detail, "an object of actor namespace lost could not start")
+                }
+                Err(other) => panic!("{other}"),
+                Ok(_) => panic!("another tenant's code started"),
+            }
+            assert_eq!(count(&host).await.unwrap(), 3);
+        })
+        .await
+        .unwrap();
+}
+
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run(seed: u64) -> u64 {
     std::thread::spawn(move || {
@@ -433,4 +781,19 @@ fn durable_objects_lose_no_acknowledged_write_and_workers_wake_no_actor() {
         let trace = run(seed);
         assert_eq!(run(seed), trace, "seed {seed} did not replay its trace");
     }
+}
+
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // The Worker's and the object's debug-build futures nest on one stack.
+#[test]
+fn objects_answer_only_their_namespace_owners_deployments() {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            let mut runtime = Runtime::with_seed_and_config(1, madsim::Config::default());
+            runtime.set_time_limit(Duration::from_secs(300));
+            runtime.block_on(ownership());
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|failure| std::panic::resume_unwind(failure));
 }

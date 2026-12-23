@@ -212,7 +212,7 @@ async fn repair_reports_dropped_absence_before_fetching() {
 
     #[async_trait::async_trait]
     impl Origin for Fetch {
-        async fn put(&self, _: &Hash, _: bytes::Bytes) -> StorageResult<()> {
+        async fn put(&self, _: &Hash, _: u64, _: bedrock_lib::cdn::Body) -> StorageResult<()> {
             unreachable!()
         }
         async fn get(&self, hash: &Hash) -> StorageResult<Option<bytes::Bytes>> {

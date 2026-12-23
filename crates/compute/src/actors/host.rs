@@ -156,6 +156,11 @@ impl ActorHost {
         let result = {
             let mut awake = cell.clone().lock_owned().await;
             match awake.as_ref() {
+                // The key has no kind: a Durable Object binding that names a built-in actor must not reach it (#206).
+                // Answered as when it sleeps, so the caller does not learn that it is awake.
+                Some(running) if running.kind != actor.kind => {
+                    Err(crate::sandbox::no_namespace(&actor.namespace))
+                }
                 Some(running) if running.serving() => {
                     // Under the wake lock, so the watcher sees it before it can sleep the actor.
                     running.touch();
@@ -596,6 +601,7 @@ impl Awake {
                 awake: self,
                 armed: false,
             };
+            let arrived = bedrock_lib::monotonic_now();
             let result = {
                 let mut instance = self.instance.lock().await;
                 // Register before checking serving, so stop cannot miss an alarm entering its handler.
@@ -643,6 +649,7 @@ impl Awake {
                                         number,
                                         self,
                                     );
+                                    instance.arrived(arrived);
                                     let result = match context.prepare(&event).await {
                                         Ok(()) => instance.event(event, &mut context).await,
                                         Err(error) => Err(error),
@@ -676,7 +683,8 @@ impl Awake {
             };
             busy.armed = false;
             drop(busy);
-            if matches!(result, Err(Error::Volume(_))) {
+            // A handler stopped by a limit may still be changing the instance, so its wake ends too.
+            if matches!(result, Err(Error::Volume(_) | Error::Limit(_))) {
                 self.stop().await;
             }
             result

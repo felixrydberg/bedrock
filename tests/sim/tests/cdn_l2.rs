@@ -40,7 +40,7 @@ struct Counted {
 
 #[async_trait]
 impl Origin for Counted {
-    async fn put(&self, _: &Hash, _: Bytes) -> StorageResult<()> {
+    async fn put(&self, _: &Hash, _: u64, _: bedrock_lib::cdn::Body) -> StorageResult<()> {
         unreachable!()
     }
     async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>> {

@@ -142,7 +142,7 @@ fn state(log: &[pb::Entry], seq: u64) -> BTreeMap<Vec<u8>, Vec<u8>> {
     for entry in &log[..seq as usize] {
         for change in &entry.changes {
             match &change.value {
-                Some(value) => keys.insert(change.key.clone(), value.clone()),
+                Some(value) => keys.insert(change.key.clone(), value.to_vec()),
                 None => keys.remove(&change.key),
             };
         }
@@ -236,7 +236,10 @@ async fn scenario() -> (u64, u64) {
                 seq,
                 epoch: 1,
                 committed_at: seq,
-                changes: vec![pb::Change { key, value }],
+                changes: vec![pb::Change {
+                    key,
+                    value: value.map(Into::into),
+                }],
                 ..Default::default()
             });
         }

@@ -235,7 +235,7 @@ struct NoOrigin;
 
 #[async_trait]
 impl Origin for NoOrigin {
-    async fn put(&self, _: &Hash, _: Bytes) -> StorageResult<()> {
+    async fn put(&self, _: &Hash, _: u64, _: cdn::Body) -> StorageResult<()> {
         unreachable!()
     }
     async fn get(&self, _: &Hash) -> StorageResult<Option<Bytes>> {
@@ -342,11 +342,7 @@ fn deployment(crons: &[&str]) -> Deployment {
 }
 
 fn bundle() -> File {
-    File {
-        path: None,
-        content_type: "application/javascript".into(),
-        bytes: Bytes::from_static(BUNDLE),
-    }
+    File::new(None, "application/javascript", Bytes::from_static(BUNDLE))
 }
 
 /// A live deployment `id` of the Worker with `crons`.
@@ -520,6 +516,9 @@ async fn scenario() -> Vec<String> {
             actor_cache: bedrock_gateway::actors::CACHE,
             deployments_domain: None,
             asset_cache_mb: bedrock_gateway::deployments::ASSET_CACHE_MB,
+            api_host: None,
+            api: Vec::new(),
+            write_token: None,
             sockets: Default::default(),
         })
     });

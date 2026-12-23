@@ -5,6 +5,7 @@ use bedrock_lib::transport::Peers;
 use bedrock_lib::volume::volume_client::VolumeClient;
 use bedrock_lib::volume::{self as pb, Refusal, entry::Kind};
 use prost::Message;
+use prost::bytes::Bytes;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
@@ -538,6 +539,21 @@ impl Writer {
     }
 }
 
+/// Adds a recovery page's `entries` to `log`. Their decoded values are slices of the whole page, up to 200 MiB: copied,
+/// so that dropping an entry frees its memory and `RETAIN_BYTES` bounds what a lagging slot keeps here.
+pub(super) fn extend(log: &mut Vec<pb::Entry>, entries: Vec<pb::Entry>) -> Result<(), Error> {
+    for mut entry in entries {
+        if log.last().is_some_and(|last| entry.seq != last.seq + 1) {
+            return Err(Error::Unavailable("the recovered log has a gap".into()));
+        }
+        for value in entry.changes.iter_mut().filter_map(|c| c.value.as_mut()) {
+            *value = Bytes::copy_from_slice(value);
+        }
+        log.push(entry);
+    }
+    Ok(())
+}
+
 /// Reads the most advanced log, which ends at `end`, from `slot` and appends the claim's entry of `kind` (the no-op,
 /// `MOVE` or `DELETE`) at `epoch`, with `committed_at`.
 #[allow(clippy::too_many_arguments)]
@@ -598,12 +614,7 @@ async fn recover(
             };
             alarm_ms = slot.flushed_alarm_ms;
         }
-        for entry in reply.entries {
-            if log.last().is_some_and(|last| entry.seq != last.seq + 1) {
-                return Err(Error::Unavailable("the recovered log has a gap".into()));
-            }
-            log.push(entry);
-        }
+        extend(&mut log, reply.entries)?;
         if !reply.more {
             break;
         }

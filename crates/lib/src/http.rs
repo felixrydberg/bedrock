@@ -30,23 +30,21 @@ pub fn bearer(router: Router, token: &str) -> Result<Router, ConfigError> {
     )))
 }
 
+/// The token of `headers`' single `Authorization: Bearer <token>`; `None` without one or with several.
+pub fn bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+    let mut credentials = headers.get_all(header::AUTHORIZATION).iter();
+    let (Some(value), None) = (credentials.next(), credentials.next()) else {
+        return None;
+    };
+    let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("Bearer").then_some(token)
+}
+
 /// Whether `headers` carries a single `Authorization: Bearer <token>` matching `token` in constant time.
 pub fn verify_bearer(headers: &axum::http::HeaderMap, token: &str) -> bool {
-    if token.is_empty() {
-        return false;
-    }
-    let mut credentials = headers.get_all(header::AUTHORIZATION).iter();
-    match (credentials.next(), credentials.next()) {
-        (Some(value), None) => value
-            .to_str()
-            .ok()
-            .and_then(|value| value.split_once(' '))
-            .is_some_and(|(scheme, presented)| {
-                scheme.eq_ignore_ascii_case("Bearer")
-                    && bool::from(presented.as_bytes().ct_eq(token.as_bytes()))
-            }),
-        _ => false,
-    }
+    !token.is_empty()
+        && bearer_token(headers)
+            .is_some_and(|presented| bool::from(presented.as_bytes().ct_eq(token.as_bytes())))
 }
 
 async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
@@ -84,6 +82,8 @@ pub async fn serve(
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                // As in `Tls::accept` (#249); it fails only on a connection that is already gone.
+                let _ = stream.set_nodelay(true);
                 let permit = match &limit {
                     None => None,
                     Some(limit) => match limit.permits.clone().try_acquire_owned() {

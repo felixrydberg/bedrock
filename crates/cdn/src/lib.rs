@@ -277,6 +277,10 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
         &replication,
         bedrock_lib::placement::hash_of("rebuild", &config.node.node_id, b""),
     );
+    let rebuilding_artifacts = artifacts.clone().rebuild(
+        &metrics,
+        bedrock_lib::placement::hash_of("rebuild-artifacts", &config.node.node_id, b""),
+    );
     let scrubbing = bedrock_lib::health::scrub::start(
         datasets
             .iter()
@@ -414,6 +418,7 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
     }
     admin.set_ready(false);
     rebuilding.abort();
+    rebuilding_artifacts.abort();
     scrubbing.abort();
     for task in prewarming.into_iter().chain(collecting) {
         task.abort();

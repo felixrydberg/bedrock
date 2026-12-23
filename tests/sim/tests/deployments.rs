@@ -94,32 +94,26 @@ fn bundle(version: &str) -> Bytes {
 
 /// A deployment's files: its bundle first, then assets distinct per `version`.
 fn files(version: &str) -> Vec<File> {
-    let asset = |path: &str, content_type: &str| File {
-        path: Some(path.into()),
-        content_type: content_type.into(),
-        bytes: Bytes::from(format!("{version} {path}")),
+    let asset = |path: &str, content_type: &str| {
+        File::new(
+            Some(path.into()),
+            content_type,
+            Bytes::from(format!("{version} {path}")),
+        )
     };
     vec![
-        File {
-            path: None,
-            content_type: "application/javascript".into(),
-            bytes: bundle(version),
-        },
+        File::new(None, "application/javascript", bundle(version)),
         asset("index.html", "text/html"),
         asset("app.js", "text/javascript"),
         asset("docs/index.html", "text/html; charset=utf-8"),
         asset("a b.txt", "text/plain"),
-        File {
-            path: Some("empty.txt".into()),
-            content_type: "text/plain".into(),
-            bytes: Default::default(),
-        },
+        File::new(Some("empty.txt".into()), "text/plain", Bytes::new()),
         asset(&format!("only-{version}.txt"), "text/plain"),
-        File {
-            path: Some("large.bin".into()),
-            content_type: "application/octet-stream".into(),
-            bytes: large(version),
-        },
+        File::new(
+            Some("large.bin".into()),
+            "application/octet-stream",
+            large(version),
+        ),
     ]
 }
 
@@ -218,6 +212,9 @@ fn gateway(i: usize, ip: &str) -> GatewayConfig {
         sockets: Default::default(),
         deployments_domain: Some(DOMAIN.into()),
         asset_cache_mb: bedrock_gateway::deployments::ASSET_CACHE_MB,
+        api_host: None,
+        api: Vec::new(),
+        write_token: None,
     }
 }
 
