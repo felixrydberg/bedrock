@@ -394,9 +394,24 @@ pub trait StorageEngine: Send + Sync {
 
 /// Opens a local storage instance under `data_dir/name`: RocksDB in normal builds, simulated storage under `madsim`.
 pub fn open_local(data_dir: &Path, name: &str) -> StorageResult<Arc<dyn StorageEngine>> {
+    open_with(data_dir, name, false)
+}
+
+/// [`open_local`] for a durable log that nothing can refill (#106 / B-65): it refuses to open on a
+/// record that fails its checksum, instead of dropping it.
+pub fn open_log(data_dir: &Path, name: &str) -> StorageResult<Arc<dyn StorageEngine>> {
+    open_with(data_dir, name, true)
+}
+
+#[cfg_attr(madsim, allow(unused_variables))] // simulated storage never drops a damaged record
+fn open_with(data_dir: &Path, name: &str, strict: bool) -> StorageResult<Arc<dyn StorageEngine>> {
     #[cfg(not(madsim))]
     {
-        rocksdb::RocksDbAdapter::open(&data_dir.join(name), name, &Default::default())
+        let options = rocksdb::RocksDbOptions {
+            strict,
+            ..Default::default()
+        };
+        rocksdb::RocksDbAdapter::open(&data_dir.join(name), name, &options)
             .map(|engine| Arc::new(engine) as Arc<dyn StorageEngine>)
     }
     #[cfg(madsim)]

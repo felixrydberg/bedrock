@@ -54,6 +54,8 @@ use tokio::net::TcpListener;
 pub const LEADER: &str = "bedrock-leader";
 /// The service name of this binary's `rate_limits`.
 pub const SERVICE: &str = "api";
+/// The one writer group this node runs in its log store (#106 / B-65).
+const GROUP: u64 = 0;
 
 /// Runs the node until Ctrl-C or SIGTERM. `main` and the simulation both start here.
 pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
@@ -95,10 +97,11 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
     #[cfg(madsim)]
     let factory = bedrock_lib::sim::namespaces();
     let peers = Arc::new(transport::Peers::new(&admin).with_tls(tls.clone()));
-    let engine = bedrock_lib::storage::open_local(&config.node.data_dir, "raft")
+    let engine = bedrock_lib::storage::open_log(&config.node.data_dir, "raft")
         .map_err(|e| ConfigError(format!("opening the Raft log: {e}")))?;
     if config.raft.join
-        && quorum::fresh(&*engine).map_err(|e| ConfigError(format!("reading the Raft log: {e}")))?
+        && quorum::fresh(&*engine, GROUP)
+            .map_err(|e| ConfigError(format!("reading the Raft log: {e}")))?
         && !join(&config, voters.clone(), engine.clone(), tls.clone()).await?
     {
         return Ok(());
@@ -110,6 +113,7 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
         writes: config.raft.writes.clone(),
         domain: config.node.location.failure_domain.clone(),
         bootstrap: config.raft.bootstrap,
+        group: GROUP,
         engine,
         settings: config.raft.settings.clone(),
     };
@@ -361,7 +365,7 @@ async fn join(
     engine: Arc<dyn bedrock_lib::storage::StorageEngine>,
     tls: Option<Arc<transport::tls::Tls>>,
 ) -> Result<bool, ConfigError> {
-    let (joining, joined) = quorum::Joining::new(voters, engine);
+    let (joining, joined) = quorum::Joining::new(GROUP, voters, engine);
     let router = transport::server(tls.as_ref()).add_service(
         pb::writer_raft_server::WriterRaftServer::new(joining)
             .max_decoding_message_size(quorum::MAX_PACKET)

@@ -188,6 +188,7 @@ pub(super) async fn start_on(
             voters: vec!["local".into()],
             writes: Vec::new(),
             domain: String::new(),
+            group: 0,
             engine: log,
             peers: None,
             bootstrap: false,
@@ -203,7 +204,7 @@ pub(super) async fn start_on(
 async fn a_learner_of_a_one_voter_group_starts_without_leading() {
     let voters = vec!["local".to_owned()];
     let log: Arc<dyn StorageEngine> = Arc::new(crate::storage::memory::MemoryEngine::new("raft"));
-    super::quorum::join(&*log, &voters, 2).unwrap();
+    super::quorum::join(&*log, 0, &voters, 2).unwrap();
     let start = Writer::start(
         clock,
         Persistence {
@@ -216,6 +217,7 @@ async fn a_learner_of_a_one_voter_group_starts_without_leading() {
             voters,
             writes: Vec::new(),
             domain: String::new(),
+            group: 0,
             engine: log,
             peers: None,
             bootstrap: false,

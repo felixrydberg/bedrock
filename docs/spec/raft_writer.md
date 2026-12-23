@@ -73,7 +73,21 @@ TLC 2.19 (tools jar v1.8.0), Java 24, `-Xmx4g`.
 
 ## Limits
 
-The model starts from empty databases and never loses a fsynced log. In the code, a voter of a group creates an empty
+The model covers one group and starts from empty databases. Groups on one node share a log store but no key of it (#106 /
+B-65), so each is an instance of the model: a batch buffered with another group's is lost or kept whole, as here.
+
+The model never loses a fsynced log, so the log store may not either. A torn tail, cut off in the middle of its last
+record, holds nothing a sync covered and is dropped. A record that fails its checksum stops the log from opening, and a
+failed sync stops every group's writes until a restart. A power cut that left an unsynced tail out of order can fail a
+checksum and is refused too. Synced writes can still go unnoticed where RocksDB cannot tell damage from a torn tail: a
+disk that drops the end of the log, zeroes part of it, or garbles a record's length near the end. An entry missing
+between others is caught when its group's log opens.
+
+A refused voter of a larger group is replaced: wipe its log and rejoin it as a new member. A refused group of one is
+reset, which in quorum mode loses what its databases did not hold yet. A log written before B-65 has no group ID in its
+keys and is refused; reset that node's write log and the namespace databases.
+
+In the code, a voter of a group creates an empty
 log only while `raft.bootstrap` is set, which is for the group's first start: set it back to false once every voter has
 created its log. With it off, a voter that kept its disk restarts as usual, and one with an empty replacement disk
 refuses to start rather than vote again or lead without the committed entries it lost; it rejoins as a new member
