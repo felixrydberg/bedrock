@@ -520,6 +520,9 @@ async fn scenario() -> Vec<String> {
             actor_cache: bedrock_gateway::actors::CACHE,
             deployments_domain: None,
             asset_cache_mb: bedrock_gateway::deployments::ASSET_CACHE_MB,
+            api_host: None,
+            api: Vec::new(),
+            write_token: None,
             sockets: Default::default(),
         })
     });
