@@ -340,7 +340,7 @@ impl Topology {
     }
 }
 
-/// `actor_ns/{id}`: the Worker class an actor namespace runs and its kind.
+/// `actor_ns/{id}`: the Worker class an actor namespace runs, its kind and its owner (#206).
 #[derive(Clone, PartialEq, Message)]
 pub struct ActorNamespace {
     #[prost(uint32, tag = "1")]
@@ -351,6 +351,9 @@ pub struct ActorNamespace {
     pub class: String,
     #[prost(enumeration = "Kind", tag = "4")]
     pub kind: i32,
+    /// The tenant the namespace belongs to, fixed when it is created: only its deployments reach the objects.
+    #[prost(string, tag = "5")]
+    pub owner: String,
 }
 
 /// The key of actor namespace `id`'s record.
@@ -366,6 +369,9 @@ impl ActorNamespace {
         }
         if Kind::try_from(record.kind).is_err() {
             return malformed("unknown kind");
+        }
+        if record.owner.is_empty() {
+            return malformed("no owner");
         }
         Ok(record)
     }

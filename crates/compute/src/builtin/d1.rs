@@ -295,7 +295,7 @@ pub(crate) fn parse(body: &[u8]) -> Result<Vec<Query>, Refused> {
 }
 
 /// The request's owner: exactly one non-empty `bedrock-owner` header.
-fn owner(request: &pb::HttpRequest) -> Result<String, Refused> {
+pub(crate) fn owner(request: &pb::HttpRequest) -> Result<String, Refused> {
     let mut owners = request
         .headers
         .iter()
