@@ -761,17 +761,22 @@ impl SandboxExecutor {
         let loaded = cell
             .get_or_try_init(|| async {
                 let settings = deployment.settings().map_err(unavailable)?;
-                if !settings.allowed_regions.is_empty()
-                    && let Some(resolver) = &self.secret_resolver
-                    && !settings
+                if !settings.allowed_regions.is_empty() {
+                    let resolver = self.secret_resolver.as_ref().ok_or_else(|| {
+                        Error::Refused(format!(
+                            "Worker {worker} restricts allowed_regions, but no secret resolver is configured"
+                        ))
+                    })?;
+                    if !settings
                         .allowed_regions
                         .iter()
                         .any(|region| region == resolver.local_region())
-                {
-                    return Err(Error::Refused(format!(
-                        "Worker {worker} is not allowed in region {}",
-                        resolver.local_region()
-                    )));
+                    {
+                        return Err(Error::Refused(format!(
+                            "Worker {worker} is not allowed in region {}",
+                            resolver.local_region()
+                        )));
+                    }
                 }
                 let secrets = if settings.secrets_version > 0 {
                     let resolver = self.secret_resolver.as_ref().ok_or_else(|| {
