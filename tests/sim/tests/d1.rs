@@ -22,11 +22,12 @@
 //!
 //! #218 acceptance: deletes stopped partway, which no client asks for again.
 //!
-//! - One stopped after the mark, and one stopped after its actor was destroyed, are finished: record and marker gone,
+//! - One stopped after the mark, and one stopped after its actor was destroyed, are finished: record and index entry gone,
 //!   two slots holding the tombstone. A new database under a reused name, and another one, are untouched.
 //! - The Gateway finishing a delete is killed while its `DELETE` is on the slots. A second Gateway finishes it.
 //! - Two Gateways finish deletes while a client retries one of them, the other marked by a clock far ahead.
-//! - A marker on a database that is not deleting leaves it untouched.
+//! - An index entry for a database that is not deleting leaves it untouched.
+//! - Deletes started and finished at once lose no entry. A full index refuses a new delete, not one already in it.
 //!
 //! Replay one seed with `BEDROCK_D1_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
@@ -790,21 +791,48 @@ async fn mark(client: &Client, id: &str) -> u64 {
     .await
 }
 
-/// Sets when `id`'s marker says its delete began, so that it is taken over now.
-async fn began(id: &str, at_ms: u64) {
-    let marker = format!("d1-delete/{id}");
-    until("an old marker", Duration::from_secs(60), || {
-        put(marker.as_bytes(), at_ms.to_be_bytes().to_vec(), "old")
+/// Replaces the index of unfinished deletes.
+async fn set_index(entries: Vec<d1::Delete>, attempt: &str) {
+    let index = d1::Deletes {
+        version: d1::FORMAT_VERSION,
+        entries,
+    };
+    until("the index", Duration::from_secs(60), || {
+        put(d1::INDEX.as_bytes(), index.encode_to_vec(), attempt)
     })
     .await;
 }
 
-/// Waits until neither `id`'s record nor its marker is left.
+/// A revision every commit that finished before this call is in.
+async fn barrier(attempt: &str) -> u64 {
+    until("a barrier write", Duration::from_secs(60), || {
+        put(b"sim-barrier", Vec::new(), attempt)
+    })
+    .await
+}
+
+/// The unfinished deletes at `revision` or later.
+async fn pending(client: &Client, revision: u64) -> Vec<d1::Delete> {
+    until("the index read", Duration::from_secs(60), || async {
+        d1::deleting(client, revision).await.ok()
+    })
+    .await
+    .0
+}
+
+fn entry(id: &str, began_ms: u64) -> d1::Delete {
+    d1::Delete {
+        id: id.into(),
+        began_ms,
+    }
+}
+
+/// Waits until neither `id`'s record nor its index entry is left.
 async fn finished(client: &Client, id: &str, within: Duration) {
     until("the delete finished", within, || async {
         let (record, _) = d1::read(client, id, 0).await.ok()?;
-        let (pending, _) = d1::deleting(client).await.ok()?;
-        (record.is_none() && pending.iter().all(|(p, _)| p != id)).then_some(())
+        let (pending, _) = d1::deleting(client, 0).await.ok()?;
+        (record.is_none() && pending.iter().all(|p| p.id != id)).then_some(())
     })
     .await;
 }
@@ -900,8 +928,8 @@ async fn abandon_deletes(disks: Arc<Disks>, first: NodeId) -> Vec<String> {
     .await;
     // Not taken over while a request may still be at it.
     tokio::time::sleep(Duration::from_secs(60)).await;
-    let (pending, _) = d1::deleting(&client).await.unwrap();
-    assert_eq!(pending.len(), 2, "finished too early");
+    let unfinished = pending(&client, 0).await;
+    assert_eq!(unfinished.len(), 2, "finished too early");
     finished(&client, &marked, Duration::from_secs(600)).await;
     finished(&client, &purged, minute * 3).await;
     assert!(tombstones(&disks, &marked) >= 2);
@@ -919,7 +947,7 @@ async fn abandon_deletes(disks: Arc<Disks>, first: NodeId) -> Vec<String> {
     // The only Gateway dies with the DELETE on its way; another one takes over.
     let interrupted = create("interrupted").await;
     mark(&client, &interrupted).await;
-    began(&interrupted, 0).await;
+    set_index(vec![entry(&interrupted, 0)], "interrupted").await;
     let actor = d1::actor(&interrupted);
     let poll = Duration::from_micros(100);
     harness::until_some("the DELETE on the slots", minute * 3, poll, || async {
@@ -930,9 +958,18 @@ async fn abandon_deletes(disks: Arc<Disks>, first: NodeId) -> Vec<String> {
             .then_some(())
     })
     .await;
+    // Frozen, so what is read now still holds when it dies.
+    Handle::current().pause(first);
+    let revision = barrier("frozen").await;
+    let record = until("the record", minute, || async {
+        d1::read(&client, &interrupted, revision).await.ok()
+    })
+    .await
+    .0;
+    assert!(record.is_some(), "the Gateway had already finished");
+    let unfinished = pending(&client, revision).await;
+    assert!(unfinished.iter().any(|d| d.id == interrupted));
     Handle::current().kill(first);
-    let (record, _) = d1::read(&client, &interrupted, 0).await.unwrap();
-    assert!(record.is_some(), "the killed Gateway had already finished");
     gateway("gw-2", SECOND_GATEWAY);
     finished(&client, &interrupted, minute * 5).await;
     assert!(tombstones(&disks, &interrupted) >= 2);
@@ -946,10 +983,14 @@ async fn abandon_deletes(disks: Arc<Disks>, first: NodeId) -> Vec<String> {
     let contested = create("contested").await;
     let other = create("other").await;
     // The second mark is from a clock far ahead.
-    for (id, at_ms) in [(&contested, 0), (&other, u64::MAX)] {
+    for id in [&contested, &other] {
         mark(&client, id).await;
-        began(id, at_ms).await;
     }
+    set_index(
+        vec![entry(&contested, 0), entry(&other, u64::MAX)],
+        "contested",
+    )
+    .await;
     let path = format!("{root}/{contested}");
     let actor = d1::actor(&contested);
     harness::until_some("a Gateway at it", minute * 3, poll, || async {
@@ -974,10 +1015,93 @@ async fn abandon_deletes(disks: Arc<Disks>, first: NodeId) -> Vec<String> {
         started.elapsed()
     ));
 
-    // A marker alone deletes nothing: the record of this database is active. Three minutes are at least two looks.
-    began(&kept, 0).await;
+    // An entry alone deletes nothing: the record of this database is active. Three minutes are at least two looks.
+    set_index(vec![entry(&kept, 0)], "active").await;
     tokio::time::sleep(minute * 3).await;
     assert_eq!(gauge(GATEWAY, "unfinished_deletes").await, Some(1));
+    set_index(Vec::new(), "cleared").await;
+
+    // Deletes started at once, then finished at once, all rewrite the one index.
+    let mut several = Vec::new();
+    for name in ["one", "two", "three", "four", "five", "six"] {
+        several.push(create(name).await);
+    }
+    let marks: Vec<_> = several
+        .iter()
+        .cloned()
+        .map(|id| tokio::spawn(async move { mark(&self::client(), &id).await }))
+        .collect();
+    for mark in marks {
+        mark.await.unwrap();
+    }
+    let revision = barrier("marked").await;
+    let unfinished = pending(&client, revision).await;
+    assert_eq!(unfinished.len(), several.len(), "{unfinished:?}");
+    let deletes: Vec<_> = several
+        .iter()
+        .map(|id| {
+            let (path, key) = (format!("{root}/{id}"), key.clone());
+            tokio::spawn(async move {
+                until(
+                    "a delete among others",
+                    Duration::from_secs(120),
+                    || async {
+                        let (status, _) = call("DELETE", &path, &key, Json::Null).await?;
+                        (status == 200 || status == 404).then_some(())
+                    },
+                )
+                .await;
+            })
+        })
+        .collect();
+    for delete in deletes {
+        delete.await.unwrap();
+    }
+    for id in &several {
+        finished(&client, id, minute).await;
+        assert!(tombstones(&disks, id) >= 2);
+    }
+    trace.push(format!(
+        "{several:?} deleted at once by {:?}",
+        started.elapsed()
+    ));
+
+    // A full index refuses a new delete and still finishes one it holds.
+    let held = create("held").await;
+    let refused = create("refused").await;
+    mark(&client, &held).await;
+    let now = bedrock_lib::wall_ms();
+    let regions = BTreeMap::from([("eu".to_owned(), topology())]);
+    let mut full = vec![entry(&held, now)];
+    full.extend((1..d1::MAX_DELETING).map(|i| {
+        let name = format!("filler-{i}");
+        let id = ActorId::from_name(&regions, "eu", d1::NAMESPACE_ID, &name).unwrap();
+        entry(&id.to_string(), now)
+    }));
+    set_index(full, "full").await;
+    let revision = barrier("full").await;
+    assert_eq!(pending(&client, revision).await.len(), d1::MAX_DELETING);
+    let path = format!("{root}/{refused}");
+    let (status, body) = until("a full index", minute, || async {
+        let answer = call("DELETE", &path, &key, Json::Null).await?;
+        (answer.0 != 503).then_some(answer)
+    })
+    .await;
+    assert_eq!(status, 429, "{body}");
+    assert_eq!(body["errors"][0]["message"], json!(d1::FULL));
+    let (status, _) = call("GET", &path, &key, Json::Null).await.unwrap();
+    assert_eq!(status, 200, "a refused delete marked the database");
+    for id in [&held, &refused] {
+        let path = format!("{root}/{id}");
+        until("a delete with room", minute * 2, || async {
+            let (status, _) = call("DELETE", &path, &key, Json::Null).await?;
+            (status == 200).then_some(())
+        })
+        .await;
+        finished(&client, id, minute).await;
+    }
+    set_index(Vec::new(), "emptied").await;
+    trace.push(format!("a full index held by {:?}", started.elapsed()));
 
     // What nobody deleted still answers.
     for id in [&kept, &reused] {

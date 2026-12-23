@@ -141,7 +141,7 @@ impl Api {
             let jitter = u64::from_str_radix(&bedrock_lib::uuid()[..8], 16).unwrap_or(0);
             let wait = SWEEP / 2 + Duration::from_millis(jitter % SWEEP.as_millis() as u64);
             tokio::time::sleep(wait).await;
-            let (mut pending, revision) = match d1::deleting(&self.gateway.client).await {
+            let (mut pending, revision) = match d1::deleting(&self.gateway.client, 0).await {
                 Ok(found) => found,
                 Err(status) => {
                     tracing::warn!(%status, "D1 deletes in progress unreadable");
@@ -152,19 +152,21 @@ impl Api {
             // How far away, not how long ago: a mark from a clock far ahead would otherwise wait until it is reached.
             // Neither clock matters for safety, as a purge is admitted by the record alone.
             let age = |began: u64| Duration::from_millis(now.abs_diff(began));
+            // By ID, for the rotation below.
+            pending.sort_by(|a, b| a.id.cmp(&b.id));
             unfinished.set(pending.len() as i64);
             oldest.set(
                 pending
                     .iter()
-                    .map(|(_, at)| age(*at).as_secs() as i64)
+                    .map(|entry| age(entry.began_ms).as_secs() as i64)
                     .max()
                     .unwrap_or(0),
             );
-            pending.retain(|(_, at)| age(*at) >= ABANDONED);
+            pending.retain(|entry| age(entry.began_ms) >= ABANDONED);
             // From the one after the last tried, so deletes that keep failing do not starve the rest.
-            let next = pending.partition_point(|(id, _)| *id <= after);
+            let next = pending.partition_point(|entry| entry.id <= after);
             pending.rotate_left(next);
-            for (id, _) in pending.into_iter().take(PER_SWEEP) {
+            for d1::Delete { id, .. } in pending.into_iter().take(PER_SWEEP) {
                 if let Err(status) = self.finish(writes, &id, revision).await {
                     tracing::warn!(%status, database = %id, "abandoned D1 delete not finished");
                 }
@@ -323,7 +325,9 @@ impl Api {
                 purged.status
             )));
         }
-        d1::remove(writes, id).await.map_err(failed)
+        d1::remove(&self.gateway.client, writes, id)
+            .await
+            .map_err(failed)
     }
 
     /// Sends `payload` to database `id`'s actor and returns its answer.
@@ -362,6 +366,8 @@ fn no_database() -> Status {
 fn failed(error: cdn::Error) -> Status {
     match error {
         cdn::Error::Invalid(reason) => Status::invalid_argument(reason),
+        // Answered 429 with its reason, unlike an outage.
+        cdn::Error::Unavailable(reason) if reason == d1::FULL => Status::resource_exhausted(reason),
         error => Status::unavailable(error.to_string()),
     }
 }

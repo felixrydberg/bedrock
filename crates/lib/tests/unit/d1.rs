@@ -96,24 +96,33 @@ impl Bulks for Commits {
     }
 }
 
-/// A marker written or removed apart from its record would leave an unfinished delete unseen, or finish it forever.
+/// An index written apart from its record would leave an unfinished delete unseen, or finish it forever.
 #[tokio::test]
-async fn a_marker_changes_in_the_same_commit_as_its_record() {
+async fn the_index_changes_in_the_same_commit_as_the_record() {
     let commits = Commits::default();
-    let marker = format!("d1-delete/{ID}").into_bytes();
-    commit(&commits, ID, None, Some(Some(7)), None)
+    let entry = Delete {
+        id: ID.into(),
+        began_ms: 7,
+    };
+    commit(&commits, ID, None, Some(vec![entry.clone()]), None)
         .await
         .unwrap();
-    remove(&commits, ID).await.unwrap();
-    let record = key(ID).unwrap();
+    commit(&commits, ID, None, Some(Vec::new()), None)
+        .await
+        .unwrap();
+    let (record, index) = (key(ID).unwrap(), INDEX.as_bytes().to_vec());
+    let holding = Deletes {
+        version: FORMAT_VERSION,
+        entries: vec![entry],
+    };
     assert_eq!(
         *commits.0.lock().unwrap(),
         [
             vec![
                 (record.clone(), None),
-                (marker.clone(), Some(7u64.to_be_bytes().to_vec()))
+                (index.clone(), Some(holding.encode_to_vec()))
             ],
-            vec![(record, None), (marker, None)],
+            vec![(record, None), (index, None)],
         ]
     );
 }
