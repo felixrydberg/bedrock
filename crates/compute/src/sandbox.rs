@@ -16,7 +16,8 @@
 //!   several round trips is not offered.
 //! - **Bindings** are resolved by name from the deployment's [`Settings`] (decision 15). Customer code never gets an
 //!   address: a Durable Object stub's `fetch`, and a D1 binding's query ([`HostOp::D1`], #119 / S-11, at most
-//!   [`D1_QUERIES`] per call), go through this cell's Gateway to the holder (S-08). A KV binding ([`HostOp::Kv`], #191 /
+//!   [`D1_QUERIES`] per call), go through this cell's Gateway to the holder (S-08), which checks the owner the host
+//!   sends with each; a stub's namespace is also checked here first (#206). A KV binding ([`HostOp::Kv`], #191 /
 //!   S-24, at most [`KV_OPS`] per call) reads this cell's value cache and writes and lists through the holder. The
 //!   `ASSETS` binding (#188 / S-21, decision 17) reads the started deployment's path rows and artifacts from the CDN,
 //!   resolving a path as the Gateway does, the fallback page included; a miss is a 404 and never runs the Worker. An
@@ -77,6 +78,7 @@ use tonic::{Request, Response, Status};
 use crate::actors::storage::{self, Storage};
 use crate::actors::volume;
 use crate::bindings::{self, KvOp};
+use crate::builtin::d1;
 use crate::runtime::{Error, ExecutionSpec, Executor, Instance};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -441,6 +443,11 @@ pub fn compiled_key(bundle: &Hash, runtime: &str, compatibility_date: &str) -> H
     Hash::of(&input)
 }
 
+/// The answer for a missing namespace and for another tenant's alike.
+pub(crate) fn no_namespace(id: &str) -> Error {
+    Error::Unsupported(format!("no actor namespace {id}"))
+}
+
 fn unavailable(status: Status) -> Error {
     Error::Handler(format!("{}: {}", status.code(), status.message()))
 }
@@ -452,7 +459,7 @@ impl Services for ClientServices {
             .await
             .map_err(|e| Error::Handler(format!("actor namespace {id}: {e}")))?
             .0
-            .ok_or_else(|| Error::Unsupported(format!("no actor namespace {id}")))
+            .ok_or_else(|| no_namespace(id))
     }
 
     async fn deployment(
@@ -755,6 +762,7 @@ impl SandboxExecutor {
 #[async_trait]
 impl Executor for SandboxExecutor {
     async fn start(&self, spec: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
+        let mut object = None;
         let (target, worker, deployment, min_revision, storage) = match spec {
             ExecutionSpec::Worker {
                 worker,
@@ -780,14 +788,31 @@ impl Executor for SandboxExecutor {
                     id: actor.id,
                     instance: self.instances.fetch_add(1, Ordering::Relaxed),
                 };
+                object = Some((actor.namespace, namespace.owner));
                 (target, namespace.worker, String::new(), 0, Some(storage))
             }
         };
+        let started = self.load(&worker, &deployment, min_revision).await;
+        let started = started.and_then(|started| match &object {
+            // Another tenant's code must not run over the namespace's storage.
+            Some((_, owner)) if *owner != started.2.owner => Err(Error::Unsupported(
+                "the Worker is not of the namespace's owner".into(),
+            )),
+            _ => Ok(started),
+        });
         let ((loaded, settings), deployment_id, record) =
-            self.load(&worker, &deployment, min_revision).await?;
+            started.map_err(|error| match &object {
+                // The caller may be another tenant, unknown until an event: only this host's log tells it about the Worker.
+                Some((id, _)) => {
+                    tracing::warn!(namespace = %id, %worker, %error, "a Durable Object could not start");
+                    Error::Handler(format!("an object of actor namespace {id} could not start"))
+                }
+                None => error,
+            })?;
         Ok(Box::new(Running {
             loaded,
             target,
+            namespace: object.map(|(id, _)| id).unwrap_or_default(),
             host: Arc::new(Host {
                 storage,
                 settings,
@@ -805,6 +830,8 @@ impl Executor for SandboxExecutor {
 struct Running {
     loaded: Arc<dyn Loaded>,
     target: Target,
+    /// A Durable Object's actor namespace, whose owner is its deployment's; empty for a Worker.
+    namespace: String,
     host: Arc<Host>,
 }
 
@@ -860,8 +887,17 @@ impl Running {
 #[async_trait]
 impl Instance for Running {
     async fn invoke(&mut self, request: Vec<u8>) -> Result<Vec<u8>, Error> {
-        let request = pb::HttpRequest::decode(request.as_slice())
+        let mut request = pb::HttpRequest::decode(request.as_slice())
             .map_err(|e| Error::Handler(format!("not an HTTP request: {e}")))?;
+        // An object answers only its owner's deployments, as a D1 database does (#206). The code never sees the owner.
+        if matches!(self.target, Target::Object { .. }) {
+            if !d1::owner(&request).is_ok_and(|owner| owner == self.host.record.owner) {
+                return Err(no_namespace(&self.namespace));
+            }
+            request
+                .headers
+                .retain(|h| !h.name.eq_ignore_ascii_case(d1::OWNER));
+        }
         Ok(self.run(Call::Fetch(request)).await?.encode_to_vec())
     }
 
@@ -938,8 +974,8 @@ struct Host {
     /// `None` for a Worker.
     storage: Option<Storage>,
     settings: Arc<Settings>,
-    /// The deployment this instance started with, whose assets the `ASSETS` binding reads. The D1 and KV bindings
-    /// reach its owner's databases and namespaces. The sandbox never sees either.
+    /// The deployment this instance started with, whose assets the `ASSETS` binding reads. The other bindings
+    /// reach only its owner's databases and namespaces. The sandbox never sees either.
     deployment_id: String,
     record: Deployment,
     services: Arc<dyn Services>,
@@ -1073,7 +1109,7 @@ impl Host {
                     value: "application/json".into(),
                 },
                 pb::Header {
-                    name: crate::builtin::d1::OWNER.into(),
+                    name: d1::OWNER.into(),
                     value: self.record.owner.clone(),
                 },
             ],
@@ -1208,6 +1244,12 @@ impl Host {
             .find(|b| b.name == binding && !b.durable_object.is_empty())
             .ok_or_else(|| Error::Handler(format!("no Durable Object binding {binding}")))?;
         ActorId::hash_of(&id).map_err(|e| Error::Handler(format!("invalid object ID: {e}")))?;
+        // As for a KV binding: another tenant's namespace, or a built-in actor's, is refused before a call wakes or
+        // claims anything there, and an unreadable record fails the call unsent.
+        let namespace = self.services.namespace(&binding.durable_object).await?;
+        if namespace.owner != self.record.owner || namespace.kind != Kind::Do as i32 {
+            return Err(no_namespace(&binding.durable_object));
+        }
         let actor = pb::Actor {
             namespace: binding.durable_object.clone(),
             id,
@@ -1216,8 +1258,11 @@ impl Host {
         let request = pb::HttpRequest {
             method,
             url,
+            // The object's host checks the owner again; one the customer's code sent, or passed on, is dropped.
             headers: headers
                 .into_iter()
+                .filter(|(name, _)| !name.eq_ignore_ascii_case(d1::OWNER))
+                .chain([(d1::OWNER.to_owned(), self.record.owner.clone())])
                 .map(|(name, value)| pb::Header { name, value })
                 .collect(),
             body: body.to_vec(),

@@ -140,7 +140,10 @@ fn state(log: &[pb::Entry], seq: u64) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
     let mut keys = BTreeMap::new();
     for entry in &log[..seq as usize] {
         for change in &entry.changes {
-            keys.insert(change.key.clone(), change.value.clone());
+            keys.insert(
+                change.key.clone(),
+                change.value.as_deref().map(<[u8]>::to_vec),
+            );
         }
     }
     keys
@@ -294,7 +297,10 @@ async fn scenario() -> (u64, u64) {
                 seq,
                 epoch: 1,
                 committed_at: seq,
-                changes: vec![pb::Change { key, value }],
+                changes: vec![pb::Change {
+                    key,
+                    value: value.map(Into::into),
+                }],
                 ..Default::default()
             });
         }

@@ -283,7 +283,7 @@ async fn scenario() -> u64 {
                     committed_at: seq,
                     changes: vec![pb::Change {
                         key: format!("k{n}").into_bytes(),
-                        value: Some(n.to_be_bytes().to_vec()),
+                        value: Some(n.to_be_bytes().to_vec().into()),
                     }],
                     ..Default::default()
                 });
