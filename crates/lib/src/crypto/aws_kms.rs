@@ -469,7 +469,10 @@ mod client {
     }
 
     fn parse_endpoint(endpoint: &str) -> Result<(String, String, String), CryptoError> {
-        if endpoint.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        if endpoint
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        {
             return Err(CryptoError::InvalidInput(
                 "AWS KMS endpoint must not contain whitespace or control characters".into(),
             ));
@@ -611,7 +614,10 @@ mod client {
                     )
                 })?;
                 header_value.set_sensitive(true);
-                req = req.header(HeaderName::from_static("x-amz-security-token"), header_value);
+                req = req.header(
+                    HeaderName::from_static("x-amz-security-token"),
+                    header_value,
+                );
             }
             let mut response = req.send().await.map_err(|err| {
                 CryptoError::Unavailable(format!("AWS KMS request failed: {err}"))

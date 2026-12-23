@@ -138,9 +138,8 @@ struct CiphertextRequest<'a> {
 
 /// Encodes a Transit `decrypt` request body (`{"ciphertext":"..."}`), rejecting non-UTF-8 ciphertexts.
 pub fn encode_decrypt_body(wrapped: &WrappedDek) -> Result<String, CryptoError> {
-    let ciphertext = std::str::from_utf8(wrapped.as_bytes()).map_err(|_| {
-        CryptoError::Corruption("openbao wrapped DEK is not valid UTF-8".into())
-    })?;
+    let ciphertext = std::str::from_utf8(wrapped.as_bytes())
+        .map_err(|_| CryptoError::Corruption("openbao wrapped DEK is not valid UTF-8".into()))?;
     Ok(serde_json::to_string(&CiphertextRequest { ciphertext })
         .expect("serializing a single string field cannot fail"))
 }
