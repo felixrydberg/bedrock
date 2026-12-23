@@ -630,6 +630,90 @@ async fn a_workers_concurrent_calls_share_its_asset_budget() {
     assert_eq!(entries, ["c"]);
 }
 
+/// Records the owner and namespace of every KV call (#191 / S-24).
+#[derive(Default)]
+struct Namespaces(Mutex<Vec<(String, String)>>);
+
+#[async_trait]
+impl Services for Namespaces {
+    async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
+        unreachable!()
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+        unreachable!()
+    }
+    async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
+        unreachable!()
+    }
+    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+        unreachable!()
+    }
+    async fn kv(&self, owner: &str, namespace: &str, _: KvOp, _: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut sent = self.0.lock().unwrap();
+        sent.push((owner.into(), namespace.into()));
+        Ok(Vec::new())
+    }
+}
+
+/// A KV binding sends its deployment's owner, only a KV binding's name resolves, and a call makes at most 1000 ops.
+#[tokio::test]
+async fn kv_bindings_carry_the_owner_and_a_call_has_at_most_1000() {
+    let services = Arc::new(Namespaces::default());
+    let gate = Gate {
+        host: Arc::new(Host {
+            storage: None,
+            settings: Arc::new(Settings {
+                bindings: vec![
+                    Binding {
+                        name: "KV".into(),
+                        kv: "namespace".into(),
+                        ..Default::default()
+                    },
+                    Binding {
+                        name: "DB".into(),
+                        d1: "database".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            deployment_id: "d".into(),
+            record: Deployment {
+                owner: "tenant".into(),
+                ..Default::default()
+            },
+            worker_assets: Semaphore::new(0).into(),
+            services: services.clone(),
+            alarm_written: AtomicBool::new(false),
+        }),
+        open: RwLock::new(true),
+        failed: Mutex::new(None),
+        d1_queries: Default::default(),
+        kv_ops: Default::default(),
+        bodies: Bodies::new(0),
+    };
+    let op = |binding: &str| {
+        serde_json::from_value::<HostOp>(
+            json!({"op": "kv", "binding": binding, "kv": "get", "key": "k"}),
+        )
+        .unwrap()
+    };
+    for name in ["DB", "OTHER"] {
+        assert!(matches!(
+            gate.handle(op(name), Bytes::new()).await,
+            Err(Error::Handler(_))
+        ));
+    }
+    assert!(services.0.lock().unwrap().is_empty());
+    for _ in 2..KV_OPS {
+        gate.handle(op("KV"), Bytes::new()).await.unwrap();
+    }
+    assert!(gate.handle(op("KV"), Bytes::new()).await.is_err());
+    let sent = services.0.lock().unwrap();
+    assert_eq!(sent.len(), KV_OPS as usize - 2);
+    assert_eq!(sent[0], ("tenant".to_owned(), "namespace".to_owned()));
+}
+
 /// Answers every D1 query with an empty result and counts them (#119 / S-11).
 #[derive(Default)]
 struct Databases(Mutex<Vec<(pb::Actor, pb::HttpRequest)>>);
@@ -688,6 +772,7 @@ async fn d1_bindings_send_query_requests_and_a_call_has_at_most_1000() {
         bodies: Bodies::new(0),
         failed: Mutex::new(None),
         d1_queries: Default::default(),
+        kv_ops: Default::default(),
     };
     let op = |binding: &str, path| HostOp::D1 {
         binding: binding.into(),

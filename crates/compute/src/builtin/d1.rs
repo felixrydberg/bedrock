@@ -2,8 +2,8 @@
 //! batches on the actor's SQLite.
 //!
 //! - **Requests** are encoded [`pb::HttpRequest`]s of Cloudflare's query API: `POST …/query` or `POST …/raw` with
-//!   `{"sql", "params"}` or `{"batch": [{"sql", "params"}, …]}`. A Worker binding sends the same requests through the
-//!   cell Gateway; the public route (API key → `bedrock-owner`) is a follow-up on the Gateway.
+//!   `{"sql", "params"}` or `{"batch": [{"sql", "params"}, …]}`. A Worker binding and the Gateway's public route (#203 /
+//!   S-11b) send the same requests.
 //! - **Atomicity.** Every statement of a request runs in one [`Storage::sql_until`] transaction, so one failure rolls them all
 //!   back, and the transaction is one volume entry that commits whole or not at all, also across a holder kill.
 //! - **Answers** use Cloudflare's v4 envelope (`result`, `success`, `errors`, `messages`). A statement's error is
@@ -31,8 +31,8 @@ use crate::actors::storage::{self, PAGE, Storage};
 use crate::actors::volume;
 use crate::runtime::{self, Instance};
 
-/// The header a request's owner travels in: the tenant of a binding's deployment, or of a public request's API key.
-pub const OWNER: &str = "bedrock-owner";
+pub use bedrock_lib::d1::OWNER;
+
 /// Cloudflare's D1 limits (Workers Paid), from its D1 limits page.
 const LIMITS: [(Limit, i32); 7] = [
     (Limit::SQLITE_LIMIT_LENGTH, 2_000_000),
@@ -79,6 +79,10 @@ pub(crate) struct Refused(pub u16, pub u32, pub String);
 
 pub(crate) fn sql_error(message: impl Into<String>) -> Refused {
     Refused(400, 7500, message.into())
+}
+
+pub(crate) fn not_found() -> Refused {
+    Refused(404, 7404, "D1_ERROR: database not found".into())
 }
 
 pub(crate) fn json_response(status: u16, body: Vec<u8>) -> pb::HttpResponse {
@@ -235,9 +239,7 @@ impl D1 {
                 });
             }
         };
-        let record = record
-            .filter(d1::Database::active)
-            .ok_or_else(|| Refused(404, 7404, "D1_ERROR: database not found".into()))?;
+        let record = record.filter(d1::Database::active).ok_or_else(not_found)?;
         if owner != record.owner {
             return Err(Refused(
                 403,
