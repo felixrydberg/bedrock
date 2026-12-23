@@ -33,7 +33,7 @@ use actors::host::{ActorHost, Placement};
 use actors::volume::{self, Slot};
 use runtime::{Error, Executor, RustExecutor};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct ComputeConfig {
     /// `listen` is the internal mTLS listener.
     #[serde(flatten)]
@@ -51,6 +51,28 @@ pub struct ComputeConfig {
     /// Publishing compiled Worker output to the CDN (#99 / B-48); without it the host only reads that cache.
     #[serde(default)]
     pub compiled: Option<CompiledConfig>,
+    /// Mandatory regional KMS configuration for actor state and Worker secrets envelope encryption (#231).
+    pub crypto: bedrock_lib::crypto::CryptoConfig,
+    /// Optional tenant resolver override for tests running custom built-in actor kinds without directory records.
+    #[cfg(any(test, madsim, feature = "test-support"))]
+    #[serde(skip)]
+    pub tenant_resolver: Option<Arc<dyn actors::crypto::ActorTenantResolver>>,
+}
+
+impl std::fmt::Debug for ComputeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("ComputeConfig");
+        s.field("node", &self.node)
+            .field("relays", &self.relays)
+            .field("sockets", &self.sockets)
+            .field("sibling_relays", &self.sibling_relays)
+            .field("workerd", &self.workerd)
+            .field("compiled", &self.compiled)
+            .field("crypto", &self.crypto);
+        #[cfg(any(test, madsim, feature = "test-support"))]
+        s.field("tenant_resolver_override", &self.tenant_resolver.is_some());
+        s.finish()
+    }
 }
 
 /// Where compiled Worker output is published: the artifacts' S3 bucket and the write API.
@@ -170,36 +192,14 @@ fn placement_error(status: tonic::Status) -> Error {
     }
 }
 
-/// Ensures a configured Worker secret resolver matches the host's configured region.
-fn validate_worker_secrets_region(
-    node_region: &str,
-    resolver_region: Option<&str>,
-) -> Result<(), ConfigError> {
-    if let Some(resolver_region) = resolver_region
-        && !node_region.is_empty()
-        && resolver_region != node_region
-    {
-        return Err(ConfigError(format!(
-            "worker_secrets local_region {resolver_region:?} does not match node region {node_region:?}"
-        )));
-    }
-    Ok(())
-}
-
 /// Customer code's executor: workerd when configured, otherwise one that refuses every spec.
 fn sandbox_executor(
     config: &ComputeConfig,
     directory: &Arc<bedrock_lib::kv::DirectoryView>,
     tls: Option<Arc<bedrock_lib::transport::tls::Tls>>,
     admin: &bedrock_lib::admin::Admin,
-    worker_secrets: Option<Arc<bedrock_lib::crypto::secrets::WorkerSecretResolver>>,
+    worker_secrets: Arc<bedrock_lib::crypto::secrets::WorkerSecretResolver>,
 ) -> Result<Arc<dyn Executor>, ConfigError> {
-    validate_worker_secrets_region(
-        &config.node.location.region,
-        worker_secrets
-            .as_deref()
-            .map(bedrock_lib::crypto::secrets::WorkerSecretResolver::local_region),
-    )?;
     #[cfg(all(unix, not(madsim)))]
     if let Some(workerd) = config.workerd.clone() {
         if !bedrock_lib::deploy::is_date(&workerd.compatibility_date) {
@@ -230,17 +230,15 @@ fn sandbox_executor(
             None => None,
         };
         let client = &directory.client;
-        let mut executor = sandbox::SandboxExecutor::new(
+        let executor = sandbox::SandboxExecutor::new(
             Arc::new(workerd),
             Arc::new(sandbox::ClientServices {
                 client: client.clone(),
                 directory: directory.clone(),
                 publisher,
             }),
+            worker_secrets,
         );
-        if let Some(resolver) = worker_secrets {
-            executor = executor.with_secret_resolver(resolver);
-        }
         executor.register(admin, &config.node.location.cell);
         return Ok(Arc::new(executor));
     }
@@ -251,30 +249,17 @@ fn sandbox_executor(
     Ok(Arc::new(RustExecutor::new([])))
 }
 
-/// Runs the host until Ctrl-C or SIGTERM. KV and D1 actors run here; other built-in kinds run in `builtin`. `main` and the simulation both start
-/// here.
+/// Runs the host until Ctrl-C or SIGTERM. KV and D1 actors run here; other built-in kinds run in `builtin`. `main` and
+/// the simulation both start here. Per-tenant envelope encryption is mandatory for every actor and Worker secret (#231).
 // ponytail: awake actors are not released on shutdown; their slots' 5 s lease lets another host claim them. Events
 // accepted before shutdown get [`bedrock_lib::transport::DRAIN`] to finish.
 pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<(), ConfigError> {
-    run_with_crypto(config, builtin, None, None).await
-}
-
-/// Runs the host with optional per-actor envelope encryption, background revocation polling, and Worker secret resolution.
-pub async fn run_with_crypto(
-    config: ComputeConfig,
-    builtin: Arc<dyn Executor>,
-    actor_crypto: Option<Arc<actors::crypto::ActorCrypto>>,
-    worker_secrets: Option<Arc<bedrock_lib::crypto::secrets::WorkerSecretResolver>>,
-) -> Result<(), ConfigError> {
     if config.relays.is_empty() {
         return Err(ConfigError("relays must not be empty".into()));
     }
-    validate_worker_secrets_region(
-        &config.node.location.region,
-        worker_secrets
-            .as_deref()
-            .map(bedrock_lib::crypto::secrets::WorkerSecretResolver::local_region),
-    )?;
+    let providers = config
+        .crypto
+        .build_for_region(&config.node.location.region)?;
     let node = &config.node;
     let (cell, dc) = (&node.location.cell, &node.location.dc);
     tracing::info!(node_id = %node.node_id, relays = ?config.relays, "starting bedrock-compute");
@@ -291,6 +276,47 @@ pub async fn run_with_crypto(
         )
         .with_siblings(config.sibling_relays.clone()),
     );
+    let crypto_metrics = Arc::new(bedrock_lib::crypto::metrics::CryptoMetrics::register(
+        &admin, cell, dc,
+    ));
+    let dek_cache = Arc::new(
+        bedrock_lib::crypto::cache::DekCache::new(
+            bedrock_lib::crypto::cache::DekCacheConfig::default(),
+        )
+        .with_metrics(crypto_metrics.clone()),
+    );
+    let key_resolver = Arc::new(
+        bedrock_lib::crypto::directory::TenantKeyResolver::new(
+            client.clone(),
+            dek_cache.clone(),
+            providers.clone(),
+        )
+        .with_metrics(crypto_metrics.clone()),
+    );
+    #[cfg(any(test, madsim, feature = "test-support"))]
+    let tenant_resolver: Arc<dyn actors::crypto::ActorTenantResolver> =
+        config.tenant_resolver.clone().unwrap_or_else(|| {
+            Arc::new(actors::crypto::QuicksilverTenantResolver::new(
+                client.clone(),
+            ))
+        });
+    #[cfg(not(any(test, madsim, feature = "test-support")))]
+    let tenant_resolver: Arc<dyn actors::crypto::ActorTenantResolver> = Arc::new(
+        actors::crypto::QuicksilverTenantResolver::new(client.clone()),
+    );
+    let actor_crypto = Arc::new(
+        actors::crypto::ActorCrypto::new(key_resolver, tenant_resolver)
+            .with_metrics(crypto_metrics.clone()),
+    );
+    let worker_secrets = Arc::new(
+        bedrock_lib::crypto::secrets::WorkerSecretResolver::new(
+            client.clone(),
+            dek_cache,
+            providers,
+            &node.location.region,
+        )
+        .with_metrics(crypto_metrics),
+    );
     let directory = Arc::new(bedrock_lib::kv::DirectoryView::new(client.clone()));
     // Volume slots accept a holder only as the node its certificate names.
     let holder = pb::Holder {
@@ -299,7 +325,7 @@ pub async fn run_with_crypto(
     };
     let placement = Cells::new(client.clone(), &node.location, siblings);
     let customer = sandbox_executor(&config, &directory, tls.clone(), &admin, worker_secrets)?;
-    let mut host = ActorHost::new(
+    let host = ActorHost::new(
         &admin,
         cell,
         dc,
@@ -313,15 +339,11 @@ pub async fn run_with_crypto(
             .with_fallback(builtin),
         ),
         customer.clone(),
+        actor_crypto,
     )
     .with_sockets(&admin, client.clone(), config.sockets.clone())
     .map_err(|e| ConfigError(e.to_string()))?;
-    let revocation_watch = if let Some(crypto) = actor_crypto {
-        host = host.with_crypto(crypto);
-        Some(host.spawn_revocation_watch(Duration::from_millis(250)))
-    } else {
-        None
-    };
+    let revocation_watch = host.spawn_revocation_watch(Duration::from_millis(250));
     let (members, target) = membership::View::new(COMPUTE, cell);
     let session = bedrock_lib::relays::client::Session::join(
         peers.clone(),
@@ -360,9 +382,7 @@ pub async fn run_with_crypto(
         }
     };
     admin.set_ready(false);
-    if let Some(watch) = revocation_watch {
-        watch.abort();
-    }
+    revocation_watch.abort();
     session.drain().await;
     server.close().await;
     tracing::info!("shutting down");

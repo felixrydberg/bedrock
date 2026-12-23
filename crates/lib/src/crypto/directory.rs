@@ -15,6 +15,7 @@ use crate::datasets::capabilities::QUICKSILVER;
 
 use super::cache::DekCache;
 use super::metrics::CryptoMetrics;
+use super::providers::RegionKeyProviders;
 use super::records::{
     INFRASTRUCTURE_NAMESPACE, KeyVersionEntry, RecordState, TenantKeyRecord, tenant_key_path,
 };
@@ -281,25 +282,48 @@ impl<B: Bulks> TenantKeyManager<B> {
     }
 }
 
+enum KeyRecordSource {
+    Client(Arc<Client>),
+    #[cfg(any(test, madsim, feature = "test-support"))]
+    Memory(Arc<Mutex<BTreeMap<(String, String), TenantKeyRecord>>>),
+}
+
 /// Resolves and caches unwrapped tenant [`Dek`]s from `quicksilver/infrastructure`.
 pub struct TenantKeyResolver {
-    client: Arc<Client>,
+    source: KeyRecordSource,
     cache: Arc<DekCache>,
-    providers: BTreeMap<String, Arc<dyn KeyProvider>>,
+    providers: Arc<RegionKeyProviders>,
     metrics: Option<Arc<CryptoMetrics>>,
     min_revision: AtomicU64,
     revoked: Mutex<BTreeSet<(String, String)>>,
 }
 
 impl TenantKeyResolver {
-    /// Creates a resolver backed by `client`, `cache`, and region-keyed `providers`.
+    /// Creates a resolver backed by `client`, `cache`, and regional `providers`.
     pub fn new(
         client: impl Into<Arc<Client>>,
         cache: Arc<DekCache>,
-        providers: BTreeMap<String, Arc<dyn KeyProvider>>,
+        providers: Arc<RegionKeyProviders>,
     ) -> Self {
         Self {
-            client: client.into(),
+            source: KeyRecordSource::Client(client.into()),
+            cache,
+            providers,
+            metrics: None,
+            min_revision: AtomicU64::new(0),
+            revoked: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    /// Creates an in-memory resolver for unit and volume-only tests without Quicksilver.
+    #[cfg(any(test, madsim, feature = "test-support"))]
+    pub fn in_memory(
+        cache: Arc<DekCache>,
+        providers: Arc<RegionKeyProviders>,
+        records: Arc<Mutex<BTreeMap<(String, String), TenantKeyRecord>>>,
+    ) -> Self {
+        Self {
+            source: KeyRecordSource::Memory(records),
             cache,
             providers,
             metrics: None,
@@ -334,6 +358,38 @@ impl TenantKeyResolver {
         self.cache.evict_tenant_region(tenant_id, region);
     }
 
+    async fn read_source(
+        &self,
+        tenant_id: &str,
+        region: &str,
+        min_rev: u64,
+    ) -> Result<Option<(TenantKeyRecord, u64)>, CryptoError> {
+        match &self.source {
+            KeyRecordSource::Client(client) => {
+                read_record(client, tenant_id, region, min_rev).await
+            }
+            #[cfg(any(test, madsim, feature = "test-support"))]
+            KeyRecordSource::Memory(records) => {
+                let path = tenant_key_path(tenant_id, region)?;
+                let guard = records.lock().unwrap();
+                let Some(record) = guard
+                    .get(&(tenant_id.to_owned(), region.to_owned()))
+                    .cloned()
+                else {
+                    return Ok(None);
+                };
+                record.validate()?;
+                if record.tenant_id != tenant_id || record.region != region {
+                    return Err(CryptoError::Corruption(format!(
+                        "tenant key record mismatch at {path}: got ({}, {})",
+                        record.tenant_id, record.region
+                    )));
+                }
+                Ok(Some((record, min_rev)))
+            }
+        }
+    }
+
     /// Resolves `(target_version, Dek)` for `(tenant_id, region)`, unwrapping via `DekCache`.
     ///
     /// Evicts `(tenant_id, region)` from the cache immediately and returns [`CryptoError::Revoked`]
@@ -358,7 +414,7 @@ impl TenantKeyResolver {
         }
 
         let min_rev = self.min_revision.load(Ordering::Acquire);
-        let (record, rev) = match read_record(&self.client, tenant_id, region, min_rev).await {
+        let (record, rev) = match self.read_source(tenant_id, region, min_rev).await {
             Ok(Some((record, rev))) => (record, rev),
             Ok(None) => return Err(CryptoError::NotFound(path)),
             Err(err) => {
@@ -387,10 +443,14 @@ impl TenantKeyResolver {
         let entry = record.entry(target_version).ok_or_else(|| {
             CryptoError::NotFound(format!("{path} version {}", target_version.get()))
         })?;
-        let provider = self.providers.get(region).ok_or_else(|| {
-            CryptoError::Unavailable(format!("no key provider configured for region {region}"))
-        })?;
         let kek_ref = KekRef::new(&entry.kek_ref)?;
+        let provider = self
+            .providers
+            .resolve(region, &kek_ref)
+            .map_err(|err| match err {
+                CryptoError::NotFound(detail) => CryptoError::Unavailable(detail),
+                other => other,
+            })?;
         let wrapped = WrappedDek::new(entry.wrapped_dek.clone())?;
 
         let dek = self
@@ -425,8 +485,7 @@ impl TenantKeyResolver {
             return Ok(true);
         }
         let min_rev = self.min_revision.load(Ordering::Acquire);
-        let Some((record, rev)) = read_record(&self.client, tenant_id, region, min_rev).await?
-        else {
+        let Some((record, rev)) = self.read_source(tenant_id, region, min_rev).await? else {
             return Err(CryptoError::NotFound(path));
         };
         self.min_revision.fetch_max(rev, Ordering::AcqRel);

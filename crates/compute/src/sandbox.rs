@@ -589,7 +589,7 @@ struct Outcome {
 pub struct SandboxExecutor {
     sandbox: Arc<dyn Sandbox>,
     services: Arc<dyn Services>,
-    secret_resolver: Option<Arc<WorkerSecretResolver>>,
+    secret_resolver: Arc<WorkerSecretResolver>,
     /// Compiled-cache lookups and background compiles by outcome.
     cache: Family<Outcome, Counter>,
     compiles: Arc<Semaphore>,
@@ -601,23 +601,21 @@ pub struct SandboxExecutor {
 }
 
 impl SandboxExecutor {
-    pub fn new(sandbox: Arc<dyn Sandbox>, services: Arc<dyn Services>) -> Self {
+    pub fn new(
+        sandbox: Arc<dyn Sandbox>,
+        services: Arc<dyn Services>,
+        secret_resolver: Arc<WorkerSecretResolver>,
+    ) -> Self {
         Self {
             sandbox,
             services,
-            secret_resolver: None,
+            secret_resolver,
             cache: Family::default(),
             compiles: Arc::new(Semaphore::new(COMPILES)),
             warm: Mutex::default(),
             asset_budgets: WorkerBudgets::default(),
             instances: Default::default(),
         }
-    }
-
-    /// Attaches a regional [`WorkerSecretResolver`] for decrypting Worker `env` secrets and enforcing pinning.
-    pub fn with_secret_resolver(mut self, resolver: Arc<WorkerSecretResolver>) -> Self {
-        self.secret_resolver = Some(resolver);
-        self
     }
 
     /// Exports the compiled-cache counter, labelled by `cell`.
@@ -774,31 +772,20 @@ impl SandboxExecutor {
         let loaded = cell
             .get_or_try_init(|| async {
                 let settings = deployment.settings().map_err(unavailable)?;
-                if !settings.allowed_regions.is_empty() {
-                    let resolver = self.secret_resolver.as_ref().ok_or_else(|| {
-                        Error::Refused(format!(
-                            "Worker {worker} restricts allowed_regions, but no secret resolver is configured"
-                        ))
-                    })?;
-                    if !settings
+                if !settings.allowed_regions.is_empty()
+                    && !settings
                         .allowed_regions
                         .iter()
-                        .any(|region| region == resolver.local_region())
-                    {
-                        return Err(Error::Refused(format!(
-                            "Worker {worker} is not allowed in region {}",
-                            resolver.local_region()
-                        )));
-                    }
+                        .any(|region| region == self.secret_resolver.local_region())
+                {
+                    return Err(Error::Refused(format!(
+                        "Worker {worker} is not allowed in region {}",
+                        self.secret_resolver.local_region()
+                    )));
                 }
                 let secrets = if settings.secrets_version > 0 {
-                    let resolver = self.secret_resolver.as_ref().ok_or_else(|| {
-                        Error::Refused(format!(
-                            "Worker {worker} requires secrets v{}, but no secret resolver is configured",
-                            settings.secrets_version
-                        ))
-                    })?;
-                    let resolved = resolver
+                    let resolved = self
+                        .secret_resolver
                         .resolve(
                             &deployment.owner,
                             worker,

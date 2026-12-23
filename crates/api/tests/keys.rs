@@ -10,6 +10,7 @@ use axum::http::StatusCode;
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::Client;
 use bedrock_lib::crypto::KeyProvider;
+use bedrock_lib::crypto::providers::RegionKeyProviders;
 use bedrock_lib::crypto::sim::SimKeyProvider;
 use bedrock_lib::datasets::capabilities::QUICKSILVER;
 use bedrock_lib::http::{send, serve};
@@ -146,9 +147,7 @@ fn routes_reply(holder_addr: &str) -> pb::RoutesReply {
     }
 }
 
-async fn setup_server(
-    keys_enabled: bool,
-) -> (String, Arc<MemoryFactory>, Option<Arc<SimKeyProvider>>) {
+async fn setup_server() -> (String, Arc<MemoryFactory>, Arc<SimKeyProvider>) {
     let factory = Arc::new(MemoryFactory::default());
     let writer = Writer::open(
         || 0,
@@ -174,31 +173,25 @@ async fn setup_server(
     ))
     .await;
 
-    let keys = if keys_enabled {
-        let admin = Admin::new();
-        let client = Arc::new(Client::new(
-            &admin,
-            Arc::new(Peers::new(&admin)),
-            vec![relay_addr],
-            String::new(),
-        ));
-        let provider = Arc::new(SimKeyProvider::new("sim").with_region("us-east-1"));
-        let mut providers: BTreeMap<String, Arc<dyn KeyProvider>> = BTreeMap::new();
-        providers.insert("us-east-1".to_owned(), provider.clone());
-        return (
-            spawn_control(writer, Some(KeysConfig { client, providers })).await,
-            factory,
-            Some(provider),
-        );
-    } else {
-        None
+    let admin = Admin::new();
+    let client = Arc::new(Client::new(
+        &admin,
+        Arc::new(Peers::new(&admin)),
+        vec![relay_addr],
+        String::new(),
+    ));
+    let provider = Arc::new(SimKeyProvider::new("sim").with_region("us-east-1"));
+    let mut providers: BTreeMap<String, Arc<dyn KeyProvider>> = BTreeMap::new();
+    providers.insert("us-east-1".to_owned(), provider.clone());
+    let keys = KeysConfig {
+        client,
+        providers: Arc::new(RegionKeyProviders::from(providers)),
     };
-
-    (spawn_control(writer, keys).await, factory, None)
+    (spawn_control(writer, keys).await, factory, provider)
 }
 
-async fn spawn_control(writer: Arc<Writer>, keys: Option<KeysConfig>) -> String {
-    let router = bedrock_api::control_with_keys(writer, "control-secret", keys).unwrap();
+async fn spawn_control(writer: Arc<Writer>, keys: KeysConfig) -> String {
+    let router = bedrock_api::control(writer, "control-secret", keys).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     tokio::spawn(serve(listener, router, None, None));
@@ -227,11 +220,10 @@ async fn call(
 }
 
 #[tokio::test]
-async fn bearer_auth_and_unconfigured_501() {
-    let (unconfigured_addr, _, _) = setup_server(false).await;
-    // Unauthenticated request gets 401 even when keys are unconfigured.
+async fn bearer_auth_required_on_key_routes() {
+    let (addr, _, _) = setup_server().await;
     let (status, _) = call(
-        &unconfigured_addr,
+        &addr,
         "GET",
         "/control/tenants/t1/keys/us-east-1",
         None,
@@ -241,7 +233,7 @@ async fn bearer_auth_and_unconfigured_501() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     let (status, _) = call(
-        &unconfigured_addr,
+        &addr,
         "GET",
         "/control/tenants/t1/keys/us-east-1",
         Some("wrong-token"),
@@ -251,20 +243,19 @@ async fn bearer_auth_and_unconfigured_501() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     let (status, _) = call(
-        &unconfigured_addr,
+        &addr,
         "GET",
         "/control/tenants/t1/keys/us-east-1",
         Some("control-secret"),
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn tenant_key_control_lifecycle_and_no_plaintext_exposure() {
-    let (addr, factory, provider) = setup_server(true).await;
-    let provider = provider.unwrap();
+    let (addr, factory, provider) = setup_server().await;
     let token = Some("control-secret");
 
     // Unauthenticated rejected on key endpoints.
@@ -635,7 +626,14 @@ async fn follower_rejects_key_mutations_with_503_and_leader_header() {
     let provider = Arc::new(SimKeyProvider::new("sim").with_region("us-east-1"));
     let mut providers: BTreeMap<String, Arc<dyn KeyProvider>> = BTreeMap::new();
     providers.insert("us-east-1".to_owned(), provider.clone());
-    let addr = spawn_control(follower, Some(KeysConfig { client, providers })).await;
+    let addr = spawn_control(
+        follower,
+        KeysConfig {
+            client,
+            providers: Arc::new(RegionKeyProviders::from(providers)),
+        },
+    )
+    .await;
 
     let token = Some("control-secret");
     for (path, body) in [

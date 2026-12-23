@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bedrock_compute::actors::crypto::{ActorCrypto, ActorTenant, ActorTenantResolver};
 use bedrock_compute::actors::host::{ActorHost, Placement};
 use bedrock_compute::actors::serve::Actors;
 use bedrock_compute::actors::storage::Storage;
@@ -21,6 +22,54 @@ use bedrock_lib::volume as pb;
 use bedrock_volume::alarms::{Scanner, Wake};
 use bedrock_volume::serve::Service;
 use bedrock_volume::store::Store;
+
+struct StaticTenant;
+
+#[async_trait]
+impl ActorTenantResolver for StaticTenant {
+    async fn resolve(
+        &self,
+        _actor: &pb::Actor,
+    ) -> Result<ActorTenant, bedrock_lib::crypto::CryptoError> {
+        Ok(ActorTenant {
+            tenant_id: "t1".into(),
+            region: "eu".into(),
+        })
+    }
+}
+
+async fn test_actor_crypto() -> Arc<ActorCrypto> {
+    use bedrock_lib::crypto::cache::{DekCache, DekCacheConfig};
+    use bedrock_lib::crypto::directory::TenantKeyResolver;
+    use bedrock_lib::crypto::records::{KeyVersionEntry, RecordState, TenantKeyRecord};
+    use bedrock_lib::crypto::sim::SimKeyProvider;
+    use bedrock_lib::crypto::{Dek, KekRef, KeyProvider, KeyVersion, RegionKeyProviders};
+
+    let provider = Arc::new(SimKeyProvider::new("sim").with_region("eu"));
+    let providers = Arc::new(RegionKeyProviders::new().with_region("eu", provider.clone()));
+    let kek_ref = KekRef::new("sim://eu/k1").unwrap();
+    let wrapped = provider.wrap(&kek_ref, &Dek::generate()).await.unwrap();
+    let record = TenantKeyRecord {
+        tenant_id: "t1".into(),
+        region: "eu".into(),
+        active_version: KeyVersion::first().get(),
+        state: RecordState::Active as i32,
+        versions: vec![KeyVersionEntry {
+            key_version: KeyVersion::first().get(),
+            kek_ref: kek_ref.as_str().to_owned(),
+            wrapped_dek: wrapped.into_bytes(),
+            created_at_ms: bedrock_lib::wall_ms(),
+        }],
+        updated_at_ms: bedrock_lib::wall_ms(),
+    };
+    let records = Arc::new(Mutex::new(BTreeMap::from([(
+        ("t1".to_owned(), "eu".to_owned()),
+        record,
+    )])));
+    let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
+    let resolver = Arc::new(TenantKeyResolver::in_memory(cache, providers, records));
+    Arc::new(ActorCrypto::new(resolver, Arc::new(StaticTenant)))
+}
 
 #[allow(clippy::disallowed_methods)]
 fn now_ms() -> u64 {
@@ -281,6 +330,7 @@ async fn scenario() -> Vec<&'static str> {
     let volume = Host::start(Arc::new(Peers::new(&admin)), holder.clone());
     let placement = Arc::new(Fixed([a, b, c]));
     let executor = Arc::new(RustExecutor::new([(Kind::Cron, handler)]));
+    let crypto = test_actor_crypto().await;
     let host = ActorHost::new(
         &admin,
         "cell",
@@ -289,6 +339,7 @@ async fn scenario() -> Vec<&'static str> {
         placement.clone(),
         executor.clone(),
         Arc::new(RustExecutor::new([])),
+        crypto.clone(),
     );
     #[cfg(not(madsim))]
     let address = {
@@ -424,6 +475,7 @@ async fn scenario() -> Vec<&'static str> {
         placement,
         delayed.clone(),
         Arc::new(RustExecutor::new([])),
+        crypto,
     );
     let cancelled = {
         let waking = waking.clone();
@@ -548,6 +600,7 @@ async fn expired_acquire_scenario(external_wake: bool) {
         Arc::new(Fixed([a, b, c])),
         Arc::new(RustExecutor::new([(Kind::Cron, handler)])),
         Arc::new(RustExecutor::new([])),
+        test_actor_crypto().await,
     );
     let target = actor('h');
     let awake = host.acquire(&target).await.unwrap();

@@ -27,6 +27,7 @@ use bedrock_lib::crypto::aead::{self, Aad, HEADER_LEN, MAGIC, NONCE_LEN};
 use bedrock_lib::crypto::cache::{DekCache, DekCacheConfig};
 use bedrock_lib::crypto::directory::{TenantKeyManager, TenantKeyResolver};
 use bedrock_lib::crypto::metrics::CryptoMetrics;
+use bedrock_lib::crypto::providers::RegionKeyProviders;
 use bedrock_lib::crypto::{
     CryptoError, Dek, DerivedKey, KekRef, KeyProvider, KeyVersion, WrappedDek,
 };
@@ -592,7 +593,9 @@ fn make_host(
         host: host_name.into(),
     };
     let volume = Host::start(Arc::new(Peers::new(admin)), holder);
-    ActorHost::new(admin, CELLS[0], "arn1", volume, placement, rust, sandbox).with_crypto(crypto)
+    ActorHost::new(
+        admin, CELLS[0], "arn1", volume, placement, rust, sandbox, crypto,
+    )
 }
 
 async fn acquire_retrying(
@@ -690,7 +693,11 @@ pub async fn rocksdb_encryption_crash_child() {
         REGION.into(),
         Arc::new(StaticKeyProvider) as Arc<dyn KeyProvider>,
     )]);
-    let resolver = Arc::new(TenantKeyResolver::new(client.clone(), cache, providers));
+    let resolver = Arc::new(TenantKeyResolver::new(
+        client.clone(),
+        cache,
+        Arc::new(RegionKeyProviders::from(providers)),
+    ));
 
     let do_actor = do_actor();
     let kv_actor = kv_actor();
@@ -915,7 +922,12 @@ pub async fn rocksdb_encryption_crash_and_tamper() {
         Arc::new(StaticKeyProvider) as Arc<dyn KeyProvider>,
     )]);
     let resolver = Arc::new(
-        TenantKeyResolver::new(client.clone(), cache, providers).with_metrics(metrics.clone()),
+        TenantKeyResolver::new(
+            client.clone(),
+            cache,
+            Arc::new(RegionKeyProviders::from(providers)),
+        )
+        .with_metrics(metrics.clone()),
     );
 
     let storages = Arc::new(Mutex::new(BTreeMap::new()));

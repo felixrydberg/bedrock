@@ -57,7 +57,7 @@ struct Inner {
     /// Held by a SQLite transaction until its commit answered: a later transaction never builds on pages that may
     /// not commit.
     sql: tokio::sync::Mutex<()>,
-    keys: Option<Arc<ActorKeyRing>>,
+    keys: Arc<ActorKeyRing>,
 }
 
 /// Fences the storage when dropped armed: a commit future cancelled before its quorum answered.
@@ -71,37 +71,24 @@ impl Drop for Barrier<'_> {
 }
 
 impl Storage {
-    pub(crate) fn new(writer: Writer) -> Self {
+    pub(crate) fn new(writer: Writer, keys: Arc<ActorKeyRing>) -> Self {
         Storage(Arc::new(Inner {
             writer,
             db: Mutex::new(None),
             fenced: AtomicBool::new(false),
             fenced_changed: Arc::new(Notify::new()),
             sql: tokio::sync::Mutex::new(()),
-            keys: None,
+            keys,
         }))
     }
 
-    pub(crate) fn new_encrypted(writer: Writer, keys: Arc<ActorKeyRing>) -> Self {
-        Storage(Arc::new(Inner {
-            writer,
-            db: Mutex::new(None),
-            fenced: AtomicBool::new(false),
-            fenced_changed: Arc::new(Notify::new()),
-            sql: tokio::sync::Mutex::new(()),
-            keys: Some(keys),
-        }))
-    }
-
-    pub(crate) fn actor_keys(&self) -> Option<&Arc<ActorKeyRing>> {
-        self.0.keys.as_ref()
+    pub(crate) fn actor_keys(&self) -> &Arc<ActorKeyRing> {
+        &self.0.keys
     }
 
     /// Drops cached plaintext SQLite pages and zeroizes unshared actor subkeys.
     pub(crate) fn evict_crypto_state(&self) {
-        if let Some(keys) = &self.0.keys {
-            keys.clear_subkeys();
-        }
+        self.0.keys.clear_subkeys();
         *self.lock() = None;
     }
 
@@ -275,19 +262,14 @@ impl Storage {
             let size = match size.first().and_then(|v| v.value.as_deref()) {
                 None => 0,
                 Some(bytes) => {
-                    let decrypted = if let Some(keys) = &self.0.keys {
-                        match keys.decrypt_meta(SIZE_KEY, bytes).await {
-                            Ok(plain) => Some(plain),
-                            Err(err) => {
-                                self.handle_crypto_error(&err);
-                                return Err(crypto_error_to_volume(err));
-                            }
+                    let raw = match self.0.keys.decrypt_meta(SIZE_KEY, bytes).await {
+                        Ok(plain) => plain,
+                        Err(err) => {
+                            self.handle_crypto_error(&err);
+                            return Err(crypto_error_to_volume(err));
                         }
-                    } else {
-                        None
                     };
-                    let raw = decrypted.as_deref().map_or(bytes, Vec::as_slice);
-                    u64::from_be_bytes(raw.try_into().map_err(|_| {
+                    u64::from_be_bytes(raw.as_slice().try_into().map_err(|_| {
                         Error::Rpc(Status::data_loss("the SQLite size key is not 8 bytes"))
                     })?)
                 }
@@ -324,17 +306,13 @@ impl Storage {
                             (<[u8; 4]>::try_from(value.key.as_slice()), value.value)
                         {
                             let page_no = u32::from_be_bytes(n);
-                            let plain = if let Some(keys) = &self.0.keys {
-                                match keys.decrypt_page(page_no, &bytes).await {
-                                    Ok(plain) => plain,
-                                    Err(err) => {
-                                        lock(&pages).evict(CACHE_PAGES);
-                                        self.handle_crypto_error(&err);
-                                        return Err(crypto_error_to_volume(err));
-                                    }
+                            let plain = match self.0.keys.decrypt_page(page_no, &bytes).await {
+                                Ok(plain) => plain,
+                                Err(err) => {
+                                    lock(&pages).evict(CACHE_PAGES);
+                                    self.handle_crypto_error(&err);
+                                    return Err(crypto_error_to_volume(err));
                                 }
-                            } else {
-                                Zeroizing::new(bytes)
                             };
                             decrypted.push((page_no, plain));
                         }
@@ -357,17 +335,31 @@ impl Storage {
                 }
                 Ok((result, changes)) => {
                     if result.is_ok() && (!changes.is_empty() || alarm.is_some()) {
-                        let changes = if let Some(keys) = &self.0.keys {
-                            match encrypt_sql_changes(keys, changes).await {
-                                Ok(encrypted) => encrypted,
-                                Err(err) => {
-                                    *self.lock() = None;
-                                    self.handle_crypto_error(&err);
-                                    return Err(crypto_error_to_volume(err));
+                        let min_bytes: usize = changes.iter().fold(0usize, |acc, change| {
+                            let value_len = change.value.as_ref().map_or(0, |plain| {
+                                plain
+                                    .len()
+                                    .saturating_add(bedrock_lib::crypto::aead::MIN_CIPHERTEXT_LEN)
+                            });
+                            acc.saturating_add(change.key.len())
+                                .saturating_add(value_len)
+                        });
+                        if min_bytes > super::volume::MAX_ENTRY_BYTES {
+                            for mut change in changes {
+                                if let Some(mut plain) = change.value.take() {
+                                    plain.zeroize();
                                 }
                             }
-                        } else {
-                            changes
+                            *self.lock() = None;
+                            return Err(Error::TooLarge(min_bytes));
+                        }
+                        let changes = match encrypt_sql_changes(&self.0.keys, changes).await {
+                            Ok(encrypted) => encrypted,
+                            Err(err) => {
+                                *self.lock() = None;
+                                self.handle_crypto_error(&err);
+                                return Err(crypto_error_to_volume(err));
+                            }
                         };
                         if let Err(error) = self.write(changes, alarm).await {
                             // The pages are cached but not committed (too large, or the writer stopped): drop the

@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bedrock_compute::actors::crypto::{ActorCrypto, ActorTenant, ActorTenantResolver};
 use bedrock_compute::actors::host::{ActorHost, Placement};
 use bedrock_compute::actors::storage::Storage;
 use bedrock_compute::actors::volume::{self, Host, Slot};
@@ -219,8 +220,28 @@ fn rust() -> RustExecutor {
     RustExecutor::new([(Kind::Kv, counter), (Kind::D1, rows)])
 }
 
+struct StaticTenant;
+
+#[async_trait]
+impl ActorTenantResolver for StaticTenant {
+    async fn resolve(
+        &self,
+        _actor: &pb::Actor,
+    ) -> Result<ActorTenant, bedrock_lib::crypto::CryptoError> {
+        Ok(ActorTenant {
+            tenant_id: "t1".into(),
+            region: "eu".into(),
+        })
+    }
+}
+
+async fn test_actor_crypto() -> Arc<ActorCrypto> {
+    let resolver = bedrock_sim::harness::in_memory_key_resolver("t1", "eu").await;
+    Arc::new(ActorCrypto::new(resolver, Arc::new(StaticTenant)))
+}
+
 /// An actor host named `name` in the first slot's cell, on the current node.
-fn host(name: &str, sandbox: Arc<AtomicUsize>) -> ActorHost {
+fn host(name: &str, sandbox: Arc<AtomicUsize>, crypto: Arc<ActorCrypto>) -> ActorHost {
     let admin = Admin::new();
     let holder = pb::Holder {
         cell: CELLS[0].into(),
@@ -235,6 +256,7 @@ fn host(name: &str, sandbox: Arc<AtomicUsize>) -> ActorHost {
         Arc::new(Fixed),
         Arc::new(rust()),
         Arc::new(Stub(sandbox)),
+        crypto,
     )
 }
 
@@ -270,10 +292,16 @@ async fn wake_and_sleep(fingerprint: &Fingerprint, next: &mut usize, sandbox: &A
     *next += 2;
     let (first, second) = (compute(*next), compute(*next + 1));
     *next += 2;
-    let (c, r, s) = (counter.clone(), rows.clone(), sandbox.clone());
+    let crypto = test_actor_crypto().await;
+    let (c, r, s, k) = (
+        counter.clone(),
+        rows.clone(),
+        sandbox.clone(),
+        crypto.clone(),
+    );
     let mut trace = first
         .spawn(async move {
-            let host = host("wake", s);
+            let host = host("wake", s, k);
             let (a, b) = tokio::join!(host.acquire(&c), host.acquire(&c));
             assert!(
                 Arc::ptr_eq(&a.unwrap(), &b.unwrap()),
@@ -296,7 +324,7 @@ async fn wake_and_sleep(fingerprint: &Fingerprint, next: &mut usize, sandbox: &A
     let s = sandbox.clone();
     let woken = second
         .spawn(async move {
-            let host = host("wake-2", s);
+            let host = host("wake-2", s, crypto);
             let mut trace = Vec::new();
             for (actor, request) in [(&counter, &b"incr"[..]), (&rows, &[8; 3000][..])] {
                 // Woken with empty caches: the counter and every row come back from the slots.
@@ -323,10 +351,11 @@ async fn race(fingerprint: &Fingerprint, next: &mut usize, sandbox: &Arc<AtomicU
     *next += 1;
     let nodes = [compute(*next), compute(*next + 1)];
     *next += 2;
+    let crypto = test_actor_crypto().await;
     let racers = nodes.iter().enumerate().map(|(i, node)| {
-        let (target, sandbox) = (target.clone(), sandbox.clone());
+        let (target, sandbox, crypto) = (target.clone(), sandbox.clone(), crypto.clone());
         node.spawn(async move {
-            let host = host(&format!("racer-{i}"), sandbox);
+            let host = host(&format!("racer-{i}"), sandbox, crypto);
             let outcome = loop {
                 match host.acquire(&target).await {
                     Ok(awake) => break Ok(awake),
@@ -372,11 +401,12 @@ async fn cut_off(
     let (first, second) = (compute(*next), compute(*next + 1));
     *next += 2;
     let ids: Vec<_> = slots.iter().map(NodeHandle::id).collect();
-    let (id, s) = (first.id(), sandbox.clone());
+    let crypto = test_actor_crypto().await;
+    let (id, s, k) = (first.id(), sandbox.clone(), crypto.clone());
     let to = target.clone();
     let stopped = first
         .spawn(async move {
-            let host = host("cut", s);
+            let host = host("cut", s, k);
             assert_eq!(number(&call(&host, &to, b"incr").await), 1);
             let awake = host.acquire(&to).await.unwrap();
             for &slot in &ids {
@@ -407,7 +437,7 @@ async fn cut_off(
         .unwrap();
     let (s, to) = (sandbox.clone(), target.clone());
     let value = second
-        .spawn(async move { number(&call(&host("after", s), &to, b"incr").await) })
+        .spawn(async move { number(&call(&host("after", s, crypto), &to, b"incr").await) })
         .await
         .unwrap();
     assert_eq!(value, 2, "the next holder lost the cut-off holder's commit");
@@ -423,10 +453,11 @@ async fn cancelled(fingerprint: &Fingerprint, next: &mut usize, sandbox: &Arc<At
     *next += 1;
     let node = compute(*next);
     *next += 1;
+    let crypto = test_actor_crypto().await;
     let s = sandbox.clone();
     let trace = node
         .spawn(async move {
-            let host = host("cancel", s);
+            let host = host("cancel", s, crypto);
             let first = number(&call(&host, &target, b"incr").await);
             let awake = host.acquire(&target).await.unwrap();
             let cut =
@@ -456,6 +487,7 @@ async fn cancelled_delete(fingerprint: &Fingerprint, next: &mut usize, sandbox: 
     *next += 1;
     let node = compute(*next);
     *next += 1;
+    let crypto = test_actor_crypto().await;
     let sandbox = sandbox.clone();
     let trace = node
         .spawn(async move {
@@ -488,6 +520,7 @@ async fn cancelled_delete(fingerprint: &Fingerprint, next: &mut usize, sandbox: 
                 Arc::new(Fixed),
                 Arc::new(RustExecutor::new([(Kind::Kv, counter)])),
                 Arc::new(Stub(sandbox)),
+                crypto,
             );
             let awake = host.acquire(&target).await.unwrap();
             let event = {
@@ -551,9 +584,10 @@ async fn seam(fingerprint: &Fingerprint, next: &mut usize, sandbox: &Arc<AtomicU
     let s = sandbox.clone();
     let before = sandbox.load(Ordering::SeqCst);
     assert_eq!(before, 0, "built-in kinds started the sandbox");
+    let crypto = test_actor_crypto().await;
     let reply = node
         .spawn(async move {
-            let host = host("seam", s);
+            let host = host("seam", s, crypto);
             let reply = call(&host, &object, b"hi").await;
             match host.acquire(&queue).await {
                 Err(Error::Unsupported(_)) => {}

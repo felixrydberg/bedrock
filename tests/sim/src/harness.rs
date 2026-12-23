@@ -71,6 +71,8 @@ pub fn api(ip: &str, token: &str, s3_endpoint: &str) -> ApiConfig {
         bulk_max_bytes: DEFAULT_BULK_MAX_BYTES,
         rate_limits: Vec::new(),
         raft: Default::default(),
+        relays: Vec::new(),
+        crypto: Default::default(),
         keys: None,
         s3: s3(s3_endpoint),
     }
@@ -257,4 +259,153 @@ pub async fn http_json(
         ),
         Err(error) => (0, Value::String(error)),
     }
+}
+
+/// Builds a shared `SimKeyProvider` and matching `RegionKeyProviders` router for `region`.
+pub fn sim_providers(
+    region: &str,
+) -> (
+    std::sync::Arc<bedrock_lib::crypto::sim::SimKeyProvider>,
+    std::sync::Arc<bedrock_lib::crypto::RegionKeyProviders>,
+) {
+    let provider = std::sync::Arc::new(
+        bedrock_lib::crypto::sim::SimKeyProvider::new("sim").with_region(region),
+    );
+    let providers = std::sync::Arc::new(
+        bedrock_lib::crypto::RegionKeyProviders::new().with_region(region, provider.clone()),
+    );
+    (provider, providers)
+}
+
+/// Builds a `WorkerSecretResolver` for `region` backed by a fresh `SimKeyProvider`.
+pub fn test_secret_resolver(
+    region: &str,
+) -> std::sync::Arc<bedrock_lib::crypto::secrets::WorkerSecretResolver> {
+    let admin = bedrock_lib::admin::Admin::new();
+    let client = std::sync::Arc::new(bedrock_lib::client::Client::new(
+        &admin,
+        std::sync::Arc::new(bedrock_lib::transport::Peers::new(&admin)),
+        Vec::new(),
+        String::new(),
+    ));
+    let (_, providers) = sim_providers(region);
+    let cache = std::sync::Arc::new(bedrock_lib::crypto::cache::DekCache::new(
+        bedrock_lib::crypto::cache::DekCacheConfig::default(),
+    ));
+    std::sync::Arc::new(bedrock_lib::crypto::secrets::WorkerSecretResolver::new(
+        client, cache, providers, region,
+    ))
+}
+
+/// Builds an in-memory [`bedrock_lib::crypto::directory::TenantKeyResolver`] pre-provisioned with
+/// an active v1 wrapped DEK for `(tenant, region)`. Must be called inside the async runtime.
+pub async fn in_memory_key_resolver(
+    tenant: &str,
+    region: &str,
+) -> std::sync::Arc<bedrock_lib::crypto::directory::TenantKeyResolver> {
+    use bedrock_lib::crypto::KeyProvider;
+    use bedrock_lib::crypto::cache::{DekCache, DekCacheConfig};
+    use bedrock_lib::crypto::directory::TenantKeyResolver;
+    use bedrock_lib::crypto::records::{KeyVersionEntry, RecordState, TenantKeyRecord};
+    use bedrock_lib::crypto::{Dek, KekRef, KeyVersion};
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    let (provider, providers) = sim_providers(region);
+    let kek_ref = KekRef::new(format!("sim://{region}/k1")).unwrap();
+    let dek = Dek::generate();
+    let wrapped = provider.wrap(&kek_ref, &dek).await.unwrap();
+    let record = TenantKeyRecord {
+        tenant_id: tenant.to_owned(),
+        region: region.to_owned(),
+        active_version: KeyVersion::first().get(),
+        state: RecordState::Active as i32,
+        versions: vec![KeyVersionEntry {
+            key_version: KeyVersion::first().get(),
+            kek_ref: kek_ref.as_str().to_owned(),
+            wrapped_dek: wrapped.into_bytes(),
+            created_at_ms: bedrock_lib::wall_ms(),
+        }],
+        updated_at_ms: bedrock_lib::wall_ms(),
+    };
+    let records = Arc::new(Mutex::new(BTreeMap::from([(
+        (tenant.to_owned(), region.to_owned()),
+        record,
+    )])));
+    let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
+    Arc::new(TenantKeyResolver::in_memory(cache, providers, records))
+}
+
+/// Wraps an active v1 [`bedrock_lib::crypto::records::TenantKeyRecord`] for `(tenant, region)`
+/// and returns its `quicksilver/infrastructure` `(key, encoded_record)` pair.
+pub async fn wrapped_tenant_key_entry(
+    tenant: &str,
+    region: &str,
+    provider: &bedrock_lib::crypto::sim::SimKeyProvider,
+) -> (Vec<u8>, Vec<u8>) {
+    use bedrock_lib::crypto::KeyProvider;
+    use bedrock_lib::crypto::records::{
+        KeyVersionEntry, RecordState, TenantKeyRecord, tenant_key_path,
+    };
+    use bedrock_lib::crypto::{Dek, KekRef, KeyVersion};
+
+    let kek_ref = KekRef::new(format!("sim://{region}/k1")).unwrap();
+    let dek = Dek::generate();
+    let wrapped = provider.wrap(&kek_ref, &dek).await.unwrap();
+    let record = TenantKeyRecord {
+        tenant_id: tenant.to_owned(),
+        region: region.to_owned(),
+        active_version: KeyVersion::first().get(),
+        state: RecordState::Active as i32,
+        versions: vec![KeyVersionEntry {
+            key_version: KeyVersion::first().get(),
+            kek_ref: kek_ref.as_str().to_owned(),
+            wrapped_dek: wrapped.into_bytes(),
+            created_at_ms: bedrock_lib::wall_ms(),
+        }],
+        updated_at_ms: bedrock_lib::wall_ms(),
+    };
+    let path = tenant_key_path(tenant, region).unwrap();
+    (path.into_bytes(), record.encode_record())
+}
+
+/// Provisions a wrapped active v1 [`bedrock_lib::crypto::records::TenantKeyRecord`] for
+/// `(tenant, region)` into `quicksilver/infrastructure` via the write API HTTP endpoint.
+pub async fn provision_tenant_key_http(
+    api_addr: &str,
+    token: &str,
+    tenant: &str,
+    region: &str,
+    provider: &bedrock_lib::crypto::sim::SimKeyProvider,
+) -> u64 {
+    let (key, body) = wrapped_tenant_key_entry(tenant, region, provider).await;
+    let path = String::from_utf8(key).unwrap();
+    until_some(
+        &format!("provision tenant key {path}"),
+        Duration::from_secs(30),
+        Duration::from_millis(200),
+        || {
+            let body = body.clone();
+            let path = path.clone();
+            async move {
+                match http_send(
+                    api_addr,
+                    "PUT",
+                    &format!("/v1/quicksilver/infrastructure/{path}"),
+                    Some(token),
+                    Some(&path),
+                    body,
+                    Duration::from_secs(30),
+                )
+                .await
+                {
+                    Ok((status, reply)) if (200..300).contains(&status) => {
+                        std::str::from_utf8(&reply).ok()?.trim().parse().ok()
+                    }
+                    _ => None,
+                }
+            }
+        },
+    )
+    .await
 }

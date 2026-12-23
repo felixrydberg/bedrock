@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use bedrock_compute::actors::crypto::{ActorCrypto, ActorTenant, ActorTenantResolver};
 use bedrock_compute::actors::host::{ActorHost, Placement};
 use bedrock_compute::actors::serve::Actors;
 use bedrock_compute::actors::volume::{Host, Slot};
@@ -27,6 +28,54 @@ use hyper_util::rt::TokioIo;
 use prost::Message;
 use tokio::sync::Notify;
 use tonic::{Request, Response, Status, Streaming};
+
+struct StaticTenant;
+
+#[async_trait]
+impl ActorTenantResolver for StaticTenant {
+    async fn resolve(
+        &self,
+        _actor: &pb::Actor,
+    ) -> Result<ActorTenant, bedrock_lib::crypto::CryptoError> {
+        Ok(ActorTenant {
+            tenant_id: "t1".into(),
+            region: "eu".into(),
+        })
+    }
+}
+
+async fn test_actor_crypto() -> Arc<ActorCrypto> {
+    use bedrock_lib::crypto::cache::{DekCache, DekCacheConfig};
+    use bedrock_lib::crypto::directory::TenantKeyResolver;
+    use bedrock_lib::crypto::records::{KeyVersionEntry, RecordState, TenantKeyRecord};
+    use bedrock_lib::crypto::sim::SimKeyProvider;
+    use bedrock_lib::crypto::{Dek, KekRef, KeyProvider, KeyVersion, RegionKeyProviders};
+
+    let provider = Arc::new(SimKeyProvider::new("sim").with_region("eu"));
+    let providers = Arc::new(RegionKeyProviders::new().with_region("eu", provider.clone()));
+    let kek_ref = KekRef::new("sim://eu/k1").unwrap();
+    let wrapped = provider.wrap(&kek_ref, &Dek::generate()).await.unwrap();
+    let record = TenantKeyRecord {
+        tenant_id: "t1".into(),
+        region: "eu".into(),
+        active_version: KeyVersion::first().get(),
+        state: RecordState::Active as i32,
+        versions: vec![KeyVersionEntry {
+            key_version: KeyVersion::first().get(),
+            kek_ref: kek_ref.as_str().to_owned(),
+            wrapped_dek: wrapped.into_bytes(),
+            created_at_ms: bedrock_lib::wall_ms(),
+        }],
+        updated_at_ms: bedrock_lib::wall_ms(),
+    };
+    let records = Arc::new(Mutex::new(BTreeMap::from([(
+        ("t1".to_owned(), "eu".to_owned()),
+        record,
+    )])));
+    let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
+    let resolver = Arc::new(TenantKeyResolver::in_memory(cache, providers, records));
+    Arc::new(ActorCrypto::new(resolver, Arc::new(StaticTenant)))
+}
 
 #[derive(Default)]
 struct DurabilityState {
@@ -97,16 +146,13 @@ impl StorageEngine for ObservedEngine {
                         .flat_map(|entry| entry.changes)
                         .filter_map(|change| {
                             let value = change.value?;
-                            let connection = pb::SocketConnection::decode(value.as_slice()).ok()?;
-                            (change.key
-                                == [b"bedrock/socket/".as_slice(), connection.id.as_bytes()]
-                                    .concat())
-                            .then_some(connection)
+                            if !value.starts_with(bedrock_lib::crypto::aead::MAGIC) {
+                                return None;
+                            }
+                            let id = change.key.strip_prefix(b"bedrock/socket/")?;
+                            let id = std::str::from_utf8(id).ok()?;
+                            (!id.is_empty()).then(|| id.to_owned())
                         })
-                        .filter(|connection| {
-                            bedrock_lib::websockets::connection(connection).is_ok()
-                        })
-                        .map(|connection| connection.id)
                         .collect::<Vec<_>>();
                     state.logs.remove(&(self.slot, key.clone()));
                     if !ids.is_empty() {
@@ -460,7 +506,25 @@ impl Fixture {
                                 changes: vec![pb::Change {
                                     key: [b"bedrock/socket/".as_slice(), reference.id.as_bytes()]
                                         .concat(),
-                                    value: Some(reference.encode_to_vec()),
+                                    value: Some(
+                                        bedrock_lib::crypto::aead::encrypt(
+                                            &bedrock_lib::crypto::DerivedKey::from_bytes(
+                                                [0x5a; 32],
+                                            ),
+                                            bedrock_lib::crypto::KeyVersion::first(),
+                                            &bedrock_lib::crypto::aead::Aad::actor_meta(
+                                                &format!("eu_{}a", "c".repeat(25)),
+                                                &[
+                                                    b"bedrock/socket/".as_slice(),
+                                                    reference.id.as_bytes(),
+                                                ]
+                                                .concat(),
+                                                bedrock_lib::crypto::KeyVersion::first(),
+                                            ),
+                                            &reference.encode_to_vec(),
+                                        )
+                                        .unwrap(),
+                                    ),
                                 }],
                                 ..Default::default()
                             },
@@ -603,6 +667,7 @@ impl Fixture {
         let lose_message_reply = Arc::new(AtomicBool::new(false));
         let mut hosts = Vec::new();
         let mut computes = Vec::new();
+        let crypto = test_actor_crypto().await;
         let mut compute_admins = Vec::new();
         for i in 0..2 {
             let admin = Admin::new();
@@ -626,6 +691,7 @@ impl Fixture {
                 Arc::new(Fixed(slots.clone().try_into().unwrap())),
                 Arc::new(RustExecutor::new([])),
                 executor.clone(),
+                crypto.clone(),
             )
             .with_sockets(&admin, client, compute_limits[i as usize].clone())
             .unwrap();

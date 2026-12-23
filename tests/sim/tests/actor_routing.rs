@@ -291,6 +291,7 @@ fn compute_node(
     relays: [&'static str; 3],
     alarm_starts: Arc<Mutex<Vec<String>>>,
     crash_alarm: Arc<AtomicBool>,
+    crypto: Arc<bedrock_compute::actors::crypto::ActorCrypto>,
 ) -> NodeHandle {
     let name = compute_name(ip);
     Handle::current()
@@ -299,6 +300,7 @@ fn compute_node(
         .ip(ip.parse().unwrap())
         .init(move || {
             let name = name.clone();
+            let crypto = crypto.clone();
             let (alarm_starts, crash_alarm) = (alarm_starts.clone(), crash_alarm.clone());
             async move {
                 let admin = Admin::new();
@@ -327,6 +329,7 @@ fn compute_node(
                     Arc::new(Fixed),
                     Arc::new(RustExecutor::new([(Kind::Kv, counter)])),
                     Arc::new(RustExecutor::new(Vec::<(Kind, Handler)>::new())),
+                    crypto,
                 );
                 let member = rpb::Member {
                     node_id: name,
@@ -456,6 +459,24 @@ async fn scenario() -> Vec<String> {
     let mut hosts = BTreeMap::new();
     let alarm_starts = Arc::new(Mutex::new(Vec::new()));
     let crash_alarm = Arc::new(AtomicBool::new(false));
+    struct StaticTenant;
+    #[async_trait]
+    impl bedrock_compute::actors::crypto::ActorTenantResolver for StaticTenant {
+        async fn resolve(
+            &self,
+            _actor: &pb::Actor,
+        ) -> Result<bedrock_compute::actors::crypto::ActorTenant, bedrock_lib::crypto::CryptoError>
+        {
+            Ok(bedrock_compute::actors::crypto::ActorTenant {
+                tenant_id: "tenant".into(),
+                region: "eu".into(),
+            })
+        }
+    }
+    let crypto = Arc::new(bedrock_compute::actors::crypto::ActorCrypto::new(
+        harness::in_memory_key_resolver("tenant", "eu").await,
+        Arc::new(StaticTenant),
+    ));
     for (cell, relays, quicksilvers, gateway_ip, computes) in CELLS {
         for ip in relays {
             let config = relay(ip, Tier::Cell, &DC_RELAYS, &relays, cell);
@@ -476,7 +497,14 @@ async fn scenario() -> Vec<String> {
         for ip in computes {
             hosts.insert(
                 compute_name(ip),
-                compute_node(ip, cell, relays, alarm_starts.clone(), crash_alarm.clone()),
+                compute_node(
+                    ip,
+                    cell,
+                    relays,
+                    alarm_starts.clone(),
+                    crash_alarm.clone(),
+                    crypto.clone(),
+                ),
             );
         }
     }

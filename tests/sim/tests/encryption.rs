@@ -566,8 +566,8 @@ fn make_host(
         Arc::new(FixedPlacement),
         rust,
         sandbox,
+        crypto,
     )
-    .with_crypto(crypto)
 }
 
 fn aead_failure_count(admin: &Admin) -> u64 {
@@ -652,8 +652,12 @@ fn blind_storage_opacity_for_sqlite_and_kv_with_plaintext_list_pagination() {
                 let providers: BTreeMap<String, Arc<dyn KeyProvider>> =
                     BTreeMap::from([("eu".into(), sim as Arc<dyn KeyProvider>)]);
                 let resolver = Arc::new(
-                    TenantKeyResolver::new(client.clone(), cache, providers)
-                        .with_metrics(metrics.clone()),
+                    TenantKeyResolver::new(
+                        client.clone(),
+                        cache,
+                        Arc::new(RegionKeyProviders::from(providers)),
+                    )
+                    .with_metrics(metrics.clone()),
                 );
 
                 // Write SQLite DO state.
@@ -874,7 +878,11 @@ fn parallel_wake_triggers_single_kms_unwrap_per_tenant_region() {
                 sim.set_latency(Duration::from_millis(25));
                 let providers: BTreeMap<String, Arc<dyn KeyProvider>> =
                     BTreeMap::from([("eu".into(), sim.clone() as Arc<dyn KeyProvider>)]);
-                let resolver = Arc::new(TenantKeyResolver::new(client, cache, providers));
+                let resolver = Arc::new(TenantKeyResolver::new(
+                    client,
+                    cache,
+                    Arc::new(RegionKeyProviders::from(providers)),
+                ));
                 let crypto = Arc::new(ActorCrypto::new(
                     resolver,
                     Arc::new(StaticTenant {
@@ -956,7 +964,7 @@ fn kms_outage_fails_closed_for_actors_and_workers_then_recovers() {
                 let resolver = Arc::new(TenantKeyResolver::new(
                     client.clone(),
                     cache.clone(),
-                    providers,
+                    Arc::new(RegionKeyProviders::from(providers)),
                 ));
                 let crypto = Arc::new(ActorCrypto::new(
                     resolver,
@@ -1005,8 +1013,7 @@ fn kms_outage_fails_closed_for_actors_and_workers_then_recovers() {
                     region_providers,
                     "eu",
                 ));
-                let executor = SandboxExecutor::new(sandbox.clone(), services)
-                    .with_secret_resolver(worker_resolver);
+                let executor = SandboxExecutor::new(sandbox.clone(), services, worker_resolver);
 
                 // KMS outage: actor cold wake and Worker cold start both fail closed.
                 sim.set_unavailable(true);
@@ -1077,7 +1084,11 @@ fn kek_and_dek_rotation_preserve_reads_and_upgrade_writes() {
 
                 let providers: BTreeMap<String, Arc<dyn KeyProvider>> =
                     BTreeMap::from([("eu".into(), sim.clone() as Arc<dyn KeyProvider>)]);
-                let resolver = Arc::new(TenantKeyResolver::new(client.clone(), cache, providers));
+                let resolver = Arc::new(TenantKeyResolver::new(
+                    client.clone(),
+                    cache,
+                    Arc::new(RegionKeyProviders::from(providers)),
+                ));
                 let directory = Arc::new(kv::DirectoryView::new(client.clone()));
                 let crypto = Arc::new(ActorCrypto::new(
                     resolver,
@@ -1267,7 +1278,11 @@ fn immediate_revocation_evicts_cache_and_stops_actors_under_one_second() {
 
                 let providers: BTreeMap<String, Arc<dyn KeyProvider>> =
                     BTreeMap::from([("eu".into(), sim as Arc<dyn KeyProvider>)]);
-                let resolver = Arc::new(TenantKeyResolver::new(client, cache.clone(), providers));
+                let resolver = Arc::new(TenantKeyResolver::new(
+                    client,
+                    cache.clone(),
+                    Arc::new(RegionKeyProviders::from(providers)),
+                ));
                 let crypto = Arc::new(ActorCrypto::new(
                     resolver,
                     Arc::new(StaticTenant {
@@ -1379,8 +1394,7 @@ fn crypto_enforced_regional_worker_pinning() {
                     providers_eu,
                     "eu",
                 ));
-                let executor = SandboxExecutor::new(sandbox.clone(), services_eu)
-                    .with_secret_resolver(resolver);
+                let executor = SandboxExecutor::new(sandbox.clone(), services_eu, resolver);
                 executor.start(worker_spec("w-pin")).await.unwrap();
                 let env = sandbox.last_env().unwrap();
                 assert_eq!(
@@ -1419,8 +1433,7 @@ fn crypto_enforced_regional_worker_pinning() {
                     providers_us,
                     "us",
                 ));
-                let executor =
-                    SandboxExecutor::new(test_sandbox(), services).with_secret_resolver(resolver);
+                let executor = SandboxExecutor::new(test_sandbox(), services, resolver);
                 assert!(matches!(
                     executor.start(worker_spec("w-pin")).await,
                     Err(Error::Refused(msg)) if msg.contains("denied access to region us")
@@ -1469,8 +1482,12 @@ fn tampered_ciphertext_detected_across_sqlite_kv_and_worker_secrets() {
                 let providers_map: BTreeMap<String, Arc<dyn KeyProvider>> =
                     BTreeMap::from([("eu".into(), sim.clone() as Arc<dyn KeyProvider>)]);
                 let resolver = Arc::new(
-                    TenantKeyResolver::new(client.clone(), cache.clone(), providers_map)
-                        .with_metrics(metrics.clone()),
+                    TenantKeyResolver::new(
+                        client.clone(),
+                        cache.clone(),
+                        Arc::new(RegionKeyProviders::from(providers_map)),
+                    )
+                    .with_metrics(metrics.clone()),
                 );
 
                 // 1. SQLite page tampering.
@@ -1676,7 +1693,12 @@ fn low_cardinality_prometheus_metrics_audit() {
                 let providers: BTreeMap<String, Arc<dyn KeyProvider>> =
                     BTreeMap::from([("eu".into(), sim.clone() as Arc<dyn KeyProvider>)]);
                 let resolver = Arc::new(
-                    TenantKeyResolver::new(client, cache, providers).with_metrics(metrics.clone()),
+                    TenantKeyResolver::new(
+                        client,
+                        cache,
+                        Arc::new(RegionKeyProviders::from(providers)),
+                    )
+                    .with_metrics(metrics.clone()),
                 );
                 let crypto = Arc::new(
                     ActorCrypto::new(
@@ -1857,7 +1879,11 @@ async fn run_replay_workload() -> ReplayTrace {
 
             let providers: BTreeMap<String, Arc<dyn KeyProvider>> =
                 BTreeMap::from([("eu".into(), sim.clone() as Arc<dyn KeyProvider>)]);
-            let resolver = Arc::new(TenantKeyResolver::new(client.clone(), cache, providers));
+            let resolver = Arc::new(TenantKeyResolver::new(
+                client.clone(),
+                cache,
+                Arc::new(RegionKeyProviders::from(providers)),
+            ));
 
             let storages = Arc::new(Mutex::new(BTreeMap::new()));
             let capture = Arc::new(StorageCaptureExecutor {

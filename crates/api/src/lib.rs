@@ -133,11 +133,25 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
         limits,
     )?;
     if let Some(token) = &config.control_token {
-        app = app.merge(control_with_keys(
-            writer.clone(),
-            token,
-            config.keys.clone(),
-        )?);
+        let keys = match config.keys.clone() {
+            Some(keys) => keys,
+            None => {
+                if config.relays.is_empty() || config.crypto.is_empty() {
+                    return Err(ConfigError(
+                        "control_token requires keys or crypto + relays configuration".into(),
+                    ));
+                }
+                let providers = config.crypto.build()?;
+                let client = Arc::new(bedrock_lib::client::Client::new(
+                    &admin,
+                    peers.clone(),
+                    config.relays.clone(),
+                    config.node.location.failure_domain.clone(),
+                ));
+                bedrock_lib::node::KeysConfig { client, providers }
+            }
+        };
+        app = app.merge(control(writer.clone(), token, keys)?);
     }
     let writes = TcpListener::bind(config.write_listen)
         .await
@@ -388,16 +402,11 @@ async fn join(
     Ok(id.is_some())
 }
 
-/// The membership routes over `writer`, restricted to holders of `token`.
-pub fn control(writer: Arc<Writer>, token: &str) -> Result<Router, ConfigError> {
-    control_with_keys(writer, token, None)
-}
-
-/// The membership and optional tenant-key control routes over `writer`, restricted to holders of `token`.
-pub fn control_with_keys(
+/// The membership and mandatory tenant-key control routes over `writer`, restricted to holders of `token`.
+pub fn control(
     writer: Arc<Writer>,
     token: &str,
-    keys: Option<bedrock_lib::node::KeysConfig>,
+    keys: bedrock_lib::node::KeysConfig,
 ) -> Result<Router, ConfigError> {
     let routes = Router::new()
         .route("/control/raft", get(members))

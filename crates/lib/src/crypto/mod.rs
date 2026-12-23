@@ -14,6 +14,7 @@ pub mod secrets;
 pub mod sim;
 
 pub use cache::DekScope;
+pub use providers::{AwsKmsTomlConfig, CryptoConfig, OpenBaoTomlConfig, RegionKeyProviders};
 
 use std::fmt;
 use std::num::NonZeroU32;

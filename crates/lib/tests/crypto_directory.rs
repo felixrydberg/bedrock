@@ -13,6 +13,7 @@ use bedrock_lib::crypto::aead::{Aad, decrypt, derive_subkey, encrypt};
 use bedrock_lib::crypto::cache::{DekCache, DekCacheConfig};
 use bedrock_lib::crypto::directory::{TenantKeyManager, TenantKeyResolver};
 use bedrock_lib::crypto::metrics::CryptoMetrics;
+use bedrock_lib::crypto::providers::RegionKeyProviders;
 use bedrock_lib::crypto::records::{
     INFRASTRUCTURE_NAMESPACE, KeyVersionEntry, RecordState, TenantKeyRecord, tenant_key_path,
     validate_segment,
@@ -455,7 +456,11 @@ async fn provision_idempotency_no_plaintext_dek_and_conflict_retry() {
         provider.clone() as Arc<dyn KeyProvider>,
     );
     let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
-    let resolver = TenantKeyResolver::new(cluster.client.clone(), cache, providers);
+    let resolver = TenantKeyResolver::new(
+        cluster.client.clone(),
+        cache,
+        Arc::new(RegionKeyProviders::from(providers)),
+    );
     let (ver, dek) = resolver.resolve("t1", "us-east-1", None).await.unwrap();
     assert_eq!(ver, KeyVersion::first());
 
@@ -518,8 +523,12 @@ async fn rotate_kek_preserves_ciphertext_and_rotate_dek_retains_versions() {
     let admin = Admin::new();
     let metrics = Arc::new(CryptoMetrics::register(&admin, "c1", "arn1"));
     let cache = Arc::new(DekCache::new(DekCacheConfig::default()).with_metrics(metrics.clone()));
-    let resolver = TenantKeyResolver::new(cluster.client.clone(), cache.clone(), providers)
-        .with_metrics(metrics);
+    let resolver = TenantKeyResolver::new(
+        cluster.client.clone(),
+        cache.clone(),
+        Arc::new(RegionKeyProviders::from(providers)),
+    )
+    .with_metrics(metrics);
 
     let (v1, dek1) = resolver.resolve("t1", "eu-west-1", None).await.unwrap();
     assert_eq!(v1.get(), 1);
@@ -626,7 +635,11 @@ async fn revoke_is_terminal_idempotent_and_immediately_evicts_resolver_cache() {
         provider.clone() as Arc<dyn KeyProvider>,
     );
     let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
-    let resolver = TenantKeyResolver::new(cluster.client.clone(), cache.clone(), providers);
+    let resolver = TenantKeyResolver::new(
+        cluster.client.clone(),
+        cache.clone(),
+        Arc::new(RegionKeyProviders::from(providers)),
+    );
 
     assert!(!resolver.is_revoked("t1", "us-west-2").await.unwrap());
     let (v1, _) = resolver.resolve("t1", "us-west-2", None).await.unwrap();
@@ -713,7 +726,11 @@ async fn lagging_replica_cannot_resurrect_revoked_key() {
         provider.clone() as Arc<dyn KeyProvider>,
     );
     let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
-    let resolver = TenantKeyResolver::new(cluster.client.clone(), cache.clone(), providers);
+    let resolver = TenantKeyResolver::new(
+        cluster.client.clone(),
+        cache.clone(),
+        Arc::new(RegionKeyProviders::from(providers)),
+    );
 
     let (v1, _) = resolver.resolve("t1", "us-east-1", None).await.unwrap();
     assert!(cache.get("t1", "us-east-1", v1).is_some());
@@ -775,7 +792,11 @@ async fn lagging_replica_cannot_roll_back_dek_rotation() {
         provider.clone() as Arc<dyn KeyProvider>,
     );
     let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
-    let resolver = TenantKeyResolver::new(cluster.client.clone(), cache, providers);
+    let resolver = TenantKeyResolver::new(
+        cluster.client.clone(),
+        cache,
+        Arc::new(RegionKeyProviders::from(providers)),
+    );
 
     let (v2, _) = resolver.resolve("t1", "eu-west-1", None).await.unwrap();
     assert_eq!(v2.get(), 2);
@@ -881,7 +902,11 @@ async fn rotate_kek_rewraps_all_versions_and_preserves_decryption() {
         provider.clone() as Arc<dyn KeyProvider>,
     );
     let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
-    let resolver = TenantKeyResolver::new(cluster.client.clone(), cache.clone(), providers);
+    let resolver = TenantKeyResolver::new(
+        cluster.client.clone(),
+        cache.clone(),
+        Arc::new(RegionKeyProviders::from(providers)),
+    );
 
     let v1 = KeyVersion::first();
     let (got_v1, dek1) = resolver.resolve("t1", "eu-west-1", Some(v1)).await.unwrap();

@@ -24,6 +24,7 @@ use bedrock_lib::crypto::aead::{MAGIC, peek_key_version};
 use bedrock_lib::crypto::cache::{DekCache, DekCacheConfig};
 use bedrock_lib::crypto::directory::{TenantKeyManager, TenantKeyResolver};
 use bedrock_lib::crypto::metrics::CryptoMetrics;
+use bedrock_lib::crypto::providers::RegionKeyProviders;
 use bedrock_lib::crypto::sim::SimKeyProvider;
 use bedrock_lib::crypto::{CryptoError, Dek, KekRef, KeyProvider, WrappedDek};
 use bedrock_lib::d1;
@@ -707,7 +708,7 @@ fn make_host(
         host: format!("compute-{}", next_id()),
     };
     let volume = Host::start(Arc::new(Peers::new(admin)), holder);
-    ActorHost::new(admin, "c1", "dc1", volume, placement, rust, sandbox).with_crypto(crypto)
+    ActorHost::new(admin, "c1", "dc1", volume, placement, rust, sandbox, crypto)
 }
 
 fn next_id() -> u64 {
@@ -761,8 +762,12 @@ impl Env {
         let providers: BTreeMap<String, Arc<dyn KeyProvider>> =
             BTreeMap::from([(region.to_owned(), sim.clone() as Arc<dyn KeyProvider>)]);
         let resolver = Arc::new(
-            TenantKeyResolver::new(qs.client.clone(), cache.clone(), providers)
-                .with_metrics(metrics.clone()),
+            TenantKeyResolver::new(
+                qs.client.clone(),
+                cache.clone(),
+                Arc::new(RegionKeyProviders::from(providers)),
+            )
+            .with_metrics(metrics.clone()),
         );
         Self {
             qs,
@@ -801,7 +806,11 @@ async fn parallel_wake_unwrap_overlaps_with_volume_open_and_coalesces_dek() {
     let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
     let providers: BTreeMap<String, Arc<dyn KeyProvider>> =
         BTreeMap::from([("eu".into(), provider as Arc<dyn KeyProvider>)]);
-    let resolver = Arc::new(TenantKeyResolver::new(qs.client.clone(), cache, providers));
+    let resolver = Arc::new(TenantKeyResolver::new(
+        qs.client.clone(),
+        cache,
+        Arc::new(RegionKeyProviders::from(providers)),
+    ));
     let crypto = Arc::new(ActorCrypto::new(
         resolver,
         Arc::new(StaticTenant {
@@ -2245,7 +2254,7 @@ async fn concurrent_revocation_during_in_flight_request_avoids_hol_stall_and_sub
     let resolver1 = Arc::new(TenantKeyResolver::new(
         qs.client.clone(),
         cache1,
-        providers1,
+        Arc::new(RegionKeyProviders::from(providers1)),
     ));
     let crypto1 = Arc::new(ActorCrypto::new(
         resolver1,
@@ -2299,7 +2308,7 @@ async fn concurrent_revocation_during_in_flight_request_avoids_hol_stall_and_sub
     let resolver2 = Arc::new(TenantKeyResolver::new(
         qs.client.clone(),
         cache2,
-        providers2,
+        Arc::new(RegionKeyProviders::from(providers2)),
     ));
     let crypto2 = Arc::new(ActorCrypto::new(
         resolver2,

@@ -253,10 +253,42 @@ fn sandbox() -> TestSandbox {
 }
 
 fn executor(sandbox: Arc<TestSandbox>) -> Arc<SandboxExecutor> {
-    Arc::new(SandboxExecutor::new(sandbox, Arc::new(Platform)))
+    Arc::new(SandboxExecutor::new(
+        sandbox,
+        Arc::new(Platform),
+        bedrock_sim::harness::test_secret_resolver("eu"),
+    ))
 }
 
-fn host(name: &str, executor: Arc<SandboxExecutor>) -> ActorHost {
+struct StaticTenant;
+
+#[async_trait]
+impl bedrock_compute::actors::crypto::ActorTenantResolver for StaticTenant {
+    async fn resolve(
+        &self,
+        _actor: &pb::Actor,
+    ) -> Result<bedrock_compute::actors::crypto::ActorTenant, bedrock_lib::crypto::CryptoError>
+    {
+        Ok(bedrock_compute::actors::crypto::ActorTenant {
+            tenant_id: "t1".into(),
+            region: "eu".into(),
+        })
+    }
+}
+
+async fn test_actor_crypto() -> Arc<bedrock_compute::actors::crypto::ActorCrypto> {
+    let resolver = bedrock_sim::harness::in_memory_key_resolver("t1", "eu").await;
+    Arc::new(bedrock_compute::actors::crypto::ActorCrypto::new(
+        resolver,
+        Arc::new(StaticTenant),
+    ))
+}
+
+fn host(
+    name: &str,
+    executor: Arc<SandboxExecutor>,
+    crypto: Arc<bedrock_compute::actors::crypto::ActorCrypto>,
+) -> ActorHost {
     let admin = Admin::new();
     let holder = pb::Holder {
         cell: CELLS[0].into(),
@@ -271,6 +303,7 @@ fn host(name: &str, executor: Arc<SandboxExecutor>) -> ActorHost {
         Arc::new(Fixed),
         Arc::new(RustExecutor::new([])),
         executor,
+        crypto,
     )
 }
 
@@ -327,8 +360,10 @@ async fn scenario() -> u64 {
     let acknowledged = Arc::new(Mutex::new(Vec::new()));
     let first = compute(0);
     let a = acknowledged.clone();
+    let crypto = test_actor_crypto().await;
+    let first_crypto = crypto.clone();
     first.spawn(async move {
-        let host = host("first", executor(Arc::new(sandbox())));
+        let host = host("first", executor(Arc::new(sandbox())), first_crypto);
         loop {
             let n = eventually(&host).await;
             a.lock().unwrap().push(n);
@@ -351,7 +386,7 @@ async fn scenario() -> u64 {
     let executor = executor(sandbox.clone());
     let trace = second
         .spawn(async move {
-            let host = host("second", executor.clone());
+            let host = host("second", executor.clone(), crypto);
             let woken = eventually(&host).await;
             // Two concurrent events: the input gate runs their transactions one after the other.
             let (x, y) = tokio::join!(count(&host), count(&host));

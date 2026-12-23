@@ -7,7 +7,6 @@
 //! - `POST /control/tenants/{tenant_id}/keys/{region}/rotate-dek`
 //! - `POST /control/tenants/{tenant_id}/keys/{region}/revoke`
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Router;
@@ -16,31 +15,27 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::{get, post};
 use bedrock_lib::crypto::directory::TenantKeyManager;
+use bedrock_lib::crypto::providers::RegionKeyProviders;
 use bedrock_lib::crypto::records::{TenantKeyRecord, tenant_key_path};
-use bedrock_lib::crypto::{CryptoError, KekRef, KeyProvider, KeyState};
+use bedrock_lib::crypto::{CryptoError, KekRef, KeyState};
 use bedrock_lib::node::KeysConfig;
 use bedrock_lib::replication::writer::Writer;
 
 use crate::Answer;
 
 #[derive(Clone)]
-struct KeyStateHandle {
-    keys: Option<ConfiguredKeys>,
-}
-
-#[derive(Clone)]
 struct ConfiguredKeys {
     writer: Arc<Writer>,
     manager: Arc<TenantKeyManager<Arc<Writer>>>,
-    providers: BTreeMap<String, Arc<dyn KeyProvider>>,
+    providers: Arc<RegionKeyProviders>,
 }
 
-/// Builds the `/control/tenants/...` router; returns `501 Not Implemented` when `keys` is `None`.
-pub(crate) fn routes(writer: Arc<Writer>, keys: Option<KeysConfig>) -> Router {
-    let keys = keys.map(|cfg| ConfiguredKeys {
+/// Builds the mandatory `/control/tenants/...` router over `keys`.
+pub(crate) fn routes(writer: Arc<Writer>, keys: KeysConfig) -> Router {
+    let state = Arc::new(ConfiguredKeys {
         writer: writer.clone(),
-        manager: Arc::new(TenantKeyManager::new(cfg.client, writer)),
-        providers: cfg.providers,
+        manager: Arc::new(TenantKeyManager::new(keys.client, writer)),
+        providers: keys.providers,
     });
     Router::new()
         .route(
@@ -59,16 +54,13 @@ pub(crate) fn routes(writer: Arc<Writer>, keys: Option<KeysConfig>) -> Router {
             "/control/tenants/{tenant_id}/keys/{region}/revoke",
             post(revoke_key),
         )
-        .with_state(Arc::new(KeyStateHandle { keys }))
+        .with_state(state)
 }
 
 async fn get_key(
-    State(state): State<Arc<KeyStateHandle>>,
+    State(keys): State<Arc<ConfiguredKeys>>,
     Path((tenant_id, region)): Path<(String, String)>,
 ) -> Answer {
-    let Some(keys) = &state.keys else {
-        return not_configured();
-    };
     match keys.manager.read(&tenant_id, &region, 0).await {
         Ok(Some((record, _))) => json_ok(&record),
         Ok(None) => crypto_error(
@@ -80,17 +72,14 @@ async fn get_key(
 }
 
 async fn provision_key(
-    State(state): State<Arc<KeyStateHandle>>,
+    State(keys): State<Arc<ConfiguredKeys>>,
     Path((tenant_id, region)): Path<(String, String)>,
     body: Bytes,
 ) -> Answer {
-    let Some(keys) = &state.keys else {
-        return not_configured();
-    };
     if !keys.writer.serving() {
         return not_leader(&keys.writer);
     }
-    let (kek_ref, provider) = match prepare_mutation(keys, &tenant_id, &region, &body) {
+    let (kek_ref, provider) = match prepare_mutation(&keys, &tenant_id, &region, &body) {
         Ok(ready) => ready,
         Err((status, msg)) => return json_error(status, &msg),
     };
@@ -105,17 +94,14 @@ async fn provision_key(
 }
 
 async fn rotate_kek(
-    State(state): State<Arc<KeyStateHandle>>,
+    State(keys): State<Arc<ConfiguredKeys>>,
     Path((tenant_id, region)): Path<(String, String)>,
     body: Bytes,
 ) -> Answer {
-    let Some(keys) = &state.keys else {
-        return not_configured();
-    };
     if !keys.writer.serving() {
         return not_leader(&keys.writer);
     }
-    let (kek_ref, provider) = match prepare_mutation(keys, &tenant_id, &region, &body) {
+    let (kek_ref, provider) = match prepare_mutation(&keys, &tenant_id, &region, &body) {
         Ok(ready) => ready,
         Err((status, msg)) => return json_error(status, &msg),
     };
@@ -130,17 +116,14 @@ async fn rotate_kek(
 }
 
 async fn rotate_dek(
-    State(state): State<Arc<KeyStateHandle>>,
+    State(keys): State<Arc<ConfiguredKeys>>,
     Path((tenant_id, region)): Path<(String, String)>,
     body: Bytes,
 ) -> Answer {
-    let Some(keys) = &state.keys else {
-        return not_configured();
-    };
     if !keys.writer.serving() {
         return not_leader(&keys.writer);
     }
-    let (kek_ref, provider) = match prepare_mutation(keys, &tenant_id, &region, &body) {
+    let (kek_ref, provider) = match prepare_mutation(&keys, &tenant_id, &region, &body) {
         Ok(ready) => ready,
         Err((status, msg)) => return json_error(status, &msg),
     };
@@ -155,12 +138,9 @@ async fn rotate_dek(
 }
 
 async fn revoke_key(
-    State(state): State<Arc<KeyStateHandle>>,
+    State(keys): State<Arc<ConfiguredKeys>>,
     Path((tenant_id, region)): Path<(String, String)>,
 ) -> Answer {
-    let Some(keys) = &state.keys else {
-        return not_configured();
-    };
     if !keys.writer.serving() {
         return not_leader(&keys.writer);
     }
@@ -175,14 +155,15 @@ fn prepare_mutation(
     tenant_id: &str,
     region: &str,
     body: &[u8],
-) -> Result<(KekRef, Arc<dyn KeyProvider>), (StatusCode, String)> {
+) -> Result<(KekRef, Arc<dyn bedrock_lib::crypto::KeyProvider>), (StatusCode, String)> {
     tenant_key_path(tenant_id, region).map_err(|err| error_response(&err))?;
     let kek_ref = parse_kek_ref(body).map_err(|err| error_response(&err))?;
-    let provider = keys.providers.get(region).cloned().ok_or_else(|| {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("no key provider configured for region {region}"),
-        )
+    let provider = keys.providers.resolve(region, &kek_ref).map_err(|err| {
+        if matches!(err, CryptoError::NotFound(_)) {
+            (StatusCode::BAD_REQUEST, err.to_string())
+        } else {
+            error_response(&err)
+        }
     })?;
     Ok((kek_ref, provider))
 }
@@ -219,13 +200,6 @@ fn json_error(status: StatusCode, message: &str) -> Answer {
         status,
         json_headers(),
         serde_json::json!({ "error": message }).to_string(),
-    )
-}
-
-fn not_configured() -> Answer {
-    json_error(
-        StatusCode::NOT_IMPLEMENTED,
-        "tenant key control is not configured",
     )
 }
 

@@ -178,6 +178,7 @@ async fn compute() {
             directory: Arc::new(bedrock_lib::kv::DirectoryView::new(Arc::new(client()))),
             publisher: None,
         }),
+        harness::test_secret_resolver("eu"),
     );
     let member = rpb::Member {
         node_id: node.node_id.clone(),

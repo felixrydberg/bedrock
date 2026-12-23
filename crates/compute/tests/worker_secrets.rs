@@ -291,39 +291,6 @@ fn worker_spec() -> ExecutionSpec {
 }
 
 #[tokio::test]
-async fn missing_resolver_fails_closed_when_secrets_required() {
-    let services = Arc::new(TestServices {
-        deployment: Mutex::new(deployment_with(&Settings {
-            secrets_version: 1,
-            ..Default::default()
-        })),
-        ..Default::default()
-    });
-    let executor = SandboxExecutor::new(test_sandbox(), services);
-    assert!(matches!(
-        executor.start(worker_spec()).await,
-        Err(Error::Refused(_))
-    ));
-}
-
-#[tokio::test]
-async fn allowed_regions_without_secrets_and_missing_resolver_fails_closed() {
-    let services = Arc::new(TestServices {
-        deployment: Mutex::new(deployment_with(&Settings {
-            secrets_version: 0,
-            allowed_regions: vec!["eu".into()],
-            ..Default::default()
-        })),
-        ..Default::default()
-    });
-    let executor = SandboxExecutor::new(test_sandbox(), services);
-    assert!(matches!(
-        executor.start(worker_spec()).await,
-        Err(Error::Refused(msg)) if msg.contains("allowed_regions")
-    ));
-}
-
-#[tokio::test]
 async fn injects_secrets_without_leaking_key_material_and_rotates_cleanly() {
     let (client, bulks, providers) = setup_store().await;
     let eu_keks = BTreeMap::from([("eu".into(), KekRef::new("sim://eu/k1").unwrap())]);
@@ -378,8 +345,7 @@ async fn injects_secrets_without_leaking_key_material_and_rotates_cleanly() {
         providers.clone(),
         "eu",
     ));
-    let executor =
-        SandboxExecutor::new(sandbox.clone(), services.clone()).with_secret_resolver(resolver);
+    let executor = SandboxExecutor::new(sandbox.clone(), services.clone(), resolver);
 
     executor.start(worker_spec()).await.unwrap();
     let env_v1 = sandbox.last_env().unwrap();
@@ -458,8 +424,7 @@ async fn us_host_refuses_eu_pinned_worker_and_binding_collision() {
         providers.clone(),
         "us",
     ));
-    let us_executor = SandboxExecutor::new(test_sandbox(), services.clone())
-        .with_secret_resolver(us_resolver.clone());
+    let us_executor = SandboxExecutor::new(test_sandbox(), services.clone(), us_resolver.clone());
     assert!(matches!(
         us_executor.start(worker_spec()).await,
         Err(Error::Refused(msg)) if msg.contains("denied access to region us")
@@ -491,8 +456,7 @@ async fn us_host_refuses_eu_pinned_worker_and_binding_collision() {
         providers,
         "eu",
     ));
-    let eu_executor =
-        SandboxExecutor::new(test_sandbox(), services).with_secret_resolver(eu_resolver);
+    let eu_executor = SandboxExecutor::new(test_sandbox(), services, eu_resolver);
     assert!(matches!(
         eu_executor.start(worker_spec()).await,
         Err(Error::Refused(msg)) if msg.contains("collides with binding API_SECRET")
@@ -539,8 +503,7 @@ async fn secret_overrides_plain_var_with_same_name() {
         providers.clone(),
         "eu",
     ));
-    let executor =
-        SandboxExecutor::new(sandbox.clone(), services.clone()).with_secret_resolver(resolver);
+    let executor = SandboxExecutor::new(sandbox.clone(), services.clone(), resolver);
 
     executor.start(worker_spec()).await.unwrap();
     let env = sandbox.last_env().unwrap();
@@ -592,7 +555,7 @@ async fn deployment_revision_passed_to_secret_resolver_on_zero_min_revision() {
         providers.clone(),
         "eu",
     ));
-    let executor = SandboxExecutor::new(sandbox.clone(), services).with_secret_resolver(resolver);
+    let executor = SandboxExecutor::new(sandbox.clone(), services, resolver);
 
     // min_revision == 0 (as on Durable Object wakes) still requires revision >= 5 from the secret store.
     assert!(matches!(
@@ -635,7 +598,7 @@ async fn deployment_revision_passed_to_secret_resolver_on_zero_min_revision() {
         })),
         deployment_revision: AtomicU64::new(5),
     });
-    let executor = SandboxExecutor::new(sandbox.clone(), services).with_secret_resolver(resolver);
+    let executor = SandboxExecutor::new(sandbox.clone(), services, resolver);
     executor.start(worker_spec()).await.unwrap();
     assert_eq!(
         sandbox
@@ -691,7 +654,7 @@ async fn background_compile_strips_plaintext_secrets_before_verification_launch(
         providers.clone(),
         "eu",
     ));
-    let executor = SandboxExecutor::new(sandbox.clone(), services).with_secret_resolver(resolver);
+    let executor = SandboxExecutor::new(sandbox.clone(), services, resolver);
 
     executor.start(worker_spec()).await.unwrap();
 

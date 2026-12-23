@@ -14,7 +14,9 @@ use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::{counter::Counter, family::Family};
 use prost::Message;
 use tonic::Status;
+use zeroize::Zeroizing;
 
+use super::crypto::crypto_error_to_volume;
 use super::storage::Storage;
 use crate::runtime::{Error, Event};
 
@@ -110,13 +112,30 @@ fn failure(detail: impl Into<String>) -> Error {
     Error::Handler(detail.into())
 }
 
-fn decode(value: pb::Value) -> Result<Option<pb::SocketConnection>, Error> {
+async fn decode(
+    storage: &Storage,
+    value: pb::Value,
+) -> Result<Option<pb::SocketConnection>, Error> {
     let Some(bytes) = value.value else {
         return Ok(None);
     };
+    let plain = storage
+        .actor_keys()
+        .decrypt_meta(&value.key, &bytes)
+        .await
+        .map_err(|err| {
+            if matches!(
+                err,
+                bedrock_lib::crypto::CryptoError::Revoked { .. }
+                    | bedrock_lib::crypto::CryptoError::RegionDenied { .. }
+            ) {
+                storage.evict_crypto_state();
+            }
+            Error::Volume(crypto_error_to_volume(err))
+        })?;
     let corrupt =
         |detail: String| Error::Volume(super::volume::Error::Rpc(Status::data_loss(detail)));
-    let reference = pb::SocketConnection::decode(bytes.as_slice())
+    let reference = pb::SocketConnection::decode(plain.as_slice())
         .map_err(|error| corrupt(format!("socket roster: {error}")))?;
     websockets::connection(&reference).map_err(|error| corrupt(error.to_string()))?;
     if key(&reference.id) != value.key {
@@ -181,7 +200,8 @@ impl<'a> Context<'a> {
                 }
                 start = value.key.clone();
                 start.push(0);
-                let reference = decode(value)?
+                let reference = decode(self.storage, value)
+                    .await?
                     .ok_or_else(|| failure("socket roster scan returned a tombstone"))?;
                 if references.insert(reference.id.clone(), reference).is_some() {
                     return Err(Error::Volume(super::volume::Error::Rpc(Status::data_loss(
@@ -218,7 +238,7 @@ impl<'a> Context<'a> {
                     "invalid socket roster read",
                 ))));
             }
-            if let Some(saved) = decode(values.remove(0))?
+            if let Some(saved) = decode(self.storage, values.remove(0)).await?
                 && &saved != reference
             {
                 return Err(failure("connection owner does not match its roster"));
@@ -493,9 +513,26 @@ impl<'a> Context<'a> {
         if let Some(reference) = &self.opening
             && !self.retiring.contains(&reference.id)
         {
+            let entry_key = key(&reference.id);
+            let plain = Zeroizing::new(reference.encode_to_vec());
+            let encrypted = self
+                .storage
+                .actor_keys()
+                .encrypt_meta(&entry_key, &plain)
+                .await
+                .map_err(|err| {
+                    if matches!(
+                        err,
+                        bedrock_lib::crypto::CryptoError::Revoked { .. }
+                            | bedrock_lib::crypto::CryptoError::RegionDenied { .. }
+                    ) {
+                        self.storage.evict_crypto_state();
+                    }
+                    Error::Volume(crypto_error_to_volume(err))
+                })?;
             changes.push(pb::Change {
-                key: key(&reference.id),
-                value: Some(reference.encode_to_vec()),
+                key: entry_key,
+                value: Some(encrypted),
             });
         }
         if !changes.is_empty() {

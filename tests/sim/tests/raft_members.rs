@@ -65,6 +65,10 @@ fn config(i: usize) -> ApiConfig {
         retention: Default::default(),
         bulk_max_bytes: bedrock_lib::node::DEFAULT_BULK_MAX_BYTES,
         rate_limits: Vec::new(),
+        relays: vec![format!("{ip}:7000")],
+        crypto: bedrock_lib::crypto::CryptoConfig::from_providers(
+            bedrock_sim::harness::sim_providers("core").1,
+        ),
         keys: None,
         raft: RaftConfig {
             voters: NODES[..FOUNDING]

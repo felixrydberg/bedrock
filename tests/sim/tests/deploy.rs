@@ -257,6 +257,7 @@ async fn worker_request(revision: u64, bundle: &Bytes) -> String {
             directory: Arc::new(bedrock_lib::kv::DirectoryView::new(Arc::new(client()))),
             publisher: None,
         }),
+        harness::test_secret_resolver("eu"),
     );
     let workers = Workers::new(Arc::new(executor), CELL.into());
     for _ in 0..2 {
@@ -378,7 +379,11 @@ async fn compiled_cache(revision: u64) -> String {
                 },
                 revision: sent,
             };
-            let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(services));
+            let executor = SandboxExecutor::new(
+                sandbox.clone(),
+                Arc::new(services),
+                harness::test_secret_resolver("eu"),
+            );
             let reply = Workers::new(Arc::new(executor), CELL.into())
                 .invoke(tonic::Request::new(pb::WorkerRequest {
                     worker: WORKER.into(),

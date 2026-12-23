@@ -8,6 +8,23 @@ use rusqlite::Connection;
 use super::test::TestSandbox;
 use super::*;
 
+fn test_secret_resolver() -> Arc<WorkerSecretResolver> {
+    let admin = Admin::new();
+    let client = Arc::new(Client::new(
+        &admin,
+        Arc::new(bedrock_lib::transport::Peers::new(&admin)),
+        Vec::new(),
+        String::new(),
+    ));
+    let provider = Arc::new(bedrock_lib::crypto::sim::SimKeyProvider::new("sim").with_region("eu"));
+    let providers =
+        Arc::new(bedrock_lib::crypto::RegionKeyProviders::new().with_region("eu", provider));
+    let cache = Arc::new(bedrock_lib::crypto::cache::DekCache::new(
+        bedrock_lib::crypto::cache::DekCacheConfig::default(),
+    ));
+    Arc::new(WorkerSecretResolver::new(client, cache, providers, "eu"))
+}
+
 fn with_tx<R>(f: impl FnOnce(&Transaction<'_>) -> R) -> R {
     let mut connection = Connection::open_in_memory().unwrap();
     storage::restrict(&mut connection).unwrap();
@@ -270,7 +287,7 @@ async fn replies_wait_for_every_op_of_their_call_and_later_ops_are_refused() {
         }),
     );
     let sandbox = Arc::new(sandbox);
-    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(slow));
+    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(slow), test_secret_resolver());
     for _ in 0..2 {
         finished.store(false, Ordering::SeqCst);
         let spec = ExecutionSpec::Worker {
@@ -364,7 +381,11 @@ async fn a_dead_process_fails_its_call_as_lost_and_is_launched_again() {
         Arc::new(|_, _, _| async { Err(Error::Handler("connection reset".into())) }.boxed()),
     );
     let sandbox = Arc::new(sandbox);
-    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(Slow::default()));
+    let executor = SandboxExecutor::new(
+        sandbox.clone(),
+        Arc::new(Slow::default()),
+        test_secret_resolver(),
+    );
     let spec = || ExecutionSpec::Worker {
         worker: "w".into(),
         deployment: String::new(),
@@ -602,7 +623,11 @@ async fn a_workers_concurrent_calls_share_its_asset_budget() {
             })
         }),
     );
-    let executor = SandboxExecutor::new(Arc::new(sandbox), Arc::new(Assets::default()));
+    let executor = SandboxExecutor::new(
+        Arc::new(sandbox),
+        Arc::new(Assets::default()),
+        test_secret_resolver(),
+    );
     let call = async |worker: &str| {
         let spec = ExecutionSpec::Worker {
             worker: worker.into(),
@@ -956,7 +981,7 @@ fn host(
     );
     with(&mut sandbox);
     let sandbox = Arc::new(sandbox);
-    let executor = SandboxExecutor::new(sandbox.clone(), cache.clone());
+    let executor = SandboxExecutor::new(sandbox.clone(), cache.clone(), test_secret_resolver());
     (sandbox, executor)
 }
 
