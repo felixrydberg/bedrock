@@ -264,7 +264,11 @@ fn crypto_error(writer: &Writer, err: &CryptoError) -> Answer {
     } else {
         json_headers()
     };
-    (status, headers, serde_json::json!({ "error": msg }).to_string())
+    (
+        status,
+        headers,
+        serde_json::json!({ "error": msg }).to_string(),
+    )
 }
 
 fn record_json(record: &TenantKeyRecord) -> serde_json::Value {

@@ -890,9 +890,21 @@ async fn rotate_kek_rewraps_all_versions_and_preserves_decryption() {
     assert_eq!(v2.get(), 2);
 
     let aad1 = Aad::kv_value("ns-1", b"k1", v1);
-    let ct1 = encrypt(&derive_subkey(&dek1, "kv_value", "ns-1"), v1, &aad1, b"v1-data").unwrap();
+    let ct1 = encrypt(
+        &derive_subkey(&dek1, "kv_value", "ns-1"),
+        v1,
+        &aad1,
+        b"v1-data",
+    )
+    .unwrap();
     let aad2 = Aad::kv_value("ns-1", b"k2", v2);
-    let ct2 = encrypt(&derive_subkey(&dek2, "kv_value", "ns-1"), v2, &aad2, b"v2-data").unwrap();
+    let ct2 = encrypt(
+        &derive_subkey(&dek2, "kv_value", "ns-1"),
+        v2,
+        &aad2,
+        b"v2-data",
+    )
+    .unwrap();
 
     // Rotate KEK to kek2 across all versions.
     let rotated = manager
@@ -903,8 +915,14 @@ async fn rotate_kek_rewraps_all_versions_and_preserves_decryption() {
     assert_eq!(rotated.versions.len(), 2);
     assert_eq!(rotated.versions[0].kek_ref, kek2.as_str());
     assert_eq!(rotated.versions[1].kek_ref, kek2.as_str());
-    assert_ne!(rotated.versions[0].wrapped_dek, before.versions[0].wrapped_dek);
-    assert_ne!(rotated.versions[1].wrapped_dek, before.versions[1].wrapped_dek);
+    assert_ne!(
+        rotated.versions[0].wrapped_dek,
+        before.versions[0].wrapped_dek
+    );
+    assert_ne!(
+        rotated.versions[1].wrapped_dek,
+        before.versions[1].wrapped_dek
+    );
 
     // Evict all cached DEKs and verify both v1 and v2 unwrap and decrypt cleanly.
     cache.evict_all();
