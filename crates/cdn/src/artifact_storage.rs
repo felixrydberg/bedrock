@@ -175,7 +175,7 @@ impl Artifacts {
     pub async fn upload(&self, body: Body) -> StorageResult<Hash> {
         let body = collect(body).await?;
         let hash = Hash::of(&body);
-        self.origin.put(&hash, body).await?;
+        self.origin.put_bytes(&hash, body).await?;
         Ok(hash)
     }
 

@@ -34,7 +34,7 @@ impl Gated {
 
 #[async_trait]
 impl Origin for Gated {
-    async fn put(&self, _: &Hash, _: Bytes) -> StorageResult<()> {
+    async fn put(&self, _: &Hash, _: u64, _: bedrock_lib::cdn::Body) -> StorageResult<()> {
         unreachable!()
     }
     async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>> {
@@ -688,7 +688,7 @@ impl Ranged {
 
 #[async_trait]
 impl Origin for Ranged {
-    async fn put(&self, _: &Hash, _: Bytes) -> StorageResult<()> {
+    async fn put(&self, _: &Hash, _: u64, _: bedrock_lib::cdn::Body) -> StorageResult<()> {
         unreachable!()
     }
     async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>> {
@@ -1010,7 +1010,7 @@ struct Down;
 
 #[async_trait]
 impl Origin for Down {
-    async fn put(&self, _: &Hash, _: Bytes) -> StorageResult<()> {
+    async fn put(&self, _: &Hash, _: u64, _: bedrock_lib::cdn::Body) -> StorageResult<()> {
         unreachable!()
     }
     async fn get(&self, hash: &Hash) -> StorageResult<Option<Bytes>> {

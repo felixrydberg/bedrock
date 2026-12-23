@@ -253,6 +253,33 @@ async fn volume(
     (slot, store, directory, leases)
 }
 
+/// Serves `service`; answers its address.
+async fn serve(service: Actors) -> String {
+    let service = pb::actors_server::ActorsServer::new(service);
+    #[cfg(not(madsim))]
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        address
+    }
+    #[cfg(madsim)]
+    {
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve("10.9.0.1:7100".parse().unwrap())
+                .await
+                .unwrap();
+        });
+        "10.9.0.1:7100".into()
+    }
+}
+
 async fn scenario() -> Vec<&'static str> {
     let (a, store, directory, leases) = volume(0).await;
     let (b, _, _, _) = volume(1).await;
@@ -290,32 +317,7 @@ async fn scenario() -> Vec<&'static str> {
         executor.clone(),
         Arc::new(RustExecutor::new([])),
     );
-    #[cfg(not(madsim))]
-    let address = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap().to_string();
-        tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(pb::actors_server::ActorsServer::new(Actors::new(
-                    host.clone(),
-                    holder,
-                )))
-                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
-        );
-        address
-    };
-    #[cfg(madsim)]
-    let address = {
-        let service = Actors::new(host.clone(), holder);
-        tokio::spawn(async move {
-            tonic::transport::Server::builder()
-                .add_service(pb::actors_server::ActorsServer::new(service))
-                .serve("10.9.0.1:7100".parse().unwrap())
-                .await
-                .unwrap();
-        });
-        "10.9.0.1:7100".into()
-    };
+    let address = serve(Actors::new(host.clone(), holder)).await;
     let mut scanner = Scanner::new(
         store,
         Arc::new(First),
@@ -634,6 +636,99 @@ async fn expired_acquire_cancels_a_hung_wake_alarm() {
         .ip("10.9.0.1".parse().unwrap())
         .build()
         .spawn(expired_acquire_scenario(true))
+        .await
+        .unwrap();
+}
+
+/// Its alarm runs longer than a Wake waits.
+struct SlowAlarm {
+    storage: Storage,
+    started: Arc<tokio::sync::Notify>,
+    /// Alarm runs started and committed.
+    runs: Arc<(AtomicUsize, AtomicUsize)>,
+}
+
+#[async_trait]
+impl Instance for SlowAlarm {
+    async fn invoke(&mut self, request: Vec<u8>) -> Result<Vec<u8>, Error> {
+        // Holds the input gate, so a Wake sent meanwhile is queued there before the holder's own timer.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let at = u64::from_be_bytes(request.try_into().unwrap());
+        self.storage.commit_with_alarm(Vec::new(), Some(at)).await?;
+        Ok(Vec::new())
+    }
+
+    async fn alarm(&mut self, _: u64) -> Result<(), Error> {
+        self.runs.0.fetch_add(1, Ordering::SeqCst);
+        self.started.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        self.storage.commit_with_alarm(Vec::new(), None).await?;
+        self.runs.1.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// #121 / S-13: a Wake waits 5 s, less than a cron run may take. Giving up on it leaves its run going.
+async fn abandoned_wake_scenario() {
+    let (a, _, _, _) = volume(0).await;
+    let (b, _, _, _) = volume(1).await;
+    let (c, _, _, _) = volume(2).await;
+    let admin = Admin::new();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let runs = Arc::<(AtomicUsize, AtomicUsize)>::default();
+    let handler: Handler = {
+        let (started, runs) = (started.clone(), runs.clone());
+        Arc::new(move |_, storage| {
+            Box::new(SlowAlarm {
+                storage,
+                started: started.clone(),
+                runs: runs.clone(),
+            })
+        })
+    };
+    let holder = pb::Holder {
+        cell: "cell".into(),
+        host: "compute".into(),
+    };
+    let host = ActorHost::new(
+        &admin,
+        "cell",
+        "dc",
+        Host::start(Arc::new(Peers::new(&admin)), holder.clone()),
+        Arc::new(Fixed([a, b, c])),
+        Arc::new(RustExecutor::new([(Kind::Cron, handler)])),
+        Arc::new(RustExecutor::new([])),
+    );
+    let gateway = Direct(serve(Actors::new(host.clone(), holder)).await);
+    let target = actor('i');
+    let awake = host.acquire(&target).await.unwrap();
+    let at = now_ms();
+    let wake = {
+        let target = target.clone();
+        tokio::spawn(async move { gateway.wake(target, at).await })
+    };
+    awake.invoke(at.to_be_bytes().to_vec()).await.unwrap();
+    started.notified().await;
+    wake.abort();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let count = |n: &AtomicUsize| n.load(Ordering::SeqCst);
+    assert_eq!((count(&runs.0), count(&runs.1)), (1, 1));
+}
+
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn an_abandoned_wake_leaves_its_run_going() {
+    abandoned_wake_scenario().await;
+}
+
+#[cfg(madsim)]
+#[madsim::test]
+async fn an_abandoned_wake_leaves_its_run_going() {
+    madsim::runtime::Handle::current()
+        .create_node()
+        .ip("10.9.0.1".parse().unwrap())
+        .build()
+        .spawn(abandoned_wake_scenario())
         .await
         .unwrap();
 }

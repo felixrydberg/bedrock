@@ -8,17 +8,21 @@
 //! Nothing here changes members because a node is unreachable. Each change is one Raft configuration change, and
 //! raft-rs's pending-configuration rule keeps at most one uncommitted. Member IDs are never reused.
 //!
-//! The local log is one engine: the identity (the founding voters), this node's member ID, the hard state, the latest
+//! A node has one log store, a single engine that every writer group on it shares (#106 / B-65). Each group keeps its own
+//! keys there, under its group ID: the identity (the founding voters), this node's member ID, the hard state, the latest
 //! truncation record with the membership (as the Raft snapshot) and one key per entry. Only changed entries are
-//! rewritten.
+//! rewritten. A group writes one synced batch per Ready, holding everything queued since the last one, and RocksDB joins
+//! the batches that several groups write at once into one fsync. The API runs one group so far.
 //!
-//! A log written before #108 / B-67 has no member ID and no membership in its truncation record. That layout is not
-//! supported: `open` refuses it, and the node's write log and namespace databases are reset before it starts again.
+//! A log written before #106 / B-65 has no group ID in its keys. That layout is not supported: [`fresh`] and `open`
+//! refuse it before anything changes. Only the write log is replaced, never the namespace databases: see "A refused
+//! log" in `docs/spec/raft_writer.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use prometheus_client::metrics::histogram::Histogram;
 use prost::Message as _;
 use protobuf::Message as _;
 use raft::eraftpb::{
@@ -35,12 +39,14 @@ use super::writer::CommitError;
 use crate::storage::{KeyRange, StorageEngine, WriteBatch};
 use crate::transport::{Caller, Class, Peers};
 
-const IDENTITY: &[u8] = b"raft/identity";
+const IDENTITY: &[u8] = b"identity";
 /// This node's member ID.
-const SELF: &[u8] = b"raft/self";
-const HARD: &[u8] = b"raft/hard";
-const SNAPSHOT: &[u8] = b"raft/snapshot";
-const ENTRY: &[u8] = b"raft/e/";
+const SELF: &[u8] = b"self";
+const HARD: &[u8] = b"hard";
+const SNAPSHOT: &[u8] = b"snapshot";
+const ENTRY: &[u8] = b"e/";
+/// Where every key was before logs had group IDs.
+const UNGROUPED: &[u8] = b"raft/";
 /// The largest Raft packet: a bulk of up to `MAX_BULK_BYTES` plus framing, with room for a batch of small entries.
 pub const MAX_PACKET: usize = 16 * 1024 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(3);
@@ -50,8 +56,13 @@ pub const TICK: Duration = Duration::from_millis(100);
 /// out every two ticks.
 const REACHABLE: Duration = Duration::from_secs(2);
 
-fn entry_key(index: u64) -> Vec<u8> {
-    [ENTRY, &index.to_be_bytes()].concat()
+/// The key `name` of `group`'s log.
+fn key(group: u64, name: &[u8]) -> Vec<u8> {
+    [b"group/", &group.to_be_bytes()[..], b"/", name].concat()
+}
+
+fn entry_key(group: u64, index: u64) -> Vec<u8> {
+    [key(group, ENTRY), index.to_be_bytes().to_vec()].concat()
 }
 
 /// The answer to a write, sent once the leader has applied it.
@@ -208,6 +219,19 @@ pub(crate) struct Applied {
     conf: Option<ConfChange>,
 }
 
+/// One observation of each per synced write of a group. RocksDB may join several groups' writes into one fsync.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LogMetrics(pub(crate) Option<(Histogram, Histogram)>);
+
+impl LogMetrics {
+    fn observe(&self, took: Duration, entries: usize) {
+        if let Some((seconds, size)) = &self.0 {
+            seconds.observe(took.as_secs_f64());
+            size.observe(entries as f64);
+        }
+    }
+}
+
 /// What is currently persisted on disk, updated only after `engine.write` succeeds.
 #[derive(Debug)]
 struct Written {
@@ -219,6 +243,9 @@ struct Written {
 /// The durable Raft state machine: log bookkeeping, the membership, and the latest truncation record.
 #[derive(Clone, Debug)]
 pub(crate) struct Log {
+    /// The group whose keys in the node's log store this is.
+    group: u64,
+    pub(crate) metrics: LogMetrics,
     pub(crate) membership: Membership,
     applied: (u64, u64),
     truncated: (u64, u64),
@@ -360,13 +387,14 @@ impl Machine for Log {
     ) -> Result<(), String> {
         let mut written = self.written.lock().unwrap();
         let mut batch = WriteBatch::default();
+        let group = self.group;
         let meta = snapshot.get_metadata();
         let snapshot_changed = meta.index != written.snapshot.0
             || meta.term != written.snapshot.1
             || meta.get_conf_state() != &written.snapshot.2;
         if snapshot_changed {
             batch.put(
-                SNAPSHOT,
+                key(group, SNAPSHOT),
                 snapshot.write_to_bytes().map_err(|e| e.to_string())?,
             );
         }
@@ -375,8 +403,8 @@ impl Machine for Log {
         let kept = written.entries.partition_point(|&(index, _)| index < first);
         if kept > 0 {
             batch.delete_range(KeyRange {
-                start: entry_key(0),
-                end: Some(entry_key(first)),
+                start: entry_key(group, 0),
+                end: Some(entry_key(group, first)),
             });
         }
         let old = &written.entries[kept..];
@@ -387,12 +415,12 @@ impl Machine for Log {
             .count();
         for entry in &entries[same..] {
             batch.put(
-                entry_key(entry.index),
+                entry_key(group, entry.index),
                 entry.write_to_bytes().map_err(|e| e.to_string())?,
             );
         }
         for &(index, _) in old.iter().skip(entries.len()) {
-            batch.delete(entry_key(index));
+            batch.delete(entry_key(group, index));
         }
         // Raft requires term, vote, log entries, and snapshots to be durable (Ongaro §5.2); commitIndex is volatile
         // except that `validate_raft` requires durable `hard.commit >= truncated`. Skip a second fsync when only
@@ -405,9 +433,15 @@ impl Machine for Log {
         }
         let hard_changed = hard != &written.hard;
         if hard_changed {
-            batch.put(HARD, hard.write_to_bytes().map_err(|e| e.to_string())?);
+            batch.put(
+                key(group, HARD),
+                hard.write_to_bytes().map_err(|e| e.to_string())?,
+            );
         }
+        let started = crate::monotonic_now();
         engine.write(batch).map_err(|e| e.to_string())?;
+        self.metrics
+            .observe(started.elapsed(), entries.len() - same);
         if hard_changed {
             written.hard = hard.clone();
         }
@@ -425,24 +459,48 @@ impl Machine for Log {
     }
 }
 
-/// Whether `engine` holds no log yet.
-pub fn fresh(engine: &dyn StorageEngine) -> Result<bool, String> {
-    Ok(engine.get(IDENTITY).map_err(|e| e.to_string())?.is_none())
+/// Whether `engine` holds no log of `group` yet.
+pub fn fresh(engine: &dyn StorageEngine, group: u64) -> Result<bool, String> {
+    Ok(identity(engine, group)?.is_none())
+}
+
+fn holds(engine: &dyn StorageEngine, prefix: Vec<u8>) -> Result<bool, String> {
+    let mut keys = engine
+        .scan(&KeyRange::prefix(prefix))
+        .map_err(|e| e.to_string())?;
+    Ok(keys.next().is_some())
+}
+
+/// `group`'s identity record, or `None` before its log exists. An engine in the old layout is refused, so its log never
+/// passes for an empty one.
+fn identity(engine: &dyn StorageEngine, group: u64) -> Result<Option<Vec<u8>>, String> {
+    if holds(engine, UNGROUPED.to_vec())? {
+        return Err(
+            "a write log from before B-65 has no writer group ID and is unsupported; keep the namespace databases and \
+             follow \"A refused log\" in docs/spec/raft_writer.md"
+                .into(),
+        );
+    }
+    engine.get(&key(group, IDENTITY)).map_err(|e| e.to_string())
 }
 
 fn create(
     engine: &dyn StorageEngine,
+    group: u64,
     voters: &[String],
     id: u64,
     hard: &HardState,
     snapshot: &Snapshot,
 ) -> Result<(), String> {
     let mut batch = WriteBatch::default();
-    batch.put(IDENTITY, voters.join("\n").into_bytes());
-    batch.put(SELF, id.to_be_bytes().to_vec());
-    batch.put(HARD, hard.write_to_bytes().map_err(|e| e.to_string())?);
+    batch.put(key(group, IDENTITY), voters.join("\n").into_bytes());
+    batch.put(key(group, SELF), id.to_be_bytes().to_vec());
     batch.put(
-        SNAPSHOT,
+        key(group, HARD),
+        hard.write_to_bytes().map_err(|e| e.to_string())?,
+    );
+    batch.put(
+        key(group, SNAPSHOT),
         snapshot.write_to_bytes().map_err(|e| e.to_string())?,
     );
     engine.write(batch).map_err(|e| e.to_string())
@@ -450,9 +508,14 @@ fn create(
 
 /// Creates the empty log of a node joining the group founded by `voters` as member `id`, which the leader assigned when
 /// the operator added it. It holds no entries and votes in nothing until the leader sends it the log or a snapshot.
-pub(crate) fn join(engine: &dyn StorageEngine, voters: &[String], id: u64) -> Result<(), String> {
+pub(crate) fn join(
+    engine: &dyn StorageEngine,
+    group: u64,
+    voters: &[String],
+    id: u64,
+) -> Result<(), String> {
     engine.health().map_err(|e| e.to_string())?;
-    if !fresh(engine)? {
+    if !fresh(engine, group)? {
         return Err("the write log already exists".into());
     }
     if id <= voters.len() as u64 {
@@ -462,16 +525,17 @@ pub(crate) fn join(engine: &dyn StorageEngine, voters: &[String], id: u64) -> Re
     snapshot
         .mut_metadata()
         .set_conf_state(Membership::founding(voters, &[]).conf());
-    create(engine, voters, id, &HardState::default(), &snapshot)
+    create(engine, group, voters, id, &HardState::default(), &snapshot)
 }
 
-/// Opens the local log, or creates it as founding voter `id` (1-based) of `voters` on an empty engine. A log made for
+/// Opens `group`'s local log, or creates it as founding voter `id` (1-based) of `voters` on an empty engine. A log made for
 /// another group is refused. Returns this node's member ID with the log.
 ///
 /// A new log starts after `base`, the highest Raft position any namespace database represents: those databases came
 /// from an earlier log, and their state is the new log's starting point, as if truncated there.
 pub(crate) fn open(
     engine: &dyn StorageEngine,
+    group: u64,
     voters: &[String],
     writes: &[String],
     id: u64,
@@ -479,15 +543,9 @@ pub(crate) fn open(
     bootstrap: bool,
 ) -> Result<(u64, Saved<Log>), String> {
     engine.health().map_err(|e| e.to_string())?;
-    let identity = voters.join("\n").into_bytes();
     let founding = Membership::founding(voters, writes);
-    let Some(stored) = engine.get(IDENTITY).map_err(|e| e.to_string())? else {
-        if engine
-            .scan(&KeyRange::prefix(b"raft/".to_vec()))
-            .map_err(|e| e.to_string())?
-            .next()
-            .is_some()
-        {
+    let Some(stored) = identity(engine, group)? else {
+        if holds(engine, key(group, b""))? {
             return Err("write log has entries without its identity record".into());
         }
         if id == 0 || id > voters.len() as u64 {
@@ -520,7 +578,7 @@ pub(crate) fn open(
             hard.term = cut.term;
             hard.commit = cut.index;
         }
-        create(engine, voters, id, &hard, &snapshot)?;
+        create(engine, group, voters, id, &hard, &snapshot)?;
         let written = Arc::new(Mutex::new(Written {
             hard: hard.clone(),
             entries: Vec::new(),
@@ -530,6 +588,8 @@ pub(crate) fn open(
             id,
             Saved {
                 disk: Log {
+                    group,
+                    metrics: LogMetrics::default(),
                     membership: founding,
                     applied: base,
                     truncated: base,
@@ -542,10 +602,10 @@ pub(crate) fn open(
             },
         ));
     };
-    if stored != identity {
+    if stored != voters.join("\n").into_bytes() {
         return Err("write log belongs to another voter configuration".into());
     }
-    let id = match engine.get(SELF).map_err(|e| e.to_string())? {
+    let id = match engine.get(&key(group, SELF)).map_err(|e| e.to_string())? {
         Some(bytes) => u64::from_be_bytes(
             bytes
                 .as_slice()
@@ -553,17 +613,17 @@ pub(crate) fn open(
                 .map_err(|_| "write log member ID is corrupt")?,
         ),
         None => {
-            return Err(
-                "write log has its identity but no member ID: a log from before B-67 is unsupported; reset the node"
-                    .into(),
-            );
+            return Err("write log has its identity but no member ID".into());
         }
     };
-    let hard = match engine.get(HARD).map_err(|e| e.to_string())? {
+    let hard = match engine.get(&key(group, HARD)).map_err(|e| e.to_string())? {
         Some(bytes) => HardState::parse_from_bytes(&bytes).map_err(|e| e.to_string())?,
         None => return Err("write log has its identity but no hard state".into()),
     };
-    let snapshot = match engine.get(SNAPSHOT).map_err(|e| e.to_string())? {
+    let snapshot = match engine
+        .get(&key(group, SNAPSHOT))
+        .map_err(|e| e.to_string())?
+    {
         Some(bytes) => Snapshot::parse_from_bytes(&bytes).map_err(|e| e.to_string())?,
         None => return Err("write log has its identity but no snapshot".into()),
     };
@@ -578,12 +638,12 @@ pub(crate) fn open(
     let mut entries = Vec::new();
     let mut written = Vec::new();
     for item in engine
-        .scan(&KeyRange::prefix(ENTRY.to_vec()))
+        .scan(&KeyRange::prefix(key(group, ENTRY)))
         .map_err(|e| e.to_string())?
     {
-        let (key, bytes) = item.map_err(|e| e.to_string())?;
+        let (stored, bytes) = item.map_err(|e| e.to_string())?;
         let entry = Entry::parse_from_bytes(&bytes).map_err(|e| e.to_string())?;
-        if key[..] != entry_key(entry.index)[..] {
+        if stored != entry_key(group, entry.index) {
             return Err("write log entry stored under another index's key".into());
         }
         written.push((entry.index, entry.term));
@@ -601,6 +661,8 @@ pub(crate) fn open(
     }));
     let saved = Saved {
         disk: Log {
+            group,
+            metrics: LogMetrics::default(),
             membership,
             // Nothing is applied after a restart: the leader rebuilds from the cutoff.
             applied: point,
@@ -1373,6 +1435,7 @@ impl pb::writer_raft_server::WriterRaft for Service {
 /// sends it again once the node runs. Only an invitation counts: the leader sends one only to a learner it holds no
 /// progress for, so a blank node at a current member's address never takes over that member's ID and votes.
 pub struct Joining {
+    group: u64,
     pub(crate) voters: Vec<String>,
     pub(crate) engine: Arc<dyn StorageEngine>,
     pub(crate) joined: Mutex<Option<oneshot::Sender<u64>>>,
@@ -1381,11 +1444,13 @@ pub struct Joining {
 impl Joining {
     /// Serves until the group names this node's member ID, which the receiver gets once its log exists.
     pub fn new(
+        group: u64,
         voters: Vec<String>,
         engine: Arc<dyn StorageEngine>,
     ) -> (Self, oneshot::Receiver<u64>) {
         let (tx, rx) = oneshot::channel();
         let joining = Self {
+            group,
             voters,
             engine,
             joined: Mutex::new(Some(tx)),
@@ -1408,7 +1473,7 @@ impl pb::writer_raft_server::WriterRaft for Joining {
         }
         let mut joined = self.joined.lock().unwrap();
         if let Some(tx) = joined.take() {
-            if let Err(error) = join(&*self.engine, &self.voters, message.to) {
+            if let Err(error) = join(&*self.engine, self.group, &self.voters, message.to) {
                 *joined = Some(tx);
                 return Err(Status::failed_precondition(error));
             }
