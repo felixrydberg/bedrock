@@ -170,6 +170,22 @@ fn placement_error(status: tonic::Status) -> Error {
     }
 }
 
+/// Ensures a configured Worker secret resolver matches the host's configured region.
+fn validate_worker_secrets_region(
+    node_region: &str,
+    resolver_region: Option<&str>,
+) -> Result<(), ConfigError> {
+    if let Some(resolver_region) = resolver_region
+        && !node_region.is_empty()
+        && resolver_region != node_region
+    {
+        return Err(ConfigError(format!(
+            "worker_secrets local_region {resolver_region:?} does not match node region {node_region:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Customer code's executor: workerd when configured, otherwise one that refuses every spec.
 fn sandbox_executor(
     config: &ComputeConfig,
@@ -178,6 +194,12 @@ fn sandbox_executor(
     admin: &bedrock_lib::admin::Admin,
     worker_secrets: Option<Arc<bedrock_lib::crypto::secrets::WorkerSecretResolver>>,
 ) -> Result<Arc<dyn Executor>, ConfigError> {
+    validate_worker_secrets_region(
+        &config.node.location.region,
+        worker_secrets
+            .as_deref()
+            .map(bedrock_lib::crypto::secrets::WorkerSecretResolver::local_region),
+    )?;
     #[cfg(all(unix, not(madsim)))]
     if let Some(workerd) = config.workerd.clone() {
         if !bedrock_lib::deploy::is_date(&workerd.compatibility_date) {
@@ -247,6 +269,12 @@ pub async fn run_with_crypto(
     if config.relays.is_empty() {
         return Err(ConfigError("relays must not be empty".into()));
     }
+    validate_worker_secrets_region(
+        &config.node.location.region,
+        worker_secrets
+            .as_deref()
+            .map(bedrock_lib::crypto::secrets::WorkerSecretResolver::local_region),
+    )?;
     let node = &config.node;
     let (cell, dc) = (&node.location.cell, &node.location.dc);
     tracing::info!(node_id = %node.node_id, relays = ?config.relays, "starting bedrock-compute");

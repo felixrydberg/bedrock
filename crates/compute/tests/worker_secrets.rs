@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bedrock_compute::runtime::{Error, ExecutionSpec, Executor};
@@ -128,11 +130,16 @@ impl Bulks for MemoryBulks {
         dataset: &str,
         namespace: &str,
         changes: Changes,
-        _expected: Option<u64>,
+        expected: Option<u64>,
     ) -> Result<u64, cdn::Error> {
         assert_eq!(dataset, QUICKSILVER);
         assert_eq!(namespace, deploy::NAMESPACE);
         let mut state = self.0.lock().unwrap();
+        if let Some(expected) = expected
+            && expected != state.revision
+        {
+            return Err(cdn::Error::Conflict(state.revision));
+        }
         state.revision += 1;
         for (k, v) in changes {
             match v {
@@ -225,6 +232,7 @@ async fn setup_store() -> (Arc<Client>, MemoryBulks, Arc<RegionKeyProviders>) {
 #[derive(Default)]
 struct TestServices {
     deployment: Mutex<Deployment>,
+    deployment_revision: AtomicU64,
 }
 
 #[async_trait]
@@ -233,8 +241,17 @@ impl Services for TestServices {
         unreachable!()
     }
 
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
-        Ok(("dep-1".into(), self.deployment.lock().unwrap().clone()))
+    async fn deployment(
+        &self,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<(String, Deployment, u64), Error> {
+        Ok((
+            "dep-1".into(),
+            self.deployment.lock().unwrap().clone(),
+            self.deployment_revision.load(Ordering::SeqCst),
+        ))
     }
 
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
@@ -280,6 +297,7 @@ async fn missing_resolver_fails_closed_when_secrets_required() {
             secrets_version: 1,
             ..Default::default()
         })),
+        ..Default::default()
     });
     let executor = SandboxExecutor::new(test_sandbox(), services);
     assert!(matches!(
@@ -289,11 +307,29 @@ async fn missing_resolver_fails_closed_when_secrets_required() {
 }
 
 #[tokio::test]
+async fn allowed_regions_without_secrets_and_missing_resolver_fails_closed() {
+    let services = Arc::new(TestServices {
+        deployment: Mutex::new(deployment_with(&Settings {
+            secrets_version: 0,
+            allowed_regions: vec!["eu".into()],
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    let executor = SandboxExecutor::new(test_sandbox(), services);
+    assert!(matches!(
+        executor.start(worker_spec()).await,
+        Err(Error::Refused(msg)) if msg.contains("allowed_regions")
+    ));
+}
+
+#[tokio::test]
 async fn injects_secrets_without_leaking_key_material_and_rotates_cleanly() {
     let (client, bulks, providers) = setup_store().await;
     let eu_keks = BTreeMap::from([("eu".into(), KekRef::new("sim://eu/k1").unwrap())]);
 
     publish_worker_secrets(
+        &client,
         &bulks,
         &providers,
         SecretWriteRequest {
@@ -309,6 +345,7 @@ async fn injects_secrets_without_leaking_key_material_and_rotates_cleanly() {
     .await
     .unwrap();
     publish_worker_secrets(
+        &client,
         &bulks,
         &providers,
         SecretWriteRequest {
@@ -332,12 +369,13 @@ async fn injects_secrets_without_leaking_key_material_and_rotates_cleanly() {
     };
     let services = Arc::new(TestServices {
         deployment: Mutex::new(deployment_with(&v1_settings)),
+        ..Default::default()
     });
     let sandbox = test_sandbox();
     let resolver = Arc::new(WorkerSecretResolver::new(
         client,
         Arc::new(DekCache::new(DekCacheConfig::default())),
-        providers,
+        providers.clone(),
         "eu",
     ));
     let executor =
@@ -390,6 +428,7 @@ async fn us_host_refuses_eu_pinned_worker_and_binding_collision() {
     let (client, bulks, providers) = setup_store().await;
     let eu_keks = BTreeMap::from([("eu".into(), KekRef::new("sim://eu/k1").unwrap())]);
     publish_worker_secrets(
+        &client,
         &bulks,
         &providers,
         SecretWriteRequest {
@@ -411,6 +450,7 @@ async fn us_host_refuses_eu_pinned_worker_and_binding_collision() {
             secrets_version: 1,
             ..Default::default()
         })),
+        ..Default::default()
     });
     let us_resolver = Arc::new(WorkerSecretResolver::new(
         client.clone(),
@@ -457,4 +497,219 @@ async fn us_host_refuses_eu_pinned_worker_and_binding_collision() {
         eu_executor.start(worker_spec()).await,
         Err(Error::Refused(msg)) if msg.contains("collides with binding API_SECRET")
     ));
+}
+
+#[tokio::test]
+async fn secret_overrides_plain_var_with_same_name() {
+    let (client, bulks, providers) = setup_store().await;
+    let eu_keks = BTreeMap::from([("eu".into(), KekRef::new("sim://eu/k1").unwrap())]);
+    publish_worker_secrets(
+        &client,
+        &bulks,
+        &providers,
+        SecretWriteRequest {
+            tenant_id: "t1",
+            worker_id: "w1",
+            version: 1,
+            secrets: &BTreeMap::from([("SHARED_KEY".into(), "from-secret".into())]),
+            region_keks: &eu_keks,
+            home_region: "eu",
+            pinned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let settings = Settings {
+        vars: BTreeMap::from([
+            ("SHARED_KEY".into(), "from-var".into()),
+            ("PLAIN_ONLY".into(), "plain".into()),
+        ]),
+        secrets_version: 1,
+        ..Default::default()
+    };
+    let services = Arc::new(TestServices {
+        deployment: Mutex::new(deployment_with(&settings)),
+        ..Default::default()
+    });
+    let sandbox = test_sandbox();
+    let resolver = Arc::new(WorkerSecretResolver::new(
+        client,
+        Arc::new(DekCache::new(DekCacheConfig::default())),
+        providers.clone(),
+        "eu",
+    ));
+    let executor =
+        SandboxExecutor::new(sandbox.clone(), services.clone()).with_secret_resolver(resolver);
+
+    executor.start(worker_spec()).await.unwrap();
+    let env = sandbox.last_env().unwrap();
+    assert_eq!(
+        env.get("SHARED_KEY").map(String::as_str),
+        Some("from-secret")
+    );
+    assert_eq!(env.get("PLAIN_ONLY").map(String::as_str), Some("plain"));
+    let persisted = services.deployment.lock().unwrap().settings().unwrap();
+    assert_eq!(
+        persisted.vars.get("SHARED_KEY").map(String::as_str),
+        Some("from-var")
+    );
+}
+
+#[tokio::test]
+async fn deployment_revision_passed_to_secret_resolver_on_zero_min_revision() {
+    let (client, bulks, providers) = setup_store().await;
+    let eu_keks = BTreeMap::from([("eu".into(), KekRef::new("sim://eu/k1").unwrap())]);
+    publish_worker_secrets(
+        &client,
+        &bulks,
+        &providers,
+        SecretWriteRequest {
+            tenant_id: "t1",
+            worker_id: "w1",
+            version: 1,
+            secrets: &BTreeMap::from([("API_SECRET".into(), "fresh-secret".into())]),
+            region_keks: &eu_keks,
+            home_region: "eu",
+            pinned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Simulate a deployment observed at revision 5 while the secret replica is still at revision 1.
+    let services = Arc::new(TestServices {
+        deployment: Mutex::new(deployment_with(&Settings {
+            secrets_version: 1,
+            ..Default::default()
+        })),
+        deployment_revision: AtomicU64::new(5),
+    });
+    let sandbox = test_sandbox();
+    let resolver = Arc::new(WorkerSecretResolver::new(
+        client,
+        Arc::new(DekCache::new(DekCacheConfig::default())),
+        providers.clone(),
+        "eu",
+    ));
+    let executor = SandboxExecutor::new(sandbox.clone(), services).with_secret_resolver(resolver);
+
+    // min_revision == 0 (as on Durable Object wakes) still requires revision >= 5 from the secret store.
+    assert!(matches!(
+        executor.start(worker_spec()).await,
+        Err(Error::Handler(_))
+    ));
+
+    // Once the secret replica catches up to revision 5, resolution succeeds on a fresh client
+    // (the first call tripped the single-holder health breaker while the replica was behind).
+    bulks.0.lock().unwrap().revision = 5;
+    let fresh_admin = Admin::new();
+    let fresh_holder_addr = serve(tonic::transport::Server::builder().add_service(
+        rep_pb::reads_server::ReadsServer::new(TestHolder {
+            state: bulks.0.clone(),
+        }),
+    ))
+    .await;
+    let fresh_relay_addr = serve(tonic::transport::Server::builder().add_service(
+        rep_pb::relay_server::RelayServer::new(TestRelay {
+            table: routes_reply(&fresh_holder_addr),
+        }),
+    ))
+    .await;
+    let caught_up = Arc::new(Client::new(
+        &fresh_admin,
+        Arc::new(Peers::new(&fresh_admin)),
+        vec![fresh_relay_addr],
+        "fd-1".into(),
+    ));
+    let resolver = Arc::new(WorkerSecretResolver::new(
+        caught_up,
+        Arc::new(DekCache::new(DekCacheConfig::default())),
+        providers,
+        "eu",
+    ));
+    let services = Arc::new(TestServices {
+        deployment: Mutex::new(deployment_with(&Settings {
+            secrets_version: 1,
+            ..Default::default()
+        })),
+        deployment_revision: AtomicU64::new(5),
+    });
+    let executor = SandboxExecutor::new(sandbox.clone(), services).with_secret_resolver(resolver);
+    executor.start(worker_spec()).await.unwrap();
+    assert_eq!(
+        sandbox
+            .last_env()
+            .unwrap()
+            .get("API_SECRET")
+            .map(String::as_str),
+        Some("fresh-secret")
+    );
+}
+
+#[tokio::test]
+async fn background_compile_strips_plaintext_secrets_before_verification_launch() {
+    let (client, bulks, providers) = setup_store().await;
+    let eu_keks = BTreeMap::from([("eu".into(), KekRef::new("sim://eu/k1").unwrap())]);
+    publish_worker_secrets(
+        &client,
+        &bulks,
+        &providers,
+        SecretWriteRequest {
+            tenant_id: "t1",
+            worker_id: "w1",
+            version: 1,
+            secrets: &BTreeMap::from([("API_SECRET".into(), "do-not-retain".into())]),
+            region_keks: &eu_keks,
+            home_region: "eu",
+            pinned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let services = Arc::new(TestServices {
+        deployment: Mutex::new(deployment_with(&Settings {
+            vars: BTreeMap::from([("PLAIN_VAR".into(), "visible".into())]),
+            secrets_version: 1,
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    let mut sandbox = TestSandbox {
+        runtime: Some("test-1".into()),
+        ..Default::default()
+    };
+    sandbox.code.insert(
+        WORKER_CODE.to_vec(),
+        Arc::new(|_, _, _| Box::pin(async { Ok(pb::HttpResponse::default()) })),
+    );
+    let sandbox = Arc::new(sandbox);
+    let resolver = Arc::new(WorkerSecretResolver::new(
+        client,
+        Arc::new(DekCache::new(DekCacheConfig::default())),
+        providers.clone(),
+        "eu",
+    ));
+    let executor = SandboxExecutor::new(sandbox.clone(), services).with_secret_resolver(resolver);
+
+    executor.start(worker_spec()).await.unwrap();
+
+    // Wait for background compilation and its verification launch to complete.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sandbox.compiled_launches.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("background compile did not run verification launch");
+
+    assert_eq!(sandbox.compiles.load(Ordering::SeqCst), 1);
+    assert_eq!(sandbox.launches.load(Ordering::SeqCst), 2);
+    let verify_env = sandbox.last_env().unwrap();
+    assert_eq!(
+        verify_env.get("PLAIN_VAR").map(String::as_str),
+        Some("visible")
+    );
+    assert!(!verify_env.contains_key("API_SECRET"));
 }

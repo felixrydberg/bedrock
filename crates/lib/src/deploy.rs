@@ -363,8 +363,12 @@ pub fn active_key(worker_id: &str) -> Result<Vec<u8>, Error> {
 }
 
 /// `worker/{worker_id}/secrets/{version}`.
-pub fn secrets_key(worker_id: &str, version: u64) -> String {
-    format!("worker/{worker_id}/secrets/{version}")
+pub fn secrets_key(worker_id: &str, version: u64) -> Result<Vec<u8>, Error> {
+    id("worker", worker_id)?;
+    if version == 0 {
+        return Err(Error::Invalid("secret version must be >= 1".into()));
+    }
+    Ok(format!("worker/{worker_id}/secrets/{version}").into_bytes())
 }
 
 /// `host/{hostname}`. A hostname is canonical, as the Gateway looks it up: lowercase, without a port or a trailing dot.
@@ -397,9 +401,24 @@ pub async fn get(
     deployment_id: &str,
     min_revision: u64,
 ) -> Result<Option<Deployment>, Status> {
+    Ok(get_at(client, deployment_id, min_revision)
+        .await?
+        .map(|(record, _)| record))
+}
+
+/// [`get`] with the revision it was read at, so callers can read related records (such as Worker secrets) at least
+/// as fresh as the deployment record.
+pub async fn get_at(
+    client: &Client,
+    deployment_id: &str,
+    min_revision: u64,
+) -> Result<Option<(Deployment, u64)>, Status> {
     let key = deployment_key(deployment_id).map_err(|e| Status::invalid_argument(e.to_string()))?;
-    let record = decode(read(client, &key, min_revision).await?.value)?;
-    Ok(record.filter(|r| r.is(State::Live)))
+    let found = read(client, &key, min_revision).await?;
+    let record = decode(found.value)?;
+    Ok(record
+        .filter(|r| r.is(State::Live))
+        .map(|r| (r, found.revision)))
 }
 
 /// The `deployment_id` active for `worker_id` at `min_revision` or later, or `None` when there is none.

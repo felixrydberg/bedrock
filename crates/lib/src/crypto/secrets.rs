@@ -6,8 +6,10 @@ use std::future::Future;
 use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use prost::Message;
+use sha2::{Digest, Sha256};
 use tonic::{Code, Status};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -17,13 +19,17 @@ use crate::datasets::capabilities::QUICKSILVER;
 use crate::deploy::{self, SecretMap, WorkerSecretsBundle};
 
 use super::aead::{self, Aad};
-use super::cache::DekCache;
+use super::cache::{DekCache, DekScope};
 use super::metrics::CryptoMetrics;
 use super::providers::RegionKeyProviders;
 use super::records;
-use super::{CryptoError, Dek, KekRef, KeyVersion, WrappedDek};
+use super::{CryptoError, Dek, KekRef, KeyProvider, KeyVersion, WrappedDek};
 
 const WORKER_SECRET_DOMAIN: &str = "worker-secret";
+/// Optimistic-concurrency transactions retried after a conflict before failing as unavailable.
+const PLANS: u32 = 16;
+/// Transient read retries per step.
+const READ_ATTEMPTS: u32 = 4;
 
 /// Decrypted Worker `env` secrets whose values are zeroized on drop and redacted from `Debug`.
 #[derive(Clone, Default)]
@@ -91,11 +97,14 @@ pub struct SecretWriteRequest<'a> {
 }
 
 /// Encrypts `req.secrets` under a fresh 256-bit DEK, wraps that DEK for each entry in
-/// `req.region_keks`, and commits the [`WorkerSecretsBundle`] to `quicksilver/deployments`.
+/// `req.region_keks`, and commits the [`WorkerSecretsBundle`] to `quicksilver/deployments`
+/// with write-once immutability per `(worker_id, version)`.
 ///
 /// When `req.pinned` is true, only `req.region_keks` entries are wrapped (no fallback is added).
+/// Unpinned bundles must include `req.home_region` in `req.region_keks`.
 /// Never persists plaintext secrets or a plaintext DEK.
 pub async fn publish_worker_secrets<B: Bulks>(
+    client: &Client,
     bulks: &B,
     providers: &RegionKeyProviders,
     req: SecretWriteRequest<'_>,
@@ -116,7 +125,64 @@ pub async fn publish_worker_secrets<B: Bulks>(
     for region in req.region_keks.keys() {
         records::validate_segment("region", region)?;
     }
+    if !req.pinned && !req.region_keks.contains_key(req.home_region) {
+        return Err(CryptoError::InvalidInput(format!(
+            "unpinned worker secrets must include home_region {} in region_keks",
+            req.home_region
+        )));
+    }
+    let key = deploy::secrets_key(req.worker_id, req.version)
+        .map_err(|err| CryptoError::InvalidInput(err.to_string()))?;
 
+    let mut resolved_providers = Vec::with_capacity(req.region_keks.len());
+    for (region, kek_ref) in req.region_keks {
+        let provider = providers.resolve(region, kek_ref).map_err(|err| match err {
+            CryptoError::RegionDenied { region, .. } => CryptoError::RegionDenied {
+                worker: req.worker_id.to_owned(),
+                region,
+            },
+            other => other,
+        })?;
+        resolved_providers.push((region, kek_ref, provider));
+    }
+
+    let mut prepared: Option<(WorkerSecretsBundle, Vec<u8>)> = None;
+    let mut at = 0;
+    for _ in 0..PLANS {
+        let (existing, rev) = read_secret_slot(client, &key, at).await?;
+        if existing.is_some() {
+            return Err(CryptoError::InvalidInput(format!(
+                "secret version {} already exists for worker {}",
+                req.version, req.worker_id
+            )));
+        }
+        if prepared.is_none() {
+            let bundle = build_secret_bundle(&req, &resolved_providers).await?;
+            let encoded_bundle = bundle.encode_to_vec();
+            prepared = Some((bundle, encoded_bundle));
+        }
+        let encoded_bundle = prepared.as_ref().expect("bundle prepared").1.clone();
+        let changes = vec![(key.clone(), Some(encoded_bundle))];
+        match cdn::retry(|| {
+            bulks.commit(QUICKSILVER, deploy::NAMESPACE, changes.clone(), Some(rev))
+        })
+        .await
+        {
+            Ok(_) => return Ok(prepared.expect("bundle prepared").0),
+            Err(cdn::Error::Conflict(head)) => at = head,
+            Err(cdn::Error::Invalid(reason)) => return Err(CryptoError::InvalidInput(reason)),
+            Err(cdn::Error::Unavailable(reason)) => return Err(CryptoError::Unavailable(reason)),
+        }
+    }
+    Err(CryptoError::Unavailable(format!(
+        "secret records changed under {PLANS} plans in a row"
+    )))
+}
+
+async fn build_secret_bundle(
+    req: &SecretWriteRequest<'_>,
+    resolved_providers: &[(&String, &KekRef, Arc<dyn KeyProvider>)],
+) -> Result<WorkerSecretsBundle, CryptoError> {
     let secret_dek = Dek::generate();
     let derived = aead::derive_subkey(&secret_dek, WORKER_SECRET_DOMAIN, req.worker_id);
 
@@ -134,17 +200,22 @@ pub async fn publish_worker_secrets<B: Bulks>(
     let ciphertext = aead::encrypt(
         &derived,
         KeyVersion::first(),
-        &Aad::worker_secret(req.tenant_id, req.worker_id, req.version),
+        &Aad::worker_secret(
+            req.tenant_id,
+            req.worker_id,
+            req.version,
+            req.home_region,
+            req.pinned,
+        ),
         &encoded,
     )?;
 
     let mut wrapped_deks = BTreeMap::new();
     let mut kek_refs = BTreeMap::new();
-    for (region, kek_ref) in req.region_keks {
-        let provider = providers.resolve(region, kek_ref)?;
+    for (region, kek_ref, provider) in resolved_providers {
         let wrapped = provider.wrap(kek_ref, &secret_dek).await?;
-        wrapped_deks.insert(region.clone(), wrapped.into_bytes());
-        kek_refs.insert(region.clone(), kek_ref.as_str().to_owned());
+        wrapped_deks.insert((*region).clone(), wrapped.into_bytes());
+        kek_refs.insert((*region).clone(), kek_ref.as_str().to_owned());
     }
 
     let bundle = WorkerSecretsBundle {
@@ -161,18 +232,6 @@ pub async fn publish_worker_secrets<B: Bulks>(
     bundle
         .validate()
         .map_err(|status| CryptoError::InvalidInput(status.message().to_owned()))?;
-
-    let key = deploy::secrets_key(req.worker_id, req.version).into_bytes();
-    let changes = vec![(key, Some(bundle.encode_to_vec()))];
-    cdn::retry(|| bulks.commit(QUICKSILVER, deploy::NAMESPACE, changes.clone(), None))
-        .await
-        .map_err(|err| match err {
-            cdn::Error::Invalid(reason) => CryptoError::InvalidInput(reason),
-            cdn::Error::Conflict(head) => {
-                CryptoError::Unavailable(format!("secret write conflicted at revision {head}"))
-            }
-            cdn::Error::Unavailable(reason) => CryptoError::Unavailable(reason),
-        })?;
     Ok(bundle)
 }
 
@@ -235,14 +294,16 @@ impl WorkerSecretResolver {
             ));
         }
 
-        let path = deploy::secrets_key(worker_id, version);
+        let key = deploy::secrets_key(worker_id, version)
+            .map_err(|err| CryptoError::InvalidInput(err.to_string()))?;
+        let path = std::str::from_utf8(&key).expect("secrets_key is valid UTF-8");
         // Type-erase `client.get` so callers do not exceed async future recursion limits.
         let found: Pin<Box<dyn Future<Output = Result<Found, Status>> + Send + '_>> =
             Box::pin(self.client.get(
                 QUICKSILVER,
                 QUICKSILVER,
                 deploy::NAMESPACE,
-                path.as_bytes(),
+                &key,
                 min_revision,
             ));
         let found = found.await.map_err(status_to_crypto)?;
@@ -253,7 +314,7 @@ impl WorkerSecretResolver {
             )));
         }
         let Some(bytes) = found.value else {
-            return Err(CryptoError::NotFound(path));
+            return Err(CryptoError::NotFound(path.to_owned()));
         };
 
         let bundle = WorkerSecretsBundle::decode(bytes.as_slice())
@@ -301,17 +362,20 @@ impl WorkerSecretResolver {
                         worker: worker_id.to_owned(),
                         region,
                     },
+                    CryptoError::NotFound(reason) => CryptoError::Unavailable(reason),
                     other => other,
                 })?;
 
+        let wrapped_fp = wrapped_dek_fingerprint(raw_wrapped);
         let cache_tenant = format!(
-            "worker:{}:{tenant_id}:{}:{worker_id}:{version}",
+            "worker:{}:{tenant_id}:{}:{worker_id}:{version}:{wrapped_fp}",
             tenant_id.len(),
             worker_id.len()
         );
         let secret_dek = self
             .cache
-            .get_or_load(
+            .get_or_load_scoped(
+                DekScope::WorkerSecret,
                 &cache_tenant,
                 target_region,
                 KeyVersion::first(),
@@ -324,7 +388,13 @@ impl WorkerSecretResolver {
         let (_, plaintext) = match aead::decrypt(
             &derived,
             Some(KeyVersion::first()),
-            &Aad::worker_secret(tenant_id, worker_id, version),
+            &Aad::worker_secret(
+                tenant_id,
+                worker_id,
+                version,
+                &bundle.home_region,
+                bundle.pinned,
+            ),
             &bundle.ciphertext,
         ) {
             Ok(decrypted) => decrypted,
@@ -339,6 +409,51 @@ impl WorkerSecretResolver {
         let secret_map = SecretMap::decode(plaintext.as_slice())
             .map_err(|err| CryptoError::Corruption(format!("invalid secret map: {err}")))?;
         Ok(ResolvedSecrets::new(secret_map.entries))
+    }
+}
+
+fn wrapped_dek_fingerprint(raw_wrapped: &[u8]) -> String {
+    use std::fmt::Write;
+    let digest = Sha256::digest(raw_wrapped);
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+async fn read_secret_slot(
+    client: &Client,
+    key: &[u8],
+    min_revision: u64,
+) -> Result<(Option<Vec<u8>>, u64), CryptoError> {
+    let mut attempt = 1;
+    loop {
+        // Type-erase `client.get` so callers do not exceed async future recursion limits.
+        let found: Pin<Box<dyn Future<Output = Result<Found, Status>> + Send + '_>> =
+            Box::pin(client.get(
+                QUICKSILVER,
+                QUICKSILVER,
+                deploy::NAMESPACE,
+                key,
+                min_revision,
+            ));
+        match found.await.map_err(status_to_crypto) {
+            Ok(found) if found.revision < min_revision => {
+                let err = CryptoError::Unavailable(format!(
+                    "answered at revision {}, below {min_revision}",
+                    found.revision
+                ));
+                if attempt >= READ_ATTEMPTS {
+                    return Err(err);
+                }
+            }
+            Ok(found) => return Ok((found.value, found.revision)),
+            Err(CryptoError::Unavailable(_)) if attempt < READ_ATTEMPTS => {}
+            Err(err) => return Err(err),
+        }
+        tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
+        attempt += 1;
     }
 }
 

@@ -22,7 +22,8 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::os::unix::fs::DirBuilderExt;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -56,6 +57,29 @@ pub struct Workerd {
     reclaim: std::sync::Once,
 }
 
+/// Overwrites `path` with zeros, flushes data to storage, and unlinks it.
+fn scrub_and_remove(path: &Path) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let zeros = [0u8; 4096];
+        let mut remaining = len;
+        while remaining > 0 {
+            let chunk = remaining.min(zeros.len() as u64) as usize;
+            if file.write_all(&zeros[..chunk]).is_err() {
+                break;
+            }
+            remaining -= chunk as u64;
+        }
+        let _ = file.sync_data();
+    }
+    let _ = std::fs::remove_file(path);
+}
+
 /// Removes the bundle directories of hosts that are gone (a crash runs no `Drop`); a live host's stay.
 fn reclaim(root: &Path) {
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -77,6 +101,7 @@ fn reclaim(root: &Path) {
             && pid > 0
             && gone(pid)
         {
+            scrub_and_remove(&entry.path().join("settings.json"));
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -188,10 +213,21 @@ impl Sandbox for Workerd {
             }
         }
         drop(merged_vars);
+        let settings_path = dir.join("settings.json");
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&settings_path)
+                .map_err(io("files"))?;
+            file.write_all(&env_bytes).map_err(io("files"))?;
+        }
+        drop(env_bytes);
         for (name, contents) in [
             ("shim.js", SHIM.as_bytes()),
             ("user.js", bundle.code.as_ref()),
-            ("settings.json", env_bytes.as_slice()),
             ("config.capnp", config(&dir, date).as_bytes()),
         ] {
             std::fs::write(dir.join(name), contents).map_err(io("files"))?;
@@ -211,16 +247,16 @@ impl Sandbox for Workerd {
         let child = command.spawn().map_err(io("spawn"))?;
         *process.lock() = Some(child);
         let deadline = bedrock_lib::monotonic_now() + START;
-        while UnixStream::connect(process.dir.join("worker.sock"))
-            .await
-            .is_err()
-        {
+        let sock = process.dir.join("worker.sock");
+        while UnixStream::connect(&sock).await.is_err() {
             if !process.alive() || bedrock_lib::monotonic_now() > deadline {
                 let log = std::fs::read_to_string(process.dir.join("log")).unwrap_or_default();
                 return Err(Error::Handler(format!("workerd did not start: {log}")));
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        // workerd has embedded `settings.json` into isolate memory; scrub and unlink it from disk now.
+        scrub_and_remove(&settings_path);
         Ok(Arc::new(process))
     }
 }
@@ -302,21 +338,7 @@ impl Drop for Process {
             server.abort();
         }
         // Scrub `settings.json` (which holds merged plaintext secrets) before removing the directory.
-        let settings_path = self.dir.join("settings.json");
-        if let Ok(meta) = std::fs::metadata(&settings_path)
-            && let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(&settings_path)
-        {
-            use std::io::Write;
-            let zeros = [0u8; 4096];
-            let mut remaining = meta.len();
-            while remaining > 0 {
-                let chunk = remaining.min(zeros.len() as u64) as usize;
-                if file.write_all(&zeros[..chunk]).is_err() {
-                    break;
-                }
-                remaining -= chunk as u64;
-            }
-        }
+        scrub_and_remove(&self.dir.join("settings.json"));
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }

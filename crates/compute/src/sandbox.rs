@@ -123,6 +123,16 @@ impl Bundle {
             ..self.clone()
         })
     }
+
+    fn without_secrets(&self) -> Arc<Self> {
+        Arc::new(Self {
+            hash: self.hash,
+            code: self.code.clone(),
+            settings: self.settings.clone(),
+            compiled: self.compiled.clone(),
+            secrets: ResolvedSecrets::default(),
+        })
+    }
 }
 
 /// What an adapter's compiled output depends on besides the code (#99 / B-48).
@@ -360,14 +370,14 @@ pub trait HostChannel: Send + Sync {
 pub trait Services: Send + Sync {
     /// `actor_ns/{id}`.
     async fn namespace(&self, id: &str) -> Result<ActorNamespace, Error>;
-    /// The live deployment of `worker` at `min_revision` or later, and its ID: `deployment` when it is not empty,
-    /// otherwise the active one.
+    /// The live deployment of `worker` at `min_revision` or later, its ID, and the observed deployment revision:
+    /// `deployment` when it is not empty, otherwise the active one.
     async fn deployment(
         &self,
         worker: &str,
         deployment: &str,
         min_revision: u64,
-    ) -> Result<(String, Deployment), Error>;
+    ) -> Result<(String, Deployment, u64), Error>;
     /// `path`'s row in deployment `id`, readable from `cdn_revision`, or `None` when it has none.
     async fn path_row(
         &self,
@@ -458,7 +468,7 @@ impl Services for ClientServices {
         worker: &str,
         deployment: &str,
         min_revision: u64,
-    ) -> Result<(String, Deployment), Error> {
+    ) -> Result<(String, Deployment, u64), Error> {
         // A pinned id comes with the revision its caller saw it active at, so `min_revision` already reads its live record.
         let (id, revision) = if deployment.is_empty() {
             deploy::active_at(&self.client, worker, min_revision)
@@ -470,11 +480,13 @@ impl Services for ClientServices {
         } else {
             (deployment.to_owned(), min_revision)
         };
-        deploy::get(&self.client, &id, revision)
+        deploy::get_at(&self.client, &id, revision)
             .await
             .map_err(unavailable)?
-            .filter(|record| record.worker_id == worker)
-            .map(|record| (id.clone(), record))
+            .filter(|(record, _)| record.worker_id == worker)
+            .map(|(record, observed_revision)| {
+                (id.clone(), record, observed_revision.max(revision))
+            })
             .ok_or_else(|| {
                 Error::Unsupported(format!("no live deployment {id} of Worker {worker}"))
             })
@@ -684,7 +696,8 @@ impl SandboxExecutor {
         let loaded = self.sandbox.launch(source.clone()).await?;
         self.count(outcome);
         if outcome != "unreadable" {
-            self.compile(key, source);
+            let stripped = source.without_secrets();
+            self.compile(key, stripped);
         }
         Ok(loaded)
     }
@@ -731,7 +744,7 @@ impl SandboxExecutor {
         deployment: &str,
         min_revision: u64,
     ) -> Result<(Load, String, Deployment), Error> {
-        let (id, deployment) = self
+        let (id, deployment, deployment_revision) = self
             .services
             .deployment(worker, deployment, min_revision)
             .await?;
@@ -790,7 +803,7 @@ impl SandboxExecutor {
                             &deployment.owner,
                             worker,
                             settings.secrets_version,
-                            min_revision,
+                            min_revision.max(deployment_revision),
                         )
                         .await
                         .map_err(|err| crypto_error(worker, err))?;

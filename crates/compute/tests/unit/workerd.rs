@@ -1034,7 +1034,12 @@ impl Services for Streamed {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn deployment(
+        &self,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<(String, Deployment, u64), Error> {
         unreachable!()
     }
     async fn path_row(&self, _: &str, path: &str, _: u64) -> Result<Option<PathRow>, Error> {

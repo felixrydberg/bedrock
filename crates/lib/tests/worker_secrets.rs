@@ -8,21 +8,23 @@ use async_trait::async_trait;
 use bedrock_lib::admin::Admin;
 use bedrock_lib::cdn::{self, Bulks, Changes};
 use bedrock_lib::client::Client;
-use bedrock_lib::crypto::cache::{DekCache, DekCacheConfig};
+use bedrock_lib::crypto::aead::{self, Aad};
+use bedrock_lib::crypto::cache::{DekCache, DekCacheConfig, DekScope};
 use bedrock_lib::crypto::metrics::CryptoMetrics;
 use bedrock_lib::crypto::providers::RegionKeyProviders;
 use bedrock_lib::crypto::secrets::{
-    SecretWriteRequest, WorkerSecretResolver, publish_worker_secrets,
+    ResolvedSecrets, SecretWriteRequest, WorkerSecretResolver, publish_worker_secrets,
 };
 use bedrock_lib::crypto::sim::SimKeyProvider;
-use bedrock_lib::crypto::{CryptoError, KekRef, KeyProvider};
+use bedrock_lib::crypto::{CryptoError, Dek, KekRef, KeyProvider, KeyVersion};
 use bedrock_lib::datasets::capabilities::QUICKSILVER;
-use bedrock_lib::deploy::{self, Deployment, Settings, WorkerSecretsBundle};
+use bedrock_lib::deploy::{self, Deployment, SecretMap, Settings, WorkerSecretsBundle};
 use bedrock_lib::replication::pb;
 use bedrock_lib::replication::writer::{Persistence, Writer};
 use bedrock_lib::storage::sim::MemoryFactory;
 use bedrock_lib::transport::Peers;
 use prost::Message;
+use sha2::{Digest, Sha256};
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -262,7 +264,13 @@ fn setup_providers() -> (
 
 #[test]
 fn deploy_secret_key_bundle_and_settings_validation() {
-    assert_eq!(deploy::secrets_key("api", 3), "worker/api/secrets/3");
+    assert_eq!(
+        deploy::secrets_key("api", 3).unwrap(),
+        b"worker/api/secrets/3"
+    );
+    assert!(deploy::secrets_key("", 1).is_err());
+    assert!(deploy::secrets_key("a/b", 1).is_err());
+    assert!(deploy::secrets_key("api", 0).is_err());
 
     let valid = WorkerSecretsBundle {
         tenant_id: "t1".into(),
@@ -363,6 +371,7 @@ async fn multi_region_wrapping_survives_single_region_kms_outage() {
     let region_keks = BTreeMap::from([("eu".into(), eu_kek), ("us".into(), us_kek)]);
 
     publish_worker_secrets(
+        &cluster.client,
         &cluster.bulks,
         &providers,
         SecretWriteRequest {
@@ -414,6 +423,7 @@ async fn crypto_enforced_pinning_and_unpinned_home_fallback() {
     let secrets = BTreeMap::from([("TOKEN".into(), "eu-only-token".into())]);
 
     publish_worker_secrets(
+        &cluster.client,
         &cluster.bulks,
         &providers,
         SecretWriteRequest {
@@ -430,6 +440,7 @@ async fn crypto_enforced_pinning_and_unpinned_home_fallback() {
     .unwrap();
 
     publish_worker_secrets(
+        &cluster.client,
         &cluster.bulks,
         &providers,
         SecretWriteRequest {
@@ -478,6 +489,7 @@ async fn rotation_coexistence_no_plaintext_tamper_detection_and_cache_coalescing
     let v2_secret = "plaintext-secret-bravo-67890";
 
     publish_worker_secrets(
+        &cluster.client,
         &cluster.bulks,
         &providers,
         SecretWriteRequest {
@@ -493,6 +505,7 @@ async fn rotation_coexistence_no_plaintext_tamper_detection_and_cache_coalescing
     .await
     .unwrap();
     publish_worker_secrets(
+        &cluster.client,
         &cluster.bulks,
         &providers,
         SecretWriteRequest {
@@ -509,7 +522,7 @@ async fn rotation_coexistence_no_plaintext_tamper_detection_and_cache_coalescing
     .unwrap();
 
     // Neither plaintext secret value nor plaintext DEK may appear in the stored protobuf bytes.
-    let key_v1 = deploy::secrets_key("w1", 1).into_bytes();
+    let key_v1 = deploy::secrets_key("w1", 1).unwrap();
     let raw_v1 = cluster
         .state
         .lock()
@@ -582,7 +595,7 @@ async fn rotation_coexistence_no_plaintext_tamper_detection_and_cache_coalescing
         resolver.resolve("other-tenant", "w1", 1, 0).await,
         Err(CryptoError::Corruption(_))
     ));
-    let other_worker_key = deploy::secrets_key("other-worker", 1).into_bytes();
+    let other_worker_key = deploy::secrets_key("other-worker", 1).unwrap();
     cluster
         .state
         .lock()
@@ -630,4 +643,419 @@ async fn rotation_coexistence_no_plaintext_tamper_detection_and_cache_coalescing
         resolver.resolve("t1", "w1", 1, 0).await,
         Err(CryptoError::Corruption(_))
     ));
+}
+
+fn aead_failure_count(admin: &Admin) -> u64 {
+    admin
+        .render()
+        .lines()
+        .filter(|line| line.starts_with("bedrock_crypto_aead_failures_total{"))
+        .filter_map(|line| line.rsplit_once(' ')?.1.parse::<u64>().ok())
+        .sum()
+}
+
+fn hex_prefix_16(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+#[tokio::test]
+async fn tampered_pinned_flag_rejected_by_aead_and_increments_metric() {
+    let cluster = setup_cluster().await;
+    let (_, _, providers, eu_kek, _) = setup_providers();
+    let eu_only = BTreeMap::from([("eu".into(), eu_kek)]);
+    let secrets = BTreeMap::from([("TOKEN".into(), "eu-only-secret".into())]);
+
+    publish_worker_secrets(
+        &cluster.client,
+        &cluster.bulks,
+        &providers,
+        SecretWriteRequest {
+            tenant_id: "t1",
+            worker_id: "pinned-w",
+            version: 1,
+            secrets: &secrets,
+            region_keks: &eu_only,
+            home_region: "eu",
+            pinned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let metrics = Arc::new(CryptoMetrics::register(&cluster.admin, "c1", "us1"));
+    let us_resolver = WorkerSecretResolver::new(
+        cluster.client.clone(),
+        Arc::new(DekCache::new(DekCacheConfig::default())),
+        providers.clone(),
+        "us",
+    )
+    .with_metrics(metrics.clone());
+    let eu_resolver = WorkerSecretResolver::new(
+        cluster.client.clone(),
+        Arc::new(DekCache::new(DekCacheConfig::default())),
+        providers,
+        "eu",
+    )
+    .with_metrics(metrics);
+
+    assert!(matches!(
+        us_resolver.resolve("t1", "pinned-w", 1, 0).await,
+        Err(CryptoError::RegionDenied { .. })
+    ));
+    assert_eq!(aead_failure_count(&cluster.admin), 0);
+
+    // Flip `bundle.pinned` from `true` to `false` in storage to attempt a pinning bypass.
+    let key = deploy::secrets_key("pinned-w", 1).unwrap();
+    let raw = cluster
+        .state
+        .lock()
+        .unwrap()
+        .entries
+        .get(&key)
+        .unwrap()
+        .clone();
+    let mut tampered = WorkerSecretsBundle::decode(raw.as_slice()).unwrap();
+    assert!(tampered.pinned);
+    tampered.pinned = false;
+    cluster
+        .state
+        .lock()
+        .unwrap()
+        .entries
+        .insert(key, tampered.encode_to_vec());
+
+    assert!(matches!(
+        us_resolver.resolve("t1", "pinned-w", 1, 0).await,
+        Err(CryptoError::Corruption(_))
+    ));
+    assert_eq!(aead_failure_count(&cluster.admin), 1);
+
+    assert!(matches!(
+        eu_resolver.resolve("t1", "pinned-w", 1, 0).await,
+        Err(CryptoError::Corruption(_))
+    ));
+    assert_eq!(aead_failure_count(&cluster.admin), 2);
+}
+
+#[tokio::test]
+async fn shared_dek_cache_isolates_tenant_and_worker_secret_scopes_and_busts_on_wrapped_change() {
+    let cluster = setup_cluster().await;
+    let (eu, _, providers, eu_kek, _) = setup_providers();
+    let eu_only = BTreeMap::from([("eu".into(), eu_kek.clone())]);
+
+    let bundle = publish_worker_secrets(
+        &cluster.client,
+        &cluster.bulks,
+        &providers,
+        SecretWriteRequest {
+            tenant_id: "t1",
+            worker_id: "w1",
+            version: 1,
+            secrets: &BTreeMap::from([("API_SECRET".into(), "real-worker-secret".into())]),
+            region_keks: &eu_only,
+            home_region: "eu",
+            pinned: true,
+        },
+    )
+    .await
+    .unwrap();
+    eu.reset_counts();
+
+    let wrapped_fp = hex_prefix_16(&bundle.wrapped_deks["eu"]);
+    let colliding_tenant = format!("worker:2:t1:2:w1:1:{wrapped_fp}");
+    let shared_cache = Arc::new(DekCache::new(DekCacheConfig::default()));
+
+    // Populate DekScope::Tenant with the exact formatted tenant key used by WorkerSecretResolver.
+    let decoy = shared_cache
+        .get_or_load_scoped(
+            DekScope::Tenant,
+            &colliding_tenant,
+            "eu",
+            KeyVersion::first(),
+            "sim-eu",
+            || async { Ok(Dek::from_bytes([0xaa; 32])) },
+        )
+        .await
+        .unwrap();
+    assert_eq!(decoy.as_bytes(), &[0xaa; 32]);
+
+    let resolver = WorkerSecretResolver::new(
+        cluster.client.clone(),
+        shared_cache.clone(),
+        providers.clone(),
+        "eu",
+    );
+    let resolved = resolver.resolve("t1", "w1", 1, 0).await.unwrap();
+    assert_eq!(
+        resolved.get("API_SECRET").map(String::as_str),
+        Some("real-worker-secret")
+    );
+    assert_eq!(eu.unwrap_count(), 1);
+
+    // The DekScope::Tenant entry must remain untouched and distinct.
+    let still_decoy = shared_cache
+        .get_or_load_scoped(
+            DekScope::Tenant,
+            &colliding_tenant,
+            "eu",
+            KeyVersion::first(),
+            "sim-eu",
+            || async { panic!("Tenant scope entry must still hit cache") },
+        )
+        .await
+        .unwrap();
+    assert_eq!(still_decoy.as_bytes(), &[0xaa; 32]);
+
+    // If storage ever replaces the bundle with a new wrapped DEK, the fingerprint busts the cache.
+    let replacement_dek = Dek::generate();
+    let replacement_derived = aead::derive_subkey(&replacement_dek, "worker-secret", "w1");
+    let replacement_plain = SecretMap {
+        entries: BTreeMap::from([("API_SECRET".into(), "replaced-worker-secret".into())]),
+    }
+    .encode_to_vec();
+    let replacement_ct = aead::encrypt(
+        &replacement_derived,
+        KeyVersion::first(),
+        &Aad::worker_secret("t1", "w1", 1, "eu", true),
+        &replacement_plain,
+    )
+    .unwrap();
+    let replacement_wrapped = eu.wrap(&eu_kek, &replacement_dek).await.unwrap();
+    let replacement_bundle = WorkerSecretsBundle {
+        ciphertext: replacement_ct,
+        wrapped_deks: BTreeMap::from([("eu".into(), replacement_wrapped.into_bytes())]),
+        ..bundle
+    };
+    let key = deploy::secrets_key("w1", 1).unwrap();
+    cluster
+        .state
+        .lock()
+        .unwrap()
+        .entries
+        .insert(key, replacement_bundle.encode_to_vec());
+
+    let updated = resolver.resolve("t1", "w1", 1, 0).await.unwrap();
+    assert_eq!(
+        updated.get("API_SECRET").map(String::as_str),
+        Some("replaced-worker-secret")
+    );
+    assert_eq!(eu.unwrap_count(), 2);
+}
+
+#[tokio::test]
+async fn publish_rejects_duplicate_version_overwrite() {
+    let cluster = setup_cluster().await;
+    let (_, _, providers, eu_kek, _) = setup_providers();
+    let eu_only = BTreeMap::from([("eu".into(), eu_kek)]);
+
+    publish_worker_secrets(
+        &cluster.client,
+        &cluster.bulks,
+        &providers,
+        SecretWriteRequest {
+            tenant_id: "t1",
+            worker_id: "w1",
+            version: 1,
+            secrets: &BTreeMap::from([("API_SECRET".into(), "immutable-v1".into())]),
+            region_keks: &eu_only,
+            home_region: "eu",
+            pinned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let dup = publish_worker_secrets(
+        &cluster.client,
+        &cluster.bulks,
+        &providers,
+        SecretWriteRequest {
+            tenant_id: "t1",
+            worker_id: "w1",
+            version: 1,
+            secrets: &BTreeMap::from([("API_SECRET".into(), "overwritten-v1".into())]),
+            region_keks: &eu_only,
+            home_region: "eu",
+            pinned: true,
+        },
+    )
+    .await;
+    assert!(matches!(
+        dup,
+        Err(CryptoError::InvalidInput(ref msg)) if msg.contains("already exists")
+    ));
+
+    // Version 2 for the same worker and version 1 for another worker still succeed.
+    publish_worker_secrets(
+        &cluster.client,
+        &cluster.bulks,
+        &providers,
+        SecretWriteRequest {
+            tenant_id: "t1",
+            worker_id: "w1",
+            version: 2,
+            secrets: &BTreeMap::from([("API_SECRET".into(), "immutable-v2".into())]),
+            region_keks: &eu_only,
+            home_region: "eu",
+            pinned: true,
+        },
+    )
+    .await
+    .unwrap();
+    publish_worker_secrets(
+        &cluster.client,
+        &cluster.bulks,
+        &providers,
+        SecretWriteRequest {
+            tenant_id: "t1",
+            worker_id: "w2",
+            version: 1,
+            secrets: &BTreeMap::from([("API_SECRET".into(), "other-worker-v1".into())]),
+            region_keks: &eu_only,
+            home_region: "eu",
+            pinned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let resolver = WorkerSecretResolver::new(
+        cluster.client.clone(),
+        Arc::new(DekCache::new(DekCacheConfig::default())),
+        providers,
+        "eu",
+    );
+    let got = resolver.resolve("t1", "w1", 1, 0).await.unwrap();
+    assert_eq!(
+        got.get("API_SECRET").map(String::as_str),
+        Some("immutable-v1")
+    );
+}
+
+#[tokio::test]
+async fn unpinned_home_region_check_kek_redaction_missing_provider_and_debug_redaction() {
+    let cluster = setup_cluster().await;
+    let (_, us, providers, eu_kek, us_kek) = setup_providers();
+    let secrets = BTreeMap::from([("API_SECRET".into(), "top-secret-value".into())]);
+
+    // Unpinned bundle missing home_region in region_keks is rejected.
+    let missing_home = publish_worker_secrets(
+        &cluster.client,
+        &cluster.bulks,
+        &providers,
+        SecretWriteRequest {
+            tenant_id: "t1",
+            worker_id: "w-unpinned",
+            version: 1,
+            secrets: &secrets,
+            region_keks: &BTreeMap::from([("us".into(), us_kek.clone())]),
+            home_region: "eu",
+            pinned: false,
+        },
+    )
+    .await;
+    assert!(matches!(missing_home, Err(CryptoError::InvalidInput(_))));
+
+    // Region mismatch in publish_worker_secrets redacts kek_ref to worker_id.
+    let mismatched_ref = KekRef::new("sim://us/private-kek-name-123").unwrap();
+    let pub_mismatch = publish_worker_secrets(
+        &cluster.client,
+        &cluster.bulks,
+        &providers,
+        SecretWriteRequest {
+            tenant_id: "t1",
+            worker_id: "w-mismatch",
+            version: 1,
+            secrets: &secrets,
+            region_keks: &BTreeMap::from([("eu".into(), mismatched_ref)]),
+            home_region: "eu",
+            pinned: true,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        pub_mismatch,
+        CryptoError::RegionDenied { ref worker, ref region }
+            if worker == "w-mismatch" && region == "eu"
+    ));
+    assert!(!pub_mismatch.to_string().contains("private-kek-name-123"));
+
+    // Publish valid EU bundle, then test missing regional provider -> CryptoError::Unavailable.
+    let eu_only = BTreeMap::from([("eu".into(), eu_kek)]);
+    let bundle = publish_worker_secrets(
+        &cluster.client,
+        &cluster.bulks,
+        &providers,
+        SecretWriteRequest {
+            tenant_id: "t1",
+            worker_id: "w-eu",
+            version: 1,
+            secrets: &secrets,
+            region_keks: &eu_only,
+            home_region: "eu",
+            pinned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let us_only_providers =
+        Arc::new(RegionKeyProviders::new().with_region("us", us as Arc<dyn KeyProvider>));
+    let missing_provider_resolver = WorkerSecretResolver::new(
+        cluster.client.clone(),
+        Arc::new(DekCache::new(DekCacheConfig::default())),
+        us_only_providers,
+        "eu",
+    );
+    assert!(matches!(
+        missing_provider_resolver.resolve("t1", "w-eu", 1, 0).await,
+        Err(CryptoError::Unavailable(_))
+    ));
+
+    // Region mismatch in stored bundle during resolve also redacts kek_ref to worker_id.
+    let mut bad_kek_bundle = bundle;
+    bad_kek_bundle
+        .kek_refs
+        .insert("eu".into(), "sim://us/stored-private-kek-456".into());
+    let key = deploy::secrets_key("w-eu", 1).unwrap();
+    cluster
+        .state
+        .lock()
+        .unwrap()
+        .entries
+        .insert(key, bad_kek_bundle.encode_to_vec());
+    let eu_resolver = WorkerSecretResolver::new(
+        cluster.client.clone(),
+        Arc::new(DekCache::new(DekCacheConfig::default())),
+        providers,
+        "eu",
+    );
+    let resolve_mismatch = eu_resolver.resolve("t1", "w-eu", 1, 0).await.unwrap_err();
+    assert!(matches!(
+        resolve_mismatch,
+        CryptoError::RegionDenied { ref worker, ref region }
+            if worker == "w-eu" && region == "eu"
+    ));
+    assert!(
+        !resolve_mismatch
+            .to_string()
+            .contains("stored-private-kek-456")
+    );
+
+    // ResolvedSecrets Debug output redacts both keys and values.
+    let resolved = ResolvedSecrets::new(BTreeMap::from([(
+        "TOP_SECRET_KEY".into(),
+        "top-secret-value".into(),
+    )]));
+    let debug = format!("{resolved:?}");
+    assert_eq!(debug, "ResolvedSecrets([REDACTED])");
+    assert!(!debug.contains("TOP_SECRET_KEY"));
+    assert!(!debug.contains("top-secret-value"));
 }

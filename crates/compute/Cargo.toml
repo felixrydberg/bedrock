@@ -30,7 +30,6 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 libc = "0.2"
-zeroize.workspace = true
 
 [dev-dependencies]
 bedrock-compute = { path = ".", features = ["test-support"] }
