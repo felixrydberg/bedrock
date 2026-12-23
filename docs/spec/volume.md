@@ -60,7 +60,8 @@ after a disk wipe. S-03 (#111), S-04 (#112) and S-06 (#114) implement it.
   Durable Object binding naming a cron actor would. A slot whose log holds an entry refuses reservations and claims of
   another kind than its writer's (`WrongKind`), so a refused call leaves the kind its alarm Wakes are sent with. An
   entry needs a claim quorum, so once one is on a quorum no other kind wins a claim, even before the slots know that it
-  committed. A claim that wrote no entry fixes nothing. The first kind to commit an entry keeps the actor: the slots
+  committed. The claim check alone keeps `KindKept`; the reservation check keeps a refused call from using up an epoch.
+  A claim that wrote no entry fixes nothing. The first kind to commit an entry keeps the actor: the slots
   cannot tell which kind was meant (`NeverOther` shows it).
 
 Messages are abstract. A grant the holder has received stays counted after the slot that sent it is wiped or hands
@@ -111,13 +112,13 @@ The third epoch multiplies the state space, so each config gets the bounds its c
 | `volume-wipe` | wipe | 2 | 2 | Two competing claims around the wipe |
 | `volume-topology` | topology | 2 | 1 | One claim per version is enough for the joint-majority checks |
 | `volume-truncate` | truncate | 2 | 2 | Two entries let a slot match the holder's log in part and truncate in part |
-| `volume-kinds` | wipe | 3 | 2 | Two hosts calling the actor as different kinds, one of which claims twice, around a wipe |
+| `volume-kinds` | wipe | 2 | 1 | One claim per kind and its first entry are enough for all three bugs; the wipe checks that a copied log keeps its kind |
 | `volume-delete-wipe` | wipe | 2 | 2 | A `DELETE` around a wipe and the repair that copies its tombstone |
 | `volume-delete-handoff` | handoff | 2 | 2 | A `DELETE` around a range handoff |
 | `volume-delete-truncate` | truncate | 2 | 2 | A `DELETE` learned through a refused append, with truncation and skips |
 
-Two hosts, symmetric except in `volume-kinds`. `MaxEpoch 3` with `MaxLen 2` grew past 38 million distinct states for `handoff` without
-finishing.
+Two hosts, symmetric except in `volume-kinds`. `MaxEpoch 3` with `MaxLen 2` grew past 38 million distinct states for
+`handoff`, and past 61 million for `volume-kinds`, without finishing.
 
 ## Model choices to confirm in S-03
 
