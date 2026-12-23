@@ -160,15 +160,17 @@ struct Progress {
 pub struct Proven(Arc<Mutex<Progress>>);
 
 impl Proven {
-    /// A proof, as of now, that the writer's head of the namespace is `head`, for a range stream that covers every point
-    /// and has applied `applied`, `validated` or not. For tests outside this crate.
+    /// A proof, as of now, that the writer's head of the namespace is `head`, for the namespace's stream and a range
+    /// stream that covers every point, which have applied `applied`, `validated` or not. For tests outside this crate.
     #[cfg(any(test, feature = "test-support"))]
     pub fn with(dataset: &str, namespace: &str, head: u64, applied: u64, validated: bool) -> Self {
         let proven = Proven::default();
         {
             let mut state = proven.0.lock().unwrap();
-            let scope = (dataset.to_owned(), namespace.to_owned(), Some((0, 0)));
-            state.scopes.insert(scope, (applied, None, validated));
+            for range in [None, Some((0, 0))] {
+                let scope = (dataset.to_owned(), namespace.to_owned(), range);
+                state.scopes.insert(scope, (applied, None, validated));
+            }
             state
                 .fresh
                 .prove((dataset.to_owned(), namespace.to_owned()));
