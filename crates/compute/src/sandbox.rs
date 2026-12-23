@@ -1072,11 +1072,15 @@ impl HostChannel for Gate {
             ));
         }
         // The permit is held until a failure is recorded, so the closing gate sees it.
-        // A call out ends with the event. Storage ops are not cancelled: a commit left half-way fences the storage.
+        // A call out ends with the event; a stub's a second sooner, so the code can still answer its failure. Storage ops are not cancelled: a commit left half-way fences the storage.
         let remote = matches!(
             op,
             HostOp::Fetch { .. } | HostOp::D1 { .. } | HostOp::Kv { .. } | HostOp::Asset { .. }
         );
+        let until = match op {
+            HostOp::Fetch { .. } => self.deadline - STUB_MARGIN,
+            _ => self.deadline,
+        };
         // Boxed: a stub's call nests another event's future in this one.
         let handled =
             Box::pin(
@@ -1085,9 +1089,7 @@ impl HostChannel for Gate {
             );
         let handled = if remote {
             // madsim has no `timeout_at`.
-            let left = self
-                .deadline
-                .saturating_duration_since(bedrock_lib::monotonic_now());
+            let left = until.saturating_duration_since(bedrock_lib::monotonic_now());
             tokio::time::timeout(left, handled)
                 .await
                 .unwrap_or_else(|_| {
@@ -1135,6 +1137,7 @@ type ActorKey = (String, String);
 /// The header with a stub `fetch`'s chain of waiting objects, as JSON.
 const CALLERS: &str = "bedrock-callers";
 const MAX_CALLERS: usize = 16;
+const STUB_MARGIN: Duration = Duration::from_secs(1);
 /// Retries of an alarm handler a limit stopped, as Cloudflare's.
 pub const ALARM_RETRIES: u32 = 6;
 
