@@ -95,7 +95,7 @@ fn source() -> Arc<Store> {
             epoch: 1,
             changes: vec![pb::Change {
                 key: format!("k{seq}").into_bytes(),
-                value: Some(vec![1]),
+                value: Some(vec![1].into()),
             }],
             ..Default::default()
         })

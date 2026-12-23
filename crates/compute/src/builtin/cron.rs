@@ -137,7 +137,7 @@ impl Cron {
         let at = state.next()?.map_or(recheck, |(_, due)| due.min(recheck));
         let change = pb::Change {
             key: STATE.to_vec(),
-            value: Some(state.encode_to_vec()),
+            value: Some(state.encode_to_vec().into()),
         };
         self.storage
             .commit_with_alarm(vec![change], Some(at))

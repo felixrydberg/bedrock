@@ -123,7 +123,7 @@ async fn open(host: &Arc<Host>, actor: pb::Actor) -> Writer {
 fn change(key: &str, n: u64) -> Vec<pb::Change> {
     vec![pb::Change {
         key: key.as_bytes().to_vec(),
-        value: Some(n.to_be_bytes().to_vec()),
+        value: Some(n.to_be_bytes().to_vec().into()),
     }]
 }
 
@@ -500,7 +500,7 @@ async fn reads(fingerprint: &Fingerprint, next: &mut usize, nodes: &[NodeHandle]
             let pages: Vec<pb::Change> = (64u32..70)
                 .map(|p| pb::Change {
                     key: p.to_be_bytes().to_vec(),
-                    value: Some(vec![p as u8]),
+                    value: Some(vec![p as u8].into()),
                 })
                 .collect();
             writer.commit(pages, None, 13).await.unwrap();

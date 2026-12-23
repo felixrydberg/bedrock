@@ -234,7 +234,7 @@ impl Counter {
     fn change(value: u64) -> Vec<pb::Change> {
         vec![pb::Change {
             key: b"n".to_vec(),
-            value: Some(value.to_be_bytes().to_vec()),
+            value: Some(value.to_be_bytes().to_vec().into()),
         }]
     }
 

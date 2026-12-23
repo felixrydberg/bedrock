@@ -117,7 +117,7 @@ impl Instance for Counter {
             let next = current + 1;
             let change = pb::Change {
                 key: b"n".to_vec(),
-                value: Some(next.to_be_bytes().to_vec()),
+                value: Some(next.to_be_bytes().to_vec().into()),
             };
             self.storage.commit(vec![change]).await?;
             self.value = Some(next);
