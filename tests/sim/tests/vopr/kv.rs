@@ -555,7 +555,7 @@ async fn delete(run: &Arc<Run>, namespace: &Namespace) -> Option<u64> {
             }
             // An earlier attempt finished unheard.
             Some((404, _, _)) if repeated => {
-                if let Some(revision) = unlisted(run, namespace).await {
+                if let Some(revision) = removed(run, namespace) {
                     break revision;
                 }
             }
@@ -611,19 +611,18 @@ async fn delete(run: &Arc<Run>, namespace: &Namespace) -> Option<u64> {
     Some(revision)
 }
 
-/// The revision of a listing that no longer shows `namespace`, read at its creation's revision or later.
-async fn unlisted(run: &Run, namespace: &Namespace) -> Option<u64> {
-    let minimum = namespace.created;
-    let path = format!("{}?per_page=1000&min_revision={minimum}", namespaces());
-    let (200, _, answer) = http(run, "GET", &path, &[], Vec::new()).await? else {
-        return None;
-    };
-    let answer = json_of(&answer);
-    let mut listed = answer["result"].as_array().unwrap().iter();
-    if listed.any(|n| n["id"] == namespace.id.as_str()) {
-        return None;
-    }
-    answer["result_info"]["revision"].as_u64()
+/// A directory revision at which the history shows `namespace` removed, for a delete whose answer was lost. A listing's
+/// revision would not do: it is the lowest of the ranges read, and the removal may be later.
+fn removed(run: &Run, namespace: &Namespace) -> Option<u64> {
+    let stream = infrastructure();
+    let history = run.history.lock().unwrap();
+    let known = history.known_through(&stream);
+    let removed = known > namespace.created
+        && !history.blind(&stream, known)
+        && history
+            .value_at(&stream, known, &record_key(&namespace.id))
+            .is_none();
+    removed.then_some(known)
 }
 
 /// At its deletion's directory revision a namespace refuses writes and reads as not found.
