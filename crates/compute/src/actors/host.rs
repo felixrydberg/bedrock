@@ -275,36 +275,35 @@ impl ActorHost {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let mut evicted = 0;
-        for (key, cell) in entries {
-            let storage = {
-                let mut current = cell.lock().await;
-                let matches = current
-                    .as_ref()
-                    .and_then(|awake| awake.actor_keys.as_ref())
-                    .is_some_and(|k| k.tenant_id() == tenant_id && k.region() == region);
-                if matches {
-                    let awake = current.take().expect("matched awake actor");
-                    if let Some(keys) = &awake.actor_keys {
-                        keys.clear_subkeys();
+        let evicted =
+            futures_util::future::join_all(entries.into_iter().map(|(key, cell)| async move {
+                let mut count = 0usize;
+                let storage = {
+                    let mut current = cell.lock().await;
+                    let matches = current
+                        .as_ref()
+                        .and_then(|awake| awake.actor_keys.as_ref())
+                        .is_some_and(|k| k.tenant_id() == tenant_id && k.region() == region);
+                    if matches {
+                        let awake = current.take().expect("matched awake actor");
+                        if let Some(keys) = &awake.actor_keys {
+                            keys.clear_subkeys();
+                        }
+                        count = 1;
+                        awake.stop().await
+                    } else {
+                        None
                     }
-                    let storage = awake.stop().await;
-                    if let Some(storage) = &storage {
-                        storage.evict_crypto_state();
-                    }
-                    evicted += 1;
-                    storage
-                } else {
-                    None
+                };
+                if let Some(storage) = storage {
+                    release(storage).await;
                 }
-            };
-            if let Some(storage) = storage {
-                release(storage).await;
-            }
-            drop(cell);
-            self.0.forget(&key);
-        }
-        evicted
+                drop(cell);
+                self.0.forget(&key);
+                count
+            }))
+            .await;
+        evicted.into_iter().sum()
     }
 
     /// Polls revocation status for unique `(tenant_id, region)` pairs of currently awake actors.
@@ -315,7 +314,11 @@ impl ActorHost {
         let cells: Vec<Cell> = self.0.lock().values().cloned().collect();
         let mut pairs = BTreeSet::new();
         for cell in cells {
-            let current = cell.lock().await;
+            // Skip locked cells (e.g. a cold wake in progress); a waking actor fails
+            // `unwrap_for_actor` on revocation or is polled on the next tick.
+            let Ok(current) = cell.try_lock() else {
+                continue;
+            };
             if let Some(keys) = current.as_ref().and_then(|awake| awake.actor_keys.as_ref()) {
                 pairs.insert((keys.tenant_id().to_owned(), keys.region().to_owned()));
             }
@@ -384,6 +387,7 @@ impl Inner {
                     return Err(vol_err.into());
                 }
                 (Err(vol_err), Err(crypto_err)) => {
+                    self.placement.failed(actor, version, &vol_err);
                     if matches!(
                         crypto_err,
                         CryptoError::Revoked { .. }
@@ -392,7 +396,6 @@ impl Inner {
                     ) {
                         return Err(crypto_error_to_runtime(crypto_err));
                     }
-                    self.placement.failed(actor, version, &vol_err);
                     return Err(vol_err.into());
                 }
             }
@@ -834,6 +837,12 @@ impl Awake {
         }
         let instance = self.instance.lock().await.take();
         drop(instance);
+        if let Some(keys) = &self.actor_keys {
+            keys.clear_subkeys();
+        }
+        if let Some(storage) = &storage {
+            storage.evict_crypto_state();
+        }
         storage
     }
 }

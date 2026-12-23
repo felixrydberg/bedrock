@@ -52,6 +52,7 @@ impl ActorTenantResolver for QuicksilverTenantResolver {
             .map_err(|_| CryptoError::InvalidInput(format!("unknown actor kind {}", actor.kind)))?;
         match kind {
             Kind::Kv => {
+                let region = actor_region(&actor.id)?;
                 let directory = kv::DirectoryView::new(self.client.clone());
                 let record = directory
                     .record(&actor.namespace, 0)
@@ -63,12 +64,25 @@ impl ActorTenantResolver for QuicksilverTenantResolver {
                         actor.namespace
                     )));
                 }
+                if region != record.home_region {
+                    return Err(CryptoError::InvalidInput(format!(
+                        "KV actor {} region {} does not match namespace {} home_region {}",
+                        actor.id, region, actor.namespace, record.home_region
+                    )));
+                }
                 Ok(ActorTenant {
                     tenant_id: record.tenant,
                     region: record.home_region,
                 })
             }
             Kind::D1 => {
+                if actor.namespace != d1::NAMESPACE_ID {
+                    return Err(CryptoError::InvalidInput(format!(
+                        "D1 actor {} has unexpected namespace {}",
+                        actor.id, actor.namespace
+                    )));
+                }
+                let region = actor_region(&actor.id)?;
                 let (record, _) = d1::read(&self.client, &actor.id, 0)
                     .await
                     .map_err(status_to_crypto)?;
@@ -81,16 +95,23 @@ impl ActorTenantResolver for QuicksilverTenantResolver {
                 }
                 Ok(ActorTenant {
                     tenant_id: db.owner,
-                    region: actor_region(&actor.id)?,
+                    region,
                 })
             }
             Kind::Do => {
+                let region = actor_region(&actor.id)?;
                 let (ns, _) = ActorNamespace::read(&self.client, &actor.namespace, 0)
                     .await
                     .map_err(actors_error_to_crypto)?;
                 let ns = ns.ok_or_else(|| {
                     CryptoError::NotFound(format!("actor_ns/{}", actor.namespace))
                 })?;
+                if ns.kind != Kind::Do as i32 {
+                    return Err(CryptoError::InvalidInput(format!(
+                        "actor namespace {} has kind {}, expected DO",
+                        actor.namespace, ns.kind
+                    )));
+                }
                 if ns.worker.is_empty() {
                     return Err(CryptoError::InvalidInput(format!(
                         "actor namespace {} has empty worker",
@@ -105,6 +126,12 @@ impl ActorTenantResolver for QuicksilverTenantResolver {
                     .await
                     .map_err(status_to_crypto)?
                     .ok_or_else(|| CryptoError::NotFound(format!("deployment/{deployment_id}")))?;
+                if deployment.worker_id != ns.worker {
+                    return Err(CryptoError::InvalidInput(format!(
+                        "deployment {deployment_id} belongs to worker {}, expected {}",
+                        deployment.worker_id, ns.worker
+                    )));
+                }
                 if deployment.owner.is_empty() {
                     return Err(CryptoError::InvalidInput(format!(
                         "deployment {deployment_id} has empty owner"
@@ -112,7 +139,7 @@ impl ActorTenantResolver for QuicksilverTenantResolver {
                 }
                 Ok(ActorTenant {
                     tenant_id: deployment.owner,
-                    region: actor_region(&actor.id)?,
+                    region,
                 })
             }
             other => Err(CryptoError::InvalidInput(format!(
@@ -167,14 +194,17 @@ impl ActorCrypto {
             .resolve(&tenant.tenant_id, &tenant.region, None)
             .await?;
         let derived = Arc::new(aead::derive_subkey(&dek, "actor", &actor.id));
-        let mut subkeys = BTreeMap::new();
-        subkeys.insert(active_version, derived);
+        let mut keys = BTreeMap::new();
+        keys.insert(active_version, derived);
         Ok(Arc::new(ActorKeyRing {
             actor_id: actor.id.clone(),
             tenant_id: tenant.tenant_id,
             region: tenant.region,
             active_version,
-            subkeys: Mutex::new(subkeys),
+            subkeys: Mutex::new(SubkeyState {
+                evicted: false,
+                keys,
+            }),
             key_resolver: self.key_resolver.clone(),
             metrics: self.metrics.clone(),
         }))
@@ -185,29 +215,34 @@ impl ActorCrypto {
     }
 }
 
+struct SubkeyState {
+    evicted: bool,
+    keys: BTreeMap<KeyVersion, Arc<DerivedKey>>,
+}
+
 /// Per-actor ring of domain-separated HKDF-SHA256 subkeys, zeroized on drop and redacted from `Debug`.
 pub struct ActorKeyRing {
     actor_id: String,
     tenant_id: String,
     region: String,
     active_version: KeyVersion,
-    subkeys: Mutex<BTreeMap<KeyVersion, Arc<DerivedKey>>>,
+    subkeys: Mutex<SubkeyState>,
     key_resolver: Arc<TenantKeyResolver>,
     metrics: Option<Arc<CryptoMetrics>>,
 }
 
 impl fmt::Debug for ActorKeyRing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let count = self
-            .subkeys
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len();
+        let (count, evicted) = {
+            let state = self.subkeys.lock().unwrap_or_else(PoisonError::into_inner);
+            (state.keys.len(), state.evicted)
+        };
         f.debug_struct("ActorKeyRing")
             .field("actor_id", &self.actor_id)
             .field("tenant_id", &self.tenant_id)
             .field("region", &self.region)
             .field("active_version", &self.active_version)
+            .field("evicted", &evicted)
             .field("subkeys", &format!("[{count} redacted]"))
             .finish()
     }
@@ -236,10 +271,11 @@ impl ActorKeyRing {
         &self.actor_id
     }
 
-    /// Drops every cached subkey immediately, zeroizing unshared instances in place.
+    /// Marks this ring evicted and drops every cached subkey immediately, zeroizing unshared instances in place.
     pub(crate) fn clear_subkeys(&self) {
-        let mut subkeys = self.subkeys.lock().unwrap_or_else(PoisonError::into_inner);
-        for (_, mut key) in std::mem::take(&mut *subkeys) {
+        let mut state = self.subkeys.lock().unwrap_or_else(PoisonError::into_inner);
+        state.evicted = true;
+        for (_, mut key) in std::mem::take(&mut state.keys) {
             if let Some(inner) = Arc::get_mut(&mut key) {
                 inner.zeroize();
             }
@@ -248,14 +284,17 @@ impl ActorKeyRing {
 
     /// Returns the cached actor subkey for `version`, or resolves and derives it from [`TenantKeyResolver`].
     pub async fn subkey_for(&self, version: KeyVersion) -> Result<Arc<DerivedKey>, CryptoError> {
-        if let Some(key) = self
-            .subkeys
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&version)
-            .cloned()
         {
-            return Ok(key);
+            let state = self.subkeys.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.evicted {
+                return Err(CryptoError::Revoked {
+                    tenant: self.tenant_id.clone(),
+                    region: self.region.clone(),
+                });
+            }
+            if let Some(key) = state.keys.get(&version).cloned() {
+                return Ok(key);
+            }
         }
         let (_, dek) = match self
             .key_resolver
@@ -271,8 +310,14 @@ impl ActorKeyRing {
             }
         };
         let derived = Arc::new(aead::derive_subkey(&dek, "actor", &self.actor_id));
-        let mut subkeys = self.subkeys.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(subkeys.entry(version).or_insert(derived).clone())
+        let mut state = self.subkeys.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.evicted {
+            return Err(CryptoError::Revoked {
+                tenant: self.tenant_id.clone(),
+                region: self.region.clone(),
+            });
+        }
+        Ok(state.keys.entry(version).or_insert(derived).clone())
     }
 
     /// Encrypts `plaintext` using `subkey` and `self.active_version`.
@@ -286,6 +331,11 @@ impl ActorKeyRing {
     }
 
     /// Peeks the envelope's [`KeyVersion`], fetches its subkey, and decrypts `ciphertext`.
+    ///
+    /// If `subkey_for(version)` returns [`CryptoError::NotFound`] (i.e. `version` is absent from
+    /// the tenant's current key record, such as after a `key_version` header bit-flip), this fails
+    /// closed as [`CryptoError::Corruption`] and records an AEAD failure rather than surfacing
+    /// `NotFound`/`FailedPrecondition`.
     pub async fn decrypt_bytes_async(
         &self,
         ciphertext: &[u8],
@@ -298,7 +348,18 @@ impl ActorKeyRing {
                 return Err(err);
             }
         };
-        let subkey = self.subkey_for(version).await?;
+        let subkey = match self.subkey_for(version).await {
+            Ok(subkey) => subkey,
+            Err(CryptoError::NotFound(detail)) => {
+                let err = CryptoError::Corruption(format!(
+                    "envelope references unknown key version {}: {detail}",
+                    version.get()
+                ));
+                self.record_aead_failure(&err);
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         let aad = build_aad(version);
         match aead::decrypt(&subkey, Some(version), &aad, ciphertext) {
             Ok((_, plaintext)) => Ok(plaintext),
@@ -408,10 +469,12 @@ impl ActorKeyRing {
 /// Maps a [`CryptoError`] from actor wake onto a [`runtime::Error`].
 pub fn crypto_error_to_runtime(err: CryptoError) -> Error {
     match err {
-        CryptoError::Revoked { .. }
-        | CryptoError::RegionDenied { .. }
-        | CryptoError::NotFound(_)
-        | CryptoError::InvalidInput(_) => Error::Refused(err.to_string()),
+        CryptoError::Revoked { .. } | CryptoError::RegionDenied { .. } => {
+            Error::Volume(volume::Error::Rpc(Status::permission_denied(
+                err.to_string(),
+            )))
+        }
+        CryptoError::NotFound(_) | CryptoError::InvalidInput(_) => Error::Refused(err.to_string()),
         CryptoError::Unavailable(detail) => Error::Volume(volume::Error::Unavailable(detail)),
         CryptoError::Corruption(detail) => {
             Error::Volume(volume::Error::Rpc(Status::data_loss(detail)))
@@ -427,7 +490,7 @@ pub fn crypto_error_to_volume(err: CryptoError) -> volume::Error {
         CryptoError::Revoked { .. } | CryptoError::RegionDenied { .. } => {
             volume::Error::Rpc(Status::permission_denied(err.to_string()))
         }
-        CryptoError::NotFound(detail) => volume::Error::Rpc(Status::failed_precondition(detail)),
+        CryptoError::NotFound(detail) => volume::Error::Rpc(Status::not_found(detail)),
         CryptoError::InvalidInput(detail) => volume::Error::Rpc(Status::invalid_argument(detail)),
     }
 }

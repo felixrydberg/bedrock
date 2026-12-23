@@ -132,6 +132,7 @@ fn failed(holder: &pb::Holder, error: Error) -> pb::InvokeReply {
                 tonic::Code::DataLoss
                     | tonic::Code::PermissionDenied
                     | tonic::Code::InvalidArgument
+                    | tonic::Code::NotFound
             ) =>
         {
             status

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use bedrock_compute::actors::crypto::{
     ActorCrypto, ActorTenant, ActorTenantResolver, QuicksilverTenantResolver,
 };
 use bedrock_compute::actors::host::{ActorHost, Placement};
+use bedrock_compute::actors::serve::Actors;
 use bedrock_compute::actors::storage::{SIZE_KEY, Storage};
 use bedrock_compute::actors::volume::{self, Host, Slot};
 use bedrock_compute::builtin::kv_handler;
@@ -32,9 +33,10 @@ use bedrock_lib::kv;
 use bedrock_lib::replication::pb as rep_pb;
 use bedrock_lib::transport::{Peers, tls};
 use bedrock_lib::volume as pb;
+use bedrock_lib::volume::actors_server::Actors as _;
 use futures_util::Stream;
 use prost::Message;
-use tokio::sync::Barrier;
+use tokio::sync::{Barrier, Notify};
 use tonic::{Code, Request, Response, Status, Streaming};
 
 type Frames = Pin<Box<dyn Stream<Item = Result<rep_pb::RelayFrame, Status>> + Send>>;
@@ -1380,8 +1382,11 @@ async fn revocation_stops_awake_actor_evicts_cache_and_refuses_wake() {
         Ok(_) => panic!("wake after revocation must be refused"),
     };
     assert!(
-        matches!(err, Error::Refused(_)),
-        "expected Refused after revocation, got {err:?}"
+        matches!(
+            err,
+            Error::Volume(volume::Error::Rpc(ref s)) if s.code() == Code::PermissionDenied
+        ),
+        "expected PermissionDenied after revocation, got {err:?}"
     );
 }
 
@@ -1400,6 +1405,38 @@ async fn quicksilver_tenant_resolver_resolves_kv_d1_and_do() {
             region: "eu".into(),
         }
     );
+    // KV invalid actor ID and mismatched region fail closed.
+    let bad_kv_id = pb::Actor {
+        namespace: kv_actor.namespace.clone(),
+        id: "not-a-valid-actor-id".into(),
+        kind: Kind::Kv as i32,
+    };
+    assert!(matches!(
+        resolver.resolve(&bad_kv_id).await,
+        Err(CryptoError::InvalidInput(_))
+    ));
+    let us_topology = Topology {
+        format_version: actors::FORMAT_VERSION,
+        region: "us".into(),
+        version: 1,
+        dcs: vec![Dc {
+            name: "dc1".into(),
+            cells: vec!["c1".into()],
+        }],
+        ..Default::default()
+    };
+    let us_regions = BTreeMap::from([("us".into(), us_topology)]);
+    let wrong_region_kv = pb::Actor {
+        namespace: kv_actor.namespace.clone(),
+        id: ActorId::from_name(&us_regions, "us", &kv_actor.namespace, "")
+            .unwrap()
+            .to_string(),
+        kind: Kind::Kv as i32,
+    };
+    assert!(matches!(
+        resolver.resolve(&wrong_region_kv).await,
+        Err(CryptoError::InvalidInput(_))
+    ));
 
     // D1
     let d1_id = ActorId::from_name(&regions, "eu", d1::NAMESPACE_ID, "db1")
@@ -1424,6 +1461,16 @@ async fn quicksilver_tenant_resolver_resolves_kv_d1_and_do() {
             region: "eu".into(),
         }
     );
+    // D1 with unexpected namespace fails closed.
+    let wrong_ns_d1 = pb::Actor {
+        namespace: "wrong-namespace".into(),
+        id: d1_id.clone(),
+        kind: Kind::D1 as i32,
+    };
+    assert!(matches!(
+        resolver.resolve(&wrong_ns_d1).await,
+        Err(CryptoError::InvalidInput(_))
+    ));
 
     // DO
     let ns_id = "do-ns";
@@ -1469,6 +1516,50 @@ async fn quicksilver_tenant_resolver_resolves_kv_d1_and_do() {
             region: "eu".into(),
         }
     );
+    // DO namespace with wrong kind fails closed.
+    let wrong_kind_ns = ActorNamespace {
+        format_version: actors::FORMAT_VERSION,
+        worker: "worker-1".into(),
+        class: "Queue".into(),
+        kind: Kind::Queue as i32,
+    };
+    qs.state.lock().unwrap().put(
+        actors::actor_ns_key("do-wrong-kind"),
+        wrong_kind_ns.encode_to_vec(),
+    );
+    let wrong_kind_do = pb::Actor {
+        namespace: "do-wrong-kind".into(),
+        id: do_actor.id.clone(),
+        kind: Kind::Do as i32,
+    };
+    assert!(matches!(
+        resolver.resolve(&wrong_kind_do).await,
+        Err(CryptoError::InvalidInput(_))
+    ));
+    // DO active deployment belonging to a different worker fails closed.
+    let wrong_worker_ns = ActorNamespace {
+        format_version: actors::FORMAT_VERSION,
+        worker: "worker-2".into(),
+        class: "Room".into(),
+        kind: Kind::Do as i32,
+    };
+    qs.state.lock().unwrap().put(
+        actors::actor_ns_key("do-wrong-worker"),
+        wrong_worker_ns.encode_to_vec(),
+    );
+    qs.state
+        .lock()
+        .unwrap()
+        .put(deploy::active_key("worker-2").unwrap(), b"dep-1".to_vec());
+    let wrong_worker_do = pb::Actor {
+        namespace: "do-wrong-worker".into(),
+        id: do_actor.id.clone(),
+        kind: Kind::Do as i32,
+    };
+    assert!(matches!(
+        resolver.resolve(&wrong_worker_do).await,
+        Err(CryptoError::InvalidInput(_))
+    ));
 
     // Unsupported kind fails closed.
     let queue_actor = pb::Actor {
@@ -1480,4 +1571,1030 @@ async fn quicksilver_tenant_resolver_resolves_kv_d1_and_do() {
         resolver.resolve(&queue_actor).await,
         Err(CryptoError::InvalidInput(_))
     ));
+}
+
+#[tokio::test]
+async fn key_version_header_bit_flip_returns_data_loss_and_increments_metric() {
+    let env = Env::new("tenant-a", "eu").await;
+
+    // SQLite page key_version bit-flip (v1 -> v3, absent from tenant key record).
+    let (sql_states, sql_placement) = start_volume_slots().await;
+    let sql_crypto = Arc::new(
+        ActorCrypto::new(
+            env.resolver.clone(),
+            Arc::new(StaticTenant {
+                tenant_id: "tenant-a".into(),
+                region: "eu".into(),
+            }),
+        )
+        .with_metrics(env.metrics.clone()),
+    );
+    let storages1 = Arc::new(Mutex::new(BTreeMap::new()));
+    let exec1 = Arc::new(StorageCaptureExecutor {
+        storages: storages1.clone(),
+    });
+    let sql_host1 = make_host(
+        &env.qs.admin,
+        sql_placement.clone(),
+        sql_crypto.clone(),
+        exec1.clone(),
+        exec1,
+    );
+    let sql_actor = pb::Actor {
+        namespace: "ns".into(),
+        id: "eu_fffffffffffffffffffffffffa".into(),
+        kind: Kind::Do as i32,
+    };
+    sql_host1.acquire(&sql_actor).await.unwrap();
+    let storage1 = storages1.lock().unwrap()[&sql_actor.id].clone();
+    storage1
+        .sql(|tx| tx.execute_batch("CREATE TABLE t (x TEXT); INSERT INTO t VALUES ('secret');"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sql_host1.evict_tenant_region("tenant-a", "eu").await, 1);
+
+    let sql_key = (sql_actor.namespace.clone(), sql_actor.id.clone());
+    for state in &sql_states {
+        if let Some(page) = state
+            .lock()
+            .unwrap()
+            .actors
+            .get_mut(&sql_key)
+            .and_then(|s| s.kv.get_mut(0u32.to_be_bytes().as_slice()))
+        {
+            // Header bytes 6..10 hold big-endian key_version (0x00000001 -> 0x00000003).
+            page[9] ^= 0x02;
+            assert_eq!(peek_key_version(page).unwrap().get(), 3);
+        }
+    }
+    let storages2 = Arc::new(Mutex::new(BTreeMap::new()));
+    let exec2 = Arc::new(StorageCaptureExecutor {
+        storages: storages2.clone(),
+    });
+    let sql_host2 = make_host(
+        &env.qs.admin,
+        sql_placement,
+        sql_crypto,
+        exec2.clone(),
+        exec2,
+    );
+    sql_host2.acquire(&sql_actor).await.unwrap();
+    let storage2 = storages2.lock().unwrap()[&sql_actor.id].clone();
+    let err = storage2
+        .sql(|tx| tx.query_row("SELECT x FROM t", [], |r| r.get::<_, String>(0)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, volume::Error::Rpc(ref s) if s.code() == Code::DataLoss),
+        "expected DataLoss for key_version bit-flip on SQLite page, got {err:?}"
+    );
+    assert_eq!(aead_failure_count(&env.qs.admin), 1);
+
+    // KV value key_version bit-flip: both absent version (v1 -> v3) and invalid version (v1 -> v0).
+    let ns_id = "22222222222222223333333333333333";
+    let kv_actor = seed_kv_namespace(&env.qs, ns_id, "tenant-a", "eu");
+    let (kv_states, kv_placement) = start_volume_slots().await;
+    let directory = Arc::new(kv::DirectoryView::new(env.qs.client.clone()));
+    let kv_crypto = Arc::new(
+        ActorCrypto::new(
+            env.resolver.clone(),
+            Arc::new(QuicksilverTenantResolver::new(env.qs.client.clone())),
+        )
+        .with_metrics(env.metrics.clone()),
+    );
+    let rust = Arc::new(RustExecutor::new([(
+        Kind::Kv,
+        kv_handler(&env.qs.admin, directory),
+    )]));
+    let kv_host = make_host(&env.qs.admin, kv_placement, kv_crypto, rust.clone(), rust);
+    let awake = kv_host.acquire(&kv_actor).await.unwrap();
+    let put = kv::Request {
+        tenant: "tenant-a".into(),
+        operation: Some(kv::request::Operation::Write(kv::Write {
+            changes: vec![
+                kv::put("k1", b"SECRET_1".to_vec(), None, None, None).unwrap(),
+                kv::put("k2", b"SECRET_2".to_vec(), None, None, None).unwrap(),
+            ],
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let rep =
+        kv::Reply::decode(awake.invoke(put.encode_to_vec()).await.unwrap().as_slice()).unwrap();
+    assert_eq!(rep.code, 0);
+
+    let kv_key = (kv_actor.namespace.clone(), kv_actor.id.clone());
+    for state in &kv_states {
+        let mut guard = state.lock().unwrap();
+        if let Some(slot) = guard.actors.get_mut(&kv_key) {
+            if let Some(val) = slot.kv.get_mut(b"d/k1".as_slice()) {
+                val[9] ^= 0x02;
+            }
+            if let Some(val) = slot.kv.get_mut(b"d/k2".as_slice()) {
+                val[9] ^= 0x01;
+            }
+        }
+    }
+
+    let get_k1 = kv::Request {
+        tenant: "tenant-a".into(),
+        operation: Some(kv::request::Operation::Get(kv::Get {
+            keys: vec![b"k1".to_vec()],
+            min_revision: rep.revision,
+        })),
+        ..Default::default()
+    };
+    let err = awake.invoke(get_k1.encode_to_vec()).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Volume(volume::Error::Rpc(ref s)) if s.code() == Code::DataLoss),
+        "expected DataLoss for key_version v1->v3 flip, got {err:?}"
+    );
+    assert_eq!(aead_failure_count(&env.qs.admin), 2);
+
+    // Re-acquire after the prior volume error stopped the instance, then test v1 -> v0.
+    let awake = kv_host.acquire(&kv_actor).await.unwrap();
+    let get_k2 = kv::Request {
+        tenant: "tenant-a".into(),
+        operation: Some(kv::request::Operation::Get(kv::Get {
+            keys: vec![b"k2".to_vec()],
+            min_revision: rep.revision,
+        })),
+        ..Default::default()
+    };
+    let err = awake.invoke(get_k2.encode_to_vec()).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Volume(volume::Error::Rpc(ref s)) if s.code() == Code::DataLoss),
+        "expected DataLoss for key_version v1->v0 flip, got {err:?}"
+    );
+    assert_eq!(aead_failure_count(&env.qs.admin), 3);
+}
+
+#[tokio::test]
+async fn sqlite_dek_rotation_and_size_key_tamper() {
+    let env = Env::new("tenant-a", "eu").await;
+    let (states, placement) = start_volume_slots().await;
+    let crypto = Arc::new(
+        ActorCrypto::new(
+            env.resolver.clone(),
+            Arc::new(StaticTenant {
+                tenant_id: "tenant-a".into(),
+                region: "eu".into(),
+            }),
+        )
+        .with_metrics(env.metrics.clone()),
+    );
+    let actor = pb::Actor {
+        namespace: "ns".into(),
+        id: "eu_ggggggggggggggggggggggggga".into(),
+        kind: Kind::Do as i32,
+    };
+    let key = (actor.namespace.clone(), actor.id.clone());
+
+    // Write multiple pages under DEK v1.
+    let storages1 = Arc::new(Mutex::new(BTreeMap::new()));
+    let exec1 = Arc::new(StorageCaptureExecutor {
+        storages: storages1.clone(),
+    });
+    let host1 = make_host(
+        &env.qs.admin,
+        placement.clone(),
+        crypto.clone(),
+        exec1.clone(),
+        exec1,
+    );
+    host1.acquire(&actor).await.unwrap();
+    let storage1 = storages1.lock().unwrap()[&actor.id].clone();
+    storage1
+        .sql(|tx| {
+            tx.execute_batch(
+                "CREATE TABLE t1 (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+                 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 200)
+                 INSERT INTO t1 SELECT n, printf('%0200d', n) FROM c;",
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    {
+        let slot_kv = &states[0].lock().unwrap().actors[&key].kv;
+        assert_eq!(peek_key_version(&slot_kv[SIZE_KEY]).unwrap().get(), 1);
+        for (k, v) in slot_kv {
+            if k.len() == 4 {
+                assert_eq!(peek_key_version(v).unwrap().get(), 1);
+            }
+        }
+    }
+
+    // Rotate DEK to v2, evict host1, wake on host2, read v1 rows and write v2 rows.
+    let rotated = env
+        .manager
+        .rotate_dek("tenant-a", "eu", &env.kek, env.sim.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(rotated.active_version, 2);
+    assert_eq!(host1.evict_tenant_region("tenant-a", "eu").await, 1);
+
+    let storages2 = Arc::new(Mutex::new(BTreeMap::new()));
+    let exec2 = Arc::new(StorageCaptureExecutor {
+        storages: storages2.clone(),
+    });
+    let host2 = make_host(
+        &env.qs.admin,
+        placement.clone(),
+        crypto.clone(),
+        exec2.clone(),
+        exec2,
+    );
+    host2.acquire(&actor).await.unwrap();
+    let storage2 = storages2.lock().unwrap()[&actor.id].clone();
+    let count: i64 = storage2
+        .sql(|tx| tx.query_row("SELECT count(*) FROM t1", [], |r| r.get(0)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count, 200);
+    storage2
+        .sql(|tx| {
+            tx.execute_batch(
+                "CREATE TABLE t2 (body TEXT NOT NULL);
+                 INSERT INTO t2 VALUES ('ROTATED_V2_MARKER');",
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    {
+        let slot_kv = &states[0].lock().unwrap().actors[&key].kv;
+        assert_eq!(peek_key_version(&slot_kv[SIZE_KEY]).unwrap().get(), 2);
+        let mut v1_pages = 0usize;
+        let mut v2_pages = 0usize;
+        for (k, v) in slot_kv {
+            if k.len() == 4 {
+                assert!(!contains_bytes(v, b"ROTATED_V2_MARKER"));
+                match peek_key_version(v).unwrap().get() {
+                    1 => v1_pages += 1,
+                    2 => v2_pages += 1,
+                    other => panic!("unexpected page key version {other}"),
+                }
+            }
+        }
+        assert!(v1_pages >= 1, "untouched v1 pages should remain at v1");
+        assert!(v2_pages >= 1, "new/modified pages must be encrypted at v2");
+    }
+
+    // Reopen on host3 and verify both v1 and v2 tables read back cleanly.
+    assert_eq!(host2.evict_tenant_region("tenant-a", "eu").await, 1);
+    let storages3 = Arc::new(Mutex::new(BTreeMap::new()));
+    let exec3 = Arc::new(StorageCaptureExecutor {
+        storages: storages3.clone(),
+    });
+    let host3 = make_host(
+        &env.qs.admin,
+        placement.clone(),
+        crypto.clone(),
+        exec3.clone(),
+        exec3,
+    );
+    host3.acquire(&actor).await.unwrap();
+    let storage3 = storages3.lock().unwrap()[&actor.id].clone();
+    let (count_reopened, body): (i64, String) = storage3
+        .sql(|tx| {
+            let c: i64 = tx.query_row("SELECT count(*) FROM t1", [], |r| r.get(0))?;
+            let b: String = tx.query_row("SELECT body FROM t2", [], |r| r.get(0))?;
+            Ok((c, b))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count_reopened, 200);
+    assert_eq!(body, "ROTATED_V2_MARKER");
+
+    // Tamper SIZE_KEY and verify DataLoss + aead_failures increment on open.
+    assert_eq!(host3.evict_tenant_region("tenant-a", "eu").await, 1);
+    for state in &states {
+        if let Some(size_val) = state
+            .lock()
+            .unwrap()
+            .actors
+            .get_mut(&key)
+            .and_then(|s| s.kv.get_mut(SIZE_KEY))
+        {
+            let last = size_val.len() - 1;
+            size_val[last] ^= 0xff;
+        }
+    }
+    let storages4 = Arc::new(Mutex::new(BTreeMap::new()));
+    let exec4 = Arc::new(StorageCaptureExecutor {
+        storages: storages4.clone(),
+    });
+    let host4 = make_host(&env.qs.admin, placement, crypto, exec4.clone(), exec4);
+    host4.acquire(&actor).await.unwrap();
+    let storage4 = storages4.lock().unwrap()[&actor.id].clone();
+    let err = storage4
+        .sql(|tx| tx.query_row("SELECT body FROM t2", [], |r| r.get::<_, String>(0)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, volume::Error::Rpc(ref s) if s.code() == Code::DataLoss),
+        "expected DataLoss for tampered SIZE_KEY, got {err:?}"
+    );
+    assert_eq!(aead_failure_count(&env.qs.admin), 1);
+}
+
+#[tokio::test]
+async fn serve_invoke_reply_preserves_permission_denied_and_data_loss_codes() {
+    let env = Env::new("tenant-a", "eu").await;
+    let ns_id = "44444444444444445555555555555555";
+    let actor = seed_kv_namespace(&env.qs, ns_id, "tenant-a", "eu");
+    let (states, placement) = start_volume_slots().await;
+    let directory = Arc::new(kv::DirectoryView::new(env.qs.client.clone()));
+    let crypto = Arc::new(
+        ActorCrypto::new(
+            env.resolver.clone(),
+            Arc::new(QuicksilverTenantResolver::new(env.qs.client.clone())),
+        )
+        .with_metrics(env.metrics.clone()),
+    );
+    let rust1 = Arc::new(RustExecutor::new([(
+        Kind::Kv,
+        kv_handler(&env.qs.admin, directory.clone()),
+    )]));
+    let host1 = make_host(
+        &env.qs.admin,
+        placement.clone(),
+        crypto.clone(),
+        rust1.clone(),
+        rust1,
+    );
+    let service1 = Actors::new(
+        host1.clone(),
+        pb::Holder {
+            cell: "c1".into(),
+            host: "compute-serve-1".into(),
+        },
+    );
+
+    // Put k1 under DEK v1 through Actors::invoke.
+    let put1 = kv::Request {
+        tenant: "tenant-a".into(),
+        operation: Some(kv::request::Operation::Write(kv::Write {
+            changes: vec![kv::put("k1", b"V1_SECRET".to_vec(), None, None, None).unwrap()],
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let reply = service1
+        .invoke(Request::new(pb::InvokeRequest {
+            actor: Some(actor.clone()),
+            payload: put1.encode_to_vec(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply.code, 0, "{}", reply.message);
+    let kv_rep1 = kv::Reply::decode(reply.payload.as_slice()).unwrap();
+    assert_eq!(kv_rep1.code, 0, "{}", kv_rep1.message);
+
+    // Tamper d/k1 and verify Actors::invoke surfaces Code::DataLoss.
+    let key = (actor.namespace.clone(), actor.id.clone());
+    let orig_k1 = states[0].lock().unwrap().actors[&key].kv[b"d/k1".as_slice()].clone();
+    for state in &states {
+        if let Some(val) = state
+            .lock()
+            .unwrap()
+            .actors
+            .get_mut(&key)
+            .and_then(|s| s.kv.get_mut(b"d/k1".as_slice()))
+        {
+            let last = val.len() - 1;
+            val[last] ^= 0x80;
+        }
+    }
+    let get_k1 = kv::Request {
+        tenant: "tenant-a".into(),
+        operation: Some(kv::request::Operation::Get(kv::Get {
+            keys: vec![b"k1".to_vec()],
+            min_revision: kv_rep1.revision,
+        })),
+        ..Default::default()
+    };
+    let tamper_reply = service1
+        .invoke(Request::new(pb::InvokeRequest {
+            actor: Some(actor.clone()),
+            payload: get_k1.encode_to_vec(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        tamper_reply.code,
+        Code::DataLoss as i32,
+        "expected DataLoss in InvokeReply, got {} ({})",
+        tamper_reply.code,
+        tamper_reply.message
+    );
+
+    // Restore d/k1, rotate DEK to v2, and rewrite k2 on host1 so META is v2 while d/k1 stays v1.
+    for state in &states {
+        if let Some(slot) = state.lock().unwrap().actors.get_mut(&key) {
+            slot.kv.insert(b"d/k1".to_vec(), orig_k1.clone());
+        }
+    }
+    env.manager
+        .rotate_dek("tenant-a", "eu", &env.kek, env.sim.as_ref())
+        .await
+        .unwrap();
+    let put2 = kv::Request {
+        tenant: "tenant-a".into(),
+        operation: Some(kv::request::Operation::Write(kv::Write {
+            changes: vec![kv::put("k2", b"V2_SECRET".to_vec(), None, None, None).unwrap()],
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let reply_v2 = service1
+        .invoke(Request::new(pb::InvokeRequest {
+            actor: Some(actor.clone()),
+            payload: put2.encode_to_vec(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply_v2.code, 0, "{}", reply_v2.message);
+    let kv_rep2 = kv::Reply::decode(reply_v2.payload.as_slice()).unwrap();
+    host1.evict_tenant_region("tenant-a", "eu").await;
+
+    // Wake warm on service2 reading only k2 (v2 META + v2 row), so service2 caches only v2.
+    let rust2 = Arc::new(RustExecutor::new([(
+        Kind::Kv,
+        kv_handler(&env.qs.admin, directory),
+    )]));
+    let host2 = make_host(&env.qs.admin, placement, crypto, rust2.clone(), rust2);
+    let service2 = Actors::new(
+        host2.clone(),
+        pb::Holder {
+            cell: "c1".into(),
+            host: "compute-serve-2".into(),
+        },
+    );
+    let get_k2 = kv::Request {
+        tenant: "tenant-a".into(),
+        operation: Some(kv::request::Operation::Get(kv::Get {
+            keys: vec![b"k2".to_vec()],
+            min_revision: kv_rep2.revision,
+        })),
+        ..Default::default()
+    };
+    let reply2 = service2
+        .invoke(Request::new(pb::InvokeRequest {
+            actor: Some(actor.clone()),
+            payload: get_k2.encode_to_vec(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply2.code, 0, "{}", reply2.message);
+    assert_eq!(host2.awake().await, 1);
+
+    // Revoke tenant without polling; warm actor reading v1 key fails with PermissionDenied.
+    env.manager.revoke("tenant-a", "eu").await.unwrap();
+    let warm_revoked = service2
+        .invoke(Request::new(pb::InvokeRequest {
+            actor: Some(actor.clone()),
+            payload: get_k1.encode_to_vec(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        warm_revoked.code,
+        Code::PermissionDenied as i32,
+        "expected PermissionDenied for warm actor on revocation, got {} ({})",
+        warm_revoked.code,
+        warm_revoked.message
+    );
+
+    // Cold wake on a fresh actor for the revoked tenant also returns PermissionDenied.
+    let cold_actor = seed_kv_namespace(
+        &env.qs,
+        "66666666666666667777777777777777",
+        "tenant-a",
+        "eu",
+    );
+    let cold_revoked = service2
+        .invoke(Request::new(pb::InvokeRequest {
+            actor: Some(cold_actor),
+            payload: get_k1.encode_to_vec(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        cold_revoked.code,
+        Code::PermissionDenied as i32,
+        "expected PermissionDenied for cold wake on revocation, got {} ({})",
+        cold_revoked.code,
+        cold_revoked.message
+    );
+}
+
+struct BlockingExecutor {
+    block_actor_id: String,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+struct BlockingInstance {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl Instance for BlockingInstance {
+    async fn invoke(&mut self, request: Vec<u8>) -> Result<Vec<u8>, Error> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(request)
+    }
+}
+
+#[async_trait]
+impl Executor for BlockingExecutor {
+    async fn start(&self, spec: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
+        if let ExecutionSpec::Actor { actor, .. } = spec
+            && actor.id == self.block_actor_id
+        {
+            return Ok(Box::new(BlockingInstance {
+                entered: self.entered.clone(),
+                release: self.release.clone(),
+            }));
+        }
+        Ok(Box::new(NoopInstance))
+    }
+}
+
+struct GatedUnwrapProvider {
+    inner: Arc<SimKeyProvider>,
+    gate_on_call: usize,
+    calls: AtomicUsize,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl KeyProvider for GatedUnwrapProvider {
+    fn provider_name(&self) -> &'static str {
+        self.inner.provider_name()
+    }
+
+    async fn wrap(&self, kek_ref: &KekRef, dek: &Dek) -> Result<WrappedDek, CryptoError> {
+        self.inner.wrap(kek_ref, dek).await
+    }
+
+    async fn unwrap(&self, kek_ref: &KekRef, wrapped: &WrappedDek) -> Result<Dek, CryptoError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == self.gate_on_call {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.unwrap(kek_ref, wrapped).await
+    }
+}
+
+#[tokio::test]
+async fn concurrent_revocation_during_in_flight_request_avoids_hol_stall_and_subkey_repopulation() {
+    // Part 1: One slow in-flight request on actor_a must not stall eviction of actor_b.
+    let env = Env::new("tenant-a", "eu").await;
+    let (_states, placement) = start_volume_slots().await;
+    let crypto = Arc::new(ActorCrypto::new(
+        env.resolver.clone(),
+        Arc::new(StaticTenant {
+            tenant_id: "tenant-a".into(),
+            region: "eu".into(),
+        }),
+    ));
+    let actor_a = pb::Actor {
+        namespace: "ns".into(),
+        id: "eu_aaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        kind: Kind::Do as i32,
+    };
+    let actor_b = pb::Actor {
+        namespace: "ns".into(),
+        id: "eu_bbbbbbbbbbbbbbbbbbbbbbbbba".into(),
+        kind: Kind::Do as i32,
+    };
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let exec = Arc::new(BlockingExecutor {
+        block_actor_id: actor_a.id.clone(),
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let host = make_host(&env.qs.admin, placement, crypto, exec.clone(), exec);
+    let awake_a = host.acquire(&actor_a).await.unwrap();
+    let awake_b = host.acquire(&actor_b).await.unwrap();
+    assert_eq!(host.awake().await, 2);
+
+    let awake_a_task = awake_a.clone();
+    let invoke_task = tokio::spawn(async move { awake_a_task.invoke(b"slow".to_vec()).await });
+    entered.notified().await;
+
+    env.manager.revoke("tenant-a", "eu").await.unwrap();
+    let host_evict = host.clone();
+    let evict_task = tokio::spawn(async move { host_evict.poll_revocations().await });
+
+    // actor_b must stop serving while actor_a's in-flight request is still blocked.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while awake_b.serving() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("eviction of actor_b must not be head-of-line blocked by actor_a");
+    assert!(!awake_b.serving());
+
+    release.notify_one();
+    assert_eq!(evict_task.await.unwrap(), 2);
+    let invoke_err = invoke_task.await.unwrap().unwrap_err();
+    assert!(
+        matches!(invoke_err, Error::Volume(volume::Error::Fenced(_))),
+        "expected Fenced for revoked in-flight request, got {invoke_err:?}"
+    );
+    assert_eq!(host.awake().await, 0);
+
+    // Part 2: Eviction racing with an in-flight subkey_for(v1) must never re-populate the ring.
+    let qs = MockQs::start().await;
+    let sim = Arc::new(SimKeyProvider::new("sim").with_region("eu"));
+    let kek = KekRef::new("sim://eu/kek-1").unwrap();
+    let manager = TenantKeyManager::new(qs.client.clone(), qs.bulks.clone());
+    manager
+        .provision("tenant-b", "eu", &kek, sim.as_ref())
+        .await
+        .unwrap();
+    let (_sql_states, sql_placement) = start_volume_slots().await;
+    let cache1 = Arc::new(DekCache::new(DekCacheConfig::default()));
+    let providers1: BTreeMap<String, Arc<dyn KeyProvider>> =
+        BTreeMap::from([("eu".into(), sim.clone() as Arc<dyn KeyProvider>)]);
+    let resolver1 = Arc::new(TenantKeyResolver::new(
+        qs.client.clone(),
+        cache1,
+        providers1,
+    ));
+    let crypto1 = Arc::new(ActorCrypto::new(
+        resolver1,
+        Arc::new(StaticTenant {
+            tenant_id: "tenant-b".into(),
+            region: "eu".into(),
+        }),
+    ));
+    let sql_actor = pb::Actor {
+        namespace: "ns".into(),
+        id: "eu_hhhhhhhhhhhhhhhhhhhhhhhhha".into(),
+        kind: Kind::Do as i32,
+    };
+    let storages1 = Arc::new(Mutex::new(BTreeMap::new()));
+    let exec1 = Arc::new(StorageCaptureExecutor {
+        storages: storages1.clone(),
+    });
+    let host1 = make_host(
+        &qs.admin,
+        sql_placement.clone(),
+        crypto1,
+        exec1.clone(),
+        exec1,
+    );
+    host1.acquire(&sql_actor).await.unwrap();
+    let storage1 = storages1.lock().unwrap()[&sql_actor.id].clone();
+    storage1
+        .sql(|tx| tx.execute_batch("CREATE TABLE t (x TEXT); INSERT INTO t VALUES ('v1_data');"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(host1.evict_tenant_region("tenant-b", "eu").await, 1);
+
+    // Rotate to v2 so waking on host2 caches v2 and must resolve v1 on first SQLite read.
+    manager
+        .rotate_dek("tenant-b", "eu", &kek, sim.as_ref())
+        .await
+        .unwrap();
+    let v1_entered = Arc::new(Notify::new());
+    let v1_release = Arc::new(Notify::new());
+    let gated = Arc::new(GatedUnwrapProvider {
+        inner: sim.clone(),
+        gate_on_call: 2,
+        calls: AtomicUsize::new(0),
+        entered: v1_entered.clone(),
+        release: v1_release.clone(),
+    });
+    let cache2 = Arc::new(DekCache::new(DekCacheConfig::default()));
+    let providers2: BTreeMap<String, Arc<dyn KeyProvider>> =
+        BTreeMap::from([("eu".into(), gated.clone() as Arc<dyn KeyProvider>)]);
+    let resolver2 = Arc::new(TenantKeyResolver::new(
+        qs.client.clone(),
+        cache2,
+        providers2,
+    ));
+    let crypto2 = Arc::new(ActorCrypto::new(
+        resolver2,
+        Arc::new(StaticTenant {
+            tenant_id: "tenant-b".into(),
+            region: "eu".into(),
+        }),
+    ));
+    let storages2 = Arc::new(Mutex::new(BTreeMap::new()));
+    let exec2 = Arc::new(StorageCaptureExecutor {
+        storages: storages2.clone(),
+    });
+    let host2 = make_host(&qs.admin, sql_placement, crypto2, exec2.clone(), exec2);
+    host2.acquire(&sql_actor).await.unwrap();
+    assert_eq!(gated.calls.load(Ordering::SeqCst), 1);
+
+    let storage2 = storages2.lock().unwrap()[&sql_actor.id].clone();
+    let storage2_read = storage2.clone();
+    let read_task = tokio::spawn(async move {
+        storage2_read
+            .sql(|tx| tx.query_row("SELECT x FROM t", [], |r| r.get::<_, String>(0)))
+            .await
+    });
+    v1_entered.notified().await;
+
+    // Evict while subkey_for(v1) is awaiting key_resolver.resolve, then release the unwrap.
+    assert_eq!(host2.evict_tenant_region("tenant-b", "eu").await, 1);
+    v1_release.notify_one();
+
+    let err = read_task.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, volume::Error::Rpc(ref s) if s.code() == Code::PermissionDenied),
+        "expected PermissionDenied when eviction raced with subkey_for, got {err:?}"
+    );
+    // Subsequent access must stay evicted and never invoke the KMS provider again.
+    let err2 = storage2
+        .sql(|tx| tx.query_row("SELECT x FROM t", [], |r| r.get::<_, String>(0)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err2, volume::Error::Rpc(ref s) if s.code() == Code::PermissionDenied),
+        "expected PermissionDenied on evicted ring, got {err2:?}"
+    );
+    assert_eq!(gated.calls.load(Ordering::SeqCst), 2);
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct TestKvRow {
+    #[prost(uint32, tag = "1")]
+    version: u32,
+    #[prost(uint64, tag = "2")]
+    revision: u64,
+    #[prost(message, optional, tag = "3")]
+    value: Option<kv::Stored>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct TestKvRetained {
+    #[prost(uint32, tag = "1")]
+    version: u32,
+    #[prost(uint64, tag = "2")]
+    revision: u64,
+    #[prost(uint64, tag = "3")]
+    committed_at: u64,
+    #[prost(uint64, tag = "4")]
+    expires_at: u64,
+    #[prost(message, optional, tag = "5")]
+    write: Option<kv::Write>,
+    #[prost(uint32, tag = "6")]
+    written_keys: u32,
+}
+
+#[tokio::test]
+async fn kv_quota_retry_and_cleanup_under_encryption() {
+    let env = Env::new("tenant-a", "eu").await;
+    let ns_id = "88888888888888889999999999999999";
+    let (regions, topology) = make_topology();
+    env.qs
+        .state
+        .lock()
+        .unwrap()
+        .put(actors::topology_key("eu"), topology.encode_to_vec());
+    let record = kv::Record {
+        format_version: kv::FORMAT_VERSION,
+        id: ns_id.into(),
+        tenant: "tenant-a".into(),
+        title: "quota-test".into(),
+        home_region: "eu".into(),
+        storage: kv::storage_id(ns_id),
+        cache_ttl_seconds: kv::CACHE_TTL_SECONDS,
+        state: kv::Lifecycle::Active as i32,
+        storage_bytes: Some(80),
+        ..Default::default()
+    };
+    env.qs
+        .state
+        .lock()
+        .unwrap()
+        .put(kv::namespace_key(ns_id), record.encode_to_vec());
+    let actor = kv::actor(&regions, "eu", ns_id).unwrap();
+
+    let (states, placement) = start_volume_slots().await;
+    let directory = Arc::new(kv::DirectoryView::new(env.qs.client.clone()));
+    let crypto = Arc::new(
+        ActorCrypto::new(
+            env.resolver.clone(),
+            Arc::new(QuicksilverTenantResolver::new(env.qs.client.clone())),
+        )
+        .with_metrics(env.metrics.clone()),
+    );
+    let rust = Arc::new(RustExecutor::new([(
+        Kind::Kv,
+        kv_handler(&env.qs.admin, directory),
+    )]));
+    let host = make_host(&env.qs.admin, placement, crypto.clone(), rust.clone(), rust);
+    let awake = host.acquire(&actor).await.unwrap();
+
+    // 1. Write with retry identity and relative TTL.
+    let put1 = kv::Request {
+        tenant: "tenant-a".into(),
+        operation: Some(kv::request::Operation::Write(kv::Write {
+            retry: Some("idem-1".into()),
+            changes: vec![kv::put("k_exp", vec![b'A'; 40], None, None, Some(60)).unwrap()],
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let rep1 =
+        kv::Reply::decode(awake.invoke(put1.encode_to_vec()).await.unwrap().as_slice()).unwrap();
+    assert_eq!(rep1.code, 0, "{}", rep1.message);
+    assert_eq!(rep1.revision, 1);
+
+    // 2. Duplicate retry returns the original encrypted retry reply without advancing revision.
+    let dup = kv::Request {
+        tenant: "tenant-a".into(),
+        operation: Some(kv::request::Operation::Write(kv::Write {
+            retry: Some("idem-1".into()),
+            changes: vec![kv::put("other", b"X".to_vec(), None, None, None).unwrap()],
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let rep_dup =
+        kv::Reply::decode(awake.invoke(dup.encode_to_vec()).await.unwrap().as_slice()).unwrap();
+    assert_eq!(rep_dup.code, 0, "{}", rep_dup.message);
+    assert_eq!(rep_dup.revision, rep1.revision);
+    assert_eq!(rep_dup.committed_at, rep1.committed_at);
+    assert_eq!(rep_dup.written_keys, rep1.written_keys);
+
+    let key = (actor.namespace.clone(), actor.id.clone());
+    assert!(
+        !states[0].lock().unwrap().actors[&key]
+            .kv
+            .contains_key(b"d/other".as_slice())
+    );
+
+    // 3. Quota enforcement rejects writes pushing bytes over 80, while replacing k_exp succeeds.
+    let put_big = kv::Request {
+        tenant: "tenant-a".into(),
+        operation: Some(kv::request::Operation::Write(kv::Write {
+            changes: vec![kv::put("k_big", vec![b'B'; 40], None, None, None).unwrap()],
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let rep_quota = kv::Reply::decode(
+        awake
+            .invoke(put_big.encode_to_vec())
+            .await
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(rep_quota.code, Code::ResourceExhausted as i32);
+
+    let replace = kv::Request {
+        tenant: "tenant-a".into(),
+        operation: Some(kv::request::Operation::Write(kv::Write {
+            changes: vec![kv::put("k_exp", vec![b'C'; 40], None, None, Some(60)).unwrap()],
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let rep2 = kv::Reply::decode(
+        awake
+            .invoke(replace.encode_to_vec())
+            .await
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(rep2.code, 0, "{}", rep2.message);
+    assert_eq!(rep2.revision, 2);
+
+    // 4. Backdate encrypted d/k_exp, r/idem-1, and e/1 so Compact cleans all three and reclaims quota.
+    let ring = crypto.unwrap_for_actor(&actor).await.unwrap();
+    let e1_key = [b"e/".as_slice(), &1u64.to_be_bytes()].concat();
+    let (raw_row, raw_retry, raw_event) = {
+        let slot_kv = &states[0].lock().unwrap().actors[&key].kv;
+        (
+            slot_kv[b"d/k_exp".as_slice()].clone(),
+            slot_kv[b"r/idem-1".as_slice()].clone(),
+            slot_kv[e1_key.as_slice()].clone(),
+        )
+    };
+    let plain_row = ring
+        .decrypt_kv_value(ns_id, b"k_exp", &raw_row)
+        .await
+        .unwrap();
+    let mut row = TestKvRow::decode(plain_row.as_slice()).unwrap();
+    // 1_000_000_000 is in the past and keeps the same 5-byte protobuf varint length as current Unix seconds.
+    row.value.as_mut().unwrap().expiration = 1_000_000_000;
+    let enc_row = ring
+        .encrypt_kv_value(ns_id, b"k_exp", &row.encode_to_vec())
+        .await
+        .unwrap();
+
+    let plain_retry = ring.decrypt_meta(b"r/idem-1", &raw_retry).await.unwrap();
+    let mut retry_ret = TestKvRetained::decode(plain_retry.as_slice()).unwrap();
+    retry_ret.committed_at = 1_000;
+    retry_ret.expires_at = 1_000 + kv::RETRY_MS;
+    let enc_retry = ring
+        .encrypt_meta(b"r/idem-1", &retry_ret.encode_to_vec())
+        .await
+        .unwrap();
+
+    let plain_event = ring.decrypt_kv_event(ns_id, 1, &raw_event).await.unwrap();
+    let mut event_ret = TestKvRetained::decode(plain_event.as_slice()).unwrap();
+    event_ret.committed_at = 1_000;
+    event_ret.expires_at = 1_000 + kv::EVENT_MS;
+    let enc_event = ring
+        .encrypt_kv_event(ns_id, 1, &event_ret.encode_to_vec())
+        .await
+        .unwrap();
+
+    for state in &states {
+        let mut guard = state.lock().unwrap();
+        let slot = guard.actors.get_mut(&key).unwrap();
+        slot.kv.insert(b"d/k_exp".to_vec(), enc_row.clone());
+        slot.kv.insert(b"r/idem-1".to_vec(), enc_retry.clone());
+        slot.kv.insert(e1_key.clone(), enc_event.clone());
+    }
+
+    let compact = kv::Request {
+        tenant: "tenant-a".into(),
+        operation: Some(kv::request::Operation::Compact(true)),
+        ..Default::default()
+    };
+    let compact_rep = kv::Reply::decode(
+        awake
+            .invoke(compact.encode_to_vec())
+            .await
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(compact_rep.code, 0, "{}", compact_rep.message);
+    assert_eq!(compact_rep.revision, 2);
+    {
+        let slot_kv = &states[0].lock().unwrap().actors[&key].kv;
+        assert!(!slot_kv.contains_key(b"d/k_exp".as_slice()));
+        assert!(!slot_kv.contains_key(b"r/idem-1".as_slice()));
+        assert!(!slot_kv.contains_key(e1_key.as_slice()));
+        assert!(slot_kv[b"m".as_slice()].starts_with(MAGIC));
+    }
+
+    // 5. After encrypted cleanup reclaimed quota, writing k_big now succeeds and decrypts cleanly.
+    let rep_after = kv::Reply::decode(
+        awake
+            .invoke(put_big.encode_to_vec())
+            .await
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(rep_after.code, 0, "{}", rep_after.message);
+    let get_big = kv::Request {
+        tenant: "tenant-a".into(),
+        operation: Some(kv::request::Operation::Get(kv::Get {
+            keys: vec![b"k_big".to_vec()],
+            min_revision: rep_after.revision,
+        })),
+        ..Default::default()
+    };
+    let got_big = kv::Reply::decode(
+        awake
+            .invoke(get_big.encode_to_vec())
+            .await
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(got_big.code, 0, "{}", got_big.message);
+    assert_eq!(
+        got_big.items[0].value.as_ref().unwrap().value,
+        vec![b'B'; 40]
+    );
 }
