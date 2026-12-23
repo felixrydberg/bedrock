@@ -350,6 +350,8 @@ dependencies = [
  "bedrock-compute",
  "bedrock-lib",
  "bedrock-sim",
+ "bedrock-volume",
+ "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",

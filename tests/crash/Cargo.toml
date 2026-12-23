@@ -11,8 +11,10 @@ description = "Real-binary crash and fault checks for the shared core (#25 / B-2
 async-trait.workspace = true
 # The holder of `src/volume.rs`'s actor: the volume client of Compute (#124 / S-16).
 bedrock-compute = { path = "../../crates/compute" }
-bedrock-lib.workspace = true
+bedrock-lib = { workspace = true, features = ["test-support"] }
 bedrock-sim = { path = "../sim" }
+bedrock-volume = { path = "../../crates/volume" }
+futures-util.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util.workspace = true

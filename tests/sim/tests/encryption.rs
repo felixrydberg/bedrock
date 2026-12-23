@@ -454,8 +454,13 @@ impl Services for TestServices {
         unreachable!()
     }
 
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
-        Ok(("dep-1".into(), self.deployment.lock().unwrap().clone()))
+    async fn deployment(
+        &self,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<(String, Deployment, u64), Error> {
+        Ok(("dep-1".into(), self.deployment.lock().unwrap().clone(), 1))
     }
 
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
@@ -927,6 +932,7 @@ fn kms_outage_fails_closed_for_actors_and_workers_then_recovers() {
                 );
                 let eu_keks = BTreeMap::from([("eu".into(), kek)]);
                 publish_worker_secrets(
+                    &client,
                     &bulks,
                     &region_providers,
                     SecretWriteRequest {
@@ -1120,6 +1126,7 @@ fn kek_and_dek_rotation_preserve_reads_and_upgrade_writes() {
                 assert_eq!(rotated_kek.active_version, 1);
                 assert_eq!(rotated_kek.versions[0].kek_ref, kek2.as_str());
                 assert_eq!(volumes.snapshot_all(), before_kek_rotate);
+                sim.destroy_kek(&kek1);
 
                 let rust2 = Arc::new(RustExecutor::new([(
                     Kind::Kv,
@@ -1186,27 +1193,29 @@ fn kek_and_dek_rotation_preserve_reads_and_upgrade_writes() {
                 .unwrap();
                 assert_eq!(rep2.code, 0);
 
-                // Inspect raw Volume versions: d/k1 is v1, d/k2 is v2.
+                // Inspect raw Volume versions across all 3 quorum slots: d/k1 is v1, d/k2 is v2.
                 let snap = volumes.snapshot_all();
                 let mut found_v1 = false;
                 let mut found_v2 = false;
-                for (k, v) in &snap[0] {
-                    if let Some(plen) = prefix_len(k)
-                        && let Some(sub) = k[plen..].strip_prefix(b"data/")
-                    {
-                        let rec = pb::OverlayRecord::decode(v.as_slice()).unwrap();
-                        if sub == b"d/k1" {
-                            assert_eq!(
-                                peek_key_version(rec.value.as_ref().unwrap()).unwrap().get(),
-                                1
-                            );
-                            found_v1 = true;
-                        } else if sub == b"d/k2" {
-                            assert_eq!(
-                                peek_key_version(rec.value.as_ref().unwrap()).unwrap().get(),
-                                2
-                            );
-                            found_v2 = true;
+                for slot in &snap {
+                    for (k, v) in slot {
+                        if let Some(plen) = prefix_len(k)
+                            && let Some(sub) = k[plen..].strip_prefix(b"data/")
+                        {
+                            let rec = pb::OverlayRecord::decode(v.as_slice()).unwrap();
+                            if sub == b"d/k1" {
+                                assert_eq!(
+                                    peek_key_version(rec.value.as_ref().unwrap()).unwrap().get(),
+                                    1
+                                );
+                                found_v1 = true;
+                            } else if sub == b"d/k2" {
+                                assert_eq!(
+                                    peek_key_version(rec.value.as_ref().unwrap()).unwrap().get(),
+                                    2
+                                );
+                                found_v2 = true;
+                            }
                         }
                     }
                 }
@@ -1302,8 +1311,8 @@ fn immediate_revocation_evicts_cache_and_stops_actors_under_one_second() {
                     Ok(_) => panic!("wake after revocation must be refused"),
                 };
                 assert!(
-                    matches!(err, Error::Refused(_)),
-                    "expected Refused after revocation, got {err:?}"
+                    matches!(err, Error::Volume(volume::Error::Rpc(ref s)) if s.code() == Code::PermissionDenied),
+                    "expected PermissionDenied after revocation, got {err:?}"
                 );
                 watch.abort();
             })
@@ -1324,26 +1333,10 @@ fn crypto_enforced_regional_worker_pinning() {
         let relay_addr = qs.relay_addr.clone();
         let bulks = qs.bulks.clone();
 
-        let eu_providers = Arc::new(RegionKeyProviders::new().with_region(
-            "eu",
-            Arc::new(SimKeyProvider::new("sim-eu").with_region("eu")) as Arc<dyn KeyProvider>,
-        ));
+        let eu_sim =
+            Arc::new(SimKeyProvider::new("sim-eu").with_region("eu")) as Arc<dyn KeyProvider>;
+        let eu_providers = Arc::new(RegionKeyProviders::new().with_region("eu", eu_sim.clone()));
         let eu_keks = BTreeMap::from([("eu".into(), KekRef::new("sim://eu/kek-1").unwrap())]);
-        publish_worker_secrets(
-            &bulks,
-            &eu_providers,
-            SecretWriteRequest {
-                tenant_id: "tenant-pin",
-                worker_id: "w-pin",
-                version: 1,
-                secrets: &BTreeMap::from([("API_SECRET".into(), "eu-only-secret".into())]),
-                region_keks: &eu_keks,
-                home_region: "eu",
-                pinned: true,
-            },
-        )
-        .await
-        .unwrap();
 
         let settings = Settings {
             vars: [("PLAIN_VAR".into(), "public".into())].into(),
@@ -1354,14 +1347,31 @@ fn crypto_enforced_regional_worker_pinning() {
             deployment: Mutex::new(deployment_with("tenant-pin", "w-pin", &settings)),
         });
 
-        // EU host resolves env.API_SECRET cleanly and leaks zero key metadata.
+        // Publish and resolve on EU host; verify env.API_SECRET and zero leaked key metadata.
         let relay_eu = relay_addr.clone();
         let services_eu = services.clone();
         let providers_eu = eu_providers.clone();
+        let bulks_eu = bulks.clone();
         compute_eu
             .spawn(async move {
                 let admin = Admin::new();
                 let client = new_client(&admin, &relay_eu);
+                publish_worker_secrets(
+                    &client,
+                    &bulks_eu,
+                    &providers_eu,
+                    SecretWriteRequest {
+                        tenant_id: "tenant-pin",
+                        worker_id: "w-pin",
+                        version: 1,
+                        secrets: &BTreeMap::from([("API_SECRET".into(), "eu-only-secret".into())]),
+                        region_keks: &eu_keks,
+                        home_region: "eu",
+                        pinned: true,
+                    },
+                )
+                .await
+                .unwrap();
                 let sandbox = test_sandbox();
                 let resolver = Arc::new(WorkerSecretResolver::new(
                     client,
@@ -1389,14 +1399,10 @@ fn crypto_enforced_regional_worker_pinning() {
             .await
             .unwrap();
 
-        // US host fails closed with RegionDenied -> Error::Refused.
+        // US host fails closed with RegionDenied -> Error::Refused even when the EU KEK is reachable.
         let providers_us = Arc::new(
             RegionKeyProviders::new()
-                .with_region(
-                    "eu",
-                    Arc::new(SimKeyProvider::new("sim-eu").with_region("eu"))
-                        as Arc<dyn KeyProvider>,
-                )
+                .with_region("eu", eu_sim)
                 .with_region(
                     "us",
                     Arc::new(SimKeyProvider::new("sim-us").with_region("us"))
@@ -1566,6 +1572,7 @@ fn tampered_ciphertext_detected_across_sqlite_kv_and_worker_secrets() {
                 );
                 let eu_keks = BTreeMap::from([("eu".into(), kek)]);
                 publish_worker_secrets(
+                    &client,
                     &bulks,
                     &region_providers,
                     SecretWriteRequest {
@@ -1582,7 +1589,7 @@ fn tampered_ciphertext_detected_across_sqlite_kv_and_worker_secrets() {
                 .unwrap();
 
                 {
-                    let key = deploy::secrets_key("w-tamper", 1).into_bytes();
+                    let key = deploy::secrets_key("w-tamper", 1).unwrap();
                     let mut state = qs_state.lock().unwrap();
                     let raw = state.entries.get(&key).unwrap().clone();
                     let mut bundle = WorkerSecretsBundle::decode(raw.as_slice()).unwrap();
@@ -1626,10 +1633,43 @@ fn low_cardinality_prometheus_metrics_audit() {
                 let cache = Arc::new(
                     DekCache::new(DekCacheConfig::default()).with_metrics(metrics.clone()),
                 );
-                let manager = TenantKeyManager::new(client.clone(), bulks);
+                let manager = TenantKeyManager::new(client.clone(), bulks.clone());
                 let kek = KekRef::new("sim://eu/kek-audit-1").unwrap();
                 manager
                     .provision("tenant-audit", "eu", &kek, sim.as_ref())
+                    .await
+                    .unwrap();
+
+                let region_providers = Arc::new(
+                    RegionKeyProviders::new()
+                        .with_region("eu", sim.clone() as Arc<dyn KeyProvider>),
+                );
+                let eu_keks = BTreeMap::from([("eu".into(), kek)]);
+                publish_worker_secrets(
+                    &client,
+                    &bulks,
+                    &region_providers,
+                    SecretWriteRequest {
+                        tenant_id: "tenant-audit",
+                        worker_id: "worker-audit",
+                        version: 1,
+                        secrets: &BTreeMap::from([("AUDIT_SECRET".into(), "audit-value".into())]),
+                        region_keks: &eu_keks,
+                        home_region: "eu",
+                        pinned: true,
+                    },
+                )
+                .await
+                .unwrap();
+                let worker_resolver = WorkerSecretResolver::new(
+                    client.clone(),
+                    cache.clone(),
+                    region_providers,
+                    "eu",
+                )
+                .with_metrics(metrics.clone());
+                let _ = worker_resolver
+                    .resolve("tenant-audit", "worker-audit", 1, 0)
                     .await
                     .unwrap();
 
@@ -1799,6 +1839,7 @@ async fn run_replay_workload() -> ReplayTrace {
             );
             let eu_keks = BTreeMap::from([("eu".into(), kek.clone())]);
             let bundle = publish_worker_secrets(
+                &client,
                 &bulks,
                 &region_providers,
                 SecretWriteRequest {
