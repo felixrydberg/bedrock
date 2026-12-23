@@ -5,6 +5,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bedrock_compute::actors::volume::{Host, Slot, Writer};
 use bedrock_lib::admin::Admin;
@@ -16,19 +18,60 @@ use bedrock_volume::serve::Service;
 use bedrock_volume::store::Store;
 use prost::Message;
 use tokio::runtime::Runtime;
+use tonic::codegen::{Body, BoxFuture, Service as HttpService, http};
+use tonic::server::NamedService;
 
 /// The volume nodes' runtime, apart from the Compute host's as in production, where they are other processes: moving large
 /// entries through the nodes must not hold up the host's heartbeats (#208).
 static VOLUMES: LazyLock<Runtime> = LazyLock::new(|| Runtime::new().unwrap());
 
+/// A volume node that answers each `Read` only after `delay`, and everything else at once.
+#[derive(Clone)]
+struct SlowReads<S> {
+    node: S,
+    delay: Duration,
+}
+
+impl<S: NamedService> NamedService for SlowReads<S> {
+    const NAME: &'static str = S::NAME;
+}
+
+impl<S, B> HttpService<http::Request<B>> for SlowReads<S>
+where
+    S: HttpService<http::Request<B>, Future: Send + 'static>,
+    B: Body,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = BoxFuture<S::Response, S::Error>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.node.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        let read = request.uri().path().ends_with("/Read");
+        let delay = if read { self.delay } else { Duration::ZERO };
+        let reply = self.node.call(request);
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            reply.await
+        })
+    }
+}
+
 async fn slot(i: usize, message_bytes: usize) -> Slot {
+    slot_with_slow_reads(i, message_bytes, Duration::ZERO).await
+}
+
+async fn slot_with_slow_reads(i: usize, message_bytes: usize, delay: Duration) -> Slot {
     VOLUMES
-        .spawn(serve(i, message_bytes))
+        .spawn(serve(i, message_bytes, delay))
         .await
         .expect("the volume node starts")
 }
 
-async fn serve(i: usize, message_bytes: usize) -> Slot {
+async fn serve(i: usize, message_bytes: usize, delay: Duration) -> Slot {
     let name = format!("volume-{i}");
     let cell = format!("cell-{i}");
     let store = Arc::new(Store::new(Arc::new(MemoryEngine::new("volume"))));
@@ -44,11 +87,12 @@ async fn serve(i: usize, message_bytes: usize) -> Slot {
     let address = listener.local_addr().unwrap().to_string();
     tokio::spawn(
         tonic::transport::Server::builder()
-            .add_service(
-                VolumeServer::new(service)
+            .add_service(SlowReads {
+                node: VolumeServer::new(service)
                     .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
                     .max_encoding_message_size(message_bytes),
-            )
+                delay,
+            })
             .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
     );
     Slot {
@@ -240,6 +284,37 @@ async fn a_full_kv_bulk_and_its_retained_event_fit_one_quorum_entry() {
         commit.as_millis(),
         read_duration.as_millis()
     );
+}
+
+/// #215: when memory is short, a slot can take longer than an ordinary call's 2 s to send a large value. Every slot being
+/// that slow must not fail the read, nor stop the writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_slower_than_an_ordinary_call_completes() {
+    let delay = Duration::from_secs(3);
+    let slots = [
+        slot_with_slow_reads(0, 4 << 20, delay).await,
+        slot_with_slow_reads(1, 4 << 20, delay).await,
+        slot_with_slow_reads(2, 4 << 20, delay).await,
+    ];
+    let holder = pb::Holder {
+        cell: "cell-0".into(),
+        host: "compute-slow".into(),
+    };
+    let host = Host::start(Arc::new(Peers::new(&Admin::new())), holder);
+    let actor = pb::Actor {
+        namespace: "slow".into(),
+        id: format!("eu_{}a", "e".repeat(25)),
+        kind: 0,
+    };
+    let writer = Writer::open(host, actor, slots, 0).await.unwrap();
+    let change = pb::Change {
+        key: b"k".to_vec(),
+        value: Some(vec![1; 1 << 20].into()),
+    };
+    writer.commit(vec![change], None, 0).await.unwrap();
+    let read = writer.read(vec![b"k".to_vec()]).await.unwrap();
+    assert_eq!(read[0].value.as_ref().unwrap(), &vec![1; 1 << 20]);
+    assert!(writer.serving());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
