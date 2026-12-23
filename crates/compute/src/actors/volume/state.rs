@@ -10,7 +10,7 @@ use tonic::Code;
 
 use super::host::Joined;
 use super::slot::{
-    Error, FENCE, HEARTBEAT, MAX_ENTRY_BYTES, RETAIN, RETAIN_BYTES, RETRY, Slot, call_moving,
+    Error, FENCE, HEARTBEAT, MAX_ENTRY_BYTES, RETAIN, RETAIN_BYTES, RETRY, Slot, call, call_moving,
     quorum_point, refused, repaired_above, slot_of,
 };
 
@@ -27,6 +27,8 @@ pub(super) struct State {
     pub(super) acked: [u64; SLOTS],
     pub(super) voting: [bool; SLOTS],
     pub(super) told: [u64; SLOTS],
+    /// Slots known to have promised this writer's epoch. Only these refuse another host's claim while this host heartbeats.
+    pub(super) granted: [bool; SLOTS],
     pub(super) commit: u64,
     /// The alarm at `commit`, including the flushed baseline; pending entries never change it.
     pub(super) alarm_ms: Option<u64>,
@@ -56,6 +58,7 @@ impl State {
             acked: [0; SLOTS],
             voting: [true; SLOTS],
             told: [0; SLOTS],
+            granted: [true; SLOTS],
             commit: 0,
             alarm_ms: None,
             pending: 0,
@@ -95,6 +98,7 @@ impl State {
         self.next[i] = self.next[i].max(through + 1);
         self.voting[i] = voting;
         self.told[i] = self.told[i].max(told);
+        self.granted[i] = true;
         // A lost slot's last acknowledgement is stale: it may have lost those entries since.
         let counted = std::array::from_fn(|i| self.voting[i] && !self.lost[i]);
         if let Some(point) = quorum_point(&self.acked, &counted, self.noop)
@@ -222,17 +226,21 @@ impl Shared {
         voters < 2
     }
 
-    /// The slots still taking this writer's appends.
+    /// The slots taking this writer's appends, whose heartbeats therefore hold its lease.
     pub(super) fn usable(&self, state: &State) -> Vec<Slot> {
         (0..SLOTS)
-            .filter(|&i| !state.lost[i])
+            .filter(|&i| state.granted[i] && !state.lost[i])
             .map(|i| self.joined.slots[i].clone())
             .collect()
     }
 }
 
-/// Sends slot `i` the log until the writer stops.
+/// Sends slot `i` the log until the writer stops. A slot not known to have granted the claim is sent it again first, and
+/// gets no append until it answers and no older holder's lease is live there: an append that overtakes the claim is
+/// refused like one to a slot that lost its promise, which drops the slot (#217). A slot that took the claim meanwhile
+/// refuses the repeat and changes nothing.
 pub(super) async fn replicate(shared: Arc<Shared>, i: usize) {
+    let mut claimed = shared.lock().granted[i];
     let mut idle = false;
     // When an idle slot is sent the commit point alone. Absolute, so other slots' acknowledgements, which wake this
     // task, cannot keep pushing it back.
@@ -246,7 +254,32 @@ pub(super) async fn replicate(shared: Arc<Shared>, i: usize) {
             if state.fenced {
                 return;
             }
-            state.request(&shared, i, idle)
+            claimed.then(|| state.request(&shared, i, idle))
+        };
+        let Some(next) = next else {
+            let request = pb::ClaimRequest {
+                actor: Some(shared.actor.clone()),
+                holder: Some(shared.joined.host.holder.clone()),
+                epoch: shared.epoch,
+                version: shared.version,
+            };
+            let slot = &shared.joined.slots[i];
+            let claim = call(&shared.joined.host.peers, slot, |mut c| async move {
+                c.claim(request).await
+            });
+            match claim.await {
+                Err(status)
+                    if matches!(status.code(), Code::Unavailable | Code::DeadlineExceeded) =>
+                {
+                    sleep(RETRY).await;
+                }
+                Ok(answer) if refused(&answer) == Some(Refusal::LeaseLive) => {
+                    sleep(HEARTBEAT).await;
+                }
+                // The appends handle every other answer and failure.
+                _ => claimed = true,
+            }
+            continue;
         };
         idle = false;
         let request = match next {

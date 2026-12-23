@@ -757,10 +757,11 @@ fn run<F: Future<Output = Vec<String>> + 'static>(seed: u64, scenario: fn() -> F
     })
 }
 
+/// Seed 14: a slot took the claim after the writer's first append, and was dropped (#217).
 fn seeds() -> Vec<u64> {
     std::env::var("BEDROCK_D1_SEED")
         .map(|value| vec![value.parse::<u64>().unwrap()])
-        .unwrap_or_else(|_| vec![1, 2, 3])
+        .unwrap_or_else(|_| vec![1, 2, 3, 14])
 }
 
 fn replay<F: Future<Output = Vec<String>> + 'static>(scenario: fn() -> F) {

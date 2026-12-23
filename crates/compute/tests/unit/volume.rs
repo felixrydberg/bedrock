@@ -501,6 +501,24 @@ fn a_writer_with_fewer_than_two_slots_taking_appends_stops_serving() {
     });
 }
 
+/// #217: a slot that has not taken the claim would let another host claim, so its heartbeats hold no lease.
+#[test]
+fn a_slot_that_has_not_taken_the_claim_holds_no_lease() {
+    runtime().block_on(async {
+        let writer = writer(state(1, 0));
+        writer.shared.lock().granted[2] = false;
+        assert!(writer.serving());
+        let gone = writer.shared.joined.slots[1].address.clone();
+        let mut nodes = writer.shared.joined.host.lock();
+        nodes.get_mut(&gone).unwrap().acked = None;
+        drop(nodes);
+        assert!(
+            !writer.serving(),
+            "only slot 0 refuses another host's claim"
+        );
+    });
+}
+
 /// #124 / S-16 seeds 1–3: one slot lost and another repaired leave one voter, so nothing commits again; the writer
 /// fences, so a new claim can take the actor, rather than holding it unavailable while its lease lives.
 #[test]

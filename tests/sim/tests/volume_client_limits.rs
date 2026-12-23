@@ -8,12 +8,12 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bedrock_compute::actors::volume::{Host, Slot, Writer};
+use bedrock_compute::actors::volume::{Error, Host, Slot, Writer};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::placement::{Owner, State};
 use bedrock_lib::storage::memory::MemoryEngine;
 use bedrock_lib::transport::{Peers, tls};
-use bedrock_lib::volume::{self as pb, volume_server::VolumeServer};
+use bedrock_lib::volume::{self as pb, volume_client::VolumeClient, volume_server::VolumeServer};
 use bedrock_volume::serve::Service;
 use bedrock_volume::store::Store;
 use prost::Message;
@@ -31,14 +31,20 @@ impl Volumes {
     }
 
     async fn slot(&self, i: usize, message_bytes: usize) -> Slot {
-        self.slot_with_slow_reads(i, message_bytes, Duration::ZERO)
+        self.slow_slot(i, message_bytes, "/Read", Duration::ZERO)
             .await
     }
 
-    async fn slot_with_slow_reads(&self, i: usize, message_bytes: usize, delay: Duration) -> Slot {
+    async fn slow_slot(
+        &self,
+        i: usize,
+        message_bytes: usize,
+        method: &'static str,
+        delay: Duration,
+    ) -> Slot {
         let runtime = self.0.as_ref().expect("taken on drop");
         runtime
-            .spawn(serve(i, message_bytes, delay))
+            .spawn(serve(i, message_bytes, method, delay))
             .await
             .expect("the volume node starts")
     }
@@ -51,21 +57,22 @@ impl Drop for Volumes {
     }
 }
 
-/// A volume node that answers each `Read` only after `delay`, and everything else at once.
+/// A volume node that handles each call of `method` only after `delay`, and everything else at once.
 #[derive(Clone)]
-struct SlowReads<S> {
+struct Slow<S> {
     node: S,
+    method: &'static str,
     delay: Duration,
 }
 
-impl<S: NamedService> NamedService for SlowReads<S> {
+impl<S: NamedService> NamedService for Slow<S> {
     const NAME: &'static str = S::NAME;
 }
 
-impl<S, B> HttpService<http::Request<B>> for SlowReads<S>
+impl<S, B> HttpService<http::Request<B>> for Slow<S>
 where
-    S: HttpService<http::Request<B>, Future: Send + 'static>,
-    B: Body,
+    S: HttpService<http::Request<B>, Future: Send + 'static> + Clone + Send + 'static,
+    B: Body + Send + 'static,
 {
     type Response = S::Response;
     type Error = S::Error;
@@ -76,17 +83,17 @@ where
     }
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
-        let read = request.uri().path().ends_with("/Read");
-        let delay = if read { self.delay } else { Duration::ZERO };
-        let reply = self.node.call(request);
+        let slow = request.uri().path().ends_with(self.method);
+        let delay = if slow { self.delay } else { Duration::ZERO };
+        let mut node = self.node.clone();
         Box::pin(async move {
             tokio::time::sleep(delay).await;
-            reply.await
+            node.call(request).await
         })
     }
 }
 
-async fn serve(i: usize, message_bytes: usize, delay: Duration) -> Slot {
+async fn serve(i: usize, message_bytes: usize, method: &'static str, delay: Duration) -> Slot {
     let name = format!("volume-{i}");
     let cell = format!("cell-{i}");
     let store = Arc::new(Store::new(Arc::new(MemoryEngine::new("volume"))));
@@ -102,10 +109,11 @@ async fn serve(i: usize, message_bytes: usize, delay: Duration) -> Slot {
     let address = listener.local_addr().unwrap().to_string();
     tokio::spawn(
         tonic::transport::Server::builder()
-            .add_service(SlowReads {
+            .add_service(Slow {
                 node: VolumeServer::new(service)
                     .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
                     .max_encoding_message_size(message_bytes),
+                method,
                 delay,
             })
             .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
@@ -309,9 +317,9 @@ async fn a_read_slower_than_an_ordinary_call_completes() {
     let delay = Duration::from_secs(3);
     let volumes = Volumes::start();
     let slots = [
-        volumes.slot_with_slow_reads(0, 4 << 20, delay).await,
-        volumes.slot_with_slow_reads(1, 4 << 20, delay).await,
-        volumes.slot_with_slow_reads(2, 4 << 20, delay).await,
+        volumes.slow_slot(0, 4 << 20, "/Read", delay).await,
+        volumes.slow_slot(1, 4 << 20, "/Read", delay).await,
+        volumes.slow_slot(2, 4 << 20, "/Read", delay).await,
     ];
     let holder = pb::Holder {
         cell: "cell-0".into(),
@@ -383,4 +391,161 @@ async fn values_that_together_exceed_the_decode_limit_are_read_in_parts() {
         }
     }
     assert_eq!(scanned, keys);
+}
+
+fn holder(host: &str) -> pb::Holder {
+    pb::Holder {
+        cell: "cell-0".into(),
+        host: host.into(),
+    }
+}
+
+fn late_actor() -> pb::Actor {
+    pb::Actor {
+        namespace: "late".into(),
+        id: format!("eu_{}a", "f".repeat(25)),
+        kind: 0,
+    }
+}
+
+async fn client(slot: &Slot) -> VolumeClient<tonic::transport::Channel> {
+    VolumeClient::connect(format!("http://{}", slot.address))
+        .await
+        .unwrap()
+}
+
+/// #217: a slot that takes the claim only after the writer's first commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slot_late_to_take_the_claim_catches_up_and_counts() {
+    let (volumes, second) = (Volumes::start(), Volumes::start());
+    let slots = [
+        volumes.slot(0, 4 << 20).await,
+        second.slot(1, 4 << 20).await,
+        volumes
+            .slow_slot(2, 4 << 20, "/Claim", Duration::from_secs(1))
+            .await,
+    ];
+    catches_up_and_counts(slots, second).await;
+}
+
+/// #217: a slot where the previous holder's lease ends later than at the other two. A slot treats every holder as live
+/// for its first 5 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slot_whose_old_lease_ends_later_catches_up_and_counts() {
+    let (volumes, second) = (Volumes::start(), Volumes::start());
+    let slots = [
+        volumes.slot(0, 4 << 20).await,
+        second.slot(1, 4 << 20).await,
+        volumes.slot(2, 4 << 20).await,
+    ];
+    for (i, slot) in slots.iter().enumerate() {
+        let mut slot = client(slot).await;
+        let claim = pb::ClaimRequest {
+            actor: Some(late_actor()),
+            holder: Some(holder("compute-old")),
+            epoch: 1,
+            version: 0,
+        };
+        let answer = slot.claim(claim).await.unwrap().into_inner();
+        assert_eq!(answer.refused, pb::Refusal::None as i32);
+        if i < 2 {
+            let ended = pb::Ended {
+                actor: Some(late_actor()),
+                epoch: 1,
+            };
+            slot.heartbeat(pb::HeartbeatRequest {
+                holder: Some(holder("compute-old")),
+                ended: vec![ended],
+            })
+            .await
+            .unwrap();
+        }
+    }
+    catches_up_and_counts(slots, second).await;
+}
+
+/// A writer opens on `slots` and commits while the last one has not taken its claim. That slot still gets the whole log
+/// and counts towards commits, without another claim: they go on once `second`, the node of slot 1, stops.
+async fn catches_up_and_counts(slots: [Slot; 3], second: Volumes) {
+    let host = Host::start(Arc::new(Peers::new(&Admin::new())), holder("compute-late"));
+    let late = slots[2].clone();
+    let writer = Writer::open(host, late_actor(), slots, 0).await.unwrap();
+    let change = |n: u8| {
+        vec![pb::Change {
+            key: vec![n],
+            value: Some(vec![n].into()),
+        }]
+    };
+    for n in 1..=8 {
+        writer.commit(change(n), None, 0).await.unwrap();
+    }
+    let request = pb::ReadRequest {
+        actor: Some(late_actor()),
+        keys: (1..=8).map(|n| vec![n]).collect(),
+        min_seq: writer.committed(),
+    };
+    let mut late = client(&late).await;
+    let reply = late.read(request.clone()).await.unwrap().into_inner();
+    assert_ne!(reply.answer.unwrap().refused, pb::Refusal::None as i32);
+    let caught_up = async {
+        loop {
+            let reply = late.read(request.clone()).await.unwrap().into_inner();
+            if reply.answer.unwrap().refused == pb::Refusal::None as i32 {
+                break reply.values;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let values = tokio::time::timeout(Duration::from_secs(8), caught_up)
+        .await
+        .expect("the late slot holds the log");
+    assert!(
+        values
+            .iter()
+            .zip(1..)
+            .all(|(v, n)| v.value == Some(vec![n]))
+    );
+
+    drop(second);
+    writer
+        .commit(change(9), None, 0)
+        .await
+        .expect("the late slot and the first one are a quorum");
+}
+
+/// #217: a slot that has promised a newer writer refuses the claim sent again, and stops the older writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slot_promised_to_a_newer_writer_stops_an_older_one() {
+    let volumes = Volumes::start();
+    let slots = [
+        volumes.slot(0, 4 << 20).await,
+        volumes.slot(1, 4 << 20).await,
+        volumes.slot(2, 4 << 20).await,
+    ];
+    let newer = pb::ClaimRequest {
+        actor: Some(late_actor()),
+        holder: Some(holder("compute-newer")),
+        epoch: 1 << 20,
+        version: 0,
+    };
+    let mut slot = client(&slots[2]).await;
+    let answer = slot.claim(newer).await.unwrap().into_inner();
+    assert_eq!(answer.refused, pb::Refusal::None as i32);
+
+    let host = Host::start(Arc::new(Peers::new(&Admin::new())), holder("compute-older"));
+    let stopped = async {
+        let writer = Writer::open(host, late_actor(), slots, 0).await?;
+        assert!(writer.epoch() < 1 << 20);
+        loop {
+            writer.commit(Vec::new(), None, 0).await?;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), Error>(())
+    };
+    let error = tokio::time::timeout(Duration::from_secs(3), stopped)
+        .await
+        .expect("the older writer stops")
+        .unwrap_err();
+    assert!(matches!(error, Error::Fenced(_)), "{error}");
 }

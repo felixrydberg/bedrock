@@ -208,7 +208,7 @@ impl Writer {
                     .iter()
                     .filter(|(_, a)| counts(a))
                     .any(|(_, a)| slot_of(a.as_ref().expect("counted")).moved.is_some());
-                let state = recover(
+                let mut state = recover(
                     &peers,
                     &slots[from],
                     &actor,
@@ -237,7 +237,13 @@ impl Writer {
                 if kind != Kind::Delete && recovered_delete {
                     return Err(Error::Deleted);
                 }
-                return Self::start(Arc::new(Shared {
+                state.granted = [false; SLOTS];
+                for (i, answer) in &answers {
+                    state.granted[*i] = answer
+                        .as_ref()
+                        .is_ok_and(|a| refused(a) == Some(Refusal::None));
+                }
+                let shared = Arc::new(Shared {
                     joined,
                     actor,
                     epoch,
@@ -245,8 +251,8 @@ impl Writer {
                     deleting: kind == Kind::Delete,
                     state: Mutex::new(state),
                     changed: Arc::new(Notify::new()),
-                }))
-                .await;
+                });
+                return Self::start(shared).await;
             }
             let mut unimported = false;
             for (_, answer) in answers
