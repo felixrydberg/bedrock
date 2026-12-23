@@ -183,7 +183,7 @@ impl Instance for Object {
                     self.storage
                         .commit(vec![pb::Change {
                             key: b"fenced-commit".to_vec(),
-                            value: Some(vec![1]),
+                            value: Some(vec![1].into()),
                         }])
                         .await?;
                 }

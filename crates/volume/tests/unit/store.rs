@@ -45,7 +45,7 @@ fn entry(seq: u64, epoch: u64, changes: &[(&str, Option<&str>)]) -> pb::Entry {
             .iter()
             .map(|(k, v)| pb::Change {
                 key: k.as_bytes().to_vec(),
-                value: v.map(|v| v.as_bytes().to_vec()),
+                value: v.map(|v| v.as_bytes().to_vec().into()),
             })
             .collect(),
         alarm: None,
