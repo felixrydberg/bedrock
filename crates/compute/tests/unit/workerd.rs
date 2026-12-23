@@ -1212,7 +1212,6 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
         arrived: None,
         loaded: loaded.clone(),
         target,
-        namespace: namespace.into(),
         host: Arc::new(Host {
             storage: None,
             settings: Arc::new(settings.clone()),
@@ -1224,7 +1223,7 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
             services,
             worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: false.into(),
-            object: None,
+            object: (!namespace.is_empty()).then(|| (namespace.into(), String::new())),
         }),
     };
     let target = Target::Object {
@@ -1307,7 +1306,6 @@ async fn assets_stream_through_workerd() {
     let services = Arc::new(Streamed::default());
     let running = Running {
         arrived: None,
-        namespace: String::new(),
         loaded,
         target: Target::Worker,
         host: Arc::new(Host {

@@ -150,31 +150,15 @@ pub const ALARM_WALL: Duration = Duration::from_secs(15 * 60);
 
 impl Limits {
     pub fn wall(self) -> Duration {
-        let ms = if self.wall_ms == 0 {
-            WALL_MS
-        } else {
-            self.wall_ms
-        };
-        Duration::from_millis(ms.min(MAX_WALL_MS).into())
+        Duration::from_millis(or(self.wall_ms, WALL_MS).into())
     }
 
     pub fn cpu_stall(self) -> Duration {
-        let (min, default, max) = CPU_STALL_MS;
-        let ms = if self.cpu_stall_ms == 0 {
-            default
-        } else {
-            self.cpu_stall_ms.clamp(min, max)
-        };
-        Duration::from_millis(ms.into())
+        Duration::from_millis(or(self.cpu_stall_ms, CPU_STALL_MS.1).into())
     }
 
     pub fn memory_mb(self) -> u32 {
-        let (min, default, max) = MEMORY_MB;
-        if self.memory_mb == 0 {
-            default
-        } else {
-            self.memory_mb.clamp(min, max)
-        }
+        or(self.memory_mb, MEMORY_MB.1)
     }
 
     fn validate(self) -> Result<(), Status> {
@@ -191,6 +175,11 @@ impl Limits {
         }
         Ok(())
     }
+}
+
+/// An unset (0) limit's default; [`Deployment::settings`] checks the range of a set one.
+fn or(set: u32, default: u32) -> u32 {
+    if set == 0 { default } else { set }
 }
 
 /// A limit that stopped an event. Its code and message are what the caller gets, and it is never re-sent.

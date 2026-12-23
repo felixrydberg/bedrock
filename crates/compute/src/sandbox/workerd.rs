@@ -239,17 +239,11 @@ impl Sandbox for Workerd {
         backstop(pid, memory);
         // It listens before it has run the bundle's top level: wait for that too, so a kill while loading fails the
         // launch.
-        let request = pb::HttpRequest {
-            method: "POST".into(),
-            url: "http://ping/".into(),
-            ..Default::default()
-        };
-        let loading = process.send(&Target::Worker, request, json!({ "ping": true }));
-        let loaded = tokio::time::timeout_at(deadline, loading).await;
+        let loaded = tokio::time::timeout_at(deadline, ping(&process.dir)).await;
         if let Some(limit) = process.limit_hit().await {
             return Err(Error::Limit(limit));
         }
-        if !matches!(loaded, Ok(Ok(_))) {
+        if !matches!(loaded, Ok(Ok(()))) {
             let log = std::fs::read_to_string(process.dir.join("log")).unwrap_or_default();
             return Err(Error::Handler(format!("workerd did not start: {log}")));
         }
@@ -306,6 +300,17 @@ fn cpu(pid: u32) -> Option<Duration> {
     ))
 }
 
+/// An empty request, answered once the isolate has run the bundle's top level and is not stalled.
+async fn ping(dir: &Path) -> Result<(), Error> {
+    let request = pb::HttpRequest {
+        method: "POST".into(),
+        url: "http://ping/".into(),
+        ..Default::default()
+    };
+    send(dir, &Target::Worker, request, json!({ "ping": true })).await?;
+    Ok(())
+}
+
 /// Kills the process once it passes a limit, noting which; ends with the process.
 async fn watchdog(
     pid: u32,
@@ -327,12 +332,12 @@ async fn watchdog(
         }
     };
     let (mut seen, mut answered) = (Duration::ZERO, Duration::ZERO);
-    let mut ping: Option<(tokio::task::JoinHandle<()>, Duration)> = None;
+    let mut pinged: Option<(tokio::task::JoinHandle<()>, Duration)> = None;
     loop {
         tokio::time::sleep(WATCH).await;
         let Some(now) = cpu(pid) else { return };
-        if ping.as_ref().is_some_and(|(p, _)| p.is_finished()) {
-            ping = None;
+        if pinged.as_ref().is_some_and(|(p, _)| p.is_finished()) {
+            pinged = None;
             answered = now;
         }
         // Nothing ran, so nothing was allocated or stalled.
@@ -342,19 +347,14 @@ async fn watchdog(
         if status_kib(pid, &["RssAnon:", "VmSwap:"]).is_some_and(|used| used > memory_kib) {
             return kill(Limit::Memory);
         }
-        match &ping {
+        match &pinged {
             Some((_, sent)) if now.saturating_sub(*sent) > stall => return kill(Limit::Cpu),
             None if now.saturating_sub(answered) > PING_AFTER => {
                 let dir = dir.clone();
                 let task = tokio::spawn(async move {
-                    let request = pb::HttpRequest {
-                        method: "POST".into(),
-                        url: "http://ping/".into(),
-                        ..Default::default()
-                    };
-                    let _ = send(&dir, &Target::Worker, request, json!({ "ping": true })).await;
+                    let _ = ping(&dir).await;
                 });
-                ping = Some((task, now));
+                pinged = Some((task, now));
             }
             _ => {}
         }

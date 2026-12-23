@@ -533,7 +533,6 @@ async fn a_call_ends_its_asset_bodies() {
         .unwrap();
     let running = Running {
         arrived: None,
-        namespace: String::new(),
         loaded,
         target: Target::Worker,
         host: Arc::new(Host {

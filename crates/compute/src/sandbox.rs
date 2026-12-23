@@ -821,14 +821,12 @@ impl Executor for SandboxExecutor {
             Target::Object { id, .. } => Some(id.clone()),
             Target::Worker => None,
         };
-        let namespace = object.map(|(namespace, _)| namespace).unwrap_or_default();
         Ok(Box::new(Running {
             loaded,
             arrived: None,
             target,
-            namespace: namespace.clone(),
             host: Arc::new(Host {
-                object: id.map(|id| (namespace, id)),
+                object: object.map(|(namespace, _)| namespace).zip(id),
                 storage,
                 settings,
                 deployment_id,
@@ -845,8 +843,6 @@ impl Executor for SandboxExecutor {
 struct Running {
     loaded: Arc<dyn Loaded>,
     target: Target,
-    /// A Durable Object's actor namespace, whose owner is its deployment's; empty for a Worker.
-    namespace: String,
     host: Arc<Host>,
     /// When the event about to run reached this host.
     arrived: Option<tokio::time::Instant>,
@@ -939,26 +935,24 @@ impl Instance for Running {
             .map_err(|e| Error::Handler(format!("not an HTTP request: {e}")))?;
         // The chain is the host's: the code never sees it, and a Worker starts its own.
         let mut callers = Vec::new();
-        if matches!(self.target, Target::Object { .. })
-            && let Some(header) = request
-                .headers
-                .iter()
-                .find(|h| h.name.eq_ignore_ascii_case(CALLERS))
-        {
-            callers = serde_json::from_str(&header.value)
-                .map_err(|e| Error::Handler(format!("invalid caller chain: {e}")))?;
-        }
-        request
-            .headers
-            .retain(|h| !h.name.eq_ignore_ascii_case(CALLERS));
         // An object answers only its owner's deployments, as a D1 database does (#206). The code never sees the owner.
         if matches!(self.target, Target::Object { .. }) {
             if !d1::owner(&request).is_ok_and(|owner| owner == self.host.record.owner) {
-                return Err(no_namespace(&self.namespace));
+                let namespace = self.host.object.as_ref().map_or("", |(id, _)| id);
+                return Err(no_namespace(namespace));
             }
-            request
+            // The chain of waiting objects is the host's too; a Worker starts its own.
+            if let Some(header) = request
                 .headers
-                .retain(|h| !h.name.eq_ignore_ascii_case(d1::OWNER));
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case(CALLERS))
+            {
+                callers = serde_json::from_str(&header.value)
+                    .map_err(|e| Error::Handler(format!("invalid caller chain: {e}")))?;
+            }
+            request.headers.retain(|h| {
+                !h.name.eq_ignore_ascii_case(d1::OWNER) && !h.name.eq_ignore_ascii_case(CALLERS)
+            });
         }
         Ok(self
             .run(Call::Fetch(request), callers)
@@ -1078,32 +1072,31 @@ impl HostChannel for Gate {
             ));
         }
         // The permit is held until a failure is recorded, so the closing gate sees it.
-        // A call out ends with the event; a stub's a second sooner, so the code can still answer its failure. Storage
-        // ops are not cancelled: a commit left half-way fences the storage.
-        let until = match op {
-            HostOp::Fetch { .. } => Some(self.deadline - STUB_MARGIN),
-            HostOp::D1 { .. } | HostOp::Kv { .. } | HostOp::Asset { .. } => Some(self.deadline),
-            _ => None,
-        };
+        // A call out ends with the event. Storage ops are not cancelled: a commit left half-way fences the storage.
+        let remote = matches!(
+            op,
+            HostOp::Fetch { .. } | HostOp::D1 { .. } | HostOp::Kv { .. } | HostOp::Asset { .. }
+        );
         // Boxed: a stub's call nests another event's future in this one.
         let handled =
             Box::pin(
                 self.host
                     .handle(op, body, &self.bodies, self.deadline, &self.callers),
             );
-        let handled = match until {
+        let handled = if remote {
             // madsim has no `timeout_at`.
-            Some(until) => tokio::time::timeout(
-                until.saturating_duration_since(bedrock_lib::monotonic_now()),
-                handled,
-            )
-            .await
-            .unwrap_or_else(|_| {
-                Err(Error::Handler(
-                    "the call out ran past the event's time limit".into(),
-                ))
-            }),
-            None => handled.await,
+            let left = self
+                .deadline
+                .saturating_duration_since(bedrock_lib::monotonic_now());
+            tokio::time::timeout(left, handled)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(Error::Handler(
+                        "the call out ran past the event's time limit".into(),
+                    ))
+                })
+        } else {
+            handled.await
         };
         match handled {
             Err(Error::Volume(error)) => {
@@ -1142,7 +1135,6 @@ type ActorKey = (String, String);
 /// The header with a stub `fetch`'s chain of waiting objects, as JSON.
 const CALLERS: &str = "bedrock-callers";
 const MAX_CALLERS: usize = 16;
-const STUB_MARGIN: Duration = Duration::from_secs(1);
 /// Retries of an alarm handler a limit stopped, as Cloudflare's.
 pub const ALARM_RETRIES: u32 = 6;
 
