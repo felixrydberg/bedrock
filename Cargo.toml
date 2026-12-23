@@ -23,6 +23,10 @@ tonic-prost = "0.14"
 prost = "0.14"
 # B-07 object checksums.
 sha2 = "0.10"
+# Per-tenant envelope encryption (#231 / E-01).
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+zeroize = { version = "1", features = ["derive"] }
 subtle = "2"
 madsim = "0.2.34"
 # `wal_disable`: volume range databases run without SlateDB's WAL (#113 / S-05).
