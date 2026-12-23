@@ -29,16 +29,25 @@ impl Default for DekCacheConfig {
     }
 }
 
+/// Logical namespace separating cached DEKs that share `(tenant, region, version)` tuples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DekScope {
+    Tenant,
+    WorkerSecret,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct CacheKey {
+    scope: DekScope,
     tenant: String,
     region: String,
     version: KeyVersion,
 }
 
 impl CacheKey {
-    fn new(tenant: &str, region: &str, version: KeyVersion) -> Self {
+    fn new(scope: DekScope, tenant: &str, region: &str, version: KeyVersion) -> Self {
         Self {
+            scope,
             tenant: tenant.to_owned(),
             region: region.to_owned(),
             version,
@@ -49,6 +58,7 @@ impl CacheKey {
 struct CacheEntry {
     dek: Arc<Dek>,
     expires_at: Instant,
+    inserted_tick: u64,
     last_used: u64,
 }
 
@@ -64,6 +74,7 @@ struct InFlight {
 struct CacheState {
     entries: BTreeMap<CacheKey, CacheEntry>,
     order: BTreeMap<u64, CacheKey>,
+    expiry: BTreeMap<(Instant, u64), CacheKey>,
     next_tick: u64,
     next_load_id: u64,
     inflight: BTreeMap<CacheKey, InFlight>,
@@ -85,29 +96,29 @@ impl CacheState {
     fn remove_key(&mut self, key: &CacheKey) {
         if let Some(entry) = self.entries.remove(key) {
             self.order.remove(&entry.last_used);
+            self.expiry.remove(&(entry.expires_at, entry.inserted_tick));
         }
     }
 
     fn purge_expired(&mut self, now: Instant) {
-        let expired: Vec<CacheKey> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.expires_at <= now)
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in expired {
-            self.remove_key(&key);
+        while let Some((&(expires_at, _), _)) = self.expiry.first_key_value() {
+            if expires_at > now {
+                break;
+            }
+            let Some((_, key)) = self.expiry.pop_first() else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&key) {
+                self.order.remove(&entry.last_used);
+            }
         }
     }
 
     fn get_live(&mut self, key: &CacheKey, now: Instant) -> Option<Arc<Dek>> {
-        let expired = self.entries.get(key).is_some_and(|e| e.expires_at <= now);
-        if expired {
-            self.remove_key(key);
-            return None;
-        }
-        let tick = self.take_tick();
+        self.purge_expired(now);
         let entry = self.entries.get_mut(key)?;
+        let tick = self.next_tick;
+        self.next_tick += 1;
         let old_tick = entry.last_used;
         entry.last_used = tick;
         let dek = entry.dek.clone();
@@ -120,21 +131,29 @@ impl CacheState {
         if config.capacity == 0 || config.ttl.is_zero() {
             return;
         }
+        self.purge_expired(now);
         self.remove_key(&key);
+        let Some(expires_at) = now.checked_add(config.ttl) else {
+            return;
+        };
         while self.entries.len() >= config.capacity {
             let Some((_, oldest)) = self.order.pop_first() else {
                 break;
             };
-            self.entries.remove(&oldest);
+            if let Some(entry) = self.entries.remove(&oldest) {
+                self.expiry.remove(&(entry.expires_at, entry.inserted_tick));
+            }
         }
-        let last_used = self.take_tick();
-        self.order.insert(last_used, key.clone());
+        let tick = self.take_tick();
+        self.order.insert(tick, key.clone());
+        self.expiry.insert((expires_at, tick), key.clone());
         self.entries.insert(
             key,
             CacheEntry {
                 dek,
-                expires_at: now + config.ttl,
-                last_used,
+                expires_at,
+                inserted_tick: tick,
+                last_used: tick,
             },
         );
     }
@@ -152,7 +171,7 @@ impl Drop for LeaderGuard<'_> {
         if self.completed {
             return;
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state
             .inflight
             .get(&self.key)
@@ -169,7 +188,7 @@ enum Lookup {
     Lead { load_id: u64, tx: LoadSender },
 }
 
-/// Bounded in-memory cache of unwrapped [`Dek`]s keyed by `(tenant, region, version)`.
+/// Bounded in-memory cache of unwrapped [`Dek`]s keyed by `(scope, tenant, region, version)`.
 ///
 /// Entries live only in RAM (never written to disk), expire after `config.ttl`, and are evicted
 /// in LRU order when `config.capacity` is exceeded. Concurrent misses for the same key coalesce
@@ -202,13 +221,34 @@ impl DekCache {
     }
 
     pub fn get(&self, tenant: &str, region: &str, version: KeyVersion) -> Option<Arc<Dek>> {
-        let key = CacheKey::new(tenant, region, version);
+        self.get_scoped(DekScope::Tenant, tenant, region, version)
+    }
+
+    pub fn get_scoped(
+        &self,
+        scope: DekScope,
+        tenant: &str,
+        region: &str,
+        version: KeyVersion,
+    ) -> Option<Arc<Dek>> {
+        let key = CacheKey::new(scope, tenant, region, version);
         let now = crate::monotonic_now();
         self.state.lock().unwrap().get_live(&key, now)
     }
 
     pub fn insert(&self, tenant: &str, region: &str, version: KeyVersion, dek: Dek) -> Arc<Dek> {
-        let key = CacheKey::new(tenant, region, version);
+        self.insert_scoped(DekScope::Tenant, tenant, region, version, dek)
+    }
+
+    pub fn insert_scoped(
+        &self,
+        scope: DekScope,
+        tenant: &str,
+        region: &str,
+        version: KeyVersion,
+        dek: Dek,
+    ) -> Arc<Dek> {
+        let key = CacheKey::new(scope, tenant, region, version);
         let arc = Arc::new(dek);
         let now = crate::monotonic_now();
         self.state
@@ -231,7 +271,32 @@ impl DekCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Dek, CryptoError>>,
     {
-        let key = CacheKey::new(tenant, region, version);
+        self.get_or_load_scoped(
+            DekScope::Tenant,
+            tenant,
+            region,
+            version,
+            provider_label,
+            loader,
+        )
+        .await
+    }
+
+    /// Returns a cached DEK or runs `loader` once across concurrent misses for `(scope, tenant, region, version)`.
+    pub async fn get_or_load_scoped<F, Fut>(
+        &self,
+        scope: DekScope,
+        tenant: &str,
+        region: &str,
+        version: KeyVersion,
+        provider_label: &'static str,
+        loader: F,
+    ) -> Result<Arc<Dek>, CryptoError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Dek, CryptoError>>,
+    {
+        let key = CacheKey::new(scope, tenant, region, version);
         let mut loader = Some(loader);
         let mut counted_miss = false;
 
@@ -260,7 +325,7 @@ impl DekCache {
 
             match lookup {
                 Lookup::Hit(dek) => {
-                    if let Some(metrics) = &self.metrics {
+                    if !counted_miss && let Some(metrics) = &self.metrics {
                         metrics.record_cache_hit(provider_label);
                     }
                     return Ok(dek);
@@ -292,15 +357,15 @@ impl DekCache {
                     }
                 }
                 Lookup::Lead { load_id, tx } => {
-                    if !counted_miss && let Some(metrics) = &self.metrics {
-                        metrics.record_cache_miss(provider_label);
-                    }
                     let mut guard = LeaderGuard {
                         state: &self.state,
                         key: key.clone(),
                         load_id,
                         completed: false,
                     };
+                    if !counted_miss && let Some(metrics) = &self.metrics {
+                        metrics.record_cache_miss(provider_label);
+                    }
                     let run = loader.take().expect("leader runs loader at most once");
                     let started = crate::monotonic_now();
                     let loaded = run().await;
@@ -355,13 +420,19 @@ impl DekCache {
         }
     }
 
-    /// Evicts all cached entries for `(tenant, region)` and invalidates any in-flight loads for it.
+    /// Evicts all cached [`DekScope::Tenant`] entries for `(tenant, region)` and invalidates any
+    /// in-flight loads for it.
     pub fn evict_tenant_region(&self, tenant: &str, region: &str) {
+        self.evict_scoped(DekScope::Tenant, tenant, region);
+    }
+
+    /// Evicts all cached entries for `(scope, tenant, region)` and invalidates any in-flight loads for it.
+    pub fn evict_scoped(&self, scope: DekScope, tenant: &str, region: &str) {
         let mut state = self.state.lock().unwrap();
         let cached: Vec<CacheKey> = state
             .entries
             .keys()
-            .filter(|k| k.tenant == tenant && k.region == region)
+            .filter(|k| k.scope == scope && k.tenant == tenant && k.region == region)
             .cloned()
             .collect();
         for key in cached {
@@ -370,7 +441,7 @@ impl DekCache {
         let inflight: Vec<CacheKey> = state
             .inflight
             .keys()
-            .filter(|k| k.tenant == tenant && k.region == region)
+            .filter(|k| k.scope == scope && k.tenant == tenant && k.region == region)
             .cloned()
             .collect();
         for key in inflight {
@@ -383,11 +454,12 @@ impl DekCache {
         }
     }
 
-    /// Evicts all cached entries and invalidates all in-flight loads.
+    /// Evicts all cached entries across all scopes and invalidates all in-flight loads.
     pub fn evict_all(&self) {
         let mut state = self.state.lock().unwrap();
         state.entries.clear();
         state.order.clear();
+        state.expiry.clear();
         let inflight = std::mem::take(&mut state.inflight);
         for (_, slot) in inflight {
             slot.tx.send_replace(Some(Err(CryptoError::Unavailable(

@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::aead::{NONCE_LEN, TAG_LEN, append_len_prefixed};
 use super::{CryptoError, Dek, KekRef, KeyProvider, WrappedDek, random_bytes};
@@ -30,6 +30,14 @@ impl KekRecord {
             current_version: 1,
             versions,
             destroyed: false,
+        }
+    }
+
+    fn destroyed() -> Self {
+        Self {
+            current_version: 0,
+            versions: BTreeMap::new(),
+            destroyed: true,
         }
     }
 }
@@ -95,6 +103,9 @@ impl SimKeyProvider {
             .keks
             .entry(kek_ref.as_str().to_owned())
             .or_insert_with(KekRecord::new);
+        if record.destroyed {
+            return record.current_version;
+        }
         record.current_version += 1;
         record
             .versions
@@ -105,15 +116,17 @@ impl SimKeyProvider {
     /// Destroys `kek_ref` so future wrap, unwrap, and rewrap operations return [`CryptoError::Revoked`].
     pub fn destroy_kek(&self, kek_ref: &KekRef) {
         let mut state = self.state.lock().unwrap();
-        let record = state
-            .keks
-            .entry(kek_ref.as_str().to_owned())
-            .or_insert_with(KekRecord::new);
-        record.destroyed = true;
-        for key in record.versions.values_mut() {
-            key.zeroize();
+        if let Some(record) = state.keks.get_mut(kek_ref.as_str()) {
+            record.destroyed = true;
+            for key in record.versions.values_mut() {
+                key.zeroize();
+            }
+            record.versions.clear();
+        } else {
+            state
+                .keks
+                .insert(kek_ref.as_str().to_owned(), KekRecord::destroyed());
         }
-        record.versions.clear();
     }
 
     pub fn wrap_count(&self) -> u64 {
@@ -136,23 +149,15 @@ impl SimKeyProvider {
     }
 
     fn check_region(&self, kek_ref: &KekRef) -> Result<(), CryptoError> {
-        let Some(expected) = &self.expected_region else {
+        let Some(expected) = self.expected_region.as_deref() else {
             return Ok(());
         };
-        let raw = kek_ref.as_str();
-        let sim_prefix = format!("sim://{expected}/");
-        let openbao_prefix = format!("openbao://{expected}/");
-        let aws_prefix = format!("arn:aws:kms:{expected}:");
-        if raw.starts_with(&sim_prefix)
-            || raw.starts_with(&openbao_prefix)
-            || raw.starts_with(&aws_prefix)
-        {
-            Ok(())
-        } else {
-            Err(CryptoError::RegionDenied {
+        match extract_kek_region(kek_ref.as_str()) {
+            Some(requested) if requested == expected => Ok(()),
+            requested => Err(CryptoError::RegionDenied {
                 worker: self.provider_name.to_owned(),
-                region: expected.clone(),
-            })
+                region: requested.unwrap_or("unknown").to_owned(),
+            }),
         }
     }
 
@@ -229,21 +234,26 @@ impl SimKeyProvider {
             .ok_or_else(|| CryptoError::Corruption("unknown KEK version".into()))?;
         let aad = wrap_aad(kek_ref, kek_version);
         let cipher = XChaCha20Poly1305::new(kek_bytes.into());
-        let mut plaintext = cipher
-            .decrypt(
-                XNonce::from_slice(&bytes[8..SIM_HEADER_LEN]),
-                Payload {
-                    msg: &bytes[SIM_HEADER_LEN..],
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| CryptoError::Corruption("sim wrapped DEK authentication failed".into()))?;
-        let raw: [u8; 32] = plaintext
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(
+                    XNonce::from_slice(&bytes[8..SIM_HEADER_LEN]),
+                    Payload {
+                        msg: &bytes[SIM_HEADER_LEN..],
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| {
+                    CryptoError::Corruption("sim wrapped DEK authentication failed".into())
+                })?,
+        );
+        let mut raw: [u8; 32] = plaintext
             .as_slice()
             .try_into()
             .map_err(|_| CryptoError::Corruption("sim unwrapped DEK length mismatch".into()))?;
-        plaintext.zeroize();
-        Ok(Dek::from_bytes(raw))
+        let dek = Dek::from_bytes(raw);
+        raw.zeroize();
+        Ok(dek)
     }
 
     async fn wait_and_check(&self, kek_ref: &KekRef) -> Result<(), CryptoError> {
@@ -262,6 +272,23 @@ impl SimKeyProvider {
             )));
         }
         Ok(())
+    }
+}
+
+fn extract_kek_region(raw: &str) -> Option<&str> {
+    if let Some(rest) = raw
+        .strip_prefix("sim://")
+        .or_else(|| raw.strip_prefix("openbao://"))
+    {
+        rest.split_once('/')
+            .map(|(region, _)| region)
+            .filter(|region| !region.is_empty())
+    } else if let Some(rest) = raw.strip_prefix("arn:aws:kms:") {
+        rest.split_once(':')
+            .map(|(region, _)| region)
+            .filter(|region| !region.is_empty())
+    } else {
+        None
     }
 }
 

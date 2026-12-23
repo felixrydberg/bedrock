@@ -3,7 +3,11 @@
 pub mod aead;
 pub mod cache;
 pub mod metrics;
+/// Simulated KMS/KEK provider for tests and madsim simulations; excluded from production builds.
+#[cfg(any(test, madsim, feature = "test-support"))]
 pub mod sim;
+
+pub use cache::DekScope;
 
 use std::fmt;
 use std::num::NonZeroU32;

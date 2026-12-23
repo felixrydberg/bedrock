@@ -4,7 +4,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use sha2::Sha256;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use super::{CryptoError, Dek, DerivedKey, KeyVersion, random_bytes};
 
@@ -67,13 +67,21 @@ impl Aad {
         )
     }
 
-    pub fn worker_secret(tenant_id: &str, worker_id: &str, version: u64) -> Self {
+    pub fn worker_secret(
+        tenant_id: &str,
+        worker_id: &str,
+        version: u64,
+        home_region: &str,
+        pinned: bool,
+    ) -> Self {
         encode_aad(
             b"worker_secret",
             &[
                 tenant_id.as_bytes(),
                 worker_id.as_bytes(),
                 &version.to_be_bytes(),
+                home_region.as_bytes(),
+                &[u8::from(pinned)],
             ],
         )
     }
@@ -235,10 +243,8 @@ pub fn derive_subkey(dek: &Dek, domain: &str, scope_id: &str) -> DerivedKey {
     append_len_prefixed(&mut info, scope_id.as_bytes());
 
     let hk = Hkdf::<Sha256>::new(None, dek.as_bytes());
-    let mut okm = [0u8; 32];
-    hk.expand(&info, &mut okm)
+    let mut derived = DerivedKey([0u8; 32]);
+    hk.expand(&info, &mut derived.0)
         .expect("32-byte HKDF-SHA256 output is within max length");
-    let derived = DerivedKey::from_bytes(okm);
-    okm.zeroize();
     derived
 }
