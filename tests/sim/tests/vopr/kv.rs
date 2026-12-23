@@ -11,7 +11,7 @@
 use super::*;
 
 use bedrock_compute::actors::host::IDLE;
-use bedrock_lib::kv::{Lifecycle, Record};
+use bedrock_lib::kv::Record;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value as Json, json};
@@ -338,8 +338,7 @@ async fn create(run: &Arc<Run>, title: &str) -> Option<Arc<Namespace>> {
                                     && r.id == created
                                     && r.tenant == TENANT
                                     && r.title == wanted
-                                    && seen == wanted
-                                    && r.state() == Lifecycle::Active =>
+                                    && seen == wanted =>
                             {
                                 Ok(())
                             }
@@ -452,13 +451,7 @@ async fn read_namespace(run: &Run, namespace: &Namespace) {
                         .value_at(&infrastructure(), revision, &key)
                         .map(Record::decode);
                     match record {
-                        Some(Ok(r))
-                            if r.title == seen
-                                && seen == title
-                                && r.state() == Lifecycle::Active =>
-                        {
-                            Ok(())
-                        }
+                        Some(Ok(r)) if r.title == seen && seen == title => Ok(()),
                         other => Err(lifecycle(format!(
                             "{id} read as {seen:?} at {revision} (minimum {minimum}), which holds {other:?}"
                         ))),
@@ -547,57 +540,24 @@ async fn list_namespaces(run: &Run) {
     }
 }
 
-/// Deletes the namespace, answering the directory revision that marks it `Deleting`.
+/// Deletes the namespace, answering a directory revision without its record.
 async fn delete(run: &Arc<Run>, namespace: &Namespace) -> Option<u64> {
     namespace.deleting.store(true, Ordering::SeqCst);
-    loop {
+    let mut repeated = false;
+    let revision = loop {
         if run.failed() {
             return None;
         }
         match http(run, "DELETE", &namespace.root(), &[], Vec::new()).await {
             Some((200, _, answer)) => {
-                let mut revision = json_of(&answer)["result"]["revision"].as_u64().unwrap();
-                if run.garbles(Garble::NamespaceDelete) {
-                    revision -= 1;
+                let revision = json_of(&answer)["result"]["revision"].as_u64().unwrap();
+                break revision - u64::from(run.garbles(Garble::NamespaceDelete));
+            }
+            // An earlier attempt finished unheard.
+            Some((404, _, _)) if repeated => {
+                if let Some(revision) = unlisted(run, namespace).await {
+                    break revision;
                 }
-                let (id, key) = (namespace.id.clone(), record_key(&namespace.id));
-                run.pend(
-                    &infrastructure(),
-                    revision,
-                    Box::new(move |history| {
-                        if history.blind(&infrastructure(), revision) {
-                            return Ok(());
-                        }
-                        let record = history
-                            .value_at(&infrastructure(), revision, &key)
-                            .map(Record::decode);
-                        match record {
-                            Some(Ok(r)) if r.id == id && r.state() == Lifecycle::Deleting => Ok(()),
-                            other => Err(lifecycle(format!(
-                                "deleting {id} answered {revision}, which holds {other:?}"
-                            ))),
-                        }
-                    }),
-                );
-                answered(run, "delete");
-                let mut state = run.kv.state.lock().unwrap();
-                state.live.remove(&namespace.id);
-                state.deleted.insert(namespace.id.clone(), revision);
-                while state.deleted.len() > DELETED_KEPT {
-                    let oldest = state
-                        .deleted
-                        .iter()
-                        .min_by(|(ka, ra), (kb, rb)| ra.cmp(rb).then_with(|| ka.cmp(kb)))
-                        .map(|(k, _)| k.clone());
-                    if let Some(oldest) = oldest {
-                        let revision = state.deleted.remove(&oldest).unwrap();
-                        state.pruned.insert(digest(&oldest));
-                        state.pruned_through = state.pruned_through.max(revision);
-                    } else {
-                        break;
-                    }
-                }
-                return Some(revision);
             }
             // 409: the directory moved under every attempt, and nothing committed.
             Some((status @ 400..500, _, answer)) if status != 409 => {
@@ -608,9 +568,62 @@ async fn delete(run: &Arc<Run>, namespace: &Namespace) -> Option<u64> {
                 ))));
                 return None;
             }
-            _ => pause().await,
+            _ => {}
+        }
+        repeated = true;
+        pause().await;
+    };
+    let (id, key) = (namespace.id.clone(), record_key(&namespace.id));
+    run.pend(
+        &infrastructure(),
+        revision,
+        Box::new(move |history| {
+            if history.blind(&infrastructure(), revision) {
+                return Ok(());
+            }
+            match history.value_at(&infrastructure(), revision, &key) {
+                None => Ok(()),
+                Some(record) => Err(lifecycle(format!(
+                    "deleting {id} answered {revision}, which holds {:?}",
+                    Record::decode(record)
+                ))),
+            }
+        }),
+    );
+    answered(run, "delete");
+    let mut state = run.kv.state.lock().unwrap();
+    state.live.remove(&namespace.id);
+    state.deleted.insert(namespace.id.clone(), revision);
+    while state.deleted.len() > DELETED_KEPT {
+        let oldest = state
+            .deleted
+            .iter()
+            .min_by(|(ka, ra), (kb, rb)| ra.cmp(rb).then_with(|| ka.cmp(kb)))
+            .map(|(k, _)| k.clone());
+        if let Some(oldest) = oldest {
+            let revision = state.deleted.remove(&oldest).unwrap();
+            state.pruned.insert(digest(&oldest));
+            state.pruned_through = state.pruned_through.max(revision);
+        } else {
+            break;
         }
     }
+    Some(revision)
+}
+
+/// The revision of a listing that no longer shows `namespace`, read at its creation's revision or later.
+async fn unlisted(run: &Run, namespace: &Namespace) -> Option<u64> {
+    let minimum = namespace.created;
+    let path = format!("{}?per_page=1000&min_revision={minimum}", namespaces());
+    let (200, _, answer) = http(run, "GET", &path, &[], Vec::new()).await? else {
+        return None;
+    };
+    let answer = json_of(&answer);
+    let mut listed = answer["result"].as_array().unwrap().iter();
+    if listed.any(|n| n["id"] == namespace.id.as_str()) {
+        return None;
+    }
+    answer["result_info"]["revision"].as_u64()
 }
 
 /// At its deletion's directory revision a namespace refuses writes and reads as not found.
@@ -675,7 +688,7 @@ async fn refused(run: &Run, namespace: &Namespace, deleted: u64) {
     }
 }
 
-/// A live namespace was not found at its creation's directory revision. Its record is `Active` from then until its
+/// A live namespace was not found at its creation's directory revision. Its record exists from then until its
 /// deletion, so the answer is wrong; checked with the rest at the end, so a broken directory copy is named first by the
 /// checks of what Quicksilver holds.
 fn not_found(namespace: &Namespace, request: &'static str) {

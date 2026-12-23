@@ -102,7 +102,7 @@ impl Values {
 
     async fn record(&self, tenant: &str, id: &str, minimum: u64) -> Result<Record, Status> {
         let record = self.directory.record(id, minimum).await?;
-        if record.tenant != tenant || namespaces::admit_open(&record).is_err() {
+        if record.tenant != tenant {
             return Err(Status::not_found("namespace not found"));
         }
         Ok(record)
@@ -325,9 +325,6 @@ impl pb::reads_server::Reads for Values {
         }
         kv::valid_key(&request.key)?;
         let record = self.directory.record(&request.namespace, minimum).await?;
-        if namespaces::admit_open(&record).is_err() {
-            return Err(Status::not_found("namespace not found"));
-        }
         let local = self
             .local(&record, &request.key, request.min_revision)
             .await?;

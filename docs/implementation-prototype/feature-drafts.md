@@ -622,7 +622,7 @@ Created: [#56](https://github.com/felixrydberg/bedrock/issues/56) — Feature �
 Amended 2026-11-11 (user decision): B-25 also builds Quicksilver reads (`Reads` on range owners) and the shared client's
 routing-table slice (§4 decision 15 amendment). Records live at `kv/namespaces/{id}` in `quicksilver/infrastructure`; IDs
 are random version 4 UUIDs as 32 hex characters (`bedrock_lib::uuid`, seeded under madsim), so storage is `kv/{id}/`.
-Deletion marks the record `Deleting`; removing S3 objects waits for B-39. Records name their `tenant` (Cloudflare's
+Deletion destroys the actor and then removes the record (#248). Records name their `tenant` (Cloudflare's
 account). `bedrock-kv` serves Cloudflare's namespace API at `/client/v4/accounts/{tenant}/storage/kv/namespaces` (create,
 get, rename, delete, paged list, response envelope, per-tenant unique titles); `jurisdiction` is the home region.
 The home stays a region; a region-tier router picks the DC (decision 15). DCs are named by the IATA code of the nearest
@@ -1103,7 +1103,7 @@ issue, its body is written from those sections in the usual template. All are cr
     - **Local residency:** KV nodes bound value-cache bytes and in-flight fetches, with a per-namespace share. Closing a
       cache or handle never deletes S3 data or expires keys. No global dormant state or eviction broadcasts.
     - **Lifecycle:** TTL and namespace deletion are explicit data semantics. Expiration is enforced on read; compaction
-      and GC reclaim obsolete data. Deleting a namespace purges its S3 database after a grace period (B-39).
+      and GC reclaim obsolete data. Deleting a namespace deletes its actor, whose data the volume then erases (#248).
     - **Push remains separate:** customer KV has no relay delivery and no `global`, `full_replica` or `on_demand` push
       override. B-37 stays dropped. Quicksilver, Auth and CDN keep their relay policies.
 12. **Customer KV is its own binary and uses no virtual buckets.** Decided 2026-10-31.

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bedrock_lib::actors::Topology;
-use bedrock_lib::kv::{self, Item, Lifecycle, Reply, Request, Stored, Write, request::Operation};
+use bedrock_lib::kv::{self, Item, Reply, Request, Stored, Write, request::Operation};
 use bedrock_lib::volume as pb;
 use prometheus_client::metrics::counter::Counter;
 use prost::Message;
@@ -163,9 +163,6 @@ impl Kv {
             .await?;
         if request.tenant != record.tenant {
             return Err(Status::permission_denied("namespace belongs to another tenant").into());
-        }
-        if record.state != Lifecycle::Active as i32 {
-            return Err(Status::failed_precondition("namespace is deleting").into());
         }
         if self.verified_region.as_deref() != Some(record.home_region.as_str()) {
             verify_kv_actor(&self.directory.client, &self.actor, &record).await?;
