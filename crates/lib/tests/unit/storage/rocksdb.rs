@@ -304,6 +304,28 @@ fn a_rebuild_after_a_failed_compaction_needs_no_reopen() {
     assert_eq!(engine.get(b"k00020000"), Ok(None));
 }
 
+/// Review of #227: a wipe commits its records with a synced write, and a rebuild often follows such a background error.
+#[test]
+fn a_wipe_after_a_failed_compaction_keeps_its_records_and_needs_no_reopen() {
+    let mut harness = Rocks::default();
+    let engine = damaged(&mut harness);
+    assert!(compact_over(&engine).is_err());
+    let image = empty();
+    crate::health::storage::emptied(&image).unwrap();
+
+    engine.restore(&*image.snapshot().unwrap()).unwrap();
+
+    engine.health().unwrap();
+    compact_over(&engine).unwrap();
+    let engine = reopened(engine);
+    assert_eq!(engine.get(FIRST), Ok(Some(b"newer".to_vec())));
+    assert_eq!(engine.get(b"k00020000"), Ok(None));
+    assert_eq!(
+        engine.snapshot().unwrap().revisions().unwrap(),
+        image.snapshot().unwrap().revisions().unwrap()
+    );
+}
+
 #[test]
 fn a_restore_lasts_through_a_reopen() {
     let mut harness = Rocks::default();
