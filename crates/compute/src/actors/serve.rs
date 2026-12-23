@@ -17,6 +17,9 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, timeout};
 use tonic::{Request, Response, Status};
 
 use super::host::ActorHost;
@@ -25,21 +28,29 @@ use crate::builtin::d1::{not_found, refused_response};
 use crate::runtime::Error;
 
 /// How many LISTs and writes one KV namespace may have at its holder, running or waiting for its event lock (#223).
-/// The next is refused at once. Gets and compaction are not limited.
+/// The next LIST is refused at once; the next writes wait first in, first out for a place, outside the actor's locks.
+/// Gets and compaction are not limited.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KvLimits {
     pub lists: NonZeroUsize,
     pub writes: NonZeroUsize,
+    /// Writes that may wait for a place; the next is refused at once. 0 makes none wait.
+    pub write_queue: usize,
+    /// A write that has not started to run this long after it arrived is refused.
+    pub write_wait_ms: u64,
 }
 
 impl Default for KvLimits {
-    /// A LIST took up to 1.2 s and a write 0.9 s (p99, one host), so a full namespace answers within a caller's 5 s.
+    /// On one host a LIST took up to 1.2 s and a write 0.9 s (p99), and ten puts at once finished in 3.8 s. So a full
+    /// namespace answers a read, and a write started within the wait ends, inside a caller's 5 s; ten puts fit.
     fn default() -> Self {
         let two = NonZeroUsize::MIN.saturating_add(1);
         Self {
             lists: two,
             writes: two,
+            write_queue: 8,
+            write_wait_ms: 3_800,
         }
     }
 }
@@ -49,8 +60,15 @@ struct RefusalLabels {
     op: &'static str,
 }
 
-/// Places taken, by namespace and whether they are writes. An idle namespace has no entry.
-type Taken = Mutex<BTreeMap<(String, bool), usize>>;
+/// Calls admitted and waiting, by namespace and whether they are writes. An idle namespace has no entry.
+type Taken = Mutex<BTreeMap<(String, bool), Gate>>;
+
+struct Gate {
+    /// One permit for each place; fair, so waiting writes take them in order.
+    turn: Arc<Semaphore>,
+    /// Calls that hold a permit or wait for one.
+    calls: usize,
+}
 
 /// Admission of KV events to their namespace's actor.
 #[derive(Default)]
@@ -60,18 +78,30 @@ struct Admission {
     refusals: Family<RefusalLabels, Counter>,
 }
 
-/// A place in a namespace's limit, held until its reply.
+/// A call's place in a namespace's limit or queue, held until its reply or its caller gives up.
 struct Place<'a> {
     taken: &'a Taken,
     key: (String, bool),
+    turn: Arc<Semaphore>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Place<'_> {
+    /// Waits until `by` for this call's turn; false when it did not come.
+    async fn turn(&mut self, by: Instant) -> bool {
+        let left = by.saturating_duration_since(Instant::now());
+        let permit = timeout(left, self.turn.clone().acquire_owned()).await;
+        self.permit = permit.ok().and_then(Result::ok);
+        self.permit.is_some()
+    }
 }
 
 impl Drop for Place<'_> {
     fn drop(&mut self) {
         let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(n) = taken.get_mut(&self.key) {
-            *n -= 1;
-            if *n == 0 {
+        if let Some(gate) = taken.get_mut(&self.key) {
+            gate.calls -= 1;
+            if gate.calls == 0 {
                 taken.remove(&self.key);
             }
         }
@@ -79,30 +109,52 @@ impl Drop for Place<'_> {
 }
 
 impl Admission {
-    /// Takes a LIST's or write's place in `namespace`'s limit; other operations need none. `Err` is the refusal.
+    /// Takes a LIST's or write's place in `namespace`'s limit or queue; other operations need none. `Err` is the
+    /// refusal.
     fn place(
         &self,
         namespace: &str,
         operation: Option<&Operation>,
     ) -> Result<Option<Place<'_>>, &'static str> {
-        let (write, limit, op, busy) = match operation {
-            Some(Operation::List(_)) => (false, self.limits.lists, "list", kv::LISTS_BUSY),
-            Some(Operation::Write(_)) => (true, self.limits.writes, "write", kv::WRITES_BUSY),
+        let KvLimits {
+            lists,
+            writes,
+            write_queue,
+            ..
+        } = self.limits;
+        let (write, limit, queue) = match operation {
+            Some(Operation::List(_)) => (false, lists, 0),
+            Some(Operation::Write(_)) => (true, writes, write_queue),
             _ => return Ok(None),
         };
         let key = (namespace.to_owned(), write);
         let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
-        let n = taken.entry(key.clone()).or_default();
+        let gate = taken.entry(key.clone()).or_insert_with(|| Gate {
+            turn: Arc::new(Semaphore::new(limit.get().min(Semaphore::MAX_PERMITS))),
+            calls: 0,
+        });
         // A limit is at least 1, so a refusal leaves no empty entry.
-        if *n >= limit.get() {
-            self.refusals.get_or_create(&RefusalLabels { op }).inc();
-            return Err(busy);
+        if gate.calls >= limit.get().saturating_add(queue) {
+            return Err(self.refuse(write));
         }
-        *n += 1;
+        gate.calls += 1;
         Ok(Some(Place {
             taken: &self.taken,
+            turn: gate.turn.clone(),
             key,
+            permit: None,
         }))
+    }
+
+    /// Counts a refusal and returns its message.
+    fn refuse(&self, write: bool) -> &'static str {
+        let (op, busy) = if write {
+            ("write", kv::WRITES_BUSY)
+        } else {
+            ("list", kv::LISTS_BUSY)
+        };
+        self.refusals.get_or_create(&RefusalLabels { op }).inc();
+        busy
     }
 }
 
@@ -232,12 +284,25 @@ fn failed(holder: &pb::Holder, error: Error) -> pb::InvokeReply {
         Error::Unsupported(detail) => Status::unimplemented(detail),
         Error::Refused(detail) => Status::failed_precondition(detail),
         Error::Handler(detail) => Status::aborted(detail),
+        Error::Busy => Status::resource_exhausted(kv::WRITES_BUSY),
     };
     pb::InvokeReply {
         holder: Some(holder.clone()),
         code: status.code() as i32,
         message: status.message().to_owned(),
         ..Default::default()
+    }
+}
+
+impl Actors {
+    /// The reply to a call over its namespace's limit. Nothing ran.
+    fn busy(&self, message: &str) -> pb::InvokeReply {
+        pb::InvokeReply {
+            holder: Some(self.holder.clone()),
+            code: tonic::Code::ResourceExhausted as i32,
+            message: message.into(),
+            ..Default::default()
+        }
     }
 }
 
@@ -282,17 +347,19 @@ impl pb::actors_server::Actors for Actors {
         }
         let operation = event.as_ref().and_then(|kv| kv.operation.as_ref());
         // Taken before the wake and event locks, and held until the event is over.
-        let _place = match self.admission.place(&actor.namespace, operation) {
+        let write = matches!(operation, Some(Operation::Write(_)));
+        // When a write must have started.
+        let start_by = write
+            .then(|| Instant::now() + Duration::from_millis(self.admission.limits.write_wait_ms));
+        let mut place = match self.admission.place(&actor.namespace, operation) {
             Ok(place) => place,
-            Err(busy) => {
-                return Ok(Response::new(pb::InvokeReply {
-                    holder: Some(self.holder.clone()),
-                    code: tonic::Code::ResourceExhausted as i32,
-                    message: busy.into(),
-                    ..Default::default()
-                }));
-            }
+            Err(busy) => return Ok(Response::new(self.busy(busy))),
         };
+        if let Some(place) = &mut place
+            && !place.turn(start_by.unwrap_or_else(Instant::now)).await
+        {
+            return Ok(Response::new(self.busy(self.admission.refuse(write))));
+        }
         // Its bytes need not stay in memory while the event waits.
         drop(event);
         let reply = match self.host.acquire(&actor).await {
@@ -300,7 +367,10 @@ impl pb::actors_server::Actors for Actors {
                 Some(at_ms) => awake.alarm(at_ms).await.map(|()| Vec::new()),
                 None => match request.socket {
                     Some(event) => awake.socket(*event).await,
-                    None => awake.invoke(request.payload).await,
+                    None => match start_by {
+                        Some(by) => awake.invoke_by(request.payload, by).await,
+                        None => awake.invoke(request.payload).await,
+                    },
                 },
             } {
                 Ok(payload) => pb::InvokeReply {
@@ -308,6 +378,7 @@ impl pb::actors_server::Actors for Actors {
                     payload,
                     ..Default::default()
                 },
+                Err(Error::Busy) => self.busy(self.admission.refuse(true)),
                 Err(error) => failed(&self.holder, error),
             },
             Err(Error::Redirect(holder)) => pb::InvokeReply {

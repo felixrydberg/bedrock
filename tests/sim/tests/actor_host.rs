@@ -429,6 +429,20 @@ async fn cancelled(fingerprint: &Fingerprint, next: &mut usize, sandbox: &Arc<At
             let host = host("cancel", s);
             let first = number(&call(&host, &target, b"incr").await);
             let awake = host.acquire(&target).await.unwrap();
+            // #223: an event still waiting for the actor at its start time is refused and leaves the actor alone. One
+            // that finds the actor free runs, however late.
+            let by = tokio::time::Instant::now();
+            {
+                let mut running = std::pin::pin!(awake.invoke_by(b"peek".to_vec(), by));
+                let slow = awake.invoke(b"incr".to_vec());
+                let mut slow = std::pin::pin!(slow);
+                assert!(running.as_mut().await.is_ok(), "a free actor refused");
+                assert!(futures_util::poll!(&mut slow).is_pending());
+                let late = awake.invoke_by(b"peek".to_vec(), by).await;
+                assert!(matches!(late, Err(Error::Busy)), "{late:?}");
+                slow.await.unwrap();
+            }
+            assert!(awake.serving());
             let cut =
                 tokio::time::timeout(Duration::from_micros(1), awake.invoke(b"incr".to_vec()))
                     .await;
@@ -437,7 +451,7 @@ async fn cancelled(fingerprint: &Fingerprint, next: &mut usize, sandbox: &Arc<At
             let after = number(&call(&host, &target, b"incr").await);
             let again = number(&call(&host, &target, b"incr").await);
             assert!(
-                (2..=3).contains(&after) && again == after + 1,
+                (3..=4).contains(&after) && again == after + 1,
                 "counted {first}, {after}, {again}"
             );
             sleep(Duration::from_secs(12)).await;

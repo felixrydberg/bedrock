@@ -683,9 +683,19 @@ async fn limits_hold(client: &kv::DirectoryView, root: &str) {
     };
     tokio::join!(flood, probe);
 
-    // All at once, over REST and the binding: two of each are admitted, and the rest hear why.
+    // A small burst of writes at once waits its turn: every one commits.
+    for n in [3, 10] {
+        let puts = (0..n).map(|_| bound(client, bound_put("burst", None, None), "v"));
+        for put in join_all(puts).await {
+            put.unwrap();
+        }
+    }
+
+    // A flood over either path is refused past the limit and the queue, and the rest hear why.
     let refusal = |body: &[u8], message: &str| String::from_utf8_lossy(body).contains(message);
-    let paths: Vec<String> = (0..6).map(|i| format!("{root}/values/burst-{i}")).collect();
+    let paths: Vec<String> = (0..24)
+        .map(|i| format!("{root}/values/burst-{i}"))
+        .collect();
     let keys = format!("{root}/keys?prefix=b-");
     for (answers, message) in [
         (
@@ -709,7 +719,8 @@ async fn limits_hold(client: &kv::DirectoryView, root: &str) {
             assert!(*status == 200 || refusal(body, message), "{status}");
         }
     }
-    let writes = join_all((0..6).map(|_| bound(client, bound_put("burst", None, None), "v"))).await;
+    let writes =
+        join_all((0..24).map(|_| bound(client, bound_put("burst", None, None), "v"))).await;
     assert!(writes.iter().any(Result::is_ok));
     let error = writes.into_iter().find_map(Result::err).unwrap();
     assert!(kv::busy(&error), "{error}");

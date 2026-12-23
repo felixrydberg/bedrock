@@ -27,6 +27,8 @@ pub enum Error {
     Refused(String),
     /// The handler failed; nothing it did is lost or sent.
     Handler(String),
+    /// The actor did not start the event in the time its caller allowed. Nothing ran.
+    Busy,
 }
 
 impl std::fmt::Display for Error {
@@ -37,6 +39,7 @@ impl std::fmt::Display for Error {
             Self::Unsupported(detail) => write!(f, "unsupported: {detail}"),
             Self::Refused(detail) => write!(f, "refused: {detail}"),
             Self::Handler(detail) => write!(f, "handler failed: {detail}"),
+            Self::Busy => write!(f, "busy: the event did not start in time"),
         }
     }
 }
