@@ -95,7 +95,10 @@ mod live {
             .unwrap();
         let path = Path::from(object_path(&sha256));
         let stored = get_checked(store.as_ref(), &path).await.unwrap();
-        assert!(stored == Some(body), "the object differs from what was sent");
+        assert!(
+            stored == Some(body),
+            "the object differs from what was sent"
+        );
     }
 
     #[tokio::test]

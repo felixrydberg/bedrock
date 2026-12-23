@@ -607,11 +607,7 @@ async fn check() -> Vec<String> {
             None => record.bundle().unwrap(),
         };
         let bytes = ok(|| cdn::get_artifact(&client, &sha256)).await;
-        assert_eq!(
-            bytes.as_ref(),
-            Some(&bytes_of(&file)),
-            "{sha256} without S3"
-        );
+        assert_eq!(bytes.as_ref(), Some(&bytes_of(file)), "{sha256} without S3");
     }
     *Memory::shared().0.lock().unwrap() = s3;
     trace.push(format!("rolled back to a at {revision} without S3"));

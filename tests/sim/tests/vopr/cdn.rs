@@ -335,7 +335,7 @@ async fn publish(run: &Run, publisher: &Publisher, id: &str, files: &[File]) -> 
     {
         let mut published = run.cdn.published.lock().unwrap();
         for file in files {
-            published.insert(file.sha256, bytes_of(&file).clone());
+            published.insert(file.sha256, bytes_of(file));
         }
     }
     loop {
@@ -448,7 +448,7 @@ async fn retrieve(run: &Run, client: &Client, file: &File, request: &'static str
     }
     run.check(check_artifact(
         &sha256.to_string(),
-        &bytes_of(&file),
+        &bytes_of(file),
         observed.as_deref(),
     ));
 }
@@ -472,7 +472,7 @@ async fn range(run: &Run, client: &Client, file: &File) {
     {
         observed.push(b'!');
     }
-    let expected = &bytes_of(&file)[start as usize..(start + length).min(size) as usize];
+    let expected = &bytes_of(file)[start as usize..(start + length).min(size) as usize];
     run.check(check_artifact(
         &format!("{sha256} from byte {start}"),
         expected,
