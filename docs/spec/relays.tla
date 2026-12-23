@@ -133,13 +133,13 @@ Receive == /\ frames # <<>> /\ frames' = Tail(frames)
                    /\ lost' = FALSE /\ target' = [n \in Namespaces |-> 0]
            /\ UNCHANGED <<head, connected, cached, boundary, retained, assigned, reported>>
 \* The directory re-cuts the range and the subscriber keeps this part (#219): its coverage only if that was validated.
-\* An untrusted part stays untrusted and recovers. The old range's transfer is abandoned. The relay still reports the
-\* subscriber, which owned the whole range. Bug "launder" takes an untrusted part without data for a new range, valid at
-\* revision 0.
+\* An untrusted part stays untrusted and recovers. The old range's transfer is abandoned, and a part cut during one is
+\* untrusted too. The relay still reports the subscriber, which owned the whole range. Bug "launder" takes an untrusted
+\* part without data for a new range, valid at revision 0.
 Split == LET launder == Bug = "launder" /\ (pending \/ lost) /\ \A n \in Namespaces : projected[n] = {} IN
          /\ connected /\ following /\ queued' = <<>> /\ staging' = FALSE /\ pinned' = FALSE /\ ready' = FALSE
          /\ IF launder THEN /\ applied' = [n \in Namespaces |-> 0] /\ pending' = FALSE /\ lost' = FALSE
-                       ELSE UNCHANGED <<applied, pending, lost>>
+                       ELSE pending' = (pending \/ staging) /\ UNCHANGED <<applied, lost>>
          /\ UNCHANGED <<head, connected, cached, boundary, retained, projected, assigned, frames, following,
                         reported, target>>
 \* The relay's readiness, shared with the publisher: confirmed and caught up, counting only
