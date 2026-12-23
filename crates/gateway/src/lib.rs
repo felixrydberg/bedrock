@@ -36,6 +36,9 @@
 //! Actor requests (`Actors.Invoke`, #116 / S-08) are routed by [`actors::Router`] at the cell Gateway they enter and
 //! forwarded through the upper tiers like reads.
 
+// The D1 API's nested handler futures need more than the default 128 to be proven `Send`.
+#![recursion_limit = "256"]
+
 pub mod actors;
 pub mod cells;
 pub mod d1;
