@@ -15,7 +15,9 @@ use futures_util::stream;
 use super::*;
 use crate::bindings::{KvOp, kv_value};
 use crate::builtin::d1;
-use crate::sandbox::{AssetBody, Host, Running, Services, WORKER_ASSET_BUDGET, execute, kv};
+use crate::sandbox::{
+    AssetBody, Host, Running, Services, WORKER_ASSET_BUDGET, execute, kv, unavailable,
+};
 use tokio::sync::Semaphore;
 
 const BUNDLE: &str = r#"
@@ -305,7 +307,10 @@ impl HostChannel for Memory {
                 let mut kv = self.kv.lock().unwrap();
                 let answer = match call {
                     KvOp::Put { key, .. } if key == "refused" => {
-                        return Err(Error::Handler("KV write failed".into()));
+                        // As a namespace over its limit (#223) refuses it.
+                        return Err(unavailable(tonic::Status::resource_exhausted(
+                            bedrock_lib::kv::WRITES_BUSY,
+                        )));
                     }
                     KvOp::Get { key } => kv_value(kv.get(&key).cloned()).unwrap(),
                     KvOp::Put {
@@ -807,7 +812,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         let answer: Json = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!((&answer[0], &answer[1]), (&json!(calls), &json!(seen)));
         let error = answer[2].as_str().expect("the failed write did not throw");
-        assert!(error.contains("KV write failed"), "{error}");
+        assert!(error.contains(bedrock_lib::kv::WRITES_BUSY), "{error}");
         assert_eq!(
             host.kv.lock().unwrap()["object"].value,
             calls.to_string().into_bytes(),
