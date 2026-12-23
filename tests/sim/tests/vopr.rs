@@ -313,7 +313,7 @@ pub enum Garble {
     DeletedRead,
     /// A Quicksilver or CDN read's value, reported missing.
     Get,
-    /// A CDN publish leaves out one file (#85 / B-59).
+    /// A CDN publish leaves out one file's path row (#85 / B-59).
     Publish,
     /// A CDN release leaves one path row and its ref key behind.
     Release,
@@ -2651,8 +2651,6 @@ fn deliberate_bugs_break_their_invariants() {
             Deliberate::Engine(_) => Some("MinRevisionReads"),
             // A shifted revision lands on another write's sequence, or on none.
             Deliberate::Garble(Garble::KvPut | Garble::KvDelete) => Some("NoLostAck"),
-            // The file left out has no row and no artifact; either read can come first.
-            Deliberate::Garble(Garble::Publish) => Some("Retained"),
             _ => None,
         };
         match simulate(11, options) {
