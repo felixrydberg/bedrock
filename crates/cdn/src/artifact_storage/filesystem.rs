@@ -270,10 +270,12 @@ impl CacheStorage for Filesystem {
         let mut held = self.held.lock().unwrap();
         // Rewritten even when listed: a refill replaces a damaged copy that `delete` could not remove.
         held.remove(hash);
-        self.evict(&mut held, manifest.size)?;
-        if let Err(e) = self.commit(hash, &tmp.0) {
+        let placed = self
+            .evict(&mut held, manifest.size)
+            .and_then(|()| self.commit(hash, &tmp.0).map_err(|e| failed(Some(hash), e)));
+        if let Err(e) = placed {
             self.relist(&mut held, hash, Some(manifest))?;
-            return Err(failed(Some(hash), e));
+            return Err(e);
         }
         held.insert_built(*hash, manifest);
         Ok(())
