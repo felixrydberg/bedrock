@@ -293,16 +293,16 @@ impl WorkerSecretResolver {
         })?;
         let wrapped = WrappedDek::new(raw_wrapped.clone())
             .map_err(|err| CryptoError::Corruption(err.to_string()))?;
-        let provider = self
-            .providers
-            .resolve(target_region, &kek_ref)
-            .map_err(|err| match err {
-                CryptoError::RegionDenied { region, .. } => CryptoError::RegionDenied {
-                    worker: worker_id.to_owned(),
-                    region,
-                },
-                other => other,
-            })?;
+        let provider =
+            self.providers
+                .resolve(target_region, &kek_ref)
+                .map_err(|err| match err {
+                    CryptoError::RegionDenied { region, .. } => CryptoError::RegionDenied {
+                        worker: worker_id.to_owned(),
+                        region,
+                    },
+                    other => other,
+                })?;
 
         let cache_tenant = format!(
             "worker:{}:{tenant_id}:{}:{worker_id}:{version}",
