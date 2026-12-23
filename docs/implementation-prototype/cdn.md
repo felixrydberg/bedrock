@@ -66,6 +66,12 @@ Reuse the shared L2 range placement (`kv.md` §9–10, `feature-drafts.md` §4 d
   finish, at the cost that the last cached copy can go while S3 is down.
   Released artifacts, and those of ranges a node no longer owns, are evicted by each holder from its own copy (#92 / B-44).
 - Health reaches the relays' range assignment, so unhealthy nodes get no new ranges.
+- An artifact cache that fails repeatedly is quarantined and bypassed to S3. The node then empties it and returns it to
+  service without a restart, and prewarming and reads fill it again. Path rows, ref keys and their relay streams are not
+  touched. The first rebuild runs at once. If the cache is quarantined again before it was in service for an hour, or the
+  rebuild failed, the next one waits a minute, and each repeat doubles that, up to an hour. The node stays unhealthy while
+  it waits, so a bad disk rarely gets new ranges. Emptying also drops good copies: S3 has every retained artifact, but
+  while S3 is down one that no other holder has cannot be read (#222).
 - Track local artifact availability independently of range ownership.
 - Implement CDN-specific replica repair and range migration on top of the relay-driven handoff. A repair asks the
   range's other holders for their verified copies before S3, and a new owner counts as ready only once each artifact the
