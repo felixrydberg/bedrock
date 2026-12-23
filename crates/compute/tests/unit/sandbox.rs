@@ -197,7 +197,11 @@ struct Slow {
 #[async_trait]
 impl Services for Slow {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
-        unreachable!()
+        Ok(ActorNamespace {
+            kind: Kind::Do as i32,
+            owner: "tenant".into(),
+            ..Default::default()
+        })
     }
     async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
         let settings = Settings {
@@ -212,6 +216,7 @@ impl Services for Slow {
         let record = Deployment {
             bundle: Hash::of(b"fire").0.to_vec(),
             settings: settings.encode_to_vec(),
+            owner: "tenant".into(),
             ..Default::default()
         };
         Ok(("d".into(), record))
@@ -523,6 +528,7 @@ async fn a_call_ends_its_asset_bodies() {
         .await
         .unwrap();
     let running = Running {
+        namespace: String::new(),
         loaded,
         target: Target::Worker,
         host: Arc::new(Host {
