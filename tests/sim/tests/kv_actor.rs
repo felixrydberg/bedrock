@@ -719,14 +719,20 @@ async fn limits_hold(client: &kv::DirectoryView, root: &str) {
             "{answers:?}"
         );
         for (status, body) in &answers {
-            assert!(*status == 200 || refusal(body, message), "{status}");
+            assert!(
+                *status == 200 || *status == 429 && refusal(body, message),
+                "{status}"
+            );
         }
     }
     let writes =
         join_all((0..24).map(|_| bound(client, bound_put("burst", None, None), "v"))).await;
     assert!(writes.iter().any(Result::is_ok));
-    let error = writes.into_iter().find_map(Result::err).unwrap();
-    assert!(kv::busy(&error), "{error}");
+    let refused: Vec<_> = writes.into_iter().filter_map(Result::err).collect();
+    assert!(!refused.is_empty());
+    for error in refused {
+        assert_eq!(error.message(), kv::WRITES_BUSY, "{error}");
+    }
 }
 
 #[allow(clippy::disallowed_methods)] // madsim's simulated system clock supplies API expiry timestamps.
