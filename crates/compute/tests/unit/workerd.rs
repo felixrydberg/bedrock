@@ -483,6 +483,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         ],
         vars: [("GREETING".to_owned(), "hello".to_owned())].into(),
         compatibility_date: String::new(),
+        ..Default::default()
     };
     let loaded = sandbox
         .launch(Arc::new(Bundle {
@@ -490,6 +491,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
             code: Bytes::from_static(BUNDLE.as_bytes()),
             settings,
             compiled: None,
+            secrets: Default::default(),
         }))
         .await
         .unwrap();
@@ -905,6 +907,7 @@ fn workerd_dies_with_its_host() {
                 code: Bytes::from_static(BUNDLE.as_bytes()),
                 settings: Settings::default(),
                 compiled: None,
+                secrets: Default::default(),
             });
             // Never dropped: only the kernel can stop it.
             std::mem::forget(sandbox.launch(bundle).await.unwrap());
@@ -1031,7 +1034,12 @@ impl Services for Streamed {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn deployment(
+        &self,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<(String, Deployment, u64), Error> {
         unreachable!()
     }
     async fn path_row(&self, _: &str, path: &str, _: u64) -> Result<Option<PathRow>, Error> {
@@ -1103,6 +1111,7 @@ async fn assets_stream_through_workerd() {
             code: Bytes::from_static(ASSET_BUNDLE.as_bytes()),
             settings: settings.clone(),
             compiled: None,
+            secrets: Default::default(),
         }))
         .await
         .unwrap();

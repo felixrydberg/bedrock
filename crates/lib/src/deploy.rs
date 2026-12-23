@@ -7,6 +7,7 @@
 //! |---|---|
 //! | `deployment/{deployment_id}` | [`Deployment`] |
 //! | `worker/{worker_id}/active` | the active `deployment_id` |
+//! | `worker/{worker_id}/secrets/{version}` | [`WorkerSecretsBundle`] |
 //! | `host/{hostname}` | the `worker_id` a custom hostname serves (#98 / B-51) |
 //!
 //! A record is [`State::Pending`] while its files may be publishing, [`State::Live`] once they all are, and
@@ -109,6 +110,104 @@ pub struct Settings {
     /// workerd's compatibility date, `YYYY-MM-DD`; empty takes the sandbox's default.
     #[prost(string, tag = "3")]
     pub compatibility_date: String,
+    /// Version of the Worker's encrypted secret bundle at `worker/{worker_id}/secrets/{version}`; 0 means no secrets.
+    #[prost(uint64, tag = "4")]
+    pub secrets_version: u64,
+    /// Optional explicit allowlist of regions where this Worker may run; empty imposes no extra allowlist.
+    #[prost(string, repeated, tag = "5")]
+    pub allowed_regions: Vec<String>,
+}
+
+/// Plaintext Worker `env` secrets map, serialized only inside an AEAD envelope.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct SecretMap {
+    #[prost(btree_map = "string, string", tag = "1")]
+    pub entries: std::collections::BTreeMap<String, String>,
+}
+
+/// Encrypted Worker secrets bundle stored in `quicksilver/deployments` at `worker/{worker_id}/secrets/{version}`.
+///
+/// Never stores plaintext secret values or a plaintext DEK.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct WorkerSecretsBundle {
+    #[prost(string, tag = "1")]
+    pub tenant_id: String,
+    #[prost(string, tag = "2")]
+    pub worker_id: String,
+    #[prost(uint64, tag = "3")]
+    pub version: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    pub ciphertext: Vec<u8>,
+    #[prost(btree_map = "string, bytes", tag = "5")]
+    pub wrapped_deks: std::collections::BTreeMap<String, Vec<u8>>,
+    #[prost(btree_map = "string, string", tag = "6")]
+    pub kek_refs: std::collections::BTreeMap<String, String>,
+    #[prost(string, tag = "7")]
+    pub home_region: String,
+    #[prost(bool, tag = "8")]
+    pub pinned: bool,
+    #[prost(uint64, tag = "9")]
+    pub created_at_ms: u64,
+}
+
+impl WorkerSecretsBundle {
+    /// Validates structural invariants of a stored [`WorkerSecretsBundle`].
+    pub fn validate(&self) -> Result<(), Status> {
+        if self.tenant_id.is_empty() {
+            return Err(Status::data_loss(
+                "secret bundle tenant_id must not be empty",
+            ));
+        }
+        if self.worker_id.is_empty() {
+            return Err(Status::data_loss(
+                "secret bundle worker_id must not be empty",
+            ));
+        }
+        if self.home_region.is_empty() {
+            return Err(Status::data_loss(
+                "secret bundle home_region must not be empty",
+            ));
+        }
+        if self.version == 0 {
+            return Err(Status::data_loss("secret bundle version must be >= 1"));
+        }
+        if self.ciphertext.is_empty() {
+            return Err(Status::data_loss(
+                "secret bundle ciphertext must not be empty",
+            ));
+        }
+        if self.wrapped_deks.is_empty() {
+            return Err(Status::data_loss(
+                "secret bundle wrapped_deks must not be empty",
+            ));
+        }
+        if self.wrapped_deks.len() != self.kek_refs.len() {
+            return Err(Status::data_loss(
+                "secret bundle wrapped_deks and kek_refs keys must match",
+            ));
+        }
+        for (region, wrapped) in &self.wrapped_deks {
+            if region.is_empty() {
+                return Err(Status::data_loss("secret bundle region must not be empty"));
+            }
+            if wrapped.is_empty() {
+                return Err(Status::data_loss(format!(
+                    "secret bundle wrapped_dek for region {region} must not be empty"
+                )));
+            }
+            let Some(kek_ref) = self.kek_refs.get(region) else {
+                return Err(Status::data_loss(format!(
+                    "secret bundle missing kek_ref for region {region}"
+                )));
+            };
+            if kek_ref.is_empty() {
+                return Err(Status::data_loss(format!(
+                    "secret bundle kek_ref for region {region} must not be empty"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// An `env` binding: a Durable Object namespace, a D1 database, a KV namespace or the deployment's assets.
@@ -161,6 +260,24 @@ impl Deployment {
             return Err(Status::data_loss(
                 "a D1 or KV binding needs the deployment's owner",
             ));
+        }
+        if settings.secrets_version > 0 && self.owner.is_empty() {
+            return Err(Status::data_loss(
+                "Worker secrets need the deployment's owner",
+            ));
+        }
+        let mut regions = std::collections::BTreeSet::new();
+        for region in &settings.allowed_regions {
+            if region.is_empty() {
+                return Err(Status::data_loss(
+                    "allowed_regions must not contain an empty region",
+                ));
+            }
+            if !regions.insert(region) {
+                return Err(Status::data_loss(format!(
+                    "allowed region {region} is named twice"
+                )));
+            }
         }
         let targets = |b: &&Binding| {
             [&b.durable_object, &b.d1, &b.kv]
@@ -245,6 +362,15 @@ pub fn active_key(worker_id: &str) -> Result<Vec<u8>, Error> {
     Ok(format!("worker/{worker_id}/active").into_bytes())
 }
 
+/// `worker/{worker_id}/secrets/{version}`.
+pub fn secrets_key(worker_id: &str, version: u64) -> Result<Vec<u8>, Error> {
+    id("worker", worker_id)?;
+    if version == 0 {
+        return Err(Error::Invalid("secret version must be >= 1".into()));
+    }
+    Ok(format!("worker/{worker_id}/secrets/{version}").into_bytes())
+}
+
 /// `host/{hostname}`. A hostname is canonical, as the Gateway looks it up: lowercase, without a port or a trailing dot.
 pub fn host_key(hostname: &str) -> Result<Vec<u8>, Error> {
     id("host", hostname)?;
@@ -275,9 +401,24 @@ pub async fn get(
     deployment_id: &str,
     min_revision: u64,
 ) -> Result<Option<Deployment>, Status> {
+    Ok(get_at(client, deployment_id, min_revision)
+        .await?
+        .map(|(record, _)| record))
+}
+
+/// [`get`] with the revision it was read at, so callers can read related records (such as Worker secrets) at least
+/// as fresh as the deployment record.
+pub async fn get_at(
+    client: &Client,
+    deployment_id: &str,
+    min_revision: u64,
+) -> Result<Option<(Deployment, u64)>, Status> {
     let key = deployment_key(deployment_id).map_err(|e| Status::invalid_argument(e.to_string()))?;
-    let record = decode(read(client, &key, min_revision).await?.value)?;
-    Ok(record.filter(|r| r.is(State::Live)))
+    let found = read(client, &key, min_revision).await?;
+    let record = decode(found.value)?;
+    Ok(record
+        .filter(|r| r.is(State::Live))
+        .map(|r| (r, found.revision)))
 }
 
 /// The `deployment_id` active for `worker_id` at `min_revision` or later, or `None` when there is none.

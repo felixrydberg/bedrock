@@ -1,8 +1,14 @@
 //! Shared core primitives for per-tenant envelope encryption (#231 / E-01).
 
 pub mod aead;
+pub mod aws_kms;
 pub mod cache;
+pub mod directory;
 pub mod metrics;
+pub mod openbao;
+pub mod providers;
+pub mod records;
+pub mod secrets;
 /// Simulated KMS/KEK provider for tests and madsim simulations; excluded from production builds.
 #[cfg(any(test, madsim, feature = "test-support"))]
 pub mod sim;

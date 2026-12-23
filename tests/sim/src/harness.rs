@@ -71,6 +71,7 @@ pub fn api(ip: &str, token: &str, s3_endpoint: &str) -> ApiConfig {
         bulk_max_bytes: DEFAULT_BULK_MAX_BYTES,
         rate_limits: Vec::new(),
         raft: Default::default(),
+        keys: None,
         s3: s3(s3_endpoint),
     }
 }
