@@ -1084,17 +1084,24 @@ impl HostChannel for Gate {
             HostOp::D1 { .. } | HostOp::Kv { .. } | HostOp::Asset { .. } => Some(self.deadline),
             _ => None,
         };
-        let handled = self
-            .host
-            .handle(op, body, &self.bodies, self.deadline, &self.callers);
+        // Boxed: a stub's call nests another event's future in this one.
+        let handled =
+            Box::pin(
+                self.host
+                    .handle(op, body, &self.bodies, self.deadline, &self.callers),
+            );
         let handled = match until {
-            Some(until) => tokio::time::timeout_at(until, handled)
-                .await
-                .unwrap_or_else(|_| {
-                    Err(Error::Handler(
-                        "the call out ran past the event's time limit".into(),
-                    ))
-                }),
+            // madsim has no `timeout_at`.
+            Some(until) => tokio::time::timeout(
+                until.saturating_duration_since(bedrock_lib::monotonic_now()),
+                handled,
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Handler(
+                    "the call out ran past the event's time limit".into(),
+                ))
+            }),
             None => handled.await,
         };
         match handled {
