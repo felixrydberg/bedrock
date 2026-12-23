@@ -30,6 +30,7 @@ struct KeyStateHandle {
 
 #[derive(Clone)]
 struct ConfiguredKeys {
+    writer: Arc<Writer>,
     manager: Arc<TenantKeyManager<Arc<Writer>>>,
     providers: BTreeMap<String, Arc<dyn KeyProvider>>,
 }
@@ -37,6 +38,7 @@ struct ConfiguredKeys {
 /// Builds the `/control/tenants/...` router; returns `501 Not Implemented` when `keys` is `None`.
 pub(crate) fn routes(writer: Arc<Writer>, keys: Option<KeysConfig>) -> Router {
     let keys = keys.map(|cfg| ConfiguredKeys {
+        writer: writer.clone(),
         manager: Arc::new(TenantKeyManager::new(cfg.client, writer)),
         providers: cfg.providers,
     });
@@ -69,10 +71,11 @@ async fn get_key(
     };
     match keys.manager.read(&tenant_id, &region, 0).await {
         Ok(Some((record, _))) => json_ok(&record),
-        Ok(None) => crypto_error(&CryptoError::NotFound(format!(
-            "tenants/{tenant_id}/keys/{region}"
-        ))),
-        Err(err) => crypto_error(&err),
+        Ok(None) => crypto_error(
+            &keys.writer,
+            &CryptoError::NotFound(format!("tenants/{tenant_id}/keys/{region}")),
+        ),
+        Err(err) => crypto_error(&keys.writer, &err),
     }
 }
 
@@ -84,6 +87,9 @@ async fn provision_key(
     let Some(keys) = &state.keys else {
         return not_configured();
     };
+    if !keys.writer.serving() {
+        return not_leader(&keys.writer);
+    }
     let (kek_ref, provider) = match prepare_mutation(keys, &tenant_id, &region, &body) {
         Ok(ready) => ready,
         Err((status, msg)) => return json_error(status, &msg),
@@ -94,7 +100,7 @@ async fn provision_key(
         .await
     {
         Ok(record) => json_ok(&record),
-        Err(err) => crypto_error(&err),
+        Err(err) => crypto_error(&keys.writer, &err),
     }
 }
 
@@ -106,6 +112,9 @@ async fn rotate_kek(
     let Some(keys) = &state.keys else {
         return not_configured();
     };
+    if !keys.writer.serving() {
+        return not_leader(&keys.writer);
+    }
     let (kek_ref, provider) = match prepare_mutation(keys, &tenant_id, &region, &body) {
         Ok(ready) => ready,
         Err((status, msg)) => return json_error(status, &msg),
@@ -116,7 +125,7 @@ async fn rotate_kek(
         .await
     {
         Ok(record) => json_ok(&record),
-        Err(err) => crypto_error(&err),
+        Err(err) => crypto_error(&keys.writer, &err),
     }
 }
 
@@ -128,6 +137,9 @@ async fn rotate_dek(
     let Some(keys) = &state.keys else {
         return not_configured();
     };
+    if !keys.writer.serving() {
+        return not_leader(&keys.writer);
+    }
     let (kek_ref, provider) = match prepare_mutation(keys, &tenant_id, &region, &body) {
         Ok(ready) => ready,
         Err((status, msg)) => return json_error(status, &msg),
@@ -138,7 +150,7 @@ async fn rotate_dek(
         .await
     {
         Ok(record) => json_ok(&record),
-        Err(err) => crypto_error(&err),
+        Err(err) => crypto_error(&keys.writer, &err),
     }
 }
 
@@ -149,9 +161,12 @@ async fn revoke_key(
     let Some(keys) = &state.keys else {
         return not_configured();
     };
+    if !keys.writer.serving() {
+        return not_leader(&keys.writer);
+    }
     match keys.manager.revoke(&tenant_id, &region).await {
         Ok(record) => json_ok(&record),
-        Err(err) => crypto_error(&err),
+        Err(err) => crypto_error(&keys.writer, &err),
     }
 }
 
@@ -226,9 +241,30 @@ fn error_response(err: &CryptoError) -> (StatusCode, String) {
     (status, err.to_string())
 }
 
-fn crypto_error(err: &CryptoError) -> Answer {
+fn leader_headers(writer: &Writer) -> HeaderMap {
+    let mut headers = json_headers();
+    if let Some(leader) = writer.leader().and_then(|l| l.parse().ok()) {
+        headers.insert(crate::LEADER, leader);
+    }
+    headers
+}
+
+fn not_leader(writer: &Writer) -> Answer {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        leader_headers(writer),
+        serde_json::json!({ "error": "this write API voter is not the leader" }).to_string(),
+    )
+}
+
+fn crypto_error(writer: &Writer, err: &CryptoError) -> Answer {
     let (status, msg) = error_response(err);
-    json_error(status, &msg)
+    let headers = if matches!(err, CryptoError::Unavailable(_)) && !writer.serving() {
+        leader_headers(writer)
+    } else {
+        json_headers()
+    };
+    (status, headers, serde_json::json!({ "error": msg }).to_string())
 }
 
 fn record_json(record: &TenantKeyRecord) -> serde_json::Value {

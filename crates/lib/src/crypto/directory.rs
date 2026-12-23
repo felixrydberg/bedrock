@@ -1,9 +1,10 @@
 //! Optimistic-concurrency manager and cached resolver for regional tenant keys (#231 / E-02).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tonic::{Code, Status};
@@ -62,18 +63,39 @@ impl<B: Bulks> TenantKeyManager<B> {
         let path = tenant_key_path(tenant_id, region)?;
         let key = path.into_bytes();
         let mut prepared_entry: Option<KeyVersionEntry> = None;
-        let mut at = 0;
+        let mut verified_head = self
+            .bulks
+            .head(QUICKSILVER, INFRASTRUCTURE_NAMESPACE)
+            .await
+            .map_err(cdn_to_crypto)?;
+        let mut at = verified_head.unwrap_or(0);
 
         for _ in 0..PLANS {
             let (existing, rev) = read_with_retry(&self.client, tenant_id, region, at).await?;
             if let Some(record) = existing {
-                return match record.key_state()? {
-                    KeyState::Active => Ok(record),
-                    KeyState::Revoked => Err(CryptoError::Revoked {
-                        tenant: tenant_id.to_owned(),
-                        region: region.to_owned(),
-                    }),
-                };
+                match record.key_state()? {
+                    KeyState::Revoked => {
+                        return Err(CryptoError::Revoked {
+                            tenant: tenant_id.to_owned(),
+                            region: region.to_owned(),
+                        });
+                    }
+                    KeyState::Active if verified_head.is_some() => return Ok(record),
+                    KeyState::Active => {
+                        // The backend could not report an authoritative head; verify `rev`
+                        // with an If-Match commit before trusting an Active read.
+                        let changes = vec![(key.clone(), Some(record.encode_record()))];
+                        match commit_with_retry(&self.bulks, changes, rev).await {
+                            Ok(_) => return Ok(record),
+                            Err(CommitStepError::Conflict(head)) => {
+                                at = head;
+                                verified_head = Some(head);
+                                continue;
+                            }
+                            Err(CommitStepError::Crypto(err)) => return Err(err),
+                        }
+                    }
+                }
             }
 
             let entry = match prepared_entry.clone() {
@@ -103,7 +125,10 @@ impl<B: Bulks> TenantKeyManager<B> {
             let changes = vec![(key.clone(), Some(record.encode_record()))];
             match commit_with_retry(&self.bulks, changes, rev).await {
                 Ok(_) => return Ok(record),
-                Err(CommitStepError::Conflict(head)) => at = head,
+                Err(CommitStepError::Conflict(head)) => {
+                    at = head;
+                    verified_head = Some(head);
+                }
                 Err(CommitStepError::Crypto(err)) => return Err(err),
             }
         }
@@ -188,7 +213,9 @@ impl<B: Bulks> TenantKeyManager<B> {
             }
 
             let next_version = record
-                .active_version
+                .versions
+                .last()
+                .map_or(record.active_version, |entry| entry.key_version)
                 .checked_add(1)
                 .ok_or_else(|| CryptoError::InvalidInput("key_version overflow".into()))?;
             let (wrapped, created_at_ms) = match prepared_wrapped.clone() {
@@ -260,6 +287,8 @@ pub struct TenantKeyResolver {
     cache: Arc<DekCache>,
     providers: BTreeMap<String, Arc<dyn KeyProvider>>,
     metrics: Option<Arc<CryptoMetrics>>,
+    min_revision: AtomicU64,
+    revoked: Mutex<BTreeSet<(String, String)>>,
 }
 
 impl TenantKeyResolver {
@@ -274,6 +303,8 @@ impl TenantKeyResolver {
             cache,
             providers,
             metrics: None,
+            min_revision: AtomicU64::new(0),
+            revoked: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -288,6 +319,21 @@ impl TenantKeyResolver {
         &self.cache
     }
 
+    fn is_locally_revoked(&self, tenant_id: &str, region: &str) -> bool {
+        self.revoked
+            .lock()
+            .unwrap()
+            .contains(&(tenant_id.to_owned(), region.to_owned()))
+    }
+
+    fn mark_revoked(&self, tenant_id: &str, region: &str) {
+        self.revoked
+            .lock()
+            .unwrap()
+            .insert((tenant_id.to_owned(), region.to_owned()));
+        self.cache.evict_tenant_region(tenant_id, region);
+    }
+
     /// Resolves `(target_version, Dek)` for `(tenant_id, region)`, unwrapping via `DekCache`.
     ///
     /// Evicts `(tenant_id, region)` from the cache immediately and returns [`CryptoError::Revoked`]
@@ -299,8 +345,21 @@ impl TenantKeyResolver {
         version: Option<KeyVersion>,
     ) -> Result<(KeyVersion, Arc<Dek>), CryptoError> {
         let path = tenant_key_path(tenant_id, region)?;
-        let record = match read_record(&self.client, tenant_id, region, 0).await {
-            Ok(Some((record, _))) => record,
+        if self.is_locally_revoked(tenant_id, region) {
+            self.cache.evict_tenant_region(tenant_id, region);
+            let err = CryptoError::Revoked {
+                tenant: tenant_id.to_owned(),
+                region: region.to_owned(),
+            };
+            if let Some(metrics) = &self.metrics {
+                metrics.record_kms_error("directory", err.outcome_label());
+            }
+            return Err(err);
+        }
+
+        let min_rev = self.min_revision.load(Ordering::Acquire);
+        let (record, rev) = match read_record(&self.client, tenant_id, region, min_rev).await {
+            Ok(Some((record, rev))) => (record, rev),
             Ok(None) => return Err(CryptoError::NotFound(path)),
             Err(err) => {
                 if let Some(metrics) = &self.metrics {
@@ -309,9 +368,10 @@ impl TenantKeyResolver {
                 return Err(err);
             }
         };
+        self.min_revision.fetch_max(rev, Ordering::AcqRel);
 
         if record.key_state()? == KeyState::Revoked {
-            self.cache.evict_tenant_region(tenant_id, region);
+            self.mark_revoked(tenant_id, region);
             let err = CryptoError::Revoked {
                 tenant: tenant_id.to_owned(),
                 region: region.to_owned(),
@@ -343,18 +403,36 @@ impl TenantKeyResolver {
                 || async { provider.unwrap(&kek_ref, &wrapped).await },
             )
             .await?;
+        if self.is_locally_revoked(tenant_id, region) {
+            self.cache.evict_tenant_region(tenant_id, region);
+            let err = CryptoError::Revoked {
+                tenant: tenant_id.to_owned(),
+                region: region.to_owned(),
+            };
+            if let Some(metrics) = &self.metrics {
+                metrics.record_kms_error("directory", err.outcome_label());
+            }
+            return Err(err);
+        }
         Ok((target_version, dek))
     }
 
     /// Checks whether `(tenant_id, region)` is revoked, evicting the cache immediately when revoked.
     pub async fn is_revoked(&self, tenant_id: &str, region: &str) -> Result<bool, CryptoError> {
         let path = tenant_key_path(tenant_id, region)?;
-        let Some((record, _)) = read_record(&self.client, tenant_id, region, 0).await? else {
+        if self.is_locally_revoked(tenant_id, region) {
+            self.cache.evict_tenant_region(tenant_id, region);
+            return Ok(true);
+        }
+        let min_rev = self.min_revision.load(Ordering::Acquire);
+        let Some((record, rev)) = read_record(&self.client, tenant_id, region, min_rev).await?
+        else {
             return Err(CryptoError::NotFound(path));
         };
+        self.min_revision.fetch_max(rev, Ordering::AcqRel);
         let revoked = record.key_state()? == KeyState::Revoked;
         if revoked {
-            self.cache.evict_tenant_region(tenant_id, region);
+            self.mark_revoked(tenant_id, region);
         }
         Ok(revoked)
     }
@@ -457,23 +535,40 @@ async fn commit_with_retry<B: Bulks>(
     changes: Changes,
     expected: u64,
 ) -> Result<u64, CommitStepError> {
-    match cdn::retry(|| {
-        bulks.commit(
-            QUICKSILVER,
-            INFRASTRUCTURE_NAMESPACE,
-            changes.clone(),
-            Some(expected),
-        )
-    })
-    .await
-    {
-        Ok(rev) => Ok(rev),
-        Err(cdn::Error::Conflict(head)) => Err(CommitStepError::Conflict(head)),
-        Err(cdn::Error::Invalid(reason)) => {
-            Err(CommitStepError::Crypto(CryptoError::InvalidInput(reason)))
+    let mut attempt = 1;
+    loop {
+        match bulks
+            .commit(
+                QUICKSILVER,
+                INFRASTRUCTURE_NAMESPACE,
+                changes.clone(),
+                Some(expected),
+            )
+            .await
+        {
+            Ok(rev) => return Ok(rev),
+            Err(cdn::Error::Unavailable(reason)) if attempt < READ_ATTEMPTS => {
+                tracing::warn!(attempt, %reason, "tenant key commit failed; retrying");
+                tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
+                attempt += 1;
+            }
+            Err(cdn::Error::Conflict(head)) => return Err(CommitStepError::Conflict(head)),
+            Err(cdn::Error::Invalid(reason)) => {
+                return Err(CommitStepError::Crypto(CryptoError::InvalidInput(reason)));
+            }
+            Err(cdn::Error::Unavailable(reason)) => {
+                return Err(CommitStepError::Crypto(CryptoError::Unavailable(reason)));
+            }
         }
-        Err(cdn::Error::Unavailable(reason)) => {
-            Err(CommitStepError::Crypto(CryptoError::Unavailable(reason)))
+    }
+}
+
+fn cdn_to_crypto(err: cdn::Error) -> CryptoError {
+    match err {
+        cdn::Error::Invalid(reason) => CryptoError::InvalidInput(reason),
+        cdn::Error::Unavailable(reason) => CryptoError::Unavailable(reason),
+        cdn::Error::Conflict(head) => {
+            CryptoError::Unavailable(format!("namespace moved on to revision {head}"))
         }
     }
 }

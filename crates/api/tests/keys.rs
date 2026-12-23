@@ -16,7 +16,8 @@ use bedrock_lib::http::{send, serve};
 use bedrock_lib::node::KeysConfig;
 use bedrock_lib::replication::materialized;
 use bedrock_lib::replication::pb;
-use bedrock_lib::replication::writer::{Persistence, Writer};
+use bedrock_lib::replication::writer::{Group, Persistence, Settings, Writer};
+use bedrock_lib::storage::memory::MemoryEngine;
 use bedrock_lib::storage::namespace::NamespaceFactory;
 use bedrock_lib::storage::sim::MemoryFactory;
 use bedrock_lib::transport::Peers;
@@ -464,4 +465,207 @@ async fn tenant_key_control_lifecycle_and_no_plaintext_exposure() {
             .windows(dek.as_bytes().len())
             .any(|w| w == dek.as_bytes())
     );
+}
+
+async fn call_with_headers(
+    addr: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> (StatusCode, BTreeMap<String, String>, serde_json::Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let payload = body.unwrap_or("");
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    if let Some(token) = token {
+        req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(payload);
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.unwrap();
+    let text = String::from_utf8(resp).unwrap();
+    let (head, body_str) = text.split_once("\r\n\r\n").unwrap();
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap();
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let status = StatusCode::from_u16(code).unwrap();
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    let json = serde_json::from_str(body_str).unwrap_or(serde_json::Value::Null);
+    (status, headers, json)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follower_rejects_key_mutations_with_503_and_leader_header() {
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let raft1 = l1.local_addr().unwrap().to_string();
+    let raft2 = l2.local_addr().unwrap().to_string();
+    let write1 = "127.0.0.1:18081".to_owned();
+    let write2 = "127.0.0.1:18082".to_owned();
+    let voters = vec![raft1, raft2];
+    let writes = vec![write1.clone(), write2.clone()];
+
+    let factory1 = Arc::new(MemoryFactory::default());
+    let factory2 = Arc::new(MemoryFactory::default());
+    let factory = factory1.clone();
+    let admin1 = Admin::new();
+    let admin2 = Admin::new();
+    let w1 = Writer::start(
+        bedrock_lib::wall_ms,
+        Persistence {
+            factory: factory1,
+            retention: Default::default(),
+            metrics: Default::default(),
+        },
+        Group {
+            id: 1,
+            voters: voters.clone(),
+            writes: writes.clone(),
+            domain: String::new(),
+            engine: Arc::new(MemoryEngine::new("raft-1")),
+            peers: Some(Arc::new(Peers::new(&admin1))),
+            bootstrap: true,
+            settings: Settings::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let w2 = Writer::start(
+        bedrock_lib::wall_ms,
+        Persistence {
+            factory: factory2,
+            retention: Default::default(),
+            metrics: Default::default(),
+        },
+        Group {
+            id: 2,
+            voters,
+            writes,
+            domain: String::new(),
+            engine: Arc::new(MemoryEngine::new("raft-2")),
+            peers: Some(Arc::new(Peers::new(&admin2))),
+            bootstrap: true,
+            settings: Settings::default(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let peer_caller = |mut req: tonic::Request<()>| {
+        req.extensions_mut().insert(bedrock_lib::transport::Caller {
+            service: "api".into(),
+            cell: "test-cell".into(),
+            node_id: "api-peer".into(),
+            hosts: vec!["127.0.0.1".into()],
+        });
+        Ok(req)
+    };
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(pb::writer_raft_server::WriterRaftServer::with_interceptor(
+                w1.raft_service(),
+                peer_caller,
+            ))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(l1)),
+    );
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(pb::writer_raft_server::WriterRaftServer::with_interceptor(
+                w2.raft_service(),
+                peer_caller,
+            ))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(l2)),
+    );
+
+    // Wait for a leader to be elected and the follower to learn the leader hint.
+    let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(10);
+    let (follower, expected_leader) = loop {
+        if w1.serving() && !w2.serving() && w2.leader().as_deref() == Some(write1.as_str()) {
+            break (w2.clone(), write1.clone());
+        }
+        if w2.serving() && !w1.serving() && w1.leader().as_deref() == Some(write2.as_str()) {
+            break (w1.clone(), write2.clone());
+        }
+        assert!(
+            bedrock_lib::monotonic_now() < deadline,
+            "timed out waiting for Raft leader election: w1=({}, {:?}), w2=({}, {:?})",
+            w1.serving(),
+            w1.leader(),
+            w2.serving(),
+            w2.leader()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    let holder_addr = serve_grpc(tonic::transport::Server::builder().add_service(
+        pb::reads_server::ReadsServer::new(FactoryHolder { factory }),
+    ))
+    .await;
+    let relay_addr = serve_grpc(tonic::transport::Server::builder().add_service(
+        pb::relay_server::RelayServer::new(StaticRelay {
+            table: routes_reply(&holder_addr),
+        }),
+    ))
+    .await;
+
+    let admin = Admin::new();
+    let client = Arc::new(Client::new(
+        &admin,
+        Arc::new(Peers::new(&admin)),
+        vec![relay_addr],
+        String::new(),
+    ));
+    let provider = Arc::new(SimKeyProvider::new("sim").with_region("us-east-1"));
+    let mut providers: BTreeMap<String, Arc<dyn KeyProvider>> = BTreeMap::new();
+    providers.insert("us-east-1".to_owned(), provider.clone());
+    let addr = spawn_control(follower, Some(KeysConfig { client, providers })).await;
+
+    let token = Some("control-secret");
+    for (path, body) in [
+        (
+            "/control/tenants/t1/keys/us-east-1",
+            Some(r#"{"kek_ref":"sim://us-east-1/k1"}"#),
+        ),
+        (
+            "/control/tenants/t1/keys/us-east-1/rotate-kek",
+            Some(r#"{"kek_ref":"sim://us-east-1/k2"}"#),
+        ),
+        (
+            "/control/tenants/t1/keys/us-east-1/rotate-dek",
+            Some(r#"{"kek_ref":"sim://us-east-1/k2"}"#),
+        ),
+        ("/control/tenants/t1/keys/us-east-1/revoke", None),
+    ] {
+        let (status, headers, _) = call_with_headers(&addr, "POST", path, token, body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(
+            headers.get(bedrock_api::LEADER).map(String::as_str),
+            Some(expected_leader.as_str()),
+            "{path}"
+        );
+    }
+
+    assert_eq!(provider.wrap_count(), 0);
+    assert_eq!(provider.unwrap_count(), 0);
+    assert_eq!(provider.rewrap_count(), 0);
+
+    let _ = w1.close().await;
+    let _ = w2.close().await;
 }

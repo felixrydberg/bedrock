@@ -121,6 +121,7 @@ struct TestBulks {
     state: Arc<Mutex<StoreState>>,
     inject_conflict_once: Arc<AtomicBool>,
     conflict_count: Arc<AtomicUsize>,
+    report_head: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -162,6 +163,13 @@ impl Bulks for TestBulks {
             }
         }
         Ok(rev)
+    }
+
+    async fn head(&self, dataset: &str, namespace: &str) -> Result<Option<u64>, cdn::Error> {
+        if !self.report_head.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        Bulks::head(&self.writer, dataset, namespace).await
     }
 }
 
@@ -250,6 +258,7 @@ async fn setup_cluster() -> TestCluster {
         state: state.clone(),
         inject_conflict_once: Arc::new(AtomicBool::new(false)),
         conflict_count: Arc::new(AtomicUsize::new(0)),
+        report_head: Arc::new(AtomicBool::new(true)),
     };
     TestCluster {
         client,
@@ -676,4 +685,281 @@ async fn revoke_is_terminal_idempotent_and_immediately_evicts_resolver_cache() {
         resolver.is_revoked("missing", "us-west-2").await,
         Err(CryptoError::NotFound(_))
     ));
+}
+
+#[tokio::test]
+async fn lagging_replica_cannot_resurrect_revoked_key() {
+    let cluster = setup_cluster().await;
+    let provider = Arc::new(SimKeyProvider::new("sim").with_region("us-east-1"));
+    let manager = TenantKeyManager::new(cluster.client.clone(), cluster.bulks.clone());
+    let kek = KekRef::new("sim://us-east-1/kek").unwrap();
+
+    manager
+        .provision("t1", "us-east-1", &kek, provider.as_ref())
+        .await
+        .unwrap();
+    manager
+        .provision("t2", "us-east-1", &kek, provider.as_ref())
+        .await
+        .unwrap();
+    let (active_rev, active_entries) = {
+        let state = cluster.state.lock().unwrap();
+        (state.revision, state.entries.clone())
+    };
+
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        "us-east-1".to_owned(),
+        provider.clone() as Arc<dyn KeyProvider>,
+    );
+    let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
+    let resolver = TenantKeyResolver::new(cluster.client.clone(), cache.clone(), providers);
+
+    let (v1, _) = resolver.resolve("t1", "us-east-1", None).await.unwrap();
+    assert!(cache.get("t1", "us-east-1", v1).is_some());
+
+    manager.revoke("t1", "us-east-1").await.unwrap();
+    manager.revoke("t2", "us-east-1").await.unwrap();
+
+    // Observe revocation via resolve for t1 and via is_revoked for t2.
+    assert!(matches!(
+        resolver.resolve("t1", "us-east-1", None).await,
+        Err(CryptoError::Revoked { .. })
+    ));
+    assert!(resolver.is_revoked("t2", "us-east-1").await.unwrap());
+
+    // Roll back replica state to the pre-revocation snapshot (lagging Quicksilver replica).
+    {
+        let mut state = cluster.state.lock().unwrap();
+        state.revision = active_rev;
+        state.entries = active_entries;
+    }
+
+    // Sticky revocation prevents resurrecting either key from the lagging replica.
+    assert!(matches!(
+        resolver.resolve("t1", "us-east-1", None).await,
+        Err(CryptoError::Revoked { .. })
+    ));
+    assert!(resolver.is_revoked("t1", "us-east-1").await.unwrap());
+    assert!(matches!(
+        resolver.resolve("t2", "us-east-1", None).await,
+        Err(CryptoError::Revoked { .. })
+    ));
+    assert!(resolver.is_revoked("t2", "us-east-1").await.unwrap());
+}
+
+#[tokio::test]
+async fn lagging_replica_cannot_roll_back_dek_rotation() {
+    let cluster = setup_cluster().await;
+    let provider = Arc::new(SimKeyProvider::new("sim").with_region("eu-west-1"));
+    let manager = TenantKeyManager::new(cluster.client.clone(), cluster.bulks.clone());
+    let kek = KekRef::new("sim://eu-west-1/kek").unwrap();
+
+    manager
+        .provision("t1", "eu-west-1", &kek, provider.as_ref())
+        .await
+        .unwrap();
+    let (v1_rev, v1_entries) = {
+        let state = cluster.state.lock().unwrap();
+        (state.revision, state.entries.clone())
+    };
+
+    manager
+        .rotate_dek("t1", "eu-west-1", &kek, provider.as_ref())
+        .await
+        .unwrap();
+
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        "eu-west-1".to_owned(),
+        provider.clone() as Arc<dyn KeyProvider>,
+    );
+    let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
+    let resolver = TenantKeyResolver::new(cluster.client.clone(), cache, providers);
+
+    let (v2, _) = resolver.resolve("t1", "eu-west-1", None).await.unwrap();
+    assert_eq!(v2.get(), 2);
+
+    // Roll back replica state to v1 (lagging Quicksilver replica).
+    {
+        let mut state = cluster.state.lock().unwrap();
+        state.revision = v1_rev;
+        state.entries = v1_entries;
+    }
+
+    // Resolver enforces monotonic min_revision and refuses to roll back to v1.
+    assert!(matches!(
+        resolver.resolve("t1", "eu-west-1", None).await,
+        Err(CryptoError::Unavailable(_))
+    ));
+}
+
+#[tokio::test]
+async fn provision_rejects_stale_active_read_after_revoke() {
+    let cluster = setup_cluster().await;
+    let provider = Arc::new(SimKeyProvider::new("sim").with_region("us-east-1"));
+    let manager = TenantKeyManager::new(cluster.client.clone(), cluster.bulks.clone());
+    let kek = KekRef::new("sim://us-east-1/kek").unwrap();
+
+    manager
+        .provision("t1", "us-east-1", &kek, provider.as_ref())
+        .await
+        .unwrap();
+    let (active_rev, active_entries) = {
+        let state = cluster.state.lock().unwrap();
+        (state.revision, state.entries.clone())
+    };
+
+    manager.revoke("t1", "us-east-1").await.unwrap();
+    let (revoked_rev, revoked_entries) = {
+        let state = cluster.state.lock().unwrap();
+        (state.revision, state.entries.clone())
+    };
+
+    // Roll back replica state to stale Active snapshot while Writer is at revoked_rev.
+    {
+        let mut state = cluster.state.lock().unwrap();
+        state.revision = active_rev;
+        state.entries = active_entries.clone();
+    }
+
+    // Path 1: Bulks::head reports authoritative head -> provision must not return Ok(Active).
+    cluster.bulks.report_head.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        manager
+            .provision("t1", "us-east-1", &kek, provider.as_ref())
+            .await,
+        Err(CryptoError::Unavailable(_))
+    ));
+
+    // Path 2: Bulks::head returns None -> provision verifies via conditional commit, hits
+    // Conflict(revoked_rev), and fails closed instead of returning Ok(Active).
+    cluster.bulks.report_head.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        manager
+            .provision("t1", "us-east-1", &kek, provider.as_ref())
+            .await,
+        Err(CryptoError::Unavailable(_))
+    ));
+
+    // Once the replica catches up to revoked_rev, provision returns Revoked.
+    {
+        let mut state = cluster.state.lock().unwrap();
+        state.revision = revoked_rev;
+        state.entries = revoked_entries;
+    }
+    assert!(matches!(
+        manager
+            .provision("t1", "us-east-1", &kek, provider.as_ref())
+            .await,
+        Err(CryptoError::Revoked { .. })
+    ));
+}
+
+#[tokio::test]
+async fn rotate_kek_rewraps_all_versions_and_preserves_decryption() {
+    let cluster = setup_cluster().await;
+    let provider = Arc::new(SimKeyProvider::new("sim").with_region("eu-west-1"));
+    let manager = TenantKeyManager::new(cluster.client.clone(), cluster.bulks.clone());
+    let kek1 = KekRef::new("sim://eu-west-1/kek-v1").unwrap();
+    let kek2 = KekRef::new("sim://eu-west-1/kek-v2").unwrap();
+
+    manager
+        .provision("t1", "eu-west-1", &kek1, provider.as_ref())
+        .await
+        .unwrap();
+    let before = manager
+        .rotate_dek("t1", "eu-west-1", &kek1, provider.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(before.active_version, 2);
+    assert_eq!(before.versions.len(), 2);
+
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        "eu-west-1".to_owned(),
+        provider.clone() as Arc<dyn KeyProvider>,
+    );
+    let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
+    let resolver = TenantKeyResolver::new(cluster.client.clone(), cache.clone(), providers);
+
+    let v1 = KeyVersion::first();
+    let (got_v1, dek1) = resolver.resolve("t1", "eu-west-1", Some(v1)).await.unwrap();
+    assert_eq!(got_v1, v1);
+    let (v2, dek2) = resolver.resolve("t1", "eu-west-1", None).await.unwrap();
+    assert_eq!(v2.get(), 2);
+
+    let aad1 = Aad::kv_value("ns-1", b"k1", v1);
+    let ct1 = encrypt(&derive_subkey(&dek1, "kv_value", "ns-1"), v1, &aad1, b"v1-data").unwrap();
+    let aad2 = Aad::kv_value("ns-1", b"k2", v2);
+    let ct2 = encrypt(&derive_subkey(&dek2, "kv_value", "ns-1"), v2, &aad2, b"v2-data").unwrap();
+
+    // Rotate KEK to kek2 across all versions.
+    let rotated = manager
+        .rotate_kek("t1", "eu-west-1", &kek2, provider.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(rotated.active_version, 2);
+    assert_eq!(rotated.versions.len(), 2);
+    assert_eq!(rotated.versions[0].kek_ref, kek2.as_str());
+    assert_eq!(rotated.versions[1].kek_ref, kek2.as_str());
+    assert_ne!(rotated.versions[0].wrapped_dek, before.versions[0].wrapped_dek);
+    assert_ne!(rotated.versions[1].wrapped_dek, before.versions[1].wrapped_dek);
+
+    // Evict all cached DEKs and verify both v1 and v2 unwrap and decrypt cleanly.
+    cache.evict_all();
+    let (_, dek1_after) = resolver.resolve("t1", "eu-west-1", Some(v1)).await.unwrap();
+    let (_, dek2_after) = resolver.resolve("t1", "eu-west-1", Some(v2)).await.unwrap();
+    assert_eq!(dek1_after.as_bytes(), dek1.as_bytes());
+    assert_eq!(dek2_after.as_bytes(), dek2.as_bytes());
+
+    let (_, pt1) = decrypt(
+        &derive_subkey(&dek1_after, "kv_value", "ns-1"),
+        Some(v1),
+        &aad1,
+        &ct1,
+    )
+    .unwrap();
+    let (_, pt2) = decrypt(
+        &derive_subkey(&dek2_after, "kv_value", "ns-1"),
+        Some(v2),
+        &aad2,
+        &ct2,
+    )
+    .unwrap();
+    assert_eq!(pt1.as_slice(), b"v1-data");
+    assert_eq!(pt2.as_slice(), b"v2-data");
+}
+
+#[tokio::test]
+async fn rotate_kek_and_revoke_retry_on_conflict() {
+    let cluster = setup_cluster().await;
+    let provider = Arc::new(SimKeyProvider::new("sim").with_region("us-east-1"));
+    let manager = TenantKeyManager::new(cluster.client.clone(), cluster.bulks.clone());
+    let kek1 = KekRef::new("sim://us-east-1/kek-1").unwrap();
+    let kek2 = KekRef::new("sim://us-east-1/kek-2").unwrap();
+
+    manager
+        .provision("t1", "us-east-1", &kek1, provider.as_ref())
+        .await
+        .unwrap();
+
+    cluster
+        .bulks
+        .inject_conflict_once
+        .store(true, Ordering::SeqCst);
+    let rotated = manager
+        .rotate_kek("t1", "us-east-1", &kek2, provider.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(cluster.bulks.conflict_count.load(Ordering::SeqCst), 1);
+    assert_eq!(rotated.versions[0].kek_ref, kek2.as_str());
+
+    cluster
+        .bulks
+        .inject_conflict_once
+        .store(true, Ordering::SeqCst);
+    let revoked = manager.revoke("t1", "us-east-1").await.unwrap();
+    assert_eq!(cluster.bulks.conflict_count.load(Ordering::SeqCst), 2);
+    assert_eq!(revoked.key_state().unwrap(), KeyState::Revoked);
 }
