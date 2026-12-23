@@ -141,3 +141,15 @@ more time unit. Earlier counts therefore no longer apply; every committed bound 
 | `kv_actor-review` | 3,529,140 | 19 | 208 |
 | `kv_actor` | 4,459,564 | 20 | 244 |
 | `kv_actor-overwrite` | 19,939,680 | 20 | 1,162 |
+
+On 2026-12-23 (#247) the retained event copy left the model, with `EventWindow`, `YoungEventsSurvive` and the
+`staged-event` and `events` bugs. Every committed bound is unchanged. With four workers and a 4 GiB heap, all invariants
+passed and every registered bug broke its invariant:
+
+| Configuration | Distinct states | Depth | Seconds |
+| --- | ---: | ---: | ---: |
+| `kv_actor-spread` | 287,016 | 14 | 14 |
+| `kv_actor-local` | 637,940 | 17 | 20 |
+| `kv_actor-review` | 1,996,856 | 19 | 66 |
+| `kv_actor` | 2,451,476 | 20 | 90 |
+| `kv_actor-overwrite` | 10,886,756 | 20 | 366 |
