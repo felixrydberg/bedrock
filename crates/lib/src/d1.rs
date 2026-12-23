@@ -2,13 +2,14 @@
 //! the actor namespace [`NAMESPACE_ID`], whose ID is the database ID. Its record is `d1/{id}` in Quicksilver's
 //! `infrastructure` namespace and holds the owner and name; read replicas and other settings come later.
 //!
-//! The cell Gateway's management API calls these. [`create`] writes a new record. A delete is four steps, each safe to
+//! The cell Gateway's management API calls these. [`create`] writes a new record. A delete is two steps, each safe to
 //! repeat, so an interrupted one is retried from the start:
-//! 1. [`delete`] marks the record [`State::Deleting`], which is final.
-//! 2. [`purge_event`] goes to the actor like a query, so the router finds a live holder.
-//! 3. The host that takes it checks the record ([`admit_purge`]) and deletes the actor (S-05b). Its tombstone in the
-//!    slots refuses every later claim, also one by a host whose Quicksilver replica still has the record active.
-//! 4. [`remove`] deletes the record.
+//! 1. [`purge_event`] goes to the actor like a query, so the router finds a live holder. The host that takes it checks
+//!    the owner against the record ([`admit_purge`]) and deletes the actor (S-05b). Once two slots hold its tombstone the
+//!    database is gone: no claim serves it again, also one by a host whose Quicksilver replica still has the record.
+//! 2. [`remove`] deletes the record.
+//!
+//! The data goes first, so a delete that stops partway leaves the database listed, and repeating it finishes it.
 
 use std::time::Duration;
 
@@ -37,15 +38,6 @@ const MAX_NAME: usize = 512;
 const PLANS: u32 = 16;
 /// The method of a [`purge_event`]. Public and binding requests are always `POST`.
 const PURGE: &str = "DELETE";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
-#[repr(i32)]
-pub enum State {
-    Active = 0,
-    /// Final: the database refuses every request.
-    Deleting = 1,
-}
-
 /// The value at `d1/{id}`.
 #[derive(Clone, PartialEq, Message)]
 pub struct Database {
@@ -56,8 +48,6 @@ pub struct Database {
     pub owner: String,
     #[prost(string, tag = "3")]
     pub name: String,
-    #[prost(enumeration = "State", tag = "4")]
-    pub state: i32,
     /// Wall-clock milliseconds since the Unix epoch.
     #[prost(uint64, tag = "5")]
     pub created_at: u64,
@@ -68,7 +58,6 @@ impl Database {
     pub fn decode_record(bytes: &[u8]) -> Result<Self, Status> {
         let record = Self::decode(bytes).map_err(|e| Status::data_loss(e.to_string()))?;
         if record.version != FORMAT_VERSION
-            || State::try_from(record.state).is_err()
             || record.owner.is_empty()
             || record.name.is_empty()
             || record.created_at >= YEAR_10000_MS
@@ -76,10 +65,6 @@ impl Database {
             return Err(Status::data_loss("invalid D1 database record"));
         }
         Ok(record)
-    }
-
-    pub fn active(&self) -> bool {
-        self.state == State::Active as i32
     }
 }
 
@@ -120,7 +105,7 @@ pub async fn read(
     Ok((record, found.revision))
 }
 
-/// `owner`'s active databases with their IDs, in ID order, and the lowest revision among the ranges read, each at least
+/// `owner`'s databases with their IDs, in ID order, and the lowest revision among the ranges read, each at least
 /// at `min_revision`. A commit expecting that revision succeeds only if nothing read has changed.
 // ponytail: reads every tenant's records; an index by owner when that gets slow.
 pub async fn list(
@@ -156,7 +141,7 @@ pub async fn list(
                 }
                 Err(error) => return Err(error),
             };
-            if record.owner == owner && record.active() {
+            if record.owner == owner {
                 let id = String::from_utf8(key[PREFIX.len()..].to_vec())
                     .map_err(|_| Status::data_loss("a D1 database key is not UTF-8"))?;
                 databases.push((id, record));
@@ -169,7 +154,7 @@ pub async fn list(
     }
 }
 
-/// Creates a database in `region` for `owner`, whose active databases must have other names, and returns its ID and
+/// Creates a database in `region` for `owner`, whose databases must have other names, and returns its ID and
 /// record. Once it fails as unavailable, the database may still exist.
 pub async fn create(
     client: &Client,
@@ -212,7 +197,6 @@ pub async fn create(
             version: FORMAT_VERSION,
             owner: owner.into(),
             name: name.into(),
-            state: State::Active as i32,
             created_at: crate::wall_ms(),
         };
         match commit(bulks, &id, Some(&record), Some(revision)).await {
@@ -246,15 +230,6 @@ fn unavailable(status: Status) -> cdn::Error {
     cdn::Error::Unavailable(status.to_string())
 }
 
-/// [`read`], tried again while the replicas are behind `min_revision` or out of reach.
-async fn read_at(
-    client: &Client,
-    id: &str,
-    min_revision: u64,
-) -> Result<(Option<Database>, u64), cdn::Error> {
-    retry(|| async { read(client, id, min_revision).await.map_err(unavailable) }).await
-}
-
 /// A failed topology read: a retryable one is unavailable, an unknown region or unreadable record is refused.
 fn topology_error(error: actors::Error) -> cdn::Error {
     match error {
@@ -265,71 +240,56 @@ fn topology_error(error: actors::Error) -> cdn::Error {
     }
 }
 
-/// Marks `owner`'s database `id` deleting and returns the revision from which that is readable; `Ok(None)` when `owner`
-/// has no such database. A replica may be behind the database's creation, so an absent record is committed as absent:
-/// success proves it was so at the writer's head.
-///
-/// The record alone is no fence: until the holder's replica has it, the database still runs SQL. Only a deleted actor
-/// never does again.
-pub async fn delete(
-    client: &Client,
-    bulks: &dyn Bulks,
-    owner: &str,
-    id: &str,
-) -> Result<Option<u64>, cdn::Error> {
-    if key(id).is_err() {
-        return Ok(None);
-    }
-    let mut at = 0;
-    for _ in 0..PLANS {
-        let (mut record, revision) = read_at(client, id, at).await?;
-        match &mut record {
-            Some(record) if record.owner != owner => return Ok(None),
-            Some(record) if !record.active() => return Ok(Some(revision)),
-            Some(record) => record.state = State::Deleting as i32,
-            None => {}
-        }
-        match commit(bulks, id, record.as_ref(), Some(revision)).await {
-            Err(cdn::Error::Conflict(head)) => at = head,
-            Ok(committed) => return Ok(record.map(|_| committed)),
-            Err(error) => return Err(error),
-        }
-    }
-    Err(contended())
-}
-
-/// The event that deletes a database's actor: an HTTP `DELETE` whose body is the `revision` its record is deleting at.
-/// It needs no credential, since it only finishes what the record already says. A host that did it answers status 200.
-pub fn purge_event(revision: u64) -> Vec<u8> {
+/// The event that deletes `owner`'s database: an HTTP `DELETE` with the [`OWNER`] header of a query, whose body is the
+/// `revision` the record was read at. Only platform code builds one: public and binding requests are `POST`, and the host
+/// takes events from its own cell's Gateways. A host that did it answers status 200.
+pub fn purge_event(owner: &str, revision: u64) -> Vec<u8> {
     pb::HttpRequest {
         method: PURGE.into(),
+        headers: vec![pb::Header {
+            name: OWNER.into(),
+            value: owner.into(),
+        }],
         body: revision.to_string().into_bytes(),
         ..Default::default()
     }
     .encode_to_vec()
 }
 
-/// The revision of a [`purge_event`]; `None` for any other payload.
-pub fn purge_revision(payload: &[u8]) -> Option<u64> {
-    let request = pb::HttpRequest::decode(payload).ok()?;
+/// The owner and revision of a [`purge_event`]; `None` for any other payload.
+pub fn purge_of(payload: &[u8]) -> Option<(String, u64)> {
+    let mut request = pb::HttpRequest::decode(payload).ok()?;
     (request.method == PURGE).then_some(())?;
-    std::str::from_utf8(&request.body).ok()?.parse().ok()
+    let revision = std::str::from_utf8(&request.body).ok()?.parse().ok()?;
+    let owner = request.headers.pop().filter(|h| h.name == OWNER)?;
+    request
+        .headers
+        .is_empty()
+        .then_some((owner.value, revision))
 }
 
-/// Whether the host may delete database `id`'s actor: only while its record at `revision` or later is deleting.
-pub async fn admit_purge(client: &Client, id: &str, revision: u64) -> Result<(), Status> {
-    let (record, _) = read_at(client, id, revision)
+/// Whether the host may delete database `id`'s actor: only while its record at `revision` or later is `owner`'s.
+pub async fn admit_purge(
+    client: &Client,
+    id: &str,
+    owner: &str,
+    revision: u64,
+) -> Result<(), Status> {
+    // Tried again while the replicas are behind `revision` or out of reach.
+    let (record, _) = retry(|| async { read(client, id, revision).await.map_err(unavailable) })
         .await
         .map_err(|e| Status::unavailable(e.to_string()))?;
-    if record.is_none_or(|record| record.active()) {
-        return Err(Status::failed_precondition(
-            "only a deleting D1 database can be purged",
-        ));
+    match record {
+        Some(record) if record.owner == owner => Ok(()),
+        Some(_) => Err(Status::permission_denied(
+            "the D1 database belongs to another owner",
+        )),
+        // Another delete finished since the caller read the record.
+        None => Err(Status::not_found("database not found")),
     }
-    Ok(())
 }
 
-/// Removes database `id`'s record, once its actor is deleted. Nothing writes a deleting record and no ID is used twice,
+/// Removes database `id`'s record, once its actor is deleted. Removing it again does no harm and no ID is used twice,
 /// so this expects no revision.
 pub async fn remove(bulks: &dyn Bulks, id: &str) -> Result<(), cdn::Error> {
     commit(bulks, id, None, None).await.map(|_| ())
