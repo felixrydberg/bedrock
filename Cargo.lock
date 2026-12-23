@@ -350,6 +350,8 @@ dependencies = [
  "bedrock-compute",
  "bedrock-lib",
  "bedrock-sim",
+ "bedrock-volume",
+ "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -359,6 +361,7 @@ dependencies = [
  "rand 0.8.8",
  "rcgen",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

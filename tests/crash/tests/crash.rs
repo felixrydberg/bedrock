@@ -137,3 +137,16 @@ async fn deploy_scenarios_pass_in_two_regions() {
         ),
     }
 }
+
+/// #231 / E-07: real OS SIGKILL RocksDB crash test over real Volume Store/Service + ActorHost + SQLite/KV paths.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encryption_rocksdb_crash_and_tamper() {
+    bedrock_crash::encryption::rocksdb_encryption_crash_and_tamper().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encryption_rocksdb_crash_and_tamper_child() {
+    if std::env::var_os("BEDROCK_ENCRYPTION_CRASH_CHILD").is_some() {
+        bedrock_crash::encryption::rocksdb_encryption_crash_child().await;
+    }
+}
