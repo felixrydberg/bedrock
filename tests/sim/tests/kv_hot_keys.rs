@@ -1,7 +1,8 @@
 //! #88 / B-41: hot customer-KV keys on a real cell's value caches. Each cache serves one read at a time and takes
 //! `SERVICE` per read, an assumed cost modelled by the simulation's RPC hook in front of every call to it, so latency
-//! and load figures hold for that cache only. The same Zipf load runs twice from one Worker-like caller: once sent to
-//! each key's preferred cache, as before B-41, and once to the cache `Client::kv_caches` picks. Both start with only
+//! and load figures hold for that cache only. The same Zipf load, keys and arrival times, runs twice from one
+//! Worker-like caller: once sent to each key's preferred cache, as before B-41, and once to the cache
+//! `Client::kv_caches` picks. Both start with only
 //! the preferred caches filled, so spreading pays for its own copies. It must cut p99 latency by at least a quarter,
 //! lower the busiest cache's share of reads, and fetch each promoted copy at most once. Then, through `kv::get`, a hot
 //! key must spread and a missing key must stay on one cache. A key that turns hot with no cache holding it must cost one
@@ -53,10 +54,12 @@ const FETCH: Duration = Duration::from_millis(50);
 /// One cache's time per read; it serves one read at a time, so about 143 reads per second.
 const SERVICE: Duration = Duration::from_millis(7);
 const KEYS: usize = 64;
-/// Zipf exponent of the key popularity.
-const SKEW: f64 = 1.1;
-/// Mean time between reads: 250 reads per second, 44% of the cell's capacity. Half the reads go to one cache under
-/// preferred-only routing, so it runs near 87% busy.
+/// Zipf exponent of the key popularity. A key spreads from 50 reads per second at one caller, so the hottest key must
+/// stay above that in every second measured, not only on average: at 1.3 it gets about 84 reads per second, and a
+/// second under 50 has a chance of 1 in 40,000. At 1.1 (63 per second, 1 in 22) it fell back to one cache.
+const SKEW: f64 = 1.3;
+/// Mean time between reads: 250 reads per second, 44% of the cell's capacity. More than half go to the hottest key's
+/// cache under preferred-only routing, so it runs at about its capacity.
 const ARRIVAL: Duration = Duration::from_millis(4);
 const READS: usize = 4_000;
 
@@ -419,19 +422,29 @@ struct Phase {
     fetches: u64,
 }
 
-/// Reads `keys` open loop, `arrival` apart on average. A `key-` key holds its own name; any other is missing.
+/// `n` exponential gaps, `mean` apart on average: a Poisson arrival stream.
+fn arrivals(n: usize, mean: Duration) -> Vec<Duration> {
+    let mut rng = thread_rng();
+    (0..n)
+        .map(|_| {
+            let gap = -mean.as_secs_f64() * (1.0 - rng.gen_range(0.0..1.0f64)).ln();
+            Duration::from_secs_f64(gap)
+        })
+        .collect()
+}
+
+/// Reads `keys` open loop, each after the gap in `gaps`. A `key-` key holds its own name; any other is missing.
 async fn phase(
     directory: &Arc<kv::DirectoryView>,
     served: &Served,
     route: Route,
-    arrival: Duration,
     keys: &[String],
+    gaps: &[Duration],
 ) -> Phase {
     served.lock().unwrap().clear();
     let latencies = Arc::new(Mutex::new(Vec::with_capacity(keys.len())));
     let mut reads = Vec::with_capacity(keys.len());
-    let mut rng = thread_rng();
-    for key in keys {
+    for (key, gap) in keys.iter().zip(gaps) {
         let (directory, latencies, key) = (directory.clone(), latencies.clone(), key.clone());
         reads.push(tokio::spawn(async move {
             let started = bedrock_lib::monotonic_now();
@@ -450,9 +463,7 @@ async fn phase(
                 .unwrap()
                 .push((bedrock_lib::monotonic_now() - started, ok));
         }));
-        // Exponential gaps: a Poisson arrival stream.
-        let gap = -arrival.as_secs_f64() * (1.0 - rng.gen_range(0.0..1.0f64)).ln();
-        sleep(Duration::from_secs_f64(gap)).await;
+        sleep(*gap).await;
     }
     for read in reads {
         read.await.unwrap();
@@ -633,24 +644,26 @@ async fn scenario() -> Vec<String> {
 
             let keys: Vec<String> = zipf(READS).iter().map(|key| format!("key-{key}")).collect();
             let warmed = warm(&directory.client).await;
-            let before = phase(&directory, &served, Route::Preferred, ARRIVAL, &keys).await;
+            // Both phases replay one arrival stream: with their own, one queue burst decided the p99 comparison.
+            let gaps = arrivals(READS, ARRIVAL);
+            let before = phase(&directory, &served, Route::Preferred, &keys, &gaps).await;
             // Wait out the cache window, so the second phase starts as warm as the first.
             sleep((warmed + Duration::from_secs(61)).saturating_duration_since(bedrock_lib::monotonic_now())).await;
             warm(&directory.client).await;
-            let after = phase(&directory, &served, Route::Spread, ARRIVAL, &keys).await;
+            let after = phase(&directory, &served, Route::Spread, &keys, &gaps).await;
             // 125 reads per second of one key, then of one missing key: hot enough for three caches, but no cache can
             // hold an absence.
             let hot = vec!["key-0".to_owned(); 500];
-            let hottest = phase(&directory, &served, Route::Binding, 2 * ARRIVAL, &hot).await;
+            let hottest = phase(&directory, &served, Route::Binding, &hot, &arrivals(hot.len(), 2 * ARRIVAL)).await;
             let absent = vec!["missing".to_owned(); 500];
-            let missing = phase(&directory, &served, Route::Binding, 2 * ARRIVAL, &absent).await;
+            let missing = phase(&directory, &served, Route::Binding, &absent, &arrivals(absent.len(), 2 * ARRIVAL)).await;
             // Every copy has expired: 250 reads per second of one key heat it while no cache holds it. Overlapping misses
             // share one fetch at each cache, so the actor still sees at most one per cache.
             sleep(Duration::from_secs(61)).await;
             const COALESCED: &str = "bedrock_read_coalesced_total{source=\"kv_holder\"}";
             const EXTRA: &str = "bedrock_kv_value_cache_extra_fills_total";
             let (coalesced, extra) = (total(COALESCED).await, total(EXTRA).await);
-            let cold = phase(&directory, &served, Route::Spread, ARRIVAL, &hot).await;
+            let cold = phase(&directory, &served, Route::Spread, &hot, &arrivals(hot.len(), ARRIVAL)).await;
             let (coalesced, extra) = (total(COALESCED).await - coalesced, total(EXTRA).await - extra);
             let trace = [("preferred only", &before), ("spread", &after), ("one hot key", &hottest), ("one missing key", &missing), ("one hot key, cold caches", &cold)];
             println!("{trace:#?}");

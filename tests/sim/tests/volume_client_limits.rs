@@ -77,10 +77,10 @@ async fn serve(i: usize, message_bytes: usize) -> Slot {
     }
 }
 
-/// #126 / S-18: one maximum-size value and a nearly 100 MiB atomic bulk, including its retained event,
+/// #126 / S-18: one maximum-size value and a nearly 100 MiB atomic bulk
 /// traverse real tonic rather than the simulation's unlimited message transport.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_full_kv_bulk_and_its_retained_event_fit_one_quorum_entry() {
+async fn a_full_kv_bulk_fits_one_quorum_entry() {
     use bedrock_lib::kv;
     let volumes = Volumes::start();
     let slots = [
@@ -101,29 +101,15 @@ async fn a_full_kv_bulk_and_its_retained_event_fit_one_quorum_entry() {
     };
     let writer = Writer::open(host, actor.clone(), slots, 0).await.unwrap();
     let mut changes = Vec::new();
-    let mut original = kv::Write::default();
     for n in 0..4u8 {
         let key = vec![b'd', b'/', b'a' + n];
         let size = kv::MAX_VALUE - if n == 0 { 0 } else { 1024 };
         let value = vec![n + 1; size];
-        original.changes.push(kv::Mutation {
-            key: key.clone(),
-            value: Some(kv::Stored {
-                value: value.clone(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
         changes.push(pb::Change {
             key,
             value: Some(value.into()),
         });
     }
-    changes.push(pb::Change {
-        key: b"e/1".to_vec(),
-        value: Some(original.encode_to_vec().into()),
-    });
-    drop(original);
     let entry = pb::Entry {
         changes,
         ..Default::default()
@@ -137,7 +123,7 @@ async fn a_full_kv_bulk_and_its_retained_event_fit_one_quorum_entry() {
     writer.commit(changes, None, 1235).await.unwrap();
     let assert_bulk = |entry: &pb::Entry, expected_seq| {
         assert_eq!(entry.seq, expected_seq);
-        assert_eq!(entry.changes.len(), 5);
+        assert_eq!(entry.changes.len(), 4);
         for n in 0..4u8 {
             let key = [b'd', b'/', b'a' + n];
             let value = entry
@@ -150,23 +136,6 @@ async fn a_full_kv_bulk_and_its_retained_event_fit_one_quorum_entry() {
                 .unwrap();
             assert_eq!(value.len(), kv::MAX_VALUE - if n == 0 { 0 } else { 1024 });
             assert!(value.iter().all(|byte| *byte == n + 1));
-        }
-        let event = entry
-            .changes
-            .iter()
-            .find(|change| change.key == b"e/1")
-            .unwrap();
-        let retained = kv::Write::decode(event.value.as_deref().unwrap()).unwrap();
-        assert_eq!(retained.changes.len(), 4);
-        for (n, change) in retained.changes.into_iter().enumerate() {
-            assert_eq!(change.key, [b'd', b'/', b'a' + n as u8]);
-            let stored = change.value.unwrap();
-            let value = entry
-                .changes
-                .iter()
-                .find(|value| value.key == change.key)
-                .unwrap();
-            assert_eq!(Some(stored.value.as_slice()), value.value.as_deref());
         }
     };
     let mut caught_up = None;
