@@ -613,10 +613,12 @@ mod log_store {
     /// Appends one entry to `group`'s log, durable once this returns.
     fn append(engine: &RocksDbAdapter, group: u64, log: &mut Saved<Log>) -> u64 {
         let index = log.entries.last().map_or(1, |entry| entry.index + 1);
-        let mut entry = Entry::default();
-        entry.index = index;
-        entry.term = 1;
-        entry.data = data(group, index).into();
+        let entry = Entry {
+            index,
+            term: 1,
+            data: data(group, index).into(),
+            ..Default::default()
+        };
         log.hard.term = 1;
         log.entries.push(entry);
         log.persist(engine).unwrap();
