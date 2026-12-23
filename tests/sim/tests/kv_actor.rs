@@ -679,7 +679,7 @@ async fn limits_hold(client: &kv::DirectoryView, root: &str) {
         }
         let other = bindings::kv(client, "tenant", OTHER, bound_list(None), b"").await;
         other.unwrap();
-        // Another tenant is refused before the limit, so it learns nothing about the flood.
+        // The binding refuses another tenant before it calls the holder, so it learns nothing about the flood.
         for op in [bound_list(None), bound_put("k", None, None)] {
             let error = bindings::kv(client, "stranger", REST_NS, op, b"").await;
             assert_eq!(error.unwrap_err().message(), "namespace not found");
