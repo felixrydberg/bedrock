@@ -413,6 +413,7 @@ dependencies = [
  "figment",
  "futures-util",
  "hkdf",
+ "hmac",
  "http-body-util",
  "hyper",
  "hyper-util",

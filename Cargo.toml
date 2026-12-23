@@ -21,7 +21,9 @@ tokio = { package = "madsim-tokio", version = "0.2.30", features = ["macros", "n
 tonic = { package = "madsim-tonic", version = "0.6" }
 tonic-prost = "0.14"
 prost = "0.14"
-# B-07 object checksums.
+# B-07 object checksums and SigV4 signing (#231 / E-03).
+base64 = "0.22"
+hmac = "0.12"
 sha2 = "0.10"
 # Per-tenant envelope encryption (#231 / E-01).
 chacha20poly1305 = "0.10"
