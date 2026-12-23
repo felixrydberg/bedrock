@@ -106,6 +106,9 @@ Reuse KV's replication and sequencing system (§8).
   a day. Every publish writes a new version of every file, so without the rule a file that many deployments share keeps
   one copy per publish while it is retained, and after its release goes one version per grace. Bedrock checks neither.
   While versioning is suspended S3 gives uploads no version of their own, and the collector leaves those alone.
+- The bucket also needs a lifecycle rule that aborts incomplete multipart uploads, for example after a day. A publish
+  aborts its own upload when it fails or is cancelled; the parts a crashed publisher leaves are invisible but stored
+  until the rule removes them. Bedrock does not check it.
 - Enable `[gc]` only once every publisher runs a version that writes a new version of every file and uploads late ones
   again (#92 / B-44), and publishes started by older ones have ended. An older publisher reuses the version already
   stored, which the collector may have recorded as released and then deletes under the new deployment.
@@ -175,8 +178,17 @@ then reads the path row and the artifact from the CDN.
   ranges without S3. When S3 cannot be read, a node asks the artifact's holders for the manifest (`Manifest` RPC), so
   ranges and repairs go on without S3. A fill still checks the whole SHA-256; a range is then checked only against that
   holder's manifest, which is never remembered. Artifacts stored before manifests are read whole, so over the budget
-  they cannot be read. Streaming uploads are
-  #200 / B-49b.
+  they cannot be read.
+- Streaming uploads (#200 / B-49b). The caller gives each file's SHA-256, size and a source that can be opened again.
+  `Publisher` checks the bytes as they pass and stores nothing that differs. An artifact over the budget is uploaded to
+  S3 in 8 MiB parts, one at a time, its manifest built from the same pass and stored before the upload completes. An
+  artifact over 5 GiB (`LARGEST`, which also sizes the repair timeout) is refused before any upload.
+- A deploy given a wrong hash or size fails at its first upload, and no path row or ref key is written. Its deployment
+  ID stays taken by the pending record, which names the hashes claimed: a deploy with corrected hashes needs a new ID,
+  and the pending record stays until its deployment is deleted.
+- A source must yield the same bytes each time it is opened. When ref keys commit late, the publish uploads again, and a
+  source that changed since then fails it after the ref keys were written. They retain the artifacts until the deploy
+  is rerun with the original bytes, or deleted with the original paths and hashes.
 - Additional storage adapters.
 
 ---
