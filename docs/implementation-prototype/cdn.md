@@ -183,9 +183,12 @@ then reads the path row and the artifact from the CDN.
   `Publisher` checks the bytes as they pass and stores nothing that differs. An artifact over the budget is uploaded to
   S3 in 8 MiB parts, one at a time, its manifest built from the same pass and stored before the upload completes. An
   artifact over 5 GiB (`LARGEST`, which also sizes the repair timeout) is refused before any upload.
-- A deploy given a wrong hash or size fails at upload, and no path row or ref key is written. Its deployment ID stays
-  taken by the pending record, which names the hashes claimed: a deploy with corrected hashes needs a new ID, and the
-  pending record stays until its deployment is deleted.
+- A deploy given a wrong hash or size fails at its first upload, and no path row or ref key is written. Its deployment
+  ID stays taken by the pending record, which names the hashes claimed: a deploy with corrected hashes needs a new ID,
+  and the pending record stays until its deployment is deleted.
+- A source must yield the same bytes each time it is opened. When ref keys commit late, the publish uploads again, and a
+  source that changed since then fails it after the ref keys were written. They retain the artifacts until the deploy
+  is rerun with the original bytes, or deleted with the original paths and hashes.
 - Additional storage adapters.
 
 ---

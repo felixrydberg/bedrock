@@ -551,6 +551,11 @@ mod multipart {
     #[async_trait]
     impl MultipartUpload for Upload {
         fn put_part(&mut self, data: PutPayload) -> UploadPart {
+            assert_eq!(
+                data.iter().count(),
+                1,
+                "a part is one buffer, however small its pieces"
+            );
             let size = data.content_length() as u64;
             let seen = self.1.clone();
             let put = self.0.put_part(data);

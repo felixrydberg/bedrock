@@ -519,27 +519,25 @@ mod s3 {
                 .map_err(|_| failed())?;
             let mut upload = Unfinished(Some(upload));
             let mut chunker = Chunker::default();
-            let mut part: Vec<Bytes> = Vec::new();
-            let mut held = 0;
+            // Copied into one buffer, so a source of tiny pieces costs no more than its bytes.
+            let mut part = Vec::with_capacity(BUDGET as usize);
             loop {
                 let next = body.next().await.transpose()?;
                 let last = next.is_none();
                 let mut piece = next.unwrap_or_default();
                 chunker.update(&piece);
-                while held + piece.len() >= BUDGET as usize || (last && held > 0) {
-                    part.push(piece.split_to(piece.len().min(BUDGET as usize - held)));
-                    let payload = PutPayload::from_iter(std::mem::take(&mut part));
+                while part.len() + piece.len() >= BUDGET as usize || (last && !part.is_empty()) {
+                    let room = BUDGET as usize - part.len();
+                    part.extend_from_slice(&piece.split_to(piece.len().min(room)));
+                    let payload = PutPayload::from(std::mem::take(&mut part));
                     let upload = upload.0.as_mut().expect("unfinished");
                     upload.put_part(payload).await.map_err(|_| failed())?;
-                    held = 0;
+                    part.reserve_exact(BUDGET as usize);
                 }
                 if last {
                     break;
                 }
-                if !piece.is_empty() {
-                    held += piece.len();
-                    part.push(piece);
-                }
+                part.extend_from_slice(&piece);
             }
             // The manifest before the artifact appears, so every artifact stored has one.
             let manifest = chunker.finish().encode();
@@ -919,7 +917,8 @@ pub struct File {
     pub source: Source,
 }
 
-/// Opens an artifact's bytes from the start; a publish opens it again to retry or repeat an upload.
+/// Opens an artifact's bytes from the start; a publish opens it again to retry or repeat an upload. It must yield the same
+/// bytes each time: a repeat runs after the ref keys are written, which stay when it fails.
 pub type Source = Arc<dyn Fn() -> Body + Send + Sync>;
 
 impl File {
