@@ -16,12 +16,10 @@
 //!   is the key's tenant.
 //! - **Management** writes the `d1/{id}` records through the write API, so it needs `write_token`; without one only
 //!   queries are served. That token grants every write `bedrock-api` takes, to a process that faces the public.
-//! - **Delete** answers success only once the actor is deleted and the record removed ([`bedrock_lib::d1`]). There is no
-//!   grace period and no undelete. After a failure, the same request finishes it.
-//! - **Abandoned deletes** (#218). A Gateway with management on looks about once a minute for deletes that began over
-//!   five minutes ago and takes their remaining steps, whoever started them. Several doing so at once only repeat work.
-//!   `gateway_d1_unfinished_deletes` and `gateway_d1_oldest_unfinished_delete_seconds` count every delete still marked,
-//!   on each such Gateway alike.
+//! - **Delete** deletes the actor, then removes the record ([`bedrock_lib::d1`]), and answers success once both are done.
+//!   There is no grace period and no undelete. After a failure, the same request finishes it. Until then the record stays,
+//!   so the database is still listed and its name still taken. A query that finds the actor deleted answers 404 and, with
+//!   management on, finishes the delete.
 //!
 //! Errors use Cloudflare's v4 envelope; only the per-source limit in front of every public route answers plain text.
 
@@ -34,7 +32,6 @@ use axum::extract::{Extension, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use bedrock_lib::admin::Admin;
 use bedrock_lib::cdn::{self, WriteApi};
 use bedrock_lib::d1::{self, Database};
 use bedrock_lib::datasets::capabilities::COMPUTE;
@@ -42,7 +39,6 @@ use bedrock_lib::deploy::decode_path;
 use bedrock_lib::http::{Peer, bearer_token};
 use bedrock_lib::ratelimit::RETRY_AFTER_MS;
 use bedrock_lib::volume as pb;
-use prometheus_client::metrics::gauge::Gauge;
 use prost::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -60,12 +56,6 @@ pub const BODY_LIMIT: usize = 10 << 20;
 /// Cloudflare's default and largest page of databases.
 const PER_PAGE: usize = 1000;
 const MAX_PER_PAGE: usize = 10_000;
-/// The mean wait between looks for abandoned deletes.
-const SWEEP: Duration = Duration::from_secs(60);
-/// A delete that began this long ago is no longer one a request is still working on.
-const ABANDONED: Duration = Duration::from_secs(300);
-/// The most abandoned deletes one look finishes.
-const PER_SWEEP: usize = 16;
 
 /// The D1 API of a cell Gateway.
 pub struct Api {
@@ -111,68 +101,8 @@ impl Api {
     }
 
     /// `app`, with every request for this API's Host answered here.
-    /// With management on, this also starts the task that finishes abandoned deletes.
-    pub fn over(self, admin: &Admin, app: axum::Router) -> axum::Router {
-        let api = Arc::new(self);
-        if api.writes.is_some() {
-            let unfinished = Gauge::<i64>::default();
-            admin.register(
-                "gateway_d1_unfinished_deletes",
-                "D1 databases marked deleting",
-                unfinished.clone(),
-            );
-            let oldest = Gauge::<i64>::default();
-            admin.register(
-                "gateway_d1_oldest_unfinished_delete_seconds",
-                "Age of the oldest delete of a D1 database still marked",
-                oldest.clone(),
-            );
-            tokio::spawn(api.clone().sweep(unfinished, oldest));
-        }
-        app.layer(axum::middleware::from_fn_with_state(api, serve))
-    }
-
-    /// Finishes the deletes nobody did, one at a time, so they take one of the Gateway's internal requests at most.
-    async fn sweep(self: Arc<Self>, unfinished: Gauge, oldest: Gauge) {
-        let Some(writes) = &self.writes else { return };
-        let mut after = String::new();
-        loop {
-            // Jittered, so Gateways started together drift apart.
-            let jitter = u64::from_str_radix(&bedrock_lib::uuid()[..8], 16).unwrap_or(0);
-            let wait = SWEEP / 2 + Duration::from_millis(jitter % SWEEP.as_millis() as u64);
-            tokio::time::sleep(wait).await;
-            let (mut pending, revision) = match d1::deleting(&self.gateway.client, 0).await {
-                Ok(found) => found,
-                Err(status) => {
-                    tracing::warn!(%status, "D1 deletes in progress unreadable");
-                    continue;
-                }
-            };
-            let now = bedrock_lib::wall_ms();
-            // How far away, not how long ago: a mark from a clock far ahead would otherwise wait until it is reached.
-            // Neither clock matters for safety, as a purge is admitted by the record alone.
-            let age = |began: u64| Duration::from_millis(now.abs_diff(began));
-            // By ID, for the rotation below.
-            pending.sort_by(|a, b| a.id.cmp(&b.id));
-            unfinished.set(pending.len() as i64);
-            oldest.set(
-                pending
-                    .iter()
-                    .map(|entry| age(entry.began_ms).as_secs() as i64)
-                    .max()
-                    .unwrap_or(0),
-            );
-            pending.retain(|entry| age(entry.began_ms) >= ABANDONED);
-            // From the one after the last tried, so deletes that keep failing do not starve the rest.
-            let next = pending.partition_point(|entry| entry.id <= after);
-            pending.rotate_left(next);
-            for d1::Delete { id, .. } in pending.into_iter().take(PER_SWEEP) {
-                if let Err(status) = self.finish(writes, &id, revision).await {
-                    tracing::warn!(%status, database = %id, "abandoned D1 delete not finished");
-                }
-                after = id;
-            }
-        }
+    pub fn over(self, app: axum::Router) -> axum::Router {
+        app.layer(axum::middleware::from_fn_with_state(Arc::new(self), serve))
     }
 
     async fn answer(&self, peer: IpAddr, request: Request) -> Result<Response, Status> {
@@ -230,7 +160,7 @@ impl Api {
             }
             ("GET", [id], Some(_)) => {
                 let owner = admit(account, READ)?;
-                let record = self.owned(&owner, id).await?;
+                let (record, _) = self.owned(&owner, id).await?;
                 Ok(success(database(id, &record), None))
             }
             ("DELETE", [id], Some(writes)) => {
@@ -241,14 +171,15 @@ impl Api {
         }
     }
 
-    /// `owner`'s active database `id`.
-    async fn owned(&self, owner: &str, id: &str) -> Result<Database, Status> {
+    /// `owner`'s active database `id` and the revision its record was read at.
+    async fn owned(&self, owner: &str, id: &str) -> Result<(Database, u64), Status> {
         if d1::key(id).is_err() {
             return Err(no_database());
         }
-        let (record, _) = d1::read(&self.gateway.client, id, 0).await?;
+        let (record, revision) = d1::read(&self.gateway.client, id, 0).await?;
         record
             .filter(|record| record.active() && record.owner == owner)
+            .map(|record| (record, revision))
             .ok_or_else(no_database)
     }
 
@@ -263,7 +194,7 @@ impl Api {
             return Ok(too_large());
         };
         // Before the actor is asked, so an ID that names no database wakes none.
-        self.owned(&owner, id).await?;
+        let (_, revision) = self.owned(&owner, id).await?;
         let header = |name: &str, value: String| pb::Header {
             name: name.into(),
             value,
@@ -273,13 +204,21 @@ impl Api {
             url: format!("/{action}"),
             headers: vec![
                 header("content-type", "application/json".into()),
-                header(d1::OWNER, owner),
+                header(d1::OWNER, owner.clone()),
             ],
             body: body.into(),
         };
-        Ok(http_response(
-            self.route(id, request.encode_to_vec()).await?,
-        ))
+        let mut answer = self.route(id, request.encode_to_vec()).await?;
+        if answer.headers.iter().any(|h| h.name == d1::DELETED) {
+            answer.headers.retain(|h| h.name != d1::DELETED);
+            // A delete that stopped before it removed the record.
+            if let Some(writes) = &self.writes
+                && let Err(status) = self.finish(writes, &owner, id, revision).await
+            {
+                tracing::warn!(%status, database = %id, "a deleted D1 database keeps its record");
+            }
+        }
+        Ok(http_response(answer))
     }
 
     async fn list(&self, owner: &str, list: List) -> Result<Response, Status> {
@@ -307,17 +246,24 @@ impl Api {
     }
 
     async fn delete(&self, writes: &WriteApi, owner: &str, id: &str) -> Result<Response, Status> {
-        let revision = d1::delete(&self.gateway.client, writes, owner, id)
+        let revision = d1::find(&self.gateway.client, writes, owner, id)
             .await
             .map_err(failed)?
             .ok_or_else(no_database)?;
-        self.finish(writes, id, revision).await?;
+        self.finish(writes, owner, id, revision).await?;
         Ok(success(Value::Null, None))
     }
 
-    /// The steps of a delete after the mark, which is readable from `revision`. Each is safe to repeat.
-    async fn finish(&self, writes: &WriteApi, id: &str, revision: u64) -> Result<(), Status> {
-        let purged = self.route(id, d1::purge_event(revision)).await?;
+    /// Deletes the actor, then removes the record read at `revision`. Both are safe to repeat. The order matters: a record
+    /// removed first would leave an actor nobody can name.
+    async fn finish(
+        &self,
+        writes: &WriteApi,
+        owner: &str,
+        id: &str,
+        revision: u64,
+    ) -> Result<(), Status> {
+        let purged = self.route(id, d1::purge_event(owner, revision)).await?;
         // A host from before purges refuses the event as a query.
         if purged.status != 200 {
             return Err(Status::unavailable(format!(
@@ -325,9 +271,7 @@ impl Api {
                 purged.status
             )));
         }
-        d1::remove(&self.gateway.client, writes, id)
-            .await
-            .map_err(failed)
+        d1::remove(writes, id).await.map_err(failed)
     }
 
     /// Sends `payload` to database `id`'s actor and returns its answer.
@@ -366,8 +310,6 @@ fn no_database() -> Status {
 fn failed(error: cdn::Error) -> Status {
     match error {
         cdn::Error::Invalid(reason) => Status::invalid_argument(reason),
-        // Answered 429 with its reason, unlike an outage.
-        cdn::Error::Unavailable(reason) if reason == d1::FULL => Status::resource_exhausted(reason),
         error => Status::unavailable(error.to_string()),
     }
 }

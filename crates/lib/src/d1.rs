@@ -2,17 +2,16 @@
 //! the actor namespace [`NAMESPACE_ID`], whose ID is the database ID. Its record is `d1/{id}` in Quicksilver's
 //! `infrastructure` namespace and holds the owner and name; read replicas and other settings come later.
 //!
-//! The cell Gateway's management API calls these. [`create`] writes a new record. A delete is four steps, each safe to
+//! The cell Gateway's management API calls these. [`create`] writes a new record. A delete is three steps, each safe to
 //! repeat, so an interrupted one is retried from the start:
-//! 1. [`delete`] marks the record [`State::Deleting`], which is final, and adds it to the [`Deletes`] index at [`INDEX`].
-//! 2. [`purge_event`] goes to the actor like a query, so the router finds a live holder.
-//! 3. The host that takes it checks the record ([`admit_purge`]) and deletes the actor (S-05b). Its tombstone in the
-//!    slots refuses every later claim, also one by a host whose Quicksilver replica still has the record active.
-//! 4. [`remove`] deletes the record and takes it out of the index.
+//! 1. [`find`] checks that the database is the caller's.
+//! 2. [`purge_event`] goes to the actor like a query, so the router finds a live holder. The host that takes it checks
+//!    the owner against the record ([`admit_purge`]) and deletes the actor (S-05b). Once two slots hold its tombstone the
+//!    database is gone: no claim serves it again, also one by a host whose Quicksilver replica still has the record.
+//! 3. [`remove`] deletes the record.
 //!
-//! The index is one record, changed in the same commit as the database's, so a check for unfinished deletes is a single
-//! read. An entry that stays is a delete nobody finished: cell Gateways read [`deleting`] and take the steps again
-//! (#218). Every start and finish rewrites it, so simultaneous deletes retry, and it holds [`MAX_DELETING`] at most.
+//! The volume decides, so a delete that stops partway leaves the record: before a tombstone the database may still answer,
+//! after one only the record is left. Either way the same request, repeated, finishes it (#218).
 
 use std::time::Duration;
 
@@ -27,12 +26,6 @@ use crate::volume as pb;
 /// The actor namespace every D1 database's actor is in.
 pub const NAMESPACE_ID: &str = "d1";
 const PREFIX: &str = "d1/";
-/// The key of the [`Deletes`] index. Outside [`PREFIX`], which lists scan.
-pub const INDEX: &str = "d1-deleting";
-/// The most deletes that may be unfinished at once; a further one is refused as [`FULL`].
-pub const MAX_DELETING: usize = 1000;
-/// Why [`delete`] refused to start one.
-pub const FULL: &str = "too many D1 deletes are unfinished; retry later";
 /// Records this code writes; any other version is refused rather than misread.
 pub const FORMAT_VERSION: u32 = 1;
 /// Cloudflare's SQL query duration limit; it covers the whole batch.
@@ -47,12 +40,17 @@ const MAX_NAME: usize = 512;
 const PLANS: u32 = 16;
 /// The method of a [`purge_event`]. Public and binding requests are always `POST`.
 const PURGE: &str = "DELETE";
+/// The header of a host's answer that the volume holds the database's actor as deleted, which its own 404 for a record
+/// its replica lacks does not carry. A deleting claim that stopped on one slot answers so too, hence a Gateway purges
+/// again before it removes the record.
+pub const DELETED: &str = "bedrock-deleted";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
 pub enum State {
     Active = 0,
-    /// Final: the database refuses every request.
+    /// The database refuses every request but a delete. No longer written: builds before #218 marked a record so
+    /// before they deleted its actor.
     Deleting = 1,
 }
 
@@ -91,25 +89,6 @@ impl Database {
     pub fn active(&self) -> bool {
         self.state == State::Active as i32
     }
-}
-
-/// The value at [`INDEX`].
-#[derive(Clone, PartialEq, Message)]
-pub struct Deletes {
-    #[prost(uint32, tag = "1")]
-    pub version: u32,
-    #[prost(message, repeated, tag = "2")]
-    pub entries: Vec<Delete>,
-}
-
-/// One unfinished delete.
-#[derive(Clone, PartialEq, Message)]
-pub struct Delete {
-    #[prost(string, tag = "1")]
-    pub id: String,
-    /// Wall-clock milliseconds since the Unix epoch.
-    #[prost(uint64, tag = "2")]
-    pub began_ms: u64,
 }
 
 /// `d1/{id}`, for a well-formed actor ID.
@@ -198,33 +177,6 @@ pub async fn list(
     }
 }
 
-/// The unfinished deletes, oldest first, and the revision they were read at, at least `min_revision`.
-pub async fn deleting(client: &Client, min_revision: u64) -> Result<(Vec<Delete>, u64), Status> {
-    let found = client
-        .get(
-            actors::SERVICE,
-            actors::DATASET,
-            actors::NAMESPACE,
-            INDEX.as_bytes(),
-            min_revision,
-        )
-        .await?;
-    let Some(bytes) = found.value else {
-        return Ok((Vec::new(), found.revision));
-    };
-    let index = Deletes::decode(&*bytes).map_err(|e| Status::data_loss(e.to_string()))?;
-    // A newer version is refused rather than rewritten without what it holds.
-    if index.version != FORMAT_VERSION {
-        return Err(Status::data_loss("invalid D1 delete index"));
-    }
-    Ok((index.entries, found.revision))
-}
-
-/// [`deleting`], tried again like [`read_at`].
-async fn deleting_at(client: &Client, min_revision: u64) -> Result<(Vec<Delete>, u64), cdn::Error> {
-    retry(|| async { deleting(client, min_revision).await.map_err(unavailable) }).await
-}
-
 /// Creates a database in `region` for `owner`, whose active databases must have other names, and returns its ID and
 /// record. Once it fails as unavailable, the database may still exist.
 pub async fn create(
@@ -271,7 +223,7 @@ pub async fn create(
             state: State::Active as i32,
             created_at: crate::wall_ms(),
         };
-        match commit(bulks, &id, Some(&record), None, Some(revision)).await {
+        match commit(bulks, &id, Some(&record), Some(revision)).await {
             Err(cdn::Error::Conflict(head)) => (at, tried) = (head, Some(id)),
             Err(error) => return Err(error),
             Ok(_) => return Ok((id, record)),
@@ -280,27 +232,15 @@ pub async fn create(
     Err(contended())
 }
 
-/// Commits database `id`'s record, or its removal, while the namespace's head is `expected`, and in the same revision
-/// the index of `deletes` if they changed.
+/// Commits database `id`'s record, or its removal, while the namespace's head is `expected`.
 async fn commit(
     bulks: &dyn Bulks,
     id: &str,
     record: Option<&Database>,
-    deletes: Option<Vec<Delete>>,
     expected: Option<u64>,
 ) -> Result<u64, cdn::Error> {
     let key = key(id).map_err(|e| cdn::Error::Invalid(e.message().to_owned()))?;
-    let mut change = vec![(key, record.map(Message::encode_to_vec))];
-    if let Some(entries) = deletes {
-        let index = (!entries.is_empty()).then(|| {
-            Deletes {
-                version: FORMAT_VERSION,
-                entries,
-            }
-            .encode_to_vec()
-        });
-        change.push((INDEX.as_bytes().to_vec(), index));
-    }
+    let change = vec![(key, record.map(Message::encode_to_vec))];
     retry(|| bulks.commit(actors::DATASET, actors::NAMESPACE, change.clone(), expected)).await
 }
 
@@ -333,13 +273,10 @@ fn topology_error(error: actors::Error) -> cdn::Error {
     }
 }
 
-/// Marks `owner`'s database `id` deleting and returns the revision from which that is readable; `Ok(None)` when `owner`
-/// has no such database. A replica may be behind the database's creation, so an absent record is committed as absent:
-/// success proves it was so at the writer's head.
-///
-/// The record alone is no fence: until the holder's replica has it, the database still runs SQL. Only a deleted actor
-/// never does again.
-pub async fn delete(
+/// The revision at which database `id`'s record is `owner`'s, in either state; `Ok(None)` when `owner` has no such
+/// database. A replica may be behind the database's creation, so an absent record is committed as absent: success proves
+/// it was so at the writer's head.
+pub async fn find(
     client: &Client,
     bulks: &dyn Bulks,
     owner: &str,
@@ -350,80 +287,69 @@ pub async fn delete(
     }
     let mut at = 0;
     for _ in 0..PLANS {
-        let (mut record, revision) = read_at(client, id, at).await?;
-        match &mut record {
-            Some(record) if record.owner != owner => return Ok(None),
-            Some(record) if !record.active() => return Ok(Some(revision)),
-            Some(record) => record.state = State::Deleting as i32,
-            None => {}
+        let (record, revision) = read_at(client, id, at).await?;
+        if let Some(record) = record {
+            return Ok((record.owner == owner).then_some(revision));
         }
-        let mut deletes = None;
-        if record.is_some() {
-            // Read at the record's revision or later: a later one only conflicts.
-            let (mut entries, _) = deleting_at(client, revision).await?;
-            if entries.iter().all(|entry| entry.id != id) {
-                if entries.len() >= MAX_DELETING {
-                    return Err(cdn::Error::Unavailable(FULL.into()));
-                }
-                entries.push(Delete {
-                    id: id.into(),
-                    began_ms: crate::wall_ms(),
-                });
-            }
-            deletes = Some(entries);
-        }
-        match commit(bulks, id, record.as_ref(), deletes, Some(revision)).await {
+        match commit(bulks, id, None, Some(revision)).await {
             Err(cdn::Error::Conflict(head)) => at = head,
-            Ok(committed) => return Ok(record.map(|_| committed)),
-            Err(error) => return Err(error),
+            done => return done.map(|_| None),
         }
     }
     Err(contended())
 }
 
-/// The event that deletes a database's actor: an HTTP `DELETE` whose body is the `revision` its record is deleting at.
-/// It needs no credential, since it only finishes what the record already says. A host that did it answers status 200.
-pub fn purge_event(revision: u64) -> Vec<u8> {
+/// The event that deletes `owner`'s database: an HTTP `DELETE` with the [`OWNER`] header of a query, whose body is the
+/// `revision` the record was read at. Only platform code builds one: public and binding requests are `POST`, and the host
+/// takes events from its own cell's Gateways. A host that did it answers status 200.
+pub fn purge_event(owner: &str, revision: u64) -> Vec<u8> {
     pb::HttpRequest {
         method: PURGE.into(),
+        headers: vec![pb::Header {
+            name: OWNER.into(),
+            value: owner.into(),
+        }],
         body: revision.to_string().into_bytes(),
         ..Default::default()
     }
     .encode_to_vec()
 }
 
-/// The revision of a [`purge_event`]; `None` for any other payload.
-pub fn purge_revision(payload: &[u8]) -> Option<u64> {
-    let request = pb::HttpRequest::decode(payload).ok()?;
+/// The owner and revision of a [`purge_event`]; `None` for any other payload.
+pub fn purge_of(payload: &[u8]) -> Option<(String, u64)> {
+    let mut request = pb::HttpRequest::decode(payload).ok()?;
     (request.method == PURGE).then_some(())?;
-    std::str::from_utf8(&request.body).ok()?.parse().ok()
+    let revision = std::str::from_utf8(&request.body).ok()?.parse().ok()?;
+    let owner = request.headers.pop().filter(|h| h.name == OWNER)?;
+    request
+        .headers
+        .is_empty()
+        .then_some((owner.value, revision))
 }
 
-/// Whether the host may delete database `id`'s actor: only while its record at `revision` or later is deleting.
-pub async fn admit_purge(client: &Client, id: &str, revision: u64) -> Result<(), Status> {
+/// Whether the host may delete database `id`'s actor: only while its record at `revision` or later is `owner`'s.
+pub async fn admit_purge(
+    client: &Client,
+    id: &str,
+    owner: &str,
+    revision: u64,
+) -> Result<(), Status> {
     let (record, _) = read_at(client, id, revision)
         .await
         .map_err(|e| Status::unavailable(e.to_string()))?;
-    if record.is_none_or(|record| record.active()) {
-        return Err(Status::failed_precondition(
-            "only a deleting D1 database can be purged",
-        ));
+    match record {
+        Some(record) if record.owner == owner => Ok(()),
+        Some(_) => Err(Status::permission_denied(
+            "the D1 database belongs to another owner",
+        )),
+        None => Err(Status::failed_precondition("no such D1 database")),
     }
-    Ok(())
 }
 
-/// Removes database `id`'s record and index entry, once its actor is deleted. Removing them again does no harm.
-pub async fn remove(client: &Client, bulks: &dyn Bulks, id: &str) -> Result<(), cdn::Error> {
-    let mut at = 0;
-    for _ in 0..PLANS {
-        let (mut entries, revision) = deleting_at(client, at).await?;
-        entries.retain(|entry| entry.id != id);
-        match commit(bulks, id, None, Some(entries), Some(revision)).await {
-            Err(cdn::Error::Conflict(head)) => at = head,
-            done => return done.map(|_| ()),
-        }
-    }
-    Err(contended())
+/// Removes database `id`'s record, once its actor is deleted. Removing it again does no harm and no ID is used twice,
+/// so this expects no revision.
+pub async fn remove(bulks: &dyn Bulks, id: &str) -> Result<(), cdn::Error> {
+    commit(bulks, id, None, None).await.map(|_| ())
 }
 
 #[cfg(test)]

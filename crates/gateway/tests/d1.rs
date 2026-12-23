@@ -46,6 +46,8 @@ struct Cluster {
     lost: usize,
     /// How the next purges end instead of deleting the actor: a gRPC code, or an HTTP status from an older host.
     purges: Vec<Result<u32, tonic::Code>>,
+    /// Whether the volume holds every actor as deleted, which a query's answer then says.
+    deleted: bool,
     /// Every event the compute host took.
     events: Vec<(vpb::Actor, vpb::HttpRequest)>,
 }
@@ -191,7 +193,8 @@ impl vpb::actors_server::Actors for Fake {
             ..Default::default()
         };
         let mut status = 200;
-        if d1::purge_revision(&request.payload).is_some() {
+        let mut headers = Vec::new();
+        if d1::purge_of(&request.payload).is_some() {
             match cluster.purges.pop() {
                 Some(Err(code)) => {
                     reply.code = code as i32;
@@ -200,10 +203,16 @@ impl vpb::actors_server::Actors for Fake {
                 Some(Ok(older)) => status = older,
                 None => {}
             }
+        } else if cluster.deleted {
+            status = 404;
+            headers.push(vpb::Header {
+                name: d1::DELETED.into(),
+                value: "true".into(),
+            });
         }
         reply.payload = vpb::HttpResponse {
             status,
-            headers: Vec::new(),
+            headers,
             body: br#"{"success":true}"#.to_vec(),
         }
         .encode_to_vec();
@@ -318,7 +327,7 @@ async fn harness(manages: bool) -> Harness {
     let (listener, address) = listen().await;
     tokio::spawn(bedrock_lib::http::serve(
         listener,
-        api.over(&admin, site),
+        api.over(site),
         None,
         None,
     ));
@@ -623,7 +632,7 @@ async fn an_unreadable_record_fails_only_its_own_tenant() {
 }
 
 #[tokio::test]
-async fn an_interrupted_delete_hides_the_database_and_its_retry_finishes() {
+async fn an_interrupted_delete_keeps_the_record_and_its_retry_finishes() {
     let h = harness(true).await;
     let owner = h.owner("t1");
     let id = h.created(&owner, "orders").await;
@@ -633,16 +642,52 @@ async fn an_interrupted_delete_hides_the_database_and_its_retry_finishes() {
     for _ in 0..2 {
         let (status, body) = h.call("DELETE", &one, &owner, json!({})).await;
         assert_eq!((status, &body["success"]), (503, &json!(false)));
-        let record = h.fake.record(&id).expect("kept until the actor is deleted");
-        assert_eq!(record.state, DatabaseState::Deleting as i32);
-        assert_eq!(h.call("GET", &one, &owner, json!({})).await.0, 404);
-        let (_, listed) = h.call("GET", ROOT, &owner, json!({})).await;
-        assert_eq!(listed["result"], json!([]));
-        h.fake.events();
-        let query = format!("{one}/query");
-        assert_eq!(h.call("POST", &query, &owner, json!({})).await.0, 404);
-        assert_eq!(h.fake.events(), []);
+        // The record stays until the actor is deleted, and with it the name.
+        assert!(h.fake.record(&id).unwrap().active());
+        assert_eq!(h.call("GET", &one, &owner, json!({})).await.0, 200);
+        assert_eq!(h.create("t1", &owner, "orders").await.0, 400);
     }
+    assert_eq!(h.call("DELETE", &one, &owner, json!({})).await.0, 200);
+    assert_eq!(h.fake.record(&id), None);
+}
+
+#[tokio::test]
+async fn a_query_that_finds_the_actor_deleted_finishes_the_delete() {
+    let h = harness(true).await;
+    let owner = h.owner("t1");
+    let id = h.created(&owner, "orders").await;
+    let query = format!("{ROOT}/{id}/query");
+    h.fake.lock().deleted = true;
+    // The record is removed only once a purge succeeded: the volume's answer may rest on one slot.
+    h.fake.lock().purges = vec![Err(tonic::Code::Unavailable)];
+    assert_eq!(h.call("POST", &query, &owner, json!({})).await.0, 404);
+    assert!(h.fake.record(&id).is_some());
+    h.fake.events();
+    let headers = format!("Host: {HOST}\r\nAuthorization: Bearer {owner}\r\n");
+    let (status, answer) = h.raw("POST", &query, &headers, "{}").await;
+    assert!(status == 404 && !answer.contains(d1::DELETED), "{answer}");
+    let methods: Vec<_> = h.fake.events().into_iter().map(|e| e.1.method).collect();
+    assert_eq!(methods, ["POST", "DELETE"]);
+    assert_eq!(h.fake.record(&id), None);
+}
+
+/// Builds before #218 marked a record deleting before they deleted its actor.
+#[tokio::test]
+async fn a_record_left_deleting_can_still_be_deleted() {
+    let h = harness(true).await;
+    let owner = h.owner("t1");
+    let id = format!("eu_{}", "a".repeat(26));
+    let record = Database {
+        version: d1::FORMAT_VERSION,
+        owner: "t1".into(),
+        name: "orders".into(),
+        state: DatabaseState::Deleting as i32,
+        ..Default::default()
+    };
+    let entry = (d1::key(&id).unwrap(), record.encode_to_vec());
+    h.fake.lock().versions[1].extend([entry]);
+    let one = format!("{ROOT}/{id}");
+    assert_eq!(h.call("GET", &one, &owner, json!({})).await.0, 404);
     assert_eq!(h.call("DELETE", &one, &owner, json!({})).await.0, 200);
     assert_eq!(h.fake.record(&id), None);
 }
@@ -660,7 +705,7 @@ async fn lagging_replicas_and_lost_acknowledgments_change_no_answer() {
     assert_eq!(h.call("GET", &one, &owner, json!({})).await.0, 404);
     assert_eq!(h.call("DELETE", &one, &owner, json!({})).await.0, 200);
     assert_eq!(h.fake.record(&id), None);
-    // The replica still shows the deletion under way, so a repeat finishes it once more.
+    // The replica still shows the record, so a repeat finishes it once more.
     assert_eq!(h.call("DELETE", &one, &owner, json!({})).await.0, 200);
     assert_eq!(h.fake.record(&id), None);
 
@@ -671,7 +716,7 @@ async fn lagging_replicas_and_lost_acknowledgments_change_no_answer() {
     let (_, listed) = h.call("GET", ROOT, &owner, json!({})).await;
     assert_eq!(names(&listed), ["users"]);
     assert_eq!(listed["result"][0]["uuid"], json!(id));
-    // So is a deletion's mark.
+    // A removal that commits without an acknowledgment is found done.
     h.fake.lock().lost = 1;
     let one = format!("{ROOT}/{id}");
     assert_eq!(h.call("DELETE", &one, &owner, json!({})).await.0, 200);

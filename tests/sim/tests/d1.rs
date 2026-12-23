@@ -20,19 +20,12 @@
 //! - Another's holder is killed once a seeded number of slots hold its `DELETE`. That request does not answer success, a
 //!   retry does, and nothing runs on the database afterwards, also once the killed host is back.
 //!
-//! #218 acceptance: deletes stopped partway, which no client asks for again.
-//!
-//! - One stopped after the mark, and one stopped after its actor was destroyed, are finished: record and index entry gone,
-//!   two slots holding the tombstone. A new database under a reused name, and another one, are untouched.
-//! - The Gateway finishing a delete is killed while its `DELETE` is on the slots. A second Gateway finishes it.
-//! - Two Gateways finish deletes while a client retries one of them, the other marked by a clock far ahead.
-//! - An index entry for a database that is not deleting leaves it untouched.
-//! - Deletes started and finished at once lose no entry. A full index refuses a new delete, not one already in it.
+//! #218 acceptance: a delete stopped between its steps, by a Gateway cut off from the hosts or the write API or killed,
+//! never leaves a database without its record that the volume does not hold as deleted, and repeating it or querying the
+//! database finishes it.
 //!
 //! Replay one seed with `BEDROCK_D1_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
-// The nested scenario futures need more than the default 128 to be proven `Send`.
-#![recursion_limit = "256"]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -45,7 +38,6 @@ use bedrock_gateway::d1::{READ, WRITE};
 use bedrock_lib::actors::{self, ActorId, Dc, Regions, Topology, topology_key};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::auth;
-use bedrock_lib::cdn::WriteApi;
 use bedrock_lib::client::Client;
 use bedrock_lib::d1;
 use bedrock_lib::datasets::capabilities::VOLUME;
@@ -75,7 +67,6 @@ const RELAYS: [&str; 3] = ["10.0.9.11", "10.0.9.12", "10.0.9.13"];
 const QUICKSILVERS: [&str; 2] = ["10.0.9.21", "10.0.9.22"];
 const VOLUMES: [&str; 3] = ["10.0.9.31", "10.0.9.32", "10.0.9.33"];
 const GATEWAY: &str = "10.0.9.41";
-const SECOND_GATEWAY: &str = "10.0.9.42";
 const COMPUTES: [&str; 2] = ["10.0.9.51", "10.0.9.52"];
 const OWNER: &str = "tenant";
 const OTHER: &str = "intruder";
@@ -129,27 +120,6 @@ fn compute(ip: &'static str) -> NodeHandle {
             },
             Arc::new(RustExecutor::new([])),
         )
-    })
-}
-
-/// A cell Gateway with the D1 API on.
-fn gateway(name: &'static str, ip: &'static str) -> NodeHandle {
-    spawn(name, ip, move || {
-        bedrock_gateway::run(GatewayConfig {
-            node: node(name, ip),
-            relays: addresses(&RELAYS),
-            internal_limit: bedrock_gateway::INTERNAL_LIMIT,
-            rate_limits: Vec::new(),
-            public_listen: format!("{ip}:7080").parse().unwrap(),
-            public_limit: bedrock_gateway::PUBLIC_LIMIT,
-            actor_cache: bedrock_gateway::actors::CACHE,
-            deployments_domain: None,
-            asset_cache_mb: bedrock_gateway::deployments::ASSET_CACHE_MB,
-            api_host: Some(API_HOST.into()),
-            api: vec![format!("{API}:7002")],
-            write_token: Some(TOKEN.into()),
-            sockets: Default::default(),
-        })
     })
 }
 
@@ -324,6 +294,7 @@ fn end(claim: &pb::ClaimRecord) -> u64 {
 struct Cluster {
     disks: Arc<Disks>,
     volumes: Vec<NodeId>,
+    api: NodeId,
     gateway: NodeId,
     hosts: BTreeMap<String, NodeHandle>,
 }
@@ -342,7 +313,7 @@ fn cluster() -> Cluster {
         namespaces: Box::new(move || databases.clone() as Arc<dyn NamespaceFactory>),
         rpc: Box::new(|_| Box::pin(async { Ok(None) })),
     });
-    spawn("api", API, || bedrock_api::run(api()));
+    let write_api = spawn("api", API, || bedrock_api::run(api())).id();
     for ip in RELAYS {
         spawn(&format!("relay-{ip}"), ip, move || {
             let mut config = relay(ip);
@@ -376,7 +347,24 @@ fn cluster() -> Cluster {
         });
         volumes.push(volume.id());
     }
-    let gateway = gateway("gw", GATEWAY).id();
+    let gateway = spawn("gw", GATEWAY, || {
+        bedrock_gateway::run(GatewayConfig {
+            node: node("gw", GATEWAY),
+            relays: addresses(&RELAYS),
+            internal_limit: bedrock_gateway::INTERNAL_LIMIT,
+            rate_limits: Vec::new(),
+            public_listen: format!("{GATEWAY}:7080").parse().unwrap(),
+            public_limit: bedrock_gateway::PUBLIC_LIMIT,
+            actor_cache: bedrock_gateway::actors::CACHE,
+            deployments_domain: None,
+            asset_cache_mb: bedrock_gateway::deployments::ASSET_CACHE_MB,
+            api_host: Some(API_HOST.into()),
+            api: vec![format!("{API}:7002")],
+            write_token: Some(TOKEN.into()),
+            sockets: Default::default(),
+        })
+    })
+    .id();
     let hosts = COMPUTES
         .into_iter()
         .map(|ip| (compute_name(ip), compute(ip)))
@@ -384,6 +372,7 @@ fn cluster() -> Cluster {
     Cluster {
         disks: disk_view,
         volumes,
+        api: write_api,
         gateway,
         hosts,
     }
@@ -611,21 +600,7 @@ async fn delete_databases(
 
     let mut databases = Vec::new();
     for name in ["users", "orders"] {
-        // Every key is refused until the Gateway has proven its copy current.
-        let id = until("create", Duration::from_secs(240), || async {
-            let created = call("POST", &root, &owner, json!({ "name": name })).await?;
-            (created.0 == 200).then(|| created.1["result"]["uuid"].as_str().unwrap().to_owned())
-        })
-        .await;
-        let schema = json!({"sql": "CREATE TABLE IF NOT EXISTS t (x); INSERT INTO t VALUES (1)"});
-        let path = format!("{root}/{id}/query");
-        // 404 until the replicas have the record.
-        until("schema", Duration::from_secs(120), || async {
-            let ran = call("POST", &path, &owner, schema.clone()).await?;
-            (ran.0 == 200).then_some(())
-        })
-        .await;
-        databases.push(id);
+        databases.push(create(&owner, name).await);
     }
     let [users, orders] = &databases[..] else {
         unreachable!()
@@ -659,11 +634,12 @@ async fn delete_databases(
     assert_eq!(listed(theirs.clone(), other.clone()).await, 0);
     trace.push("created, queried and listed".to_owned());
 
-    // An active database's actor is not deleted, whoever asks.
-    let refused = bedrock_compute::bindings::call(&client, d1::actor(users), d1::purge_event(0))
+    // A purge in another owner's name deletes nothing.
+    let purge = d1::purge_event(OTHER, 0);
+    let refused = bedrock_compute::bindings::call(&client, d1::actor(users), purge)
         .await
         .unwrap_err();
-    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied);
 
     // Deleted while warm: its holder is alive and just answered from it.
     for (status, _) in [
@@ -691,20 +667,29 @@ async fn delete_databases(
         ..Default::default()
     };
     let users_at = d1::key(users).unwrap();
-    until("the stale record", minute, || {
-        put(&users_at, record.encode_to_vec(), "stale")
-    })
-    .await;
-    until("the stale record read", minute, || async {
-        let (status, _) = call("GET", &delete_users, &owner, Json::Null).await?;
-        (status == 200).then_some(())
-    })
-    .await;
-    assert_gone(&client, users, &owner).await;
+    let stale = |attempt: &'static str| {
+        let (key, record, path, owner) = (&users_at, &record, &delete_users, &owner);
+        async move {
+            until("the stale record", minute, || {
+                put(key, record.encode_to_vec(), attempt)
+            })
+            .await;
+            until("the stale record read", minute, || async {
+                let (status, _) = call("GET", path, owner, Json::Null).await?;
+                (status == 200).then_some(())
+            })
+            .await;
+        }
+    };
+    stale("stale").await;
     let (status, _) = call("DELETE", &delete_users, &owner, Json::Null)
         .await
         .unwrap();
     assert_eq!(status, 200, "deleting a deleted actor again");
+    stale("stale again").await;
+    assert_gone(&client, users, &owner).await;
+    // The public query removed what was left.
+    removed(&delete_users, &owner).await;
     trace.push("a warm database is gone".to_owned());
 
     // The holder dies with its DELETE on some slots and no answer sent.
@@ -762,102 +747,66 @@ async fn delete_databases(
     trace
 }
 
-async fn abandoned() -> Vec<String> {
-    let Cluster { disks, gateway, .. } = cluster();
+/// Creates `owner`'s database `name` through the public API, with one table and one row.
+async fn create(owner: &str, name: &str) -> String {
+    let root = format!("{OWNER}/d1/database");
+    // Every key is refused until the Gateway has proven its copy current.
+    let id = until("create", Duration::from_secs(240), || async {
+        let created = call("POST", &root, owner, json!({ "name": name })).await?;
+        (created.0 == 200).then(|| created.1["result"]["uuid"].as_str().unwrap().to_owned())
+    })
+    .await;
+    let schema = json!({"sql": "CREATE TABLE IF NOT EXISTS t (x); INSERT INTO t VALUES (1)"});
+    let path = format!("{root}/{id}/query");
+    // 404 until the replicas have the record.
+    until("schema", Duration::from_secs(120), || async {
+        let ran = call("POST", &path, owner, schema.clone()).await?;
+        (ran.0 == 200).then_some(())
+    })
+    .await;
+    id
+}
+
+/// Waits until `path`'s database has no record left.
+async fn removed(path: &str, key: &str) {
+    until("the record removed", Duration::from_secs(120), || async {
+        let (status, _) = call("GET", path, key, Json::Null).await?;
+        (status == 404).then_some(())
+    })
+    .await;
+}
+
+fn cut(a: NodeId, b: NodeId) {
+    NetSim::current().clog_link(a, b);
+    NetSim::current().clog_link(b, a);
+}
+
+fn mend(a: NodeId, b: NodeId) {
+    NetSim::current().unclog_link(a, b);
+    NetSim::current().unclog_link(b, a);
+}
+
+async fn partway() -> Vec<String> {
+    let cluster = cluster();
     Handle::current()
         .create_node()
         .name("worker")
         .ip("10.0.9.90".parse().unwrap())
         .build()
-        .spawn(Box::pin(abandon_deletes(disks, gateway)))
+        .spawn(Box::pin(stop_deletes(cluster)))
         .await
         .unwrap()
 }
 
-/// The D1 write API the test marks deletes through, as a Gateway that stopped right after would have.
-fn writes() -> WriteApi {
-    WriteApi {
-        addresses: vec![format!("{API}:7002")],
-        token: TOKEN.into(),
-        tls: None,
-    }
-}
-
-async fn mark(client: &Client, id: &str) -> u64 {
-    let writes = writes();
-    until("the mark", Duration::from_secs(60), || async {
-        d1::delete(client, &writes, OWNER, id).await.ok().flatten()
-    })
-    .await
-}
-
-/// Replaces the index of unfinished deletes.
-async fn set_index(entries: Vec<d1::Delete>, attempt: &str) {
-    let index = d1::Deletes {
-        version: d1::FORMAT_VERSION,
-        entries,
-    };
-    until("the index", Duration::from_secs(60), || {
-        put(d1::INDEX.as_bytes(), index.encode_to_vec(), attempt)
-    })
-    .await;
-}
-
-/// A revision every commit that finished before this call is in.
-async fn barrier(attempt: &str) -> u64 {
-    until("a barrier write", Duration::from_secs(60), || {
-        put(b"sim-barrier", Vec::new(), attempt)
-    })
-    .await
-}
-
-/// The unfinished deletes at `revision` or later.
-async fn pending(client: &Client, revision: u64) -> Vec<d1::Delete> {
-    until("the index read", Duration::from_secs(60), || async {
-        d1::deleting(client, revision).await.ok()
-    })
-    .await
-    .0
-}
-
-fn entry(id: &str, began_ms: u64) -> d1::Delete {
-    d1::Delete {
-        id: id.into(),
-        began_ms,
-    }
-}
-
-/// Waits until neither `id`'s record nor its index entry is left.
-async fn finished(client: &Client, id: &str, within: Duration) {
-    until("the delete finished", within, || async {
-        let (record, _) = d1::read(client, id, 0).await.ok()?;
-        let (pending, _) = d1::deleting(client, 0).await.ok()?;
-        (record.is_none() && pending.iter().all(|p| p.id != id)).then_some(())
-    })
-    .await;
-}
-
-/// The value of the gauge `name` of the Gateway at `ip`.
-async fn gauge(ip: &str, name: &str) -> Option<u64> {
-    let (_, body) = harness::http_send(
-        &format!("{ip}:7001"),
-        "GET",
-        "/metrics",
-        None,
-        None,
-        Vec::new(),
-        Duration::from_secs(5),
-    )
-    .await
-    .ok()?;
-    let wanted = format!("bedrock_gateway_d1_{name} ");
-    let text = String::from_utf8_lossy(&body);
-    text.lines()
-        .find_map(|line| line.strip_prefix(&wanted)?.parse().ok())
-}
-
-async fn abandon_deletes(disks: Arc<Disks>, first: NodeId) -> Vec<String> {
-    let started = bedrock_lib::monotonic_now();
+/// Stops a delete between each two of its steps.
+async fn stop_deletes(cluster: Cluster) -> Vec<String> {
+    let Cluster {
+        disks,
+        api,
+        gateway,
+        hosts,
+        ..
+    } = cluster;
     let mut trace = Vec::new();
     let minute = Duration::from_secs(60);
     let topology_at = topology_key("eu");
@@ -866,248 +815,94 @@ async fn abandon_deletes(disks: Arc<Disks>, first: NodeId) -> Vec<String> {
     })
     .await;
     let client = client();
-    let root = format!("{OWNER}/d1/database");
-    let key = api_key(OWNER, &[READ, WRITE], auth::Status::Active).await;
-    let create = |name: &'static str| {
-        let (root, key) = (root.clone(), key.clone());
+    let owner = api_key(OWNER, &[READ, WRITE], auth::Status::Active).await;
+    let select = json!({"sql": "SELECT x FROM t"});
+    let path = |id: &str| format!("{OWNER}/d1/database/{id}");
+    // The record stays until two slots hold the tombstone, so an owner can always name what is not yet deleted.
+    let kept = |id: String| {
+        let (client, disks) = (&client, &disks);
         async move {
-            let id = until("create", Duration::from_secs(240), || async {
-                let created = call("POST", &root, &key, json!({ "name": name })).await?;
-                (created.0 == 200).then(|| created.1["result"]["uuid"].as_str().unwrap().to_owned())
+            let (record, _) = until("the record read", minute, || async {
+                d1::read(client, &id, 0).await.ok()
             })
             .await;
-            let schema =
-                json!({"sql": "CREATE TABLE IF NOT EXISTS t (x); INSERT INTO t VALUES (1)"});
-            let path = format!("{root}/{id}/query");
-            until("schema", Duration::from_secs(120), || async {
-                let ran = call("POST", &path, &key, schema.clone()).await?;
-                (ran.0 == 200).then_some(())
-            })
-            .await;
-            id
+            assert!(
+                record.is_some() || tombstones(disks, &id) >= 2,
+                "no record, {} tombstones",
+                tombstones(disks, &id)
+            );
+            record.is_some()
         }
     };
-    let marked = create("marked").await;
-    let purged = create("purged").await;
-    let kept = create("kept").await;
+    let delete = |id: &str| {
+        let (path, key) = (path(id), owner.clone());
+        tokio::spawn(async move { call("DELETE", &path, &key, Json::Null).await })
+    };
 
-    // Stopped after the mark, and after the actor was destroyed.
-    // An ID that names no database gets no marker.
-    let unknown = ActorId::from_name(
-        &BTreeMap::from([("eu".to_owned(), topology())]),
-        "eu",
-        d1::NAMESPACE_ID,
-        "unknown",
-    )
-    .unwrap()
-    .to_string();
-    until("the unknown delete", minute, || async {
-        let deleted = d1::delete(&client, &writes(), OWNER, &unknown).await;
-        matches!(deleted, Ok(None)).then_some(())
-    })
-    .await;
-    mark(&client, &marked).await;
-    let revision = mark(&client, &purged).await;
-    until("the purge", minute, || async {
-        bedrock_compute::bindings::call(&client, d1::actor(&purged), d1::purge_event(revision))
-            .await
-            .ok()
-    })
-    .await;
-    assert!(tombstones(&disks, &purged) >= 2);
-    let reused = create("marked").await;
-    until(
-        "the unfinished deletes counted",
-        Duration::from_secs(150),
-        || async {
-            let count = gauge(GATEWAY, "unfinished_deletes").await?;
-            let oldest = gauge(GATEWAY, "oldest_unfinished_delete_seconds").await?;
-            (count == 2 && oldest > 0).then_some(())
-        },
-    )
-    .await;
-    // Not taken over while a request may still be at it.
-    tokio::time::sleep(Duration::from_secs(60)).await;
-    let unfinished = pending(&client, 0).await;
-    assert_eq!(unfinished.len(), 2, "finished too early");
-    finished(&client, &marked, Duration::from_secs(600)).await;
-    finished(&client, &purged, minute * 3).await;
-    assert!(tombstones(&disks, &marked) >= 2);
-    until("the gauges cleared", Duration::from_secs(150), || async {
-        let count = gauge(GATEWAY, "unfinished_deletes").await?;
-        let oldest = gauge(GATEWAY, "oldest_unfinished_delete_seconds").await?;
-        (count == 0 && oldest == 0).then_some(())
-    })
-    .await;
-    trace.push(format!(
-        "{marked} and {purged} finished by {:?}",
-        started.elapsed()
-    ));
-
-    // The only Gateway dies with the DELETE on its way; another one takes over.
-    let interrupted = create("interrupted").await;
-    mark(&client, &interrupted).await;
-    set_index(vec![entry(&interrupted, 0)], "interrupted").await;
-    let actor = d1::actor(&interrupted);
-    let poll = Duration::from_micros(100);
-    harness::until_some("the DELETE on the slots", minute * 3, poll, || async {
-        let claims = claims(&disks, &actor);
-        claims
-            .iter()
-            .any(|c| c.deleting.is_some() || c.deleted.is_some())
-            .then_some(())
-    })
-    .await;
-    // The purge succeeds, and the record goes, only once two slots hold the tombstone. Unlike a read, the disks never lag.
-    assert!(
-        tombstones(&disks, &interrupted) < 2,
-        "the killed Gateway may have finished"
-    );
-    Handle::current().kill(first);
-    gateway("gw-2", SECOND_GATEWAY);
-    finished(&client, &interrupted, minute * 5).await;
-    assert!(tombstones(&disks, &interrupted) >= 2);
-    trace.push(format!(
-        "another gateway finished {interrupted} by {:?}",
-        started.elapsed()
-    ));
-
-    // Both Gateways finish while a client retries.
-    Handle::current().restart(first);
-    let contested = create("contested").await;
-    let other = create("other").await;
-    // The second mark is from a clock far ahead.
-    for id in [&contested, &other] {
-        mark(&client, id).await;
+    // Stopped before the actor is deleted: no host is reached.
+    let id = create(&owner, "unreached").await;
+    for host in hosts.values() {
+        cut(gateway, host.id());
     }
-    set_index(
-        vec![entry(&contested, 0), entry(&other, u64::MAX)],
-        "contested",
-    )
-    .await;
-    let path = format!("{root}/{contested}");
-    let actor = d1::actor(&contested);
-    harness::until_some("a Gateway at it", minute * 3, poll, || async {
-        let claims = claims(&disks, &actor);
-        claims
-            .iter()
-            .any(|c| c.deleting.is_some() || c.deleted.is_some())
-            .then_some(())
+    let answer = delete(&id).await.unwrap();
+    assert!(answer.as_ref().is_none_or(|a| a.0 == 503), "{answer:?}");
+    assert!(kept(id.clone()).await, "the record went before the actor");
+    assert_eq!(tombstones(&disks, &id), 0);
+    for host in hosts.values() {
+        mend(gateway, host.id());
+    }
+    until("the repeated delete", minute, || async {
+        (delete(&id).await.unwrap()?.0 == 200).then_some(())
     })
     .await;
-    until("the client's retries", minute * 5, || async {
-        let (status, body) = call("DELETE", &path, &key, Json::Null).await?;
-        assert!([200, 404, 503].contains(&status), "{status} {body}");
-        (status == 404).then_some(())
-    })
-    .await;
-    finished(&client, &contested, minute * 5).await;
-    finished(&client, &other, minute * 5).await;
-    assert!(tombstones(&disks, &other) >= 2);
-    trace.push(format!(
-        "{contested} and {other} finished by {:?}",
-        started.elapsed()
-    ));
+    assert!(!kept(id.clone()).await);
+    trace.push("finished after no host was reached".to_owned());
 
-    // An entry alone deletes nothing: the record of this database is active. Three minutes are at least two looks.
-    set_index(vec![entry(&kept, 0)], "active").await;
-    tokio::time::sleep(minute * 3).await;
-    assert_eq!(gauge(GATEWAY, "unfinished_deletes").await, Some(1));
-    set_index(Vec::new(), "cleared").await;
-
-    // Deletes started at once, then finished at once, all rewrite the one index.
-    let mut several = Vec::new();
-    for name in ["one", "two", "three", "four", "five", "six"] {
-        several.push(create(name).await);
-    }
-    let marks: Vec<_> = several
-        .iter()
-        .cloned()
-        .map(|id| tokio::spawn(async move { mark(&self::client(), &id).await }))
-        .collect();
-    for mark in marks {
-        mark.await.unwrap();
-    }
-    let revision = barrier("marked").await;
-    let unfinished = pending(&client, revision).await;
-    assert_eq!(unfinished.len(), several.len(), "{unfinished:?}");
-    let deletes: Vec<_> = several
-        .iter()
-        .map(|id| {
-            let (path, key) = (format!("{root}/{id}"), key.clone());
-            tokio::spawn(async move {
-                until(
-                    "a delete among others",
-                    Duration::from_secs(120),
-                    || async {
-                        let (status, _) = call("DELETE", &path, &key, Json::Null).await?;
-                        (status == 200 || status == 404).then_some(())
-                    },
-                )
-                .await;
+    // Stopped after: the record cannot be removed. A repeat finishes it, and so does a query.
+    for (name, by_query) in [("repeated", false), ("queried", true)] {
+        let id = create(&owner, name).await;
+        cut(gateway, api);
+        let answer = delete(&id).await.unwrap();
+        assert!(answer.as_ref().is_none_or(|a| a.0 == 503), "{answer:?}");
+        assert!(tombstones(&disks, &id) >= 2);
+        assert!(kept(id.clone()).await);
+        assert_gone(&client, &id, &owner).await;
+        mend(gateway, api);
+        if by_query {
+            assert_gone(&client, &id, &owner).await;
+            removed(&path(&id), &owner).await;
+        } else {
+            until("the repeated delete", minute, || async {
+                (delete(&id).await.unwrap()?.0 == 200).then_some(())
             })
-        })
-        .collect();
-    for delete in deletes {
-        delete.await.unwrap();
+            .await;
+        }
+        assert!(!kept(id.clone()).await);
+        trace.push(format!("finished a {name} delete"));
     }
-    for id in &several {
-        finished(&client, id, minute).await;
-        assert!(tombstones(&disks, id) >= 2);
-    }
-    trace.push(format!(
-        "{several:?} deleted at once by {:?}",
-        started.elapsed()
-    ));
 
-    // A full index refuses a new delete and still finishes one it holds.
-    let held = create("held").await;
-    let refused = create("refused").await;
-    mark(&client, &held).await;
-    let now = bedrock_lib::wall_ms();
-    let regions = BTreeMap::from([("eu".to_owned(), topology())]);
-    let mut full = vec![entry(&held, now)];
-    full.extend((1..d1::MAX_DELETING).map(|i| {
-        let name = format!("filler-{i}");
-        let id = ActorId::from_name(&regions, "eu", d1::NAMESPACE_ID, &name).unwrap();
-        entry(&id.to_string(), now)
-    }));
-    set_index(full, "full").await;
-    let revision = barrier("full").await;
-    assert_eq!(pending(&client, revision).await.len(), d1::MAX_DELETING);
-    let path = format!("{root}/{refused}");
-    let (status, body) = until("a full index", minute, || async {
-        let answer = call("DELETE", &path, &key, Json::Null).await?;
-        (answer.0 != 503).then_some(answer)
+    // The Gateway dies between the two.
+    let id = create(&owner, "killed").await;
+    cut(gateway, api);
+    let in_flight = delete(&id);
+    let poll = Duration::from_micros(100);
+    harness::until_some("the tombstones", minute, poll, || async {
+        (tombstones(&disks, &id) >= 2).then_some(())
     })
     .await;
-    assert_eq!(status, 429, "{body}");
-    assert_eq!(body["errors"][0]["message"], json!(d1::FULL));
-    let (status, _) = call("GET", &path, &key, Json::Null).await.unwrap();
-    assert_eq!(status, 200, "a refused delete marked the database");
-    for id in [&held, &refused] {
-        let path = format!("{root}/{id}");
-        until("a delete with room", minute * 2, || async {
-            let (status, _) = call("DELETE", &path, &key, Json::Null).await?;
-            (status == 200).then_some(())
-        })
-        .await;
-        finished(&client, id, minute).await;
-    }
-    set_index(Vec::new(), "emptied").await;
-    trace.push(format!("a full index held by {:?}", started.elapsed()));
-
-    // What nobody deleted still answers.
-    for id in [&kept, &reused] {
-        let select = json!({"sql": "SELECT x FROM t"});
-        let path = format!("{root}/{id}/query");
-        let (status, rows) = until("an untouched database", minute, || {
-            call("POST", &path, &key, select.clone())
-        })
-        .await;
-        assert_eq!(status, 200, "{rows}");
-        assert_eq!(tombstones(&disks, id), 0);
-    }
+    Handle::current().kill(gateway);
+    assert!(in_flight.await.unwrap().is_none_or(|a| a.0 != 200));
+    mend(gateway, api);
+    Handle::current().restart(gateway);
+    assert!(kept(id.clone()).await);
+    until(
+        "the delete after the restart",
+        Duration::from_secs(240),
+        || async { (delete(&id).await.unwrap()?.0 == 200).then_some(()) },
+    )
+    .await;
+    assert!(!kept(id.clone()).await);
+    trace.push("finished after the Gateway died".to_owned());
     trace
 }
 
@@ -1115,7 +910,7 @@ async fn abandon_deletes(disks: Arc<Disks>, first: NodeId) -> Vec<String> {
 fn run<F: Future<Output = Vec<String>> + 'static>(seed: u64, scenario: fn() -> F) -> Vec<String> {
     std::thread::spawn(move || {
         let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
-        runtime.set_time_limit(Duration::from_secs(2400));
+        runtime.set_time_limit(Duration::from_secs(900));
         runtime.block_on(Box::pin(scenario()))
     })
     .join()
@@ -1152,6 +947,6 @@ fn a_deleted_database_runs_nothing_again_across_a_holder_kill_and_seeds_replay()
 }
 
 #[test]
-fn abandoned_deletes_are_finished_by_the_gateways_and_seeds_replay() {
-    replay(abandoned);
+fn a_delete_stopped_between_its_steps_is_finished_and_seeds_replay() {
+    replay(partway);
 }
