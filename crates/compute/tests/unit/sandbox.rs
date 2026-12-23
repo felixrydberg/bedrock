@@ -197,7 +197,11 @@ struct Slow {
 #[async_trait]
 impl Services for Slow {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
-        unreachable!()
+        Ok(ActorNamespace {
+            kind: Kind::Do as i32,
+            owner: "tenant".into(),
+            ..Default::default()
+        })
     }
     async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
         let settings = Settings {

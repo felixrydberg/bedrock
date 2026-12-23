@@ -13,7 +13,7 @@
 #![cfg(madsim)]
 
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -104,9 +104,16 @@ impl Placement for Fixed {
 
 /// Every Worker's active deployment is the `counter` bundle, bound to namespace `ns` of `tenant`, which runs class
 /// `Counter` of Worker `w`. Worker `intruder` is of tenant `other`; `lost` is `tenant`'s namespace that names it. Calls go
-/// to the host.
+/// to the host and are counted.
 #[derive(Default)]
-struct Platform(OnceLock<ActorHost>);
+struct Platform {
+    host: OnceLock<ActorHost>,
+    calls: AtomicUsize,
+}
+
+/// Namespaces a Durable Object binding must not reach, bound under their own names: two built-in actors' without a
+/// record, `tenant`'s own of another kind, and one whose record cannot be read.
+const UNREACHABLE: [&str; 4] = ["cron", "kv-ns", "queue", "unreadable"];
 
 #[async_trait]
 impl Services for Platform {
@@ -114,13 +121,16 @@ impl Services for Platform {
         let worker = match id {
             "ns" => "w",
             "lost" => "intruder",
-            other => panic!("namespace {other}"),
+            "queue" => "w",
+            "unreadable" => return Err(Error::Handler("Quicksilver is down".into())),
+            // As `ClientServices` answers without a record.
+            _ => return Err(Error::Unsupported(format!("no actor namespace {id}"))),
         };
         Ok(ActorNamespace {
             format_version: 1,
             worker: worker.into(),
             class: "Counter".into(),
-            kind: Kind::Do as i32,
+            kind: if id == "queue" { Kind::Queue } else { Kind::Do } as i32,
             owner: "tenant".into(),
         })
     }
@@ -135,6 +145,12 @@ impl Services for Platform {
             "intruder" => "other",
             other => panic!("Worker {other}"),
         };
+        let object = |name: &str| Binding {
+            name: name.into(),
+            durable_object: name.into(),
+            region: "eu".into(),
+            ..Default::default()
+        };
         let record = Deployment {
             bundle: Hash::of(BUNDLE).0.to_vec(),
             settings: Settings {
@@ -144,13 +160,11 @@ impl Services for Platform {
                         kv: "kv-ns".into(),
                         ..Default::default()
                     },
-                    Binding {
-                        name: "OBJ".into(),
-                        durable_object: "ns".into(),
-                        region: "eu".into(),
-                        ..Default::default()
-                    },
-                ],
+                    object("ns"),
+                ]
+                .into_iter()
+                .chain(UNREACHABLE.map(object))
+                .collect(),
                 ..Default::default()
             }
             .encode_to_vec(),
@@ -163,7 +177,8 @@ impl Services for Platform {
         Ok(Bytes::from_static(BUNDLE))
     }
     async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
-        let host = self.0.get().expect("a host");
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let host = self.host.get().expect("a host");
         host.acquire(&actor).await?.invoke(payload).await
     }
     async fn kv(&self, owner: &str, namespace: &str, _: KvOp, _: &[u8]) -> Result<Vec<u8>, Error> {
@@ -232,9 +247,9 @@ fn sandbox() -> TestSandbox {
                         ..Default::default()
                     });
                 }
-                if target == Target::Worker && url.ends_with("/stub") {
+                if let Some((_, binding)) = url.split_once("/stub/") {
                     let fetch = HostOp::Fetch {
-                        binding: "OBJ".into(),
+                        binding: binding.into(),
                         id: object().id,
                         method: "GET".into(),
                         url: "https://object/".into(),
@@ -454,15 +469,15 @@ async fn scenario() -> u64 {
     fingerprint.value()
 }
 
-/// `worker`'s answer to a request for which it calls the object, claiming to be `tenant`.
-async fn stub(executor: &SandboxExecutor, worker: &str) -> Result<String, Error> {
+/// `worker`'s answer to a request for which it calls the object in `namespace`, claiming to be `tenant`.
+async fn stub(executor: &SandboxExecutor, worker: &str, namespace: &str) -> Result<String, Error> {
     let spec = ExecutionSpec::Worker {
         worker: worker.into(),
         deployment: String::new(),
         min_revision: 0,
     };
     let request = pb::HttpRequest {
-        url: "https://worker/stub".into(),
+        url: format!("https://worker/stub/{namespace}"),
         ..Default::default()
     };
     let mut worker = executor.start(spec).await?;
@@ -493,15 +508,31 @@ async fn ownership() {
             let platform = Arc::new(Platform::default());
             let executor = Arc::new(SandboxExecutor::new(Arc::new(sandbox()), platform.clone()));
             let host = host("first", executor.clone());
-            assert!(platform.0.set(host.clone()).is_ok());
+            assert!(platform.host.set(host.clone()).is_ok());
 
-            // Asleep, then awake.
-            assert_unsupported(stub(&executor, "intruder").await, REFUSED);
-            assert_eq!(stub(&executor, "w").await.unwrap(), "1");
-            assert_unsupported(stub(&executor, "intruder").await, REFUSED);
+            // A refused call never leaves the caller's host, so it wakes and claims nothing.
+            assert_unsupported(stub(&executor, "intruder", "ns").await, REFUSED);
+            for namespace in ["cron", "kv-ns", "queue"] {
+                assert_unsupported(
+                    stub(&executor, "w", namespace).await,
+                    &format!("no actor namespace {namespace}"),
+                );
+            }
+            match stub(&executor, "w", "unreadable").await {
+                Err(Error::Handler(detail)) => assert_eq!(detail, "Quicksilver is down"),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(platform.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(host.awake().await, 0, "a refused call woke an object");
+
+            assert_eq!(stub(&executor, "w", "ns").await.unwrap(), "1");
+            assert_unsupported(stub(&executor, "intruder", "ns").await, REFUSED);
             // Another Worker of the tenant, and no refused call counted.
-            assert_eq!(stub(&executor, "peer").await.unwrap(), "2");
+            assert_eq!(stub(&executor, "peer", "ns").await.unwrap(), "2");
+            // Only the owner's calls were sent.
+            assert_eq!(platform.calls.load(Ordering::SeqCst), 2);
 
+            // The object's host refuses by itself, whatever the caller's host let through.
             let awake = host.acquire(&object()).await.unwrap();
             for headers in [
                 vec![],

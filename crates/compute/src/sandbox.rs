@@ -17,7 +17,8 @@
 //! - **Bindings** are resolved by name from the deployment's [`Settings`] (decision 15). Customer code never gets an
 //!   address: a Durable Object stub's `fetch`, and a D1 binding's query ([`HostOp::D1`], #119 / S-11, at most
 //!   [`D1_QUERIES`] per call), go through this cell's Gateway to the holder (S-08), which checks the owner the host
-//!   sends with each (#206). A KV binding ([`HostOp::Kv`], #191 / S-24, at most [`KV_OPS`] per call) reads this cell's value cache and writes and lists through the holder. The
+//!   sends with each; a stub's namespace is also checked here first (#206). A KV binding ([`HostOp::Kv`], #191 /
+//!   S-24, at most [`KV_OPS`] per call) reads this cell's value cache and writes and lists through the holder. The
 //!   `ASSETS` binding (#188 / S-21, decision 17) reads the started deployment's path rows and artifacts from the CDN,
 //!   resolving a path as the Gateway does, the fallback page included; a miss is a 404 and never runs the Worker. An
 //!   asset is streamed in [`cdn::CHUNK`] ranges, each read as the code takes it, so the host never holds it whole; what
@@ -1235,6 +1236,12 @@ impl Host {
             .find(|b| b.name == binding && !b.durable_object.is_empty())
             .ok_or_else(|| Error::Handler(format!("no Durable Object binding {binding}")))?;
         ActorId::hash_of(&id).map_err(|e| Error::Handler(format!("invalid object ID: {e}")))?;
+        // As for a KV binding: another tenant's namespace, or a built-in actor's, is refused before a call wakes or
+        // claims anything there, and an unreadable record fails the call unsent.
+        let namespace = self.services.namespace(&binding.durable_object).await?;
+        if namespace.owner != self.record.owner || namespace.kind != Kind::Do as i32 {
+            return Err(no_namespace(&binding.durable_object));
+        }
         let actor = pb::Actor {
             namespace: binding.durable_object.clone(),
             id,
@@ -1243,7 +1250,7 @@ impl Host {
         let request = pb::HttpRequest {
             method,
             url,
-            // The object checks the owner; one the customer's code sent, or passed on, is dropped.
+            // The object's host checks the owner again; one the customer's code sent, or passed on, is dropped.
             headers: headers
                 .into_iter()
                 .filter(|(name, _)| !name.eq_ignore_ascii_case(d1::OWNER))

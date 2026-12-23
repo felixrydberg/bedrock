@@ -9,7 +9,7 @@ use rusqlite::Connection;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use bedrock_lib::actors::ActorNamespace;
+use bedrock_lib::actors::{ActorNamespace, Kind};
 use futures_util::stream;
 
 use super::*;
@@ -1159,7 +1159,11 @@ struct Objects(tokio::sync::Mutex<Running>);
 #[async_trait]
 impl Services for Objects {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
-        unreachable!()
+        Ok(ActorNamespace {
+            kind: Kind::Do as i32,
+            owner: "tenant".into(),
+            ..Default::default()
+        })
     }
     async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
         unreachable!()
