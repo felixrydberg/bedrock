@@ -46,7 +46,7 @@ default_jobs() {
 
 binary() {
     CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(default_jobs)}" \
-        cargo test --profile "${VOPR_PROFILE:-release}" -p bedrock-sim --test vopr --no-run 2>&1 |
+        cargo test --color never --profile "${VOPR_PROFILE:-release}" -p bedrock-sim --test vopr --no-run 2>&1 |
         tee /dev/stderr | sed -n 's/.*Executable .*(\(.*\))$/\1/p'
 }
 
