@@ -302,6 +302,21 @@ impl RelayConfig {
     }
 }
 
+/// Runtime dependencies for regional tenant key control routes in `bedrock-api` (#231 / E-02).
+#[derive(Clone)]
+pub struct KeysConfig {
+    pub client: Arc<crate::client::Client>,
+    pub providers: BTreeMap<String, Arc<dyn crate::crypto::KeyProvider>>,
+}
+
+impl fmt::Debug for KeysConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeysConfig")
+            .field("regions", &self.providers.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
 /// `bedrock-api`. Relays subscribe on `listen`; writes arrive over HTTP on `write_listen`.
 #[derive(Clone, Deserialize)]
 pub struct ApiConfig {
@@ -328,6 +343,9 @@ pub struct ApiConfig {
     /// and the members never change.
     #[serde(default)]
     pub control_token: Option<String>,
+    /// Optional regional tenant key control-plane dependencies (#231 / E-02). Unset answers 501.
+    #[serde(skip)]
+    pub keys: Option<KeysConfig>,
 }
 
 /// `[raft]` in `bedrock-api`'s config.
@@ -422,6 +440,7 @@ impl fmt::Debug for ApiConfig {
             .field("bulk_max_bytes", &self.bulk_max_bytes)
             .field("raft", &self.raft)
             .field("rate_limits", &self.rate_limits)
+            .field("keys", &self.keys)
             .finish()
     }
 }

@@ -286,9 +286,13 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "bedrock-lib",
+ "http-body-util",
+ "hyper",
  "madsim-tokio",
+ "madsim-tonic",
  "prost",
  "serde_json",
+ "tokio-stream",
  "tracing",
 ]
 

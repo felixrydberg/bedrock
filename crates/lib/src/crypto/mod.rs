@@ -2,7 +2,9 @@
 
 pub mod aead;
 pub mod cache;
+pub mod directory;
 pub mod metrics;
+pub mod records;
 /// Simulated KMS/KEK provider for tests and madsim simulations; excluded from production builds.
 #[cfg(any(test, madsim, feature = "test-support"))]
 pub mod sim;

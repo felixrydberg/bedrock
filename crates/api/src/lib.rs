@@ -31,6 +31,8 @@
 //! later. A node not among the founding voters starts with `raft.join`: it serves only Raft traffic until the leader
 //! names its member ID.
 
+pub mod keys;
+
 use std::sync::Arc;
 
 use axum::Router;
@@ -131,7 +133,11 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
         limits,
     )?;
     if let Some(token) = &config.control_token {
-        app = app.merge(control(writer.clone(), token)?);
+        app = app.merge(control_with_keys(
+            writer.clone(),
+            token,
+            config.keys.clone(),
+        )?);
     }
     let writes = TcpListener::bind(config.write_listen)
         .await
@@ -384,12 +390,22 @@ async fn join(
 
 /// The membership routes over `writer`, restricted to holders of `token`.
 pub fn control(writer: Arc<Writer>, token: &str) -> Result<Router, ConfigError> {
+    control_with_keys(writer, token, None)
+}
+
+/// The membership and optional tenant-key control routes over `writer`, restricted to holders of `token`.
+pub fn control_with_keys(
+    writer: Arc<Writer>,
+    token: &str,
+    keys: Option<bedrock_lib::node::KeysConfig>,
+) -> Result<Router, ConfigError> {
     let routes = Router::new()
         .route("/control/raft", get(members))
         .route("/control/raft/members", post(add))
         .route("/control/raft/members/{id}", delete(remove))
         .route("/control/raft/members/{id}/{action}", post(change))
-        .with_state(writer);
+        .with_state(writer.clone())
+        .merge(keys::routes(writer, keys));
     bedrock_lib::http::bearer(routes, token)
 }
 
