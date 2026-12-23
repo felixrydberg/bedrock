@@ -440,7 +440,10 @@ async fn cancelled(fingerprint: &Fingerprint, next: &mut usize, sandbox: &Arc<At
                 assert!(futures_util::poll!(&mut slow).is_pending());
                 let asked = bedrock_lib::monotonic_now();
                 let late = awake.invoke_by(b"peek".to_vec(), by).await;
-                assert!(asked.elapsed() < Duration::from_secs(1), "waited past its start time");
+                assert!(
+                    asked.elapsed() < Duration::from_secs(1),
+                    "waited past its start time"
+                );
                 assert!(matches!(late, Err(Error::Busy)), "{late:?}");
                 slow.await.unwrap();
             }
