@@ -350,7 +350,6 @@ impl Store {
         }
         let mut new = pb::ClaimRecord {
             version: request.version,
-            kind: actor.kind,
             ..old.clone()
         };
         let mut batch = WriteBatch::default();

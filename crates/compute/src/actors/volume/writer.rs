@@ -156,17 +156,22 @@ impl Writer {
             buried(kind, &answers)?;
             let mut seen = epoch;
             let mut unimported = false;
+            let mut wrong_kind = false;
             for (_, answer) in &answers {
                 if let Ok(answer) = answer {
                     if refused(answer) == Some(Refusal::StaleVersion) {
                         return Err(Error::StaleVersion);
                     }
                     unimported |= refused(answer) == Some(Refusal::NotImported);
+                    wrong_kind |= refused(answer) == Some(Refusal::WrongKind);
                     let slot = slot_of(answer);
                     seen = seen.max(slot.reserved).max(slot.epoch);
                 }
             }
             if quorum(&answers) < 2 {
+                if wrong_kind {
+                    return Err(Error::WrongKind);
+                }
                 // An import needs only two slots, so the third may refuse while the other two grant.
                 if unimported && unimported_before {
                     return Err(not_imported());
@@ -265,6 +270,7 @@ impl Writer {
                         return Err(Error::Held(slot.holder.unwrap_or_default()));
                     }
                     Some(Refusal::StaleVersion) => return Err(Error::StaleVersion),
+                    Some(Refusal::WrongKind) => return Err(Error::WrongKind),
                     Some(Refusal::Deleted) => {}
                     Some(Refusal::NotImported) => unimported = true,
                     _ => seen = seen.max(slot.reserved).max(slot.epoch),

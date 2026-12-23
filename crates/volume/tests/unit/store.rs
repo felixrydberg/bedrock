@@ -115,6 +115,41 @@ fn a_reservation_must_rise_and_a_refusal_names_the_highest() {
     assert_eq!(slot(&answer).reserved, 3);
 }
 
+/// #243: the first entry fixes the actor's kind.
+#[test]
+fn a_reservation_or_claim_of_another_kind_changes_nothing_stored() {
+    let store = store();
+    let own = actor();
+    let other = Actor {
+        kind: bedrock_lib::actors::Kind::Cron as i32,
+        ..actor()
+    };
+    let claim = |actor: &Actor, epoch| {
+        let (answer, _) = store.claim(actor, &host("a"), epoch, 0, |_| false).unwrap();
+        refused(&answer)
+    };
+    // A claim that wrote nothing leaves the slot to the actor's own kind.
+    assert_eq!(
+        refused(&store.reserve(&other, 1, 0).unwrap()),
+        Refusal::None
+    );
+    assert_eq!(claim(&other, 1), Refusal::None);
+    assert_eq!(refused(&store.reserve(&own, 2, 0).unwrap()), Refusal::None);
+    assert_eq!(claim(&own, 2), Refusal::None);
+    let mut first = entry(1, 2, &[]);
+    first.alarm = Some(pb::Alarm { at_ms: Some(42) });
+    // Refused before the slot knows that the entry committed.
+    append(&store, &host("a"), 2, 0, vec![first], 0);
+    let before = store.load(&own).unwrap();
+    assert_eq!((before.kind, before.alarm_ms), (own.kind, Some(42)));
+    let answer = store.reserve(&other, 3, 0).unwrap();
+    assert_eq!(refused(&answer), Refusal::WrongKind);
+    assert_eq!(claim(&other, 3), Refusal::WrongKind);
+    assert_eq!(store.load(&own).unwrap(), before);
+    assert_eq!(refused(&store.reserve(&own, 3, 0).unwrap()), Refusal::None);
+    assert_eq!(claim(&own, 3), Refusal::None);
+}
+
 #[test]
 fn claims_need_a_higher_epoch_a_current_version_and_no_other_live_lease() {
     let store = store();
