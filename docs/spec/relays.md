@@ -47,8 +47,10 @@ disconnection aborts recovery. No readiness follows a partial or corrupt transfe
 - **Pushed ranges.** A relay pushes each leaf subscriber its full owned range set per dataset, tagged with the
   directory revision it was derived from. The ranges and revision come from the same atomic applied snapshot. The subscriber follows the ranges added. A range dropped from the set is
   the revoke: the subscriber confirms it against its own directory view, then unfollows and deletes the range, or
-  refuses and reports a mismatch. Narrowing a held range after a split keeps its coverage; a new range starts from
-  nothing and bootstraps where retained history does not reach.
+  refuses and reports a mismatch. Narrowing a held range after a split keeps its coverage if that was validated.
+  Otherwise the kept part recovers from a fresh baseline before it serves, whether or not it has data (#219); the
+  marker that it is held tells it from a new range. A new range starts from nothing and bootstraps where retained
+  history does not reach.
 - **Bootstrap.** Each namespace of the range bootstraps at its own boundary under its own lease and installs
   atomically. Readiness requires every namespace confirmed and caught up.
 - **Relays.** A relay follows a dataset whole (`[0, 2⁶⁴)`) from its upstream as soon as one subscriber follows it
@@ -68,8 +70,8 @@ disconnection aborts recovery. No readiness follows a partial or corrupt transfe
   and its live siblings' bits (`placement::handoff`), then drops `leaving` owners. A namespace with no writes yet
   counts too, so a member cannot be ready while it still lacks a namespace.
 - **Member side.** A member keeps only the latest pushed set per dataset and applies it once its own membership
-  view has reached the set's revision (`relays::ranges`): it follows added ranges, carries a split range's coverage
-  to the parts it keeps, and drops a revoked range only when its view no longer lists it there and lists another
+  view has reached the set's revision (`relays::ranges`): it follows added ranges, carries a split range's validated
+  coverage to the parts it keeps, recovers the kept parts of an unvalidated one from a fresh baseline, and drops a revoked range only when its view no longer lists it there and lists another
   `ready` owner. A drop deletes the range's span and its consumers' progress in one atomic batch, then compacts the
   span. It acknowledges every set it applied with `RangesAck`, listing the revokes it refused and why; the relay
   then forgets that set and pushes it again on its next publish pass. A range
@@ -101,6 +103,7 @@ disconnect loses and a reconnect resends as the current set. `Receive` follows t
 range or deletes it, restarting coverage from nothing. `Report` is the relay's
 readiness, kept by the directory until a revoke: `ReportedHolds` checks that a
 reported subscriber still follows the range.
+`Split` keeps one part of a followed range, still reported ready, with its coverage only if that was validated.
 It does not prove payload routing, Rust correctness, disk checksums, fairness,
 resource limits, or the complete B-23 gate. Implementation tests must cover those.
 Run TLC with relays.cfg; record actual results separately.
@@ -411,6 +414,11 @@ With local storage loss merged into the range model (#23 / B-22, 2026-11-03), TL
 every invariant above plus `ReadyNotLost`: 26,865,595 generated states, 2,705,822 distinct, depth 28, no violation
 (31 s). A revoke deletes the range, so it also clears `lost`. Letting `LoseLocal` keep `pending` unchanged violates
 `ReadyNotLost` (840 distinct states).
+
+`Split` (#219, 2026-12-22) re-cuts a followed range and keeps coverage only if it was validated. TLC 1.8.0 checked
+`relays.cfg` with unchanged bounds: 133,655,768 generated states, 12,370,838 distinct, depth 30, no violation (108 s,
+4 workers). Bug `launder` takes an untrusted part without data for a new range at revision 0 and violates
+`ConfirmedThroughTarget`. The model keeps one part: it does not check that the parts of a split fill the range.
 
 With the [official TLA+ release](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0)
 jar saved as `scripts/tla2tools.jar` (checked in), run from `docs/spec`:

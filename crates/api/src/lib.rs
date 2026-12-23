@@ -38,6 +38,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::routing::{delete, get, post, put};
+use bedrock_lib::admin::Admin;
 use bedrock_lib::node::{self, ApiConfig, ConfigError};
 use bedrock_lib::ratelimit::{self, Limiter};
 use bedrock_lib::replication::writer::{
@@ -53,6 +54,8 @@ use tokio::net::TcpListener;
 pub const LEADER: &str = "bedrock-leader";
 /// The service name of this binary's `rate_limits`.
 pub const SERVICE: &str = "api";
+/// The one writer group this node runs in its log store (#106 / B-65).
+const GROUP: u64 = 0;
 
 /// Runs the node until Ctrl-C or SIGTERM. `main` and the simulation both start here.
 pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
@@ -94,10 +97,16 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
     #[cfg(madsim)]
     let factory = bedrock_lib::sim::namespaces();
     let peers = Arc::new(transport::Peers::new(&admin).with_tls(tls.clone()));
-    let engine = bedrock_lib::storage::open_local(&config.node.data_dir, "raft")
-        .map_err(|e| ConfigError(format!("opening the Raft log: {e}")))?;
+    let engine = bedrock_lib::storage::open_log(&config.node.data_dir, "raft")
+        .map_err(|e| {
+            ConfigError(format!(
+                "opening the Raft log in {}: {e}; if it is damaged, follow \"A refused log\" in docs/spec/raft_writer.md",
+                config.node.data_dir.join("raft").display()
+            ))
+        })?;
     if config.raft.join
-        && quorum::fresh(&*engine).map_err(|e| ConfigError(format!("reading the Raft log: {e}")))?
+        && quorum::fresh(&*engine, GROUP)
+            .map_err(|e| ConfigError(format!("reading the Raft log: {e}")))?
         && !join(&config, voters.clone(), engine.clone(), tls.clone()).await?
     {
         return Ok(());
@@ -109,6 +118,7 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
         writes: config.raft.writes.clone(),
         domain: config.node.location.failure_domain.clone(),
         bootstrap: config.raft.bootstrap,
+        group: GROUP,
         engine,
         settings: config.raft.settings.clone(),
     };
@@ -155,9 +165,9 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
         );
     let mut replication = transport::serve(router, config.node.listen, tls);
 
-    admin.set_ready(true);
     let result = tokio::select! {
         biased;
+        () = follow_fence(&admin, &writer) => unreachable!("it never ends"),
         () = node::shutdown_signal() => Ok(()),
         () = writer.stopped() => Err(ConfigError("write log stopped; the API must restart to reopen it".into())),
         served = &mut replication => {
@@ -174,6 +184,15 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
         .map_err(|e| ConfigError(format!("closing durable state: {e}")))?;
     tracing::info!("shutting down");
     Ok(())
+}
+
+/// Keeps `/ready` false while another writer holds the store of this node's leadership (#205). A follower stays ready.
+async fn follow_fence(admin: &Admin, writer: &Writer) {
+    loop {
+        let fenced = writer.fenced();
+        admin.set_ready(!fenced);
+        writer.fenced_is(!fenced).await;
+    }
 }
 
 /// Rejects an exact key no write can match: anything but a `{dataset}/{namespace}` the writer accepts, or customer
@@ -351,7 +370,7 @@ async fn join(
     engine: Arc<dyn bedrock_lib::storage::StorageEngine>,
     tls: Option<Arc<transport::tls::Tls>>,
 ) -> Result<bool, ConfigError> {
-    let (joining, joined) = quorum::Joining::new(voters, engine);
+    let (joining, joined) = quorum::Joining::new(GROUP, voters, engine);
     let router = transport::server(tls.as_ref()).add_service(
         pb::writer_raft_server::WriterRaftServer::new(joining)
             .max_decoding_message_size(quorum::MAX_PACKET)

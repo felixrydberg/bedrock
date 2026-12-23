@@ -4,7 +4,8 @@
 //!
 //! - **IDs** are random version 4 UUIDs as 32 lowercase hex characters (Cloudflare's namespace ID shape), never
 //!   reused. `storage = kv/{id}` remains a logical directory identity; the built-in writer's bytes live in its volume
-//!   range database (#126 / S-18). Bindings reference the ID; `tenant` and `title` are descriptive only.
+//!   range database (#126 / S-18). A Worker's binding references the ID, and reaches it only when `tenant` is its deployment's owner
+//!   (#191 / S-24); `title` is descriptive only.
 //! - **Nothing locational** is recorded: no cell, origin or cache holder. Adding a cell changes no record.
 //! - **Create** writes only the record, so an empty namespace creates no storage objects.
 //! - **Delete** marks the record `Deleting` and stamps `deleting_at`. Reads at its publication revision close admission;

@@ -197,9 +197,13 @@ struct Slow {
 #[async_trait]
 impl Services for Slow {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
-        unreachable!()
+        Ok(ActorNamespace {
+            kind: Kind::Do as i32,
+            owner: "tenant".into(),
+            ..Default::default()
+        })
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
         let settings = Settings {
             bindings: vec![Binding {
                 name: "OBJ".into(),
@@ -209,11 +213,13 @@ impl Services for Slow {
             }],
             ..Default::default()
         };
-        Ok(Deployment {
+        let record = Deployment {
             bundle: Hash::of(b"fire").0.to_vec(),
             settings: settings.encode_to_vec(),
+            owner: "tenant".into(),
             ..Default::default()
-        })
+        };
+        Ok(("d".into(), record))
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(b"fire"))
@@ -300,8 +306,10 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
     let host = Host {
         storage: None,
         settings: Arc::new(Settings::default()),
-        owner: String::new(),
+        deployment_id: String::new(),
+        record: Deployment::default(),
         services: Arc::new(Slow::default()),
+        worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
         alarm_written: AtomicBool::new(false),
     };
     for op in [
@@ -312,7 +320,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
         HostOp::Get { keys: vec![] },
     ] {
         assert!(matches!(
-            host.handle(op, Bytes::new()).await,
+            host.handle(op, Bytes::new(), &Bodies::new(0)).await,
             Err(Error::Handler(_))
         ));
     }
@@ -329,6 +337,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
                 .deployment("w", "", 0)
                 .await
                 .unwrap()
+                .1
                 .settings()
                 .unwrap(),
         ),
@@ -339,7 +348,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
         fetch("OBJ", "not-an-id"),
     ] {
         assert!(matches!(
-            host.handle(op, Bytes::new()).await,
+            host.handle(op, Bytes::new(), &Bodies::new(0)).await,
             Err(Error::Handler(_))
         ));
     }
@@ -380,6 +389,337 @@ async fn a_dead_process_fails_its_call_as_lost_and_is_launched_again() {
     assert_eq!(sandbox.launches.load(Ordering::SeqCst), 2);
 }
 
+/// One deployment, `d`, whose assets are 6 bytes in two pieces, except `huge`, of 1 GiB.
+#[derive(Default)]
+struct Assets {
+    /// Pieces read.
+    pieces: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Services for Assets {
+    async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
+        unreachable!()
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+        let record = Deployment {
+            bundle: Hash::of(b"keep").0.to_vec(),
+            settings: assets_settings().encode_to_vec(),
+            ..Default::default()
+        };
+        Ok(("d".into(), record))
+    }
+    async fn path_row(&self, id: &str, path: &str, _: u64) -> Result<Option<PathRow>, Error> {
+        assert_eq!(id, "d");
+        Ok(Some(PathRow {
+            sha256: Hash::of(path.as_bytes()),
+            content_type: "text/plain".into(),
+            size: if path == "huge" { 1 << 30 } else { 6 },
+        }))
+    }
+    async fn asset(&self, _: &Hash, _: u64) -> Result<AssetBody, Error> {
+        let pieces = self.pieces.clone();
+        let body = futures_util::stream::iter(["ass", "et!"]).map(move |piece| {
+            pieces.fetch_add(1, Ordering::SeqCst);
+            Ok(Bytes::from(piece))
+        });
+        Ok(AssetBody(Box::pin(body)))
+    }
+    async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
+        Ok(Bytes::from_static(b"keep"))
+    }
+    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+        unreachable!()
+    }
+}
+
+/// An asset is read as its body is polled. A call's unfinished bodies share its budget, freed as each ends or is
+/// dropped, and they fail once the call has ended. A HEAD reads nothing.
+#[tokio::test]
+async fn asset_bodies_are_read_on_demand_within_the_calls_budget() {
+    let services = Arc::new(Assets::default());
+    let pieces = services.pieces.clone();
+    let host = Host {
+        storage: None,
+        settings: Arc::new(Settings {
+            bindings: vec![Binding {
+                name: "ASSETS".into(),
+                assets: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        deployment_id: "d".into(),
+        record: Deployment::default(),
+        services,
+        worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
+        alarm_written: AtomicBool::new(false),
+    };
+    // Room for two of the small bodies, each charged the floor.
+    let bodies = Bodies::new(2 * ASSET_FLOOR as u32);
+    let fetch = |path: &str, head| {
+        let op = HostOp::Asset {
+            binding: "ASSETS".into(),
+            path: path.into(),
+            head,
+        };
+        host.handle(op, Bytes::new(), &bodies)
+    };
+    let body = |reply| match reply {
+        Ok(HostReply::Asset { body, .. }) => body.0,
+        other => panic!("{other:?}"),
+    };
+    let mut first = body(fetch("/a", false).await);
+    let second = body(fetch("/b", false).await);
+    assert_eq!(pieces.load(Ordering::SeqCst), 0);
+    assert!(matches!(fetch("/c", false).await, Err(Error::Handler(_))));
+    match fetch("/huge", true).await {
+        Ok(HostReply::Response(response)) => {
+            assert_eq!((response.status, response.body.len()), (200, 0));
+            let size = response.headers.iter().find(|h| h.name == ASSET_SIZE);
+            assert_eq!(size.unwrap().value, (1u64 << 30).to_string());
+        }
+        other => panic!("{other:?}"),
+    }
+    drop(second);
+    let third = body(fetch("/c", false).await);
+    assert_eq!(first.next().await.unwrap().unwrap(), "ass");
+    assert_eq!(pieces.load(Ordering::SeqCst), 1);
+    assert_eq!(first.next().await.unwrap().unwrap(), "et!");
+    assert!(first.next().await.is_none());
+    let mut fourth = body(fetch("/d", false).await);
+    bodies.ended.store(true, Ordering::SeqCst);
+    assert!(matches!(fourth.next().await, Some(Err(Error::Handler(_)))));
+    assert!(fourth.next().await.is_none());
+    drop(third);
+}
+
+/// A body an adapter kept fails once its call has ended.
+#[tokio::test]
+async fn a_call_ends_its_asset_bodies() {
+    let kept = Arc::new(Mutex::new(None));
+    let keep = kept.clone();
+    let mut sandbox = TestSandbox::default();
+    sandbox.code.insert(
+        b"keep".to_vec(),
+        Arc::new(move |_, _, host| {
+            let keep = keep.clone();
+            Box::pin(async move {
+                let op = HostOp::Asset {
+                    binding: "ASSETS".into(),
+                    path: "/a".into(),
+                    head: false,
+                };
+                let HostReply::Asset { body, .. } = host.handle(op, Bytes::new()).await? else {
+                    panic!("no asset");
+                };
+                *keep.lock().unwrap() = Some(body);
+                Ok(pb::HttpResponse::default())
+            })
+        }),
+    );
+    let loaded = sandbox
+        .launch(Arc::new(Bundle {
+            hash: Hash::of(b"keep"),
+            code: Bytes::from_static(b"keep"),
+            settings: Settings::default(),
+            compiled: None,
+        }))
+        .await
+        .unwrap();
+    let running = Running {
+        namespace: String::new(),
+        loaded,
+        target: Target::Worker,
+        host: Arc::new(Host {
+            storage: None,
+            settings: Arc::new(Settings {
+                bindings: vec![Binding {
+                    name: "ASSETS".into(),
+                    assets: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            deployment_id: "d".into(),
+            record: Deployment::default(),
+            services: Arc::new(Assets::default()),
+            worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
+            alarm_written: AtomicBool::new(false),
+        }),
+    };
+    running
+        .run(Call::Fetch(pb::HttpRequest::default()))
+        .await
+        .unwrap();
+    let mut body = kept.lock().unwrap().take().unwrap().0;
+    assert!(matches!(body.next().await, Some(Err(Error::Handler(_)))));
+}
+
+fn assets_settings() -> Settings {
+    Settings {
+        bindings: vec![Binding {
+            name: "ASSETS".into(),
+            assets: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// A Worker's calls share its budget, however many run at once, and another Worker's is its own. Dropped bodies give it
+/// back, and an idle Worker leaves no entry behind.
+#[tokio::test]
+async fn a_workers_concurrent_calls_share_its_asset_budget() {
+    let kept: Arc<Mutex<Vec<AssetBody>>> = Arc::default();
+    let keep = kept.clone();
+    let mut sandbox = TestSandbox::default();
+    sandbox.code.insert(
+        b"keep".to_vec(),
+        // Asks for as many bodies as one call may hold, and keeps those it gets.
+        Arc::new(move |_, _, host| {
+            let keep = keep.clone();
+            Box::pin(async move {
+                for _ in 0..ASSET_BUDGET / ASSET_FLOOR as u32 {
+                    let op = HostOp::Asset {
+                        binding: "ASSETS".into(),
+                        path: "/a".into(),
+                        head: false,
+                    };
+                    tokio::task::yield_now().await;
+                    match host.handle(op, Bytes::new()).await {
+                        Ok(HostReply::Asset { body, .. }) => keep.lock().unwrap().push(body),
+                        Err(Error::Handler(e)) if e.contains("this Worker's calls") => break,
+                        other => panic!("{other:?}"),
+                    }
+                }
+                Ok(pb::HttpResponse::default())
+            })
+        }),
+    );
+    let executor = SandboxExecutor::new(Arc::new(sandbox), Arc::new(Assets::default()));
+    let call = async |worker: &str| {
+        let spec = ExecutionSpec::Worker {
+            worker: worker.into(),
+            deployment: String::new(),
+            min_revision: 0,
+        };
+        let mut instance = executor.start(spec).await.unwrap();
+        let request = pb::HttpRequest::default().encode_to_vec();
+        instance.invoke(request).await.unwrap();
+    };
+    let held = || kept.lock().unwrap().len() as u64;
+    let whole = u64::from(WORKER_ASSET_BUDGET) / ASSET_FLOOR;
+    futures_util::future::join_all((0..100).map(|_| call("a"))).await;
+    assert_eq!(held(), whole);
+    call("b").await;
+    assert_eq!(held(), whole + u64::from(ASSET_BUDGET) / ASSET_FLOOR);
+    assert_eq!(
+        executor.asset_budgets.of("a").available_permits(),
+        0,
+        "the bodies hold it"
+    );
+    kept.lock().unwrap().clear();
+    assert_eq!(
+        executor.asset_budgets.of("a").available_permits(),
+        WORKER_ASSET_BUDGET as usize
+    );
+    call("c").await;
+    let entries: Vec<String> = executor
+        .asset_budgets
+        .0
+        .lock()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(entries, ["c"]);
+}
+
+/// Records the owner and namespace of every KV call (#191 / S-24).
+#[derive(Default)]
+struct Namespaces(Mutex<Vec<(String, String)>>);
+
+#[async_trait]
+impl Services for Namespaces {
+    async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
+        unreachable!()
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+        unreachable!()
+    }
+    async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
+        unreachable!()
+    }
+    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+        unreachable!()
+    }
+    async fn kv(&self, owner: &str, namespace: &str, _: KvOp, _: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut sent = self.0.lock().unwrap();
+        sent.push((owner.into(), namespace.into()));
+        Ok(Vec::new())
+    }
+}
+
+/// A KV binding sends its deployment's owner, only a KV binding's name resolves, and a call makes at most 1000 ops.
+#[tokio::test]
+async fn kv_bindings_carry_the_owner_and_a_call_has_at_most_1000() {
+    let services = Arc::new(Namespaces::default());
+    let gate = Gate {
+        host: Arc::new(Host {
+            storage: None,
+            settings: Arc::new(Settings {
+                bindings: vec![
+                    Binding {
+                        name: "KV".into(),
+                        kv: "namespace".into(),
+                        ..Default::default()
+                    },
+                    Binding {
+                        name: "DB".into(),
+                        d1: "database".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            deployment_id: "d".into(),
+            record: Deployment {
+                owner: "tenant".into(),
+                ..Default::default()
+            },
+            worker_assets: Semaphore::new(0).into(),
+            services: services.clone(),
+            alarm_written: AtomicBool::new(false),
+        }),
+        open: RwLock::new(true),
+        failed: Mutex::new(None),
+        d1_queries: Default::default(),
+        kv_ops: Default::default(),
+        bodies: Bodies::new(0),
+    };
+    let op = |binding: &str| {
+        serde_json::from_value::<HostOp>(
+            json!({"op": "kv", "binding": binding, "kv": "get", "key": "k"}),
+        )
+        .unwrap()
+    };
+    for name in ["DB", "OTHER"] {
+        assert!(matches!(
+            gate.handle(op(name), Bytes::new()).await,
+            Err(Error::Handler(_))
+        ));
+    }
+    assert!(services.0.lock().unwrap().is_empty());
+    for _ in 2..KV_OPS {
+        gate.handle(op("KV"), Bytes::new()).await.unwrap();
+    }
+    assert!(gate.handle(op("KV"), Bytes::new()).await.is_err());
+    let sent = services.0.lock().unwrap();
+    assert_eq!(sent.len(), KV_OPS as usize - 2);
+    assert_eq!(sent[0], ("tenant".to_owned(), "namespace".to_owned()));
+}
+
 /// Answers every D1 query with an empty result and counts them (#119 / S-11).
 #[derive(Default)]
 struct Databases(Mutex<Vec<(pb::Actor, pb::HttpRequest)>>);
@@ -389,7 +729,7 @@ impl Services for Databases {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
         unreachable!()
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
@@ -425,13 +765,20 @@ async fn d1_bindings_send_query_requests_and_a_call_has_at_most_1000() {
                 bindings: vec![binding("DB", &id), binding("BAD", "not-an-id")],
                 ..Default::default()
             }),
-            owner: "tenant".into(),
+            deployment_id: String::new(),
+            record: Deployment {
+                owner: "tenant".into(),
+                ..Default::default()
+            },
             services: services.clone(),
+            worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: AtomicBool::new(false),
         }),
         open: RwLock::new(true),
+        bodies: Bodies::new(0),
         failed: Mutex::new(None),
         d1_queries: Default::default(),
+        kv_ops: Default::default(),
     };
     let op = |binding: &str, path| HostOp::D1 {
         binding: binding.into(),
@@ -515,16 +862,17 @@ impl Services for Cache {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
         let settings = Settings {
             compatibility_date: self.date.lock().unwrap().clone(),
             ..Default::default()
         };
-        Ok(Deployment {
+        let record = Deployment {
             bundle: Hash::of(CODE).0.to_vec(),
             settings: settings.encode_to_vec(),
             ..Default::default()
-        })
+        };
+        Ok(("d".into(), record))
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(CODE))

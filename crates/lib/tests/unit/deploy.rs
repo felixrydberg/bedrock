@@ -79,13 +79,47 @@ fn a_binding_names_one_target() {
     assert!(with("ns", "").settings().is_ok());
     assert!(with("", "db").settings().is_ok());
     assert!(with("ns", "db").settings().is_err());
-    // Without an owner, a D1 binding could reach any tenant's database.
+    let mut both = with("ns", "");
+    let mut settings = Settings::decode(both.settings.as_slice()).unwrap();
+    settings.bindings[0].assets = true;
+    both.settings = settings.encode_to_vec();
+    assert!(both.settings().is_err());
+    let kv = |durable_object: &str| {
+        let mut deployment = with(durable_object, "");
+        let mut settings = Settings::decode(deployment.settings.as_slice()).unwrap();
+        settings.bindings[0].kv = "namespace".into();
+        deployment.settings = settings.encode_to_vec();
+        deployment
+    };
+    assert!(kv("").settings().is_ok());
+    assert!(kv("ns").settings().is_err());
+    // Assets and a KV namespace are two targets on one binding, and fine on two.
+    let mixed = |names: [&str; 2]| {
+        let mut deployment = kv("");
+        let mut settings = Settings::decode(deployment.settings.as_slice()).unwrap();
+        settings.bindings.push(Binding {
+            name: names[1].into(),
+            assets: true,
+            ..Default::default()
+        });
+        if names[0] == names[1] {
+            settings.bindings.pop();
+            settings.bindings[0].assets = true;
+        }
+        deployment.settings = settings.encode_to_vec();
+        deployment
+    };
+    assert!(mixed(["B", "ASSETS"]).settings().is_ok());
+    assert!(mixed(["B", "B"]).settings().is_err());
+    // A Durable Object, D1 or KV binding reaches its owner's data, so it needs one.
     let unowned = |deployment| Deployment {
         owner: String::new(),
         ..deployment
     };
-    assert!(unowned(with("ns", "")).settings().is_ok());
+    assert!(unowned(with("ns", "")).settings().is_err());
     assert!(unowned(with("", "db")).settings().is_err());
+    assert!(unowned(kv("")).settings().is_err());
+    assert!(unowned(mixed(["B", "ASSETS"])).settings().is_err());
 }
 
 /// A name binds once, so the host and the shim resolve it alike, and only a date reaches the sandbox's config.
@@ -105,6 +139,7 @@ fn binding_names_are_unique_and_the_date_is_a_date() {
             ..Default::default()
         }
         .encode_to_vec(),
+        owner: "tenant".into(),
         ..Default::default()
     };
     assert!(deployment(&["A", "B"], "").settings().is_ok());
@@ -137,22 +172,96 @@ fn a_repeated_cell_counts_once() {
 
 #[test]
 fn a_bundle_is_refused_over_the_limit_and_only_one_is_taken() {
-    let file = |path: Option<&str>, len: usize| File {
-        path: path.map(Into::into),
-        content_type: "application/javascript".into(),
-        bytes: vec![b'/'; len].into(),
+    let file = |path: Option<&str>, len: usize| {
+        File::new(
+            path.map(Into::into),
+            "application/javascript",
+            vec![b'/'; len],
+        )
     };
     let at_limit = [
         file(None, MAX_BUNDLE),
         file(Some("big.bin"), MAX_BUNDLE + 1),
     ];
     assert_eq!(
-        bundle_of(&at_limit).unwrap().map(<[u8]>::len),
+        bundle_of(&at_limit).unwrap().map(|f| f.size as usize),
         Some(MAX_BUNDLE)
     );
-    assert_eq!(bundle_of(&at_limit[1..]).unwrap(), None);
+    assert!(bundle_of(&at_limit[1..]).unwrap().is_none());
     let over = [file(None, MAX_BUNDLE + 1)];
     assert!(matches!(bundle_of(&over), Err(Error::Invalid(m)) if m.contains("limit")));
     let two = [file(None, 1), file(None, 1)];
     assert!(matches!(bundle_of(&two), Err(Error::Invalid(_))));
+}
+
+#[test]
+fn the_cron_marker_names_one_actor_in_one_region() {
+    let settings = |crons: &[&str], region: &str| Settings {
+        crons: crons.iter().map(|c| c.to_string()).collect(),
+        cron_region: region.into(),
+        ..Default::default()
+    };
+    let (with, without) = (settings(&["* * * * *"], "eu"), settings(&[], ""));
+    let elsewhere = settings(&["* * * * *"], "us");
+    let actor = |marker: Option<&str>, settings, armed| {
+        cron_actor(marker.map(str::as_bytes), settings, armed)
+    };
+    let armed = |id: &str, arming| CronActor::Armed {
+        id: id.into(),
+        arming,
+    };
+    // Schedules activate only with an actor that set its alarm: one seen now, or a marker that says so.
+    assert_eq!(actor(None, &without, None).unwrap(), CronActor::Unneeded);
+    for (marker, seen, recorded) in [
+        (None, None, None),
+        (None, Some("eu_a"), None),
+        (Some("arming/eu_a"), None, Some("eu_a")),
+        (Some("arming/eu_b"), Some("eu_a"), Some("eu_b")),
+    ] {
+        assert_eq!(
+            actor(marker, &with, seen).unwrap(),
+            CronActor::Unarmed(recorded.map(str::to_owned))
+        );
+    }
+    assert_eq!(
+        actor(Some("arming/eu_a"), &with, Some("eu_a")).unwrap(),
+        armed("eu_a", true)
+    );
+    assert_eq!(
+        actor(Some("arming/eu_a"), &without, None).unwrap(),
+        CronActor::Unneeded
+    );
+    // Later activations ask it to read again, also to stop its schedules.
+    for settings in [&with, &without] {
+        assert_eq!(
+            actor(Some("eu_a"), settings, None).unwrap(),
+            armed("eu_a", false)
+        );
+    }
+    // Refused before anything waits for an actor in the wrong region.
+    assert!(actor(Some("arming/eu_a"), &elsewhere, None).is_err());
+    assert!(actor(Some("eu_a"), &elsewhere, None).is_err());
+    assert!(actor(Some("deleting/eu_a"), &without, None).is_err());
+}
+
+#[test]
+fn settings_refuse_bad_schedules() {
+    let settings = |crons: Vec<String>, region: &str| Deployment {
+        settings: Settings {
+            crons,
+            cron_region: region.into(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        ..Default::default()
+    };
+    let every = "* * * * *".to_owned();
+    assert!(settings(vec![every.clone()], "eu").settings().is_ok());
+    assert!(settings(vec![every.clone()], "").settings().is_err());
+    assert!(settings(vec!["* * *".into()], "eu").settings().is_err());
+    assert!(
+        settings(vec![every; cron::MAX_CRONS + 1], "eu")
+            .settings()
+            .is_err()
+    );
 }

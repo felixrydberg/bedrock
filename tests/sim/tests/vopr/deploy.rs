@@ -83,8 +83,10 @@ struct Code;
 
 /// What a compute host runs Workers in: [`Code`], with the real loading of records and bundles.
 pub fn workers() -> Arc<dyn Executor> {
+    let client = Arc::new(client());
     let services = ClientServices {
-        client: Arc::new(client()),
+        directory: Arc::new(bedrock_lib::kv::DirectoryView::new(client.clone())),
+        client,
         publisher: None,
     };
     Arc::new(SandboxExecutor::new(Arc::new(Code), Arc::new(services)))
@@ -132,11 +134,8 @@ fn page(id: &str, name: &str, size: usize) -> Bytes {
 }
 
 fn files(kind: Kind, id: &str, version: Version) -> Vec<File> {
-    let file = |path: Option<&str>, bytes| File {
-        path: path.map(str::to_owned),
-        content_type: "text/plain".into(),
-        bytes,
-    };
+    let file =
+        |path: Option<&str>, bytes: Bytes| File::new(path.map(str::to_owned), "text/plain", bytes);
     let mut files = Vec::new();
     if kind != Kind::Worker {
         for (_, name) in ASSET_FILES {

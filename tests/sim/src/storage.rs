@@ -1625,8 +1625,13 @@ fn flipped(bytes: &[u8], at: usize) -> axum::body::Bytes {
 
 #[async_trait]
 impl crate::cdn::Origin for SimArtifacts {
-    async fn put(&self, hash: &crate::cdn::Hash, bytes: axum::body::Bytes) -> StorageResult<()> {
-        SimArtifacts::put(self, hash, bytes).await
+    async fn put(
+        &self,
+        hash: &crate::cdn::Hash,
+        _: u64,
+        body: crate::cdn::Body,
+    ) -> StorageResult<()> {
+        SimArtifacts::put(self, hash, crate::cdn::collect(body).await?).await
     }
     /// Refuses an artifact over the budget, as S3 does.
     async fn get(&self, hash: &crate::cdn::Hash) -> StorageResult<Option<axum::body::Bytes>> {

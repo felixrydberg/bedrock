@@ -11,7 +11,7 @@ use super::super::quorum::Reply;
 use super::super::{Event, Operation, pb, stream};
 use super::Writer;
 use super::namespace::{Namespace, State, Tailed};
-use super::types::{Ack, CommitError, MAX_BACKOFF, unavailable};
+use super::types::{Ack, CommitError, MAX_BACKOFF, STALE, fenced, unavailable};
 use crate::storage::{StorageError, StorageResult};
 
 /// One leadership: the state it rebuilt and everything it has applied since.
@@ -20,8 +20,8 @@ pub(super) struct Leader {
     pub(super) log: Arc<MemoryLog>,
     /// It applied an entry of its own term, so everything committed before is applied too.
     pub(super) ready: AtomicBool,
-    /// Another writer holds one of its databases: this leadership is stale.
-    pub(super) fenced: AtomicBool,
+    /// Another writer holds one of its databases: this leadership is stale for its term. Set by [`Self::fence`].
+    pub(super) fenced: Watched<bool>,
     pub(super) stopped: Watched<bool>,
     pub(super) applied: AtomicU64,
     pub(super) namespaces: Mutex<BTreeMap<(String, String), Arc<Namespace>>>,
@@ -44,7 +44,7 @@ impl Leader {
             term,
             log: Arc::new(MemoryLog::with_retention(clock, event_retention_ms)),
             ready: AtomicBool::new(false),
-            fenced: AtomicBool::new(false),
+            fenced: Watched::new(false),
             stopped: Watched::new(false),
             applied: AtomicU64::new(0),
             namespaces: Mutex::default(),
@@ -55,6 +55,32 @@ impl Leader {
             loading: tokio::sync::Mutex::new(()),
             records: Mutex::default(),
         }
+    }
+
+    pub(super) fn serves(&self) -> bool {
+        self.ready.load(Ordering::SeqCst) && !self.fenced.get()
+    }
+
+    /// Another writer took the namespace's store: the leadership is stale, so all of it stops serving (#205). Only for a
+    /// fence known to be another writer's, not one from this leader's own reopen ([`Namespace::discard`]).
+    pub(super) fn fence(&self, writer: &Writer, ns: &Namespace, state: &mut State) {
+        if std::mem::replace(&mut state.fenced, true) {
+            return;
+        }
+        for (_, reply, _) in std::mem::take(&mut state.waiting) {
+            let _ = reply.send(Err(CommitError::Fenced));
+        }
+        self.lost(writer, &ns.dataset, &ns.name);
+    }
+
+    /// The leadership half of [`Self::fence`], for a namespace that never finished loading.
+    fn lost(&self, writer: &Writer, dataset: &str, namespace: &str) {
+        if self.fenced.get() {
+            return;
+        }
+        tracing::error!(dataset, namespace, "write leader fenced");
+        self.fenced.update(|fenced| *fenced = true);
+        writer.started.update(|v| *v += 1);
     }
 
     pub(super) async fn stop(&self) -> Option<StorageError> {
@@ -82,6 +108,22 @@ impl Leader {
         failure
     }
 
+    /// Opens a database unless the leadership is fenced, or is while the open is under way: it would take the store from
+    /// the writer that replaced this one. Nothing recalls a request already sent, so an open can still win that race.
+    // ponytail: SlateDB has no cancellable open, so one dropped late keeps its background tasks, as a failed one does.
+    pub(super) async fn open(
+        &self,
+        writer: &Writer,
+        dataset: &str,
+        namespace: &str,
+    ) -> StorageResult<Arc<Materialized>> {
+        tokio::select! {
+            biased;
+            _ = self.fenced.wait_until(|fenced| *fenced) => Err(fenced(dataset, namespace, STALE.into())),
+            source = Materialized::open(writer.persistence.factory.as_ref(), dataset, namespace) => source.map(Arc::new),
+        }
+    }
+
     /// Opens a namespace's database and restores its durable state and retained events.
     pub(super) async fn load(
         self: &Arc<Self>,
@@ -98,9 +140,7 @@ impl Leader {
         {
             return Ok(ns.clone());
         }
-        let source = Arc::new(
-            Materialized::open(writer.persistence.factory.as_ref(), dataset, namespace).await?,
-        );
+        let source = self.open(writer, dataset, namespace).await?;
         let restored = async {
             let progress = source.progress().await?;
             let events = source.events().await?;
@@ -173,7 +213,16 @@ impl Leader {
             match self.load(writer, dataset, namespace).await {
                 Ok(ns) => return Ok(ns),
                 // Role loss reaches the Raft status at once, while the apply queue is held here.
-                Err(error) if self.stopped.get() || !writer.leads(self.term) => return Err(error),
+                Err(error)
+                    if self.stopped.get() || self.fenced.get() || !writer.leads(self.term) =>
+                {
+                    return Err(error);
+                }
+                // Loads run one at a time, so in a group of one only another writer can have fenced this one.
+                Err(error @ StorageError::Fenced(_)) if !writer.grouped() => {
+                    self.lost(writer, dataset, namespace);
+                    return Err(error);
+                }
                 Err(error) => {
                     tracing::warn!(%error, dataset, namespace, "loading a namespace for the write leader");
                     tokio::time::sleep(backoff).await;
@@ -212,8 +261,7 @@ impl Leader {
                 let _ = reply.send(result);
             }
         };
-        // A fenced leadership stays stale for its term.
-        if entry.term == self.term && !self.fenced.load(Ordering::SeqCst) {
+        if entry.term == self.term {
             self.ready.store(true, Ordering::SeqCst);
         }
         // Membership changes belong to the Raft layer.
@@ -253,8 +301,9 @@ impl Leader {
         };
         let durable_mode = writer.settings.ack == Ack::Durable;
         let mut state = ns.state.lock().unwrap();
-        if state.fenced {
-            // Another leader holds the database: this leadership is stale.
+        if self.fenced.get() {
+            // Another writer holds one of the databases: this leadership is stale. Checked under the state lock, so
+            // the persist loop leaves no answer waiting when it stops.
             drop(state);
             return answer(reply, Err(CommitError::Fenced));
         }

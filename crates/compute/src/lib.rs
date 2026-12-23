@@ -173,7 +173,7 @@ fn placement_error(status: tonic::Status) -> Error {
 /// Customer code's executor: workerd when configured, otherwise one that refuses every spec.
 fn sandbox_executor(
     config: &ComputeConfig,
-    client: &Arc<Client>,
+    directory: &Arc<bedrock_lib::kv::DirectoryView>,
     tls: Option<Arc<bedrock_lib::transport::tls::Tls>>,
     admin: &bedrock_lib::admin::Admin,
 ) -> Result<Arc<dyn Executor>, ConfigError> {
@@ -206,24 +206,26 @@ fn sandbox_executor(
             })),
             None => None,
         };
+        let client = &directory.client;
         let executor = sandbox::SandboxExecutor::new(
             Arc::new(workerd),
             Arc::new(sandbox::ClientServices {
                 client: client.clone(),
+                directory: directory.clone(),
                 publisher,
             }),
         );
         executor.register(admin, &config.node.location.cell);
         return Ok(Arc::new(executor));
     }
-    let _ = (client, tls, admin);
+    let _ = (directory, tls, admin);
     if let Some(compiled) = &config.compiled {
         compiled.validate(None)?;
     }
     Ok(Arc::new(RustExecutor::new([])))
 }
 
-/// Runs the host until Ctrl-C or SIGTERM. KV and D1 actors run here; other built-in kinds run in `builtin`. `main` and the simulation both start
+/// Runs the host until Ctrl-C or SIGTERM. KV, D1 and cron actors run here; other built-in kinds run in `builtin`. `main` and the simulation both start
 /// here.
 // ponytail: awake actors are not released on shutdown; their slots' 5 s lease lets another host claim them. Events
 // accepted before shutdown get [`bedrock_lib::transport::DRAIN`] to finish.
@@ -274,7 +276,7 @@ async fn serve(
     let placement = Cells::new(client.clone(), &node.location, siblings);
     let customer = match workers {
         Some(workers) => workers,
-        None => sandbox_executor(&config, &client, tls.clone(), &admin)?,
+        None => sandbox_executor(&config, &directory, tls.clone(), &admin)?,
     };
     let host = ActorHost::new(
         &admin,
@@ -286,6 +288,10 @@ async fn serve(
             RustExecutor::new([
                 (Kind::Kv, builtin::kv_handler(&admin, directory.clone())),
                 (Kind::D1, builtin::d1_handler(client.clone())),
+                (
+                    Kind::Cron,
+                    builtin::cron_handler(client.clone(), customer.clone()),
+                ),
             ])
             .with_fallback(builtin),
         ),

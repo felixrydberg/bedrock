@@ -16,13 +16,19 @@
 //!   several round trips is not offered.
 //! - **Bindings** are resolved by name from the deployment's [`Settings`] (decision 15). Customer code never gets an
 //!   address: a Durable Object stub's `fetch`, and a D1 binding's query ([`HostOp::D1`], #119 / S-11, at most
-//!   [`D1_QUERIES`] per call), go through this cell's Gateway to the holder (S-08).
+//!   [`D1_QUERIES`] per call), go through this cell's Gateway to the holder (S-08), which checks the owner the host
+//!   sends with each; a stub's namespace is also checked here first (#206). A KV binding ([`HostOp::Kv`], #191 /
+//!   S-24, at most [`KV_OPS`] per call) reads this cell's value cache and writes and lists through the holder. The
+//!   `ASSETS` binding (#188 / S-21, decision 17) reads the started deployment's path rows and artifacts from the CDN,
+//!   resolving a path as the Gateway does, the fallback page included; a miss is a 404 and never runs the Worker. An
+//!   asset is streamed in [`cdn::CHUNK`] ranges, each read as the code takes it, so the host never holds it whole; what
+//!   is unread is bounded per call and per Worker.
 //! - **Gates.** The actor host's event lock is the input gate. The output gate: every storage op answers after its
 //!   quorum, the reply leaves only once every op of its call has finished, and ops arriving after that are refused. A
 //!   failed storage op fails the event, whatever the code answered.
 //!
 //! Workers are not actors: [`ExecutionSpec::Worker`] reads the Worker's active (or Gateway-pinned, B-51) deployment (B-50) and its bundle from the
-//! CDN (B-35), and its calls have no storage. Customer WebSocket handlers, `ASSETS`, KV bindings, JS RPC on stubs, and
+//! CDN (B-35), and its calls have no storage. Customer WebSocket handlers, JS RPC on stubs, and
 //! restarting an awake object on a newly active deployment are follow-ups (user decision 2026-12-13).
 //!
 //! Compiled bundles (#99 / B-48): an adapter with a compiled form ([`Sandbox::runtime`]) launches [`Sandbox::compile`]'s
@@ -44,17 +50,19 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bedrock_lib::actors::{ActorId, ActorNamespace, Kind};
 use bedrock_lib::admin::Admin;
-use bedrock_lib::cdn::{self, File, Hash, Publisher};
+use bedrock_lib::cdn::{self, File, Hash, PathRow, Publisher};
 use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::GATEWAY;
 use bedrock_lib::deploy::{self, Deployment, Settings};
+use bedrock_lib::kv;
 use bedrock_lib::volume as pb;
+use futures_util::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -68,6 +76,8 @@ use tokio::sync::{OnceCell, RwLock, Semaphore};
 use tonic::{Request, Response, Status};
 
 use crate::actors::storage::{self, Storage};
+use crate::bindings::{self, KvOp};
+use crate::builtin::d1;
 use crate::runtime::{Error, ExecutionSpec, Executor, Instance};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -141,6 +151,11 @@ pub enum Target {
 pub enum Call {
     Fetch(pb::HttpRequest),
     Alarm(u64),
+    /// A Cron Trigger (S-13) and the time it was due; its response is ignored.
+    Scheduled {
+        cron: String,
+        at: u64,
+    },
 }
 
 /// The adapter contract.
@@ -177,6 +192,7 @@ pub trait Loaded: Send + Sync {
     async fn release(&self, _target: &Target) {}
 
     /// Runs `call`; every call the code makes back out goes to `host`. An alarm's response is ignored.
+    /// [`Error::Refused`] says the call certainly never reached the code.
     async fn call(
         &self,
         target: &Target,
@@ -231,6 +247,20 @@ pub enum HostOp {
         binding: String,
         path: D1Path,
     },
+    /// A KV binding's call (#191 / S-24); a put's value is the op's body.
+    Kv {
+        binding: String,
+        #[serde(flatten)]
+        call: KvOp,
+    },
+    /// The `ASSETS` binding's `fetch` (#188 / S-21); `path` is the URL's, still percent-encoded. Answers the asset, or
+    /// a 404. For a HEAD, a found asset answers its headers and [`ASSET_SIZE`] without being read.
+    Asset {
+        binding: String,
+        path: String,
+        #[serde(default)]
+        head: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -240,8 +270,67 @@ pub enum D1Path {
     Raw,
 }
 
+/// What one call's unfinished `ASSETS` bodies may cost together. Each costs its size, at least [`ASSET_FLOOR`] and at
+/// most one [`cdn::CHUNK`], which is what the host holds of it. A `fetch` over the budget fails at once rather than
+/// wait, as the code may only read the other bodies after this one.
+const ASSET_BUDGET: u32 = 64 << 20;
+const ASSET_FLOOR: u64 = 64 << 10;
+
+/// The same, for all calls of one Worker on this host, as calls are not bounded in number: what one Worker can keep
+/// from the others is this, not [`ASSET_BUDGET`] times its calls. Four calls at their whole budget, or 256 large assets
+/// being read at once: well above what reads that progress hold together, and small beside a host's memory.
+const WORKER_ASSET_BUDGET: u32 = 4 * ASSET_BUDGET;
+
+/// What is left of each Worker's [`WORKER_ASSET_BUDGET`]. Its instances and unfinished bodies hold the semaphore, so an
+/// idle Worker's entry is dead, and dropped when another Worker's is added.
+#[derive(Default)]
+struct WorkerBudgets(Mutex<BTreeMap<String, Weak<Semaphore>>>);
+
+impl WorkerBudgets {
+    fn of(&self, worker: &str) -> Arc<Semaphore> {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(budget) = all.get(worker).and_then(Weak::upgrade) {
+            return budget;
+        }
+        all.retain(|_, budget| budget.strong_count() > 0);
+        let budget = Arc::new(Semaphore::new(WORKER_ASSET_BUDGET as usize));
+        all.insert(worker.to_owned(), Arc::downgrade(&budget));
+        budget
+    }
+}
+
+/// The header with an asset's size in the answer to a HEAD, which the shim turns into `content-length`: the transport
+/// writes its own for the empty body.
+const ASSET_SIZE: &str = "bedrock-asset-size";
+
+/// An asset's bytes, read from the CDN as they are polled for.
+pub struct AssetBody(pub BoxStream<'static, Result<Bytes, Error>>);
+
+impl std::fmt::Debug for AssetBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AssetBody")
+    }
+}
+
+/// One call's `ASSETS` bodies: what is left of its [`ASSET_BUDGET`], and whether it has ended.
+struct Bodies {
+    budget: Arc<Semaphore>,
+    ended: Arc<AtomicBool>,
+}
+
+impl Bodies {
+    fn new(budget: u32) -> Self {
+        Self {
+            budget: Arc::new(Semaphore::new(budget as usize)),
+            ended: Arc::default(),
+        }
+    }
+}
+
 /// Cloudflare's D1 queries per Worker invocation (Workers Paid); a batch counts as one.
 pub const D1_QUERIES: u32 = 1000;
+/// Cloudflare's KV operations per Worker invocation; a get of several keys counts each.
+pub const KV_OPS: u32 = 1000;
 
 #[derive(Debug, Deserialize)]
 pub struct Statement {
@@ -254,6 +343,12 @@ pub struct Statement {
 pub enum HostReply {
     Json(Json),
     Response(pb::HttpResponse),
+    /// An asset of `size` bytes. Its `body` fails if a read does, and once the call has ended.
+    Asset {
+        content_type: String,
+        size: u64,
+        body: AssetBody,
+    },
 }
 
 /// The host side of the storage channel and the bindings, served outside the sandbox.
@@ -268,18 +363,41 @@ pub trait HostChannel: Send + Sync {
 pub trait Services: Send + Sync {
     /// `actor_ns/{id}`.
     async fn namespace(&self, id: &str) -> Result<ActorNamespace, Error>;
-    /// The live deployment of `worker` at `min_revision` or later: `deployment` when it is not empty, otherwise the
-    /// active one.
+    /// The live deployment of `worker` at `min_revision` or later, and its ID: `deployment` when it is not empty,
+    /// otherwise the active one.
     async fn deployment(
         &self,
         worker: &str,
         deployment: &str,
         min_revision: u64,
-    ) -> Result<Deployment, Error>;
+    ) -> Result<(String, Deployment), Error>;
+    /// `path`'s row in deployment `id`, readable from `cdn_revision`, or `None` when it has none.
+    async fn path_row(
+        &self,
+        _id: &str,
+        _path: &str,
+        _cdn_revision: u64,
+    ) -> Result<Option<PathRow>, Error> {
+        Err(Error::Unsupported("these services have no assets".into()))
+    }
+    /// The artifact with this SHA-256 and `size` in [`cdn::CHUNK`] ranges, the first already read.
+    async fn asset(&self, _hash: &Hash, _size: u64) -> Result<AssetBody, Error> {
+        Err(Error::Unsupported("these services have no assets".into()))
+    }
     /// The bundle with this SHA-256.
     async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error>;
     /// A binding's event for another actor, through this cell's Gateway; answers the actor's payload.
     async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error>;
+    /// A KV binding's call for `owner` ([`bindings::kv`]).
+    async fn kv(
+        &self,
+        _owner: &str,
+        _namespace: &str,
+        _call: KvOp,
+        _body: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        Err(Error::Unsupported("this host has no KV".into()))
+    }
     /// The compiled output cached under `key` (#99 / B-48), or `None`.
     async fn compiled(&self, _key: &Hash) -> Result<Option<Bytes>, Error> {
         Ok(None)
@@ -292,6 +410,7 @@ pub trait Services: Send + Sync {
 
 pub struct ClientServices {
     pub client: Arc<Client>,
+    pub directory: Arc<kv::DirectoryView>,
     /// Publishes compiled output; without it the host only reads the cache.
     pub publisher: Option<Arc<Publisher>>,
 }
@@ -323,6 +442,11 @@ pub fn compiled_key(bundle: &Hash, runtime: &str, compatibility_date: &str) -> H
     Hash::of(&input)
 }
 
+/// The answer for a missing namespace and for another tenant's alike.
+pub(crate) fn no_namespace(id: &str) -> Error {
+    Error::Unsupported(format!("no actor namespace {id}"))
+}
+
 fn unavailable(status: Status) -> Error {
     Error::Handler(format!("{}: {}", status.code(), status.message()))
 }
@@ -334,7 +458,7 @@ impl Services for ClientServices {
             .await
             .map_err(|e| Error::Handler(format!("actor namespace {id}: {e}")))?
             .0
-            .ok_or_else(|| Error::Unsupported(format!("no actor namespace {id}")))
+            .ok_or_else(|| no_namespace(id))
     }
 
     async fn deployment(
@@ -342,7 +466,7 @@ impl Services for ClientServices {
         worker: &str,
         deployment: &str,
         min_revision: u64,
-    ) -> Result<Deployment, Error> {
+    ) -> Result<(String, Deployment), Error> {
         // A pinned id comes with the revision its caller saw it active at, so `min_revision` already reads its live record.
         let (id, revision) = if deployment.is_empty() {
             deploy::active_at(&self.client, worker, min_revision)
@@ -358,20 +482,52 @@ impl Services for ClientServices {
             .await
             .map_err(unavailable)?
             .filter(|record| record.worker_id == worker)
+            .map(|record| (id.clone(), record))
             .ok_or_else(|| {
                 Error::Unsupported(format!("no live deployment {id} of Worker {worker}"))
             })
+    }
+
+    async fn path_row(
+        &self,
+        id: &str,
+        path: &str,
+        cdn_revision: u64,
+    ) -> Result<Option<PathRow>, Error> {
+        cdn::get_path(&self.client, deploy::ASSETS, id, path, cdn_revision)
+            .await
+            .map_err(unavailable)
+    }
+
+    async fn asset(&self, hash: &Hash, size: u64) -> Result<AssetBody, Error> {
+        let body = cdn::get_artifact_stream(self.client.clone(), *hash, size, cdn::CHUNK)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| Error::Handler("the CDN has no such artifact".into()))?;
+        Ok(AssetBody(body.map_err(unavailable).boxed()))
     }
 
     async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
         cdn::get_artifact_whole(&self.client, hash)
             .await
             .map_err(unavailable)?
-            .ok_or_else(|| Error::Handler("the CDN has no such bundle".into()))
+            .ok_or_else(|| Error::Handler("the CDN has no such artifact".into()))
     }
 
     async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
-        crate::bindings::call(&self.client, actor, payload)
+        bindings::call(&self.client, actor, payload)
+            .await
+            .map_err(unavailable)
+    }
+
+    async fn kv(
+        &self,
+        owner: &str,
+        namespace: &str,
+        call: KvOp,
+        body: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        bindings::kv(&self.directory, owner, namespace, call, body)
             .await
             .map_err(unavailable)
     }
@@ -403,11 +559,11 @@ impl Services for ClientServices {
         let Some(publisher) = &self.publisher else {
             return Ok(0);
         };
-        let file = File {
-            path: Some(COMPILED_PATH.into()),
-            content_type: "application/octet-stream".into(),
-            bytes: compiled,
-        };
+        let file = File::new(
+            Some(COMPILED_PATH.into()),
+            "application/octet-stream",
+            compiled,
+        );
         publisher
             .publish(deploy::ASSETS, &cdn::compiled_id(key), &[file])
             .await
@@ -435,6 +591,7 @@ pub struct SandboxExecutor {
     // ponytail: every Worker this host ran stays warm until the process ends; evict the least recently used once a
     // host runs more Workers than fit.
     warm: Mutex<Warm>,
+    asset_budgets: WorkerBudgets,
     instances: AtomicU64,
 }
 
@@ -446,6 +603,7 @@ impl SandboxExecutor {
             cache: Family::default(),
             compiles: Arc::new(Semaphore::new(COMPILES)),
             warm: Mutex::default(),
+            asset_budgets: WorkerBudgets::default(),
             instances: Default::default(),
         }
     }
@@ -559,14 +717,14 @@ impl SandboxExecutor {
         });
     }
 
-    /// The warm load of `worker`'s `deployment`, or of its active one when that is empty, and that deployment's owner.
+    /// The warm load of `worker`'s `deployment`, or of its active one when that is empty, and that deployment with its ID.
     async fn load(
         &self,
         worker: &str,
         deployment: &str,
         min_revision: u64,
-    ) -> Result<(Load, String), Error> {
-        let deployment = self
+    ) -> Result<(Load, String, Deployment), Error> {
+        let (id, deployment) = self
             .services
             .deployment(worker, deployment, min_revision)
             .await?;
@@ -596,13 +754,14 @@ impl SandboxExecutor {
                 Ok::<_, Error>((loaded, Arc::new(settings)))
             })
             .await?;
-        Ok((loaded.clone(), deployment.owner))
+        Ok((loaded.clone(), id, deployment))
     }
 }
 
 #[async_trait]
 impl Executor for SandboxExecutor {
     async fn start(&self, spec: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
+        let mut object = None;
         let (target, worker, deployment, min_revision, storage) = match spec {
             ExecutionSpec::Worker {
                 worker,
@@ -628,18 +787,38 @@ impl Executor for SandboxExecutor {
                     id: actor.id,
                     instance: self.instances.fetch_add(1, Ordering::Relaxed),
                 };
+                object = Some((actor.namespace, namespace.owner));
                 (target, namespace.worker, String::new(), 0, Some(storage))
             }
         };
-        let ((loaded, settings), owner) = self.load(&worker, &deployment, min_revision).await?;
+        let started = self.load(&worker, &deployment, min_revision).await;
+        let started = started.and_then(|started| match &object {
+            // Another tenant's code must not run over the namespace's storage.
+            Some((_, owner)) if *owner != started.2.owner => Err(Error::Unsupported(
+                "the Worker is not of the namespace's owner".into(),
+            )),
+            _ => Ok(started),
+        });
+        let ((loaded, settings), deployment_id, record) =
+            started.map_err(|error| match &object {
+                // The caller may be another tenant, unknown until an event: only this host's log tells it about the Worker.
+                Some((id, _)) => {
+                    tracing::warn!(namespace = %id, %worker, %error, "a Durable Object could not start");
+                    Error::Handler(format!("an object of actor namespace {id} could not start"))
+                }
+                None => error,
+            })?;
         Ok(Box::new(Running {
             loaded,
             target,
+            namespace: object.map(|(id, _)| id).unwrap_or_default(),
             host: Arc::new(Host {
                 storage,
                 settings,
-                owner,
+                deployment_id,
+                record,
                 services: self.services.clone(),
+                worker_assets: self.asset_budgets.of(&worker),
                 alarm_written: AtomicBool::new(false),
             }),
         }))
@@ -650,6 +829,8 @@ impl Executor for SandboxExecutor {
 struct Running {
     loaded: Arc<dyn Loaded>,
     target: Target,
+    /// A Durable Object's actor namespace, whose owner is its deployment's; empty for a Worker.
+    namespace: String,
     host: Arc<Host>,
 }
 
@@ -669,10 +850,20 @@ impl Running {
             open: RwLock::new(true),
             failed: Mutex::new(None),
             d1_queries: AtomicU64::new(0),
+            kv_ops: AtomicU64::new(0),
+            bodies: Bodies::new(ASSET_BUDGET),
         });
         let reply = self.loaded.call(&self.target, call, gate.clone()).await;
         // The output gate: wait for every op of this call, refuse later ones, and fail the event if storage failed.
         *gate.open.write().await = false;
+        gate.bodies.ended.store(true, Ordering::Release);
+        // Nothing ran, and a Worker keeps no instance in the process that could be lost.
+        if matches!(
+            (&self.target, &reply),
+            (Target::Worker, Err(Error::Refused(_)))
+        ) {
+            return reply;
+        }
         // A dead process lost the instance: the actor host drops this wake on a volume error, so the next event starts
         // a new one. The failed event is answered, not replayed.
         if reply.is_err() && !self.loaded.alive() {
@@ -695,9 +886,24 @@ impl Running {
 #[async_trait]
 impl Instance for Running {
     async fn invoke(&mut self, request: Vec<u8>) -> Result<Vec<u8>, Error> {
-        let request = pb::HttpRequest::decode(request.as_slice())
+        let mut request = pb::HttpRequest::decode(request.as_slice())
             .map_err(|e| Error::Handler(format!("not an HTTP request: {e}")))?;
+        // An object answers only its owner's deployments, as a D1 database does (#206). The code never sees the owner.
+        if matches!(self.target, Target::Object { .. }) {
+            if !d1::owner(&request).is_ok_and(|owner| owner == self.host.record.owner) {
+                return Err(no_namespace(&self.namespace));
+            }
+            request
+                .headers
+                .retain(|h| !h.name.eq_ignore_ascii_case(d1::OWNER));
+        }
         Ok(self.run(Call::Fetch(request)).await?.encode_to_vec())
+    }
+
+    async fn scheduled(&mut self, cron: &str, at_ms: u64) -> Result<(), Error> {
+        let cron = cron.to_owned();
+        self.run(Call::Scheduled { cron, at: at_ms }).await?;
+        Ok(())
     }
 
     async fn alarm(&mut self, at_ms: u64) -> Result<(), Error> {
@@ -722,6 +928,8 @@ struct Gate {
     open: RwLock<bool>,
     failed: Mutex<Option<Error>>,
     d1_queries: AtomicU64,
+    kv_ops: AtomicU64,
+    bodies: Bodies,
 }
 
 #[async_trait]
@@ -738,8 +946,15 @@ impl HostChannel for Gate {
                 crate::builtin::d1::sql_error("Too many API requests by single Worker invocation"),
             )));
         }
+        if matches!(op, HostOp::Kv { .. })
+            && self.kv_ops.fetch_add(1, Ordering::Relaxed) >= u64::from(KV_OPS)
+        {
+            return Err(Error::Handler(
+                "Too many API requests by single Worker invocation".into(),
+            ));
+        }
         // The permit is held until a failure is recorded, so the closing gate sees it.
-        match self.host.handle(op, body).await {
+        match self.host.handle(op, body, &self.bodies).await {
             Err(Error::Volume(error)) => {
                 let detail = format!("storage failed: {error}");
                 self.failed
@@ -758,9 +973,13 @@ struct Host {
     /// `None` for a Worker.
     storage: Option<Storage>,
     settings: Arc<Settings>,
-    /// The deployment's owner, whose databases the D1 bindings reach. The sandbox never sees it.
-    owner: String,
+    /// The deployment this instance started with, whose assets the `ASSETS` binding reads. The other bindings
+    /// reach only its owner's databases and namespaces. The sandbox never sees either.
+    deployment_id: String,
+    record: Deployment,
     services: Arc<dyn Services>,
+    /// The Worker's, shared with its other instances on this host.
+    worker_assets: Arc<Semaphore>,
     /// Set by an alarm write, so an alarm handler that set one is not cleared after it.
     alarm_written: AtomicBool,
 }
@@ -819,7 +1038,7 @@ impl Host {
         Ok(self.storage()?.sql_until(at, f).await?.map_err(sql)?.0)
     }
 
-    async fn handle(&self, op: HostOp, body: Bytes) -> Result<HostReply, Error> {
+    async fn handle(&self, op: HostOp, body: Bytes, bodies: &Bodies) -> Result<HostReply, Error> {
         let reply = match op {
             HostOp::Fetch {
                 binding,
@@ -829,6 +1048,12 @@ impl Host {
                 headers,
             } => return self.fetch(&binding, id, method, url, headers, body).await,
             HostOp::D1 { binding, path } => return self.d1(&binding, path, body).await,
+            HostOp::Kv { binding, call } => return self.kv(&binding, call, body).await,
+            HostOp::Asset {
+                binding,
+                path,
+                head,
+            } => return self.asset(&binding, &path, head, bodies).await,
             HostOp::Sql { statements } => {
                 Json::Array(self.transaction(|tx| execute(tx, &statements)).await?)
             }
@@ -876,8 +1101,8 @@ impl Host {
                     value: "application/json".into(),
                 },
                 pb::Header {
-                    name: crate::builtin::d1::OWNER.into(),
-                    value: self.owner.clone(),
+                    name: d1::OWNER.into(),
+                    value: self.record.owner.clone(),
                 },
             ],
             body: body.to_vec(),
@@ -889,6 +1114,110 @@ impl Host {
         let response = pb::HttpResponse::decode(reply.as_slice())
             .map_err(|e| Error::Handler(format!("the database answered no HTTP response: {e}")))?;
         Ok(HostReply::Response(response))
+    }
+
+    /// A KV binding's call, checked against the deployment's owner.
+    async fn kv(&self, binding: &str, call: KvOp, body: Bytes) -> Result<HostReply, Error> {
+        let binding = self
+            .settings
+            .bindings
+            .iter()
+            .find(|b| b.name == binding && !b.kv.is_empty())
+            .ok_or_else(|| Error::Handler(format!("no KV binding {binding}")))?;
+        let body = self
+            .services
+            .kv(&self.record.owner, &binding.kv, call, &body)
+            .await?;
+        Ok(HostReply::Response(pb::HttpResponse {
+            status: 200,
+            body,
+            ..Default::default()
+        }))
+    }
+
+    /// The `ASSETS` binding's answer for `path`, resolved as the Gateway resolves it. An unavailable read is an error,
+    /// never a 404.
+    async fn asset(
+        &self,
+        binding: &str,
+        path: &str,
+        head: bool,
+        bodies: &Bodies,
+    ) -> Result<HostReply, Error> {
+        self.settings
+            .bindings
+            .iter()
+            .find(|b| b.name == binding && b.assets)
+            .ok_or_else(|| Error::Handler(format!("no assets binding {binding}")))?;
+        let header = |name: &str, value: String| pb::Header {
+            name: name.into(),
+            value,
+        };
+        let plain = |status, body: &str| {
+            Ok(HostReply::Response(pb::HttpResponse {
+                status,
+                headers: vec![header("content-type", "text/plain; charset=utf-8".into())],
+                body: body.into(),
+            }))
+        };
+        let Some(path) = deploy::decode_path(path) else {
+            return plain(400, "path is not UTF-8");
+        };
+        let (id, revision) = (&self.deployment_id, self.record.cdn_revision);
+        let mut row = self
+            .services
+            .path_row(id, &deploy::asset_path(&path), revision)
+            .await?;
+        if row.is_none()
+            && let Some(fallback) = self.record.fallback_path()
+        {
+            row = self.services.path_row(id, fallback, revision).await?;
+        }
+        let Some(row) = row else {
+            return plain(404, "not found");
+        };
+        if head {
+            return Ok(HostReply::Response(pb::HttpResponse {
+                status: 200,
+                headers: vec![
+                    header("content-type", row.content_type),
+                    header(ASSET_SIZE, row.size.to_string()),
+                ],
+                body: Vec::new(),
+            }));
+        }
+        let cost = row.size.clamp(ASSET_FLOOR, cdn::CHUNK) as u32;
+        let permit = bodies
+            .budget
+            .clone()
+            .try_acquire_many_owned(cost)
+            .map_err(|_| {
+                Error::Handler("too many unread assets; read or cancel their bodies".into())
+            })?;
+        let worker_permit = self
+            .worker_assets
+            .clone()
+            .try_acquire_many_owned(cost)
+            .map_err(|_| {
+                Error::Handler(
+                    "this Worker's calls hold too many unread assets on this host; try again"
+                        .into(),
+                )
+            })?;
+        let body = self.services.asset(&row.sha256, row.size).await?.0;
+        let held = (body, (permit, worker_permit), bodies.ended.clone());
+        let body = stream::try_unfold(held, |(mut body, permit, ended)| async move {
+            if ended.load(Ordering::Acquire) {
+                return Err(Error::Handler("the event has finished".into()));
+            }
+            let piece = body.try_next().await?;
+            Ok(piece.map(|piece| (piece, (body, permit, ended))))
+        });
+        Ok(HostReply::Asset {
+            content_type: row.content_type,
+            size: row.size,
+            body: AssetBody(body.boxed()),
+        })
     }
 
     async fn fetch(
@@ -907,6 +1236,12 @@ impl Host {
             .find(|b| b.name == binding && !b.durable_object.is_empty())
             .ok_or_else(|| Error::Handler(format!("no Durable Object binding {binding}")))?;
         ActorId::hash_of(&id).map_err(|e| Error::Handler(format!("invalid object ID: {e}")))?;
+        // As for a KV binding: another tenant's namespace, or a built-in actor's, is refused before a call wakes or
+        // claims anything there, and an unreadable record fails the call unsent.
+        let namespace = self.services.namespace(&binding.durable_object).await?;
+        if namespace.owner != self.record.owner || namespace.kind != Kind::Do as i32 {
+            return Err(no_namespace(&binding.durable_object));
+        }
         let actor = pb::Actor {
             namespace: binding.durable_object.clone(),
             id,
@@ -915,8 +1250,11 @@ impl Host {
         let request = pb::HttpRequest {
             method,
             url,
+            // The object's host checks the owner again; one the customer's code sent, or passed on, is dropped.
             headers: headers
                 .into_iter()
+                .filter(|(name, _)| !name.eq_ignore_ascii_case(d1::OWNER))
+                .chain([(d1::OWNER.to_owned(), self.record.owner.clone())])
                 .map(|(name, value)| pb::Header { name, value })
                 .collect(),
             body: body.to_vec(),

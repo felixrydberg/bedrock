@@ -222,7 +222,7 @@ pub fn api(run: &Arc<Run>, name: String) -> Arc<dyn Bulks> {
 pub fn publishing(run: &Run, files: &[File]) {
     let mut published = run.cdn.published.lock().unwrap();
     for file in files {
-        published.insert(Hash::of(&file.bytes), file.bytes.clone());
+        published.insert(file.sha256, bytes_of(file));
     }
 }
 
@@ -282,11 +282,7 @@ fn files(run: &Run, id: &str) -> Vec<File> {
         let first = if rng.gen_bool(hot) { 2 } else { POOL };
         pool[rng.gen_range(0..first)].clone()
     };
-    let file = |path: Option<String>, bytes| File {
-        path,
-        content_type: "text/plain".into(),
-        bytes,
-    };
+    let file = |path: Option<String>, bytes| File::new(path, "text/plain", bytes);
     let mut files: Vec<File> = (0..ASSETS)
         .map(|k| file(Some(format!("a{k}.txt")), pick()))
         .collect();
@@ -304,9 +300,9 @@ fn files(run: &Run, id: &str) -> Vec<File> {
 
 fn row(file: &File) -> Vec<u8> {
     let row = PathRow {
-        sha256: Hash::of(&file.bytes),
+        sha256: file.sha256,
         content_type: file.content_type.clone(),
-        size: file.bytes.len() as u64,
+        size: file.size,
     };
     row.encode().unwrap()
 }
@@ -341,7 +337,7 @@ async fn lifecycle_of(run: Arc<Run>, n: usize) {
             if file.path.is_some() {
                 read(&run, &client, &id, file, published, Some(row(file))).await;
             }
-            if file.bytes.len() as u64 <= BUDGET {
+            if file.size <= BUDGET {
                 retrieve(&run, &client, file, "artifact").await;
             }
             range(&run, &client, file).await;
@@ -392,7 +388,7 @@ async fn release(
     files: &[File],
 ) -> Option<u64> {
     let mut paths: Vec<String> = files.iter().filter_map(|f| f.path.clone()).collect();
-    let mut artifacts: Vec<Hash> = files.iter().map(|f| Hash::of(&f.bytes)).collect();
+    let mut artifacts: Vec<Hash> = files.iter().map(|f| f.sha256).collect();
     if run.garbles(Garble::Release) {
         // The row stays, with its ref key, so only the release's own check can see it.
         paths.remove(0);
@@ -447,7 +443,7 @@ async fn read(
     if run.garbles(Garble::Path) {
         observed = Some(b"garbled".to_vec());
     }
-    let (revision, reference) = (found.revision, ref_key(&Hash::of(&file.bytes), id).unwrap());
+    let (revision, reference) = (found.revision, ref_key(&file.sha256, id).unwrap());
     // After the history check, so a store that served the wrong revision is reported as such.
     run.pend(
         &stream(),
@@ -462,7 +458,7 @@ async fn read(
 
 /// Retrieves `file`'s artifact by SHA-256 while its deployment references it: the published bytes.
 async fn retrieve(run: &Run, client: &Client, file: &File, request: &'static str) {
-    let sha256 = Hash::of(&file.bytes);
+    let sha256 = file.sha256;
     let Ok(found) = get_artifact(client, &sha256).await else {
         return;
     };
@@ -475,15 +471,15 @@ async fn retrieve(run: &Run, client: &Client, file: &File, request: &'static str
     }
     run.check(check_artifact(
         &sha256.to_string(),
-        &file.bytes,
+        &bytes_of(file),
         observed.as_deref(),
     ));
 }
 
 /// Retrieves a range of `file`'s artifact, which may pass its end: those published bytes.
 async fn range(run: &Run, client: &Client, file: &File) {
-    let sha256 = Hash::of(&file.bytes);
-    let size = file.bytes.len() as u64;
+    let sha256 = file.sha256;
+    let size = file.size;
     let (start, length) = {
         let mut rng = thread_rng();
         (rng.gen_range(0..size), rng.gen_range(1..=RANGE))
@@ -499,7 +495,7 @@ async fn range(run: &Run, client: &Client, file: &File) {
     {
         observed.push(b'!');
     }
-    let expected = &file.bytes[start as usize..(start + length).min(size) as usize];
+    let expected = &bytes_of(file)[start as usize..(start + length).min(size) as usize];
     run.check(check_artifact(
         &format!("{sha256} from byte {start}"),
         expected,
@@ -620,4 +616,11 @@ pub async fn converge(run: &Arc<Run>) -> Result<(), Violation> {
         }
     }
     run.failure.lock().unwrap().clone().map_or(Ok(()), Err)
+}
+
+/// The bytes of a file made from bytes, whose source answers at once.
+fn bytes_of(file: &File) -> Bytes {
+    futures_util::FutureExt::now_or_never(bedrock_lib::cdn::collect((file.source)()))
+        .expect("an in-memory source")
+        .unwrap()
 }
