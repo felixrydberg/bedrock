@@ -78,6 +78,8 @@ relays report ReportedHolds
 relays lost ReadyNotLost
 relays untargeted ConfirmedThroughTarget
 relays launder ConfirmedThroughTarget
+relays unheard ReportedCaughtUp
+relays floor ReportedCaughtUp
 materialized torn AtomicBuffered
 materialized partial AtomicDurable
 materialized half AtomicBuffered

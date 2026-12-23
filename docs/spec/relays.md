@@ -62,6 +62,14 @@ disconnection aborts recovery. No readiness follows a partial or corrupt transfe
   (follows.tla).
 - **Readiness.** The relay reports a subscriber ready for a range only after it processed every pushed set and
   then acknowledged through the head, so an acknowledgement from before a pending revoke never counts.
+- **Known heads.** That head must be the writer's (#224). A relay that restarted or lost its upstream has at most a
+  lower bound, such as the end of its replay log, and an owner that reached only that may lack writes the old owners
+  have. The writer announces each namespace's head at the start of a follow, 0 without writes, and each relay passes it on
+  in `ReplayRange`. `floor` marks a head that is only a lower bound; the relay announces again when that changes. A relay
+  forgets that it knows a head when the follow or the upstream session ends. Meanwhile no new owner becomes ready and
+  `leaving` owners keep serving; ready owners stay ready. A subscriber's own readiness (`Session::ready`) still accepts a
+  lower bound, so an upstream outage does not take restarted nodes out of service. A relay from before #224 never sets
+  `floor`, so its lower bounds count as the writer's head until every relay is upgraded.
 - **Relay side.** On every reconciliation pass each cell relay pushes its own leaf members their ranges per dataset
   from the published directory, only when a set changed. `Hub::ready` counts a member ready for a range once its
   `RangesAck` covers the latest pushed set and, in every namespace of the dataset, the range's stream finished any
@@ -102,7 +110,10 @@ coverage, queue bounds and protected bootstrap installation through disconnects.
 disconnect loses and a reconnect resends as the current set. `Receive` follows the
 range or deletes it, restarting coverage from nothing. `Report` is the relay's
 readiness, kept by the directory until a revoke: `ReportedHolds` checks that a
-reported subscriber still follows the range.
+reported subscriber still follows the range. `known` is whether the relay heard each namespace's head from the writer
+(`Hear`) since it last restarted or lost its upstream (`LoseSource`), and `ReportedCaughtUp` checks that a subscriber is
+reported only once it applied all of them (#224). Bug `unheard` takes an unknown head for 0, and `floor` takes the end of
+the relay's cache for it.
 `Split` keeps one part of a followed range, still reported ready, with its coverage only if that was validated.
 It does not prove payload routing, Rust correctness, disk checksums, fairness,
 resource limits, or the complete B-23 gate. Implementation tests must cover those.
@@ -422,6 +433,10 @@ every invariant above plus `ReadyNotLost`: 26,865,595 generated states, 2,705,82
 `relays.cfg` with unchanged bounds: 133,655,768 generated states, 12,370,838 distinct, depth 30, no violation (108 s,
 4 workers). Bug `launder` takes an untrusted part without data for a new range at revision 0 and violates
 `ConfirmedThroughTarget`. The model keeps one part: it does not check that the parts of a split fill the range.
+
+`LoseSource` and `Hear` (#224, 2026-12-23) let the relay forget and learn the writer's heads. TLC 1.8.0 checked
+`relays.cfg` with unchanged bounds and `ReportedCaughtUp`: 621,095,857 generated states, 49,483,352 distinct, depth 34,
+no violation (404 s, 4 workers). Bugs `unheard` and `floor` both violate `ReportedCaughtUp`.
 
 With the [official TLA+ release](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0)
 jar saved as `scripts/tla2tools.jar` (checked in), run from `docs/spec`:

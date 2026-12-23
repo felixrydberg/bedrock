@@ -9,9 +9,9 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 \* Bug names a deliberate bug for the check that must catch it (scripts/tlc.sh); "none" is the protocol.
 CONSTANTS MaxRevision, QueueLimit, Namespaces, Bug
 VARIABLES head, applied, queued, connected, cached, boundary, pinned, staging, retained, projected,
-          pending, ready, assigned, frames, following, reported, lost, target
+          pending, ready, assigned, frames, following, reported, lost, target, known
 vars == <<head, applied, queued, connected, cached, boundary, pinned, staging, retained, projected,
-          pending, ready, assigned, frames, following, reported, lost, target>>
+          pending, ready, assigned, frames, following, reported, lost, target, known>>
 \* #76 / B-09c: a revision is one event that may change many keys. Odd revisions change only keys outside the
 \* range, so the range receives coverage alone; even ones are bulks that change keys on both sides. The relay sends
 \* the range exactly its own operations of a revision, possibly none.
@@ -31,6 +31,8 @@ Expected(a) == {<<r, "in">> : r \in {s \in 1..a : "in" \in Ops(s)}}
 \* through it; later revisions are the ordinary live tail. Waiting for the live head instead never ends
 \* while writes keep arriving faster than acknowledgements return, and the recovery holds its relay slot
 \* meanwhile (#77 / B-58, VOPR seed 229).
+\* known: whether the relay's head of the namespace came from the writer over its current upstream follow, and so
+\* counts for readiness. Otherwise it holds at most a lower bound, such as the end of its replay log (#224).
 Caught == \A n \in Namespaces : applied[n] = head[n]
 Sent(n) == applied[n] + Cardinality({i \in 1..Len(queued) : queued[i].ns = n})
 Init == /\ head = [n \in Namespaces |-> 0] /\ applied = [n \in Namespaces |-> 0]
@@ -40,13 +42,13 @@ Init == /\ head = [n \in Namespaces |-> 0] /\ applied = [n \in Namespaces |-> 0]
         /\ boundary = [n \in Namespaces |-> 0] /\ pinned = FALSE /\ staging = FALSE
         /\ pending = FALSE /\ ready = FALSE
         /\ assigned = FALSE /\ frames = <<>> /\ following = FALSE /\ reported = FALSE
-        /\ lost = FALSE /\ target = [n \in Namespaces |-> 0]
+        /\ lost = FALSE /\ target = [n \in Namespaces |-> 0] /\ known = [n \in Namespaces |-> FALSE]
 Commit(n) == /\ head[n] < MaxRevision /\ head' = [head EXCEPT ![n] = @ + 1]
              /\ cached' = [cached EXCEPT ![n] = @ \cup {head[n] + 1}]
              /\ retained' = [retained EXCEPT ![n] = @ \cup {head[n] + 1}]
              /\ ready' = FALSE
              /\ UNCHANGED <<applied, queued, connected, boundary, pinned, staging, projected, pending,
-                            assigned, frames, following, reported, lost, target>>
+                            assigned, frames, following, reported, lost, target, known>>
 \* Coverage of each namespace travels in order; namespaces interleave.
 Send(n) == /\ connected /\ following /\ ~staging /\ Sent(n) < head[n]
            /\ Len(queued) < QueueLimit
@@ -54,7 +56,7 @@ Send(n) == /\ connected /\ following /\ ~staging /\ Sent(n) < head[n]
            /\ LET r == Sent(n) + IF Bug = "skip" THEN 2 ELSE 1
               IN queued' = Append(queued, [ns |-> n, r |-> r, ops |-> Filtered(r)])
            /\ UNCHANGED <<head, applied, connected, cached, boundary, pinned, staging, retained, projected,
-                          pending, ready, assigned, frames, following, reported, lost, target>>
+                          pending, ready, assigned, frames, following, reported, lost, target, known>>
 \* A receiver whose storage was lost drains coverage until a fresh baseline installs.
 ApplyCoverage == LET q == Head(queued) IN
                  /\ ~lost /\ Len(queued) > 0 /\ q.r = applied[q.ns] + 1
@@ -62,65 +64,65 @@ ApplyCoverage == LET q == Head(queued) IN
                  /\ projected' = IF Bug = "payload" THEN projected
                                  ELSE [projected EXCEPT ![q.ns] = @ \cup {<<q.r, k>> : k \in q.ops}]
                  /\ UNCHANGED <<head, connected, cached, boundary, pinned, staging, retained, pending, ready,
-                                assigned, frames, following, reported, lost, target>>
+                                assigned, frames, following, reported, lost, target, known>>
 \* Disconnect aborts staging and releases the leases; an unconfirmed install stays pending.
 \* Unprocessed pushes are lost; the next session starts with the full pushed set.
 Disconnect == /\ connected /\ connected' = FALSE /\ queued' = <<>>
               /\ pinned' = FALSE /\ staging' = FALSE /\ ready' = FALSE /\ frames' = <<>>
               /\ UNCHANGED <<head, applied, cached, boundary, retained, projected, pending,
-                             assigned, following, reported, lost, target>>
+                             assigned, following, reported, lost, target, known>>
 Reconnect == /\ ~connected /\ connected' = TRUE /\ frames' = <<assigned>>
              /\ UNCHANGED <<head, applied, queued, cached, boundary, pinned, staging, retained, projected,
-                            pending, ready, assigned, following, reported, lost, target>>
+                            pending, ready, assigned, following, reported, lost, target, known>>
 \* The leases expire without a disconnect; an unfinished transfer aborts.
 ExpireLease == /\ pinned /\ pinned' = FALSE /\ staging' = (Bug = "lease" /\ staging)
                /\ UNCHANGED <<head, applied, queued, connected, cached, boundary, retained, projected, pending,
-                              ready, assigned, frames, following, reported, lost, target>>
+                              ready, assigned, frames, following, reported, lost, target, known>>
 Evict(n) == /\ \E r \in cached[n] : cached' = [cached EXCEPT ![n] = @ \ {r}]
             /\ UNCHANGED <<head, applied, queued, connected, boundary, pinned, staging, retained, projected,
-                           pending, ready, assigned, frames, following, reported, lost, target>>
+                           pending, ready, assigned, frames, following, reported, lost, target, known>>
 GC(n) == /\ \E r \in retained[n] : /\ (~pinned \/ r <= boundary[n] \/ Bug = "gc")
                                     /\ retained' = [retained EXCEPT ![n] = @ \ {r}]
          /\ UNCHANGED <<head, applied, queued, connected, cached, boundary, pinned, staging, projected,
-                        pending, ready, assigned, frames, following, reported, lost, target>>
+                        pending, ready, assigned, frames, following, reported, lost, target, known>>
 \* One transfer covers the range in every namespace, each at its own boundary.
 BeginBootstrap == /\ connected /\ following /\ ~staging /\ boundary' = head
                   /\ staging' = TRUE /\ pinned' = TRUE /\ queued' = <<>> /\ ready' = FALSE
                   /\ UNCHANGED <<head, applied, cached, retained, connected, projected, pending,
-                                 assigned, frames, following, reported, lost, target>>
+                                 assigned, frames, following, reported, lost, target, known>>
 \* Validated atomic installation of every namespace. It does not confirm recovery.
 InstallValidated == /\ staging /\ pinned /\ \A n \in Namespaces : boundary[n] >= applied[n]
                     /\ applied' = boundary /\ staging' = FALSE /\ pending' = TRUE /\ target' = head
                     /\ projected' = [n \in Namespaces |-> Expected(boundary[n])] /\ lost' = FALSE
                     /\ UNCHANGED <<head, queued, connected, cached, boundary, pinned, retained, ready,
-                                   assigned, frames, following, reported>>
+                                   assigned, frames, following, reported, known>>
 \* The source's recovered Range: catch-up through the target was acknowledged under valid leases. Bug
 \* "untargeted" confirms the baseline alone.
 Confirm == /\ connected /\ pinned /\ pending /\ ~staging /\ ~lost
            /\ (\A n \in Namespaces : applied[n] >= target[n]) \/ Bug = "untargeted"
            /\ pending' = FALSE /\ pinned' = FALSE
            /\ UNCHANGED <<head, applied, queued, connected, cached, boundary, staging, retained, projected, ready,
-                          assigned, frames, following, reported, lost, target>>
+                          assigned, frames, following, reported, lost, target, known>>
 \* Local storage is recreated empty for a rebuild. The receiver keeps its cursors but abandons any transfer
 \* and must install and confirm a fresh validated baseline before it is ready again.
 LoseLocal == /\ lost' = TRUE /\ projected' = [n \in Namespaces |-> {}] /\ queued' = <<>>
              /\ staging' = FALSE /\ pending' = (Bug # "lost" \/ pending) /\ ready' = FALSE
              /\ UNCHANGED <<head, applied, connected, cached, boundary, pinned, retained,
-                            assigned, frames, following, reported, target>>
+                            assigned, frames, following, reported, target, known>>
 \* The receiver's local readiness check.
 BecomeReady == /\ connected /\ following /\ ~staging /\ (~pending \/ Bug = "unconfirmed") /\ Caught /\ ~ready /\ ready' = TRUE
                /\ UNCHANGED <<head, applied, queued, connected, cached, boundary, pinned, staging, retained,
-                              projected, pending, assigned, frames, following, reported, lost, target>>
+                              projected, pending, assigned, frames, following, reported, lost, target, known>>
 \* The relay pushes the range (the directory made the subscriber an owner) or drops it (the
 \* directory removed it). Either clears the reported readiness of the earlier assignment.
 Assign == /\ connected /\ ~assigned /\ Len(frames) < QueueLimit
           /\ assigned' = TRUE /\ frames' = Append(frames, TRUE) /\ reported' = FALSE
           /\ UNCHANGED <<head, applied, queued, connected, cached, boundary, pinned, staging, retained,
-                         projected, pending, ready, following, lost, target>>
+                         projected, pending, ready, following, lost, target, known>>
 Revoke == /\ connected /\ assigned /\ Len(frames) < QueueLimit
           /\ assigned' = FALSE /\ frames' = Append(frames, FALSE) /\ reported' = (Bug = "report" /\ reported)
           /\ UNCHANGED <<head, applied, queued, connected, cached, boundary, pinned, staging, retained,
-                         projected, pending, ready, following, lost, target>>
+                         projected, pending, ready, following, lost, target, known>>
 \* The subscriber processes pushes in order. A revoke (confirmed against its own directory
 \* view, membership.tla) deletes the range: its coverage restarts from nothing.
 Receive == /\ frames # <<>> /\ frames' = Tail(frames)
@@ -131,7 +133,7 @@ Receive == /\ frames # <<>> /\ frames' = Tail(frames)
                    /\ applied' = [n \in Namespaces |-> 0] /\ projected' = [n \in Namespaces |-> {}]
                    /\ pinned' = FALSE /\ staging' = FALSE /\ pending' = FALSE /\ ready' = FALSE
                    /\ lost' = FALSE /\ target' = [n \in Namespaces |-> 0]
-           /\ UNCHANGED <<head, connected, cached, boundary, retained, assigned, reported>>
+           /\ UNCHANGED <<head, connected, cached, boundary, retained, assigned, reported, known>>
 \* The directory re-cuts the range and the subscriber keeps this part (#219): its coverage only if that was validated.
 \* An untrusted part stays untrusted and recovers. The old range's transfer is abandoned, and a part cut during one is
 \* untrusted too. The relay still reports the subscriber, which owned the whole range. Bug "launder" takes an untrusted
@@ -141,21 +143,36 @@ Split == LET launder == Bug = "launder" /\ (pending \/ lost) /\ \A n \in Namespa
          /\ IF launder THEN /\ applied' = [n \in Namespaces |-> 0] /\ pending' = FALSE /\ lost' = FALSE
                        ELSE pending' = (pending \/ staging) /\ UNCHANGED <<applied, lost>>
          /\ UNCHANGED <<head, connected, cached, boundary, retained, projected, assigned, frames, following,
-                        reported, target>>
-\* The relay's readiness, shared with the publisher: confirmed and caught up, counting only
-\* acknowledgements sent after the subscriber processed every push.
-Report == /\ connected /\ assigned /\ frames = <<>> /\ ~staging /\ ~pending /\ Caught /\ ~reported
+                        reported, target, known>>
+\* The relay restarts or loses its upstream: it no longer knows any head. A subscriber already reported stays so.
+LoseSource == /\ known # [n \in Namespaces |-> FALSE] /\ known' = [n \in Namespaces |-> FALSE]
+              /\ UNCHANGED <<head, applied, queued, connected, cached, boundary, pinned, staging, retained,
+                             projected, pending, ready, assigned, frames, following, reported, lost, target>>
+\* The upstream announces the writer's head, 0 for a namespace without writes; deliveries keep it current.
+Hear(n) == /\ ~known[n] /\ known' = [known EXCEPT ![n] = TRUE]
+           /\ UNCHANGED <<head, applied, queued, connected, cached, boundary, pinned, staging, retained,
+                          projected, pending, ready, assigned, frames, following, reported, lost, target>>
+\* The relay's readiness, shared with the publisher: confirmed and caught up with heads the relay knows, counting only
+\* acknowledgements sent after the subscriber processed every push. Bug "unheard" takes an unknown head for 0, and
+\* "floor" takes the end of the relay's cache for it.
+Floor(n) == IF cached[n] = {} THEN 0 ELSE CHOOSE r \in cached[n] : \A s \in cached[n] : s <= r
+ReportCaught(n) == \/ known[n] /\ applied[n] = head[n]
+                   \/ ~known[n] /\ Bug = "unheard"
+                   \/ ~known[n] /\ Bug = "floor" /\ applied[n] >= Floor(n)
+Report == /\ connected /\ assigned /\ frames = <<>> /\ ~staging /\ ~pending /\ ~reported
+          /\ \A n \in Namespaces : ReportCaught(n)
           /\ reported' = TRUE
           /\ UNCHANGED <<head, applied, queued, connected, cached, boundary, pinned, staging, retained,
-                         projected, pending, ready, assigned, frames, following, lost, target>>
-Next == \/ \E n \in Namespaces : Commit(n) \/ Send(n) \/ Evict(n) \/ GC(n)
+                         projected, pending, ready, assigned, frames, following, lost, target, known>>
+Next == \/ \E n \in Namespaces : Commit(n) \/ Send(n) \/ Evict(n) \/ GC(n) \/ Hear(n)
         \/ ApplyCoverage \/ Disconnect \/ Reconnect \/ ExpireLease
         \/ BeginBootstrap \/ InstallValidated \/ Confirm \/ BecomeReady
-        \/ Assign \/ Revoke \/ Receive \/ Report \/ LoseLocal \/ Split
+        \/ Assign \/ Revoke \/ Receive \/ Report \/ LoseLocal \/ Split \/ LoseSource
 Spec == Init /\ [][Next]_vars
 TypeOK == /\ \A n \in Namespaces : applied[n] \in 0..head[n] /\ head[n] \in 0..MaxRevision
                                    /\ cached[n] \subseteq 1..head[n]
           /\ Len(queued) <= QueueLimit /\ Len(frames) <= QueueLimit
+          /\ known \in [Namespaces -> BOOLEAN]
           /\ pending \in BOOLEAN /\ ready \in BOOLEAN /\ reported \in BOOLEAN /\ lost \in BOOLEAN
 OrderedCoverage == \A i \in 1..Len(queued) :
                     queued[i].r = applied[queued[i].ns]
@@ -171,4 +188,6 @@ ReportedHolds == reported => (assigned /\ following)
 ReadyNotLost == ready => ~lost
 \* A confirmed baseline released its leases only after the tail they protected was applied.
 ConfirmedThroughTarget == (following /\ ~pending /\ ~lost) => \A n \in Namespaces : applied[n] >= target[n]
+\* A subscriber becomes reported only once it applied every namespace through the writer's head (#224).
+ReportedCaughtUp == [][(~reported /\ reported') => Caught]_vars
 =============================================================================

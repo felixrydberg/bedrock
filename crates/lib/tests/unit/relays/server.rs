@@ -12,6 +12,12 @@ fn hub() -> Hub {
     )
 }
 
+/// The upstream announces the writer's head.
+fn hear(hub: &Hub, key: &Key, head: u64) {
+    hub.observe_head(key, head);
+    hub.set_known(key, true);
+}
+
 fn replay_event(sequence: u64) -> Event {
     Event {
         dataset: "auth".into(),
@@ -980,7 +986,7 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
         ("quicksilver".to_string(), "infrastructure".to_string()),
         Some(whole),
     );
-    hub.observe_head(&site.0, 5);
+    hear(&hub, &site.0, 5);
     let ranges = |dataset: &str, revision| pb::Ranges {
         generations: Vec::new(),
         dataset: dataset.into(),
@@ -1065,6 +1071,12 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
         (me.clone(), "quicksilver".to_string()),
         vec![(whole.0, whole.1, 0)],
     )]);
+    assert!(
+        hub.ready().is_empty(),
+        "no head for `deployments` yet (#224)"
+    );
+    let empty = ("quicksilver".to_string(), "deployments".to_string());
+    hear(&hub, &empty, 0);
     assert_eq!(hub.ready(), expected);
     set(&|i| i.confirming = true);
     assert!(
@@ -1099,10 +1111,14 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
     hub.ranges_acked(1, held(3));
     assert_eq!(hub.ready(), expected, "`deployments` is not followed yet");
     follow("deployments");
+    hub.ranges_acked(1, held(3));
+    assert_eq!(hub.ready(), expected, "the head was never heard (#224)");
+    let deployments = (("cdn".to_string(), "deployments".to_string()), Some(whole));
+    hear(&hub, &deployments.0, 0);
     assert_eq!(
         hub.ready(),
         expected,
-        "streams done, and no report sent since"
+        "the report was read while the head was unknown"
     );
     hub.ranges_acked(1, held(2));
     assert_eq!(hub.ready(), expected, "a report of an older set");
@@ -1115,10 +1131,6 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
     assert_eq!(hub.ready(), expected, "the latest report holds nothing");
     hub.ranges_acked(1, held(3));
     assert_eq!(hub.ready(), both);
-    // An unknown head fixed no target: a head learned later must still be reached.
-    let deployments = (("cdn".to_string(), "deployments".to_string()), Some(whole));
-    hub.observe_head(&deployments.0, 4);
-    assert_eq!(hub.ready(), expected, "behind the head learned later");
     let at = |acked| {
         hub.0
             .subscribers
@@ -1131,14 +1143,6 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
             .unwrap()
             .acked = acked
     };
-    at(4);
-    assert_eq!(
-        hub.ready(),
-        expected,
-        "the report was read while the head was unknown"
-    );
-    hub.ranges_acked(1, held(3));
-    assert_eq!(hub.ready(), both);
     // A bootstrap discards the report read before it: the span waits for one read after it caught up.
     let begin = pb::RelayFrame {
         kind: Some(pb::relay_frame::Kind::Bootstrap(pb::Bootstrap {
@@ -1169,6 +1173,152 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
     assert_eq!(hub.ready(), expected, "the report was read behind the head");
     hub.ranges_acked(1, held(3));
     assert_eq!(hub.ready(), both);
+}
+
+/// #224: a head the relay did not hear from the writer, such as the end of its replay log, makes no member ready.
+#[tokio::test]
+async fn a_member_becomes_ready_only_against_the_writers_head() {
+    let replay = Replay::open(
+        Arc::new(crate::storage::memory::MemoryEngine::new("replay")),
+        Default::default(),
+    )
+    .unwrap();
+    for sequence in 1..=20 {
+        replay.append(&replay_event(sequence), 20).unwrap();
+    }
+    let hub = Hub::relay(
+        "cell".into(),
+        1,
+        Arc::new(Peers::new(&Admin::new())),
+        Vec::new(),
+        Vec::new(),
+        Some(Arc::new(replay)),
+    );
+    let key: Key = ("auth".into(), "keys".into());
+    let stream = (key.clone(), Some((0, 0)));
+    let join = |id, acked| {
+        let (frames, _) = subscriber(&hub, id, MAX_EVENTS);
+        let node = format!("n{id}");
+        {
+            let mut subscribers = hub.0.subscribers.lock().unwrap();
+            let sub = subscribers.get_mut(&id).unwrap();
+            sub.member = Some(member(&node, pb::member::Status::Ready));
+            let mut interest = sub.follows.remove(&(key.clone(), None)).unwrap();
+            interest.acked = acked;
+            sub.follows.insert(stream.clone(), interest);
+        }
+        let member = ("kv".to_string(), node);
+        let set = pb::Ranges {
+            dataset: "auth".into(),
+            revision: 1,
+            spans: vec![pb::Span { start: 0, end: 0 }],
+            ..Default::default()
+        };
+        hub.push_ranges(&member, set);
+        let ack = pb::RangesAck {
+            dataset: "auth".into(),
+            revision: 1,
+            ..Default::default()
+        };
+        hub.ranges_acked(id, ack);
+        frames
+    };
+    let ack = |id, acked| {
+        let mut subscribers = hub.0.subscribers.lock().unwrap();
+        let follows = &mut subscribers.get_mut(&id).unwrap().follows;
+        follows.get_mut(&stream).unwrap().acked = acked;
+    };
+    let ready = || -> Vec<String> { hub.ready().into_keys().map(|((_, node), _)| node).collect() };
+
+    let _first = join(1, 20);
+    assert_eq!(hub.source_head(&key), Some(20), "the end of the replay log");
+    assert!(ready().is_empty(), "the writer may be past the replay log");
+    hear(&hub, &key, 26);
+    assert!(ready().is_empty(), "behind the writer");
+    ack(1, 26);
+    assert_eq!(ready(), ["n1"]);
+    // Losing the upstream keeps who is ready and holds back who is not.
+    hub.set_known(&key, false);
+    let _second = join(2, 26);
+    assert_eq!(ready(), ["n1"]);
+    // Deliveries move a known head on: a new stream has to reach the latest.
+    hear(&hub, &key, 26);
+    hub.observe_head(&key, 30);
+    assert_eq!(ready(), ["n1"]);
+    ack(2, 30);
+    assert_eq!(ready(), ["n1", "n2"]);
+}
+
+/// #224: a relay's head counts as the writer's only while its current upstream follow says so.
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn a_relay_knows_the_head_only_while_its_upstream_does() {
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+    let peers = || Arc::new(Peers::new(&Admin::new()));
+    let top = Hub::relay("top".into(), 3, peers(), Vec::new(), Vec::new(), None);
+    let key: Key = ("auth".into(), "keys".into());
+    top.publish(replay_event(1));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(pb::relay_server::RelayServer::new(top.clone()))
+            .serve_with_incoming_shutdown(
+                tokio_stream::wrappers::TcpListenerStream::new(listener),
+                async { drop(stopped.await) },
+            ),
+    );
+    let cell = Hub::relay("cell".into(), 1, peers(), vec![address], Vec::new(), None);
+    let (_frames, _) = subscriber(&cell, 1, MAX_EVENTS);
+    let upstream = cell.start();
+
+    until("the lower bound", || cell.source_head(&key) == Some(1)).await;
+    assert!(!cell.knows_head(&key), "the top never heard the writer");
+    top.set_known(&key, true);
+    until("the writer's head", || cell.knows_head(&key)).await;
+    top.set_known(&key, false);
+    until("the top's loss", || !cell.knows_head(&key)).await;
+    top.set_known(&key, true);
+    until("the writer's head again", || cell.knows_head(&key)).await;
+
+    // The end of the follow forgets it, and the next follow asks anew.
+    cell.unfollow(
+        1,
+        pb::Unfollow {
+            dataset: key.0.clone(),
+            namespace: key.1.clone(),
+            span: None,
+        },
+    );
+    until("the unfollow", || !cell.knows_head(&key)).await;
+    let follow = pb::Follow {
+        dataset: key.0.clone(),
+        namespace: key.1.clone(),
+        from: 2,
+        ..Default::default()
+    };
+    cell.follow(1, follow, Vec::new(), false).await;
+    until("the next follow", || cell.knows_head(&key)).await;
+
+    // So does the end of the session.
+    stop.send(()).unwrap();
+    let sessions: Vec<u64> = top.0.subscribers.lock().unwrap().keys().copied().collect();
+    for id in sessions {
+        top.remove(id);
+    }
+    until("the lost upstream", || !cell.knows_head(&key)).await;
+    assert_eq!(cell.source_head(&key), Some(1), "still a lower bound");
+    upstream.abort();
+    served.abort();
 }
 
 fn caller(service: &str, cell: &str, node_id: &str) -> Caller {
