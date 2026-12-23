@@ -785,7 +785,8 @@ pub type Changes = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 /// Why a publish or release stopped. Nothing it wrote needs undoing: rerun it, or release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    /// The request can never succeed: a malformed key or row, a duplicate path, or a change over the bulk cap.
+    /// The request can never succeed: a malformed key or row, a duplicate path, a change over the bulk cap, or an artifact
+    /// that is not the bytes claimed or is larger than the origin takes.
     Invalid(String),
     /// S3 or the write API failed after every attempt; a rerun may succeed.
     Unavailable(String),
@@ -1059,7 +1060,10 @@ impl Publisher {
                 .put(&file.sha256, file.size, body)
                 .await
                 .map_err(|e| match e {
-                    StorageError::Corruption(_) => Error::Invalid(e.to_string()),
+                    // Other bytes than claimed, or an artifact larger than the origin takes.
+                    StorageError::Corruption(_) | StorageError::Unsupported(_) => {
+                        Error::Invalid(e.to_string())
+                    }
                     e => Error::Unavailable(e.to_string()),
                 })
         })

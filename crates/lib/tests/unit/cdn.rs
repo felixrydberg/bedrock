@@ -773,6 +773,26 @@ mod multipart {
         }
     }
 
+    /// S3 takes at most 10,000 parts, and no retry changes that.
+    #[tokio::test(start_paused = true)]
+    async fn an_artifact_too_large_for_s3_is_refused_without_a_retry() {
+        let world = World::new();
+        let opened = Arc::<AtomicUsize>::default();
+        let opens = opened.clone();
+        let file = File {
+            size: 10_000 * PART + 1,
+            source: Arc::new(move || {
+                opens.fetch_add(1, Ordering::SeqCst);
+                Box::pin(stream::pending())
+            }),
+            ..file(Some("huge.bin"), "")
+        };
+        let refused = world.publish(file).await;
+        assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+        world.assert_nothing_published().await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_failed_or_cancelled_upload_is_aborted_and_leaves_nothing() {
         // `then` what the source does after two pieces past the first part.
