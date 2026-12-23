@@ -1976,6 +1976,46 @@ fn splitting_a_range_without_a_consumer_follows_its_part_from_a_fresh_baseline()
     assert!(!part.validated());
 }
 
+/// #227: in an engine that was emptied, a namespace that had not recovered yet left no mark. Split without a consumer, the
+/// part follows it from a fresh baseline too: followed from revision 1, it never asked for the recovery it needs.
+#[test]
+fn splitting_a_range_of_an_emptied_engine_recovers_its_unmarked_namespaces() {
+    use pb::relay_request::Kind;
+    let kept = only(b"k");
+    let engine: Arc<dyn StorageEngine> = Arc::new(MemoryEngine::new("quicksilver"));
+    let mut stored = WriteBatch::default();
+    stored
+        .set_revision(marker_prefix("quicksilver", (0, 0)) + "deployments", 1)
+        .set_revision(crate::health::storage::EMPTIED, 1);
+    engine.write(stored).unwrap();
+    let mut pushed = revoke_state(&engine, (0, 0));
+    pushed.groups.clear();
+    let change = ranges::Change {
+        held: (0, 0),
+        kept: vec![kept],
+        dropped: vec![(0, kept.0), (kept.1, 0)],
+    };
+    let mut consumers = BTreeMap::new();
+    let requests = narrow(
+        "quicksilver",
+        &engine,
+        ranges::confirm(Some(&replaced()), "me", &change, &Default::default()).unwrap(),
+        &mut consumers,
+        &mut pushed,
+        &Mutex::new(Progress::default()),
+        &Watched::new(0),
+    )
+    .unwrap();
+    let Some(Kind::Follow(follow)) = requests.last() else {
+        panic!("expected a follow");
+    };
+    assert_eq!(
+        follow.from_namespaces,
+        BTreeMap::from([("deployments".into(), 0), ("infrastructure".into(), 0)])
+    );
+    assert!(consumers.values().all(|consumer| !consumer.validated()));
+}
+
 /// A held range without a consumer that stored a confirmed position keeps it through a split, as it would through a restart.
 /// If the parts cannot be read back after the split committed, no group is left without its consumers: a reconnect would
 /// follow it from revision 1. The next pushed set adds the part again, and it still has its position.
