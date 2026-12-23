@@ -313,7 +313,7 @@ pub enum Garble {
     DeletedRead,
     /// A Quicksilver or CDN read's value, reported missing.
     Get,
-    /// A CDN publish leaves out one file (#85 / B-59).
+    /// A CDN publish leaves out one file's path row (#85 / B-59).
     Publish,
     /// A CDN release leaves one path row and its ref key behind.
     Release,
