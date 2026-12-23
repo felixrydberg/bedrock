@@ -402,15 +402,18 @@ fn the_lease_deadline_follows_the_second_newest_acknowledged_heartbeat() {
         };
         let slots = [slot(0), slot(1), slot(2)];
         let _joined = host.join(&slots, &pb::Actor::default());
-        assert_eq!(host.deadline(&slots), None, "no acknowledgement yet");
         let now = bedrock_lib::monotonic_now();
+        let slots = slots.map(|slot| (slot, now));
+        assert_eq!(host.deadline(&slots), None, "no acknowledgement yet");
         let sent = [
             now,
             now + Duration::from_secs(1),
             now + Duration::from_secs(2),
         ];
-        for (slot, sent) in slots.iter().zip(sent) {
-            host.lock().get_mut(&slot.address).unwrap().acked = Some(sent);
+        for ((slot, _), sent) in slots.iter().zip(sent) {
+            let mut nodes = host.lock();
+            let node = nodes.get_mut(&slot.address).unwrap();
+            (node.run, node.acked) = (Some(now), Some(sent));
         }
         // Two slots must have acknowledged within FENCE: the lease ends FENCE after the second newest.
         assert_eq!(host.deadline(&slots), Some(sent[1] + FENCE));
@@ -418,7 +421,7 @@ fn the_lease_deadline_follows_the_second_newest_acknowledged_heartbeat() {
 }
 
 /// A writer over unreachable slots whose heartbeats all count as just acknowledged, with no slot tasks.
-fn writer(state: State) -> Writer {
+fn writer(mut state: State) -> Writer {
     let peers = Arc::new(bedrock_lib::transport::Peers::new(
         &bedrock_lib::admin::Admin::new(),
     ));
@@ -434,9 +437,11 @@ fn writer(state: State) -> Writer {
         },
     });
     let joined = host.join(&slots, &pb::Actor::default());
+    let now = bedrock_lib::monotonic_now();
     for node in host.lock().values_mut() {
-        node.acked = Some(bedrock_lib::monotonic_now());
+        (node.run, node.acked) = (Some(now), Some(now));
     }
+    state.proof = [Some(now); SLOTS];
     Writer {
         shared: Arc::new(Shared {
             joined,
@@ -501,17 +506,21 @@ fn a_writer_with_fewer_than_two_slots_taking_appends_stops_serving() {
     });
 }
 
-/// #217: a slot that has not taken the claim would let another host claim, so its heartbeats hold no lease.
+/// #217: a slot that has not taken the claim would let another host claim, and so would one whose heartbeats paused since
+/// it last showed its promise. Neither holds the lease.
 #[test]
-fn a_slot_that_has_not_taken_the_claim_holds_no_lease() {
+fn a_slot_without_a_proof_from_this_run_of_heartbeats_holds_no_lease() {
     runtime().block_on(async {
         let writer = writer(state(1, 0));
-        writer.shared.lock().granted[2] = false;
-        assert!(writer.serving());
-        let gone = writer.shared.joined.slots[1].address.clone();
-        let mut nodes = writer.shared.joined.host.lock();
-        nodes.get_mut(&gone).unwrap().acked = None;
-        drop(nodes);
+        let host = &writer.shared.joined.host;
+        let slots = &writer.shared.joined.slots;
+        let sent = writer.shared.lock().proof[2].take();
+        assert!(host.unproven(&slots[2], None));
+        assert!(!host.unproven(&slots[1], sent));
+        assert!(writer.serving(), "slots 0 and 1 hold the lease");
+        let later = sent.unwrap() + Duration::from_millis(1);
+        host.lock().get_mut(&slots[1].address).unwrap().run = Some(later);
+        assert!(host.unproven(&slots[1], sent));
         assert!(
             !writer.serving(),
             "only slot 0 refuses another host's claim"

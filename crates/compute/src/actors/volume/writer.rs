@@ -124,7 +124,8 @@ impl Writer {
         // Leaves the heartbeat set on every early return and on cancellation.
         let mut joined = host.join(&slots, &actor);
         host.beat_all(&slots).await;
-        if host.live(&slots) < 2 {
+        let now = bedrock_lib::monotonic_now();
+        if host.live(&slots.clone().map(|slot| (slot, now))) < 2 {
             return Err(Error::Unavailable(
                 "fewer than two slots answered a heartbeat".into(),
             ));
@@ -182,6 +183,7 @@ impl Writer {
                 continue;
             }
             joined.claimed.push(epoch);
+            let sent = bedrock_lib::monotonic_now();
             let claims =
                 slots.iter().map(|slot| {
                     let (peers, slot) = (peers.clone(), slot.clone());
@@ -242,11 +244,13 @@ impl Writer {
                 if kind != Kind::Delete && recovered_delete {
                     return Err(Error::Deleted);
                 }
-                state.granted = [false; SLOTS];
                 for (i, answer) in &answers {
-                    state.granted[*i] = answer
+                    if answer
                         .as_ref()
-                        .is_ok_and(|a| refused(a) == Some(Refusal::None));
+                        .is_ok_and(|a| refused(a) == Some(Refusal::None))
+                    {
+                        state.proof[*i] = Some(sent);
+                    }
                 }
                 let shared = Arc::new(Shared {
                     joined,
