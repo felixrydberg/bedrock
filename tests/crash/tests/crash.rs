@@ -137,3 +137,9 @@ async fn deploy_scenarios_pass_in_two_regions() {
         ),
     }
 }
+
+/// #231 / E-07: real RocksDB encryption opacity, abrupt drop/reopen recovery, nonce uniqueness, and tamper detection.
+#[tokio::test]
+async fn encryption_rocksdb_crash_and_tamper() {
+    bedrock_crash::encryption::rocksdb_encryption_crash_and_tamper().await;
+}
