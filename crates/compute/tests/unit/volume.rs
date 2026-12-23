@@ -138,12 +138,12 @@ fn state(n: u64, bytes: usize) -> State {
             epoch: 1,
             changes: vec![pb::Change {
                 key: Vec::new(),
-                value: Some(vec![0; bytes]),
+                value: Some(vec![0; bytes].into()),
             }],
             ..Default::default()
         };
         state.pending += entry.encoded_len();
-        state.log.push_back(Arc::new(entry));
+        state.log.push_back(entry);
     }
     state
 }
@@ -171,11 +171,11 @@ fn alarms_follow_the_commit_point_and_survive_log_pruning() {
         (6, None),
         (7, Some(300)),
     ] {
-        let entry = Arc::make_mut(&mut state.log[seq - 1]);
+        let entry = &mut state.log[seq - 1];
         entry.kind = Kind::Data as i32;
         entry.alarm = Some(pb::Alarm { at_ms });
     }
-    state.pending = state.log.iter().map(|entry| entry.encoded_len()).sum();
+    state.pending = state.log.iter().map(Message::encoded_len).sum();
 
     state.ack(0, 2, true, 0);
     state.ack(1, 1, true, 0);
@@ -218,6 +218,22 @@ fn committed_entries_kept_for_a_lagging_slot_stay_within_the_byte_budget() {
         state.base > 0,
         "slot 2 holds nothing, but the budget drops entries"
     );
+}
+
+/// A 200 MiB entry goes to three slots. Copying it for each held the state lock, or the memory of three copies, for so
+/// long that the host sent no heartbeat and fenced a healthy writer (#208).
+#[tokio::test]
+async fn appends_share_the_logs_values_instead_of_copying_them() {
+    let shared = writer(state(1, 1 << 20)).shared.clone();
+    let state = shared.lock();
+    let value = |entry: &pb::Entry| entry.changes[0].value.as_ref().unwrap().as_ptr();
+    let logged = value(state.entry(1).unwrap());
+    for i in 0..SLOTS {
+        let Next::Send(request) = state.request(&shared, i, false) else {
+            panic!("slot {i} lacks entry 1");
+        };
+        assert_eq!(value(&request.entries[0]), logged);
+    }
 }
 
 #[test]

@@ -17,7 +17,7 @@ use super::slot::{
 /// The writer's log and each slot's progress.
 pub(super) struct State {
     /// Entries `base + 1 ..= last`.
-    pub(super) log: VecDeque<Arc<pb::Entry>>,
+    pub(super) log: VecDeque<pb::Entry>,
     pub(super) base: u64,
     /// The epoch of entry `base`.
     pub(super) base_epoch: u64,
@@ -41,8 +41,7 @@ pub(super) struct State {
 }
 
 pub(super) enum Next {
-    /// An append without its entries, and the entries to copy into it once the state is unlocked.
-    Send(pb::AppendRequest, Vec<Arc<pb::Entry>>),
+    Send(pb::AppendRequest),
     Idle,
 }
 
@@ -76,7 +75,7 @@ impl State {
         self.base + self.log.len() as u64
     }
 
-    pub(super) fn entry(&self, seq: u64) -> Option<&Arc<pb::Entry>> {
+    pub(super) fn entry(&self, seq: u64) -> Option<&pb::Entry> {
         let i = seq.checked_sub(self.base + 1)?;
         self.log.get(usize::try_from(i).ok()?)
     }
@@ -105,7 +104,7 @@ impl State {
                 if let Some(alarm) = self.entry(seq).and_then(|entry| entry.alarm.as_ref()) {
                     self.alarm_ms = alarm.at_ms;
                 }
-                let size = self.entry(seq).map_or(0, |entry| entry.encoded_len());
+                let size = self.entry(seq).map_or(0, Message::encoded_len);
                 if seq >= self.noop {
                     self.pending -= size;
                 }
@@ -158,18 +157,17 @@ impl State {
             if !entries.is_empty() && (bytes > MAX_ENTRY_BYTES || commit_only) {
                 break;
             }
-            entries.push(Arc::clone(entry));
+            entries.push(entry.clone());
         }
-        let request = pb::AppendRequest {
+        Next::Send(pb::AppendRequest {
             actor: Some(shared.actor.clone()),
             holder: Some(shared.joined.host.holder.clone()),
             epoch: shared.epoch,
             version: shared.version,
             prev_epoch,
-            entries: Vec::new(),
+            entries,
             commit: self.commit,
-        };
-        Next::Send(request, entries)
+        })
     }
 }
 
@@ -252,17 +250,8 @@ pub(super) async fn replicate(shared: Arc<Shared>, i: usize) {
         };
         idle = false;
         let request = match next {
-            Next::Send(mut request, entries) => {
+            Next::Send(request) => {
                 due = None;
-                // An entry may be 200 MiB and, when memory is short, take seconds to copy. Neither an async worker nor
-                // the state lock is held meanwhile: either would keep the host from heartbeating, and fence it (#208).
-                let copied = bedrock_lib::blocking(move || {
-                    request.entries = entries.iter().map(|e| pb::Entry::clone(e)).collect();
-                    request
-                });
-                let Ok(request) = copied.await else {
-                    return shared.fence(&mut shared.lock(), "copying an append failed");
-                };
                 request
             }
             Next::Idle => {

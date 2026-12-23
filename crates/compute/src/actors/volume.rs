@@ -64,7 +64,7 @@ use slot::{
     quorum_point, refused, repaired_above,
 };
 #[cfg(test)]
-use state::{Shared, State};
+use state::{Next, Shared, State};
 
 #[cfg(test)]
 #[path = "../../tests/unit/volume.rs"]

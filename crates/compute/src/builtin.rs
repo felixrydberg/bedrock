@@ -497,7 +497,10 @@ fn exclusive(mut key: Vec<u8>) -> Vec<u8> {
     key
 }
 fn change(key: Vec<u8>, value: Option<Vec<u8>>) -> pb::Change {
-    pb::Change { key, value }
+    pb::Change {
+        key,
+        value: value.map(Into::into),
+    }
 }
 fn corrupt(error: prost::DecodeError) -> Status {
     Status::data_loss(error.to_string())
