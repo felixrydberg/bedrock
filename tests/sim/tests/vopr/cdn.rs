@@ -330,7 +330,8 @@ async fn lifecycle_of(run: Arc<Run>, n: usize) {
 async fn publish(run: &Run, publisher: &Publisher, id: &str, files: &[File]) -> Option<u64> {
     let mut sent = files.to_vec();
     if run.garbles(Garble::Publish) {
-        sent.remove(0);
+        // Its artifact is still published, so only the check of its row can see it.
+        sent[0].path = None;
     }
     {
         let mut published = run.cdn.published.lock().unwrap();
