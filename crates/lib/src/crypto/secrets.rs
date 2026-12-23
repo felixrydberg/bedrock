@@ -136,13 +136,15 @@ pub async fn publish_worker_secrets<B: Bulks>(
 
     let mut resolved_providers = Vec::with_capacity(req.region_keks.len());
     for (region, kek_ref) in req.region_keks {
-        let provider = providers.resolve(region, kek_ref).map_err(|err| match err {
-            CryptoError::RegionDenied { region, .. } => CryptoError::RegionDenied {
-                worker: req.worker_id.to_owned(),
-                region,
-            },
-            other => other,
-        })?;
+        let provider = providers
+            .resolve(region, kek_ref)
+            .map_err(|err| match err {
+                CryptoError::RegionDenied { region, .. } => CryptoError::RegionDenied {
+                    worker: req.worker_id.to_owned(),
+                    region,
+                },
+                other => other,
+            })?;
         resolved_providers.push((region, kek_ref, provider));
     }
 
