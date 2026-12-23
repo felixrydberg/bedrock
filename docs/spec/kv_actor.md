@@ -21,7 +21,7 @@ model: production permits a write in that state only when its physical bytes do
 not increase after expiry cleanup. Rust acceptance checks cover that admission
 rule; this model introduces no dynamic quota or control-plane protocol.
 The snapshot history is an oracle: production keeps no copy of a mutation (#247).
-While an entry is staged but not committed, `AtomicBuffered` requires both its
+While an entry is staged but not committed, `AtomicBuffered` requires its
 exact retry result, rather than merely checking any record that
 happens to be present. Cleanup is still legal after commitment and acknowledgement.
 

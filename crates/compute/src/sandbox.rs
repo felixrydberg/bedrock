@@ -75,6 +75,7 @@ use tokio::sync::{OnceCell, RwLock, Semaphore};
 use tonic::{Request, Response, Status};
 
 use crate::actors::storage::{self, Storage};
+use crate::actors::volume;
 use crate::bindings::{self, KvOp};
 use crate::runtime::{Error, ExecutionSpec, Executor, Instance};
 
@@ -999,7 +1000,14 @@ impl Host {
         f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
     ) -> Result<R, Error> {
         let at = bedrock_lib::monotonic_now() + SQL_LIMIT;
-        Ok(self.storage()?.sql_until(at, f).await?.map_err(sql)?.0)
+        match self.storage()?.sql_until(at, f).await {
+            // Nothing was appended and the writer still serves: the code gets an error it can catch, as for D1, where
+            // a volume error would stop the object.
+            Err(volume::Error::TooLarge(bytes)) => Err(Error::Handler(format!(
+                "SQL: the transaction's changes ({bytes} bytes) exceed the maximum size: SQLITE_TOOBIG"
+            ))),
+            ran => Ok(ran?.map_err(sql)?.0),
+        }
     }
 
     async fn handle(&self, op: HostOp, body: Bytes, bodies: &Bodies) -> Result<HostReply, Error> {

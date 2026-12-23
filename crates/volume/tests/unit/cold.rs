@@ -511,11 +511,11 @@ async fn a_read_limits_the_combined_hot_and_cold_values() {
             })
             .collect()
     };
-    // Every value is valid and each tier alone fits. Together ten 25 MiB values exceed PAGE_BYTES.
+    // Every value is valid and each tier alone fits. Together six 25 MiB values exceed PAGE_BYTES.
     let Err(error) = service
         .read(Request::new(pb::ReadRequest {
             actor: Some(actor(0)),
-            keys: keys(10),
+            keys: keys(6),
             min_seq: 2,
         }))
         .await
@@ -959,6 +959,27 @@ async fn a_split_or_merge_by_clone_leaves_every_actor_readable() {
     }
     // Clones copy no data: each flush is one commit per range, plus one retire mark per source.
     assert_eq!(bucket.commits(), 1 + (2 + 2) + (2 + 1));
+}
+
+#[tokio::test]
+async fn a_reply_over_the_byte_limit_keeps_the_reader_open() {
+    let bucket = Memory::default();
+    let n = node(&bucket, "n1", u64::MAX);
+    let reader = node(&bucket, "n2", u64::MAX);
+    claim(&n.store, 0);
+    append(&n.store, 0, 0, vec![entry(1, &[("k", Some("1"))])], 1).unwrap();
+    n.cold.tick(&n.directory).await;
+    let keys = [b"k".to_vec()];
+    let read = |max_bytes| {
+        let (cold, keys) = (&reader.cold, &keys);
+        async move { cold.get("cell-1", &actor(0), 1, keys, max_bytes).await }
+    };
+    let name = first_db();
+    let open = || reader.cold.readers.get("cell-1", &name);
+    read(crate::store::PAGE_BYTES).await.unwrap();
+    let before = open().await.unwrap().unwrap();
+    assert_eq!(read(0).await.unwrap_err().code(), tonic::Code::OutOfRange);
+    assert!(Arc::ptr_eq(&before, &open().await.unwrap().unwrap()));
 }
 
 /// A cached catalog can name a database a split has already retired; it never catches up, so a read reloads the

@@ -51,10 +51,10 @@ async fn slot(i: usize, message_bytes: usize) -> Slot {
     }
 }
 
-/// #126 / S-18: one maximum-size value and a nearly 100 MiB atomic bulk, including its retained event,
+/// #126 / S-18: one maximum-size value and a nearly 100 MiB atomic bulk
 /// traverse real tonic rather than the simulation's unlimited message transport.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_full_kv_bulk_and_its_retained_event_fit_one_quorum_entry() {
+async fn a_full_kv_bulk_fits_one_quorum_entry() {
     use bedrock_lib::kv;
     let slots = [
         slot(0, kv::MAX_MESSAGE_BYTES).await,

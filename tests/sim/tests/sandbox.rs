@@ -241,6 +241,16 @@ fn sandbox() -> TestSandbox {
                         failed?;
                     }
                 }
+                if url.ends_with("/too-large") {
+                    let rows = [
+                        "CREATE TABLE IF NOT EXISTS b (v BLOB)",
+                        "INSERT INTO b VALUES (zeroblob(110000000))",
+                    ];
+                    match sql(&*host, &rows).await {
+                        Err(Error::Handler(detail)) => assert!(detail.contains("SQLITE_TOOBIG")),
+                        other => panic!("an oversized transaction answered {other:?}"),
+                    }
+                }
                 Ok(pb::HttpResponse {
                     status: 200,
                     body: count.to_string().into_bytes(),
@@ -368,6 +378,12 @@ async fn scenario() -> u64 {
                 other => panic!("an uncaught KV failure answered {other:?}"),
             }
             assert_eq!(count(&host).await.unwrap(), woken + 5);
+            // A transaction over the volume entry cap is the code's error, and the object keeps serving.
+            assert_eq!(
+                request(&host, "https://object/too-large").await.unwrap(),
+                woken + 6
+            );
+            assert_eq!(count(&host).await.unwrap(), woken + 7);
             // A Worker request: same bundle, same adapter, no actor.
             let mut worker = executor
                 .start(ExecutionSpec::Worker {
