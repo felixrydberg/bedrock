@@ -2748,17 +2748,16 @@ fn deliberate_bugs_break_their_invariants() {
             ..Options::default()
         };
         // A served read can meet an engine bug before the sampled copies do, whichever the schedule gives first (#77 /
-        // B-58, user decision 2026-12-05). The deployer is such a reader: it finds the record it just wrote gone.
-        let served: &[&str] = match bug {
-            Deliberate::Engine(Bug::DropData) => &["MinRevisionReads", "Activated"],
-            Deliberate::Engine(_) => &["MinRevisionReads"],
+        // B-58, user decision 2026-12-05).
+        let served = match bug {
+            Deliberate::Engine(_) => Some("MinRevisionReads"),
             // A shifted revision lands on another write's sequence, or on none.
-            Deliberate::Garble(Garble::KvPut | Garble::KvDelete) => &["NoLostAck"],
-            _ => &[],
+            Deliberate::Garble(Garble::KvPut | Garble::KvDelete) => Some("NoLostAck"),
+            _ => None,
         };
         match simulate(11, options) {
             Err(violation) => assert!(
-                violation.invariant == invariant || served.contains(&violation.invariant),
+                violation.invariant == invariant || Some(violation.invariant) == served,
                 "{bug:?}: {violation}"
             ),
             Ok(_) => panic!("{bug:?} went unnoticed"),

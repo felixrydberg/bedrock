@@ -422,6 +422,17 @@ fn refused<T: std::fmt::Debug>(
     ));
 }
 
+/// The deployer refused a step of its own site, which stops that site. Under `DropData` it finds its record gone before
+/// the check that bug is there to prove has looked, so that one is left to run.
+fn refused_step(run: &Run, detail: String) {
+    if run.bug != Some(Deliberate::Engine(Bug::DropData)) {
+        run.check(Err(Violation {
+            invariant: "Activated",
+            detail,
+        }));
+    }
+}
+
 async fn activate(run: &Arc<Run>, deployer: &Deployer, n: usize, step: &'static str, id: &str) {
     let worker = SITES[n].0;
     let Some(result) = retried(run, || deployer.activate(worker, id)).await else {
@@ -430,10 +441,7 @@ async fn activate(run: &Arc<Run>, deployer: &Deployer, n: usize, step: &'static 
     let revision = match result {
         Ok(revision) => revision,
         Err(error) => {
-            return run.check(Err(Violation {
-                invariant: "Activated",
-                detail: format!("{step} of {id} refused: {error}"),
-            }));
+            return refused_step(run, format!("{step} of {id} refused: {error}"));
         }
     };
     run.deploy.sites[n].lock().unwrap().current = Some(id.to_owned());
@@ -541,10 +549,7 @@ async fn lifecycle_of(run: Arc<Run>, n: usize) {
         let revision = match result {
             Ok(revision) => revision,
             Err(error) => {
-                return run.check(Err(Violation {
-                    invariant: "Activated",
-                    detail: format!("deploy {id} refused: {error}"),
-                }));
+                return refused_step(&run, format!("deploy {id} refused: {error}"));
             }
         };
         run.deploy.sites[n].lock().unwrap().current = Some(id.clone());
