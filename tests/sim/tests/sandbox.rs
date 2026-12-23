@@ -565,7 +565,7 @@ fn durable_objects_lose_no_acknowledged_write_and_workers_wake_no_actor() {
     }
 }
 
-#[allow(clippy::disallowed_methods)] // The Worker's and the object's debug-build futures nest on one stack.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // The Worker's and the object's debug-build futures nest on one stack.
 #[test]
 fn objects_answer_only_their_namespace_owners_deployments() {
     std::thread::Builder::new()
