@@ -50,6 +50,10 @@ impl Proxy {
                     let Ok(server) = TcpStream::connect(("127.0.0.1", target)).await else {
                         return;
                     };
+                    // The proxy must not add a delay the services do not have (#249).
+                    if client.set_nodelay(true).is_err() || server.set_nodelay(true).is_err() {
+                        return;
+                    }
                     let (client_read, client_write) = client.into_split();
                     let (server_read, server_write) = server.into_split();
                     // Either direction ending ends both, as a closed socket would.
