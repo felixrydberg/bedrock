@@ -12,6 +12,7 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -67,16 +68,17 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      # The sandbox tests skip themselves without a real workerd.
+      # The sandbox tests skip themselves without a real workerd, unless BEDROCK_WORKERD names one.
       - run: npm install --global workerd@1.20261210.1
       - run: python3 -m unittest discover -s scripts/tests
-      - run: cargo test --workspace
+      - run: BEDROCK_WORKERD="$(command -v workerd)" cargo test --workspace
         env:
           BEDROCK_TEST_S3_ENDPOINT: http://127.0.0.1:8333
           BEDROCK_TEST_S3_BUCKET: bedrock-test
 
   madsim:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       RUSTFLAGS: --cfg madsim -D warnings
     steps:
@@ -88,7 +90,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libclang-dev
       - uses: Swatinem/rust-cache@v2
         with:
-          key: madsim
+          key: madsim-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # Every simulation but VOPR, which overflows its stack in a debug build and has its own job.
@@ -98,6 +100,7 @@ jobs:
 
   vopr:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       CARGO_TARGET_DIR: target
     steps:

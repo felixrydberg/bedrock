@@ -34,3 +34,9 @@ jobs:
       - run: bash -euo pipefail -c "$COMMAND"
         env:
           COMMAND: ${{ inputs.command }}
+      # The runner is thrown away, so print what the scripts keep about a failure.
+      - if: failure()
+        run: |
+          shopt -s nullglob
+          for file in ~/bedrock-vopr/reports/*.md; do echo "== $file"; cat "$file"; done
+          for file in target/tlc/*.log /tmp/bedrock-crash-*/{,logs/}*.log; do echo "== $file"; tail -n 60 "$file"; done

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the VOPR simulation (#25 / B-23) on Linux or WSL. madsim does not build on Windows, and CI does not run this.
+# Runs the VOPR simulation (#25 / B-23) on Linux or WSL. madsim does not build on Windows. CI runs `quick`.
 #
 #   scripts/vopr.sh quick                        Runs the retained seeds and deliberate bugs: seconds, before every change.
 #   scripts/vopr.sh sweep 500 [first] [jobs]     Runs seeds (default min(nproc, 4) jobs) and lists failures: minutes, before merging.
@@ -47,7 +47,7 @@ default_jobs() {
 binary() {
     CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(default_jobs)}" \
         cargo test --profile "${VOPR_PROFILE:-release}" -p bedrock-sim --test vopr --no-run 2>&1 |
-        sed -n 's/.*Executable .*(\(.*\))$/\1/p'
+        tee /dev/stderr | sed -n 's/.*Executable .*(\(.*\))$/\1/p'
 }
 
 # Prints one seed's output; fails if the seed did.
