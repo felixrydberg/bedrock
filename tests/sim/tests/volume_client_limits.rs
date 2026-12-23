@@ -4,7 +4,7 @@
 #![cfg(not(madsim))]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use bedrock_compute::actors::volume::{Host, Slot, Writer};
 use bedrock_lib::admin::Admin;
@@ -18,14 +18,28 @@ use prost::Message;
 use tokio::runtime::Runtime;
 
 /// The volume nodes' runtime, apart from the Compute host's as in production, where they are other processes: moving large
-/// entries through the nodes must not hold up the host's heartbeats (#208).
-static VOLUMES: LazyLock<Runtime> = LazyLock::new(|| Runtime::new().unwrap());
+/// entries through the nodes must not hold up the host's heartbeats (#208). Dropping it stops them and frees their stores.
+struct Volumes(Option<Runtime>);
 
-async fn slot(i: usize, message_bytes: usize) -> Slot {
-    VOLUMES
-        .spawn(serve(i, message_bytes))
-        .await
-        .expect("the volume node starts")
+impl Volumes {
+    fn start() -> Self {
+        Volumes(Some(Runtime::new().unwrap()))
+    }
+
+    async fn slot(&self, i: usize, message_bytes: usize) -> Slot {
+        let runtime = self.0.as_ref().expect("taken on drop");
+        runtime
+            .spawn(serve(i, message_bytes))
+            .await
+            .expect("the volume node starts")
+    }
+}
+
+impl Drop for Volumes {
+    fn drop(&mut self) {
+        // A test is async, where dropping a runtime itself would panic.
+        self.0.take().expect("dropped once").shutdown_background();
+    }
 }
 
 async fn serve(i: usize, message_bytes: usize) -> Slot {
@@ -68,10 +82,11 @@ async fn serve(i: usize, message_bytes: usize) -> Slot {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_kv_bulk_and_its_retained_event_fit_one_quorum_entry() {
     use bedrock_lib::kv;
+    let volumes = Volumes::start();
     let slots = [
-        slot(0, kv::MAX_MESSAGE_BYTES).await,
-        slot(1, kv::MAX_MESSAGE_BYTES).await,
-        slot(2, kv::MAX_MESSAGE_BYTES).await,
+        volumes.slot(0, kv::MAX_MESSAGE_BYTES).await,
+        volumes.slot(1, kv::MAX_MESSAGE_BYTES).await,
+        volumes.slot(2, kv::MAX_MESSAGE_BYTES).await,
     ];
     let recovery_slots = slots.clone();
     let holder = pb::Holder {
@@ -244,10 +259,11 @@ async fn a_full_kv_bulk_and_its_retained_event_fit_one_quorum_entry() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn values_that_together_exceed_the_decode_limit_are_read_in_parts() {
+    let volumes = Volumes::start();
     let slots = [
-        slot(0, 4 << 20).await,
-        slot(1, 4 << 20).await,
-        slot(2, 4 << 20).await,
+        volumes.slot(0, 4 << 20).await,
+        volumes.slot(1, 4 << 20).await,
+        volumes.slot(2, 4 << 20).await,
     ];
     let holder = pb::Holder {
         cell: "cell-0".into(),
