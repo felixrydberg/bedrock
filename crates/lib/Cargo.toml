@@ -5,13 +5,16 @@ edition = "2024"
 rust-version.workspace = true
 
 [dependencies]
-base64 = "0.22"
+base64.workspace = true
+hmac.workspace = true
+chacha20poly1305.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 figment.workspace = true
 # `uuid()` draws from the runtime RNG, seeded under madsim.
 madsim.workspace = true
 futures-util.workspace = true
+hkdf.workspace = true
 percent-encoding = "2"
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client"] }
@@ -31,6 +34,7 @@ tonic.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 subtle.workspace = true
+zeroize.workspace = true
 
 # RocksDB runs real threads and files, so simulation builds use the in-memory engine (B-23a).
 # Native object I/O stays outside simulation; namespace I/O uses its deterministic adapter model.
@@ -39,7 +43,7 @@ tonic-prost.workspace = true
 slatedb.workspace = true
 object_store.workspace = true
 # #92 / B-44: S3 version deletes, which object_store signs but does not send; already in the tree through object_store.
-reqwest = { version = "0.13", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 # SlateDB checkpoint IDs (#75 / B-09b); already in the tree through slatedb.
 uuid = "1"
 rocksdb.workspace = true

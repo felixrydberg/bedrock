@@ -126,6 +126,17 @@ impl Actors {
 fn failed(holder: &pb::Holder, error: Error) -> pb::InvokeReply {
     let status = match error {
         Error::Redirect(_) => unreachable!("redirects are answers"),
+        Error::Volume(volume::Error::Rpc(status))
+            if matches!(
+                status.code(),
+                tonic::Code::DataLoss
+                    | tonic::Code::PermissionDenied
+                    | tonic::Code::InvalidArgument
+                    | tonic::Code::NotFound
+            ) =>
+        {
+            status
+        }
         Error::Volume(error) => Status::unavailable(format!("volume: {error}")),
         Error::Unsupported(detail) => Status::unimplemented(detail),
         Error::Refused(detail) => Status::failed_precondition(detail),

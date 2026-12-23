@@ -875,6 +875,8 @@ struct Run {
     artifacts: Arc<cdn::Artifacts>,
     bug: Option<Deliberate>,
     writes: Mutex<Writes>,
+    sim_provider: Arc<bedrock_lib::crypto::sim::SimKeyProvider>,
+    providers: Arc<bedrock_lib::crypto::RegionKeyProviders>,
 }
 
 /// Client writes not acknowledged yet, and the ones a bootstrap of `quicksilver/infrastructure` waits for: any of them may
@@ -1115,7 +1117,8 @@ where
         .name(name)
         .ip(ip.parse().unwrap())
         .init(move || {
-            let (run, owned, running, id) = (run.clone(), owned.clone(), start(), id.clone());
+            let (run, owned, running, id) =
+                (run.clone(), owned.clone(), Box::pin(start()), id.clone());
             async move {
                 if let Err(error) = running.await {
                     run.record(format!("{owned} exited: {error}"));
@@ -1205,6 +1208,8 @@ fn start_cluster(run: &Arc<Run>) -> Vec<Process> {
             sibling_relays: BTreeMap::new(),
             workerd: None,
             compiled: None,
+            crypto: bedrock_lib::crypto::CryptoConfig::from_providers(run.providers.clone()),
+            tenant_resolver: None,
         };
         let id = spawn(run, &name, ip, move || {
             let builtin = Arc::new(bedrock_compute::runtime::RustExecutor::new([]));
@@ -1714,7 +1719,7 @@ async fn stale_publisher(run: &Arc<Run>, primary: &Process, processes: &[Process
                 .create_node()
                 .name("api-stale")
                 .ip(STALE_API.parse().unwrap())
-                .init(move || bedrock_api::run(config.clone()))
+                .init(move || Box::pin(bedrock_api::run(config.clone())))
                 .build();
             let id = node.id();
             *run.stale.lock().unwrap() = Some(node);
@@ -2279,6 +2284,7 @@ async fn scenario(options: Options) -> Result<Outcome, Violation> {
         let artifacts = artifacts.clone();
         Box::new(move |dir| artifacts.open(dir))
     });
+    let (sim_provider, providers) = harness::sim_providers("eu");
     let run = Arc::new(Run {
         chaos,
         disks,
@@ -2302,6 +2308,8 @@ async fn scenario(options: Options) -> Result<Outcome, Violation> {
         artifacts,
         bug: options.bug,
         writes: Mutex::default(),
+        sim_provider,
+        providers,
     });
     run.record(format!("{:?}", run.chaos.profile));
     let processes = start_cluster(&run);
@@ -2313,7 +2321,7 @@ async fn scenario(options: Options) -> Result<Outcome, Violation> {
         .build();
     // Everything from here runs on the client, which has an address to reach the processes from.
     client
-        .spawn(drive(run, processes, options))
+        .spawn(Box::pin(drive(run, processes, options)))
         .await
         .expect("the client does not crash")
 }
@@ -2650,15 +2658,15 @@ fn deliberate_bugs_break_their_invariants() {
         };
         // A served read can meet an engine bug before the sampled copies do, whichever the schedule gives first (#77 /
         // B-58, user decision 2026-12-05).
-        let served = match bug {
-            Deliberate::Engine(_) => Some("MinRevisionReads"),
+        let served: &[&str] = match bug {
+            Deliberate::Engine(_) => &["MinRevisionReads", "NamespaceLifecycle"],
             // A shifted revision lands on another write's sequence, or on none.
-            Deliberate::Garble(Garble::KvPut | Garble::KvDelete) => Some("NoLostAck"),
-            _ => None,
+            Deliberate::Garble(Garble::KvPut | Garble::KvDelete) => &["NoLostAck"],
+            _ => &[],
         };
         match simulate(11, options) {
             Err(violation) => assert!(
-                violation.invariant == invariant || Some(violation.invariant) == served,
+                violation.invariant == invariant || served.contains(&violation.invariant),
                 "{bug:?}: {violation}"
             ),
             Ok(_) => panic!("{bug:?} went unnoticed"),

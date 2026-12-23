@@ -8,6 +8,23 @@ use rusqlite::Connection;
 use super::test::TestSandbox;
 use super::*;
 
+fn test_secret_resolver() -> Arc<WorkerSecretResolver> {
+    let admin = Admin::new();
+    let client = Arc::new(Client::new(
+        &admin,
+        Arc::new(bedrock_lib::transport::Peers::new(&admin)),
+        Vec::new(),
+        String::new(),
+    ));
+    let provider = Arc::new(bedrock_lib::crypto::sim::SimKeyProvider::new("sim").with_region("eu"));
+    let providers =
+        Arc::new(bedrock_lib::crypto::RegionKeyProviders::new().with_region("eu", provider));
+    let cache = Arc::new(bedrock_lib::crypto::cache::DekCache::new(
+        bedrock_lib::crypto::cache::DekCacheConfig::default(),
+    ));
+    Arc::new(WorkerSecretResolver::new(client, cache, providers, "eu"))
+}
+
 fn with_tx<R>(f: impl FnOnce(&Transaction<'_>) -> R) -> R {
     let mut connection = Connection::open_in_memory().unwrap();
     storage::restrict(&mut connection).unwrap();
@@ -199,7 +216,12 @@ impl Services for Slow {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn deployment(
+        &self,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<(String, Deployment, u64), Error> {
         let settings = Settings {
             bindings: vec![Binding {
                 name: "OBJ".into(),
@@ -214,7 +236,7 @@ impl Services for Slow {
             settings: settings.encode_to_vec(),
             ..Default::default()
         };
-        Ok(("d".into(), record))
+        Ok(("d".into(), record, 0))
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(b"fire"))
@@ -265,7 +287,7 @@ async fn replies_wait_for_every_op_of_their_call_and_later_ops_are_refused() {
         }),
     );
     let sandbox = Arc::new(sandbox);
-    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(slow));
+    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(slow), test_secret_resolver());
     for _ in 0..2 {
         finished.store(false, Ordering::SeqCst);
         let spec = ExecutionSpec::Worker {
@@ -359,7 +381,11 @@ async fn a_dead_process_fails_its_call_as_lost_and_is_launched_again() {
         Arc::new(|_, _, _| async { Err(Error::Handler("connection reset".into())) }.boxed()),
     );
     let sandbox = Arc::new(sandbox);
-    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(Slow::default()));
+    let executor = SandboxExecutor::new(
+        sandbox.clone(),
+        Arc::new(Slow::default()),
+        test_secret_resolver(),
+    );
     let spec = || ExecutionSpec::Worker {
         worker: "w".into(),
         deployment: String::new(),
@@ -396,13 +422,18 @@ impl Services for Assets {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn deployment(
+        &self,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<(String, Deployment, u64), Error> {
         let record = Deployment {
             bundle: Hash::of(b"keep").0.to_vec(),
             settings: assets_settings().encode_to_vec(),
             ..Default::default()
         };
-        Ok(("d".into(), record))
+        Ok(("d".into(), record, 0))
     }
     async fn path_row(&self, id: &str, path: &str, _: u64) -> Result<Option<PathRow>, Error> {
         assert_eq!(id, "d");
@@ -519,6 +550,7 @@ async fn a_call_ends_its_asset_bodies() {
             code: Bytes::from_static(b"keep"),
             settings: Settings::default(),
             compiled: None,
+            secrets: ResolvedSecrets::default(),
         }))
         .await
         .unwrap();
@@ -591,7 +623,11 @@ async fn a_workers_concurrent_calls_share_its_asset_budget() {
             })
         }),
     );
-    let executor = SandboxExecutor::new(Arc::new(sandbox), Arc::new(Assets::default()));
+    let executor = SandboxExecutor::new(
+        Arc::new(sandbox),
+        Arc::new(Assets::default()),
+        test_secret_resolver(),
+    );
     let call = async |worker: &str| {
         let spec = ExecutionSpec::Worker {
             worker: worker.into(),
@@ -639,7 +675,12 @@ impl Services for Namespaces {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn deployment(
+        &self,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<(String, Deployment, u64), Error> {
         unreachable!()
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
@@ -723,7 +764,12 @@ impl Services for Databases {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn deployment(
+        &self,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<(String, Deployment, u64), Error> {
         unreachable!()
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
@@ -856,7 +902,12 @@ impl Services for Cache {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn deployment(
+        &self,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<(String, Deployment, u64), Error> {
         let settings = Settings {
             compatibility_date: self.date.lock().unwrap().clone(),
             ..Default::default()
@@ -866,7 +917,7 @@ impl Services for Cache {
             settings: settings.encode_to_vec(),
             ..Default::default()
         };
-        Ok(("d".into(), record))
+        Ok(("d".into(), record, 0))
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(CODE))
@@ -930,7 +981,7 @@ fn host(
     );
     with(&mut sandbox);
     let sandbox = Arc::new(sandbox);
-    let executor = SandboxExecutor::new(sandbox.clone(), cache.clone());
+    let executor = SandboxExecutor::new(sandbox.clone(), cache.clone(), test_secret_resolver());
     (sandbox, executor)
 }
 
@@ -1064,6 +1115,7 @@ async fn a_hung_compile_holds_no_request() {
         code: Bytes::from_static(CODE),
         settings: Settings::default(),
         compiled: None,
+        secrets: ResolvedSecrets::default(),
     });
     for _ in 0..COMPILES {
         executor.compile(Hash::of(CODE), source.clone());

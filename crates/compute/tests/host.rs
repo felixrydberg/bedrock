@@ -3,12 +3,44 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use bedrock_compute::actors::crypto::{ActorCrypto, ActorTenant, ActorTenantResolver};
 use bedrock_compute::actors::host::{ActorHost, Placement};
 use bedrock_compute::actors::volume::{Host, Slot};
 use bedrock_compute::runtime::{Error, ExecutionSpec, Executor, Instance};
 use bedrock_lib::admin::Admin;
+use bedrock_lib::crypto::RegionKeyProviders;
+use bedrock_lib::crypto::cache::{DekCache, DekCacheConfig};
+use bedrock_lib::crypto::directory::TenantKeyResolver;
+use bedrock_lib::crypto::sim::SimKeyProvider;
 use bedrock_lib::transport::Peers;
 use bedrock_lib::volume as pb;
+
+struct StaticTenant;
+
+#[async_trait]
+impl ActorTenantResolver for StaticTenant {
+    async fn resolve(
+        &self,
+        _actor: &pb::Actor,
+    ) -> Result<ActorTenant, bedrock_lib::crypto::CryptoError> {
+        Ok(ActorTenant {
+            tenant_id: "t1".into(),
+            region: "eu".into(),
+        })
+    }
+}
+
+fn test_actor_crypto() -> Arc<ActorCrypto> {
+    let provider = Arc::new(SimKeyProvider::new("sim").with_region("eu"));
+    let providers = Arc::new(RegionKeyProviders::new().with_region("eu", provider));
+    let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
+    let resolver = Arc::new(TenantKeyResolver::in_memory(
+        cache,
+        providers,
+        Arc::default(),
+    ));
+    Arc::new(ActorCrypto::new(resolver, Arc::new(StaticTenant)))
+}
 
 struct RejectPlacement(AtomicUsize);
 
@@ -72,6 +104,7 @@ async fn a_failed_claim_notifies_placement_and_leaves_the_next_request_to_retry(
         placement.clone(),
         Arc::new(MustNotStart),
         Arc::new(MustNotStart),
+        test_actor_crypto(),
     );
     for attempt in 1..=2 {
         assert!(matches!(
@@ -117,6 +150,7 @@ fn failed_acquisitions_propagate_errors_and_retry_placement() {
             placement.clone(),
             Arc::new(MustNotStart),
             Arc::new(MustNotStart),
+            test_actor_crypto(),
         );
         let actor = pb::Actor {
             namespace: "ns".into(),

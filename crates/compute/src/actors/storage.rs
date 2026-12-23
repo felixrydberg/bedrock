@@ -25,6 +25,7 @@ use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 
+use bedrock_lib::crypto::CryptoError;
 use bedrock_lib::volume as pb;
 use rusqlite::{Connection, OpenFlags, Transaction};
 use sqlite_plugin::flags::{AccessFlags, LockLevel, OpenKind, OpenOpts};
@@ -32,7 +33,9 @@ use sqlite_plugin::vars;
 use sqlite_plugin::vfs::{RegisterOpts, Vfs, VfsHandle, VfsResult};
 use tokio::sync::Notify;
 use tonic::Status;
+use zeroize::{Zeroize, Zeroizing};
 
+use super::crypto::{ActorKeyRing, crypto_error_to_volume};
 use super::volume::{Error, Writer};
 
 /// SQLite page size; set on every new database.
@@ -54,6 +57,7 @@ struct Inner {
     /// Held by a SQLite transaction until its commit answered: a later transaction never builds on pages that may
     /// not commit.
     sql: tokio::sync::Mutex<()>,
+    keys: Arc<ActorKeyRing>,
 }
 
 /// Fences the storage when dropped armed: a commit future cancelled before its quorum answered.
@@ -67,14 +71,34 @@ impl Drop for Barrier<'_> {
 }
 
 impl Storage {
-    pub(crate) fn new(writer: Writer) -> Self {
+    pub(crate) fn new(writer: Writer, keys: Arc<ActorKeyRing>) -> Self {
         Storage(Arc::new(Inner {
             writer,
             db: Mutex::new(None),
             fenced: AtomicBool::new(false),
             fenced_changed: Arc::new(Notify::new()),
             sql: tokio::sync::Mutex::new(()),
+            keys,
         }))
+    }
+
+    pub(crate) fn actor_keys(&self) -> &Arc<ActorKeyRing> {
+        &self.0.keys
+    }
+
+    /// Drops cached plaintext SQLite pages and zeroizes unshared actor subkeys.
+    pub(crate) fn evict_crypto_state(&self) {
+        self.0.keys.clear_subkeys();
+        *self.lock() = None;
+    }
+
+    fn handle_crypto_error(&self, err: &CryptoError) {
+        if matches!(
+            err,
+            CryptoError::Revoked { .. } | CryptoError::RegionDenied { .. }
+        ) {
+            self.evict_crypto_state();
+        }
     }
 
     /// Whether this storage may still be read and written: not fenced, and its writer serving.
@@ -237,9 +261,18 @@ impl Storage {
             };
             let size = match size.first().and_then(|v| v.value.as_deref()) {
                 None => 0,
-                Some(bytes) => u64::from_be_bytes(bytes.try_into().map_err(|_| {
-                    Error::Rpc(Status::data_loss("the SQLite size key is not 8 bytes"))
-                })?),
+                Some(bytes) => {
+                    let raw = match self.0.keys.decrypt_meta(SIZE_KEY, bytes).await {
+                        Ok(plain) => plain,
+                        Err(err) => {
+                            self.handle_crypto_error(&err);
+                            return Err(crypto_error_to_volume(err));
+                        }
+                    };
+                    u64::from_be_bytes(raw.as_slice().try_into().map_err(|_| {
+                        Error::Rpc(Status::data_loss("the SQLite size key is not 8 bytes"))
+                    })?)
+                }
             };
             let mut db = self.lock();
             if db.is_none() {
@@ -249,7 +282,9 @@ impl Storage {
         loop {
             let (outcome, pages) = {
                 let mut guard = self.lock();
-                let db = guard.as_mut().expect("opened above");
+                let db = guard.as_mut().ok_or_else(|| {
+                    Error::Fenced("SQLite storage was evicted while transaction was running".into())
+                })?;
                 (db.attempt(&f, at), db.pages.clone())
             };
             match outcome {
@@ -265,15 +300,31 @@ impl Storage {
                             };
                         }
                     };
-                    let mut pages = lock(&pages);
+                    let mut decrypted = Vec::with_capacity(values.len());
                     for value in values {
                         if let (Ok(n), Some(bytes)) =
                             (<[u8; 4]>::try_from(value.key.as_slice()), value.value)
                         {
-                            let n = u32::from_be_bytes(n);
-                            pages.cached.entry(n).or_insert(bytes);
-                            pages.touch(n);
+                            let page_no = u32::from_be_bytes(n);
+                            let plain = match self.0.keys.decrypt_page(page_no, &bytes).await {
+                                Ok(plain) => plain,
+                                Err(err) => {
+                                    lock(&pages).evict(CACHE_PAGES);
+                                    self.handle_crypto_error(&err);
+                                    return Err(crypto_error_to_volume(err));
+                                }
+                            };
+                            decrypted.push((page_no, plain));
                         }
+                    }
+                    let mut pages = lock(&pages);
+                    for (n, bytes) in decrypted {
+                        if let std::collections::btree_map::Entry::Vacant(slot) =
+                            pages.cached.entry(n)
+                        {
+                            slot.insert(bytes);
+                        }
+                        pages.touch(n);
                     }
                     if !pages.cached.contains_key(&page) {
                         pages.evict(CACHE_PAGES);
@@ -283,14 +334,39 @@ impl Storage {
                     }
                 }
                 Ok((result, changes)) => {
-                    if result.is_ok()
-                        && (!changes.is_empty() || alarm.is_some())
-                        && let Err(error) = self.write(changes, alarm).await
-                    {
-                        // The pages are cached but not committed (too large, or the writer stopped): drop the
-                        // database, so the next transaction reads the committed state from the slots.
-                        *self.lock() = None;
-                        return Err(error);
+                    if result.is_ok() && (!changes.is_empty() || alarm.is_some()) {
+                        let min_bytes: usize = changes.iter().fold(0usize, |acc, change| {
+                            let value_len = change.value.as_ref().map_or(0, |plain| {
+                                plain
+                                    .len()
+                                    .saturating_add(bedrock_lib::crypto::aead::MIN_CIPHERTEXT_LEN)
+                            });
+                            acc.saturating_add(change.key.len())
+                                .saturating_add(value_len)
+                        });
+                        if min_bytes > super::volume::MAX_ENTRY_BYTES {
+                            for mut change in changes {
+                                if let Some(mut plain) = change.value.take() {
+                                    plain.zeroize();
+                                }
+                            }
+                            *self.lock() = None;
+                            return Err(Error::TooLarge(min_bytes));
+                        }
+                        let changes = match encrypt_sql_changes(&self.0.keys, changes).await {
+                            Ok(encrypted) => encrypted,
+                            Err(err) => {
+                                *self.lock() = None;
+                                self.handle_crypto_error(&err);
+                                return Err(crypto_error_to_volume(err));
+                            }
+                        };
+                        if let Err(error) = self.write(changes, alarm).await {
+                            // The pages are cached but not committed (too large, or the writer stopped): drop the
+                            // database, so the next transaction reads the committed state from the slots.
+                            *self.lock() = None;
+                            return Err(error);
+                        }
                     }
                     lock(&pages).evict(CACHE_PAGES);
                     return Ok(result);
@@ -302,6 +378,53 @@ impl Storage {
     fn lock(&self) -> MutexGuard<'_, Option<Db>> {
         self.0.db.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Encrypts SQLite page and `SIZE_KEY` payloads before they reach `Writer::commit`.
+async fn encrypt_sql_changes(
+    keys: &ActorKeyRing,
+    changes: Vec<pb::Change>,
+) -> Result<Vec<pb::Change>, CryptoError> {
+    struct PlaintextChanges {
+        changes: Vec<pb::Change>,
+        encrypted: usize,
+    }
+    impl Drop for PlaintextChanges {
+        fn drop(&mut self) {
+            if let Some(remaining) = self.changes.get_mut(self.encrypted..) {
+                for change in remaining {
+                    if let Some(mut plain) = change.value.take() {
+                        plain.zeroize();
+                    }
+                }
+            }
+        }
+    }
+    let mut state = PlaintextChanges {
+        changes,
+        encrypted: 0,
+    };
+    for idx in 0..state.changes.len() {
+        let plain = state.changes[idx].value.take().map(Zeroizing::new);
+        state.encrypted = idx + 1;
+        if let Some(plain) = plain {
+            let encrypted = if state.changes[idx].key == SIZE_KEY {
+                keys.encrypt_meta(SIZE_KEY, &plain).await
+            } else if let Ok(page_bytes) = <[u8; 4]>::try_from(state.changes[idx].key.as_slice()) {
+                let page_no = u32::from_be_bytes(page_bytes);
+                keys.encrypt_page(page_no, &plain).await
+            } else {
+                return Err(CryptoError::InvalidInput(
+                    "unexpected non-SQLite key in SQLite transaction".into(),
+                ));
+            };
+            drop(plain);
+            state.changes[idx].value = Some(encrypted?);
+        }
+    }
+    let encrypted = std::mem::take(&mut state.changes);
+    state.encrypted = 0;
+    Ok(encrypted)
 }
 
 /// `f`'s output, or `None` once `at` has passed.
@@ -631,11 +754,7 @@ impl Db {
         // Unique in the process, also across simulated nodes and seeds; the name never reaches output.
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let name = format!("actor-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-        let pages = Arc::new(Mutex::new(Pages {
-            size,
-            synced_size: size,
-            ..Pages::default()
-        }));
+        let pages = Arc::new(Mutex::new(Pages::with_size(size)));
         lock(&FILES).insert(name.clone(), pages.clone());
         Db {
             connection: None,
@@ -739,9 +858,9 @@ fn register() {
 /// A database file: pages read from the volume or written by this holder, and writes since the last sync.
 #[derive(Default)]
 struct Pages {
-    cached: BTreeMap<u32, Vec<u8>>,
+    cached: BTreeMap<u32, Zeroizing<Vec<u8>>>,
     /// Written since the last sync; `None` is a page a truncation removed.
-    dirty: BTreeMap<u32, Option<Vec<u8>>>,
+    dirty: BTreeMap<u32, Option<Zeroizing<Vec<u8>>>>,
     size: u64,
     synced_size: u64,
     /// A page read that missed the cache, for [`Storage::sql`] to fetch.
@@ -755,6 +874,18 @@ struct Pages {
 pub const CACHE_PAGES: usize = 16_384;
 
 impl Pages {
+    fn with_size(size: u64) -> Self {
+        Self {
+            cached: BTreeMap::new(),
+            dirty: BTreeMap::new(),
+            size,
+            synced_size: size,
+            missing: None,
+            used: BTreeMap::new(),
+            tick: 0,
+        }
+    }
+
     fn touch(&mut self, page: u32) {
         self.tick += 1;
         self.used.insert(page, self.tick);
@@ -789,19 +920,22 @@ impl Pages {
     fn sync(&mut self) -> Vec<pb::Change> {
         let mut changes = Vec::with_capacity(self.dirty.len() + 1);
         for (page, bytes) in std::mem::take(&mut self.dirty) {
-            match &bytes {
+            let value = match bytes {
                 Some(bytes) => {
-                    self.cached.insert(page, bytes.clone());
+                    let raw = bytes.to_vec();
+                    self.cached.insert(page, bytes);
                     self.touch(page);
+                    Some(raw)
                 }
                 None => {
                     self.cached.remove(&page);
                     self.used.remove(&page);
+                    None
                 }
-            }
+            };
             changes.push(pb::Change {
                 key: page.to_be_bytes().to_vec(),
-                value: bytes,
+                value,
             });
         }
         if !changes.is_empty() || self.size != self.synced_size {
@@ -878,7 +1012,9 @@ impl Vfs for PagesVfs {
         }
         let (page, _) = page_of(offset, data.len()).ok_or(vars::SQLITE_IOERR_WRITE)?;
         let mut pages = lock(&file.0);
-        pages.dirty.insert(page, Some(data.to_vec()));
+        pages
+            .dirty
+            .insert(page, Some(Zeroizing::new(data.to_vec())));
         pages.size = pages.size.max((offset + PAGE) as u64);
         Ok(data.len())
     }
@@ -893,10 +1029,10 @@ impl Vfs for PagesVfs {
             pages.touch(page);
         }
         let bytes = match pages.dirty.get(&page) {
-            Some(Some(bytes)) => bytes,
+            Some(Some(bytes)) => bytes.as_slice(),
             Some(None) => return Ok(0),
             None => match pages.cached.get(&page) {
-                Some(bytes) => bytes,
+                Some(bytes) => bytes.as_slice(),
                 None => {
                     pages.missing = Some(page);
                     return Err(vars::SQLITE_IOERR_READ);

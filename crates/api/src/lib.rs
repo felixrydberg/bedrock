@@ -31,6 +31,8 @@
 //! later. A node not among the founding voters starts with `raft.join`: it serves only Raft traffic until the leader
 //! names its member ID.
 
+pub mod keys;
+
 use std::sync::Arc;
 
 use axum::Router;
@@ -131,7 +133,25 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
         limits,
     )?;
     if let Some(token) = &config.control_token {
-        app = app.merge(control(writer.clone(), token)?);
+        let keys = match config.keys.clone() {
+            Some(keys) => keys,
+            None => {
+                if config.relays.is_empty() || config.crypto.is_empty() {
+                    return Err(ConfigError(
+                        "control_token requires keys or crypto + relays configuration".into(),
+                    ));
+                }
+                let providers = config.crypto.build()?;
+                let client = Arc::new(bedrock_lib::client::Client::new(
+                    &admin,
+                    peers.clone(),
+                    config.relays.clone(),
+                    config.node.location.failure_domain.clone(),
+                ));
+                bedrock_lib::node::KeysConfig { client, providers }
+            }
+        };
+        app = app.merge(control(writer.clone(), token, keys)?);
     }
     let writes = TcpListener::bind(config.write_listen)
         .await
@@ -382,14 +402,19 @@ async fn join(
     Ok(id.is_some())
 }
 
-/// The membership routes over `writer`, restricted to holders of `token`.
-pub fn control(writer: Arc<Writer>, token: &str) -> Result<Router, ConfigError> {
+/// The membership and mandatory tenant-key control routes over `writer`, restricted to holders of `token`.
+pub fn control(
+    writer: Arc<Writer>,
+    token: &str,
+    keys: bedrock_lib::node::KeysConfig,
+) -> Result<Router, ConfigError> {
     let routes = Router::new()
         .route("/control/raft", get(members))
         .route("/control/raft/members", post(add))
         .route("/control/raft/members/{id}", delete(remove))
         .route("/control/raft/members/{id}/{action}", post(change))
-        .with_state(writer);
+        .with_state(writer.clone())
+        .merge(keys::routes(writer, keys));
     bedrock_lib::http::bearer(routes, token)
 }
 

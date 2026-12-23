@@ -31,12 +31,12 @@ fn synced_pages_reopen_and_misses_name_their_page() {
     );
 
     let mut second = Db::new(size);
-    let pages: BTreeMap<u32, Vec<u8>> = changes
+    let pages: BTreeMap<u32, Zeroizing<Vec<u8>>> = changes
         .iter()
         .filter_map(|c| {
             Some((
                 u32::from_be_bytes(c.key.as_slice().try_into().ok()?),
-                c.value.clone()?,
+                Zeroizing::new(c.value.clone()?),
             ))
         })
         .collect();
@@ -138,11 +138,7 @@ fn vfs_reads_pending_writes_then_restores_synced_bytes_on_discard() {
 
 #[test]
 fn vfs_distinguishes_eof_cache_misses_and_cross_page_reads() {
-    let pages = Arc::new(Mutex::new(Pages {
-        size: (PAGE * 2) as u64,
-        synced_size: (PAGE * 2) as u64,
-        ..Pages::default()
-    }));
+    let pages = Arc::new(Mutex::new(Pages::with_size((PAGE * 2) as u64)));
     let mut file = File(pages.clone());
     let mut bytes = [42; 8];
     assert_eq!(PagesVfs.read(&mut file, PAGE * 2, &mut bytes), Ok(0));
@@ -247,7 +243,7 @@ fn read_only_sql_produces_no_changes_and_failed_updates_preserve_existing_rows()
 fn eviction_keeps_the_most_recently_used_pages() {
     let mut pages = Pages::default();
     for page in 0..5u32 {
-        pages.cached.insert(page, vec![page as u8]);
+        pages.cached.insert(page, Zeroizing::new(vec![page as u8]));
     }
     // Pages 3 and 1 were used, in that order; the others never were, so they go first, lowest first.
     pages.touch(3);
