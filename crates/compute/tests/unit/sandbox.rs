@@ -199,7 +199,12 @@ impl Services for Slow {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn deployment(
+        &self,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<(String, Deployment, u64), Error> {
         let settings = Settings {
             bindings: vec![Binding {
                 name: "OBJ".into(),
@@ -214,7 +219,7 @@ impl Services for Slow {
             settings: settings.encode_to_vec(),
             ..Default::default()
         };
-        Ok(("d".into(), record))
+        Ok(("d".into(), record, 0))
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(b"fire"))
@@ -396,13 +401,18 @@ impl Services for Assets {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn deployment(
+        &self,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<(String, Deployment, u64), Error> {
         let record = Deployment {
             bundle: Hash::of(b"keep").0.to_vec(),
             settings: assets_settings().encode_to_vec(),
             ..Default::default()
         };
-        Ok(("d".into(), record))
+        Ok(("d".into(), record, 0))
     }
     async fn path_row(&self, id: &str, path: &str, _: u64) -> Result<Option<PathRow>, Error> {
         assert_eq!(id, "d");
@@ -519,6 +529,7 @@ async fn a_call_ends_its_asset_bodies() {
             code: Bytes::from_static(b"keep"),
             settings: Settings::default(),
             compiled: None,
+            secrets: ResolvedSecrets::default(),
         }))
         .await
         .unwrap();
@@ -639,7 +650,12 @@ impl Services for Namespaces {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn deployment(
+        &self,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<(String, Deployment, u64), Error> {
         unreachable!()
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
@@ -723,7 +739,12 @@ impl Services for Databases {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn deployment(
+        &self,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<(String, Deployment, u64), Error> {
         unreachable!()
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
@@ -856,7 +877,12 @@ impl Services for Cache {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn deployment(
+        &self,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<(String, Deployment, u64), Error> {
         let settings = Settings {
             compatibility_date: self.date.lock().unwrap().clone(),
             ..Default::default()
@@ -866,7 +892,7 @@ impl Services for Cache {
             settings: settings.encode_to_vec(),
             ..Default::default()
         };
-        Ok(("d".into(), record))
+        Ok(("d".into(), record, 0))
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(CODE))
@@ -1064,6 +1090,7 @@ async fn a_hung_compile_holds_no_request() {
         code: Bytes::from_static(CODE),
         settings: Settings::default(),
         compiled: None,
+        secrets: ResolvedSecrets::default(),
     });
     for _ in 0..COMPILES {
         executor.compile(Hash::of(CODE), source.clone());

@@ -170,13 +170,36 @@ fn placement_error(status: tonic::Status) -> Error {
     }
 }
 
+/// Ensures a configured Worker secret resolver matches the host's configured region.
+fn validate_worker_secrets_region(
+    node_region: &str,
+    resolver_region: Option<&str>,
+) -> Result<(), ConfigError> {
+    if let Some(resolver_region) = resolver_region
+        && !node_region.is_empty()
+        && resolver_region != node_region
+    {
+        return Err(ConfigError(format!(
+            "worker_secrets local_region {resolver_region:?} does not match node region {node_region:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Customer code's executor: workerd when configured, otherwise one that refuses every spec.
 fn sandbox_executor(
     config: &ComputeConfig,
     directory: &Arc<bedrock_lib::kv::DirectoryView>,
     tls: Option<Arc<bedrock_lib::transport::tls::Tls>>,
     admin: &bedrock_lib::admin::Admin,
+    worker_secrets: Option<Arc<bedrock_lib::crypto::secrets::WorkerSecretResolver>>,
 ) -> Result<Arc<dyn Executor>, ConfigError> {
+    validate_worker_secrets_region(
+        &config.node.location.region,
+        worker_secrets
+            .as_deref()
+            .map(bedrock_lib::crypto::secrets::WorkerSecretResolver::local_region),
+    )?;
     #[cfg(all(unix, not(madsim)))]
     if let Some(workerd) = config.workerd.clone() {
         if !bedrock_lib::deploy::is_date(&workerd.compatibility_date) {
@@ -207,7 +230,7 @@ fn sandbox_executor(
             None => None,
         };
         let client = &directory.client;
-        let executor = sandbox::SandboxExecutor::new(
+        let mut executor = sandbox::SandboxExecutor::new(
             Arc::new(workerd),
             Arc::new(sandbox::ClientServices {
                 client: client.clone(),
@@ -215,10 +238,13 @@ fn sandbox_executor(
                 publisher,
             }),
         );
+        if let Some(resolver) = worker_secrets {
+            executor = executor.with_secret_resolver(resolver);
+        }
         executor.register(admin, &config.node.location.cell);
         return Ok(Arc::new(executor));
     }
-    let _ = (directory, tls, admin);
+    let _ = (directory, tls, admin, worker_secrets);
     if let Some(compiled) = &config.compiled {
         compiled.validate(None)?;
     }
@@ -230,18 +256,25 @@ fn sandbox_executor(
 // ponytail: awake actors are not released on shutdown; their slots' 5 s lease lets another host claim them. Events
 // accepted before shutdown get [`bedrock_lib::transport::DRAIN`] to finish.
 pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<(), ConfigError> {
-    run_with_crypto(config, builtin, None).await
+    run_with_crypto(config, builtin, None, None).await
 }
 
-/// Runs the host with optional per-actor envelope encryption and background revocation polling.
+/// Runs the host with optional per-actor envelope encryption, background revocation polling, and Worker secret resolution.
 pub async fn run_with_crypto(
     config: ComputeConfig,
     builtin: Arc<dyn Executor>,
     actor_crypto: Option<Arc<actors::crypto::ActorCrypto>>,
+    worker_secrets: Option<Arc<bedrock_lib::crypto::secrets::WorkerSecretResolver>>,
 ) -> Result<(), ConfigError> {
     if config.relays.is_empty() {
         return Err(ConfigError("relays must not be empty".into()));
     }
+    validate_worker_secrets_region(
+        &config.node.location.region,
+        worker_secrets
+            .as_deref()
+            .map(bedrock_lib::crypto::secrets::WorkerSecretResolver::local_region),
+    )?;
     let node = &config.node;
     let (cell, dc) = (&node.location.cell, &node.location.dc);
     tracing::info!(node_id = %node.node_id, relays = ?config.relays, "starting bedrock-compute");
@@ -265,7 +298,7 @@ pub async fn run_with_crypto(
         host: node.node_id.clone(),
     };
     let placement = Cells::new(client.clone(), &node.location, siblings);
-    let customer = sandbox_executor(&config, &directory, tls.clone(), &admin)?;
+    let customer = sandbox_executor(&config, &directory, tls.clone(), &admin, worker_secrets)?;
     let mut host = ActorHost::new(
         &admin,
         cell,

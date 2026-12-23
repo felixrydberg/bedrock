@@ -322,6 +322,7 @@ name = "bedrock-compute"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bedrock-compute",
  "bedrock-lib",
  "futures-util",
  "http-body-util",
@@ -336,6 +337,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlite-plugin",
+ "tokio-stream",
  "tracing",
  "zeroize",
 ]
@@ -348,6 +350,8 @@ dependencies = [
  "bedrock-compute",
  "bedrock-lib",
  "bedrock-sim",
+ "bedrock-volume",
+ "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -357,6 +361,7 @@ dependencies = [
  "rand 0.8.8",
  "rcgen",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

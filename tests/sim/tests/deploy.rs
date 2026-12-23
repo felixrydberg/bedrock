@@ -301,7 +301,7 @@ impl bedrock_compute::sandbox::Services for Published {
         worker: &str,
         deployment: &str,
         min_revision: u64,
-    ) -> Result<(String, Deployment), bedrock_compute::runtime::Error> {
+    ) -> Result<(String, Deployment, u64), bedrock_compute::runtime::Error> {
         self.inner
             .deployment(worker, deployment, min_revision)
             .await
