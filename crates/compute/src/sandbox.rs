@@ -442,7 +442,7 @@ pub fn compiled_key(bundle: &Hash, runtime: &str, compatibility_date: &str) -> H
 }
 
 /// The answer for a missing namespace and for another tenant's alike.
-fn no_namespace(id: &str) -> Error {
+pub(crate) fn no_namespace(id: &str) -> Error {
     Error::Unsupported(format!("no actor namespace {id}"))
 }
 
@@ -790,16 +790,23 @@ impl Executor for SandboxExecutor {
                 (target, namespace.worker, String::new(), 0, Some(storage))
             }
         };
+        let started = self.load(&worker, &deployment, min_revision).await;
+        let started = started.and_then(|started| match &object {
+            // Another tenant's code must not run over the namespace's storage.
+            Some((_, owner)) if *owner != started.2.owner => Err(Error::Unsupported(
+                "the Worker is not of the namespace's owner".into(),
+            )),
+            _ => Ok(started),
+        });
         let ((loaded, settings), deployment_id, record) =
-            self.load(&worker, &deployment, min_revision).await?;
-        // Another tenant's code must not run over the namespace's storage.
-        if let Some((id, owner)) = &object
-            && *owner != record.owner
-        {
-            return Err(Error::Unsupported(format!(
-                "Worker {worker} is not of the owner of actor namespace {id}"
-            )));
-        }
+            started.map_err(|error| match &object {
+                // The caller may be another tenant, unknown until an event: only this host's log tells it about the Worker.
+                Some((id, _)) => {
+                    tracing::warn!(namespace = %id, %worker, %error, "a Durable Object could not start");
+                    Error::Handler(format!("an object of actor namespace {id} could not start"))
+                }
+                None => error,
+            })?;
         Ok(Box::new(Running {
             loaded,
             target,

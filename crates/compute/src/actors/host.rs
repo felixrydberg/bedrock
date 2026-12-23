@@ -157,10 +157,10 @@ impl ActorHost {
             let mut awake = cell.clone().lock_owned().await;
             match awake.as_ref() {
                 // The key has no kind: a Durable Object binding that names a built-in actor must not reach it (#206).
-                Some(running) if running.kind != actor.kind => Err(Error::Unsupported(format!(
-                    "the actor is not of kind {}",
-                    actor.kind
-                ))),
+                // Answered as when it sleeps, so the caller does not learn that it is awake.
+                Some(running) if running.kind != actor.kind => {
+                    Err(crate::sandbox::no_namespace(&actor.namespace))
+                }
                 Some(running) if running.serving() => {
                     // Under the wake lock, so the watcher sees it before it can sleep the actor.
                     running.touch();

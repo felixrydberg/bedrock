@@ -519,19 +519,19 @@ async fn ownership() {
                 kind: Kind::Kv as i32,
                 ..object()
             };
-            assert_unsupported(
-                host.acquire(&kv).await,
-                &format!("the actor is not of kind {}", kv.kind),
-            );
-            // `tenant`'s namespace, whose Worker is now another tenant's.
+            assert_unsupported(host.acquire(&kv).await, REFUSED);
+            // `tenant`'s namespace, whose Worker is now another tenant's. The caller is not told about the Worker.
             let lost = pb::Actor {
                 namespace: "lost".into(),
                 ..object()
             };
-            assert_unsupported(
-                host.acquire(&lost).await,
-                "Worker intruder is not of the owner of actor namespace lost",
-            );
+            match host.acquire(&lost).await {
+                Err(Error::Handler(detail)) => {
+                    assert_eq!(detail, "an object of actor namespace lost could not start")
+                }
+                Err(other) => panic!("{other}"),
+                Ok(_) => panic!("another tenant's code started"),
+            }
             assert_eq!(count(&host).await.unwrap(), 3);
         })
         .await
