@@ -4,12 +4,12 @@
 // host's volume-backed SQLite.
 //
 // Differences from Cloudflare: `ctx.storage.sql.exec` is async; `sql.batch` runs statements in one transaction and
-// `transaction()` is refused; KV values are JSON, not structured clones; stubs offer `fetch`, not JS RPC; D1 bindings
-// (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`. `ASSETS` (#188 / S-21) takes a path
-// too, and answers no `ETag` or `Cache-Control`; its body ends with its event, and a `fetch` past what one event may
-// leave unread (64 MiB held by the host) throws. Its path is a URL's, as on Cloudflare and in browsers, so `/a/../b` and
-// `/a\b` name `/b` and `/a/b`; the Gateway takes a request's path as sent, which differs only for a client that sends
-// such a path unparsed.
+// `transaction()` is refused; a Durable Object's KV values are JSON, not structured clones; stubs offer `fetch`, not JS
+// RPC; D1 bindings (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`; KV bindings
+// (#191 / S-24) take no `cacheTtl`. `ASSETS` (#188 / S-21) takes a path too, and answers no `ETag` or `Cache-Control`;
+// its body ends with its event, and a `fetch` past what one event may leave unread (64 MiB held by the host) throws.
+// Its path is a URL's, as on Cloudflare and in browsers, so `/a/../b` and `/a\b` name `/b` and `/a/b`; the Gateway
+// takes a request's path as sent, which differs only for a client that sends such a path unparsed.
 
 import * as user from "./user.js";
 import { createHash } from "node:crypto";
@@ -20,6 +20,8 @@ const ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
 const NULL_BODY = [101, 204, 205, 304];
 // The most a response may hold (`kv::MAX_MESSAGE_BYTES`): the host refuses more once it has it all.
 const MAX_RESPONSE = 256 << 20;
+// The most a KV value may hold (`kv::MAX_VALUE`), which the host checks too.
+const MAX_KV_VALUE = 25 << 20;
 // The call whose code is running: work an event left behind keeps its own call, so it never acts as a later event.
 const current = new AsyncLocalStorage();
 
@@ -55,18 +57,18 @@ export default {
   },
 };
 
-// A response's body, refused once it is over the limit, before it is all held here. Only its bytes count: a re-wrapped
-// asset has no `content-length`, and code may put an asset's headers on another body.
-async function bounded(response) {
-  if (response.bodyUsed) throw new TypeError("the response's body has already been used");
+// The body of `response`, which `what` names, refused once it is over `limit`, before it is all held here. Only its bytes
+// count: a re-wrapped asset has no `content-length`, and code may put an asset's headers on another body.
+async function bounded(response, limit = MAX_RESPONSE, what = "the response") {
+  if (response.bodyUsed) throw new TypeError(`${what}'s body has already been used`);
   const pieces = [];
   let size = 0;
   for await (const piece of response.body) {
     if (!(piece instanceof ArrayBuffer || ArrayBuffer.isView(piece))) {
-      throw new TypeError("a response's body must be made of bytes");
+      throw new TypeError(`${what}'s body must be made of bytes`);
     }
     size += piece.byteLength;
-    if (size > MAX_RESPONSE) throw new Error("the response exceeds the message size limit");
+    if (size > limit) throw new Error(`${what} exceeds the ${limit >> 20} MiB size limit`);
     pieces.push(piece);
   }
   return new Blob(pieces);
@@ -76,7 +78,11 @@ async function dispatch(meta, request, settings, call) {
   const object = meta.target.object;
   if (!object) {
     const ctx = { waitUntil: (p) => wait(call, p), passThroughOnException() {} };
-    return user.default.fetch(customerRequest(meta, request), makeEnv(settings, () => call), ctx);
+    const env = makeEnv(settings, () => call);
+    if (!meta.scheduled) return user.default.fetch(customerRequest(meta, request), env, ctx);
+    const { cron, time: scheduledTime } = meta.scheduled;
+    await user.default.scheduled({ cron, scheduledTime, type: "scheduled", noRetry() {} }, env, ctx);
+    return undefined;
   }
   const key = objectKey(object);
   let o = objects.get(key);
@@ -153,6 +159,7 @@ function makeEnv(settings, call) {
   for (const binding of settings.bindings) {
     if (binding.durable_object) env[binding.name] = namespace(binding, call);
     if (binding.d1) env[binding.name] = database(binding, call);
+    if (binding.kv) env[binding.name] = kvNamespace(binding, call);
     if (binding.assets) env[binding.name] = assets(binding, call);
   }
   return env;
@@ -316,6 +323,86 @@ function d1Value(value) {
     return value;
   }
   throw new Error(`D1_TYPE_ERROR: Type '${typeof value}' not supported for value '${value}'`);
+}
+
+// A KV option for the op's JSON, which writes NaN and Infinity as null: an absent expiry would keep the value forever.
+function kvInteger(name, value) {
+  if (value == null) return null;
+  if (!Number.isInteger(value)) throw new TypeError(`KV ${name} must be an integer, not ${value}`);
+  return value;
+}
+
+// A KV binding (#191 / S-24): each key is one op. A get reads the cell's value cache, so it may be 60 s behind a write.
+function kvNamespace(binding, call) {
+  const op = async (owner, operation, payload) => {
+    const response = await host(owner, { op: "kv", binding: binding.name, ...operation }, payload);
+    return new Uint8Array(await response.arrayBuffer());
+  };
+  const run = async (operation) => JSON.parse(new TextDecoder().decode(await op(call(), operation)));
+  const read = async (owner, key, type) => {
+    const bytes = await op(owner, { kv: "get", key });
+    const end = bytes.indexOf(10);
+    const head = JSON.parse(new TextDecoder().decode(bytes.subarray(0, end)));
+    if (!head.found) return { value: null, metadata: null };
+    const value = bytes.slice(end + 1);
+    const decoded = {
+      text: () => new TextDecoder().decode(value),
+      json: () => JSON.parse(new TextDecoder().decode(value)),
+      arrayBuffer: () => value.buffer,
+      stream: () => new Blob([value]).stream(),
+    }[type]();
+    return { value: decoded, metadata: head.metadata };
+  };
+  const get = async (key, options, withMetadata) => {
+    const type = (typeof options === "string" ? options : options?.type) ?? "text";
+    const many = Array.isArray(key);
+    const types = many ? ["text", "json"] : ["text", "json", "arrayBuffer", "stream"];
+    if (!types.includes(type)) throw new TypeError(`unknown KV value type ${type}`);
+    if (many && key.length > 100) throw new Error("a KV get takes at most 100 keys");
+    const owner = call();
+    const one = async (k) => {
+      const entry = await read(owner, String(k), type);
+      return withMetadata ? entry : entry.value;
+    };
+    if (!many) return one(key);
+    return new Map(await Promise.all(key.map(async (k) => [k, await one(k)])));
+  };
+  return {
+    get: (key, options) => get(key, options, false),
+    getWithMetadata: (key, options) => get(key, options, true),
+    put(key, value, options = {}) {
+      // The call that started the put owns it, and its output gate waits for it from the start.
+      const owner = call();
+      const sent = (async () => {
+        const stream = value instanceof ReadableStream;
+        if (!(stream || typeof value === "string" || value instanceof ArrayBuffer || ArrayBuffer.isView(value))) {
+          throw new TypeError("a KV value is a string, an ArrayBuffer, a view of one or a ReadableStream");
+        }
+        const operation = {
+          kv: "put",
+          key: String(key),
+          metadata: options.metadata == null ? null : JSON.stringify(options.metadata),
+          expiration: kvInteger("expiration", options.expiration),
+          expiration_ttl: kvInteger("expirationTtl", options.expirationTtl),
+        };
+        await op(owner, operation, stream ? await bounded(new Response(value), MAX_KV_VALUE, "the KV value") : value);
+      })();
+      wait(owner, sent);
+      return sent;
+    },
+    async delete(key) {
+      await run({ kv: "delete", key: String(key) });
+    },
+    async list(options = {}) {
+      const page = await run({
+        kv: "list",
+        prefix: options.prefix ?? "",
+        cursor: options.cursor ?? null,
+        limit: kvInteger("limit", options.limit),
+      });
+      return page.list_complete ? { keys: page.keys, list_complete: true } : page;
+    },
+  };
 }
 
 function state(o, id) {

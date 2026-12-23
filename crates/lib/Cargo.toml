@@ -5,6 +5,7 @@ edition = "2024"
 rust-version.workspace = true
 
 [dependencies]
+base64 = "0.22"
 async-trait.workspace = true
 axum.workspace = true
 figment.workspace = true
@@ -30,6 +31,8 @@ tonic.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 subtle.workspace = true
+croner = "5.1"
+chrono = { version = "0.4", default-features = false }
 
 # RocksDB runs real threads and files, so simulation builds use the in-memory engine (B-23a).
 # Native object I/O stays outside simulation; namespace I/O uses its deterministic adapter model.

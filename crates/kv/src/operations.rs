@@ -14,7 +14,7 @@ use base64::Engine;
 use bedrock_lib::client::Client;
 use bedrock_lib::health::protection::{self, Coalescer, Limiter};
 use bedrock_lib::kv::{
-    self, Get, Item, List, Mutation, Record, Reply, Stored, Write, request::Operation,
+    self, Get, Mutation, Record, Reply, Stored, Write, request::Operation, stored,
 };
 use bedrock_lib::membership;
 use bedrock_lib::placement;
@@ -432,7 +432,7 @@ async fn get_metadata(
             Some(ReadValue::Decoded(stored)) => stored,
             None => return Err(Status::not_found("key not found")),
         };
-        metadata(&stored.metadata)
+        kv::metadata(&stored.metadata)
     }
     .await;
     response(result)
@@ -453,27 +453,14 @@ async fn put_value(
     let result = async {
         let headers = request.headers().clone();
         let (value, metadata) = value_and_metadata(request).await?;
-        let mut value = stored(
+        let change = kv::put(
+            &key,
             value,
             metadata,
-            expiration(expiry.expiration, expiry.expiration_ttl)?,
+            expiry.expiration,
+            expiry.expiration_ttl,
         )?;
-        if expiry.expiration_ttl.is_some() {
-            value.expiration = 0;
-        }
-        write(
-            &values,
-            &tenant,
-            &id,
-            &headers,
-            vec![Mutation {
-                key: valid_key(&key)?,
-                value: Some(value),
-                expiration_ttl: expiry.expiration_ttl,
-            }],
-            false,
-        )
-        .await
+        write(&values, &tenant, &id, &headers, vec![change], false).await
     }
     .await;
     response(result)
@@ -533,20 +520,13 @@ async fn bulk_put(
                 } else {
                     pair.value.into_bytes()
                 };
-                let expires = expiration(pair.expiration, pair.expiration_ttl)?;
-                Ok(Mutation {
-                    key: valid_key(&pair.key)?,
-                    value: Some(stored(
-                        value,
-                        pair.metadata.map(|m| m.to_string()),
-                        if pair.expiration_ttl.is_some() {
-                            0
-                        } else {
-                            expires
-                        },
-                    )?),
-                    expiration_ttl: pair.expiration_ttl,
-                })
+                kv::put(
+                    &pair.key,
+                    value,
+                    pair.metadata.map(|m| m.to_string()),
+                    pair.expiration,
+                    pair.expiration_ttl,
+                )
             })
             .collect::<Result<Vec<_>, Status>>()?;
         write(&values, &tenant, &id, &headers, changes, true).await
@@ -694,7 +674,7 @@ async fn bulk_get(
                         Value::String(text)
                     };
                     if query.with_metadata {
-                        json!({"value":data, "metadata": metadata(&value.metadata)?})
+                        json!({"value":data, "metadata": kv::metadata(&value.metadata)?})
                     } else {
                         data
                     }
@@ -726,15 +706,12 @@ async fn list(
     Query(query): Query<ListQuery>,
 ) -> Response {
     let result = async {
-        let limit = query.limit.unwrap_or(1000);
-        if !(1..=1000).contains(&limit) || query.prefix.len() > kv::MAX_KEY { return Err(Status::invalid_argument("limit must be 1 to 1000 and prefix at most 512 bytes")); }
-        let after = query.cursor.filter(|c| !c.is_empty()).map(|c| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(c).map_err(|_| Status::invalid_argument("invalid cursor"))).transpose()?;
-        if let Some(after) = &after { kv::valid_key(after)?; }
+        let list = kv::list(query.prefix, query.cursor.as_deref(), query.limit, query.min_revision)?;
         let record = values.record(&tenant, &id, query.directory_min_revision).await?;
-        let reply = values.call(&record, Operation::List(List { prefix: query.prefix.into_bytes(), after, limit, min_revision: query.min_revision })).await?;
-        let keys = reply.items.into_iter().map(listed).collect::<Result<Vec<_>, _>>()?;
-        let cursor = reply.cursor.map(|c| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(c)).unwrap_or_default();
-        let info = json!({"count": keys.len(), "cursor":cursor, "list_complete":cursor.is_empty(), "revision":reply.revision});
+        let reply = values.call(&record, Operation::List(list)).await?;
+        let revision = reply.revision;
+        let (keys, cursor) = kv::listed(reply)?;
+        let info = json!({"count": keys.len(), "cursor":cursor, "list_complete":cursor.is_empty(), "revision":revision});
         Ok((Value::Array(keys), info))
     }.await;
     match result {
@@ -743,26 +720,6 @@ async fn list(
     }
 }
 
-fn listed(item: Item) -> Result<Value, Status> {
-    let key = String::from_utf8(item.key).map_err(|_| Status::data_loss("key is not UTF-8"))?;
-    let stored = item
-        .value
-        .ok_or_else(|| Status::data_loss("LIST returned an absent item"))?;
-    let mut value = json!({"name":key, "metadata":metadata(&stored.metadata)?});
-    if stored.expiration != 0 {
-        value["expiration"] = json!(stored.expiration);
-    }
-    Ok(value)
-}
-
-fn metadata(value: &Option<String>) -> Result<Value, Status> {
-    value
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .map(|v| v.unwrap_or(Value::Null))
-        .map_err(|_| Status::data_loss("stored metadata is not JSON"))
-}
 fn expired(expiration: u64) -> bool {
     expiration != 0 && expiration <= bedrock_lib::wall_ms() / 1000
 }
@@ -849,46 +806,6 @@ fn valid_key(key: &str) -> Result<Vec<u8>, Status> {
     kv::valid_key(key.as_bytes())?;
     Ok(key.as_bytes().to_vec())
 }
-fn expiration(at: Option<u64>, ttl: Option<u64>) -> Result<u64, Status> {
-    let now = bedrock_lib::wall_ms() / 1000;
-    let at = match (at, ttl) {
-        (None, None) => return Ok(0),
-        (Some(at), None) => at,
-        (None, Some(ttl)) => now
-            .checked_add(ttl)
-            .ok_or_else(|| Status::invalid_argument("expiration overflow"))?,
-        _ => {
-            return Err(Status::invalid_argument(
-                "give expiration or expiration_ttl, not both",
-            ));
-        }
-    };
-    if at < now.saturating_add(60) {
-        return Err(Status::invalid_argument(
-            "expiration must be at least 60 seconds in the future",
-        ));
-    }
-    Ok(at)
-}
-fn stored(value: Vec<u8>, metadata: Option<String>, expiration: u64) -> Result<Stored, Status> {
-    let limit = |_| Status::resource_exhausted("value or metadata exceeds KV limit");
-    kv::valid_value(&value).map_err(limit)?;
-    if let Some(metadata) = &metadata {
-        kv::valid_metadata(metadata).map_err(|error| {
-            if error.code() == tonic::Code::ResourceExhausted {
-                limit(error)
-            } else {
-                error
-            }
-        })?;
-    }
-    Ok(Stored {
-        value,
-        metadata,
-        expiration,
-    })
-}
-
 async fn value_and_metadata(request: Request<Body>) -> Result<(Vec<u8>, Option<String>), Status> {
     let is_multipart = request
         .headers()

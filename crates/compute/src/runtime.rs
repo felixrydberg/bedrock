@@ -102,6 +102,13 @@ pub trait Instance: Send {
         }
     }
 
+    /// A Worker's `scheduled()` handler for the Cron Trigger `cron`, due at `at_ms` (S-13).
+    async fn scheduled(&mut self, _cron: &str, _at_ms: u64) -> Result<(), Error> {
+        Err(Error::Unsupported(
+            "this instance has no scheduled handler".into(),
+        ))
+    }
+
     /// A due alarm, dispatched by the actor host through the same input and output gates.
     /// The handler must commit its clear or reschedule together with its state changes.
     async fn alarm(&mut self, _at_ms: u64) -> Result<(), Error> {

@@ -1,6 +1,8 @@
 //! The workerd adapter and its shim against a real workerd, over an in-memory host. Skipped, with a note, when no
 //! workerd binary is found (`BEDROCK_WORKERD`, else `workerd` on `PATH`).
 
+use std::collections::BTreeMap;
+
 use bedrock_lib::cdn::{Hash, PathRow};
 use bedrock_lib::deploy::{Binding, Deployment, Settings};
 use rusqlite::Connection;
@@ -11,12 +13,22 @@ use bedrock_lib::actors::ActorNamespace;
 use futures_util::stream;
 
 use super::*;
+use crate::bindings::{KvOp, kv_value};
 use crate::builtin::d1;
 use crate::sandbox::{AssetBody, Host, Running, Services, WORKER_ASSET_BUDGET, execute, kv};
 use tokio::sync::Semaphore;
 
 const BUNDLE: &str = r#"
 export default {
+  async scheduled(controller, env, ctx) {
+    if (controller.cron === "reads") {
+      const asset = await (await env.ASSETS.fetch("/a%20b.js")).text();
+      await env.KV.put("cron", asset + (await env.KV.get("late")));
+      return;
+    }
+    ctx.waitUntil(env.DB.exec("SELECT 1"));
+    if (controller.scheduledTime !== 5) throw new Error(`cron ${controller.cron} at ${controller.scheduledTime}`);
+  },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname === "/stub") {
@@ -25,6 +37,49 @@ export default {
       return new Response(`${id}|${reply.status}|${reply.headers.get("x-object")}|${await reply.text()}`);
     }
     if (url.pathname === "/throw") throw new Error("boom");
+    if (url.pathname === "/kv") {
+      await env.KV.put("t", "héllo", { metadata: { a: 1 }, expirationTtl: 60 });
+      await env.KV.put("b", new Uint8Array([0, 10, 255]), { metadata: { b: 1 }, expiration: 4000000000 });
+      await env.KV.put("j", new Blob(['{"n":2}']).stream());
+      const bytes = [...new Uint8Array(await env.KV.get("b", "arrayBuffer"))];
+      const many = await env.KV.get(["t", "none"]);
+      let refused = 0;
+      try { await env.KV.put("x", { not: "a value" }); } catch { refused++; }
+      try { await env.KV.get("t", "xml"); } catch { refused++; }
+      // JSON would write these as null, which is no expiry and the default limit.
+      for (const options of [{ expirationTtl: NaN }, { expiration: Infinity }]) {
+        try { await env.KV.put("x", "forever", options); } catch { refused++; }
+      }
+      try { await env.KV.list({ limit: NaN }); } catch (e) { if (e instanceof TypeError) refused++; }
+      const out = [await env.KV.get("t"), await env.KV.getWithMetadata("t"), await env.KV.get("j", { type: "json" }),
+        bytes, await new Response(await env.KV.get("j", "stream")).text(), [...many], refused,
+        await env.KV.list({ limit: 2 })];
+      await env.KV.delete("t");
+      out.push(await env.KV.get("t"), await env.KV.getWithMetadata("t"));
+      // Not awaited: the output gate still waits for it.
+      env.KV.put("late", "1");
+      return Response.json(out);
+    }
+    if (url.pathname === "/kv-stream") {
+      // `size` MiB, then the end, or nothing more ever.
+      let cancelled = false;
+      const megabytes = (size, ends) => new ReadableStream({
+        pull(controller) {
+          if (size-- > 0) return controller.enqueue(new Uint8Array(1 << 20));
+          if (ends) return controller.close();
+          return new Promise(() => {});
+        },
+        cancel() { cancelled = true; },
+      });
+      const refused = async (stream) => {
+        try { await env.KV.put("over", stream); } catch (e) { return e.message; }
+      };
+      await env.KV.put("whole", megabytes(25, true));
+      const over = await refused(megabytes(26, false));
+      const used = new Blob(["x"]).stream();
+      await new Response(used).text();
+      return Response.json([over, cancelled, (await refused(used)) !== undefined]);
+    }
     if (url.pathname === "/asset-head") return env.ASSETS.fetch("/a%20b.js", { method: "HEAD" });
     if (url.pathname === "/assets") {
       const seen = async (reply) => [
@@ -157,6 +212,22 @@ export class Stale {
   }
 }
 
+// A KV binding inside an object, kept from its constructor: a failed write is an exception, not a storage failure.
+export class Bound {
+  constructor(state, env) { this.state = state; this.kv = env.KV; this.calls = 0; }
+  async fetch() {
+    this.calls++;
+    const seen = await this.kv.get("object");
+    await this.state.storage.put("bound", this.calls);
+    let error = null;
+    try { await this.kv.put("refused", "1"); } catch (e) { error = e.message; }
+    // Neither is awaited: the output gate waits for both, and the failure fails nothing.
+    this.kv.put("object", String(this.calls));
+    this.kv.put("refused", "2");
+    return Response.json([this.calls, seen, error]);
+  }
+}
+
 // Three levels: the second, not awaited, starts the third after the first has ended.
 export class Deep {
   constructor(state) {
@@ -181,6 +252,7 @@ struct Memory {
     db: Mutex<Option<Connection>>,
     d1: Mutex<Option<Connection>>,
     alarm: Mutex<Option<u64>>,
+    kv: Mutex<BTreeMap<String, bedrock_lib::kv::Stored>>,
 }
 
 #[async_trait]
@@ -235,6 +307,56 @@ impl HostChannel for Memory {
                         String::from_utf8_lossy(&body)
                     )
                     .into_bytes(),
+                }));
+            }
+            HostOp::Kv { binding, call } => {
+                assert_eq!(binding, "KV");
+                let mut kv = self.kv.lock().unwrap();
+                let answer = match call {
+                    KvOp::Put { key, .. } if key == "refused" => {
+                        return Err(Error::Handler("KV write failed".into()));
+                    }
+                    KvOp::Get { key } => kv_value(kv.get(&key).cloned()).unwrap(),
+                    KvOp::Put {
+                        key,
+                        metadata,
+                        expiration,
+                        ..
+                    } => {
+                        let stored = bedrock_lib::kv::Stored {
+                            value: body.to_vec(),
+                            metadata,
+                            expiration: expiration.unwrap_or(0),
+                        };
+                        kv.insert(key, stored);
+                        b"{}".to_vec()
+                    }
+                    KvOp::Delete { key } => {
+                        kv.remove(&key);
+                        b"{}".to_vec()
+                    }
+                    KvOp::List { limit, .. } => {
+                        // The entries as the holder's answer becomes them.
+                        let items = kv.iter().take(limit.unwrap() as usize);
+                        let reply = bedrock_lib::kv::Reply {
+                            items: items
+                                .map(|(key, value)| bedrock_lib::kv::Item {
+                                    key: key.clone().into_bytes(),
+                                    value: Some(value.clone()),
+                                })
+                                .collect(),
+                            ..Default::default()
+                        };
+                        let (keys, _) = bedrock_lib::kv::listed(reply).unwrap();
+                        json!({"keys": keys, "list_complete": false, "cursor": "c"})
+                            .to_string()
+                            .into_bytes()
+                    }
+                };
+                return Ok(HostReply::Response(pb::HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: answer,
                 }));
             }
             // The path arrives still encoded, without the query.
@@ -358,6 +480,11 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
                 ..Default::default()
             },
             Binding {
+                name: "KV".into(),
+                kv: "namespace".into(),
+                ..Default::default()
+            },
+            Binding {
                 name: "ASSETS".into(),
                 assets: true,
                 ..Default::default()
@@ -365,6 +492,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         ],
         vars: [("GREETING".to_owned(), "hello".to_owned())].into(),
         compatibility_date: String::new(),
+        ..Default::default()
     };
     let loaded = sandbox
         .launch(Arc::new(Bundle {
@@ -445,6 +573,61 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
             .all(|h| h.name != crate::sandbox::ASSET_SIZE)
     );
 
+    // A KV binding through the shim: every value type, metadata, a bulk get, a list and an unawaited put.
+    let reply = loaded
+        .call(
+            &Target::Worker,
+            request("GET", "https://example.com/kv", ""),
+            channel.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Json>(&reply.body).unwrap(),
+        json!([
+            "héllo",
+            {"value": "héllo", "metadata": {"a": 1}},
+            {"n": 2},
+            [0, 10, 255],
+            "{\"n\":2}",
+            [["t", "héllo"], ["none", null]],
+            5,
+            {
+                "keys": [
+                    {"name": "b", "metadata": {"b": 1}, "expiration": 4_000_000_000_u64},
+                    {"name": "j", "metadata": null}
+                ],
+                "list_complete": false,
+                "cursor": "c"
+            },
+            null,
+            {"value": null, "metadata": null}
+        ])
+    );
+    assert!(host.kv.lock().unwrap().contains_key("late"));
+
+    // A streamed value is refused once it is over the limit, not at its end, which may never come; so is a used one.
+    let reply = tokio::time::timeout(
+        Duration::from_secs(30),
+        loaded.call(
+            &Target::Worker,
+            request("GET", "https://example.com/kv-stream", ""),
+            channel.clone(),
+        ),
+    )
+    .await
+    .expect("an oversized stream that stalls is refused")
+    .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Json>(&reply.body).unwrap(),
+        json!(["the KV value exceeds the 25 MiB size limit", true, true])
+    );
+    {
+        let kv = host.kv.lock().unwrap();
+        assert_eq!(kv["whole"].value.len(), bedrock_lib::kv::MAX_VALUE);
+        assert!(!kv.contains_key("over"));
+    }
+
     // The D1 binding through the shim: batches, bound blobs, `first`, `raw`, and Cloudflare's errors.
     let reply = loaded
         .call(
@@ -479,6 +662,52 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         Err(Error::Handler(detail)) => assert!(detail.contains("boom"), "{detail}"),
         other => panic!("an exception answered {other:?}"),
     }
+
+    // A Cron Trigger reaches `scheduled()` with its expression and due time.
+    let scheduled = |at| Call::Scheduled {
+        cron: "*/5 * * * *".into(),
+        at,
+    };
+    loaded
+        .call(&Target::Worker, scheduled(5), channel.clone())
+        .await
+        .unwrap();
+    match loaded
+        .call(&Target::Worker, scheduled(6), channel.clone())
+        .await
+    {
+        Err(Error::Handler(detail)) => {
+            assert!(detail.contains("cron */5 * * * * at 6"), "{detail}")
+        }
+        other => panic!("an exception answered {other:?}"),
+    }
+    // It has the same asset and KV bindings as `fetch`; `late` is left by the KV request above.
+    let reads = Call::Scheduled {
+        cron: "reads".into(),
+        at: 5,
+    };
+    loaded
+        .call(&Target::Worker, reads, channel.clone())
+        .await
+        .unwrap();
+    assert_eq!(host.kv.lock().unwrap()["cron"].value, b"js1");
+
+    // A call that cannot connect never reached the code, and says so.
+    let socket = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("worker.sock"))
+        .find(|path| path.exists())
+        .unwrap();
+    let moved = socket.with_extension("moved");
+    std::fs::rename(&socket, &moved).unwrap();
+    let unreachable = loaded
+        .call(&Target::Worker, scheduled(5), channel.clone())
+        .await;
+    assert!(
+        matches!(unreachable, Err(Error::Refused(_))),
+        "{unreachable:?}"
+    );
+    std::fs::rename(&moved, &socket).unwrap();
 
     let object = |instance| Target::Object {
         class: "Counter".into(),
@@ -621,6 +850,32 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         alarm,
         "a refused alarm changed it"
     );
+    // Each event's KV calls are its own, and the object keeps its memory and its storage write past a failed KV write.
+    for (calls, seen) in [(1, None), (2, Some("1"))] {
+        let reply = loaded
+            .call(
+                &object_of("Bound"),
+                request("GET", "https://do/", ""),
+                channel.clone(),
+            )
+            .await
+            .unwrap();
+        let answer: Json = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!((&answer[0], &answer[1]), (&json!(calls), &json!(seen)));
+        let error = answer[2].as_str().expect("the failed write did not throw");
+        assert!(error.contains("KV write failed"), "{error}");
+        assert_eq!(
+            host.kv.lock().unwrap()["object"].value,
+            calls.to_string().into_bytes(),
+            "the answer left before its KV write"
+        );
+        let stored = host.db.lock().unwrap().as_ref().unwrap().query_row(
+            "SELECT value FROM _cf_KV WHERE key = 'bound'",
+            [],
+            |row| row.get::<_, String>(0),
+        );
+        assert_eq!(stored.unwrap(), calls.to_string());
+    }
     for (path, expected) in [("/start", "started"), ("/wait", "")] {
         let reply = loaded
             .call(
@@ -976,11 +1231,17 @@ async fn assets_stream_through_workerd() {
     freed().await;
 
     let error = get("through-huge").await.unwrap_err().to_string();
-    assert!(error.contains("message size limit"), "{error}");
+    assert!(
+        error.contains("the response exceeds the 256 MiB size limit"),
+        "{error}"
+    );
     // Without the asset's length, reading still stops at the limit.
     services.pieces.store(0, Ordering::SeqCst);
     let error = get("rewrapped-huge").await.unwrap_err().to_string();
-    assert!(error.contains("message size limit"), "{error}");
+    assert!(
+        error.contains("the response exceeds the 256 MiB size limit"),
+        "{error}"
+    );
     let pieces = services.pieces.load(Ordering::SeqCst);
     assert!(pieces < 280, "{pieces} pieces");
     // A body already read, or not of bytes, is an error, not an empty or converted response.

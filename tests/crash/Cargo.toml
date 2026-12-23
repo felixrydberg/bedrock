@@ -13,6 +13,7 @@ async-trait.workspace = true
 bedrock-compute = { path = "../../crates/compute" }
 bedrock-lib.workspace = true
 bedrock-sim = { path = "../sim" }
+futures-util.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util.workspace = true

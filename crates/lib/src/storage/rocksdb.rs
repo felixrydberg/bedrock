@@ -22,8 +22,8 @@ use std::sync::{Arc, RwLock};
 use ::rocksdb::checkpoint::Checkpoint;
 use ::rocksdb::{
     BlockBasedOptions, BoundColumnFamily, Cache, ColumnFamilyDescriptor, DBCompressionType,
-    DBWithThreadMode, Direction, ErrorKind, IteratorMode, MultiThreaded, Options, ReadOptions,
-    SnapshotWithThreadMode, WriteOptions, properties,
+    DBRecoveryMode, DBWithThreadMode, Direction, ErrorKind, IteratorMode, MultiThreaded, Options,
+    ReadOptions, SnapshotWithThreadMode, WriteOptions, properties,
 };
 use serde::Deserialize;
 
@@ -48,6 +48,11 @@ pub struct RocksDbOptions {
     pub write_buffer_mb: Option<u64>,
     /// Concurrent flushes and compactions.
     pub max_background_jobs: Option<i32>,
+    /// For a log whose acknowledged writes exist nowhere else on this node (#106 / B-65): a write-ahead log record
+    /// that fails its checksum stops the open, where a cut-off tail does not, and a failed sync stops every later write
+    /// until a reopen.
+    #[serde(skip)]
+    pub strict: bool,
 }
 
 type Db = DBWithThreadMode<MultiThreaded>;
@@ -73,8 +78,12 @@ impl RocksDbAdapter {
         db_options.create_if_missing(true);
         db_options.create_missing_column_families(true);
         // With paranoid checks, a damaged block read by compaction stops every write until a reopen, so the restore that
-        // removes the block could never refill the instance. Without them the error still counts in `health`.
-        db_options.set_paranoid_checks(false);
+        // removes the block could never refill the instance. Without them the error still counts in `health`, but opening
+        // skips damaged write-ahead log records without a word, which only an instance that can be refilled may do.
+        db_options.set_paranoid_checks(options.strict);
+        if options.strict {
+            db_options.set_wal_recovery_mode(DBRecoveryMode::TolerateCorruptedTailRecords);
+        }
         if let Some(mb) = options.write_buffer_mb {
             db_options.set_db_write_buffer_size(mb_to_bytes(mb));
         }

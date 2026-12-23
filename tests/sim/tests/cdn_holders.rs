@@ -177,7 +177,7 @@ async fn check(handle: Handle, nodes: BTreeMap<String, NodeId>) -> Vec<String> {
     for i in 0..ARTIFACTS {
         let bytes = artifact(i);
         let sha256 = Hash::of(&bytes);
-        s3.put(&sha256, bytes).await.unwrap();
+        s3.put_bytes(&sha256, bytes).await.unwrap();
         hashes.push(sha256);
     }
     for sha256 in &hashes {

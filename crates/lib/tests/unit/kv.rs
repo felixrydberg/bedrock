@@ -97,3 +97,14 @@ fn decode_record_checked_validates_all_fields() {
     assert!(decode_record_checked("not-hex", &valid.encode_to_vec()).is_err());
     assert!(decode_record_checked(id, &[0xff]).is_err());
 }
+
+/// #191 / S-24: the REST API and the Worker binding share these.
+#[test]
+fn metadata_and_expiration_limits_are_validated_before_routing() {
+    assert!(stored(vec![], Some("not JSON".into()), 0).is_err());
+    assert!(stored(vec![], Some(format!("\"{}\"", "x".repeat(MAX_METADATA))), 0).is_err());
+    assert!(expiration(None, Some(59)).is_err());
+    assert!(expiration(Some(u64::MAX), Some(60)).is_err());
+    assert!(expiration(None, Some(u64::MAX)).is_err());
+    assert!(expiration(None, Some(60)).is_ok());
+}
