@@ -20,6 +20,15 @@ use tokio::sync::Semaphore;
 
 const BUNDLE: &str = r#"
 export default {
+  async scheduled(controller, env, ctx) {
+    if (controller.cron === "reads") {
+      const asset = await (await env.ASSETS.fetch("/a%20b.js")).text();
+      await env.KV.put("cron", asset + (await env.KV.get("late")));
+      return;
+    }
+    ctx.waitUntil(env.DB.exec("SELECT 1"));
+    if (controller.scheduledTime !== 5) throw new Error(`cron ${controller.cron} at ${controller.scheduledTime}`);
+  },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname === "/stub") {
@@ -483,6 +492,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         ],
         vars: [("GREETING".to_owned(), "hello".to_owned())].into(),
         compatibility_date: String::new(),
+        ..Default::default()
     };
     let loaded = sandbox
         .launch(Arc::new(Bundle {
@@ -652,6 +662,52 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         Err(Error::Handler(detail)) => assert!(detail.contains("boom"), "{detail}"),
         other => panic!("an exception answered {other:?}"),
     }
+
+    // A Cron Trigger reaches `scheduled()` with its expression and due time.
+    let scheduled = |at| Call::Scheduled {
+        cron: "*/5 * * * *".into(),
+        at,
+    };
+    loaded
+        .call(&Target::Worker, scheduled(5), channel.clone())
+        .await
+        .unwrap();
+    match loaded
+        .call(&Target::Worker, scheduled(6), channel.clone())
+        .await
+    {
+        Err(Error::Handler(detail)) => {
+            assert!(detail.contains("cron */5 * * * * at 6"), "{detail}")
+        }
+        other => panic!("an exception answered {other:?}"),
+    }
+    // It has the same asset and KV bindings as `fetch`; `late` is left by the KV request above.
+    let reads = Call::Scheduled {
+        cron: "reads".into(),
+        at: 5,
+    };
+    loaded
+        .call(&Target::Worker, reads, channel.clone())
+        .await
+        .unwrap();
+    assert_eq!(host.kv.lock().unwrap()["cron"].value, b"js1");
+
+    // A call that cannot connect never reached the code, and says so.
+    let socket = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("worker.sock"))
+        .find(|path| path.exists())
+        .unwrap();
+    let moved = socket.with_extension("moved");
+    std::fs::rename(&socket, &moved).unwrap();
+    let unreachable = loaded
+        .call(&Target::Worker, scheduled(5), channel.clone())
+        .await;
+    assert!(
+        matches!(unreachable, Err(Error::Refused(_))),
+        "{unreachable:?}"
+    );
+    std::fs::rename(&moved, &socket).unwrap();
 
     let object = |instance| Target::Object {
         class: "Counter".into(),
