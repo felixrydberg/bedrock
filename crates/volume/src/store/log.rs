@@ -241,7 +241,10 @@ impl Store {
             epoch,
             alarm,
             moved,
-            changes: changes.into_iter().collect(),
+            changes: changes
+                .into_iter()
+                .map(|(key, value)| (key, value.map(Into::into)))
+                .collect(),
         }))
     }
 
@@ -365,7 +368,7 @@ impl Store {
                     data_key(actor, &change.key),
                     Some(pb::OverlayRecord {
                         seq: entry.seq,
-                        value: change.value.clone(),
+                        value: change.value.as_deref().map(<[u8]>::to_vec),
                     }),
                 );
             }
@@ -460,7 +463,7 @@ impl Store {
                 .get(change.key.as_slice())
                 .map(|(seq, value)| pb::OverlayRecord {
                     seq: *seq,
-                    value: (*value).clone(),
+                    value: value.as_deref().map(<[u8]>::to_vec),
                 });
             overlay.insert(data_key(actor, &change.key), restored);
         }

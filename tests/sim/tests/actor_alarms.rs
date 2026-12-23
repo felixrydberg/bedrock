@@ -176,7 +176,7 @@ impl Instance for Alarm {
             .commit_with_alarm(
                 vec![pb::Change {
                     key: b"fired".to_vec(),
-                    value: Some(vec![1]),
+                    value: Some(vec![1].into()),
                 }],
                 None,
             )
@@ -514,7 +514,7 @@ impl Instance for HungAlarm {
                 biased;
                 _ = self.storage.commit(vec![pb::Change {
                     key: b"cancelled".to_vec(),
-                    value: Some(vec![1]),
+                    value: Some(vec![1].into()),
                 }]) => panic!("a storage commit completed without yielding to its volume RPCs"),
                 () = std::future::ready(()) => {}
             }

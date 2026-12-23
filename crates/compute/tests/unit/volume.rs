@@ -138,7 +138,7 @@ fn state(n: u64, bytes: usize) -> State {
             epoch: 1,
             changes: vec![pb::Change {
                 key: Vec::new(),
-                value: Some(vec![0; bytes]),
+                value: Some(vec![0; bytes].into()),
             }],
             ..Default::default()
         };
@@ -218,6 +218,40 @@ fn committed_entries_kept_for_a_lagging_slot_stay_within_the_byte_budget() {
         state.base > 0,
         "slot 2 holds nothing, but the budget drops entries"
     );
+}
+
+/// A 200 MiB entry goes to three slots. Copying it for each held the state lock, or the memory of three copies, for so
+/// long that the host sent no heartbeat and fenced a healthy writer (#208).
+#[tokio::test]
+async fn appends_share_the_logs_values_instead_of_copying_them() {
+    let shared = writer(state(1, 1 << 20)).shared.clone();
+    let state = shared.lock();
+    let value = |entry: &pb::Entry| entry.changes[0].value.as_ref().unwrap().as_ptr();
+    let logged = value(state.entry(1).unwrap());
+    for i in 0..SLOTS {
+        let Next::Send(request) = state.request(&shared, i, false) else {
+            panic!("slot {i} lacks entry 1");
+        };
+        assert_eq!(value(&request.entries[0]), logged);
+    }
+}
+
+/// A decoded value is a slice of the whole page: one small entry kept for a lagging slot must not keep the page (#208).
+#[test]
+fn a_recovered_entry_does_not_keep_its_page_in_memory() {
+    let entries = state(1, 1 << 20).log.into();
+    let page = prost::bytes::Bytes::from(
+        pb::LogReply {
+            entries,
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    );
+    let reply = pb::LogReply::decode(page.clone()).unwrap();
+    let mut log = Vec::new();
+    extend(&mut log, reply.entries).unwrap();
+    assert_eq!(log[0].changes[0].value.as_ref().unwrap().len(), 1 << 20);
+    assert!(page.is_unique());
 }
 
 #[test]
