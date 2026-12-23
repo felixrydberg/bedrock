@@ -260,14 +260,14 @@ impl Side {
     /// proven absent at a revision the publish reached, or a wrong row or body, breaks the run; failures are retried.
     async fn serves(&self, deployment: &str, files: &[File], revision: u64) -> Result<(), Attempt> {
         for file in files {
-            let sha256 = Hash::of(&file.bytes);
+            let sha256 = file.sha256;
             if let Some(path) = &file.path {
                 let row = get_path(&self.client, NAMESPACE, deployment, path, revision)
                     .await
                     .map_err(|status| {
                         waiting("PathServed", format!("{}: {path}: {status}", self.cell))
                     })?;
-                let expected = (sha256, file.content_type.as_str(), file.bytes.len() as u64);
+                let expected = (sha256, file.content_type.as_str(), file.size);
                 match row {
                     Some(row) if (row.sha256, row.content_type.as_str(), row.size) == expected => {}
                     row => {
@@ -282,7 +282,7 @@ impl Side {
                 }
             }
             match get_artifact(&self.client, &sha256).await {
-                Ok(Some(bytes)) if bytes == file.bytes => {}
+                Ok(Some(bytes)) if bytes == bytes_of(file) => {}
                 Ok(other) => {
                     return Err(Attempt::Broke(broke(
                         "ArtifactServed",
@@ -443,17 +443,17 @@ fn deployment(seed: u64, name: &str, count: usize, size: usize) -> Vec<File> {
     (0..=count)
         .map(|i| {
             let bytes: Bytes = (0..size).map(|_| rng.r#gen::<u8>()).collect();
-            File {
-                path: (i < count).then(|| format!("/assets/{i}.js")),
-                content_type: "text/javascript".into(),
+            File::new(
+                (i < count).then(|| format!("/assets/{i}.js")),
+                "text/javascript",
                 bytes,
-            }
+            )
         })
         .collect()
 }
 
 fn hashes(files: &[File]) -> Vec<Hash> {
-    files.iter().map(|f| Hash::of(&f.bytes)).collect()
+    files.iter().map(|f| f.sha256).collect()
 }
 
 /// Waits until `node` answers ready again.
@@ -558,7 +558,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         let mut lacking = None;
         for file in &d1 {
             let held = side
-                .holders(cluster, &Hash::of(&file.bytes))
+                .holders(cluster, &file.sha256)
                 .await
                 .map_err(|a| match a {
                     Attempt::Broke(v) | Attempt::Waiting(v) => v,
@@ -582,12 +582,12 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
             metric(&nodes, "bedrock_cdn_transfer_bytes_total", &s3).await?,
         );
         let bytes = side
-            .retrieve_at(node, &Hash::of(&file.bytes))
+            .retrieve_at(node, &file.sha256)
             .await
             .map_err(|e| broke("ServedFromL2", format!("{}: {e}", node.name)))?;
         let l2_after = metric(&[node], tier, &hits).await?;
         let s3_after = metric(&nodes, "bedrock_cdn_transfer_bytes_total", &s3).await?;
-        if bytes != file.bytes || l2_after <= l2_before || s3_after > s3_before {
+        if bytes != bytes_of(file) || l2_after <= l2_before || s3_after > s3_before {
             return Err(broke(
                 "ServedFromL2",
                 format!(
@@ -652,7 +652,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
 
     // 3. One L2 holder dies: its peer serves without S3, and a new owner restores two holders.
     let eu = &sides[0];
-    let sha256 = Hash::of(&d1[0].bytes);
+    let sha256 = d1[0].sha256;
     let table = eu
         .table()
         .await
@@ -663,7 +663,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     // verifiably lacked it (the reads below, and earlier retrievals, fill the caches of the nodes that serve them).
     let mut check = None;
     for file in &d1[1..] {
-        let candidate = Hash::of(&file.bytes);
+        let candidate = file.sha256;
         let mut owned: Vec<String> =
             placement::owners(&directory, placement::content(&candidate.0))
                 .iter()
@@ -766,7 +766,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
 
     // 4. A holder's cache is damaged while it is down.
     let us = &sides[1];
-    let sha256 = Hash::of(&d1[1].bytes);
+    let sha256 = d1[1].sha256;
     let table = us
         .table()
         .await
@@ -778,7 +778,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     let owned: Vec<File> = d1
         .iter()
         .filter(|file| {
-            let content = placement::content(&Hash::of(&file.bytes).0);
+            let content = placement::content(&file.sha256.0);
             placement::owners(&directory, content)
                 .iter()
                 .any(|owner| owner.node == damaged.name)
@@ -827,9 +827,9 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     back(run, damaged).await?;
     // The damaged node itself, asked directly, serves each damaged artifact verified: its checks drop the bad copy.
     for file in &owned {
-        let sha256 = Hash::of(&file.bytes);
+        let sha256 = file.sha256;
         eventually(run, async || match us.retrieve_at(damaged, &sha256).await {
-            Ok(bytes) if bytes == file.bytes => Ok(()),
+            Ok(bytes) if bytes == bytes_of(file) => Ok(()),
             Ok(bytes) => Err(Attempt::Broke(broke(
                 "ServedVerified",
                 format!(
@@ -847,7 +847,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     // A held-only ask serves only verified bytes, so a damaged copy cannot pass.
     let mut moved = 0;
     for file in &owned {
-        let sha256 = Hash::of(&file.bytes);
+        let sha256 = file.sha256;
         eventually(run, async || us.two_holders(cluster, &sha256).await).await?;
         let table = us
             .table()
@@ -871,10 +871,10 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     ));
 
     // 5. Many concurrent cold requests for one artifact.
-    let cold = deployment(seed, "cold", 0, 1 << 20).remove(0).bytes;
+    let cold = bytes_of(&deployment(seed, "cold", 0, 1 << 20).remove(0));
     let sha256 = Hash::of(&cold);
     origin
-        .put(&sha256, cold.clone())
+        .put_bytes(&sha256, cold.clone())
         .await
         .map_err(|e| broke("Published", format!("cold upload: {e}")))?;
     for side in &sides {
@@ -983,10 +983,10 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
         cluster.kill(node);
         kills += 1;
     }
-    let sha256 = Hash::of(&d1[2].bytes);
+    let sha256 = d1[2].sha256;
     unaffected(run, &[cdn], async || {
         let bytes = us.retrieve_at(cdn, &sha256).await?;
-        if bytes == d1[2].bytes {
+        if bytes == bytes_of(&d1[2]) {
             Ok(())
         } else {
             Err(format!("cdn-us-2 served {} wrong bytes", bytes.len()))
@@ -1123,20 +1123,20 @@ fn on_disk(dir: &std::path::Path, artifacts: &[File]) -> std::collections::BTree
         };
         for file in artifacts {
             // A 4 KiB prefix of random bytes appears nowhere else; the whole payload must follow it.
-            let prefix = &file.bytes[..4096];
+            let prefix = &bytes_of(file)[..4096];
             let whole = bytes
                 .windows(prefix.len())
                 .enumerate()
                 .filter(|(_, window)| *window == prefix)
                 .map(|(at, _)| at)
-                .find(|&at| bytes.get(at..at + file.bytes.len()) == Some(&file.bytes[..]));
+                .find(|&at| bytes.get(at..at + file.size as usize) == Some(&bytes_of(file)[..]));
             if let Some(at) = whole {
                 found.insert(
-                    Hash::of(&file.bytes),
+                    file.sha256,
                     Copy {
                         file: entry.path(),
                         at,
-                        size: file.bytes.len(),
+                        size: file.size as usize,
                     },
                 );
             }
@@ -1152,4 +1152,11 @@ fn corrupt(copies: &std::collections::BTreeMap<Hash, Copy>) {
         bytes[copy.at + copy.size / 2] ^= 0xff;
         std::fs::write(&copy.file, bytes).unwrap();
     }
+}
+
+/// The bytes of a file made from bytes, whose source answers at once.
+fn bytes_of(file: &File) -> Bytes {
+    futures_util::FutureExt::now_or_never(bedrock_lib::cdn::collect((file.source)()))
+        .expect("an in-memory source")
+        .unwrap()
 }

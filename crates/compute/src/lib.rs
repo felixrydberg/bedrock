@@ -173,7 +173,7 @@ fn placement_error(status: tonic::Status) -> Error {
 /// Customer code's executor: workerd when configured, otherwise one that refuses every spec.
 fn sandbox_executor(
     config: &ComputeConfig,
-    client: &Arc<Client>,
+    directory: &Arc<bedrock_lib::kv::DirectoryView>,
     tls: Option<Arc<bedrock_lib::transport::tls::Tls>>,
     admin: &bedrock_lib::admin::Admin,
 ) -> Result<Arc<dyn Executor>, ConfigError> {
@@ -206,28 +206,48 @@ fn sandbox_executor(
             })),
             None => None,
         };
+        let client = &directory.client;
         let executor = sandbox::SandboxExecutor::new(
             Arc::new(workerd),
             Arc::new(sandbox::ClientServices {
                 client: client.clone(),
+                directory: directory.clone(),
                 publisher,
             }),
         );
         executor.register(admin, &config.node.location.cell);
         return Ok(Arc::new(executor));
     }
-    let _ = (client, tls, admin);
+    let _ = (directory, tls, admin);
     if let Some(compiled) = &config.compiled {
         compiled.validate(None)?;
     }
     Ok(Arc::new(RustExecutor::new([])))
 }
 
-/// Runs the host until Ctrl-C or SIGTERM. KV and D1 actors run here; other built-in kinds run in `builtin`. `main` and the simulation both start
+/// Runs the host until Ctrl-C or SIGTERM. KV, D1 and cron actors run here; other built-in kinds run in `builtin`. `main` and the simulation both start
 /// here.
 // ponytail: awake actors are not released on shutdown; their slots' 5 s lease lets another host claim them. Events
 // accepted before shutdown get [`bedrock_lib::transport::DRAIN`] to finish.
 pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<(), ConfigError> {
+    serve(config, builtin, None).await
+}
+
+/// [`run`] with `workers` running customer code, for simulation, which has no sandbox.
+#[cfg(feature = "test-support")]
+pub async fn run_with_workers(
+    config: ComputeConfig,
+    builtin: Arc<dyn Executor>,
+    workers: Arc<dyn Executor>,
+) -> Result<(), ConfigError> {
+    serve(config, builtin, Some(workers)).await
+}
+
+async fn serve(
+    config: ComputeConfig,
+    builtin: Arc<dyn Executor>,
+    workers: Option<Arc<dyn Executor>>,
+) -> Result<(), ConfigError> {
     if config.relays.is_empty() {
         return Err(ConfigError("relays must not be empty".into()));
     }
@@ -254,7 +274,10 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
         host: node.node_id.clone(),
     };
     let placement = Cells::new(client.clone(), &node.location, siblings);
-    let customer = sandbox_executor(&config, &client, tls.clone(), &admin)?;
+    let customer = match workers {
+        Some(workers) => workers,
+        None => sandbox_executor(&config, &directory, tls.clone(), &admin)?,
+    };
     let host = ActorHost::new(
         &admin,
         cell,
@@ -265,6 +288,10 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
             RustExecutor::new([
                 (Kind::Kv, builtin::kv_handler(&admin, directory.clone())),
                 (Kind::D1, builtin::d1_handler(client.clone())),
+                (
+                    Kind::Cron,
+                    builtin::cron_handler(client.clone(), customer.clone()),
+                ),
             ])
             .with_fallback(builtin),
         ),

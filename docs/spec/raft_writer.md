@@ -73,9 +73,34 @@ TLC 2.19 (tools jar v1.8.0), Java 24, `-Xmx4g`.
 
 ## Limits
 
-The model starts from empty databases and never loses a fsynced log. In the code, a voter of a group creates an empty
-log only while `raft.bootstrap` is set, which is for the group's first start: set it back to false once every voter has
-created its log. With it off, a voter that kept its disk restarts as usual, and one with an empty replacement disk
+The model covers one group and starts from empty databases. Groups on one node share a log store but no key of it (#106 /
+B-65), so each is an instance of the model: a batch buffered with another group's is lost or kept whole, as here.
+
+The model never loses a fsynced log, so the log store may not either. A torn tail, cut off in the middle of its last
+record, holds nothing a sync covered and is dropped. A record that fails its checksum stops the log from opening, and a
+failed sync stops every group's writes until a restart. A power cut that left an unsynced tail out of order can fail a
+checksum and is refused too. Synced writes can still go unnoticed where RocksDB cannot tell damage from a torn tail: a
+disk that drops the end of the log, zeroes part of it, or garbles a record's length near the end. An entry missing
+between others is caught when its group's log opens.
+
+### A refused log
+
+A node refuses to start on a damaged log, and on one written before B-65, which has no group ID in its keys. The log is
+the `raft` folder in the node's `data_dir`. Never delete the namespace databases: a new log starts from them.
+
+- **Group of one that never added a member:** stop the node, delete the folder and start it again. In durable mode (the
+  default) this loses no acknowledged write. In quorum mode it loses what the databases did not hold yet, and stopping
+  the node does not write that out. Before an upgrade, stop the writes and wait until
+  `bedrock_writer_persistence_lag_entries` stays at 0.
+- **Any other voter:** remove the member, delete the folder, set `raft.join` and add it again as a new member (B-67).
+  For an upgrade, do this one voter at a time. A removal must leave `raft.min_voters` voters, so a group at that minimum
+  adds a new member first.
+
+### A new log
+
+In the code, a voter of a group creates an empty log only while `raft.bootstrap` is set, which is for the group's first
+start: set it back to false once every voter has created its log. With it off, a voter that kept its disk restarts as
+usual, and one with an empty replacement disk
 refuses to start rather than vote again or lead without the committed entries it lost; it rejoins as a new member
 with `raft.join` (B-67). While `raft.bootstrap` stays on, nothing stops a replaced disk from starting a new log. A group of one creates
 its log over existing databases after the highest Raft position any of them represents, as if truncated there; in
@@ -85,6 +110,24 @@ share no log, so only the store's fence separates them. In durable mode neither 
 writer stops when it sees its last handle fenced, and one that reopens first displaces the replacement but finds
 everything it acknowledged. In quorum mode both can acknowledge the same revision until one sees the other's fence, and
 the writes the stopped one had not persisted are lost (#85 / B-59). Stop the old writer first.
+
+A leader that finds another writer holds one of its namespaces stops serving every namespace, whichever path finds it:
+persisting, a freshness read, cleanup, a recovery, a truncation checkpoint, a first load or a reopen. The API's `/ready`
+answers 503 until that leadership ends (#205): a group of one restarts, while a voter of a larger group may also step
+down, and is then as ready as any follower because it holds no database. In a group of one a fence counts only on the last handle the leader
+opened, because its own reopen fences the earlier ones; in a larger group the reopened store decides. A fenced
+leadership also drops the entries it has yet to apply, starts no open or truncation and gives up those under way, so
+the entries stay in the log for a replay. What it applied before, it still persists and answers through the handles it
+has: a store accepts that only while this leader owns it, so the next owner finds it. The model covers neither this
+classification nor readiness.
+
+This does not fully protect the replacement. Until the old leader finds the fence it may reopen a lost handle, and
+SlateDB takes ownership inside the open: once the request that raises the manifest's writer epoch is sent, giving up the
+open does not recall it. An open given up after that owns the store without a handle to close, and its background tasks
+run until another writer opens the namespace or the process exits. Either way the replacement loses that namespace and turns unready in turn.
+
+Route traffic by `/ready`; restart on it only once the other writer is stopped. A group of one opens every namespace as
+it starts, which fences the other writer, so two writers restarted by their probes would fence each other for ever.
 
 No fairness or liveness is checked. The model does not prove raft-rs's voting, SlateDB's fencing implementation or
 checkpoint internals, retry expiry (`materialized.tla` checks it), multi-key values, bulk atomicity (also

@@ -144,6 +144,39 @@ fn public_keys_must_match_how_sources_are_written() {
     }
 }
 
+/// #203 / S-11b: the write token needs the API it serves, and a tenant limit needs a route that takes keys.
+#[test]
+fn the_write_token_and_tenant_limits_need_the_d1_api() {
+    let check = |extra: serde_json::Value| {
+        let mut config = serde_json::json!({
+            "node_id": "g", "location": {"region": "eu", "dc": "arn1", "cell": "c1"}, "listen": "127.0.0.1:1",
+            "admin_listen": "127.0.0.1:2", "data_dir": "/data", "relays": ["r"], "public_listen": "127.0.0.1:3",
+        });
+        let fields = extra.as_object().unwrap().clone();
+        config.as_object_mut().unwrap().extend(fields);
+        let config: GatewayConfig = serde_json::from_value(config).unwrap();
+        config.validate_api().is_ok()
+    };
+    use serde_json::json;
+    let tenant = json!([{"service": "gateway", "key": "t1", "rate": 1, "burst": 1}]);
+    assert!(check(json!({})));
+    assert!(check(
+        json!({"api_host": "api.test", "rate_limits": tenant})
+    ));
+    assert!(check(
+        json!({"api_host": "api.test", "api": ["a"], "write_token": "t"})
+    ));
+    for bad in [
+        json!({"rate_limits": tenant}),
+        json!({"api_host": ""}),
+        json!({"api": ["a"], "write_token": "t"}),
+        json!({"api_host": "api.test", "write_token": "t"}),
+        json!({"api_host": "api.test", "api": ["a"], "write_token": ""}),
+    ] {
+        assert!(!check(bad.clone()), "{bad}");
+    }
+}
+
 /// #102 / B-56: every public request is limited by its source before routing, keyed or not.
 #[cfg_attr(not(madsim), tokio::test(start_paused = true))]
 #[cfg_attr(madsim, tokio::test)]

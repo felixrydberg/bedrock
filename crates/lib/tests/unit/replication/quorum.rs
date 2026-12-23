@@ -235,13 +235,13 @@ async fn a_blank_node_joins_only_by_invitation() {
     use pb::writer_raft_server::WriterRaft as _;
     let engine: Arc<dyn StorageEngine> =
         Arc::new(crate::storage::memory::MemoryEngine::new("raft"));
-    let (joining, mut joined) = Joining::new(founding_voters(), engine.clone());
+    let (joining, mut joined) = Joining::new(0, founding_voters(), engine.clone());
     assert!(joining.step(packet(4, false)).await.is_err());
     assert!(joining.step(packet(2, true)).await.is_err());
-    assert!(joined.try_recv().is_err() && fresh(&*engine).unwrap());
+    assert!(joined.try_recv().is_err() && fresh(&*engine, 0).unwrap());
     assert!(joining.step(packet(4, true)).await.is_err());
     assert_eq!(joined.try_recv().unwrap(), 4);
-    let (id, saved) = open(&*engine, &founding_voters(), &[], 0, (0, 0), false).unwrap();
+    let (id, saved) = open(&*engine, 0, &founding_voters(), &[], 0, (0, 0), false).unwrap();
     assert_eq!((id, saved.disk.conf().voters), (4, vec![1, 2, 3]));
 }
 
@@ -250,7 +250,7 @@ async fn a_blank_node_joins_only_by_invitation() {
 fn a_founder_with_later_changes_in_its_log_is_not_alone() {
     let voters = vec!["10.0.0.1:7000".to_owned()];
     let engine = crate::storage::memory::MemoryEngine::new("raft");
-    let (id, mut saved) = open(&engine, &voters, &[], 1, (0, 0), false).unwrap();
+    let (id, mut saved) = open(&engine, 0, &voters, &[], 1, (0, 0), false).unwrap();
     assert!(alone(&saved, id));
     let mut entry = Entry::default();
     entry.set_entry_type(EntryType::EntryConfChange);
@@ -259,4 +259,125 @@ fn a_founder_with_later_changes_in_its_log_is_not_alone() {
     saved.entries.push(entry);
     assert!(!alone(&saved, id));
     assert!(!alone(&saved, 2));
+}
+
+/// The log of one-voter `group`, holding `entries` entries of term 1 past the first `cut`, which it truncated.
+fn logged(engine: &dyn StorageEngine, group: u64, entries: u64, cut: u64) -> Saved<Log> {
+    let voters = vec!["10.0.0.1:7000".to_owned()];
+    let (_, mut saved) = open(engine, group, &voters, &[], 1, (0, 0), false).unwrap();
+    saved.hard.term = 1;
+    saved.entries = (1..=entries)
+        .map(|index| Entry {
+            index,
+            term: 1,
+            data: format!("{group}/{index}").into_bytes().into(),
+            ..Entry::default()
+        })
+        .collect();
+    saved.persist(engine).unwrap();
+    if cut > 0 {
+        saved.entries.drain(..cut as usize);
+        saved.hard.commit = cut;
+        saved.disk.applied = (cut, 1);
+        saved.disk.truncate(cut, 1);
+        saved.disk.cut = Some(pb::Truncation {
+            index: cut,
+            term: 1,
+            ..Default::default()
+        });
+        saved.snapshot.mut_metadata().index = cut;
+        saved.snapshot.mut_metadata().term = 1;
+        let payload = saved.disk.snapshot().unwrap();
+        saved.snapshot.set_data(payload.into());
+        saved.persist(engine).unwrap();
+    }
+    saved
+}
+
+fn records(engine: &dyn StorageEngine, group: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
+    engine
+        .scan(&KeyRange::prefix(key(group, b"")))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn reopened(engine: &dyn StorageEngine, group: u64) -> Result<Vec<u64>, String> {
+    open(
+        engine,
+        group,
+        &["10.0.0.1:7000".to_owned()],
+        &[],
+        1,
+        (0, 0),
+        false,
+    )
+    .map(|(_, saved)| saved.entries.iter().map(|entry| entry.index).collect())
+}
+
+/// #106 / B-65: groups share an engine, not a log.
+#[test]
+fn a_groups_truncation_and_damage_leave_the_others_alone() {
+    // 0x01FF and 0x0200 are neighbours, so a range one key too wide would show.
+    let (one, two) = (0x01FF, 0x0200);
+    let engine = crate::storage::sim::SimEngine::new("raft", Arc::new(|_| None), None, false);
+    logged(&engine, two, 5, 0);
+    assert!(fresh(&engine, one).unwrap());
+    let before = records(&engine, two);
+    logged(&engine, one, 5, 3);
+    assert_eq!(records(&engine, two), before);
+    assert_eq!(reopened(&engine, one), Ok(vec![4, 5]));
+
+    let before = records(&engine, one);
+    logged(&engine, two, 5, 5);
+    assert_eq!(records(&engine, one), before);
+
+    engine.damage(&entry_key(one, 4));
+    assert!(reopened(&engine, one).is_err());
+    assert_eq!(reopened(&engine, two), Ok(vec![]));
+}
+
+/// #106 / B-65: a log without group IDs must not pass for an empty one, which would vote again.
+#[test]
+fn a_log_without_group_ids_is_refused() {
+    let engine = crate::storage::memory::MemoryEngine::new("raft");
+    engine.put(b"raft/identity", b"10.0.0.1:7000").unwrap();
+    let voters = ["10.0.0.1:7000".to_owned()];
+    for error in [
+        fresh(&engine, 0).unwrap_err(),
+        join(&engine, 0, &voters, 2).unwrap_err(),
+        reopened(&engine, 0).unwrap_err(),
+    ] {
+        assert!(error.contains("no writer group ID"), "{error}");
+    }
+}
+
+/// #106 / B-65: entries saved together are one synced write, whichever group they belong to.
+#[test]
+fn a_synced_write_counts_its_entries_once() {
+    let admin = crate::admin::Admin::new();
+    let metrics = crate::replication::writer::PersistenceMetrics::new(&admin);
+    let engine = crate::storage::memory::MemoryEngine::new("raft");
+    for group in [0, 1] {
+        let mut saved = logged(&engine, group, 0, 0);
+        saved.disk.metrics = metrics.log.clone();
+        saved.entries = logged(
+            &crate::storage::memory::MemoryEngine::new("raft"),
+            group,
+            3,
+            0,
+        )
+        .entries;
+        saved.persist(&engine).unwrap();
+        // Nothing new to save, so no sync.
+        saved.persist(&engine).unwrap();
+    }
+    let text = admin.render();
+    for line in [
+        "write_log_fsync_entries_sum 6.0",
+        "write_log_fsync_entries_count 2",
+        "write_log_fsync_seconds_count 2",
+    ] {
+        assert!(text.contains(line), "{line} is not in\n{text}");
+    }
 }

@@ -832,7 +832,9 @@ async fn origins_keep_each_upload_and_delete_one_version_alone() {
     let hash = Hash::of(&bytes);
     let memory = Memory::default();
     for _ in 0..2 {
-        Origin::put(&memory, &hash, bytes.clone()).await.unwrap();
+        Origin::put_bytes(&memory, &hash, bytes.clone())
+            .await
+            .unwrap();
     }
     assert_eq!(memory.versions(&hash), [2; 2]);
     for object in Object::of(hash) {
@@ -857,7 +859,7 @@ async fn origins_keep_each_upload_and_delete_one_version_alone() {
 
     let s3 = S3::new(Arc::new(InMemory::new()), None);
     for _ in 0..2 {
-        s3.put(&hash, bytes.clone()).await.unwrap();
+        s3.put_bytes(&hash, bytes.clone()).await.unwrap();
     }
     assert_eq!(listed(&s3).await, [artifact, manifest]);
     for object in [artifact, manifest] {
@@ -879,7 +881,7 @@ async fn a_racing_publish_writes_its_own_version_of_both_objects() {
     let hash = Hash::of(&bytes);
     let mut tags = Vec::new();
     for _ in 0..2 {
-        s3.put(&hash, bytes.clone()).await.unwrap();
+        s3.put_bytes(&hash, bytes.clone()).await.unwrap();
         for object in Object::of(hash) {
             let meta = store.head(&object.path().into()).await.unwrap();
             tags.push(meta.e_tag.unwrap());

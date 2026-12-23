@@ -99,6 +99,7 @@ fn data_and_revisions_survive_reopen() {
         block_cache_mb: Some(8),
         write_buffer_mb: Some(8),
         max_background_jobs: Some(2),
+        ..Default::default()
     };
     let engine = RocksDbAdapter::open(dir.path(), "test", &options).unwrap();
     let mut batch = WriteBatch::default();
@@ -489,5 +490,248 @@ mod ranges {
         let failure = engine.verify().unwrap_err();
         assert!(matches!(failure, StorageError::Corruption(_)), "{failure}");
         assert_eq!(engine.damaged(&failure), None);
+    }
+}
+
+/// #106 / B-65: what opening does to a write-ahead log the disk damaged.
+mod log_recovery {
+    use super::*;
+
+    fn open(dir: &Path, strict: bool) -> StorageResult<RocksDbAdapter> {
+        let options = RocksDbOptions {
+            strict,
+            ..Default::default()
+        };
+        RocksDbAdapter::open(dir, "log", &options)
+    }
+
+    /// The write-ahead log of a new instance holding `entry-1` to `entry-3`, one synced batch each, with its length
+    /// before the last one.
+    #[allow(clippy::disallowed_methods)] // test fault injection reads the instance's files
+    fn written(dir: &Path) -> (std::path::PathBuf, Vec<u8>, usize) {
+        let engine = open(dir, true).unwrap();
+        let wal = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "log"))
+            .max()
+            .unwrap();
+        for i in 1..=2 {
+            engine.put(&[i], format!("entry-{i}").as_bytes()).unwrap();
+        }
+        let before = std::fs::metadata(&wal).unwrap().len() as usize;
+        engine.put(&[3], b"entry-3").unwrap();
+        drop(engine);
+        let bytes = std::fs::read(&wal).unwrap();
+        (wal, bytes, before)
+    }
+
+    fn kept(engine: &RocksDbAdapter) -> Vec<u8> {
+        engine
+            .scan(&KeyRange::all())
+            .unwrap()
+            .map(|entry| entry.unwrap().0[0])
+            .collect()
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_torn_tail_loses_only_the_write_it_cut() {
+        let source = tempfile::tempdir().unwrap();
+        let (_, bytes, before) = written(source.path());
+        assert!(before < bytes.len());
+        for cut in before..=bytes.len() {
+            let dir = tempfile::tempdir().unwrap();
+            let (wal, bytes, _) = written(dir.path());
+            std::fs::write(&wal, &bytes[..cut]).unwrap();
+            let engine = open(dir.path(), true).unwrap();
+            let expected: &[u8] = if cut == bytes.len() {
+                &[1, 2, 3]
+            } else {
+                &[1, 2]
+            };
+            assert_eq!(kept(&engine), expected, "cut at {cut}");
+            engine.put(&[4], b"entry-4").unwrap();
+        }
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_strict_log_refuses_damage_before_its_tail() {
+        for strict in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (wal, mut bytes, _) = written(dir.path());
+            let at = bytes.windows(7).position(|w| w == b"entry-2").unwrap();
+            bytes[at] ^= 0xFF;
+            std::fs::write(&wal, bytes).unwrap();
+            match open(dir.path(), strict) {
+                // Why a log needs `strict`: a refillable instance opens without the synced write, silently.
+                Ok(engine) => {
+                    assert!(!strict, "a strict log dropped a synced write");
+                    assert!(!kept(&engine).contains(&2));
+                }
+                Err(error) => {
+                    assert!(strict, "{error}");
+                    assert!(matches!(error, StorageError::Corruption(_)), "{error}");
+                }
+            }
+        }
+    }
+}
+
+/// #106 / B-65: writer groups sharing one log store on a real disk.
+mod log_store {
+    use std::collections::BTreeMap;
+
+    use raft::eraftpb::Entry;
+
+    use super::*;
+    use crate::replication::quorum::{self, Log};
+    use crate::replication::raft::Saved;
+
+    const GROUPS: u64 = 8;
+
+    fn open(dir: &Path) -> RocksDbAdapter {
+        let options = RocksDbOptions {
+            strict: true,
+            ..Default::default()
+        };
+        RocksDbAdapter::open(dir, "raft", &options).unwrap()
+    }
+
+    fn group(engine: &RocksDbAdapter, group: u64) -> Saved<Log> {
+        let voters = [format!("group-{group}:7000")];
+        quorum::open(engine, group, &voters, &[], 1, (0, 0), false)
+            .unwrap()
+            .1
+    }
+
+    fn data(group: u64, index: u64) -> Vec<u8> {
+        format!("{group}/{index}").into_bytes()
+    }
+
+    /// Appends one entry to `group`'s log, durable once this returns.
+    fn append(engine: &RocksDbAdapter, group: u64, log: &mut Saved<Log>) -> u64 {
+        let index = log.entries.last().map_or(1, |entry| entry.index + 1);
+        let entry = Entry {
+            index,
+            term: 1,
+            data: data(group, index).into(),
+            ..Default::default()
+        };
+        log.hard.term = 1;
+        log.entries.push(entry);
+        log.persist(engine).unwrap();
+        index
+    }
+
+    /// The numbers in the first `rocksdb.stats` line starting with `prefix`: RocksDB's own counts since it opened.
+    fn counts(engine: &RocksDbAdapter, prefix: &str) -> Vec<u64> {
+        let stats = engine.db.property_value("rocksdb.stats").unwrap().unwrap();
+        let line = stats.lines().find(|line| line.starts_with(prefix));
+        line.unwrap()
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|number| number.parse().ok())
+            .collect()
+    }
+
+    #[test]
+    fn groups_writing_at_once_share_fsyncs() {
+        const APPENDS: u64 = 100;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path());
+        let logs: Vec<_> = (0..GROUPS).map(|g| (g, group(&engine, g))).collect();
+        let count = || {
+            // Writes and syncs, then the batches RocksDB joined them into.
+            let wal = counts(&engine, "Cumulative WAL:");
+            (wal[0], wal[1], counts(&engine, "Cumulative writes:")[2])
+        };
+        let before = count();
+        let start = std::sync::Barrier::new(GROUPS as usize);
+        std::thread::scope(|scope| {
+            for (g, mut log) in logs {
+                let (engine, start) = (&engine, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..APPENDS {
+                        append(engine, g, &mut log);
+                    }
+                });
+            }
+        });
+        let after = count();
+        let (writes, syncs) = (after.0 - before.0, after.1 - before.1);
+        println!("{writes} synced writes of {GROUPS} groups took {syncs} fsyncs");
+        assert_eq!(writes, GROUPS * APPENDS);
+        assert_eq!(syncs, after.2 - before.2, "a batch costs one fsync");
+        assert!(syncs < writes, "no batch was shared");
+        for g in 0..GROUPS {
+            assert_eq!(group(&engine, g).entries.len() as u64, APPENDS);
+        }
+    }
+
+    /// Child of `groups_keep_every_acknowledged_entry_across_a_kill`: every group appends for ever, printing each
+    /// acknowledged entry.
+    #[test]
+    #[ignore = "run by groups_keep_every_acknowledged_entry_across_a_kill"]
+    fn crash_groups() {
+        let Ok(dir) = std::env::var(CRASH_DIR) else {
+            return;
+        };
+        let engine = open(Path::new(&dir));
+        std::thread::scope(|scope| {
+            for g in 0..GROUPS {
+                let engine = &engine;
+                scope.spawn(move || {
+                    let mut log = group(engine, g);
+                    loop {
+                        println!("ack {g} {}", append(engine, g, &mut log));
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_types)] // a real process kill needs a child process
+    fn groups_keep_every_acknowledged_entry_across_a_kill() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage::rocksdb::tests::log_store::crash_groups",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CRASH_DIR, dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut acked = BTreeMap::new();
+        // Batches are in flight in every group when the kill lands.
+        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+            if let Some(ack) = line.unwrap().strip_prefix("ack ") {
+                let (g, index) = ack.split_once(' ').unwrap();
+                acked.insert(g.parse::<u64>().unwrap(), index.parse::<u64>().unwrap());
+                if acked.len() as u64 == GROUPS && acked.values().sum::<u64>() >= 40 * GROUPS {
+                    break;
+                }
+            }
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(acked.len() as u64, GROUPS, "the groups exited early");
+
+        let engine = open(dir.path());
+        for (g, acked) in acked {
+            let mut log = group(&engine, g);
+            assert!(log.entries.len() as u64 >= acked, "group {g} lost {acked}");
+            for (entry, index) in log.entries.iter().zip(1..) {
+                assert_eq!((entry.index, &entry.data[..]), (index, &data(g, index)[..]));
+            }
+            let next = log.entries.len() as u64 + 1;
+            assert_eq!(append(&engine, g, &mut log), next);
+        }
     }
 }

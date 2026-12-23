@@ -16,6 +16,8 @@ use crate::actors::storage::Storage;
 use crate::actors::volume;
 use crate::runtime::{self, Instance};
 
+mod cron;
+pub use cron::cron_handler;
 pub(crate) mod d1;
 pub use d1::d1_handler;
 

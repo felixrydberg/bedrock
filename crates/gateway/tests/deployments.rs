@@ -1,9 +1,8 @@
 //! #98 / B-51: how a public request's Host and path map to a Worker, a `worker_first` route and a path row.
 #![cfg(not(madsim))]
 
-use bedrock_gateway::deployments::{
-    asset_path, decode_path, hostname, none_match, route_matches, subdomain,
-};
+use bedrock_gateway::deployments::{hostname, none_match, route_matches, subdomain};
+use bedrock_lib::deploy::{asset_path, decode_path};
 
 #[test]
 fn a_host_names_its_worker_by_subdomain_or_leaves_it_to_a_host_record() {
