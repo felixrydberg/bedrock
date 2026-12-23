@@ -236,6 +236,24 @@ async fn appends_share_the_logs_values_instead_of_copying_them() {
     }
 }
 
+/// A decoded value is a slice of the whole page: one small entry kept for a lagging slot must not keep the page (#208).
+#[test]
+fn a_recovered_entry_does_not_keep_its_page_in_memory() {
+    let entries = state(1, 1 << 20).log.into();
+    let page = prost::bytes::Bytes::from(
+        pb::LogReply {
+            entries,
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    );
+    let reply = pb::LogReply::decode(page.clone()).unwrap();
+    let mut log = Vec::new();
+    extend(&mut log, reply.entries).unwrap();
+    assert_eq!(log[0].changes[0].value.as_ref().unwrap().len(), 1 << 20);
+    assert!(page.is_unique());
+}
+
 #[test]
 fn the_largest_committed_entry_stays_available_to_announce_its_commit() {
     let mut state = state(1, RETAIN_BYTES + 1);
