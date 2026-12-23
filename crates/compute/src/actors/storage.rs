@@ -301,9 +301,7 @@ impl Storage {
             let (outcome, pages) = {
                 let mut guard = self.lock();
                 let db = guard.as_mut().ok_or_else(|| {
-                    Error::Fenced(
-                        "SQLite storage was evicted while transaction was running".into(),
-                    )
+                    Error::Fenced("SQLite storage was evicted while transaction was running".into())
                 })?;
                 (db.attempt(&f, at), db.pages.clone())
             };
@@ -1022,7 +1020,9 @@ impl Vfs for PagesVfs {
         }
         let (page, _) = page_of(offset, data.len()).ok_or(vars::SQLITE_IOERR_WRITE)?;
         let mut pages = lock(&file.0);
-        pages.dirty.insert(page, Some(Zeroizing::new(data.to_vec())));
+        pages
+            .dirty
+            .insert(page, Some(Zeroizing::new(data.to_vec())));
         pages.size = pages.size.max((offset + PAGE) as u64);
         Ok(data.len())
     }

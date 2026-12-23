@@ -469,11 +469,9 @@ impl ActorKeyRing {
 /// Maps a [`CryptoError`] from actor wake onto a [`runtime::Error`].
 pub fn crypto_error_to_runtime(err: CryptoError) -> Error {
     match err {
-        CryptoError::Revoked { .. } | CryptoError::RegionDenied { .. } => {
-            Error::Volume(volume::Error::Rpc(Status::permission_denied(
-                err.to_string(),
-            )))
-        }
+        CryptoError::Revoked { .. } | CryptoError::RegionDenied { .. } => Error::Volume(
+            volume::Error::Rpc(Status::permission_denied(err.to_string())),
+        ),
         CryptoError::NotFound(_) | CryptoError::InvalidInput(_) => Error::Refused(err.to_string()),
         CryptoError::Unavailable(detail) => Error::Volume(volume::Error::Unavailable(detail)),
         CryptoError::Corruption(detail) => {
