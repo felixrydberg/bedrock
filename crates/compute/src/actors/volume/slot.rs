@@ -66,6 +66,8 @@ pub enum Error {
     Moved,
     /// The actor is deleted (S-05b): no claim serves it again.
     Deleted,
+    /// The slots hold the actor as another kind (#243).
+    WrongKind,
 }
 
 impl std::fmt::Display for Error {
@@ -82,6 +84,7 @@ impl std::fmt::Display for Error {
             }
             Self::Moved => write!(f, "the actor moved to another DC"),
             Self::Deleted => write!(f, "the actor is deleted"),
+            Self::WrongKind => write!(f, "the actor is of another kind"),
         }
     }
 }

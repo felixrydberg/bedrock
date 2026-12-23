@@ -25,11 +25,15 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 \* appends. A claimant that recovers a DELETE never serves and may only commit DELETE again. Repair
 \* and handoff copy the tombstone; a wipe loses it. The grace period and the purge of the actor's
 \* keys from S3 after it are not modeled: tombstones stay, so no claim reads S3 again.
+\* Others (#243) names the hosts that call the actor as another kind; empty except in volume-kinds, so
+\* the other configs keep their state spaces. A slot whose log holds an entry refuses reservations and
+\* claims of another kind than its writer's. The kind needs no variable: a claim stores it with the
+\* holder, and only that holder appends.
 \* Messages are abstract. A grant the holder has received stays counted after the slot that sent
 \* it changes; a fenced holder's appends still arrive. A commit is acknowledged in the step whose
 \* fsync completes its quorum.
 \* Bug names a deliberate bug for the check that must catch it (scripts/tlc.sh); "none" is the protocol.
-CONSTANTS Hosts, NoHost, MaxEpoch, MaxLen, Change, Deletes, Bug
+CONSTANTS Hosts, NoHost, Others, MaxEpoch, MaxLen, Change, Deletes, Bug
 VARIABLES promise, log, st, sv, copied, reserved, fl, gone, \* slots
           phase, epoch, hv, granted, hlog, ackd, \* holders
           acked, cp, s3, maint, tv, jointDone, owed
@@ -66,6 +70,10 @@ TakesClaim(n) == IF Bug = "undelete" THEN Voting(n) \/ st[n] = "repaired" ELSE T
 \* Most advanced log: highest last-entry epoch, then highest sequence.
 LastE(L) == IF L = <<>> THEN 0 ELSE L[Len(L)].e
 Adv(L, M) == LastE(L) > LastE(M) \/ (LastE(L) = LastE(M) /\ Len(L) > Len(M))
+\* Whether h calls the actor as another kind than slot n stores. Bug "any-kind" never looks; bug "commit-kind" only
+\* once the slot knows a commit, which a quorum can hold before any slot learns it.
+WrongKind(n, h) == /\ log[n] # <<>> /\ Bug # "any-kind" /\ (Bug = "commit-kind" => cp[n] > 0)
+                   /\ (log[n][Len(log[n])].h \in Others) # (h \in Others)
 \* The lease, under bounded clock drift: a holder self-fences before any slot sees its lease
 \* expire, so a slot sees a live lease exactly while its promised holder still runs the actor. The
 \* code tracks it from above: host heartbeats, until the host reports the claim ended (volume.md).
@@ -115,7 +123,7 @@ Start(h) == LET seen == {promise[n].e : n \in Nodes} \cup {reserved[n] : n \in N
 \* A voting slot reserves an epoch above its highest reservation and fsyncs it, so no two holders
 \* reserve one epoch at a quorum. The holder collects the reservations in granted.
 Reserve(n, h) == /\ phase[h] = "reserving" /\ Voting(n) /\ ~gone[n]
-                 /\ epoch[h] > reserved[n] /\ hv[h] >= sv[n]
+                 /\ epoch[h] > reserved[n] /\ hv[h] >= sv[n] /\ ~WrongKind(n, h)
                  /\ reserved' = [reserved EXCEPT ![n] = epoch[h]] /\ sv' = [sv EXCEPT ![n] = hv[h]]
                  /\ granted' = [granted EXCEPT ![h] = @ \cup {n}]
                  /\ UNCHANGED <<owed, promise, log, st, copied, fl, gone, phase, epoch, hv, hlog, ackd,
@@ -124,10 +132,12 @@ Reserved(h) == /\ phase[h] = "reserving" /\ Quorum(hv[h], granted[h])
                /\ phase' = [phase EXCEPT ![h] = "claiming"] /\ granted' = [granted EXCEPT ![h] = {}]
                /\ UNCHANGED <<owed, slots, epoch, hv, hlog, ackd, acked, cp, s3, maint, tv, jointDone>>
 \* A slot accepts a claim above its promise, at its version or newer, unless another holder's
-\* lease is live there. While the claim is open, the holder keeps the most advanced log it was sent.
+\* lease is live there. A quorum may have reserved the epoch before the actor's first entry, so the
+\* claim checks the kind again (bug "reserve-only" does not). While the claim is open, the holder keeps
+\* the most advanced log it was sent.
 \* A late acceptance only moves the promise, so that slot can take the holder's appends.
 Grant(n, h) == /\ phase[h] \notin {"idle", "reserving", "fenced"} /\ TakesClaim(n)
-               /\ epoch[h] > promise[n].e /\ hv[h] >= sv[n]
+               /\ epoch[h] > promise[n].e /\ hv[h] >= sv[n] /\ (Bug = "reserve-only" \/ ~WrongKind(n, h))
                /\ promise[n].h = h \/ ~Live(promise[n].h)
                /\ promise' = [promise EXCEPT ![n] = Ballot(h)] /\ sv' = [sv EXCEPT ![n] = hv[h]]
                /\ IF phase[h] = "claiming" /\ Voting(n)
@@ -343,6 +353,13 @@ NoLostAck == /\ \A x, y \in acked : x[1] = y[1] => x[2] = y[2]
 OneWriter == Cardinality({h \in Hosts : phase[h] = "open"}) <= 1
 \* No holder serves the actor once its DELETE has committed (S-05b, #137).
 DeletedNeverServes == (\E x \in acked : x[2].d) => \A h \in Hosts : phase[h] # "open"
+\* Once an entry has committed, no later claim of another kind wins and none of its entries commits (#243).
+KindKept == \A x \in acked :
+               /\ \A y \in acked : (x[2].h \in Others) = (y[2].h \in Others)
+               /\ \A h \in Hosts : (/\ phase[h] \in {"recover", "claimed", "open", "deleting", "released"}
+                                     /\ Later(h, x[3])) => (x[2].h \in Others) = (h \in Others)
+\* Reachability: the other kind can be the first, and then keeps the actor.
+NeverOther == \A x \in acked : x[2].h \notin Others
 \* Once a newer holder serves, an older epoch commits nothing that holder lacks. A late fsync can
 \* still complete the quorum of an entry the newer holder recovered.
 NoStaleAppend == [][\A x \in acked' \ acked, h \in Hosts :
