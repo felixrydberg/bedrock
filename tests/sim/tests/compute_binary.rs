@@ -148,6 +148,7 @@ fn compute(ip: &'static str, multicell: bool) -> NodeHandle {
                 sibling_relays: siblings(0, multicell),
                 workerd: None,
                 compiled: None,
+                kv_limits: Default::default(),
             },
             Arc::new(RustExecutor::new([(Kind::Queue, counter)])),
         )
