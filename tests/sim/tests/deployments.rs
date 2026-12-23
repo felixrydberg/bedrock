@@ -169,6 +169,7 @@ async fn compute() {
         Arc::new(sandbox),
         Arc::new(ClientServices {
             client: Arc::new(client()),
+            directory: Arc::new(bedrock_lib::kv::DirectoryView::new(Arc::new(client()))),
             publisher: None,
         }),
     );
@@ -211,6 +212,9 @@ fn gateway(i: usize, ip: &str) -> GatewayConfig {
         sockets: Default::default(),
         deployments_domain: Some(DOMAIN.into()),
         asset_cache_mb: bedrock_gateway::deployments::ASSET_CACHE_MB,
+        api_host: None,
+        api: Vec::new(),
+        write_token: None,
     }
 }
 

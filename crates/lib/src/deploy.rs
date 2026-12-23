@@ -91,8 +91,8 @@ pub struct Deployment {
     /// refused. Filled in by [`Deployer::deploy`].
     #[prost(bytes = "vec", tag = "9")]
     pub assets: Vec<u8>,
-    /// The tenant the Worker runs for (#119 / S-11), needed for a D1 binding: its queries reach only this tenant's
-    /// databases. The publisher sets it from the caller it authenticated, never from the caller's settings.
+    /// The tenant the Worker runs for (#119 / S-11), needed for a D1 or KV binding: it reaches only this tenant's
+    /// databases and namespaces. The publisher sets it from the caller it authenticated, never from the caller's settings.
     #[prost(string, tag = "10")]
     pub owner: String,
 }
@@ -111,7 +111,7 @@ pub struct Settings {
     pub compatibility_date: String,
 }
 
-/// An `env` binding: a Durable Object namespace, a D1 database or the deployment's assets; KV adds its own field.
+/// An `env` binding: a Durable Object namespace, a D1 database, a KV namespace or the deployment's assets.
 #[derive(Clone, PartialEq, Message)]
 pub struct Binding {
     #[prost(string, tag = "1")]
@@ -128,11 +128,14 @@ pub struct Binding {
     /// The `ASSETS` binding (#188 / S-21): the deployment's own path rows and artifacts.
     #[prost(bool, tag = "5")]
     pub assets: bool,
+    /// The namespace ID of a KV binding (#191 / S-24), whose record is at `kv/namespaces/{id}` in Quicksilver.
+    #[prost(string, tag = "6")]
+    pub kv: String,
 }
 
 impl Deployment {
     /// The decoded [`Settings`]: a compatibility date that is empty or `YYYY-MM-DD`, binding names used once, and
-    /// every binding naming at most one target, with an owner for a D1 one.
+    /// every binding naming at most one target, with an owner for a D1 or KV one.
     pub fn settings(&self) -> Result<Settings, Status> {
         let settings = Settings::decode(self.settings.as_slice())
             .map_err(|e| Status::data_loss(e.to_string()))?;
@@ -149,13 +152,22 @@ impl Deployment {
                 b.name
             )));
         }
-        if self.owner.is_empty() && settings.bindings.iter().any(|b| !b.d1.is_empty()) {
+        if self.owner.is_empty()
+            && settings
+                .bindings
+                .iter()
+                .any(|b| !b.d1.is_empty() || !b.kv.is_empty())
+        {
             return Err(Status::data_loss(
-                "a D1 binding needs the deployment's owner",
+                "a D1 or KV binding needs the deployment's owner",
             ));
         }
         let targets = |b: &&Binding| {
-            u8::from(!b.durable_object.is_empty()) + u8::from(!b.d1.is_empty()) + u8::from(b.assets)
+            [&b.durable_object, &b.d1, &b.kv]
+                .iter()
+                .filter(|target| !target.is_empty())
+                .count()
+                + usize::from(b.assets)
         };
         match settings.bindings.iter().find(|b| targets(b) > 1) {
             Some(b) => Err(Status::data_loss(format!(

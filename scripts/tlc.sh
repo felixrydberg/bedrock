@@ -77,6 +77,7 @@ relays unconfirmed ReadyAfterConfirmation
 relays report ReportedHolds
 relays lost ReadyNotLost
 relays untargeted ConfirmedThroughTarget
+relays launder ConfirmedThroughTarget
 materialized torn AtomicBuffered
 materialized partial AtomicDurable
 materialized half AtomicBuffered
