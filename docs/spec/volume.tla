@@ -27,8 +27,8 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 \* keys from S3 after it are not modeled: tombstones stay, so no claim reads S3 again.
 \* Others (#243) names the hosts that call the actor as another kind; empty except in volume-kinds, so
 \* the other configs keep their state spaces. A slot whose log holds an entry refuses reservations and
-\* claims of another kind than its writer's. The kind needs no variable: a claim stores it with the
-\* holder, and only that holder appends.
+\* claims of another kind than its writer's. The kind needs no variable: each append stores its
+\* holder's kind with the log.
 \* Messages are abstract. A grant the holder has received stays counted after the slot that sent
 \* it changes; a fenced holder's appends still arrive. A commit is acknowledged in the step whose
 \* fsync completes its quorum.

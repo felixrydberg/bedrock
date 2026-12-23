@@ -150,6 +150,57 @@ fn a_reservation_or_claim_of_another_kind_changes_nothing_stored() {
     assert_eq!(claim(&own, 3), Refusal::None);
 }
 
+fn cron() -> Actor {
+    Actor {
+        kind: bedrock_lib::actors::Kind::Cron as i32,
+        ..actor()
+    }
+}
+
+/// #243: the Wake that heals a repaired slot can write the actor's first entry, which fixes its kind.
+#[test]
+fn a_repaired_slot_wakes_an_actor_it_only_reserved_as_its_own_kind() {
+    let reserved = store();
+    reserved.reserve(&cron(), 1, 0).unwrap();
+    let target = store();
+    target.install(&records(&reserved), true).unwrap();
+    assert_eq!(target.due_alarms(0).unwrap()[0].actor.kind, cron().kind);
+}
+
+/// #243: a repair keeps an uncommitted log of one kind and takes the promise of another.
+#[test]
+fn an_append_after_a_repair_stores_its_writers_kind() {
+    let (a, b) = (host("a"), host("b"));
+    let logged = store();
+    logged.claim(&cron(), &a, 1, 0, |_| false).unwrap();
+    let first = pb::AppendRequest {
+        holder: Some(a),
+        epoch: 1,
+        entries: vec![entry(1, 1, &[])],
+        ..Default::default()
+    };
+    logged.append(&cron(), &first).unwrap();
+    let promised = store();
+    claimed(&promised, &b, 2);
+    let target = store();
+    target.install(&records(&logged), true).unwrap();
+    target.install(&records(&promised), true).unwrap();
+    let answer = append(&target, &b, 2, 0, vec![entry(1, 2, &[])], 0);
+    assert_eq!(refused(&answer), Refusal::None);
+    assert_eq!(target.load(&actor()).unwrap().kind, actor().kind);
+}
+
+/// #243: another kind may reserve on a slot without a log before its promised holder's append skips it to S3's state.
+#[test]
+fn a_skip_stores_its_holders_kind() {
+    let (store, b) = (store(), host("b"));
+    claimed(&store, &b, 2);
+    store.reserve(&cron(), 3, 0).unwrap();
+    let skipped = store.skip(&actor(), &b, 2, 5, 2, None, None).unwrap();
+    assert!(skipped.is_some());
+    assert_eq!(store.load(&actor()).unwrap().kind, actor().kind);
+}
+
 #[test]
 fn claims_need_a_higher_epoch_a_current_version_and_no_other_live_lease() {
     let store = store();
