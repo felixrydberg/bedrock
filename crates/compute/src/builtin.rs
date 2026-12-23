@@ -11,7 +11,9 @@ use bedrock_lib::volume as pb;
 use prometheus_client::metrics::counter::Counter;
 use prost::Message;
 use tonic::Status;
+use zeroize::{Zeroize, Zeroizing};
 
+use crate::actors::crypto::crypto_error_to_volume;
 use crate::actors::storage::Storage;
 use crate::actors::volume;
 use crate::runtime::{self, Instance};
@@ -179,14 +181,23 @@ impl Kv {
             .ok_or_else(|| Status::invalid_argument("missing KV operation"))?
         {
             Operation::Write(write) => self.write(write, meta, &record, now).await,
-            Operation::Get(get) => get_items(get, &meta, now, |keys| self.storage.get(keys)).await,
+            Operation::Get(get) => {
+                let storage = &self.storage;
+                let namespace = &self.actor.namespace;
+                get_items(get, &meta, now, |keys| async move {
+                    let mut values = storage.get(keys).await?;
+                    decrypt_data_values(storage, namespace, &mut values).await?;
+                    Ok(values)
+                })
+                .await
+            }
             Operation::List(list) => self.list(list, &meta, now).await,
             Operation::Compact(_) => {
                 let mut meta = meta;
                 let changes = self.cleanup(&mut meta, now, &BTreeMap::new()).await?;
                 if !changes.is_empty() {
                     let mut changes = changes;
-                    changes.push(change(META.to_vec(), Some(meta.encode_to_vec())));
+                    changes.push(change(META.to_vec(), Some(self.encode_meta(&meta).await?)));
                     self.storage.commit_at(changes, now).await?;
                 }
                 Ok(answer(&meta))
@@ -212,13 +223,119 @@ impl Kv {
                 ..Default::default()
             }),
             Some(bytes) => {
-                let meta = Meta::decode(bytes.as_slice()).map_err(corrupt)?;
+                let decrypted = self.decrypt_meta(META, &bytes).await?;
+                let raw = decrypted.as_deref().map_or(bytes.as_slice(), Vec::as_slice);
+                let meta = Meta::decode(raw).map_err(corrupt)?;
                 if meta.version != 1 || meta.revision == 0 {
                     return Err(Status::data_loss("invalid KV namespace metadata").into());
                 }
                 Ok(meta)
             }
         }
+    }
+
+    async fn encode_meta(&self, meta: &Meta) -> Result<Vec<u8>> {
+        let mut plain = meta.encode_to_vec();
+        if let Some(keys) = self.storage.actor_keys() {
+            let encrypted = keys
+                .encrypt_meta(META, &plain)
+                .await
+                .map_err(|err| self.crypto_failure(err));
+            plain.zeroize();
+            return encrypted;
+        }
+        Ok(plain)
+    }
+
+    async fn encode_row(&self, key: &[u8], row: &Row) -> Result<Vec<u8>> {
+        let mut plain = row.encode_to_vec();
+        if let Some(keys) = self.storage.actor_keys() {
+            let encrypted = keys
+                .encrypt_kv_value(&self.actor.namespace, key, &plain)
+                .await
+                .map_err(|err| self.crypto_failure(err));
+            plain.zeroize();
+            return encrypted;
+        }
+        Ok(plain)
+    }
+
+    async fn encode_event(&self, revision: u64, retained: &Retained) -> Result<Vec<u8>> {
+        let mut plain = retained.encode_to_vec();
+        if let Some(keys) = self.storage.actor_keys() {
+            let encrypted = keys
+                .encrypt_kv_event(&self.actor.namespace, revision, &plain)
+                .await
+                .map_err(|err| self.crypto_failure(err));
+            plain.zeroize();
+            return encrypted;
+        }
+        Ok(plain)
+    }
+
+    async fn encode_retry(&self, retry_key: &[u8], retained: &Retained) -> Result<Vec<u8>> {
+        let mut plain = retained.encode_to_vec();
+        if let Some(keys) = self.storage.actor_keys() {
+            let encrypted = keys
+                .encrypt_meta(retry_key, &plain)
+                .await
+                .map_err(|err| self.crypto_failure(err));
+            plain.zeroize();
+            return encrypted;
+        }
+        Ok(plain)
+    }
+
+    async fn decrypt_meta(
+        &self,
+        meta_key: &[u8],
+        bytes: &[u8],
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let Some(keys) = self.storage.actor_keys() else {
+            return Ok(None);
+        };
+        keys.decrypt_meta(meta_key, bytes)
+            .await
+            .map(Some)
+            .map_err(|err| self.crypto_failure(err))
+    }
+
+    async fn decrypt_row(&self, key: &[u8], bytes: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let Some(keys) = self.storage.actor_keys() else {
+            return Ok(None);
+        };
+        keys.decrypt_kv_value(&self.actor.namespace, key, bytes)
+            .await
+            .map(Some)
+            .map_err(|err| self.crypto_failure(err))
+    }
+
+    async fn decrypt_event(
+        &self,
+        rev_bytes: &[u8],
+        bytes: &[u8],
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let Some(keys) = self.storage.actor_keys() else {
+            return Ok(None);
+        };
+        let rev: [u8; 8] = rev_bytes
+            .try_into()
+            .map_err(|_| Status::data_loss("invalid event key length"))?;
+        keys.decrypt_kv_event(&self.actor.namespace, u64::from_be_bytes(rev), bytes)
+            .await
+            .map(Some)
+            .map_err(|err| self.crypto_failure(err))
+    }
+
+    fn crypto_failure(&self, err: bedrock_lib::crypto::CryptoError) -> Failure {
+        if matches!(
+            err,
+            bedrock_lib::crypto::CryptoError::Revoked { .. }
+                | bedrock_lib::crypto::CryptoError::RegionDenied { .. }
+        ) {
+            self.storage.evict_crypto_state();
+        }
+        Failure::Volume(crypto_error_to_volume(err))
     }
 
     async fn write(
@@ -234,8 +351,11 @@ impl Kv {
                     Status::invalid_argument("retry identity must contain 1 to 512 bytes").into(),
                 );
             }
-            if let Some(bytes) = self.bytes(prefixed(RETRY, id.as_bytes())).await? {
-                let retained = decode_retained(&bytes, &meta, kv::RETRY_MS, false)?;
+            let retry_key = prefixed(RETRY, id.as_bytes());
+            if let Some(bytes) = self.bytes(retry_key.clone()).await? {
+                let decrypted = self.decrypt_meta(&retry_key, &bytes).await?;
+                let raw = decrypted.as_deref().map_or(bytes.as_slice(), Vec::as_slice);
+                let retained = decode_retained(raw, &meta, kv::RETRY_MS, false)?;
                 if retained.expires_at > now {
                     return Ok(Reply {
                         revision: retained.revision,
@@ -260,7 +380,9 @@ impl Kv {
         let requested: Vec<_> = final_values.keys().collect();
         for batch in requested.chunks(8) {
             let keys: Vec<_> = batch.iter().map(|key| prefixed(DATA, key)).collect();
-            let old = previous_rows(&keys, self.storage.get(keys.clone()).await?, &meta)?;
+            let mut values = self.storage.get(keys.clone()).await?;
+            decrypt_data_values(&self.storage, &self.actor.namespace, &mut values).await?;
+            let old = previous_rows(&keys, values, &meta)?;
             for key in batch {
                 let value = &final_values[*key];
                 let previous = &old[&prefixed(DATA, key)];
@@ -274,7 +396,7 @@ impl Kv {
             self.quota_rejections.inc();
             if !changes.is_empty() {
                 meta.bytes = after_cleanup;
-                changes.push(change(META.to_vec(), Some(meta.encode_to_vec())));
+                changes.push(change(META.to_vec(), Some(self.encode_meta(&meta).await?)));
                 self.storage.commit_at(changes, now).await?;
             }
             return Err(Status::resource_exhausted("namespace storage quota exceeded").into());
@@ -285,53 +407,50 @@ impl Kv {
             .ok_or_else(|| Status::resource_exhausted("namespace revision exhausted"))?;
         meta.committed_at = now;
         for (key, value) in final_values {
-            changes.push(change(
-                prefixed(DATA, &key),
-                value.map(|value| {
-                    Row {
+            let encoded = match value {
+                Some(value) => {
+                    let row = Row {
                         version: 1,
                         revision: meta.revision,
                         value: Some(value),
-                    }
-                    .encode_to_vec()
-                }),
-            ));
+                    };
+                    Some(self.encode_row(&key, &row).await?)
+                }
+                None => None,
+            };
+            changes.push(change(prefixed(DATA, &key), encoded));
         }
         if let Some(id) = &write.retry {
-            changes.push(change(
-                prefixed(RETRY, id.as_bytes()),
-                Some(
-                    Retained {
-                        version: 1,
-                        revision: meta.revision,
-                        committed_at: now,
-                        expires_at: now
-                            .checked_add(kv::RETRY_MS)
-                            .ok_or_else(|| Status::out_of_range("retry expiry"))?,
-                        write: None,
-                        written_keys,
-                    }
-                    .encode_to_vec(),
-                ),
-            ));
+            let retry_key = prefixed(RETRY, id.as_bytes());
+            let retained = Retained {
+                version: 1,
+                revision: meta.revision,
+                committed_at: now,
+                expires_at: now
+                    .checked_add(kv::RETRY_MS)
+                    .ok_or_else(|| Status::out_of_range("retry expiry"))?,
+                write: None,
+                written_keys,
+            };
+            let encoded = self.encode_retry(&retry_key, &retained).await?;
+            changes.push(change(retry_key, Some(encoded)));
         }
+        let event = Retained {
+            version: 1,
+            revision: meta.revision,
+            committed_at: now,
+            expires_at: now
+                .checked_add(kv::EVENT_MS)
+                .ok_or_else(|| Status::out_of_range("event expiry"))?,
+            write: Some(write),
+            written_keys,
+        };
+        let encoded_event = self.encode_event(meta.revision, &event).await?;
         changes.push(change(
             prefixed(EVENT, &meta.revision.to_be_bytes()),
-            Some(
-                Retained {
-                    version: 1,
-                    revision: meta.revision,
-                    committed_at: now,
-                    expires_at: now
-                        .checked_add(kv::EVENT_MS)
-                        .ok_or_else(|| Status::out_of_range("event expiry"))?,
-                    write: Some(write),
-                    written_keys,
-                }
-                .encode_to_vec(),
-            ),
+            Some(encoded_event),
         ));
-        changes.push(change(META.to_vec(), Some(meta.encode_to_vec())));
+        changes.push(change(META.to_vec(), Some(self.encode_meta(&meta).await?)));
         self.storage.commit_at(changes, now).await?;
         Ok(Reply {
             written_keys,
@@ -373,7 +492,9 @@ impl Kv {
                 }
                 valid_key(key).map_err(|_| Status::data_loss("invalid stored customer key"))?;
                 if let Some(bytes) = &entry.value {
-                    let mut value = decode_row(bytes, meta)?;
+                    let decrypted = self.decrypt_row(key, bytes).await?;
+                    let raw = decrypted.as_deref().map_or(bytes.as_slice(), Vec::as_slice);
+                    let mut value = decode_row(raw, meta)?;
                     if value.expired(now / 1000) {
                         continue;
                     }
@@ -432,7 +553,9 @@ impl Kv {
                 let Some(bytes) = &entry.value else { continue };
                 let expired = if prefix == DATA {
                     valid_key(key).map_err(|_| Status::data_loss("invalid stored customer key"))?;
-                    let value = decode_row(bytes, meta)?;
+                    let decrypted = self.decrypt_row(key, bytes).await?;
+                    let raw = decrypted.as_deref().map_or(bytes.as_slice(), Vec::as_slice);
+                    let value = decode_row(raw, meta)?;
                     if replacing.contains_key(key) {
                         continue;
                     }
@@ -448,7 +571,13 @@ impl Kv {
                     } else {
                         kv::RETRY_MS
                     };
-                    let retained = decode_retained(bytes, meta, window, prefix == EVENT)?;
+                    let decrypted = if prefix == EVENT {
+                        self.decrypt_event(key, bytes).await?
+                    } else {
+                        self.decrypt_meta(&entry.key, bytes).await?
+                    };
+                    let raw = decrypted.as_deref().map_or(bytes.as_slice(), Vec::as_slice);
+                    let retained = decode_retained(raw, meta, window, prefix == EVENT)?;
                     if prefix == EVENT && key != retained.revision.to_be_bytes() {
                         return Err(Status::data_loss("event revision does not match key").into());
                     }
@@ -584,6 +713,39 @@ fn validate_write(
         final_values.insert(mutation.key.clone(), resolved);
     }
     Ok(final_values)
+}
+
+async fn decrypt_data_values(
+    storage: &Storage,
+    namespace: &str,
+    values: &mut [pb::Value],
+) -> std::result::Result<(), volume::Error> {
+    let Some(keys) = storage.actor_keys() else {
+        return Ok(());
+    };
+    for entry in values {
+        if let Some(bytes) = entry.value.as_ref() {
+            let customer_key = entry
+                .key
+                .strip_prefix(DATA)
+                .ok_or_else(|| volume::Error::Rpc(Status::data_loss("unexpected KV data key")))?;
+            let mut plain = keys
+                .decrypt_kv_value(namespace, customer_key, bytes)
+                .await
+                .map_err(|err| {
+                    if matches!(
+                        err,
+                        bedrock_lib::crypto::CryptoError::Revoked { .. }
+                            | bedrock_lib::crypto::CryptoError::RegionDenied { .. }
+                    ) {
+                        storage.evict_crypto_state();
+                    }
+                    crypto_error_to_volume(err)
+                })?;
+            entry.value = Some(std::mem::take(&mut *plain));
+        }
+    }
+    Ok(())
 }
 
 fn decode_row(bytes: &[u8], meta: &Meta) -> std::result::Result<Stored, Status> {
