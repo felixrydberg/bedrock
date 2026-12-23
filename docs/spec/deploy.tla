@@ -62,7 +62,8 @@ Remove(x) == /\ xpc[x] = "remove"
              /\ state' = "none" /\ xpc' = [xpc EXCEPT ![x] = "done"]
              /\ UNCHANGED <<active, held, dpc, dsent, xsent, marked>>
 
-\* A rollback or a deploy of this Worker's other deployments moves the active pointer here or away.
+\* A rollback or a deploy of this Worker's other deployments moves the active pointer here or away, and deleting the
+\* Worker (`delete_worker`, S-13) removes it.
 Activate == /\ state = "live" \/ Bug = "activate-any"
             /\ active' = TRUE
             /\ UNCHANGED <<state, held, dpc, dsent, xpc, xsent, marked>>
