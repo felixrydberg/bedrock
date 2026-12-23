@@ -337,6 +337,7 @@ dependencies = [
  "serde_json",
  "sqlite-plugin",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

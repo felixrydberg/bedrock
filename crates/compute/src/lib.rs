@@ -230,6 +230,15 @@ fn sandbox_executor(
 // ponytail: awake actors are not released on shutdown; their slots' 5 s lease lets another host claim them. Events
 // accepted before shutdown get [`bedrock_lib::transport::DRAIN`] to finish.
 pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<(), ConfigError> {
+    run_with_crypto(config, builtin, None).await
+}
+
+/// Runs the host with optional per-actor envelope encryption and background revocation polling.
+pub async fn run_with_crypto(
+    config: ComputeConfig,
+    builtin: Arc<dyn Executor>,
+    actor_crypto: Option<Arc<actors::crypto::ActorCrypto>>,
+) -> Result<(), ConfigError> {
     if config.relays.is_empty() {
         return Err(ConfigError("relays must not be empty".into()));
     }
@@ -257,7 +266,7 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
     };
     let placement = Cells::new(client.clone(), &node.location, siblings);
     let customer = sandbox_executor(&config, &directory, tls.clone(), &admin)?;
-    let host = ActorHost::new(
+    let mut host = ActorHost::new(
         &admin,
         cell,
         dc,
@@ -274,6 +283,12 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
     )
     .with_sockets(&admin, client.clone(), config.sockets.clone())
     .map_err(|e| ConfigError(e.to_string()))?;
+    let revocation_watch = if let Some(crypto) = actor_crypto {
+        host = host.with_crypto(crypto);
+        Some(host.spawn_revocation_watch(Duration::from_millis(250)))
+    } else {
+        None
+    };
     let (members, target) = membership::View::new(COMPUTE, cell);
     let session = bedrock_lib::relays::client::Session::join(
         peers.clone(),
@@ -312,6 +327,9 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
         }
     };
     admin.set_ready(false);
+    if let Some(watch) = revocation_watch {
+        watch.abort();
+    }
     session.drain().await;
     server.close().await;
     tracing::info!("shutting down");

@@ -138,11 +138,7 @@ fn vfs_reads_pending_writes_then_restores_synced_bytes_on_discard() {
 
 #[test]
 fn vfs_distinguishes_eof_cache_misses_and_cross_page_reads() {
-    let pages = Arc::new(Mutex::new(Pages {
-        size: (PAGE * 2) as u64,
-        synced_size: (PAGE * 2) as u64,
-        ..Pages::default()
-    }));
+    let pages = Arc::new(Mutex::new(Pages::with_size((PAGE * 2) as u64)));
     let mut file = File(pages.clone());
     let mut bytes = [42; 8];
     assert_eq!(PagesVfs.read(&mut file, PAGE * 2, &mut bytes), Ok(0));
