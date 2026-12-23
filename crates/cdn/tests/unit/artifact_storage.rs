@@ -298,22 +298,72 @@ async fn a_quarantined_cache_is_emptied_and_serves_again() {
     assert_eq!(served.as_deref(), Some(&b"page"[..]));
 }
 
-/// A cache that always fails is rebuilt at most once per [`REBUILD_EVERY`], and nothing it damaged is served.
+/// Reads `page` once a second for `seconds`. Returns when each rebuild ran, in seconds from the first, and for how many
+/// seconds the node was healthy.
+async fn rebuilds(
+    cache: &Damaged,
+    artifacts: &Artifacts,
+    health: &StorageHealth,
+    seconds: u64,
+) -> (Vec<u64>, u64) {
+    let page = Hash::of(b"page");
+    let (mut at, mut healthy) = (Vec::new(), 0);
+    let mut seen = cache.listings.load(Ordering::Relaxed);
+    for second in 0..seconds {
+        assert_eq!(read(artifacts, &page).await.as_deref(), Some(&b"page"[..]));
+        healthy += u64::from(health.unhealthy().is_empty());
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let now = cache.listings.load(Ordering::Relaxed);
+        if now != seen {
+            at.push(second);
+            seen = now;
+        }
+    }
+    let first = at.first().copied().unwrap_or(0);
+    (at.iter().map(|second| second - first).collect(), healthy)
+}
+
+/// The waits between rebuilds, each at most a few seconds over what is `expected`.
+fn assert_waits(at: &[u64], expected: &[u64]) {
+    let waits: Vec<u64> = at.windows(2).map(|w| w[1] - w[0]).collect();
+    assert_eq!(waits.len(), expected.len(), "{waits:?}");
+    for (wait, expected) in waits.iter().zip(expected) {
+        assert!((*expected..=expected + 3).contains(wait), "{waits:?}");
+    }
+}
+
+/// A cache that always fails is rebuilt after waits that double up to [`REBUILD_AT_MOST`], so its node is healthy only
+/// rarely, and nothing it damaged is served.
 #[tokio::test(start_paused = true)]
-async fn a_cache_that_keeps_failing_is_rebuilt_only_now_and_then() {
+async fn a_cache_that_keeps_failing_is_rebuilt_ever_more_rarely() {
     let cache = Arc::new(Damaged::default());
     cache.damaged.store(true, Ordering::Relaxed);
     let (artifacts, health) = rebuilt(&cache, &[b"page"]).await;
-    let page = Hash::of(b"page");
-    let mut quarantined = 0;
-    for _ in 0..600 {
-        assert_eq!(read(&artifacts, &page).await.as_deref(), Some(&b"page"[..]));
-        quarantined += u32::from(!health.unhealthy().is_empty());
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    }
-    let rebuilds = cache.listings.load(Ordering::Relaxed);
-    assert!((2..=11).contains(&rebuilds), "{rebuilds} rebuilds in 600 s");
-    assert!(quarantined > 400, "bypassed for {quarantined} of 600 s");
+    let (at, healthy) = rebuilds(&cache, &artifacts, &health, 12_000).await;
+    assert_waits(&at, &[60, 120, 240, 480, 960, 1920, 3600, 3600]);
+    assert!(healthy < 120, "healthy for {healthy} of 12000 s");
+}
+
+/// Only [`HEALTHY_FOR`] in service makes the next failure a first one again, rebuilt at once and then a minute later.
+#[tokio::test(start_paused = true)]
+async fn a_long_healthy_period_resets_the_wait() {
+    let cache = Arc::new(Damaged::default());
+    let (artifacts, health) = rebuilt(&cache, &[b"page"]).await;
+    let set_damaged = |damaged| cache.damaged.store(damaged, Ordering::Relaxed);
+    let run = |seconds| rebuilds(&cache, &artifacts, &health, seconds);
+    set_damaged(true);
+    assert_waits(&run(500).await.0, &[60, 120, 240]);
+
+    // One more rebuild, then half an hour of health: too short, so the next wait doubles again.
+    set_damaged(false);
+    assert_eq!(run(480 + 1800).await.0.len(), 1);
+    set_damaged(true);
+    assert_waits(&run(2000).await.0, &[1920]);
+
+    set_damaged(false);
+    assert_eq!(run(3600 + 3700).await.0.len(), 1);
+    set_damaged(true);
+    assert_waits(&run(300).await.0, &[60, 120]);
 }
 
 /// A fill under way when the cache was quarantined ends before the cache is emptied, and none starts until it is back

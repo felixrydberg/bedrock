@@ -142,8 +142,14 @@ mod memory;
 /// The health manager's source for the artifact cache.
 pub const DATASET: &str = bedrock_lib::datasets::capabilities::CDN;
 pub const LAYER: &str = "artifacts";
-/// A quarantined cache is rebuilt at once, then at most this often, so a failing disk causes no rebuild loop.
+/// A quarantined cache is rebuilt at once. If it fails again, the next rebuild starts at least this long after the last
+/// one did, and that wait doubles with each repeat, up to [`REBUILD_AT_MOST`]. The node stays unhealthy while it waits, so
+/// a disk that keeps failing makes it healthy, and given new ranges, only rarely.
 const REBUILD_EVERY: Duration = Duration::from_secs(60);
+const REBUILD_AT_MOST: Duration = Duration::from_secs(3600);
+/// How long the cache must be in service without a break for its next failure to count as a first one. A quarantine
+/// sooner than that after a rebuild is a repeat, however well the rebuild went, and so is a rebuild that failed.
+const HEALTHY_FOR: Duration = Duration::from_secs(3600);
 
 /// Artifacts in their [`Origin`] by SHA-256, read through a local cache.
 pub struct Artifacts {
@@ -180,10 +186,10 @@ impl Artifacts {
     }
 
     /// Rebuilds the cache in the background whenever it is quarantined (#222). It runs apart from the engine's rebuilds,
-    /// so neither waits for the other. `seed` seeds retry jitter (B-23a).
+    /// so neither waits for the other. Repeats wait longer each time ([`REBUILD_EVERY`]). `seed` seeds retry jitter (B-23a).
     pub fn rebuild(self: Arc<Self>, metrics: &Metrics, seed: u64) -> tokio::task::JoinHandle<()> {
         let health = self.health.clone();
-        let source: Arc<dyn Restore> = self;
+        let source: Arc<dyn Restore> = self.clone();
         let rebuild = Rebuild::new(health, [((DATASET.to_owned(), LAYER), source)].into());
         let config = Config {
             burst: 1,
@@ -193,8 +199,33 @@ impl Artifacts {
             max_backoff: REBUILD_EVERY,
             seed,
         };
-        let reconciler = Reconciler::new("rebuild_artifacts", Arc::new(rebuild), config, metrics);
-        tokio::spawn(reconciler.run(INTERVAL))
+        let mut reconciler =
+            Reconciler::new("rebuild_artifacts", Arc::new(rebuild), config, metrics);
+        tokio::spawn(async move {
+            // The reconciler forgets a rebuild that succeeded, so repeats are counted here, as the wait they lead to.
+            let mut wait = REBUILD_EVERY;
+            let mut not_before = bedrock_lib::monotonic_now();
+            let mut healthy_since = None;
+            loop {
+                let now = bedrock_lib::monotonic_now();
+                let healthy = self.healthy();
+                if !healthy {
+                    healthy_since = None;
+                } else if now - *healthy_since.get_or_insert(now) >= HEALTHY_FOR {
+                    wait = REBUILD_EVERY;
+                }
+                // A pass over a healthy cache only settles the metrics.
+                if (healthy || now >= not_before)
+                    && let Ok(pass) = reconciler.pass().await
+                    && pass.repaired + pass.failed > 0
+                {
+                    not_before = now + wait;
+                    tracing::info!(?wait, "artifact cache rebuild tried; the next waits");
+                    wait = (wait * 2).min(REBUILD_AT_MOST);
+                }
+                tokio::time::sleep(INTERVAL).await;
+            }
+        })
     }
 
     /// Stores `body` in the origin under its SHA-256, which it returns. Uploading an artifact that exists succeeds.
