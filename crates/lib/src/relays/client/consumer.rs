@@ -92,14 +92,14 @@ impl Consumer {
             target.span,
         );
         let snapshot = target.engine.snapshot().map_err(storage)?;
-        let revisions = snapshot
-            .revisions_in(&[
-                named(&active),
-                named(&revision),
-                named(&pending_confirmation),
-                named(&selection.namespace),
-            ])
-            .map_err(storage)?;
+        let mut names = vec![
+            named(&active),
+            named(&revision),
+            named(&pending_confirmation),
+            named(&selection.namespace),
+        ];
+        names.extend(marker.as_deref().map(named));
+        let revisions = snapshot.revisions_in(&names).map_err(storage)?;
         drop(snapshot);
         let matches = revisions.get(&active) == Some(&1);
         let applied = if matches {
@@ -111,10 +111,15 @@ impl Consumer {
             0
         };
         let awaiting_confirmation = matches && revisions.get(&pending_confirmation) == Some(&1);
-        let recover = awaiting_confirmation
-            || (!matches
-                && (revisions.contains_key(&selection.namespace)
-                    || !stored(&target, true)?.is_empty()));
+        // A range marked held without a cursor is the kept part of an untrusted copy, not a new range (#219). The stored
+        // data is read first all the same: a quarantined range must fail here, not take a recovery it cannot install.
+        let unexplained = !matches
+            && (revisions.contains_key(&selection.namespace)
+                || !stored(&target, true)?.is_empty()
+                || marker
+                    .as_ref()
+                    .is_some_and(|m| revisions.get(m) == Some(&1)));
+        let recover = awaiting_confirmation || unexplained;
         let consumer = Self {
             target,
             marker,
