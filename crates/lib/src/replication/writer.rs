@@ -75,6 +75,7 @@ impl Writer {
             voters: vec!["local".into()],
             writes: Vec::new(),
             domain: String::new(),
+            group: 0,
             engine: Arc::new(crate::storage::memory::MemoryEngine::new("raft")),
             peers: None,
             bootstrap: false,
@@ -96,7 +97,7 @@ impl Writer {
             .validate()
             .map_err(|detail| unavailable(&detail))?;
         let mut base = (0, 0);
-        if quorum::fresh(&*group.engine).map_err(|detail| unavailable(&detail))? {
+        if quorum::fresh(&*group.engine, group.group).map_err(|detail| unavailable(&detail))? {
             let factory = persistence.factory.as_ref();
             for (dataset, namespace) in factory.namespaces().await? {
                 // Alone, this voter is the only writer, so opening fences nobody; in a group, opening would fence the
@@ -114,8 +115,9 @@ impl Writer {
                 }
             }
         }
-        let (id, saved) = quorum::open(
+        let (id, mut saved) = quorum::open(
             &*group.engine,
+            group.group,
             &group.voters,
             &group.writes,
             group.id,
@@ -123,6 +125,7 @@ impl Writer {
             group.bootstrap,
         )
         .map_err(|detail| unavailable(&detail))?;
+        saved.disk.metrics = persistence.metrics.log.clone();
         let truncated = saved.disk.position().0;
         let admitted = group.settings.max_tail_entries;
         let (events, receiver) = mpsc::unbounded_channel();

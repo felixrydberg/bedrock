@@ -333,6 +333,7 @@ dependencies = [
  "bedrock-compute",
  "bedrock-lib",
  "bedrock-sim",
+ "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",
