@@ -1223,6 +1223,9 @@ fn start_cluster(run: &Arc<Run>) -> Vec<Process> {
         sockets: Default::default(),
         deployments_domain: None,
         asset_cache_mb: bedrock_gateway::deployments::ASSET_CACHE_MB,
+        api_host: None,
+        api: Vec::new(),
+        write_token: None,
     };
     let id = spawn(run, "gateway", GATEWAY, move || {
         bedrock_gateway::run(config.clone())

@@ -151,14 +151,7 @@ impl Deployments {
 
     async fn answer(&self, request: Request) -> Result<Answer, Status> {
         // Owned before any await: a borrowed request would make this future not `Send`, as its body is not `Sync`.
-        let hostname = hostname(
-            request
-                .headers()
-                .get(header::HOST)
-                .and_then(|h| h.to_str().ok())
-                .or(request.uri().host())
-                .unwrap_or_default(),
-        );
+        let hostname = host_of(&request);
         // Decoded once, for routes and rows alike, so an encoded alias of a route reaches the Worker too.
         let Some(path) = decode_path(request.uri().path()) else {
             return Ok((
@@ -471,7 +464,11 @@ fn worker_reply(reply: pb::WorkerReply) -> Answer {
         tracing::warn!(code = reply.code, message = %reply.message, "worker failed");
         return ("failed", plain(StatusCode::BAD_GATEWAY, "worker failed"));
     }
-    let answer = reply.response.unwrap_or_default();
+    ("worker", http_response(reply.response.unwrap_or_default()))
+}
+
+/// What a Worker or an actor answered, as this Gateway's response.
+pub(crate) fn http_response(answer: pb::HttpResponse) -> Response {
     let mut response = Response::new(Body::from(answer.body));
     *response.status_mut() = StatusCode::from_u16(u16::try_from(answer.status).unwrap_or(0))
         .unwrap_or(StatusCode::BAD_GATEWAY);
@@ -483,7 +480,7 @@ fn worker_reply(reply: pb::WorkerReply) -> Answer {
             response.headers_mut().append(name, value);
         }
     }
-    ("worker", response)
+    response
 }
 
 /// An asset's validator: its bytes and its content type, so a new type with the same bytes is a new response.
@@ -503,6 +500,13 @@ fn not_found() -> Answer {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The [`hostname`] a request is for.
+pub(crate) fn host_of(request: &Request) -> String {
+    let host = request.headers().get(header::HOST);
+    let host = host.and_then(|h| h.to_str().ok()).or(request.uri().host());
+    hostname(host.unwrap_or_default())
 }
 
 /// A Host header's hostname: lowercase, without its port or a trailing dot. An IP literal names no deployment.
