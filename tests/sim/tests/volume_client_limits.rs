@@ -4,7 +4,7 @@
 #![cfg(not(madsim))]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -22,8 +22,34 @@ use tonic::codegen::{Body, BoxFuture, Service as HttpService, http};
 use tonic::server::NamedService;
 
 /// The volume nodes' runtime, apart from the Compute host's as in production, where they are other processes: moving large
-/// entries through the nodes must not hold up the host's heartbeats (#208).
-static VOLUMES: LazyLock<Runtime> = LazyLock::new(|| Runtime::new().unwrap());
+/// entries through the nodes must not hold up the host's heartbeats (#208). Dropping it stops them and frees their stores.
+struct Volumes(Option<Runtime>);
+
+impl Volumes {
+    fn start() -> Self {
+        Volumes(Some(Runtime::new().unwrap()))
+    }
+
+    async fn slot(&self, i: usize, message_bytes: usize) -> Slot {
+        self.slot_with_slow_reads(i, message_bytes, Duration::ZERO)
+            .await
+    }
+
+    async fn slot_with_slow_reads(&self, i: usize, message_bytes: usize, delay: Duration) -> Slot {
+        let runtime = self.0.as_ref().expect("taken on drop");
+        runtime
+            .spawn(serve(i, message_bytes, delay))
+            .await
+            .expect("the volume node starts")
+    }
+}
+
+impl Drop for Volumes {
+    fn drop(&mut self) {
+        // A test is async, where dropping a runtime itself would panic.
+        self.0.take().expect("dropped once").shutdown_background();
+    }
+}
 
 /// A volume node that answers each `Read` only after `delay`, and everything else at once.
 #[derive(Clone)]
@@ -58,17 +84,6 @@ where
             reply.await
         })
     }
-}
-
-async fn slot(i: usize, message_bytes: usize) -> Slot {
-    slot_with_slow_reads(i, message_bytes, Duration::ZERO).await
-}
-
-async fn slot_with_slow_reads(i: usize, message_bytes: usize, delay: Duration) -> Slot {
-    VOLUMES
-        .spawn(serve(i, message_bytes, delay))
-        .await
-        .expect("the volume node starts")
 }
 
 async fn serve(i: usize, message_bytes: usize, delay: Duration) -> Slot {
@@ -112,10 +127,11 @@ async fn serve(i: usize, message_bytes: usize, delay: Duration) -> Slot {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_kv_bulk_and_its_retained_event_fit_one_quorum_entry() {
     use bedrock_lib::kv;
+    let volumes = Volumes::start();
     let slots = [
-        slot(0, kv::MAX_MESSAGE_BYTES).await,
-        slot(1, kv::MAX_MESSAGE_BYTES).await,
-        slot(2, kv::MAX_MESSAGE_BYTES).await,
+        volumes.slot(0, kv::MAX_MESSAGE_BYTES).await,
+        volumes.slot(1, kv::MAX_MESSAGE_BYTES).await,
+        volumes.slot(2, kv::MAX_MESSAGE_BYTES).await,
     ];
     let recovery_slots = slots.clone();
     let holder = pb::Holder {
@@ -291,10 +307,11 @@ async fn a_full_kv_bulk_and_its_retained_event_fit_one_quorum_entry() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_slower_than_an_ordinary_call_completes() {
     let delay = Duration::from_secs(3);
+    let volumes = Volumes::start();
     let slots = [
-        slot_with_slow_reads(0, 4 << 20, delay).await,
-        slot_with_slow_reads(1, 4 << 20, delay).await,
-        slot_with_slow_reads(2, 4 << 20, delay).await,
+        volumes.slot_with_slow_reads(0, 4 << 20, delay).await,
+        volumes.slot_with_slow_reads(1, 4 << 20, delay).await,
+        volumes.slot_with_slow_reads(2, 4 << 20, delay).await,
     ];
     let holder = pb::Holder {
         cell: "cell-0".into(),
@@ -319,10 +336,11 @@ async fn a_read_slower_than_an_ordinary_call_completes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn values_that_together_exceed_the_decode_limit_are_read_in_parts() {
+    let volumes = Volumes::start();
     let slots = [
-        slot(0, 4 << 20).await,
-        slot(1, 4 << 20).await,
-        slot(2, 4 << 20).await,
+        volumes.slot(0, 4 << 20).await,
+        volumes.slot(1, 4 << 20).await,
+        volumes.slot(2, 4 << 20).await,
     ];
     let holder = pb::Holder {
         cell: "cell-0".into(),
