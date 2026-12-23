@@ -5,6 +5,7 @@ edition = "2024"
 rust-version.workspace = true
 
 [dependencies]
+base64 = "0.22"
 async-trait.workspace = true
 axum.workspace = true
 figment.workspace = true
