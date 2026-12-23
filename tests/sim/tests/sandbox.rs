@@ -283,7 +283,7 @@ fn sandbox() -> TestSandbox {
                         });
                     }
                     let fetch = HostOp::Fetch {
-                        binding: "OBJ".into(),
+                        binding: "ns".into(),
                         id: next.into(),
                         method: "GET".into(),
                         url: format!("https://object/ring/{rest}"),
@@ -447,6 +447,15 @@ async fn eventually(host: &ActorHost) -> u64 {
     panic!("the object never answered");
 }
 
+/// Stands in for `volume`'s alarm hints: a limit stop ends the wake, and a due alarm needs another.
+async fn woken(host: &ActorHost, seconds: u32) {
+    for _ in 0..seconds {
+        // Refused while another host's claim is live.
+        let _ = host.acquire(&object()).await;
+        sleep(Duration::from_secs(1)).await;
+    }
+}
+
 async fn scenario() -> u64 {
     let fingerprint = Fingerprint::new();
     let slots: Vec<NodeHandle> = (0..3)
@@ -571,7 +580,7 @@ async fn limits() {
         let platform = Arc::new(Platform::default());
         let executor = Arc::new(SandboxExecutor::new(Arc::new(sandbox()), platform.clone()));
         let host = host(name, executor);
-        assert!(platform.0.set(host.clone()).is_ok());
+        assert!(platform.host.set(host.clone()).is_ok());
         host
     };
     let first = compute(0);
@@ -630,7 +639,7 @@ async fn limits() {
 
             request(&host, "https://object/doom").await.unwrap();
             // Three of the seven runs: at 0.5 s, then 2 s and 4 s later.
-            sleep(Duration::from_secs(10)).await;
+            woken(&host, 10).await;
         })
         .await
         .unwrap();
@@ -640,7 +649,7 @@ async fn limits() {
         .spawn(async move {
             let host = serving("second").await;
             eventually(&host).await;
-            sleep(Duration::from_secs(150)).await;
+            woken(&host, 150).await;
             let runs = request(&host, "https://object/alarms").await.unwrap();
             let next = request(&host, "https://object/alarm-at").await.unwrap();
             assert_eq!((runs, next), (7, 0), "six retries, then dropped");
