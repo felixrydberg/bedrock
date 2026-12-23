@@ -315,6 +315,12 @@ On 2026-11-16, after S-05 (#113) added `Learn`, `Truncate` and `TruncatedInS3`, 
 with 2 workers and a 4 GB heap. The four earlier configs found exactly the state counts above, since the new actions
 run only in `volume-truncate`; all 12 volume bugs broke their invariants, including the new `learn` and `truncate`.
 
+On 2026-12-23 (#243), with 4 workers and a 4 GB heap: `volume-kinds` passed 24,935,763 generated and 6,867,118 distinct
+states, depth 38 (131 s). `any-kind`, `commit-kind` and `reserve-only` broke `KindKept`, and `reach` broke `NeverOther`.
+With the check on claims only it passed too, with 7,461,118 distinct states. The other volume configs set `Others = {}`.
+Every host is then outside `Others`, so `WrongKind` is false in every state and both guards are the ones from before:
+their state spaces do not change.
+
 ## Cold tier: range databases (S-05, #113)
 
 `volume.tla` keeps one S3 sequence per actor, with SlateDB fencing between maintainers. `volume_cold.tla` checks that
