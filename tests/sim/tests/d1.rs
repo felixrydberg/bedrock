@@ -739,6 +739,12 @@ async fn delete_databases(
             .unwrap();
         assert_eq!(status, 404);
     }
+    // So does a purge that another delete overtook.
+    let purge = d1::purge_event(OWNER, 0);
+    let overtaken = bedrock_compute::bindings::call(&client, d1::actor(orders), purge)
+        .await
+        .unwrap_err();
+    assert_eq!(overtaken.code(), tonic::Code::NotFound);
     trace.push("an interrupted delete finished".to_owned());
     trace
 }

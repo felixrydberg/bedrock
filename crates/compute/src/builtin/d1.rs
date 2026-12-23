@@ -9,7 +9,7 @@
 //! - **Answers** use Cloudflare's v4 envelope (`result`, `success`, `errors`, `messages`). A statement's error is
 //!   `D1_ERROR: <SQLite message>: SQLITE_<CODE>` with code 7500; Cloudflare's documented limits (Workers Paid) are set on
 //!   the connection, so SQLite raises them itself.
-//! - **Record.** Each request reads `d1/{id}`: a missing or deleting database answers 404, and a request whose
+//! - **Record.** Each request reads `d1/{id}`: a missing database answers 404, and a request whose
 //!   `bedrock-owner` is not the database's owner answers 403.
 
 use std::sync::Arc;
@@ -215,7 +215,7 @@ impl D1 {
         }
     }
 
-    /// The database exists, is active and belongs to `owner`.
+    /// The database exists and belongs to `owner`.
     async fn check(&mut self, owner: &str) -> Result<(), Refused> {
         let record = match d1::read(&self.client, &self.actor.id, self.record_at).await {
             Ok((record, revision)) => {

@@ -230,15 +230,6 @@ fn unavailable(status: Status) -> cdn::Error {
     cdn::Error::Unavailable(status.to_string())
 }
 
-/// [`read`], tried again while the replicas are behind `min_revision` or out of reach.
-async fn read_at(
-    client: &Client,
-    id: &str,
-    min_revision: u64,
-) -> Result<(Option<Database>, u64), cdn::Error> {
-    retry(|| async { read(client, id, min_revision).await.map_err(unavailable) }).await
-}
-
 /// A failed topology read: a retryable one is unavailable, an unknown region or unreadable record is refused.
 fn topology_error(error: actors::Error) -> cdn::Error {
     match error {
@@ -284,7 +275,8 @@ pub async fn admit_purge(
     owner: &str,
     revision: u64,
 ) -> Result<(), Status> {
-    let (record, _) = read_at(client, id, revision)
+    // Tried again while the replicas are behind `revision` or out of reach.
+    let (record, _) = retry(|| async { read(client, id, revision).await.map_err(unavailable) })
         .await
         .map_err(|e| Status::unavailable(e.to_string()))?;
     match record {
@@ -292,7 +284,8 @@ pub async fn admit_purge(
         Some(_) => Err(Status::permission_denied(
             "the D1 database belongs to another owner",
         )),
-        None => Err(Status::failed_precondition("no such D1 database")),
+        // Another delete finished since the caller read the record.
+        None => Err(Status::not_found("database not found")),
     }
 }
 
