@@ -273,10 +273,7 @@ async fn prove(shared: &Shared, i: usize) -> bool {
         Some(Refusal::None | Refusal::StaleEpoch) if ours => {
             state.proof[i] = Some(sent);
             state.voting[i] = slot.voting;
-            if shared.fence_without_quorum(&mut state, &format!("slot {i} answered the claim")) {
-                return false;
-            }
-            true
+            !shared.fence_without_quorum(&mut state, &format!("slot {i} answered the claim"))
         }
         Some(refusal @ (Refusal::StaleEpoch | Refusal::StaleVersion)) => {
             let why = format!("slot {i} answered {refusal:?} at epoch {}", slot.epoch);
