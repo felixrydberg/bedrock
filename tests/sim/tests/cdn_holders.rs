@@ -317,7 +317,7 @@ async fn a_quarantined_cache() {
         let mut hashes = Vec::new();
         for i in 0..ARTIFACTS {
             let hash = Hash::of(&artifact(i));
-            Origin::put(&*s3, &hash, artifact(i)).await.unwrap();
+            s3.put_bytes(&hash, artifact(i)).await.unwrap();
             retain(&hash).await;
             hashes.push(hash);
         }
