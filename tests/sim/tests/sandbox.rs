@@ -190,6 +190,7 @@ fn sandbox() -> TestSandbox {
                         }
                         return Ok(pb::HttpResponse::default());
                     }
+                    Call::Scheduled { .. } => unreachable!("no cron triggers"),
                     Call::Fetch(request) => request.url,
                 };
                 if url.ends_with("/arm") {

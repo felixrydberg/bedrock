@@ -78,7 +78,11 @@ async function dispatch(meta, request, settings, call) {
   const object = meta.target.object;
   if (!object) {
     const ctx = { waitUntil: (p) => wait(call, p), passThroughOnException() {} };
-    return user.default.fetch(customerRequest(meta, request), makeEnv(settings, () => call), ctx);
+    const env = makeEnv(settings, () => call);
+    if (!meta.scheduled) return user.default.fetch(customerRequest(meta, request), env, ctx);
+    const { cron, time: scheduledTime } = meta.scheduled;
+    await user.default.scheduled({ cron, scheduledTime, type: "scheduled", noRetry() {} }, env, ctx);
+    return undefined;
   }
   const key = objectKey(object);
   let o = objects.get(key);

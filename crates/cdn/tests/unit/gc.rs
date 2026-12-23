@@ -85,8 +85,8 @@ struct Bucket {
 
 #[async_trait::async_trait]
 impl Origin for Bucket {
-    async fn put(&self, hash: &Hash, bytes: bytes::Bytes) -> StorageResult<()> {
-        Origin::put(&self.memory, hash, bytes).await
+    async fn put(&self, hash: &Hash, size: u64, body: bedrock_lib::cdn::Body) -> StorageResult<()> {
+        Origin::put(&self.memory, hash, size, body).await
     }
     async fn get(&self, hash: &Hash) -> StorageResult<Option<bytes::Bytes>> {
         Origin::get(&self.memory, hash).await
@@ -168,7 +168,7 @@ impl World {
 
     async fn put(&self, content: &'static [u8]) -> Hash {
         let hash = Hash::of(content);
-        Origin::put(
+        Origin::put_bytes(
             &self.bucket.memory,
             &hash,
             bytes::Bytes::from_static(content),
@@ -505,7 +505,7 @@ async fn a_large_release_is_recorded_over_several_passes() {
         .map(|i| Hash::of(&i.to_be_bytes()))
         .collect();
     for hash in &hashes {
-        Origin::put(&world.bucket.memory, hash, bytes::Bytes::new())
+        Origin::put_bytes(&world.bucket.memory, hash, bytes::Bytes::new())
             .await
             .unwrap();
         world.retain(hash, true);
