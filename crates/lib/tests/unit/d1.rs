@@ -21,14 +21,12 @@ fn records_round_trip_and_invalid_ones_are_refused() {
         version: FORMAT_VERSION,
         owner: "t1".into(),
         name: "db".into(),
-        state: State::Active as i32,
         created_at: 1,
     };
     assert_eq!(
         Database::decode_record(&record.encode_to_vec()).unwrap(),
         record
     );
-    assert!(record.active());
     for bad in [
         Database {
             version: 2,

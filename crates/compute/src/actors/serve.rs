@@ -203,16 +203,11 @@ impl pb::actors_server::Actors for Actors {
                 redirect: true,
                 ..Default::default()
             },
-            // A purged database's actor. Its record may remain, or be active in a replica that lags.
+            // A purged database's actor. Its record may remain, or still be in a replica that lags.
             Err(Error::Volume(volume::Error::Deleted)) if actor.kind == Kind::D1 as i32 => {
-                let mut response = refused_response(not_found());
-                response.headers.push(pb::Header {
-                    name: d1::DELETED.into(),
-                    value: "true".into(),
-                });
                 pb::InvokeReply {
                     holder: Some(self.holder.clone()),
-                    payload: response.encode_to_vec(),
+                    payload: refused_response(not_found()).encode_to_vec(),
                     ..Default::default()
                 }
             }

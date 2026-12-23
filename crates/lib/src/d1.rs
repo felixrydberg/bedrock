@@ -2,16 +2,14 @@
 //! the actor namespace [`NAMESPACE_ID`], whose ID is the database ID. Its record is `d1/{id}` in Quicksilver's
 //! `infrastructure` namespace and holds the owner and name; read replicas and other settings come later.
 //!
-//! The cell Gateway's management API calls these. [`create`] writes a new record. A delete is three steps, each safe to
+//! The cell Gateway's management API calls these. [`create`] writes a new record. A delete is two steps, each safe to
 //! repeat, so an interrupted one is retried from the start:
-//! 1. [`find`] checks that the database is the caller's.
-//! 2. [`purge_event`] goes to the actor like a query, so the router finds a live holder. The host that takes it checks
+//! 1. [`purge_event`] goes to the actor like a query, so the router finds a live holder. The host that takes it checks
 //!    the owner against the record ([`admit_purge`]) and deletes the actor (S-05b). Once two slots hold its tombstone the
 //!    database is gone: no claim serves it again, also one by a host whose Quicksilver replica still has the record.
-//! 3. [`remove`] deletes the record.
+//! 2. [`remove`] deletes the record.
 //!
-//! The volume decides, so a delete that stops partway leaves the record: before a tombstone the database may still answer,
-//! after one only the record is left. Either way the same request, repeated, finishes it (#218).
+//! The data goes first, so a delete that stops partway leaves the database listed, and repeating it finishes it.
 
 use std::time::Duration;
 
@@ -40,20 +38,6 @@ const MAX_NAME: usize = 512;
 const PLANS: u32 = 16;
 /// The method of a [`purge_event`]. Public and binding requests are always `POST`.
 const PURGE: &str = "DELETE";
-/// The header of a host's answer that the volume holds the database's actor as deleted, which its own 404 for a record
-/// its replica lacks does not carry. A deleting claim that stopped on one slot answers so too, hence a Gateway purges
-/// again before it removes the record.
-pub const DELETED: &str = "bedrock-deleted";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
-#[repr(i32)]
-pub enum State {
-    Active = 0,
-    /// The database refuses every request but a delete. No longer written: builds before #218 marked a record so
-    /// before they deleted its actor.
-    Deleting = 1,
-}
-
 /// The value at `d1/{id}`.
 #[derive(Clone, PartialEq, Message)]
 pub struct Database {
@@ -64,8 +48,6 @@ pub struct Database {
     pub owner: String,
     #[prost(string, tag = "3")]
     pub name: String,
-    #[prost(enumeration = "State", tag = "4")]
-    pub state: i32,
     /// Wall-clock milliseconds since the Unix epoch.
     #[prost(uint64, tag = "5")]
     pub created_at: u64,
@@ -76,7 +58,6 @@ impl Database {
     pub fn decode_record(bytes: &[u8]) -> Result<Self, Status> {
         let record = Self::decode(bytes).map_err(|e| Status::data_loss(e.to_string()))?;
         if record.version != FORMAT_VERSION
-            || State::try_from(record.state).is_err()
             || record.owner.is_empty()
             || record.name.is_empty()
             || record.created_at >= YEAR_10000_MS
@@ -84,10 +65,6 @@ impl Database {
             return Err(Status::data_loss("invalid D1 database record"));
         }
         Ok(record)
-    }
-
-    pub fn active(&self) -> bool {
-        self.state == State::Active as i32
     }
 }
 
@@ -128,7 +105,7 @@ pub async fn read(
     Ok((record, found.revision))
 }
 
-/// `owner`'s active databases with their IDs, in ID order, and the lowest revision among the ranges read, each at least
+/// `owner`'s databases with their IDs, in ID order, and the lowest revision among the ranges read, each at least
 /// at `min_revision`. A commit expecting that revision succeeds only if nothing read has changed.
 // ponytail: reads every tenant's records; an index by owner when that gets slow.
 pub async fn list(
@@ -164,7 +141,7 @@ pub async fn list(
                 }
                 Err(error) => return Err(error),
             };
-            if record.owner == owner && record.active() {
+            if record.owner == owner {
                 let id = String::from_utf8(key[PREFIX.len()..].to_vec())
                     .map_err(|_| Status::data_loss("a D1 database key is not UTF-8"))?;
                 databases.push((id, record));
@@ -177,7 +154,7 @@ pub async fn list(
     }
 }
 
-/// Creates a database in `region` for `owner`, whose active databases must have other names, and returns its ID and
+/// Creates a database in `region` for `owner`, whose databases must have other names, and returns its ID and
 /// record. Once it fails as unavailable, the database may still exist.
 pub async fn create(
     client: &Client,
@@ -220,7 +197,6 @@ pub async fn create(
             version: FORMAT_VERSION,
             owner: owner.into(),
             name: name.into(),
-            state: State::Active as i32,
             created_at: crate::wall_ms(),
         };
         match commit(bulks, &id, Some(&record), Some(revision)).await {
@@ -271,32 +247,6 @@ fn topology_error(error: actors::Error) -> cdn::Error {
         }
         _ => cdn::Error::Invalid(error.to_string()),
     }
-}
-
-/// The revision at which database `id`'s record is `owner`'s, in either state; `Ok(None)` when `owner` has no such
-/// database. A replica may be behind the database's creation, so an absent record is committed as absent: success proves
-/// it was so at the writer's head.
-pub async fn find(
-    client: &Client,
-    bulks: &dyn Bulks,
-    owner: &str,
-    id: &str,
-) -> Result<Option<u64>, cdn::Error> {
-    if key(id).is_err() {
-        return Ok(None);
-    }
-    let mut at = 0;
-    for _ in 0..PLANS {
-        let (record, revision) = read_at(client, id, at).await?;
-        if let Some(record) = record {
-            return Ok((record.owner == owner).then_some(revision));
-        }
-        match commit(bulks, id, None, Some(revision)).await {
-            Err(cdn::Error::Conflict(head)) => at = head,
-            done => return done.map(|_| None),
-        }
-    }
-    Err(contended())
 }
 
 /// The event that deletes `owner`'s database: an HTTP `DELETE` with the [`OWNER`] header of a query, whose body is the

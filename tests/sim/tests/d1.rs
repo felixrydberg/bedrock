@@ -21,8 +21,7 @@
 //!   retry does, and nothing runs on the database afterwards, also once the killed host is back.
 //!
 //! #218 acceptance: a delete stopped between its steps, by a Gateway cut off from the hosts or the write API or killed,
-//! never leaves a database without its record that the volume does not hold as deleted, and repeating it or querying the
-//! database finishes it.
+//! never leaves a database without its record that the volume does not hold as deleted, and repeating it finishes it.
 //!
 //! Replay one seed with `BEDROCK_D1_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
@@ -38,6 +37,7 @@ use bedrock_gateway::d1::{READ, WRITE};
 use bedrock_lib::actors::{self, ActorId, Dc, Regions, Topology, topology_key};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::auth;
+use bedrock_lib::cdn::WriteApi;
 use bedrock_lib::client::Client;
 use bedrock_lib::d1;
 use bedrock_lib::datasets::capabilities::VOLUME;
@@ -146,6 +146,14 @@ async fn put_in(scope: &str, key: &[u8], value: Vec<u8>, attempt: &str) -> Optio
             std::str::from_utf8(&body).ok()?.trim().parse().ok()
         }
         _ => None,
+    }
+}
+
+fn writes() -> WriteApi {
+    WriteApi {
+        addresses: vec![format!("{API}:7002")],
+        token: TOKEN.into(),
+        tls: None,
     }
 }
 
@@ -395,16 +403,13 @@ async fn atomicity() -> Vec<String> {
         thread_rng().gen_range(2..BATCHES - 2),
         thread_rng().gen_range(1..=VOLUMES.len()),
     );
-    let record = |state: d1::State| {
-        d1::Database {
-            version: d1::FORMAT_VERSION,
-            owner: OWNER.into(),
-            name: "orders".into(),
-            state: state as i32,
-            created_at: 0,
-        }
-        .encode_to_vec()
-    };
+    let record = d1::Database {
+        version: d1::FORMAT_VERSION,
+        owner: OWNER.into(),
+        name: "orders".into(),
+        created_at: 0,
+    }
+    .encode_to_vec();
 
     handle
         .create_node()
@@ -419,7 +424,7 @@ async fn atomicity() -> Vec<String> {
             })
             .await;
             until("database record", Duration::from_secs(60), || {
-                put(&record_at, record(d1::State::Active), "1")
+                put(&record_at, record.clone(), "1")
             })
             .await;
             let client = Arc::new(client());
@@ -545,12 +550,12 @@ async fn atomicity() -> Vec<String> {
             let (status, _) = query(&client, &id, select.clone(), OWNER).await.unwrap();
             assert_eq!(status, 200);
 
-            // A deleted database answers 404 once its record says so.
-            let deleted = until("delete", Duration::from_secs(60), || {
-                put(&record_at, record(d1::State::Deleting), "2")
+            // A database answers 404 once its record is gone.
+            until("delete", Duration::from_secs(60), || async {
+                d1::remove(&writes(), &id).await.ok()?;
+                Some(())
             })
             .await;
-            trace.push(format!("deleted at {deleted}"));
             let (status, gone) = until("deletion observed", Duration::from_secs(60), || async {
                 query(&client, &id, select.clone(), OWNER)
                     .await
@@ -667,29 +672,20 @@ async fn delete_databases(
         ..Default::default()
     };
     let users_at = d1::key(users).unwrap();
-    let stale = |attempt: &'static str| {
-        let (key, record, path, owner) = (&users_at, &record, &delete_users, &owner);
-        async move {
-            until("the stale record", minute, || {
-                put(key, record.encode_to_vec(), attempt)
-            })
-            .await;
-            until("the stale record read", minute, || async {
-                let (status, _) = call("GET", path, owner, Json::Null).await?;
-                (status == 200).then_some(())
-            })
-            .await;
-        }
-    };
-    stale("stale").await;
+    until("the stale record", minute, || {
+        put(&users_at, record.encode_to_vec(), "stale")
+    })
+    .await;
+    until("the stale record read", minute, || async {
+        let (status, _) = call("GET", &delete_users, &owner, Json::Null).await?;
+        (status == 200).then_some(())
+    })
+    .await;
+    assert_gone(&client, users, &owner).await;
     let (status, _) = call("DELETE", &delete_users, &owner, Json::Null)
         .await
         .unwrap();
     assert_eq!(status, 200, "deleting a deleted actor again");
-    stale("stale again").await;
-    assert_gone(&client, users, &owner).await;
-    // The public query removed what was left.
-    removed(&delete_users, &owner).await;
     trace.push("a warm database is gone".to_owned());
 
     // The holder dies with its DELETE on some slots and no answer sent.
@@ -767,15 +763,6 @@ async fn create(owner: &str, name: &str) -> String {
     id
 }
 
-/// Waits until `path`'s database has no record left.
-async fn removed(path: &str, key: &str) {
-    until("the record removed", Duration::from_secs(120), || async {
-        let (status, _) = call("GET", path, key, Json::Null).await?;
-        (status == 404).then_some(())
-    })
-    .await;
-}
-
 fn cut(a: NodeId, b: NodeId) {
     NetSim::current().clog_link(a, b);
     NetSim::current().clog_link(b, a);
@@ -816,7 +803,6 @@ async fn stop_deletes(cluster: Cluster) -> Vec<String> {
     .await;
     let client = client();
     let owner = api_key(OWNER, &[READ, WRITE], auth::Status::Active).await;
-    let select = json!({"sql": "SELECT x FROM t"});
     let path = |id: &str| format!("{OWNER}/d1/database/{id}");
     // The record stays until two slots hold the tombstone, so an owner can always name what is not yet deleted.
     let kept = |id: String| {
@@ -858,28 +844,21 @@ async fn stop_deletes(cluster: Cluster) -> Vec<String> {
     assert!(!kept(id.clone()).await);
     trace.push("finished after no host was reached".to_owned());
 
-    // Stopped after: the record cannot be removed. A repeat finishes it, and so does a query.
-    for (name, by_query) in [("repeated", false), ("queried", true)] {
-        let id = create(&owner, name).await;
-        cut(gateway, api);
-        let answer = delete(&id).await.unwrap();
-        assert!(answer.as_ref().is_none_or(|a| a.0 == 503), "{answer:?}");
-        assert!(tombstones(&disks, &id) >= 2);
-        assert!(kept(id.clone()).await);
-        assert_gone(&client, &id, &owner).await;
-        mend(gateway, api);
-        if by_query {
-            assert_gone(&client, &id, &owner).await;
-            removed(&path(&id), &owner).await;
-        } else {
-            until("the repeated delete", minute, || async {
-                (delete(&id).await.unwrap()?.0 == 200).then_some(())
-            })
-            .await;
-        }
-        assert!(!kept(id.clone()).await);
-        trace.push(format!("finished a {name} delete"));
-    }
+    // Stopped after: the record cannot be removed, so the database stays listed, though its data is gone.
+    let id = create(&owner, "unremoved").await;
+    cut(gateway, api);
+    let answer = delete(&id).await.unwrap();
+    assert!(answer.as_ref().is_none_or(|a| a.0 == 503), "{answer:?}");
+    assert!(tombstones(&disks, &id) >= 2);
+    assert_gone(&client, &id, &owner).await;
+    assert!(kept(id.clone()).await);
+    mend(gateway, api);
+    until("the repeated delete", minute, || async {
+        (delete(&id).await.unwrap()?.0 == 200).then_some(())
+    })
+    .await;
+    assert!(!kept(id.clone()).await);
+    trace.push("finished after the record could not be removed".to_owned());
 
     // The Gateway dies between the two.
     let id = create(&owner, "killed").await;

@@ -239,7 +239,7 @@ impl D1 {
                 });
             }
         };
-        let record = record.filter(d1::Database::active).ok_or_else(not_found)?;
+        let record = record.ok_or_else(not_found)?;
         if owner != record.owner {
             return Err(Refused(
                 403,
