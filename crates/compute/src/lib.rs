@@ -51,9 +51,6 @@ pub struct ComputeConfig {
     /// Publishing compiled Worker output to the CDN (#99 / B-48); without it the host only reads that cache.
     #[serde(default)]
     pub compiled: Option<CompiledConfig>,
-    /// Each KV namespace's LISTs and writes at once.
-    #[serde(default)]
-    pub kv_limits: actors::serve::KvLimits,
 }
 
 /// Where compiled Worker output is published: the artifacts' S3 bucket and the write API.
@@ -316,7 +313,7 @@ async fn serve(
             pb::actors_server::ActorsServer::new(
                 actors::serve::Actors::new(host, holder)
                     .with_kv(directory)
-                    .with_kv_limits(config.kv_limits, &admin),
+                    .with_metrics(&admin),
             )
             .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
             .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),

@@ -13,9 +13,7 @@ use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prost::Message;
-use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, PoisonError};
 use tonic::{Request, Response, Status};
 
@@ -24,25 +22,11 @@ use super::volume;
 use crate::builtin::d1::{not_found, refused_response};
 use crate::runtime::Error;
 
-/// How many LISTs and writes one KV namespace may have at its holder, running or waiting for its event lock (#223).
-/// The next is refused at once. Gets and compaction are not limited.
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct KvLimits {
-    pub lists: NonZeroUsize,
-    pub writes: NonZeroUsize,
-}
-
-impl Default for KvLimits {
-    /// A small write took 146 ms (median, one host), so ten at once finish well within a caller's 5 s.
-    fn default() -> Self {
-        let two = NonZeroUsize::MIN.saturating_add(1);
-        Self {
-            lists: two,
-            writes: NonZeroUsize::MIN.saturating_add(9),
-        }
-    }
-}
+/// How many LISTs one KV namespace may have at its holder, running or waiting for its event lock (#223); the next is
+/// refused at once. Low, since a LIST reads the values it passes. Gets and compaction are not limited.
+const LISTS: usize = 2;
+/// The same for writes: ten small ones at once finish well within a caller's 5 s.
+const WRITES: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, EncodeLabelSet)]
 struct RefusalLabels {
@@ -55,7 +39,6 @@ type Taken = Mutex<BTreeMap<(String, bool), usize>>;
 /// Admission of KV events to their namespace's actor.
 #[derive(Default)]
 struct Admission {
-    limits: KvLimits,
     taken: Taken,
     refusals: Family<RefusalLabels, Counter>,
 }
@@ -86,15 +69,14 @@ impl Admission {
         operation: Option<&Operation>,
     ) -> Result<Option<Place<'_>>, &'static str> {
         let (write, limit, op, busy) = match operation {
-            Some(Operation::List(_)) => (false, self.limits.lists, "list", kv::LISTS_BUSY),
-            Some(Operation::Write(_)) => (true, self.limits.writes, "write", kv::WRITES_BUSY),
+            Some(Operation::List(_)) => (false, LISTS, "list", kv::LISTS_BUSY),
+            Some(Operation::Write(_)) => (true, WRITES, "write", kv::WRITES_BUSY),
             _ => return Ok(None),
         };
         let key = (namespace.to_owned(), write);
         let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
         let n = taken.entry(key.clone()).or_default();
-        // A limit is at least 1, so a refusal leaves no empty entry.
-        if *n >= limit.get() {
+        if *n >= limit {
             self.refusals.get_or_create(&RefusalLabels { op }).inc();
             return Err(busy);
         }
@@ -125,8 +107,8 @@ impl Actors {
         }
     }
 
-    pub fn with_kv_limits(mut self, limits: KvLimits, admin: &Admin) -> Self {
-        self.admission.limits = limits;
+    /// Exports the refusals at a KV namespace's limits.
+    pub fn with_metrics(self, admin: &Admin) -> Self {
         admin.register(
             "compute_kv_limit_refusals",
             "KV LISTs and writes refused at their namespace's limit",

@@ -217,7 +217,6 @@ fn compute(ip: &'static str, log: Arc<Mutex<Log>>) -> NodeHandle {
     harness::spawn(&name.clone(), ip, move || {
         bedrock_compute::run_with_workers(
             ComputeConfig {
-                kv_limits: Default::default(),
                 node: node(&name, ip),
                 relays: addresses(&RELAYS),
                 sockets: Default::default(),

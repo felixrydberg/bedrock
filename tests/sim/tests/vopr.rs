@@ -1205,7 +1205,6 @@ fn start_cluster(run: &Arc<Run>) -> Vec<Process> {
             sibling_relays: BTreeMap::new(),
             workerd: None,
             compiled: None,
-            kv_limits: Default::default(),
         };
         let id = spawn(run, &name, ip, move || {
             let builtin = Arc::new(bedrock_compute::runtime::RustExecutor::new([]));

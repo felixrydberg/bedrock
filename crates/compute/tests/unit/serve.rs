@@ -6,22 +6,15 @@ use super::*;
 /// when its holder drops it, and other operations take none.
 #[test]
 fn each_namespace_admits_its_own_lists_and_writes() {
-    let two = NonZeroUsize::MIN.saturating_add(1);
-    let admission = Admission {
-        limits: KvLimits {
-            lists: two,
-            writes: two,
-        },
-        ..Default::default()
-    };
+    let admission = Admission::default();
     let list = Operation::List(List::default());
     let write = Operation::Write(Write::default());
     let get = Operation::Get(Get::default());
     let take = |namespace, operation| admission.place(namespace, Some(operation));
 
-    let lists = [take("a", &list), take("a", &list)].map(Result::unwrap);
+    let lists = [(); LISTS].map(|()| take("a", &list).unwrap());
     assert_eq!(take("a", &list).err(), Some(kv::LISTS_BUSY));
-    let writes = [take("a", &write), take("a", &write)].map(Result::unwrap);
+    let writes = [(); WRITES].map(|()| take("a", &write).unwrap());
     assert_eq!(take("a", &write).err(), Some(kv::WRITES_BUSY));
     assert!(take("b", &list).unwrap().is_some());
     assert!(take("b", &write).unwrap().is_some());
@@ -66,12 +59,7 @@ async fn a_cancelled_or_failed_call_frees_its_place() {
         rust.clone(),
         rust,
     );
-    let two = NonZeroUsize::MIN.saturating_add(1);
-    let limits = KvLimits {
-        lists: two,
-        writes: two,
-    };
-    let actors = Actors::new(host, pb::Holder::default()).with_kv_limits(limits, &admin);
+    let actors = Actors::new(host, pb::Holder::default());
     let write = |namespace: &str| {
         actors.invoke(Request::new(pb::InvokeRequest {
             actor: Some(pb::Actor {
@@ -93,14 +81,17 @@ async fn a_cancelled_or_failed_call_frees_its_place() {
     assert_eq!(failed.code, tonic::Code::Unimplemented as i32);
     assert_eq!(taken(), 0);
 
-    let (mut first, mut second) = (write("hangs"), write("hangs"));
-    assert!(futures_util::poll!(&mut first).is_pending());
-    assert!(futures_util::poll!(&mut second).is_pending());
+    let mut waiting = Vec::new();
+    for _ in 0..WRITES {
+        let mut call = write("hangs");
+        assert!(futures_util::poll!(&mut call).is_pending());
+        waiting.push(call);
+    }
     let refused = write("hangs").await.unwrap().into_inner();
     assert_eq!(refused.message, kv::WRITES_BUSY);
-    drop(first);
-    let mut third = write("hangs");
-    assert!(futures_util::poll!(&mut third).is_pending());
-    drop((second, third));
+    drop(waiting.pop());
+    let mut next = write("hangs");
+    assert!(futures_util::poll!(&mut next).is_pending());
+    drop((waiting, next));
     assert_eq!(taken(), 0);
 }

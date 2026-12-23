@@ -113,7 +113,6 @@ fn compute(ip: &'static str) -> NodeHandle {
                 sibling_relays: BTreeMap::new(),
                 workerd: None,
                 compiled: None,
-                kv_limits: Default::default(),
             },
             Arc::new(RustExecutor::new([])),
         )
