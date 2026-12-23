@@ -398,6 +398,8 @@ mod adapter {
             tcp: TcpStream,
             require_client: bool,
         ) -> io::Result<(tokio_rustls::server::TlsStream<TcpStream>, Option<Caller>)> {
+            // A small reply otherwise waits about 40 ms for the peer's delayed acknowledgement (#249).
+            tcp.set_nodelay(true)?;
             let current = self.current();
             let config = if require_client {
                 current.server.clone()
