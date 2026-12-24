@@ -1045,7 +1045,8 @@ issue, its body is written from those sections in the usual template. All are cr
    bootstrapping and recovering this control state must not require the central write API, upstream relays, Quicksilver,
    S3 or another service. Acknowledged control writes must survive relay process restarts and publisher failover through
    durable replication within the cell. A healthy cell-relay quorum can change membership and placement and accept or
-   cancel drains while every external service is unreachable. Without that quorum, new control writes fail; nodes keep
+   cancel drains while every external service is unreachable; moving
+   product data still waits for the Writer (#224), so a drain accepted then finishes only after it is back. Without that quorum, new control writes fail; nodes keep
    serving their last committed view. Already committed changes may still reach lagging nodes. Membership observations
    continue to come from existing subscriber streams, and there is no new membership or placement epoch. Handoffs
    still require verified range data and the existing readiness and revoke checks. The existing cell relays embed
@@ -1061,7 +1062,7 @@ issue, its body is written from those sections in the usual template. All are cr
    not participate in its control quorum or decide its internal placement.
    Product-data writes and upstream replication retain their existing contracts. Loss of every external path can
    delay new product data and leave reads unable to meet a requested revision or freshness bound; it must not stop
-   local cluster management. Recovery through another path resumes from validated revisions, preserving the
+   local cluster management. It does pause range handoffs, whose old owners keep serving (#224). Recovery through another path resumes from validated revisions, preserving the
    Writer's order and original commit times. Cell consensus cannot substitute for missing product data or proof
    of Writer freshness.
    Customer-KV cache misses go to the namespace's `kv` actor, which also answers minimum-revision reads (decision 16).

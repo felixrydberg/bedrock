@@ -14,7 +14,7 @@ intermediate topology. Switching paths preserves dataset/namespace revisions and
 times, and resumes through the existing replay or validated bootstrap protocol. Tier checks constrain live edges
 to prevent loops; they confer no authority over a cell's membership, placement or drain state. That authority is
 the cell's own durable relay quorum ([membership.md](membership.md)). An external outage can stall product-data
-catch-up, but cannot require a new cell identity, control bootstrap or placement directory.
+catch-up and the handoffs that wait for it (#224), but cannot require a new cell identity, control bootstrap or placement directory.
 
 Each follow selects a namespace or a dataset hash range ([range streams](#range-streams)).
 Delivery covers an inclusive consecutive revision interval per namespace, including
