@@ -106,10 +106,11 @@ EndStep ==
      ELSE Gone /\ UNCHANGED done
   /\ UNCHANGED <<status, inbox, mine, run, sent, accepted, badStart>>
 
-\* The wait takes the oldest event and records it in one transaction. With none, it waits, or its time is up.
+\* The wait takes the oldest event and records it in one transaction. With none, it waits, or its time is up. Like the
+\* start of a step, it needs "running".
 Wait ==
   /\ phase = "idle" /\ mine = run /\ AtWait
-  /\ IF ~Recordable THEN Gone /\ UNCHANGED <<done, inbox>>
+  /\ IF status # "running" THEN phase' = "refused" /\ UNCHANGED <<alarm, done, inbox, held>>
      ELSE IF inbox = <<>>
      THEN /\ \/ Record("-") /\ UNCHANGED phase
              \/ phase' = "waits" /\ UNCHANGED done
