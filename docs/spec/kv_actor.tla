@@ -1,7 +1,7 @@
 ------------------------------ MODULE kv_actor ------------------------------
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 \* #126 / S-18: KV semantics above the existing fenced volume quorum protocol.
-CONSTANTS MaxSeq, MaxTime, MaxHolders, Quota, RetryWindow, EventWindow,
+CONSTANTS MaxSeq, MaxTime, MaxHolders, Quota, RetryWindow,
           CacheWindow, ValueWindow, Spread, Bug
 Keys == {1, 2}
 \* #88 / B-41: a hot key is spread over several cell value caches, each filled by its own fetch.
@@ -11,7 +11,7 @@ EmptyRow == [value |-> 0, expiry |-> 0, bytes |-> 0]
 EmptyRows == [k \in Keys |-> EmptyRow]
 EmptyRetry == [revision |-> 0, expiry |-> 0]
 EmptyDB == [revision |-> 0, rows |-> EmptyRows, bytes |-> 0,
-            retries |-> [id \in Ids |-> EmptyRetry], events |-> [s \in {} |-> s]]
+            retries |-> [id \in Ids |-> EmptyRetry]]
 EmptyFill == [cache |-> 1, key |-> 1, row |-> EmptyRow, revision |-> 0, at |-> 0]
 \* at starts the entry's window; born is the actor fetch its row came from. They differ only if caches copy.
 EmptyCache == [row |-> EmptyRow, revision |-> 0, until |-> 0, at |-> 0, born |-> 0]
@@ -44,25 +44,22 @@ Init == /\ history = <<>> /\ buffered = EmptyDB /\ durable = EmptyDB
         /\ highWater = [c \in Caches |-> [k \in Keys |-> 0]]
         /\ minimumOK = TRUE /\ visibilityOK = TRUE /\ retryOK = TRUE
 
-\* Data, namespace revision, exact physical bytes, retry and event form one entry.
+\* Data, namespace revision, exact physical bytes, and retry form one entry.
 Stage(id, mode) ==
     /\ pending = 0 /\ buffered = durable /\ ~LiveRetry(id)
     /\ durable.revision < MaxSeq
     /\ LET s == durable.revision + 1
            rows == Mutate(durable.rows, mode, s)
-           event == [id |-> id, rows |-> rows, at |-> now]
+           write == [id |-> id, rows |-> rows, at |-> now]
        IN /\ (Bytes(rows) <= Quota \/ Bug = "quota")
-          /\ history' = Append(history, event)
+          /\ history' = Append(history, write)
           /\ buffered' = [revision |-> s,
                 rows |-> IF Bug = "bulk" /\ mode = "bulk"
                          THEN [rows EXCEPT ![2] = durable.rows[2]] ELSE rows,
                 bytes |-> IF Bug = "bytes" THEN durable.bytes + Bytes(rows) ELSE Bytes(rows),
                 retries |-> IF Bug = "staged-retry" THEN durable.retries
                             ELSE [durable.retries EXCEPT
-                                ![id] = [revision |-> s, expiry |-> now + RetryWindow]],
-                events |-> IF Bug = "staged-event" THEN durable.events
-                           ELSE [i \in DOMAIN durable.events \cup {s} |->
-                                   IF i = s THEN event ELSE durable.events[i]]]
+                                ![id] = [revision |-> s, expiry |-> now + RetryWindow]]]
           /\ pending' = s
     /\ UNCHANGED <<durable, acknowledged, now, holder, flight, cache,
                     highWater, minimumOK, visibilityOK, retryOK>>
@@ -103,8 +100,6 @@ Retry(id) == /\ pending = 0 /\ buffered = durable /\ LiveRetry(id)
 \* Cleanup may lag arbitrarily; expiry is enforced logically even without it.
 Cleanup == /\ pending = 0 /\ buffered = durable
            /\ durable' = [durable EXCEPT
-                !.events = [s \in {i \in DOMAIN durable.events :
-                    history[i].at + EventWindow > now /\ Bug # "events"} |-> durable.events[s]],
                 !.retries = [id \in Ids |-> IF LiveRetry(id) /\ Bug # "retry-drop"
                                           THEN durable.retries[id] ELSE EmptyRetry]]
            /\ buffered' = durable'
@@ -175,14 +170,11 @@ Consistent(db) == /\ db.revision \in 0..Len(history)
                   /\ db.rows = RowsAt(db.revision)
                   /\ db.bytes = Bytes(db.rows)
                   /\ \A id \in Ids : db.retries[id] \in {EmptyRetry, RetryAt(id, db.revision)}
-                  /\ \A s \in DOMAIN db.events : s \in 1..db.revision /\ db.events[s] = history[s]
 AtomicBuffered == /\ Consistent(buffered)
                   /\ pending > durable.revision =>
                        LET staged == history[pending]
                        IN /\ buffered.retries[staged.id] =
                                [revision |-> pending, expiry |-> staged.at + RetryWindow]
-                          /\ pending \in DOMAIN buffered.events
-                          /\ buffered.events[pending] = staged
 AtomicCommitted == Consistent(durable)
 OrderedRevisions == /\ durable.revision <= buffered.revision
                     /\ buffered.revision = Len(history)
@@ -193,8 +185,6 @@ ExactQuota == /\ buffered.bytes = Bytes(buffered.rows) /\ durable.bytes = Bytes(
 RetryProtection == \A id \in Ids :
     RetryAt(id, durable.revision).expiry > now => durable.retries[id] = RetryAt(id, durable.revision)
 RetryOriginalResult == retryOK
-YoungEventsSurvive == \A s \in 1..durable.revision :
-    history[s].at + EventWindow > now => s \in DOMAIN durable.events
 CacheMonotonic == \A c \in Caches, k \in Keys : cache[c][k].revision = highWater[c][k]
 CacheLifetime == \A c \in Caches, k \in Keys :
     /\ cache[c][k].until <= cache[c][k].at + CacheWindow

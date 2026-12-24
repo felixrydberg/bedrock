@@ -11,7 +11,7 @@ Actor storage on `bedrock-volume` (claims, quorum appends, lease, release, slot 
 changes): [S-02 / #110](volume.md).
 Built-in customer-KV namespace semantics on that quorum protocol: [S-18 / #126](kv_actor.md), `kv_actor.tla`.
 The full `kv_actor.cfg` and separate `kv_actor-local.cfg` check atomic bulk/revision/retry/quota and cached reads.
-Namespace-management grants and observed directory revision floors: [S-18 admission](kv_admission.md).
+Namespace deletion, its authorization and observed directory revision floors: [S-18 admission](kv_admission.md).
 Alarm timers, released and expired-holder scans, and stale wake validation: [S-09 / #117](alarms.md).
 Which volume-range moves `assign` starts from published load and flush lag (move cap, failure-domain spread, no
 range moved back while reports are steady): S-19 / #127, `placement.tla`.

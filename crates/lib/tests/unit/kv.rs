@@ -63,7 +63,6 @@ fn decode_record_checked_validates_all_fields() {
         id: id.into(),
         storage: storage_id(id),
         cache_ttl_seconds: CACHE_TTL_SECONDS,
-        state: Lifecycle::Active as i32,
         ..Default::default()
     };
     assert_eq!(
@@ -85,10 +84,6 @@ fn decode_record_checked_validates_all_fields() {
         },
         Record {
             cache_ttl_seconds: 30,
-            ..valid.clone()
-        },
-        Record {
-            state: 99,
             ..valid.clone()
         },
     ] {
