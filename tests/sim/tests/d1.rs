@@ -979,6 +979,11 @@ async fn list_instances(client: &Client, hosts: &BTreeMap<String, NodeHandle>) {
             .ok()
     })
     .await;
+    // Not `restart`, which may bind again before the old process has let go of its port.
+    for host in hosts.values() {
+        Handle::current().kill(host.id());
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
     for host in hosts.values() {
         Handle::current().restart(host.id());
     }
