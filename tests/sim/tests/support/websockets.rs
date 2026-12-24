@@ -597,6 +597,11 @@ impl Fixture {
         compute_limits: [Limits; 2],
         count: u16,
     ) -> Self {
+        // These clients only answer pings while a test reads them; `crates/gateway/tests/unit/sockets.rs` covers pings.
+        let limits = Limits {
+            ping_ms: 600_000,
+            ..limits
+        };
         let mut slots = Vec::new();
         let mut volumes_online = Vec::new();
         let mut stores = Vec::new();
