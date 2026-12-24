@@ -403,7 +403,7 @@ impl Router {
             });
             let found = match named {
                 Some(member) => Some(member),
-                None if !fetched && !request.host.is_empty() => None,
+                None if !fetched && refused.is_empty() && !request.host.is_empty() => None,
                 None => actors::host_in(hash, &self.home.cell, &members, healthy),
             };
             let member = match found {

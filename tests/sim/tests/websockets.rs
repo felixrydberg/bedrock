@@ -1368,6 +1368,7 @@ mod handlers {
 
         let other = ("compute-1", fixture.computes[1].clone());
         for (gateway, offline) in fixture.gateways.iter().zip([true, false]) {
+            fixture.relay_offline(false);
             fixture.publish(&[("compute-0", address.clone()), other.clone()]);
             gateway.client.routes("compute", None).await.unwrap();
             fixture.publish(std::slice::from_ref(&other));
