@@ -213,6 +213,12 @@ impl Storage {
         Ok(committed.map(|(result, _)| result))
     }
 
+    /// Closes the database between two transactions: the next one opens it again from its committed pages.
+    pub(crate) async fn close(&self) {
+        let _serial = self.0.sql.lock().await;
+        *self.lock() = None;
+    }
+
     async fn transaction<R>(
         &self,
         f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,

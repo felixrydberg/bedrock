@@ -28,8 +28,13 @@
 //!   failed storage op fails the event, whatever the code answered.
 //!
 //! Workers are not actors: [`ExecutionSpec::Worker`] reads the Worker's active (or Gateway-pinned, B-51) deployment (B-50) and its bundle from the
-//! CDN (B-35), and its calls have no storage. Customer WebSocket handlers, JS RPC on stubs, and
-//! restarting an awake object on a newly active deployment are follow-ups (user decision 2026-12-13).
+//! CDN (B-35), and its calls have no storage. Customer WebSocket handlers and JS RPC on stubs are follow-ups (user
+//! decision 2026-12-13).
+//!
+//! Restarts (#189 / S-22, `docs/spec/restart.tla`): before each event of an awake object, under the input gate, the
+//! executor reads its Worker's active deployment. If that changed, a new instance starts from it over the same storage,
+//! claim and alarm, and the old one is dropped. If the pointer cannot be read or the new deployment does not start, the
+//! event fails without running, and the next one tries again.
 //!
 //! Compiled bundles (#99 / B-48): an adapter with a compiled form ([`Sandbox::runtime`]) launches [`Sandbox::compile`]'s
 //! output in place of compiling. The executor caches that output as an ordinary CDN artifact under a reserved retention
@@ -372,14 +377,15 @@ pub trait HostChannel: Send + Sync {
 pub trait Services: Send + Sync {
     /// `actor_ns/{id}`.
     async fn namespace(&self, id: &str) -> Result<ActorNamespace, Error>;
-    /// The live deployment of `worker` at `min_revision` or later, and its ID: `deployment` when it is not empty,
-    /// otherwise the active one.
+    /// `worker`'s active deployment ID at `min_revision` or later, and the revision it was read at.
+    async fn active(&self, worker: &str, min_revision: u64) -> Result<(String, u64), Error>;
+    /// `worker`'s live deployment `id` at `min_revision` or later: a revision at which it was active.
     async fn deployment(
         &self,
         worker: &str,
-        deployment: &str,
+        id: &str,
         min_revision: u64,
-    ) -> Result<(String, Deployment), Error>;
+    ) -> Result<Deployment, Error>;
     /// `path`'s row in deployment `id`, readable from `cdn_revision`, or `None` when it has none.
     async fn path_row(
         &self,
@@ -470,28 +476,23 @@ impl Services for ClientServices {
             .ok_or_else(|| no_namespace(id))
     }
 
+    async fn active(&self, worker: &str, min_revision: u64) -> Result<(String, u64), Error> {
+        deploy::active_at(&self.client, worker, min_revision)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| Error::Unsupported(format!("Worker {worker} has no active deployment")))
+    }
+
     async fn deployment(
         &self,
         worker: &str,
-        deployment: &str,
+        id: &str,
         min_revision: u64,
-    ) -> Result<(String, Deployment), Error> {
-        // A pinned id comes with the revision its caller saw it active at, so `min_revision` already reads its live record.
-        let (id, revision) = if deployment.is_empty() {
-            deploy::active_at(&self.client, worker, min_revision)
-                .await
-                .map_err(unavailable)?
-                .ok_or_else(|| {
-                    Error::Unsupported(format!("Worker {worker} has no active deployment"))
-                })?
-        } else {
-            (deployment.to_owned(), min_revision)
-        };
-        deploy::get(&self.client, &id, revision)
+    ) -> Result<Deployment, Error> {
+        deploy::get(&self.client, id, min_revision)
             .await
             .map_err(unavailable)?
             .filter(|record| record.worker_id == worker)
-            .map(|record| (id.clone(), record))
             .ok_or_else(|| {
                 Error::Unsupported(format!("no live deployment {id} of Worker {worker}"))
             })
@@ -590,7 +591,9 @@ struct Outcome {
     outcome: &'static str,
 }
 
-/// Runs customer code: Durable Objects (kind `do`) and stateless Workers.
+/// Runs customer code: Durable Objects (kind `do`) and stateless Workers. Clones share everything; an awake object
+/// keeps one to restart itself.
+#[derive(Clone)]
 pub struct SandboxExecutor {
     sandbox: Arc<dyn Sandbox>,
     services: Arc<dyn Services>,
@@ -599,9 +602,9 @@ pub struct SandboxExecutor {
     compiles: Arc<Semaphore>,
     // ponytail: every Worker this host ran stays warm until the process ends; evict the least recently used once a
     // host runs more Workers than fit.
-    warm: Mutex<Warm>,
-    asset_budgets: WorkerBudgets,
-    instances: AtomicU64,
+    warm: Arc<Mutex<Warm>>,
+    asset_budgets: Arc<WorkerBudgets>,
+    instances: Arc<AtomicU64>,
 }
 
 impl SandboxExecutor {
@@ -611,8 +614,8 @@ impl SandboxExecutor {
             services,
             cache: Family::default(),
             compiles: Arc::new(Semaphore::new(COMPILES)),
-            warm: Mutex::default(),
-            asset_budgets: WorkerBudgets::default(),
+            warm: Default::default(),
+            asset_budgets: Default::default(),
             instances: Default::default(),
         }
     }
@@ -726,17 +729,19 @@ impl SandboxExecutor {
         });
     }
 
-    /// The warm load of `worker`'s `deployment`, or of its active one when that is empty, and that deployment with its ID.
+    /// The warm load of `worker`'s deployment `id`, or of its active one when that is empty, and that deployment with
+    /// its ID and the revision it was read at.
     async fn load(
         &self,
         worker: &str,
-        deployment: &str,
-        min_revision: u64,
-    ) -> Result<(Load, String, Deployment), Error> {
-        let (id, deployment) = self
-            .services
-            .deployment(worker, deployment, min_revision)
-            .await?;
+        mut id: String,
+        mut revision: u64,
+    ) -> Result<(Load, String, u64, Deployment), Error> {
+        // A pinned ID comes with the revision its caller saw it active at.
+        if id.is_empty() {
+            (id, revision) = self.services.active(worker, revision).await?;
+        }
+        let deployment = self.services.deployment(worker, &id, revision).await?;
         let hash = deployment
             .bundle()
             .ok_or_else(|| Error::Unsupported(format!("Worker {worker} deploys no bundle")))?;
@@ -763,13 +768,16 @@ impl SandboxExecutor {
                 Ok::<_, Error>((loaded, Arc::new(settings)))
             })
             .await?;
-        Ok((loaded.clone(), id, deployment))
+        Ok((loaded.clone(), id, revision, deployment))
     }
-}
 
-#[async_trait]
-impl Executor for SandboxExecutor {
-    async fn start(&self, spec: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
+    /// Starts `spec`. An object starts on the deployment `restart` and the revision it was seen active at, or on the
+    /// active one.
+    async fn running(
+        &self,
+        spec: ExecutionSpec,
+        restart: Option<(String, u64)>,
+    ) -> Result<Running, Error> {
         let mut object = None;
         let (target, worker, deployment, min_revision, storage) = match spec {
             ExecutionSpec::Worker {
@@ -797,18 +805,25 @@ impl Executor for SandboxExecutor {
                     instance: self.instances.fetch_add(1, Ordering::Relaxed),
                 };
                 object = Some((actor.namespace, namespace.owner));
-                (target, namespace.worker, String::new(), 0, Some(storage))
+                let (deployment, revision) = restart.unwrap_or_default();
+                (
+                    target,
+                    namespace.worker,
+                    deployment,
+                    revision,
+                    Some(storage),
+                )
             }
         };
-        let started = self.load(&worker, &deployment, min_revision).await;
+        let started = self.load(&worker, deployment, min_revision).await;
         let started = started.and_then(|started| match &object {
             // Another tenant's code must not run over the namespace's storage.
-            Some((_, owner)) if *owner != started.2.owner => Err(Error::Unsupported(
+            Some((_, owner)) if *owner != started.3.owner => Err(Error::Unsupported(
                 "the Worker is not of the namespace's owner".into(),
             )),
             _ => Ok(started),
         });
-        let ((loaded, settings), deployment_id, record) =
+        let ((loaded, settings), deployment_id, revision, record) =
             started.map_err(|error| match &object {
                 // The caller may be another tenant, unknown until an event: only this host's log tells it about the Worker.
                 Some((id, _)) => {
@@ -821,9 +836,12 @@ impl Executor for SandboxExecutor {
             Target::Object { id, .. } => Some(id.clone()),
             Target::Worker => None,
         };
-        Ok(Box::new(Running {
+        let worker_assets = self.asset_budgets.of(&worker);
+        Ok(Running {
             loaded,
             arrived: None,
+            restart: object.is_some().then(|| (self.clone(), worker)),
+            revision,
             target,
             host: Arc::new(Host {
                 object: object.map(|(namespace, _)| namespace).zip(id),
@@ -832,10 +850,17 @@ impl Executor for SandboxExecutor {
                 deployment_id,
                 record,
                 services: self.services.clone(),
-                worker_assets: self.asset_budgets.of(&worker),
+                worker_assets,
                 alarm_written: AtomicBool::new(false),
             }),
-        }))
+        })
+    }
+}
+
+#[async_trait]
+impl Executor for SandboxExecutor {
+    async fn start(&self, spec: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
+        Ok(Box::new(self.running(spec, None).await?))
     }
 }
 
@@ -846,6 +871,10 @@ struct Running {
     host: Arc<Host>,
     /// When the event about to run reached this host.
     arrived: Option<tokio::time::Instant>,
+    /// What an object restarts with: its executor and its Worker. `None` for a Worker.
+    restart: Option<(SandboxExecutor, String)>,
+    /// The deployments revision this instance has seen: a lagging replica never takes it back to an older deployment.
+    revision: u64,
 }
 
 impl Drop for Running {
@@ -858,6 +887,36 @@ impl Drop for Running {
 }
 
 impl Running {
+    /// Restarts an object on its Worker's active deployment if that is another one (module docs). Runs before each
+    /// event, under the input gate.
+    async fn refresh(&mut self) -> Result<(), Error> {
+        let (Some((executor, worker)), Some((namespace, id))) = (&self.restart, &self.host.object)
+        else {
+            return Ok(());
+        };
+        let (deployment, revision) = executor.services.active(worker, self.revision).await?;
+        self.revision = revision;
+        if deployment == self.host.deployment_id {
+            return Ok(());
+        }
+        let storage = self.host.storage()?.clone();
+        let spec = ExecutionSpec::Actor {
+            actor: pb::Actor {
+                namespace: namespace.clone(),
+                id: id.clone(),
+                kind: Kind::Do as i32,
+            },
+            storage: storage.clone(),
+        };
+        // Boxed: rare, and it would make every event's future larger.
+        let mut started = Box::pin(executor.running(spec, Some((deployment, revision)))).await?;
+        started.arrived = self.arrived;
+        // The old code's connection settings (its pragmas) end with it.
+        storage.close().await;
+        *self = started;
+        Ok(())
+    }
+
     /// `callers` are the objects whose events wait for this one.
     async fn run(&self, call: Call, callers: Vec<ActorKey>) -> Result<pb::HttpResponse, Error> {
         let limits = self.host.settings.limits.unwrap_or_default();
@@ -960,6 +1019,7 @@ impl Instance for Running {
                 !h.name.eq_ignore_ascii_case(d1::OWNER) && !h.name.eq_ignore_ascii_case(CALLERS)
             });
         }
+        self.refresh().await?;
         Ok(self
             .run(Call::Fetch(request), callers)
             .await?
@@ -978,6 +1038,7 @@ impl Instance for Running {
     }
 
     async fn alarm(&mut self, at_ms: u64) -> Result<(), Error> {
+        self.refresh().await?;
         self.host.alarm_written.store(false, Ordering::Relaxed);
         let ran = self.run(Call::Alarm(at_ms), Vec::new()).await;
         if let Err(error) = ran {
@@ -1126,7 +1187,7 @@ struct Host {
     /// `None` for a Worker.
     storage: Option<Storage>,
     settings: Arc<Settings>,
-    /// The deployment this instance started with, whose assets the `ASSETS` binding reads. The other bindings
+    /// The deployment this instance runs, whose assets the `ASSETS` binding reads. The other bindings
     /// reach only its owner's databases and namespaces. The sandbox never sees either.
     deployment_id: String,
     record: Deployment,
