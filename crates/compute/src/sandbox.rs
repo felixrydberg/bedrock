@@ -1492,7 +1492,11 @@ impl Host {
         });
         let request = queue::Request { op: Some(send) }.encode_to_vec();
         self.services
-            .call(queue::actor(&binding.queue), request)
+            .call(pb::InvokeRequest {
+                actor: Some(queue::actor(&binding.queue)),
+                payload: request,
+                ..Default::default()
+            })
             .await?;
         Ok(())
     }

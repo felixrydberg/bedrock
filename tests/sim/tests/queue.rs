@@ -479,7 +479,29 @@ async fn scenario() -> Vec<String> {
                 "{:?}",
                 log.dead
             );
-            vec![format!("{:?} {:?}", log.acked, log.dead)]
+            let trace = format!("{:?} {:?}", log.acked, log.dead);
+            drop(log);
+
+            // Delete (#264): another owner's purge is refused, the owner's deletes the actor, whose record then names
+            // no queue anyone can send to.
+            let purge = |owner: &str| pb::InvokeRequest {
+                actor: Some(jobs.clone()),
+                payload: queue::purge_event(0),
+                owner: owner.into(),
+                ..Default::default()
+            };
+            let refused = bindings::send(&client, purge("intruder")).await;
+            assert_eq!(refused.unwrap_err().code(), tonic::Code::PermissionDenied);
+            until("delete", || async {
+                bindings::send(&client, purge(OWNER)).await.ok()
+            })
+            .await;
+            let report = queue::Request {
+                op: Some(queue::Op::Report(queue::Report::default())),
+            };
+            let gone = bindings::call(&client, jobs.clone(), report.encode_to_vec()).await;
+            assert_eq!(gone.unwrap_err().code(), tonic::Code::NotFound);
+            vec![trace]
         })
         .await
         .unwrap()
@@ -500,6 +522,7 @@ async fn create(client: &Client, name: &str, worker: &str, dead_letter_queue: St
             dead_letter_queue,
             ..queue::Consumer::new(worker)
         }),
+        created_at: 0,
     };
     until(name, || async {
         queue::create(client, &write_api(), "eu", &record)

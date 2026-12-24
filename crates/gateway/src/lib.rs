@@ -13,7 +13,7 @@
 //! The public listener (`public_listen`, plain HTTP) has its own connection limit, so a public flood cannot starve the
 //! internal listener. Public deployment traffic needs no API key: a cell Gateway serves a deployment's assets and
 //! forwards to its Worker ([`deployments`], #98 / B-51, decision 17); an upper-tier Gateway answers 404. Requests for
-//! `api_host` do need one: they are Cloudflare's D1 API ([`d1`], #203 / S-11b).
+//! `api_host` do need one: they are Cloudflare's D1 API ([`d1`], #203 / S-11b; [`queues`], #264).
 //!
 //! **Freshness.** A cell Gateway follows `auth/keys` and asks its relays every 5 seconds how current the writer's head
 //! is ([`bedrock_lib::relays::fresh`], `docs/spec/freshness.tla`). Without a proof younger than 30 seconds whose head
@@ -37,9 +37,11 @@
 //! forwarded through the upper tiers like reads.
 
 pub mod actors;
+pub mod api;
 pub mod cells;
 pub mod d1;
 pub mod deployments;
+pub mod queues;
 pub mod sockets;
 
 use std::net::{IpAddr, SocketAddr};
@@ -822,7 +824,7 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         });
         let region = config.node.location.region.clone();
         let host = deployments::hostname(host);
-        public_app = d1::Api::new(gateway.clone(), host, region, writes).over(public_app);
+        public_app = api::Api::new(gateway.clone(), host, region, writes).over(public_app);
     }
     let fresh = Gauge::<i64>::default();
     admin.register(

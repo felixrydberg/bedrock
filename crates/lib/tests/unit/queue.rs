@@ -1,3 +1,5 @@
+use prost::Message as _;
+
 use super::*;
 
 #[test]
@@ -9,6 +11,7 @@ fn settings_outside_cloudflares_limits_are_refused() {
         delivery_delay_s: 0,
         retention_s: DEFAULT_RETENTION_S,
         consumer: Some(Consumer::new("worker")),
+        created_at: 0,
     };
     assert_eq!(
         Queue::decode_record(&record.encode_to_vec()).unwrap(),

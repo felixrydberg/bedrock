@@ -1228,8 +1228,9 @@ impl Services for Sent {
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         unreachable!()
     }
-    async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
-        self.0.lock().unwrap().push((actor, payload));
+    async fn call(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
+        let actor = request.actor.unwrap();
+        self.0.lock().unwrap().push((actor, request.payload));
         Ok(Vec::new())
     }
 }
@@ -1269,6 +1270,9 @@ async fn a_queue_sends_and_consumes_in_workerd() {
     let services = Arc::new(Sent::default());
     let worker = || Running {
         arrived: None,
+        owner: String::new(),
+        callers: Vec::new(),
+        rpc: String::new(),
         loaded: loaded.clone(),
         target: Target::Worker,
         host: Arc::new(Host {
