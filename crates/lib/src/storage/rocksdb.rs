@@ -67,7 +67,9 @@ pub struct RocksDbAdapter {
     tried: AtomicU64,
     /// A failed restore left a complete generation below the next one, which opening would take for the current one.
     needs_restart: AtomicBool,
-    /// A write failed since the log was started and may have torn it.
+    /// A write failed since the log was started and may have torn it. ponytail: a write alongside can be acknowledged on the
+    /// torn log if the failing thread pauses before it sets this for longer than that write's fsync, and is lost if the
+    /// process then stops before the next write. Opening strict closes that, by stopping every write.
     torn: AtomicBool,
     /// Background errors counted before the last restore, which removed whatever caused them.
     restored_errors: AtomicU64,
@@ -442,8 +444,7 @@ impl StorageEngine for RocksDbAdapter {
         }
         self.commit(rocks)?;
         drop(generation);
-        // A write running alongside may have failed first and torn the log before this one. ponytail: misses one that has
-        // not recorded its failure yet; an instance that cannot be refilled should open strict, which stops all writes.
+        // A write alongside may have failed first and torn the log before this one.
         self.leave_torn_log()
     }
 

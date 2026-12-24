@@ -459,45 +459,64 @@ fn leaves_a_torn_log_behind(image: &crate::storage::memory::MemoryEngine) {
     }
 }
 
-/// Makes one write fail as on a full disk that took only part of its record: `/dev/full` stands in for the log's file.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // test fault injection swaps an open file
-fn fail_a_write(engine: &RocksDbAdapter) {
-    use std::io::Write;
-    use std::os::fd::{AsRawFd, BorrowedFd};
-    unsafe extern "C" {
-        fn dup2(from: c_int, to: c_int) -> c_int;
+/// A disk that took only part of a log record and is full until this is dropped: `/dev/full` stands in for the log's file.
+struct FullDisk {
+    fd: c_int,
+    log: std::os::fd::OwnedFd,
+}
+
+unsafe extern "C" {
+    fn dup2(from: c_int, to: c_int) -> c_int;
+}
+
+impl FullDisk {
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)] // test fault injection swaps an open file
+    fn new(engine: &RocksDbAdapter) -> Self {
+        use std::io::Write;
+        use std::os::fd::{AsRawFd, BorrowedFd};
+        let files = |dir: &Path| -> Vec<_> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect()
+        };
+        let log = files(engine.db.path())
+            .into_iter()
+            .filter(|f| f.extension().is_some_and(|e| e == "log"))
+            .max()
+            .unwrap();
+        let fd: c_int = files(Path::new("/proc/self/fd"))
+            .into_iter()
+            .find(|fd| std::fs::read_link(fd).is_ok_and(|to| to == log))
+            .and_then(|fd| fd.file_name()?.to_str()?.parse().ok())
+            .expect("RocksDB holds its log open");
+        // SAFETY: the engine keeps the descriptor open.
+        let log = unsafe { BorrowedFd::borrow_raw(fd) }
+            .try_clone_to_owned()
+            .unwrap();
+        std::fs::File::from(log.try_clone().unwrap())
+            .write_all(&[0xFF; 5])
+            .unwrap();
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        // SAFETY: both descriptors are open.
+        assert_eq!(unsafe { dup2(full.as_raw_fd(), fd) }, fd);
+        FullDisk { fd, log }
     }
-    let files = |dir: &Path| -> Vec<_> {
-        std::fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect()
-    };
-    let log = files(engine.db.path())
-        .into_iter()
-        .filter(|f| f.extension().is_some_and(|e| e == "log"))
-        .max()
-        .unwrap();
-    let fd: c_int = files(Path::new("/proc/self/fd"))
-        .into_iter()
-        .find(|fd| std::fs::read_link(fd).is_ok_and(|to| to == log))
-        .and_then(|fd| fd.file_name()?.to_str()?.parse().ok())
-        .expect("RocksDB holds its log open");
-    // SAFETY: the engine keeps the descriptor open, and nothing else writes to it meanwhile.
-    let kept = unsafe { BorrowedFd::borrow_raw(fd) }
-        .try_clone_to_owned()
-        .unwrap();
-    let mut log = std::fs::File::from(kept);
-    let full = std::fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/full")
-        .unwrap();
-    log.write_all(&[0xFF; 5]).unwrap();
-    // SAFETY: all three descriptors are open.
-    assert_eq!(unsafe { dup2(full.as_raw_fd(), fd) }, fd);
+}
+
+impl Drop for FullDisk {
+    fn drop(&mut self) {
+        // SAFETY: the engine still holds `fd`: it starts no new log while the disk is full.
+        unsafe { dup2(std::os::fd::AsRawFd::as_raw_fd(&self.log), self.fd) };
+    }
+}
+
+fn fail_a_write(engine: &RocksDbAdapter) {
+    let _full = FullDisk::new(engine);
     let failed = engine.put(b"torn", b"1");
-    // SAFETY: as above.
-    assert_eq!(unsafe { dup2(log.as_raw_fd(), fd) }, fd);
     assert!(
         matches!(failed, Err(StorageError::IoError(_))),
         "{failed:?}"
@@ -517,19 +536,102 @@ fn after_a_crash(engine: &RocksDbAdapter) -> (TempDir, RocksDbAdapter) {
     (crashed, opened)
 }
 
-/// RocksDB keeps using a log that a failed write tore, and opening stops reading at the tear (#270).
+/// RocksDB keeps using a log that a failed write tore, and opening stops reading at the tear (#270). It also keeps that log
+/// as long as a column family has unflushed records in it, so both must leave it, whichever of them has any.
 #[test]
-fn a_write_after_a_failed_one_survives_a_crash() {
+fn writes_after_a_failed_one_survive_a_crash() {
+    for (data, revisions) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut harness = Rocks::default();
+        let engine = harness.open();
+        let mut old = WriteBatch::default();
+        if data {
+            old.put(*b"old", *b"1");
+        }
+        if revisions {
+            old.set_revision("old", 1);
+        }
+        engine.write(old).unwrap();
+        fail_a_write(&engine);
+
+        let mut later = WriteBatch::default();
+        later.put(*b"later", *b"1").set_revision("later", 2);
+        engine.write(later).unwrap();
+
+        let (_files, engine) = after_a_crash(&engine);
+        assert_eq!(engine.get(b"old").unwrap().is_some(), data);
+        assert_eq!(engine.revision("old"), Ok(revisions.then_some(1)));
+        assert_eq!(engine.get(b"later"), Ok(Some(b"1".to_vec())));
+        assert_eq!(engine.revision("later"), Ok(Some(2)));
+        assert_eq!(engine.get(b"torn"), Ok(None));
+    }
+}
+
+/// While the disk stays full, each write is refused and tries the move again; no restart is needed once there is space.
+#[test]
+fn writes_are_refused_until_a_torn_log_can_be_left() {
     let mut harness = Rocks::default();
     let engine = harness.open();
     engine.put(b"old", b"1").unwrap();
-    fail_a_write(&engine);
+    let full = FullDisk::new(&engine);
+    for _ in 0..3 {
+        let refused = engine.put(b"refused", b"1");
+        assert!(
+            matches!(refused, Err(StorageError::IoError(_))),
+            "{refused:?}"
+        );
+        assert!(engine.torn.load(Ordering::Relaxed));
+        assert_eq!(engine.get(b"old"), Ok(Some(b"1".to_vec())));
+    }
+    drop(full);
 
     engine.put(b"later", b"1").unwrap();
 
+    assert!(!engine.torn.load(Ordering::Relaxed));
     let (_files, engine) = after_a_crash(&engine);
     assert_eq!(engine.get(b"old"), Ok(Some(b"1".to_vec())));
+    assert_eq!(engine.get(b"refused"), Ok(None));
     assert_eq!(engine.get(b"later"), Ok(Some(b"1".to_vec())));
+}
+
+/// Writes that failed together need one move, and every write acknowledged after it survives.
+#[test]
+#[allow(clippy::disallowed_methods)] // concurrent writers need real threads
+fn writes_failing_together_leave_a_torn_log_once() {
+    let mut harness = Rocks::default();
+    let engine = harness.open();
+    engine
+        .write(std::mem::take(WriteBatch::default().set_revision("old", 1)))
+        .unwrap();
+    let write_all = |prefix: &str| -> Vec<StorageResult<()>> {
+        let start = std::sync::Barrier::new(8);
+        let (engine, start) = (&engine, &start);
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..8)
+                .map(|i| {
+                    let key = format!("{prefix}{i}");
+                    scope.spawn(move || {
+                        start.wait();
+                        engine.put(key.as_bytes(), b"1")
+                    })
+                })
+                .collect();
+            writers.into_iter().map(|w| w.join().unwrap()).collect()
+        })
+    };
+    let full = FullDisk::new(&engine);
+    assert!(write_all("refused").iter().all(Result::is_err));
+    drop(full);
+
+    assert!(write_all("later").iter().all(Result::is_ok));
+
+    let flushed = engine.db.live_files().unwrap();
+    let moves = flushed.iter().filter(|f| f.column_family_name == REVISIONS);
+    assert_eq!(moves.count(), 1);
+    let (_files, engine) = after_a_crash(&engine);
+    for i in 0..8 {
+        let key = format!("later{i}");
+        assert_eq!(engine.get(key.as_bytes()), Ok(Some(b"1".to_vec())), "{key}");
+    }
 }
 
 /// A drop that fails outright still loses the handle, so the engine moves on and says that it needs a restart (#265).
