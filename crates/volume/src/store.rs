@@ -149,6 +149,9 @@ impl Outcome {
     }
 }
 
+/// When the relays were asked, and the spans they said this node serves.
+type Confirmed = (Instant, Vec<(u64, u64)>);
+
 pub struct Store {
     engine: Arc<dyn StorageEngine>,
     locks: Vec<Mutex<()>>,
@@ -165,9 +168,8 @@ pub struct Store {
     /// Truncations the actors' other slots owe after a flush, by slot-store prefix; stored as `owed` records too.
     owed: Mutex<BTreeMap<Vec<u8>, (pb::Actor, u64)>>,
     marks: RwLock<Marks>,
-    /// When the relays were asked for the last confirmation, and the spans they said this node serves (#268). `None`
-    /// needs none: only [`crate::run`] has relays.
-    confirmed: RwLock<Option<(Instant, Vec<(u64, u64)>)>>,
+    /// The relays' last confirmation (#268). `None` needs none: only [`crate::run`] has relays.
+    confirmed: RwLock<Option<Confirmed>>,
 }
 
 fn answer(refused: Refusal, claim: &pb::ClaimRecord, voting: bool) -> pb::Answer {

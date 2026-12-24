@@ -750,26 +750,6 @@ async fn stale_start() -> Vec<String> {
         },
     )
     .await;
-    let holder = Arc::new(Holder::default());
-    holder.writing.store(true, Ordering::SeqCst);
-    let computer = handle
-        .create_node()
-        .name("compute-1")
-        .ip(HOLDERS[0].parse().unwrap())
-        .build();
-    let writing = computer.spawn(hold(holder.clone(), false));
-    harness::until_ok(
-        "commits under the first owners",
-        Duration::from_secs(60),
-        Duration::from_millis(50),
-        || holder.count() >= STEP,
-    )
-    .await;
-    holder.writing.store(false, Ordering::SeqCst);
-    writing.await.unwrap();
-    let acked = holder.acked.lock().unwrap().clone();
-    trace.push(format!("acked {}", acked.len()));
-
     handle.kill(relays[0].id());
     handle.kill(nodes[0].id());
     generations[0].fetch_add(1, Ordering::SeqCst);
@@ -793,6 +773,28 @@ async fn stale_start() -> Vec<String> {
         }
     }
     handle.restart(relays[0].id());
+    // No slot takes a claim before a majority of the relays confirmed its range (#268), so the first commits come now,
+    // while v1 waits to copy.
+    let holder = Arc::new(Holder::default());
+    holder.writing.store(true, Ordering::SeqCst);
+    let computer = handle
+        .create_node()
+        .name("compute-1")
+        .ip(HOLDERS[0].parse().unwrap())
+        .build();
+    let writing = computer.spawn(hold(holder.clone(), false));
+    harness::until_ok(
+        "commits at v2 and v3",
+        Duration::from_secs(60),
+        Duration::from_millis(50),
+        || holder.count() >= STEP,
+    )
+    .await;
+    holder.writing.store(false, Ordering::SeqCst);
+    writing.await.unwrap();
+    let acked = holder.acked.lock().unwrap().clone();
+    trace.push(format!("acked {}", acked.len()));
+
     harness::until_ok(
         "v1 holding its range again",
         repair::HOLD + Duration::from_secs(120),
@@ -971,10 +973,10 @@ async fn replaced_while_serving(minority: bool) -> Vec<String> {
         net.clog_link(a, b);
         net.clog_link(b, a);
     };
-    let kept = usize::from(minority);
-    for relay in &relays[kept..] {
+    let (majority, lone) = relays.split_at(3 - usize::from(minority));
+    for relay in majority {
         cut(relay.id(), nodes[2].id());
-        for lone in &relays[..kept] {
+        for lone in lone {
             cut(relay.id(), lone.id());
         }
     }

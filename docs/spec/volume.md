@@ -278,8 +278,9 @@ relay checks it, is `handoff.tla` with `Reported` ([membership.md](membership.md
   reported its range repaired, lifts the mark, and such an actor votes (`Blank` in `volume.tla`, #77 / B-58). Where
   the node's own view lists two other owners, a repair whose routes list fewer sources for some part waits and tries
   again, so a lagging route table does not leave the mark behind (soak seed 1). Every repair copies only
-  `HOLD` (60 s) after the node first tried it: the 20 s below, and then the longest a host's claim attempt runs. A grant the lost copy gave an
-  attempt in flight at the loss is then at a peer too, or the attempt never completes a quorum. Copying at once let a
+  `HOLD` (60 s) after the node first tried it: the 20 s below, and then the longest a host's claim attempt runs. A
+  grant the lost copy gave an attempt in flight at the loss is then at a peer too, or the attempt never completes a
+  quorum. Copying at once let a
   slot judge itself blank before a peer saw the attempt; after two such losses two holders claimed one epoch (`Held`,
   bug `unheld` in `rewipe`). Otherwise the mark stays until the range leaves the node.
   Without the lift, each removed owner's replacement added a repaired slot for every actor never claimed since, and two
