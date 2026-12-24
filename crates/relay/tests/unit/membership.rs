@@ -1101,6 +1101,92 @@ fn lost_volume_owners_are_replaced_one_at_a_time() {
     assert!(kept(quarantined, &["v3"]));
 }
 
+/// #282: an owner lost while it hands its range over is released to the node that was to get it, and a range that must
+/// wait holds up no other. Before, any copy in the cell kept every lost owner listed, that one included.
+#[test]
+fn a_lost_owner_waits_only_for_the_other_owners_of_its_own_ranges() {
+    const HALF: u64 = 1 << 63;
+    let owner = |id: &str, state| Owner {
+        node: id.into(),
+        state,
+    };
+    let moving = vec![
+        owner("v1", State::Ready),
+        owner("v2", State::Ready),
+        owner("v3", State::Leaving),
+        owner("v4", State::Populating),
+    ];
+    let still = ["v5", "v6", "v7"]
+        .map(|id| owner(id, State::Ready))
+        .to_vec();
+    let directories = Directories::from([(
+        VOLUME.to_owned(),
+        Directory::from([(0, moving), (HALF, still)]),
+    )]);
+    let node = |id: &str, start: u64, end: u64, healing: bool| pb::Member {
+        service: VOLUME.into(),
+        roles: vec!["l2".into()],
+        failure_domain: id.into(),
+        datasets: vec![VOLUME.into()],
+        sizes: vec![pb::RangeSize {
+            span: Some(pb::Span { start, end }),
+            healing,
+            ..Default::default()
+        }],
+        ..ready(id)
+    };
+    // The nodes of the entry at `start` after one pass, with `lost` gone and `v2` healing or not.
+    let after = |start: u64, lost: &[&str], healing: bool| -> BTreeSet<String> {
+        let present: Vec<_> = [
+            node("v1", 0, HALF, false),
+            node("v2", 0, HALF, healing),
+            node("v3", 0, HALF, false),
+            pb::Member {
+                sizes: Vec::new(),
+                ..node("v4", 0, 0, false)
+            },
+            node("v5", HALF, 0, false),
+            node("v6", HALF, 0, false),
+            node("v7", HALF, 0, false),
+        ]
+        .into_iter()
+        .filter(|m| !lost.contains(&m.node_id.as_str()))
+        .collect();
+        let changes = place(
+            VOLUME,
+            &members(&present),
+            &directories,
+            &Generations::new(),
+            9,
+            &siblings::Ready::new(),
+            &[],
+            3,
+            MAX_MOVING,
+        );
+        let written = changes.into_iter().find_map(|change| match change {
+            Change::Range {
+                start: at, owners, ..
+            } if at == start => Some(owners),
+            _ => None,
+        });
+        written
+            .unwrap_or_else(|| directories[VOLUME][&start].clone())
+            .into_iter()
+            .map(|o| o.node)
+            .collect()
+    };
+    let nodes = |ids: &[&str]| {
+        ids.iter()
+            .map(|id| (*id).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(after(0, &["v3"], false), nodes(&["v1", "v2", "v4"]));
+    // With one whole voter the move waits for v3 or for the heal, and the other range's lost owner goes all the same.
+    let both = ["v3", "v7"];
+    assert_eq!(after(0, &both, true), nodes(&["v1", "v2", "v3", "v4"]));
+    assert!(!after(HALF, &both, true).contains("v7"));
+}
+
 #[test]
 fn completeness_counts_only_connected_healthy_holders_up_to_the_cells_size() {
     use bedrock_lib::placement::coverage::SPACE;

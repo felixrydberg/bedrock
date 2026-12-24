@@ -16,6 +16,9 @@
 //! variant, one of the relays is cut off with it. A fifth cuts every owner off from the relays, briefly and then for
 //! longer: a short outage refuses no claim, and a long one stops only new claims.
 //!
+//! A sixth scenario (#282) cuts the old owner off in the middle of a move, before or after it sealed the range, and in
+//! variants lets it come back while the new owner waits to copy from the others.
+//!
 //! Every acknowledged commit is read back afterwards, and a seed replays the same trace. Replay one seed with
 //! `BEDROCK_VOLUME_CELL_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
@@ -819,6 +822,157 @@ async fn stale_start() -> Vec<String> {
     trace
 }
 
+/// #282: `v3` hands its range to `v4` and is cut off from the relays before `v4` has a copy: having `sealed` the range
+/// or not, and coming `back` while `v4` waits out [`repair::HOLD`] or not. The relays must replace it with `v4`, which
+/// copies from `v1` and `v2`, and `v4`'s slot must then work: the actor goes on once `v1` is gone.
+async fn cut_mid_move(sealed: bool, back: bool) -> Vec<String> {
+    let handle = Handle::current();
+    let Cell {
+        disks,
+        relays,
+        generations,
+        mut nodes,
+        observer,
+    } = boot(3).await;
+    let entry = |what: &'static str, within: Duration, check: fn(&[(String, State)]) -> bool| {
+        observer.spawn(async move {
+            until(what, within, || async {
+                let directory = directory().await;
+                !directory.is_empty()
+                    && directory.values().all(|owners| {
+                        let mut owners: Vec<_> =
+                            owners.iter().map(|o| (o.node.clone(), o.state)).collect();
+                        owners.sort_by(|a, b| a.0.cmp(&b.0));
+                        check(&owners)
+                    })
+            })
+            .await;
+        })
+    };
+    let minutes = |n: u64| Duration::from_secs(60 * n);
+    entry("the first owners", minutes(2), |o| {
+        o.len() == 3 && o.iter().all(|(_, s)| *s == State::Ready)
+    })
+    .await
+    .unwrap();
+    let holder = Arc::new(Holder::default());
+    holder.writing.store(true, Ordering::SeqCst);
+    let computer = handle
+        .create_node()
+        .name("compute-1")
+        .ip(HOLDERS[0].parse().unwrap())
+        .build();
+    let holding = computer.spawn(hold(holder.clone(), true));
+    let progress = |what: &'static str| {
+        let (holder, from) = (holder.clone(), holder.count());
+        async move {
+            let done = || holder.count() >= from + STEP;
+            harness::until_ok(what, minutes(5), Duration::from_millis(500), done).await;
+        }
+    };
+    progress("commits before the move").await;
+    // Longer than a volume node takes to report the sizes that show its range whole.
+    sleep(Duration::from_secs(40)).await;
+
+    // The drain waits for a node to take the range, so v3 is the owner that moves.
+    let record = Drain {
+        scope: Scope::Node("v3".into()),
+        datasets: Vec::new(),
+        namespace: None,
+        state: drain::State::Draining,
+        rate: 1,
+    };
+    observer
+        .spawn(control_write(rpb::ControlWrite {
+            namespace: bedrock_lib::membership::namespace(VOLUME, CELL),
+            key: Drain::key("v3").into_bytes(),
+            value: Some(record.encode()),
+            expected: None,
+            expected_term: 0,
+            idempotency_key: format!("{}:drain-v3", now()),
+        }))
+        .await
+        .unwrap();
+    let (name, ip) = VOLUMES[3];
+    nodes.push(volume(name, ip, generations[3].clone()));
+    let net = NetSim::current();
+    let (v3, v4) = (nodes[2].id(), nodes[3].id());
+    // v4 gets no copy from v3. Its request to seal the range arrives only in the `sealed` variants.
+    net.clog_link(v3, v4);
+    if !sealed {
+        net.clog_link(v4, v3);
+    }
+    entry("the move from v3 to v4", minutes(2), |o| {
+        o.iter().any(|(n, s)| n == "v3" && *s == State::Leaving)
+            && o.iter().any(|(n, s)| n == "v4" && *s == State::Populating)
+    })
+    .await
+    .unwrap();
+    let marked = |dir: &str| disk(&disks, dir).unwrap();
+    if sealed {
+        harness::until_ok(
+            "v3 sealing its range",
+            minutes(1),
+            Duration::from_millis(100),
+            || !marked("/data/v3-0").sealed().list().is_empty(),
+        )
+        .await;
+    }
+    for relay in &relays {
+        net.clog_link(relay.id(), v3);
+        net.clog_link(v3, relay.id());
+    }
+    entry("v3 replaced", minutes(3), |o| {
+        o.iter().all(|(n, _)| n != "v3")
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        !marked("/data/v3-0").sealed().list().is_empty(),
+        sealed,
+        "v3 was cut off at the wrong moment"
+    );
+    assert!(marked("/data/v4-0").held().list().is_empty());
+    if back {
+        sleep(repair::HOLD / 3).await;
+        net.unclog_link(v3, v4);
+        net.unclog_link(v4, v3);
+        for relay in &relays {
+            net.unclog_link(relay.id(), v3);
+            net.unclog_link(v3, relay.id());
+        }
+    }
+    entry("v4 in v3's place", repair::HOLD + minutes(1), |o| {
+        o.iter()
+            .map(|(n, s)| (n.as_str(), *s))
+            .eq(["v1", "v2", "v4"].map(|n| (n, State::Ready)))
+    })
+    .await
+    .unwrap();
+    let mut trace = vec![format!("v4 replaced v3, acked {}", holder.count())];
+    let key = store::claim_key(&store::Actor::new(&actor()).unwrap());
+    harness::until_ok(
+        "v4's slot voting",
+        minutes(2),
+        Duration::from_millis(500),
+        || {
+            disks
+                .get(std::path::Path::new("/data/v4-0"), "volume")
+                .and_then(|engine| engine.get(&key).unwrap())
+                .is_some_and(|b| !pb::ClaimRecord::decode(b.as_slice()).unwrap().repaired)
+        },
+    )
+    .await;
+    handle.kill(nodes[0].id());
+    progress("commits at v2 and v4").await;
+    holder.writing.store(false, Ordering::SeqCst);
+    holding.await.unwrap();
+    let acked = holder.acked.lock().unwrap().clone();
+    trace.push(format!("acked {}", acked.len()));
+    trace.push(format!("read {}", read_back(acked).await));
+    trace
+}
+
 /// Opens another actor on `slots` and waits until every slot has its claim. A slot reads the topology before it takes a
 /// claim, so this gives each the route to Quicksilver, as a node that has served for a while has it; without one, a node
 /// cut off from the relays refuses every claim.
@@ -1140,4 +1294,34 @@ fn a_short_relay_outage_refuses_no_claim_and_a_long_one_stops_no_awake_actor() {
         );
         println!("volume cell (relay outage) seed {seed}: {first:?}");
     }
+}
+
+/// One test per variant, so they run in parallel.
+fn replaced_mid_move(sealed: bool, back: bool) {
+    for seed in seeds() {
+        let run = || run_with(seed, move || cut_mid_move(sealed, back));
+        let first = run();
+        assert_eq!(first, run(), "seed {seed} changed its trace");
+        println!("volume cell (cut mid-move, sealed {sealed}, back {back}) seed {seed}: {first:?}");
+    }
+}
+
+#[test]
+fn an_owner_cut_off_mid_move_is_replaced() {
+    replaced_mid_move(false, false);
+}
+
+#[test]
+fn a_sealed_owner_cut_off_mid_move_is_replaced() {
+    replaced_mid_move(true, false);
+}
+
+#[test]
+fn an_owner_back_after_its_replacement_mid_move_changes_nothing() {
+    replaced_mid_move(false, true);
+}
+
+#[test]
+fn a_sealed_owner_back_after_its_replacement_mid_move_changes_nothing() {
+    replaced_mid_move(true, true);
 }
