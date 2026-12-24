@@ -1313,16 +1313,20 @@ async fn a_relay_knows_the_head_only_while_its_upstream_does() {
     top.set_known(&key, false);
     until("the top's second loss", || !cell.knows_head(&key)).await;
     let session = *top.0.subscribers.lock().unwrap().keys().next().unwrap();
-    let late = pb::ReplayRange {
-        dataset: key.0.clone(),
-        namespace: key.1.clone(),
-        head: 2,
-        follow: 1,
-        ..Default::default()
-    };
-    assert!(top.send(session, pb::relay_frame::Kind::Range(late)));
+    // The second frame, of a namespace nobody follows, shows that the first was processed.
+    let behind: Key = ("auth".into(), "behind".into());
+    for (dataset, namespace) in [&key, &behind] {
+        let late = pb::ReplayRange {
+            dataset: dataset.clone(),
+            namespace: namespace.clone(),
+            head: 1,
+            follow: 1,
+            ..Default::default()
+        };
+        assert!(top.send(session, pb::relay_frame::Kind::Range(late)));
+    }
     until("the late announcement", || {
-        cell.source_head(&key) == Some(2)
+        cell.source_head(&behind) == Some(1)
     })
     .await;
     assert!(!cell.knows_head(&key), "the first follow has ended");
@@ -1336,7 +1340,7 @@ async fn a_relay_knows_the_head_only_while_its_upstream_does() {
         top.remove(id);
     }
     until("the lost upstream", || !cell.knows_head(&key)).await;
-    assert_eq!(cell.source_head(&key), Some(2), "still a lower bound");
+    assert_eq!(cell.source_head(&key), Some(1), "still a lower bound");
     upstream.abort();
     served.abort();
 }
