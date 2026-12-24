@@ -14,9 +14,9 @@ use crate::replication::pb;
 
 /// Whether a member's stream of range `span` in every one of `namespaces` (with their source heads) finished any
 /// bootstrap and was acknowledged through the head seen once that held (#22 / B-21, `docs/spec/handoff.tla`, `ReadyFor`).
-/// A namespace whose head is unknown has nothing to catch up to yet, but fixes no target: one learned later must still
-/// be reached (#91 / B-43). A bootstrap awaiting confirmation fixes none either. Fixing a target discards the member's
-/// holdings report of the span, as one read before may rest on a copy behind that target.
+/// A namespace whose head the relay does not know from the writer is not ready and fixes no target (#224). A bootstrap
+/// awaiting confirmation fixes none either. Fixing a target discards the member's holdings report of the span, as one
+/// read before may rest on a copy behind that target.
 fn streamed(
     follows: &mut BTreeMap<StreamKey, Interest>,
     reported: &mut BTreeMap<String, (u64, Vec<Held>)>,
@@ -37,7 +37,7 @@ fn streamed(
                         forget_report(reported, dataset, Some(span));
                         *interest.target.insert(*head)
                     }
-                    (None, None) => 0,
+                    (None, None) => return false,
                 };
                 interest.acked >= target
             })
@@ -176,7 +176,8 @@ impl Hub {
     /// `ReadyFor`): the member acknowledged the latest set pushed to it, and in every namespace this relay knows the
     /// range's stream finished any bootstrap and was acknowledged through the head seen once that held. The member
     /// sends its stream changes before `RangesAck`, so a stream it dropped is gone by then and stale acknowledgements
-    /// never count. A pushed dataset whose namespaces the relay has not learned yet is not ready. A dataset no relay
+    /// never count. The head must be the writer's ([`Hub::knows_head`]): until the relay hears it, no target is fixed.
+    /// A stream that already has its target keeps it, and may still reach it. A dataset no relay
     /// streams (`volume`) has no stream to finish: its range is ready, for a generation, once the member's latest
     /// acknowledgement, of the latest set, reports holding a copy for that generation (#114 / S-06,
     /// `docs/spec/handoff.tla` with `Reported`). The publisher counts it only for the owner's current generation. A pushed
@@ -271,13 +272,17 @@ impl Hub {
         ready
     }
 
-    /// Each namespace of pushed `dataset` this relay knows, with its source head when known.
+    /// Each namespace of pushed `dataset`, with the writer's head when this relay knows it.
     fn heads(&self, dataset: &str) -> Vec<(String, Option<u64>)> {
         self.namespaces(dataset)
             .into_iter()
             .map(|namespace| {
-                let head = self.source_head(&(dataset.to_owned(), namespace.clone()));
-                (namespace, head)
+                let key = (dataset.to_owned(), namespace);
+                let head = self
+                    .knows_head(&key)
+                    .then(|| self.source_head(&key))
+                    .flatten();
+                (key.1, head)
             })
             .collect()
     }
@@ -396,6 +401,7 @@ impl Hub {
         match &mut kind {
             pb::relay_frame::Kind::Delivery(d) => d.follow = follow,
             pb::relay_frame::Kind::Bootstrap(b) => b.follow = follow,
+            pb::relay_frame::Kind::Range(r) => r.follow = follow,
             _ => {}
         }
         let mut frame = pb::RelayFrame { kind: Some(kind) };

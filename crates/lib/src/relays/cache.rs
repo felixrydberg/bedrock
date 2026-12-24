@@ -141,9 +141,7 @@ impl Hub {
             Ok(None) => {}
         }
         if let Some(writer) = &self.0.writer {
-            return writer
-                .serving()
-                .then(|| writer.log().head(&key.0, &key.1).get());
+            return writer.head(&key.0, &key.1);
         }
         let head = self.head(key);
         if head.get().is_none()
@@ -160,6 +158,27 @@ impl Hub {
             });
         }
         head.get()
+    }
+
+    /// Whether [`Hub::source_head`] is the writer's head, not only a lower bound. Read it before the head it vouches for.
+    pub(super) fn knows_head(&self, key: &Key) -> bool {
+        self.0.writer.is_some()
+            || !self.external(&key.0)
+            || self.0.known.lock().unwrap().contains(key)
+    }
+
+    /// Records whether the head of `key` is the writer's, and wakes its streams to announce a change.
+    pub(super) fn set_known(&self, key: &Key, known: bool) {
+        let mut all = self.0.known.lock().unwrap();
+        let changed = if known {
+            all.insert(key.clone())
+        } else {
+            all.remove(key)
+        };
+        drop(all);
+        if changed {
+            self.arrived(key);
+        }
     }
 
     pub(super) fn arrival(&self, key: &Key) -> Arc<Watched<u64>> {

@@ -136,6 +136,9 @@ struct Inner {
     replay: Option<Arc<Replay>>,
     subscribers: Mutex<BTreeMap<u64, Subscriber>>,
     heads: Mutex<BTreeMap<Key, Arc<Watched<Option<u64>>>>>,
+    /// Namespaces whose head came from the writer over the current upstream follow; any other head is a lower bound,
+    /// such as the end of the replay log (#224, `relays.tla`).
+    known: Mutex<BTreeSet<Key>>,
     /// Counts what arrives from upstream per namespace, so only that namespace's streams wake for it (#66 / B-61).
     arrivals: Mutex<BTreeMap<Key, Arc<Watched<u64>>>>,
     recent: Mutex<Recent>,
@@ -303,6 +306,7 @@ impl Hub {
             replay,
             subscribers: Mutex::default(),
             heads: Mutex::default(),
+            known: Mutex::default(),
             arrivals: Mutex::default(),
             recent: Mutex::default(),
             changed: Arc::new(Watched::new(0)),

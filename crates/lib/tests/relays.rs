@@ -208,13 +208,19 @@ async fn raw(
     mpsc::Sender<pb::RelayRequest>,
     tonic::Streaming<pb::RelayFrame>,
 ) {
-    hello(address, tier, false).await
+    hello(
+        address,
+        pb::Hello {
+            tier,
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 async fn hello(
     address: &str,
-    tier: u32,
-    moved: bool,
+    hello: pb::Hello,
 ) -> (
     mpsc::Sender<pb::RelayRequest>,
     tonic::Streaming<pb::RelayFrame>,
@@ -222,10 +228,7 @@ async fn hello(
     let (tx, rx) = mpsc::channel(16);
     tx.send(request(pb::relay_request::Kind::Hello(pb::Hello {
         version: 1,
-        tier,
-        member: None,
-        moved,
-        ..Default::default()
+        ..hello
     })))
     .await
     .unwrap();
@@ -1128,7 +1131,15 @@ async fn siblings_stay_warm_until_the_last_subscriber_leaves() {
     // A subscriber arriving from another relay finds the sibling warm.
     let upstream = source_hub.requests("auth");
     commit(&writer, "auth", "keys", Operation::Set(b"two".to_vec())).await;
-    let (tx, mut stream) = hello(&b_server.address, 0, true).await;
+    let (tx, mut stream) = hello(
+        &b_server.address,
+        pb::Hello {
+            tier: 0,
+            moved: true,
+            ..Default::default()
+        },
+    )
+    .await;
     tx.send(request(pb::relay_request::Kind::Follow(pb::Follow {
         dataset: "auth".into(),
         namespace: "keys".into(),
@@ -1371,6 +1382,109 @@ async fn quarantined_dataset_rebuilds_from_a_verified_bootstrap_while_the_other_
     );
     assert_eq!(health.state("quicksilver", "engine"), Some(State::Healthy));
     drop(session);
+    cell_task.abort();
+    writer.close().await.unwrap();
+}
+
+/// #224: a relay that has only its replay log says so, and the cell relay below it reports no member ready until the
+/// writer's head came through.
+#[tokio::test]
+async fn a_cell_relay_reports_ready_only_against_the_writers_head_through_two_tiers() {
+    let writer = writer().await;
+    let source = serve(Hub::writer("writer".into(), writer.clone(), peers()), 17801).await;
+    let log = Replay::open(Arc::new(MemoryEngine::new("top")), ReplayConfig::default()).unwrap();
+    for sequence in 1..=5 {
+        let operation = Operation::Set(vec![sequence as u8]);
+        assert_eq!(commit(&writer, "auth", "keys", operation).await, sequence);
+    }
+    for event in writer.log().read("auth", "keys", 1, 3).await.unwrap() {
+        log.append(&event, 1_700_000_000_000).unwrap();
+    }
+    let top = Hub::relay(
+        "top".into(),
+        3,
+        peers(),
+        vec![source.address.clone()],
+        Vec::new(),
+        Some(Arc::new(log)),
+    );
+    // Its upstream loop is not started yet: it serves its log, which ends at 3, and has not heard the writer.
+    let top_server = serve(top.clone(), 17802).await;
+    let cell = relay("cell", 1, &top_server.address);
+    let cell_task = cell.start();
+    let cell_server = serve(cell.clone(), 17803).await;
+    let node = pb::Member {
+        node_id: "n1".into(),
+        service: "quicksilver".into(),
+        cell: "eu-1a".into(),
+        ..Default::default()
+    };
+    let hello_member = pb::Hello {
+        member: Some(node),
+        ..Default::default()
+    };
+    let (tx, mut stream) = hello(&cell_server.address, hello_member).await;
+    let member = ("quicksilver".to_string(), "n1".to_string());
+    // `cdn` is not followed here; `quicksilver` has a namespace nobody ever wrote.
+    for dataset in ["auth", "quicksilver"] {
+        let whole = pb::Span { start: 0, end: 0 };
+        cell.push_ranges(
+            &member,
+            pb::Ranges {
+                dataset: dataset.into(),
+                revision: 1,
+                spans: vec![whole],
+                ..Default::default()
+            },
+        );
+        tx.send(request(pb::relay_request::Kind::Follow(pb::Follow {
+            dataset: dataset.into(),
+            span: Some(whole),
+            ..Default::default()
+        })))
+        .await
+        .unwrap();
+        tx.send(request(pb::relay_request::Kind::Ranges(pb::RangesAck {
+            dataset: dataset.into(),
+            revision: 1,
+            ..Default::default()
+        })))
+        .await
+        .unwrap();
+    }
+    let applied = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let reader = tokio::spawn({
+        let applied = applied.clone();
+        async move {
+            while let Ok(Some(frame)) = stream.message().await {
+                if let Some(pb::relay_frame::Kind::Delivery(d)) = frame.kind {
+                    applied.store(d.through, std::sync::atomic::Ordering::SeqCst);
+                    let ack = pb::relay_request::Kind::Ack(pb::Ack {
+                        dataset: d.dataset,
+                        namespace: d.namespace,
+                        applied: d.through,
+                        span: d.span,
+                    });
+                    tx.send(request(ack)).await.unwrap();
+                }
+            }
+        }
+    });
+    let at = |revision| applied.load(std::sync::atomic::Ordering::SeqCst) == revision;
+    until("the top's log", || at(3)).await;
+    for _ in 0..30 {
+        assert!(cell.ready().is_empty(), "nobody heard the writer's head");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let top_task = top.start();
+    until("both datasets ready", || {
+        let ready = cell.ready();
+        assert!(at(5) || !ready.contains_key(&(member.clone(), "auth".to_string())));
+        ready.len() == 2
+    })
+    .await;
+    reader.abort();
+    top_task.abort();
     cell_task.abort();
     writer.close().await.unwrap();
 }
