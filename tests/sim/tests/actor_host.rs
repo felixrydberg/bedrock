@@ -3,7 +3,7 @@
 //! - A request to a sleeping actor wakes it, with its key/value and SQLite state; an idle actor sleeps after 10 s.
 //! - Two `Acquire`s on one host join one wake; two hosts racing to wake an actor leave exactly one serving.
 //! - A holder cut off from its slots stops answering, even from memory, within 4 s; another host then takes over.
-//! - An event cancelled mid-commit stops the actor; the next call wakes it from its slots.
+//! - A caller that goes away ends its event only while that waits for the input gate, and never the actor (#286).
 //! - A built-in actor and a stub execution backend run through the same `Executor`/`Instance` seam, and built-in kinds
 //!   never call the sandbox.
 //! - A seed replays its trace.
@@ -418,8 +418,8 @@ async fn cut_off(
     Handle::current().kill(second.id());
 }
 
-/// An event cancelled during its commit stops the actor, whose memory may no longer match its slots; the next call
-/// wakes it again and counts on from what the slots hold. The cancelled event left the busy count, so it sleeps.
+/// A caller that goes away during its event's commit leaves the event and its actor running; one whose event still waits
+/// behind it takes that along (#286). Both leave the busy count, so the actor sleeps.
 async fn cancelled(fingerprint: &Fingerprint, next: &mut usize, sandbox: &Arc<AtomicUsize>) {
     let target = actor(*next, Kind::Kv);
     *next += 1;
@@ -431,17 +431,18 @@ async fn cancelled(fingerprint: &Fingerprint, next: &mut usize, sandbox: &Arc<At
             let host = host("cancel", s);
             let first = number(&call(&host, &target, b"incr").await);
             let awake = host.acquire(&target).await.unwrap();
-            let cut =
-                tokio::time::timeout(Duration::from_micros(1), awake.invoke(b"incr".to_vec()))
-                    .await;
-            assert!(cut.is_err(), "the commit answered within a microsecond");
-            assert!(!awake.serving(), "a cancelled event left the actor serving");
-            let after = number(&call(&host, &target, b"incr").await);
+            for event in ["running", "queued"] {
+                let cut =
+                    tokio::time::timeout(Duration::from_micros(1), awake.invoke(b"incr".to_vec()))
+                        .await;
+                assert!(
+                    cut.is_err(),
+                    "the {event} event answered within a microsecond"
+                );
+            }
+            let after = number(&awake.invoke(b"incr".to_vec()).await.unwrap());
             let again = number(&call(&host, &target, b"incr").await);
-            assert!(
-                (2..=3).contains(&after) && again == after + 1,
-                "counted {first}, {after}, {again}"
-            );
+            assert_eq!((first, after, again), (1, 3, 4));
             sleep(Duration::from_secs(12)).await;
             assert_eq!(host.awake().await, 0, "the actor did not sleep");
             (first, after, again)

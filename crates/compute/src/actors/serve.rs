@@ -367,20 +367,9 @@ impl pb::actors_server::Actors for Actors {
         drop(event);
         let reply = match self.host.acquire(&actor).await {
             Ok(awake) => match match request.alarm_ms {
-                // In its own task: a Wake is a hint whose sender gives up after 5 s, less than a handler may run, and
-                // cancelling the handler would run it again from the start.
-                Some(at_ms) => tokio::spawn(async move { awake.alarm(at_ms).await })
-                    .await
-                    .unwrap_or_else(|error| Err(Error::Handler(format!("alarm failed: {error}"))))
-                    .map(|()| Vec::new()),
+                Some(at_ms) => awake.alarm(at_ms).await.map(|()| Vec::new()),
                 None => match request.socket.take() {
-                    // In its own task too: a Gateway that stops or gives up meanwhile only loses the answer. Dropping an
-                    // event that runs would stop the object under every call queued behind it (#286).
-                    Some(event) => tokio::spawn(async move { awake.socket(*event).await })
-                        .await
-                        .unwrap_or_else(|error| {
-                            Err(Error::Handler(format!("socket event failed: {error}")))
-                        }),
+                    Some(event) => awake.socket(*event).await,
                     None => awake.request(request).await,
                 },
             } {

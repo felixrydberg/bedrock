@@ -152,11 +152,7 @@ impl Instance for Object {
             Event::Request(request) => {
                 let command = request.payload;
                 for connection in connections.iter() {
-                    let data = if command == b"fail"
-                        || command == b"hang"
-                        || command == b"fence"
-                        || command == b"stop"
-                    {
+                    let data = if command == b"fail" || command == b"fence" || command == b"stop" {
                         b"poison".as_slice()
                     } else {
                         &command
@@ -176,7 +172,7 @@ impl Instance for Object {
                 if command == b"hang" {
                     self.backend.hangs.fetch_add(1, Ordering::SeqCst);
                     self.backend.entered.notify_one();
-                    std::future::pending::<()>().await;
+                    self.backend.resume.notified().await;
                 }
                 if command == b"fence" {
                     self.backend.entered.notify_one();
@@ -352,13 +348,17 @@ async fn scenario() -> Vec<String> {
     backend.entered.notified().await;
     hanging.abort();
     assert!(hanging.await.unwrap_err().is_cancelled());
+    // The event outlives its caller, and so does what it sends (#286).
+    backend.resume.notify_one();
+    receive(&mut a, "hang").await;
+    receive(&mut b, "hang").await;
     invoke(&fixture, 1, b"after-cancel").await.unwrap();
     receive(&mut a, "after-cancel").await;
     receive(&mut b, "after-cancel").await;
     assert_eq!(
         backend.hangs.load(Ordering::SeqCst),
         1,
-        "cancelled input was replayed"
+        "input whose caller left was replayed"
     );
     let awake = fixture.hosts[1].acquire(&actor()).await.unwrap();
     let fenced = tokio::spawn(async move { awake.invoke(b"fence".to_vec()).await });
