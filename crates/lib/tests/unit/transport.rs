@@ -284,40 +284,69 @@ async fn only_a_failed_connect_proves_that_a_call_was_not_sent() {
     assert!(unsent(&status.clone()), "a copy proves it too");
 }
 
-/// Callers keep their connections, so a peer's listener that closes under load costs none of them a call it cannot
-/// send elsewhere (#288).
+/// A listener that closes under load leaves calls over open connections out with its GOAWAY. Those may be sent again, so
+/// none may have run (#288). A connection that breaks before its GOAWAY was read proves nothing.
 #[cfg(not(madsim))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn calls_over_open_connections_run_or_are_unsent_when_the_listener_closes() {
+async fn a_call_a_closing_listener_leaves_out_never_ran() {
+    use crate::replication::pb::{
+        GetRequest, reads_client::ReadsClient, reads_server::ReadsServer,
+    };
+    let (mut left_out, mut unproven) = (0, 0);
     for _ in 0..20 {
-        let (mut listener, addr, _call, _) = slow_call(0).await;
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let (entered, ran) = tokio::sync::mpsc::unbounded_channel();
+        let slow = Slow {
+            entered,
+            finished: Arc::default(),
+        };
+        let router = server(None).add_service(ReadsServer::new(slow));
+        let mut listener = serve(router, addr, None);
         let channel = Endpoint::from_shared(format!("http://{addr}")).unwrap();
-        let mut client =
-            crate::replication::pb::reads_client::ReadsClient::new(channel.connect_lazy());
+        let client = ReadsClient::new(channel.connect_lazy());
+        let warm = async {
+            while client.clone().get(GetRequest::default()).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        listener.serve_while(warm).await;
         let callers: Vec<_> = (0..8)
             .map(|_| {
                 let mut client = client.clone();
                 tokio::spawn(async move {
+                    let mut answered = 0;
                     loop {
-                        let request = crate::replication::pb::GetRequest::default();
-                        if let Err(status) = client.get(request).await {
-                            return status;
+                        match client.get(GetRequest::default()).await {
+                            Ok(_) => answered += 1,
+                            Err(status) => return (answered, status),
                         }
                     }
                 })
             })
             .collect();
-        let warm = client.get(crate::replication::pb::GetRequest::default());
-        listener.serve_while(warm).await.unwrap();
-        listener
-            .serve_while(tokio::time::sleep(Duration::from_millis(20)))
-            .await;
+        let load = tokio::time::sleep(Duration::from_millis(20));
+        listener.serve_while(load).await;
         listener.close().await;
+        let (mut answered, mut maybe) = (1, 0);
         for caller in callers {
-            let status = caller.await.unwrap();
-            assert!(unsent(&status), "{status:?}");
+            let (calls, status) = caller.await.unwrap();
+            answered += calls;
+            if unsent(&status) {
+                left_out += 1;
+            } else {
+                maybe += 1;
+            }
         }
+        assert!(ran.len() <= answered + maybe, "a call reported unsent ran");
+        unproven += maybe;
     }
+    println!("{left_out} calls left out, {unproven} without proof");
+    assert!(
+        left_out > unproven,
+        "{left_out} left out, {unproven} without proof"
+    );
 }
 
 #[cfg(not(madsim))]

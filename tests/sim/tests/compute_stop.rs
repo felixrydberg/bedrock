@@ -438,7 +438,7 @@ impl Caller {
     }
 }
 
-async fn scenario(slow: bool) -> Vec<String> {
+async fn scenario(slow: bool, workers_only: bool) -> Vec<String> {
     let handle = Handle::current();
     let disks = Arc::new(Disks::new(
         Arc::new(|_| None),
@@ -570,6 +570,9 @@ async fn scenario(slow: bool) -> Vec<String> {
                 .unwrap();
             callers.push(Caller::Socket(n, Box::new(socket)));
         }
+        if workers_only {
+            callers.retain(|caller| matches!(caller, Caller::Worker(_)));
+        }
         let stopping = compute_name(COMPUTES[0]);
         for kind in ["warm-worker", "warm-actor", "warm-socket"] {
             let ran = ran.lock().unwrap();
@@ -650,13 +653,13 @@ async fn scenario(slow: bool) -> Vec<String> {
 }
 
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)] // A fresh test thread resets the simulator's seeded std map hashing.
-fn run(seed: u64, slow: bool) -> Vec<String> {
+fn run(seed: u64, slow: bool, workers_only: bool) -> Vec<String> {
     std::thread::Builder::new()
         .stack_size(64 << 20)
         .spawn(move || {
             let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
             runtime.set_time_limit(Duration::from_secs(7200));
-            runtime.block_on(Box::pin(scenario(slow)))
+            runtime.block_on(Box::pin(scenario(slow, workers_only)))
         })
         .unwrap()
         .join()
@@ -668,14 +671,14 @@ fn run(seed: u64, slow: bool) -> Vec<String> {
         })
 }
 
-fn check(slow: bool) {
+fn check(slow: bool, workers_only: bool) {
     let seeds = std::env::var("BEDROCK_COMPUTE_STOP_SEED")
         .map(|value| vec![value.parse::<u64>().unwrap()])
         .unwrap_or_else(|_| vec![1, 2, 3]);
     for seed in seeds {
         assert_eq!(
-            run(seed, slow),
-            run(seed, slow),
+            run(seed, slow, workers_only),
+            run(seed, slow, workers_only),
             "seed {seed} changed its trace"
         );
     }
@@ -683,10 +686,16 @@ fn check(slow: bool) {
 
 #[test]
 fn a_host_that_stops_normally_fails_no_request_that_never_ran() {
-    check(false);
+    check(false, false);
 }
 
 #[test]
 fn a_host_that_drains_slowly_fails_no_request_that_never_ran() {
-    check(true);
+    check(true, false);
+}
+
+/// Without actor requests, no redirect tells the Gateway of the stop: it finds the host gone.
+#[test]
+fn worker_requests_go_past_a_host_that_is_gone() {
+    check(false, true);
 }
