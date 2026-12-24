@@ -197,6 +197,7 @@ impl Hub {
                             recovered: false,
                             span: span(key.1),
                             floor: !known,
+                            ..Default::default()
                         }),
                     )
                     .await

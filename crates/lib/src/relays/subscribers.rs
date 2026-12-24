@@ -176,8 +176,8 @@ impl Hub {
     /// `ReadyFor`): the member acknowledged the latest set pushed to it, and in every namespace this relay knows the
     /// range's stream finished any bootstrap and was acknowledged through the head seen once that held. The member
     /// sends its stream changes before `RangesAck`, so a stream it dropped is gone by then and stale acknowledgements
-    /// never count. The head must be the writer's ([`Hub::knows_head`]): until the relay hears it, nobody new is ready,
-    /// and a stream that already has its target keeps it. A dataset no relay
+    /// never count. The head must be the writer's ([`Hub::knows_head`]): until the relay hears it, no target is fixed.
+    /// A stream that already has its target keeps it, and may still reach it. A dataset no relay
     /// streams (`volume`) has no stream to finish: its range is ready, for a generation, once the member's latest
     /// acknowledgement, of the latest set, reports holding a copy for that generation (#114 / S-06,
     /// `docs/spec/handoff.tla` with `Reported`). The publisher counts it only for the owner's current generation. A pushed
@@ -401,6 +401,7 @@ impl Hub {
         match &mut kind {
             pb::relay_frame::Kind::Delivery(d) => d.follow = follow,
             pb::relay_frame::Kind::Bootstrap(b) => b.follow = follow,
+            pb::relay_frame::Kind::Range(r) => r.follow = follow,
             _ => {}
         }
         let mut frame = pb::RelayFrame { kind: Some(kind) };

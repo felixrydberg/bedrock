@@ -96,7 +96,7 @@ message Follow {
   uint64 from = 3;
   Span span = 4;
   map<string, uint64> from_namespaces = 5;
-  // The relay's number for this follow, which its deliveries and bootstraps carry back: frames of a follow it ended
+  // The relay's number for this follow, which its deliveries, bootstraps and ranges carry back: frames of a follow it ended
   // can arrive after its next one began (docs/spec/follows.tla).
   uint64 follow = 6;
 }
@@ -145,6 +145,7 @@ message ReplayRange {
   Span span = 7;
   // The relay does not know the writer's head: this one is only a lower bound (#224).
   bool floor = 8;
+  uint64 follow = 9;
 }
 message StateEntry { bytes key = 1; bytes value = 2; }
 // Begin/end delimit a sorted, checksummed live-key view. Entries carry no tombstones.

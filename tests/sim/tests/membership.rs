@@ -1230,7 +1230,8 @@ fn serving(directory: &Directory, hash: u64) -> BTreeSet<&str> {
 }
 
 /// While the writer is away, `reference`'s directory lists for every hash exactly the serving owners it had `before`
-/// (nobody new is ready, nobody stops serving), and each of them stores every value it serves (#224).
+/// (nobody new is ready, nobody stops serving), and each of them stores every value it serves (#224). `before` must have no
+/// handoff under way: one whose target the relay fixed before it lost the writer may still finish.
 async fn waits(
     what: &str,
     before: &Directory,

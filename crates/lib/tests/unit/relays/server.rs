@@ -1309,6 +1309,26 @@ async fn a_relay_knows_the_head_only_while_its_upstream_does() {
     cell.follow(1, follow, Vec::new(), false).await;
     until("the next follow", || cell.knows_head(&key)).await;
 
+    // An announcement still on its way from the first follow says nothing about the second (`follows.tla`, `unnumbered`).
+    top.set_known(&key, false);
+    until("the top's second loss", || !cell.knows_head(&key)).await;
+    let session = *top.0.subscribers.lock().unwrap().keys().next().unwrap();
+    let late = pb::ReplayRange {
+        dataset: key.0.clone(),
+        namespace: key.1.clone(),
+        head: 2,
+        follow: 1,
+        ..Default::default()
+    };
+    assert!(top.send(session, pb::relay_frame::Kind::Range(late)));
+    until("the late announcement", || {
+        cell.source_head(&key) == Some(2)
+    })
+    .await;
+    assert!(!cell.knows_head(&key), "the first follow has ended");
+    top.set_known(&key, true);
+    until("the second follow's own head", || cell.knows_head(&key)).await;
+
     // So does the end of the session.
     stop.send(()).unwrap();
     let sessions: Vec<u64> = top.0.subscribers.lock().unwrap().keys().copied().collect();
@@ -1316,7 +1336,7 @@ async fn a_relay_knows_the_head_only_while_its_upstream_does() {
         top.remove(id);
     }
     until("the lost upstream", || !cell.knows_head(&key)).await;
-    assert_eq!(cell.source_head(&key), Some(1), "still a lower bound");
+    assert_eq!(cell.source_head(&key), Some(2), "still a lower bound");
     upstream.abort();
     served.abort();
 }

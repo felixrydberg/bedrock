@@ -292,7 +292,7 @@ impl Hub {
                     let key = (range.dataset, range.namespace);
                     self.observe_head(&key, range.head);
                     // A recovery's confirmation names an older target.
-                    if !range.recovered && follows.contains_key(&key) {
+                    if !range.recovered && follows.get(&key) == Some(&range.follow) {
                         self.set_known(&key, !range.floor);
                     }
                     self.arrived(&key);

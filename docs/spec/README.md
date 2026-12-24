@@ -166,7 +166,7 @@ record, including `handoff-volume-faulty`, which did not finish locally:
 | Model | Generated states | Distinct states | Time |
 |---|---:|---:|---:|
 | `relays` (2026-12-23) | 621,095,857 | 49,483,352 | 404 s |
-| `follows` | 2,399 | 713 | 1 s |
+| `follows` | 11,894 | 3,294 | 1 s |
 | `merge` | 262 | 112 | 1 s |
 | `materialized` | 2,207 | 888 | 1 s |
 | `publisher` | 2,965 | 436 | 1 s |
