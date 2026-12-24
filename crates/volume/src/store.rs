@@ -282,6 +282,11 @@ impl Store {
             .transpose()
     }
 
+    /// Fails once the engine takes no more writes until a restart (#270).
+    pub fn health(&self) -> bedrock_lib::storage::StorageResult<()> {
+        self.engine.health()
+    }
+
     fn commit(&self, batch: WriteBatch) -> Result<Duration, Error> {
         let started = bedrock_lib::monotonic_now();
         self.engine.write(batch)?;

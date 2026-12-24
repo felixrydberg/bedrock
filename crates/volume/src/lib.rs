@@ -212,7 +212,8 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
                 break;
             },
             _=readiness.tick()=>{
-                admin.set_ready(session.ready());
+                // Nothing rebuilds this store: once it takes no more writes, only a restart helps (#270).
+                admin.set_ready(store.health().is_ok()&&session.ready());
                 if let Err(error)=members.refresh(&session,&peers){
                     tracing::warn!(%error,"membership view unreadable");
                 }
