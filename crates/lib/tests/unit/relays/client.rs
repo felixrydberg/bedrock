@@ -822,11 +822,13 @@ async fn scoped_remote_error_keeps_other_dataset_delivering_and_minimum_reads_av
         .is_err()
     );
 
-    // Dispatch each queued recovery once; another tick does not restart an in-progress bootstrap.
+    // Each queued recovery is sent once: nothing restarts it while its bootstrap is in progress.
+    let consumers = BTreeMap::from([(auth_scope.clone(), auth)]);
     assert_eq!(
-        std::mem::take(&mut intake.retries),
-        BTreeSet::from([auth_scope.clone()])
+        intake.due(&consumers, later()),
+        std::slice::from_ref(&auth_scope)
     );
+    let mut auth = consumers.into_values().next().unwrap();
     assert!(matches!(
         auth.request().kind,
         Some(pb::relay_request::Kind::Recover(pb::Recover {
@@ -846,7 +848,7 @@ async fn scoped_remote_error_keeps_other_dataset_delivering_and_minimum_reads_av
             }),
         )
         .unwrap();
-    assert!(std::mem::take(&mut intake.retries).is_empty());
+    assert!(intake.next_retry().is_none());
     assert!(auth.bootstrap.is_some());
     assert!(
         intake
@@ -867,10 +869,14 @@ async fn scoped_remote_error_keeps_other_dataset_delivering_and_minimum_reads_av
         .unwrap();
     assert!(auth.validated());
     assert!(intake.failed.is_empty());
+    assert!(
+        intake.retries.is_empty(),
+        "the next failure starts at the shortest delay"
+    );
 }
 
-#[test]
-fn a_quarantined_scope_asks_for_no_recovery_until_its_rebuild() {
+#[tokio::test]
+async fn a_quarantined_scope_asks_for_no_recovery_until_its_rebuild() {
     let health = crate::health::storage::StorageHealth::new(&crate::admin::Admin::new());
     let engine = health.wrap_replication("auth", "engine", Arc::new(MemoryEngine::new("auth")));
     let mut consumer = Consumer::new(Target {
@@ -883,9 +889,9 @@ fn a_quarantined_scope_asks_for_no_recovery_until_its_rebuild() {
     intake.fail(&scope, &mut consumer, Status::unavailable("busy"));
     let mut consumers = BTreeMap::from([(scope.clone(), consumer)]);
     assert_eq!(
-        intake.due(&consumers),
-        BTreeSet::from([scope.clone()]),
-        "a healthy engine retries at once"
+        intake.due(&consumers, later()),
+        std::slice::from_ref(&scope),
+        "a healthy engine retries"
     );
 
     let damage = crate::storage::StorageError::Corruption(crate::storage::ErrorContext {
@@ -898,12 +904,15 @@ fn a_quarantined_scope_asks_for_no_recovery_until_its_rebuild() {
     health.report("auth", "engine", &damage);
     let failed = consumers.get_mut(&scope).unwrap();
     intake.fail(&scope, failed, Status::internal("quarantined"));
-    assert!(intake.due(&consumers).is_empty());
-    assert!(intake.due(&consumers).is_empty(), "it keeps waiting");
+    assert!(intake.due(&consumers, later()).is_empty());
+    assert!(
+        intake.due(&consumers, later()).is_empty(),
+        "it keeps waiting"
+    );
 
     // Starting the rebuild requests again by itself; a request that then fails retries as usual.
     assert!(health.rebuilding("auth", "engine"));
-    assert_eq!(intake.due(&consumers), BTreeSet::from([scope]));
+    assert_eq!(intake.due(&consumers, later() + intake::RETRY), [scope]);
 }
 
 /// A range revoked and assigned again at once still gets frames of its first stream. They must not end the session (#225).
@@ -921,8 +930,8 @@ fn a_new_range_drains_the_frames_of_its_earlier_stream() {
 }
 
 /// #103 / B-62: once a quarantine is narrowed, a range scope outside it retries at once and one inside it waits.
-#[test]
-fn only_scopes_in_a_narrowed_quarantine_wait_to_retry() {
+#[tokio::test]
+async fn only_scopes_in_a_narrowed_quarantine_wait_to_retry() {
     const HALF: u64 = 1 << 63;
     let health = crate::health::storage::StorageHealth::new(&crate::admin::Admin::new());
     let engine = health.wrap_replication("auth", "engine", Arc::new(MemoryEngine::new("auth")));
@@ -945,7 +954,7 @@ fn only_scopes_in_a_narrowed_quarantine_wait_to_retry() {
     assert!(health.rebuilding("auth", "engine"));
     assert!(health.narrow("auth", "engine", vec![(0, HALF)]));
     assert!(health.rebuild_failed("auth", "engine"));
-    let due = intake.due(&consumers);
+    let due = intake.due(&consumers, later());
     assert_eq!(due.len(), 1);
     assert!(
         due.iter().all(|scope| scope.2 == Some((HALF, 0))),
@@ -953,8 +962,8 @@ fn only_scopes_in_a_narrowed_quarantine_wait_to_retry() {
     );
 }
 
-#[test]
-fn local_storage_error_is_scoped_but_malformed_drain_coverage_is_still_fatal() {
+#[tokio::test]
+async fn local_storage_error_is_scoped_but_malformed_drain_coverage_is_still_fatal() {
     let engine = Arc::new(MemoryEngine::new("auth"));
     let whole = (0, 0);
     engine.put(&stored_at(b"broken"), b"old").unwrap();
@@ -980,7 +989,7 @@ fn local_storage_error_is_scoped_but_malformed_drain_coverage_is_still_fatal() {
             .is_some()
     );
     assert!(!consumer.validated());
-    assert!(intake.retries.contains(&scope));
+    assert!(intake.retries.contains_key(&scope));
     assert!(
         intake
             .apply(
@@ -2732,4 +2741,34 @@ async fn a_retry_after_an_abandoned_full_rebuild_does_not_narrow_it() {
     assert!(health.rebuild_failed("auth", "engine"));
     assert!(health.rebuilding("auth", "engine"));
     assert_eq!(restore.narrow().await.unwrap(), None);
+}
+
+/// Past every delay a first request can have.
+fn later() -> tokio::time::Instant {
+    crate::monotonic_now() + intake::RETRY
+}
+
+/// #228: a failed recovery is asked for again within a second, then ever later, up to the old 10 s.
+#[tokio::test]
+async fn a_failing_recovery_is_retried_quickly_then_backs_off() {
+    let mut consumer = Consumer::new(target(Arc::new(MemoryEngine::new("auth")))).unwrap();
+    let scope = consumer.scope();
+    let mut intake = Intake::default();
+    for full in [1, 2, 4, 8, 10, 10].map(Duration::from_secs) {
+        let before = crate::monotonic_now();
+        intake.fail(&scope, &mut consumer, Status::unavailable("busy"));
+        let at = intake.next_retry().unwrap();
+        // Another failure while it waits does not push it back.
+        intake.fail(&scope, &mut consumer, Status::unavailable("busy"));
+        assert_eq!(intake.next_retry(), Some(at));
+        let wait = at - before;
+        assert!(
+            wait > full / 2 && wait <= full + Duration::from_millis(100),
+            "{wait:?}"
+        );
+        let consumers = BTreeMap::from([(scope.clone(), consumer)]);
+        assert!(intake.due(&consumers, before).is_empty());
+        assert_eq!(intake.due(&consumers, at), std::slice::from_ref(&scope));
+        consumer = consumers.into_values().next().unwrap();
+    }
 }
