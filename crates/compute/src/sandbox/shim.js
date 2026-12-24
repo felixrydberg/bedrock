@@ -12,6 +12,7 @@
 // takes a request's path as sent, which differs only for a client that sends such a path unparsed.
 
 import * as user from "./user.js";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { createHash } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 
@@ -24,6 +25,28 @@ const MAX_RESPONSE = 256 << 20;
 const MAX_KV_VALUE = 25 << 20;
 // The call whose code is running: work an event left behind keeps its own call, so it never acts as a later event.
 const current = new AsyncLocalStorage();
+
+// workerd's base classes refuse any context but its own, and the shim hands out its own: a subclass is re-parented onto
+// a base that takes it, which still passes `instanceof`.
+const BASES = [DurableObject, WorkerEntrypoint].map((real) => {
+  function base(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+  Object.setPrototypeOf(base.prototype, real.prototype);
+  return [real, base];
+});
+
+function construct(Class, ctx, env) {
+  for (let c = Class; c; c = Object.getPrototypeOf(c)) {
+    for (const [real, base] of BASES) {
+      if (Object.getPrototypeOf(c) !== real) continue;
+      Object.setPrototypeOf(c, base);
+      Object.setPrototypeOf(c.prototype, base.prototype);
+    }
+  }
+  return new Class(ctx, env);
+}
 
 function caller() {
   const call = current.getStore();
@@ -81,9 +104,11 @@ async function dispatch(meta, request, settings, call) {
   if (!object) {
     const ctx = { waitUntil: (p) => wait(call, p), passThroughOnException() {} };
     const env = makeEnv(settings, () => call);
-    if (!meta.scheduled) return user.default.fetch(customerRequest(meta, request), env, ctx);
+    // A `WorkerEntrypoint` class, or an object of handlers.
+    const worker = typeof user.default === "function" ? construct(user.default, ctx, env) : user.default;
+    if (!meta.scheduled) return worker.fetch(customerRequest(meta, request), env, ctx);
     const { cron, time: scheduledTime } = meta.scheduled;
-    await user.default.scheduled({ cron, scheduledTime, type: "scheduled", noRetry() {} }, env, ctx);
+    await worker.scheduled({ cron, scheduledTime, type: "scheduled", noRetry() {} }, env, ctx);
     return undefined;
   }
   const key = objectKey(object);
@@ -92,7 +117,7 @@ async function dispatch(meta, request, settings, call) {
     const Class = user[object.class];
     if (typeof Class !== "function") throw new Error(`the bundle exports no class ${object.class}`);
     o = { key, ready: Promise.resolve(), blocking: 0 };
-    const instance = new Class(state(o, object.id), makeEnv(settings, caller));
+    const instance = construct(Class, state(o, object.id), makeEnv(settings, caller));
     o.instance = instance;
     objects.set(key, o);
   }

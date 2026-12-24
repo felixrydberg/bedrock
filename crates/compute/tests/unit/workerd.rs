@@ -1132,9 +1132,12 @@ impl Services for Streamed {
     }
 }
 
+/// Written as classes extending Cloudflare's bases, the object's through one of its own.
 const OWNER_BUNDLE: &str = r#"
-export default {
-  async fetch(request, env) {
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+export default class extends WorkerEntrypoint {
+  async fetch(request) {
+    const env = this.env;
     const stub = env.OBJ.get(env.OBJ.idFromName("x"));
     const forged = { "Bedrock-Owner": "tenant", "x-kept": "1" };
     const seen = { env: JSON.stringify(env), inbound: [...request.headers] };
@@ -1142,13 +1145,20 @@ export default {
       seen.object = await (await stub.fetch("http://object/", { headers: forged })).json();
       seen.forwarded = await (await stub.fetch(new Request(request, { headers: forged }))).json();
     } catch (e) { seen.error = e.message; }
+    seen.entrypoint = this instanceof WorkerEntrypoint;
     return Response.json(seen);
-  },
-};
-export class Counter {
-  constructor(state, env) { this.env = env; }
+  }
+}
+class Named extends DurableObject {
+  name() { return this.ctx.id.toString(); }
+}
+export class Counter extends Named {
   async fetch(request) {
-    return Response.json({ headers: [...request.headers], env: JSON.stringify(this.env) });
+    return Response.json({
+      headers: [...request.headers],
+      env: JSON.stringify(this.env),
+      durable: this instanceof DurableObject && this.name().length > 0,
+    });
   }
 }
 "#;
@@ -1245,6 +1255,8 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
     let own = ask("tenant").await;
     let seen: Json = serde_json::from_str(&own).unwrap();
     assert_eq!(seen["error"], Json::Null, "{own}");
+    assert_eq!(seen["entrypoint"], true, "{own}");
+    assert_eq!(seen["object"]["durable"], true, "{own}");
     for call in ["object", "forwarded"] {
         let headers = seen[call]["headers"].as_array().unwrap();
         assert!(headers.contains(&json!(["x-kept", "1"])), "{own}");
