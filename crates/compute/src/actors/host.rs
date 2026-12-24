@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bedrock_lib::actors::{KindLabel, SLOTS};
+use bedrock_lib::actors::{Kind, KindLabel, SLOTS};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::volume as pb;
 use prometheus_client::metrics::counter::Counter;
@@ -627,9 +627,15 @@ impl Awake {
             let arrived = bedrock_lib::monotonic_now();
             let result = {
                 let gate = self.instance.lock();
+                let wall = *self.wall.lock().unwrap_or_else(PoisonError::into_inner);
                 // A queued event is refused at its own deadline; the event ahead of it keeps the gate.
                 let wait = match &event {
-                    Event::Request(_) => *self.wall.lock().unwrap_or_else(PoisonError::into_inner),
+                    Event::Request(request)
+                        if self.actor.kind == Kind::Workflow as i32 && request.rpc == "status" =>
+                    {
+                        wall.min(Some(crate::sandbox::STATUS_WAIT))
+                    }
+                    Event::Request(_) => wall,
                     // Its Gateway has given up by then and closed the socket. Its cancelled call drops the event sooner,
                     // unless their connection broke without a word.
                     Event::Socket(_) => self
@@ -644,7 +650,7 @@ impl Awake {
                         gate,
                     )
                     .await
-                    .map_err(|_| Error::Handler(crate::sandbox::WAITED.into()))?,
+                    .map_err(|_| Error::Handler(crate::sandbox::BUSY.into()))?,
                     None => gate.await,
                 };
                 // Register before checking serving, so stop cannot miss an alarm entering its handler.
