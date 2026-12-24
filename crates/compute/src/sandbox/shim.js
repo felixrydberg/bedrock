@@ -145,6 +145,55 @@ async function dispatch(meta, request, settings, call) {
   return o.instance.fetch(customerRequest(meta, request));
 }
 
+// One batch for `queue()`; answers one outcome per message. A thrown handler retries every message it did not `ack`.
+async function consume(worker, queue, request, env, ctx, call) {
+  const bytes = new Uint8Array(await request.arrayBuffer());
+  let at = 0;
+  let all;
+  const decided = queue.messages.map(() => undefined);
+  // Always whole seconds in range: one bad delay must not cost the batch its outcomes.
+  const delayOf = (options) =>
+    options?.delaySeconds == null ? null : Math.min(Math.max(Math.trunc(options.delaySeconds) || 0, 0), 86400);
+  const messages = queue.messages.map((m, i) => {
+    const raw = bytes.slice(at, (at += m.len));
+    const text = () => new TextDecoder().decode(raw);
+    const body = m.type === "bytes" ? raw.buffer : m.type === "text" ? text() : JSON.parse(text());
+    return {
+      id: m.id,
+      timestamp: new Date(m.time),
+      attempts: m.attempts,
+      body,
+      // The first call on a message wins, and one on the message beats `ackAll` or `retryAll`.
+      ack() {
+        decided[i] ??= { ack: true, delay_s: null };
+      },
+      retry(options) {
+        decided[i] ??= { ack: false, delay_s: delayOf(options) };
+      },
+    };
+  });
+  const batch = {
+    queue: queue.name,
+    messages,
+    ackAll() {
+      all ??= { ack: true, delay_s: null };
+    },
+    retryAll(options) {
+      all ??= { ack: false, delay_s: delayOf(options) };
+    },
+  };
+  let failed = false;
+  try {
+    await worker.queue(batch, env, ctx);
+    await settle(call);
+  } catch (error) {
+    failed = true;
+    console.error(error?.stack ?? error);
+  }
+  const otherwise = { ack: !failed, delay_s: null };
+  return Response.json(decided.map((outcome) => outcome ?? all ?? otherwise));
+}
+
 // Names a stub never calls on an object: the handlers, and what an `await` of a stub would ask for.
 const RESERVED = ["constructor", "fetch", "alarm", "webSocketMessage", "webSocketClose", "webSocketError", "dup", "then"];
 
@@ -290,55 +339,6 @@ function decode(text) {
     }
   };
   return walk(JSON.parse(text), 0);
-}
-
-// One batch for `queue()`; answers one outcome per message. A thrown handler retries every message it did not `ack`.
-async function consume(worker, queue, request, env, ctx, call) {
-  const bytes = new Uint8Array(await request.arrayBuffer());
-  let at = 0;
-  let all;
-  const decided = queue.messages.map(() => undefined);
-  // Always whole seconds in range: one bad delay must not cost the batch its outcomes.
-  const delayOf = (options) =>
-    options?.delaySeconds == null ? null : Math.min(Math.max(Math.trunc(options.delaySeconds) || 0, 0), 86400);
-  const messages = queue.messages.map((m, i) => {
-    const raw = bytes.slice(at, (at += m.len));
-    const text = () => new TextDecoder().decode(raw);
-    const body = m.type === "bytes" ? raw.buffer : m.type === "text" ? text() : JSON.parse(text());
-    return {
-      id: m.id,
-      timestamp: new Date(m.time),
-      attempts: m.attempts,
-      body,
-      // The first call on a message wins, and one on the message beats `ackAll` or `retryAll`.
-      ack() {
-        decided[i] ??= { ack: true, delay_s: null };
-      },
-      retry(options) {
-        decided[i] ??= { ack: false, delay_s: delayOf(options) };
-      },
-    };
-  });
-  const batch = {
-    queue: queue.name,
-    messages,
-    ackAll() {
-      all ??= { ack: true, delay_s: null };
-    },
-    retryAll(options) {
-      all ??= { ack: false, delay_s: delayOf(options) };
-    },
-  };
-  let failed = false;
-  try {
-    await worker.queue(batch, env, ctx);
-    await settle(call);
-  } catch (error) {
-    failed = true;
-    console.error(error?.stack ?? error);
-  }
-  const otherwise = { ack: !failed, delay_s: null };
-  return Response.json(decided.map((outcome) => outcome ?? all ?? otherwise));
 }
 
 // One instance per wake of an object (`Target::Object.instance`), dropped when the wake ends.

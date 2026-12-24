@@ -120,6 +120,11 @@ pub trait Executor: Send + Sync {
 pub trait Instance: Send {
     async fn invoke(&mut self, request: Vec<u8>) -> Result<Vec<u8>, Error>;
 
+    /// First for each event, under the input gate: moves to the code that must run it. A failure fails the event.
+    async fn refresh(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Before each event: when it reached this host, as its wall-time limit counts its wait at the input gate, and for
     /// a request the message it came in, payload included.
     fn arrived(&mut self, _at: tokio::time::Instant, _request: &pb::InvokeRequest) {}

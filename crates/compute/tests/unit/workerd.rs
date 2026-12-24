@@ -1095,7 +1095,10 @@ impl Services for Streamed {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
+        unreachable!()
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
         unreachable!()
     }
     async fn path_row(&self, _: &str, path: &str, _: u64) -> Result<Option<PathRow>, Error> {
@@ -1182,7 +1185,10 @@ impl Services for Objects {
             ..Default::default()
         })
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
+        unreachable!()
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
         unreachable!()
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
@@ -1201,37 +1207,50 @@ export default {
     await env.Q.sendBatch([{ body: { n: 1 } }, { body: "two", contentType: "text" }], { delaySeconds: 2 });
     return new Response("sent");
   },
-  async queue(batch) {
+  async queue(batch, env) {
     const [first, second, third] = batch.messages;
     if (first.body.n !== 1 || second.body !== "two" || batch.queue !== "jobs") throw new Error("wrong batch");
     first.ack();
     second.retry({ delaySeconds: 7 });
     if (third.body === "throw") throw new Error("asked to");
+    if (third.body === "rpc" && (await env.OBJ.get(env.OBJ.idFromName("a")).add(1, 2)) === 3) third.ack();
     if (third.body === "odd") third.retry({ delaySeconds: -1.5 });
     batch.retryAll();
   },
 };
 "#;
 
-/// Keeps what a queue binding sent.
+/// Keeps what the bindings sent.
 #[derive(Default)]
-struct Sent(std::sync::Mutex<Vec<(pb::Actor, Vec<u8>)>>);
+struct Sent(std::sync::Mutex<Vec<pb::InvokeRequest>>);
 
 #[async_trait]
 impl Services for Sent {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
+        Ok(ActorNamespace {
+            kind: Kind::Do as i32,
+            owner: "tenant".into(),
+            ..Default::default()
+        })
+    }
+    async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
         unreachable!()
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         unreachable!()
     }
     async fn call(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
-        let actor = request.actor.unwrap();
-        self.0.lock().unwrap().push((actor, request.payload));
-        Ok(Vec::new())
+        // An object's answer to a method call; a queue's send ignores it.
+        let reply = pb::HttpResponse {
+            status: 200,
+            body: br#"["o",[["value",3]]]"#.to_vec(),
+            ..Default::default()
+        };
+        self.0.lock().unwrap().push(request);
+        Ok(reply.encode_to_vec())
     }
 }
 
@@ -1251,11 +1270,19 @@ async fn a_queue_sends_and_consumes_in_workerd() {
     });
     let queue_id = format!("eu_{}", "a".repeat(26));
     let settings = Settings {
-        bindings: vec![Binding {
-            name: "Q".into(),
-            queue: queue_id.clone(),
-            ..Default::default()
-        }],
+        bindings: vec![
+            Binding {
+                name: "Q".into(),
+                queue: queue_id.clone(),
+                ..Default::default()
+            },
+            Binding {
+                name: "OBJ".into(),
+                durable_object: "ns".into(),
+                region: "eu".into(),
+                ..Default::default()
+            },
+        ],
         ..Default::default()
     };
     let loaded = sandbox
@@ -1270,6 +1297,8 @@ async fn a_queue_sends_and_consumes_in_workerd() {
     let services = Arc::new(Sent::default());
     let worker = || Running {
         arrived: None,
+        restart: None,
+        revision: 0,
         owner: String::new(),
         callers: Vec::new(),
         rpc: String::new(),
@@ -1295,9 +1324,10 @@ async fn a_queue_sends_and_consumes_in_workerd() {
         .await
         .unwrap();
     assert_eq!(text(&reply), "sent");
-    let (actor, payload) = services.0.lock().unwrap().remove(0);
-    assert_eq!(actor, queue::actor(&queue_id));
-    let Some(queue::Op::Send(sent)) = queue::Request::decode(payload.as_slice()).unwrap().op else {
+    let request = services.0.lock().unwrap().remove(0);
+    assert_eq!(request.actor, Some(queue::actor(&queue_id)));
+    let request = queue::Request::decode(request.payload.as_slice()).unwrap();
+    let Some(queue::Op::Send(sent)) = request.op else {
         panic!("not a send");
     };
     assert_eq!(sent.owner, "tenant");
@@ -1340,6 +1370,10 @@ async fn a_queue_sends_and_consumes_in_workerd() {
     assert_eq!(consume("throw").await, json!([ack, later, retry]));
     let at_once = json!({ "ack": false, "delay_s": 0 });
     assert_eq!(consume("odd").await, json!([ack, later, at_once]));
+    // The handler calls an object's method through its stub (#192 / S-25).
+    assert_eq!(consume("rpc").await, json!([ack, later, ack]));
+    let called = services.0.lock().unwrap().remove(0);
+    assert_eq!((&*called.rpc, &*called.owner), ("add", "tenant"));
 
     drop(loaded);
     drop(sandbox);
@@ -1380,6 +1414,8 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
         .unwrap();
     let running = |target, namespace: &str, owner: &str, services: Arc<dyn Services>| Running {
         arrived: None,
+        restart: None,
+        revision: 0,
         owner: String::new(),
         callers: Vec::new(),
         rpc: String::new(),
@@ -1540,6 +1576,8 @@ async fn stubs_call_an_objects_methods() {
         .unwrap();
     let running = |target, namespace: &str, services: Arc<dyn Services>| Running {
         arrived: None,
+        restart: None,
+        revision: 0,
         owner: "tenant".into(),
         callers: Vec::new(),
         rpc: String::new(),
@@ -1696,6 +1734,8 @@ async fn assets_stream_through_workerd() {
     let services = Arc::new(Streamed::default());
     let running = Running {
         arrived: None,
+        restart: None,
+        revision: 0,
         owner: String::new(),
         callers: Vec::new(),
         rpc: String::new(),
