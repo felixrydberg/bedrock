@@ -374,7 +374,13 @@ impl pb::actors_server::Actors for Actors {
                     .unwrap_or_else(|error| Err(Error::Handler(format!("alarm failed: {error}"))))
                     .map(|()| Vec::new()),
                 None => match request.socket.take() {
-                    Some(event) => awake.socket(*event).await,
+                    // In its own task too: a Gateway that stops or gives up meanwhile only loses the answer. Dropping an
+                    // event that runs would stop the object under every call queued behind it (#286).
+                    Some(event) => tokio::spawn(async move { awake.socket(*event).await })
+                        .await
+                        .unwrap_or_else(|error| {
+                            Err(Error::Handler(format!("socket event failed: {error}")))
+                        }),
                     None => awake.request(request).await,
                 },
             } {

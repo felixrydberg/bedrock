@@ -324,7 +324,7 @@ async fn a_message_its_gateway_gave_up_on_keeps_the_object() {
         client.send(Message::Text("slow".into())).await.unwrap();
         backend.message_entered.notified().await;
         let awake = fixture.hosts[0].acquire(&actor()).await.unwrap();
-        let queued = tokio::spawn(async move { awake.invoke(b"snapshot".to_vec()).await });
+        let mut queued = tokio::spawn(async move { awake.invoke(b"snapshot".to_vec()).await });
         // The Gateway closes the socket once it has given up.
         let ended = tokio::time::timeout(Duration::from_secs(3), client.next())
             .await
@@ -333,6 +333,9 @@ async fn a_message_its_gateway_gave_up_on_keeps_the_object() {
             matches!(ended, None | Some(Err(_)) | Some(Ok(Message::Close(_)))),
             "{ended:?}"
         );
+        // Time for the cancelled call to reach the host, where it must not end the message.
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut queued).await;
+        assert!(early.is_err(), "the message was cut off: {early:?}");
         backend.resume_message.notify_one();
         queued.await.unwrap().unwrap();
     })

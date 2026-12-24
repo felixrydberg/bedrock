@@ -636,8 +636,7 @@ impl Awake {
                         wall.min(Some(crate::sandbox::STATUS_WAIT))
                     }
                     Event::Request(_) => wall,
-                    // Its Gateway has given up by then and closed the socket. Its cancelled call drops the event sooner,
-                    // unless their connection broke without a word.
+                    // Its Gateway has given up by then and closed the socket. Its cancelled call drops no event.
                     Event::Socket(_) => self
                         .sockets
                         .as_ref()
