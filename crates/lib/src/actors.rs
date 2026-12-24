@@ -15,6 +15,7 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use tonic::Status;
 
+use crate::cdn;
 use crate::client::Client;
 use crate::replication::pb;
 
@@ -130,6 +131,10 @@ impl KindLabel {
 pub fn validate_event(request: &crate::volume::InvokeRequest) -> Result<(), Status> {
     if (request.socket.is_some() && (request.alarm_ms.is_some() || !request.payload.is_empty()))
         || (request.alarm_ms.is_some() && !request.payload.is_empty())
+        || (request.close.is_some()
+            && (request.socket.is_some()
+                || request.alarm_ms.is_some()
+                || !request.payload.is_empty()))
     {
         return Err(Status::invalid_argument("conflicting actor event fields"));
     }
@@ -338,9 +343,30 @@ impl Topology {
             None => Err(Error::UnknownRegion(code.to_owned())),
         }
     }
+
+    /// Every region's record, at `min_revision` or later.
+    pub async fn list(client: &Client, min_revision: u64) -> Result<Regions, Error> {
+        let prefix = TOPOLOGY_PREFIX.as_bytes();
+        let page = client
+            .list(SERVICE, DATASET, NAMESPACE, prefix, &[], 0, min_revision)
+            .await?;
+        // ponytail: one page; follow it once there are more than 1000 regions.
+        if page.more {
+            return malformed("more regions than one page holds");
+        }
+        (page.entries.iter())
+            .map(|(key, value)| {
+                let code = std::str::from_utf8(&key[prefix.len()..])
+                    .map_err(|e| Error::Malformed(e.to_string()))?;
+                Ok((code.to_owned(), Self::decode_record(code, value)?))
+            })
+            .collect()
+    }
 }
 
 /// `actor_ns/{id}`: the Worker class an actor namespace runs, its kind and its owner (#206).
+///
+/// A deleted namespace's ID can never be used again (#245): the volume keeps refusing every object of it.
 #[derive(Clone, PartialEq, Message)]
 pub struct ActorNamespace {
     #[prost(uint32, tag = "1")]
@@ -390,6 +416,14 @@ impl ActorNamespace {
             .map(|bytes| Self::decode_record(&bytes))
             .transpose()?;
         Ok((record, found.revision))
+    }
+
+    /// Removes actor namespace `id`'s record, once the volume refuses its objects everywhere. Safe to repeat.
+    pub async fn remove(bulks: &dyn cdn::Bulks, id: &str) -> Result<(), cdn::Error> {
+        let change = vec![(actor_ns_key(id), None)];
+        cdn::retry(|| bulks.commit(DATASET, NAMESPACE, change.clone(), None))
+            .await
+            .map(|_| ())
     }
 }
 

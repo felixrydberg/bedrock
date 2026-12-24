@@ -1,5 +1,6 @@
 //! The management and data APIs of a cell Gateway, under the Cloudflare paths, on the public listener under the Host
-//! `api_host`: D1 ([`crate::d1`]) and Queues ([`crate::queues`]). Any other Host is deployment traffic
+//! `api_host`: D1 ([`crate::d1`]), Queues ([`crate::queues`]) and `DELETE workers/durable_objects/namespaces/{id}` with
+//! permission `workers:write` ([`crate::namespaces`], #245). Any other Host is deployment traffic
 //! ([`crate::deployments`]), whose paths these routes never shadow.
 //!
 //! - **Admission.** Every request carries an API key (`Authorization: Bearer`), which [`Gateway::admit`] checks before the
@@ -10,7 +11,7 @@
 //! - **Management** writes the records ([`bedrock_lib::records`]) through the write API, so it needs `write_token`;
 //!   without one only D1 queries are served. That token grants every write `bedrock-api` takes, to a process that faces
 //!   the public.
-//! - **Delete** deletes the actor, then removes the record, and answers success once both are done. Both run even if the
+//! - **Delete** of a database or queue deletes the actor, then removes the record, and answers success once both are done. Both run even if the
 //!   client disconnects. There is no grace period and no undelete. A delete that is not confirmed leaves the record
 //!   listed and its name taken, and repeating it finishes it.
 //!
@@ -38,6 +39,7 @@ use tonic::{Code, Status};
 
 use crate::Gateway;
 use crate::deployments::host_of;
+use crate::namespaces;
 
 /// The largest request body.
 pub const BODY_LIMIT: usize = 10 << 20;
@@ -114,6 +116,16 @@ impl Api {
                 "Queues",
                 self.queues(method, route, &parts.uri, body, &admit).await,
             ),
+            ["workers", "durable_objects", "namespaces", id]
+                if method == "DELETE" && self.writes.is_some() =>
+            {
+                let deleted = async {
+                    let owner = admit(namespaces::WRITE)?;
+                    namespaces::delete(self, owner, id).await?;
+                    Ok(success(Value::Null, None))
+                };
+                ("Durable Objects", deleted.await)
+            }
             _ => ("the API", Err(no_route())),
         };
         answer.unwrap_or_else(|status| refused(name, status))

@@ -55,6 +55,39 @@ fn externally_supplied_limits_cannot_overflow_runtime_budgets() {
 }
 
 #[test]
+fn terminal_events_pass_a_lowered_attachment_limit() {
+    use pb::socket_event::Kind;
+    let limits = Limits {
+        attachment_bytes: 3,
+        ..Limits::default()
+    };
+    let sent = |kind: Kind| pb::SocketEvent {
+        connection: Some(pb::SocketConnection {
+            id: "0".repeat(32),
+            gateway: Some(crate::replication::Member {
+                service: GATEWAY.into(),
+                node_id: "node".into(),
+                cell: "cell".into(),
+                address: "address".into(),
+                region: "region".into(),
+                dc: "dc".into(),
+                ..Default::default()
+            }),
+        }),
+        kind: kind as i32,
+        frame: (kind == Kind::Message).then(Default::default),
+        attachment: vec![0; 4],
+        ..Default::default()
+    };
+    event(&sent(Kind::Close), &limits).unwrap();
+    event(&sent(Kind::Error), &limits).unwrap();
+    assert_eq!(
+        event(&sent(Kind::Message), &limits).unwrap_err().code(),
+        tonic::Code::ResourceExhausted
+    );
+}
+
+#[test]
 fn socket_messages_preserve_text_binary_and_size_boundaries() {
     let limits = Limits {
         frame_bytes: 3,
