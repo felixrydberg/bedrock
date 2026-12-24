@@ -12,7 +12,9 @@
 //! A third scenario (#107 / B-66) cuts the cell's leading relay off just before its followers apply the first owners, and
 //! wipes an owner that only the two lagging relays can answer for: it must not take its empty disk for a new node's.
 //!
-//! A fourth scenario (#268) cuts an owner off from the relays, but not from the hosts, until the relays replace it.
+//! A fourth scenario (#268) cuts an owner off from the relays, but not from the hosts, until the relays replace it; in a
+//! variant, one of the relays is cut off with it. A fifth cuts every owner off from the relays, briefly and then for
+//! longer: a short outage refuses no claim, and a long one stops only new claims.
 //!
 //! Every acknowledged commit is read back afterwards, and a seed replays the same trace. Replay one seed with
 //! `BEDROCK_VOLUME_CELL_SEED=42` and the documented simulation flags.
@@ -815,10 +817,131 @@ async fn stale_start() -> Vec<String> {
     trace
 }
 
+/// Opens another actor on `slots` and waits until every slot has its claim. A slot reads the topology before it takes a
+/// claim, so this gives each the route to Quicksilver, as a node that has served for a while has it; without one, a node
+/// cut off from the relays refuses every claim.
+async fn warm(observer: &NodeHandle, slots: [Slot; 3]) -> Writer {
+    observer
+        .spawn(async move {
+            let holder = pb::Holder {
+                cell: CELL.into(),
+                host: "observer".into(),
+            };
+            let host = Host::start(Arc::new(Peers::new(&Admin::new())), holder);
+            let writer = Writer::open(host, other(), slots, 0).await.unwrap();
+            // Long enough for the slot that was not needed to take the claim too.
+            sleep(Duration::from_secs(5)).await;
+            writer
+        })
+        .await
+        .unwrap()
+}
+
+fn other() -> pb::Actor {
+    pb::Actor {
+        id: format!("eu_d{}a", "c".repeat(24)),
+        ..actor()
+    }
+}
+
+/// How many of the first owners take a reservation of [`actor`] at `epoch`.
+async fn reserving(epoch: u64) -> usize {
+    let peers = Peers::new(&Admin::new());
+    let mut taken = 0;
+    for (_, ip) in &VOLUMES[..3] {
+        let channel = peers
+            .channel(
+                &format!("{ip}:7000"),
+                bedrock_lib::transport::Class::Control,
+            )
+            .unwrap();
+        let request = pb::ReserveRequest {
+            actor: Some(actor()),
+            epoch,
+            version: 0,
+        };
+        let mut slot = pb::volume_client::VolumeClient::new(channel);
+        let answer = tokio::time::timeout(Duration::from_secs(2), slot.reserve(request)).await;
+        taken += usize::from(
+            matches!(answer, Ok(Ok(a)) if a.get_ref().refused == pb::Refusal::None as i32),
+        );
+    }
+    taken
+}
+
+/// #268: every owner loses the relays. For 7 s none refuses a reservation: at worst the last confirmation was asked for 6
+/// s before the outage and the next one 6 s after it. Past [`repair::CONFIRMED`] they refuse, while an actor that is
+/// awake goes on committing, and once the relays are back they take reservations again.
+async fn relay_outage() -> Vec<String> {
+    let Cell {
+        relays,
+        nodes,
+        observer,
+        ..
+    } = boot(3).await;
+    let slots = observer
+        .spawn(async {
+            until("the first owners", Duration::from_secs(120), || async {
+                ready_owners(&directory().await).is_some_and(|o| o == ["v1", "v2", "v3"])
+            })
+            .await;
+            slots().await.expect("slots from the current routes")
+        })
+        .await
+        .unwrap();
+    let writer = warm(&observer, slots).await;
+    let net = NetSim::current();
+    let outage = |on: bool| {
+        for relay in &relays {
+            for node in &nodes {
+                for (a, b) in [(relay.id(), node.id()), (node.id(), relay.id())] {
+                    if on {
+                        net.clog_link(a, b);
+                    } else {
+                        net.unclog_link(a, b);
+                    }
+                }
+            }
+        }
+    };
+    let reserve = |epoch| observer.spawn(reserving(epoch));
+    let mut epoch = 0;
+    outage(true);
+    for second in 0..20 {
+        if second == 7 {
+            outage(false);
+        }
+        epoch += 1;
+        assert_eq!(reserve(epoch).await.unwrap(), 3, "refused at {second} s");
+        sleep(Duration::from_secs(1)).await;
+    }
+    outage(true);
+    sleep(repair::CONFIRMED + Duration::from_secs(1)).await;
+    assert_eq!(reserve(epoch + 1).await.unwrap(), 0, "taken unconfirmed");
+    observer
+        .spawn(async move {
+            let commit = writer.commit(change(1), None, 1);
+            let commit = tokio::time::timeout(Duration::from_secs(5), commit).await;
+            assert!(matches!(commit, Ok(Ok(_))), "an awake actor stopped");
+            assert!(writer.serving());
+        })
+        .await
+        .unwrap();
+    outage(false);
+    let mut waited = 0;
+    while reserve(epoch + 2 + waited).await.unwrap() < 3 {
+        waited += 1;
+        assert!(waited < 30, "refused after the outage");
+        sleep(Duration::from_secs(1)).await;
+    }
+    vec![format!("reservations again after {waited} s")]
+}
+
 /// #268: `v3` loses its relays but still answers hosts, and the relays give its range to `v4`. A host with the old
 /// routes claims the actor for the first time at `v1` and `v3` while one with the new routes claims it at `v2` and
-/// `v4`. Each has two of its three slots, so only `v3` can keep both from serving.
-async fn replaced_while_serving() -> Vec<String> {
+/// `v4`. Each has two of its three slots, so only `v3` can keep both from serving. With `minority`, `v3` still reaches
+/// one relay, which is cut off from the other two and goes on naming `v3`.
+async fn replaced_while_serving(minority: bool) -> Vec<String> {
     let Cell {
         relays,
         generations,
@@ -836,25 +959,9 @@ async fn replaced_while_serving() -> Vec<String> {
         })
     };
     let old = find(&observer).await.unwrap();
-    // A slot reads the topology before it takes a claim. Another actor's claim gives v3 the route to Quicksilver, as a
-    // node that has served for a while has it; without one v3 refuses every claim once it is cut off.
-    let warm = old.clone();
+    let writer = warm(&observer, old.clone()).await;
     observer
-        .spawn(async move {
-            let other = pb::Actor {
-                id: format!("eu_d{}a", "c".repeat(24)),
-                ..actor()
-            };
-            let holder = pb::Holder {
-                cell: CELL.into(),
-                host: "observer".into(),
-            };
-            let host = Host::start(Arc::new(Peers::new(&Admin::new())), holder);
-            let writer = Writer::open(host, other, warm, 0).await.unwrap();
-            // Long enough for the slot that was not needed to take the claim too.
-            sleep(Duration::from_secs(5)).await;
-            writer.release(0).await.unwrap();
-        })
+        .spawn(async move { writer.release(0).await.unwrap() })
         .await
         .unwrap();
     // Longer than a volume node takes to report the sizes that show its range whole.
@@ -864,8 +971,12 @@ async fn replaced_while_serving() -> Vec<String> {
         net.clog_link(a, b);
         net.clog_link(b, a);
     };
-    for relay in &relays {
+    let kept = usize::from(minority);
+    for relay in &relays[kept..] {
         cut(relay.id(), nodes[2].id());
+        for lone in &relays[..kept] {
+            cut(relay.id(), lone.id());
+        }
     }
     // The relays notice the silence after 30 s and drop v3 20 s later. A node that joins sooner is given ranges by a
     // planned move, which waits for v3.
@@ -1008,13 +1119,23 @@ fn a_wiped_owner_never_starts_fresh_from_relays_that_lag_its_assignment() {
 
 #[test]
 fn a_replaced_owner_cut_off_from_its_relays_lets_no_second_host_serve() {
+    for (seed, minority) in seeds().into_iter().flat_map(|s| [(s, false), (s, true)]) {
+        let run = || run_with(seed, move || replaced_while_serving(minority));
+        let first = run();
+        assert_eq!(first, run(), "seed {seed} changed its trace");
+        println!("volume cell (replaced owner, minority {minority}) seed {seed}: {first:?}");
+    }
+}
+
+#[test]
+fn a_short_relay_outage_refuses_no_claim_and_a_long_one_stops_no_awake_actor() {
     for seed in seeds() {
-        let first = run_with(seed, replaced_while_serving);
+        let first = run_with(seed, relay_outage);
         assert_eq!(
             first,
-            run_with(seed, replaced_while_serving),
+            run_with(seed, relay_outage),
             "seed {seed} changed its trace"
         );
-        println!("volume cell (replaced owner) seed {seed}: {first:?}");
+        println!("volume cell (relay outage) seed {seed}: {first:?}");
     }
 }

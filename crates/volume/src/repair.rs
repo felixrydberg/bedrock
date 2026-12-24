@@ -39,7 +39,8 @@ use crate::store::{self, Store};
 
 /// How long a node takes new reservations and claims after it asked a majority of its relays and they listed it as an
 /// owner of the range (#268). The relays may replace a node they cannot reach while hosts still reach it. A relay outage
-/// shorter than this goes unnoticed; a longer one stops new claims, not awake actors.
+/// of up to about 8 s goes unnoticed, as the node asks every 5 s and a call may hang for 5 s; one longer than this stops
+/// new claims, not awake actors.
 pub const CONFIRMED: Duration = Duration::from_secs(20);
 
 /// How long a repair waits after this node first tried it, which is after the data was lost or the relays replaced the
