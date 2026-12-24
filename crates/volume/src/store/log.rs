@@ -350,6 +350,7 @@ impl Store {
         }
         let mut new = pb::ClaimRecord {
             version: request.version,
+            // A repair can copy a promise beside a record of another kind: the log is the writer's (#243).
             kind: actor.kind,
             ..old.clone()
         };
@@ -693,6 +694,7 @@ impl Store {
             alarm_ms: alarm,
             flushed_alarm_ms: alarm,
             moved: old.moved.or(moved),
+            kind: actor.kind,
             // The dropped log ends below S3, which holds only committed entries and never a `DELETE`: a slot that knows
             // its `DELETE` committed is a tombstone, so it never flushes one.
             deleting: None,

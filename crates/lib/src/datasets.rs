@@ -106,7 +106,7 @@ pub fn open_engine(data_dir: &Path, dataset: &str) -> StorageResult<Arc<dyn Stor
                 })
             })?;
             let engine = open()?;
-            crate::health::storage::quarantine(&engine)?;
+            crate::health::storage::emptied(&engine)?;
             Ok(Arc::new(engine))
         }
         opened => Ok(Arc::new(opened?)),

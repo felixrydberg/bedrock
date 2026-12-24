@@ -187,23 +187,31 @@ impl Instance for Cron {
             if due > now {
                 continue;
             }
-            let worker = self
+            let started = self
                 .workers
                 .start(ExecutionSpec::Worker {
                     worker: state.worker.clone(),
                     deployment: deployment.clone(),
                     min_revision: state.revision,
                 })
-                .await?;
+                .await;
+            let worker = match started {
+                // Stopped while loading: a failed run, so the schedule moves on and the next tick does not repeat it.
+                Err(error @ Error::Limit(_)) => Err(error),
+                started => Ok(started?),
+            };
             runs.push((i, schedule.cron.clone(), due, worker));
         }
         // Together, so one alarm event takes at most one run's limit however many are due.
-        let runs = runs
-            .into_iter()
-            .map(|(i, cron, due, mut worker)| async move {
-                let run = tokio::time::timeout(cron::RUN_LIMIT, worker.scheduled(&cron, due));
-                (i, run.await)
-            });
+        let runs = runs.into_iter().map(|(i, cron, due, worker)| async move {
+            let run = async {
+                match worker {
+                    Ok(mut worker) => worker.scheduled(&cron, due).await,
+                    Err(error) => Err(error),
+                }
+            };
+            (i, tokio::time::timeout(cron::RUN_LIMIT, run).await)
+        });
         for (i, outcome) in join_all(runs).await {
             let (worker, cron) = (&state.worker, &state.schedules[i].cron);
             match outcome {

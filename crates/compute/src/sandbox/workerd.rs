@@ -140,6 +140,13 @@ impl Sandbox for Workerd {
                 "workerd.dir {root:?} must be a directory of this user that no one else can write"
             )));
         }
+        // Without it the watchdog would see nothing and enforce nothing.
+        if cfg!(target_os = "linux") && cpu(std::process::id()).is_none() {
+            return Err(Error::Handler(
+                "cannot enforce limits: /proc/<pid>/task/<pid>/schedstat is unreadable (CONFIG_SCHED_INFO)"
+                    .into(),
+            ));
+        }
         self.reclaim.call_once(|| reclaim(Path::new(root)));
         // Short names: the socket paths must fit in 107 bytes. Created anew and private, so never another launch's or
         // another host's.

@@ -13,7 +13,7 @@
 #![cfg(madsim)]
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ use bedrock_lib::cdn::Hash;
 use bedrock_lib::deploy::{Binding, Deployment, Limit, Settings};
 use bedrock_lib::placement::{Owner, State};
 use bedrock_lib::storage::StorageEngine;
-use bedrock_lib::storage::sim::{Fingerprint, SimEngine};
+use bedrock_lib::storage::sim::{Access, Fault, Fingerprint, SimEngine};
 use bedrock_lib::transport::{Peers, tls};
 use bedrock_lib::volume::volume_server::VolumeServer;
 use bedrock_lib::volume::{self as pb};
@@ -221,6 +221,13 @@ fn sandbox() -> TestSandbox {
             async move {
                 let request = match call {
                     Call::Alarm(at) => {
+                        sql(&*host, &["CREATE TABLE IF NOT EXISTS nap (n INTEGER)"]).await?;
+                        let napping = sql(&*host, &["SELECT count(*) FROM nap"]).await?;
+                        if napping[0]["rows"][0][0] != 0 {
+                            sleep(Duration::from_secs(40)).await;
+                            sql(&*host, &["DELETE FROM nap"]).await?;
+                            return Ok(pb::HttpResponse::default());
+                        }
                         let doomed = [
                             "CREATE TABLE IF NOT EXISTS doom (n INTEGER)",
                             "SELECT count(*) FROM doom",
@@ -241,6 +248,42 @@ fn sandbox() -> TestSandbox {
                     Call::Fetch(request) => request,
                 };
                 let url = request.url;
+                if url.ends_with("/nap") {
+                    sql(
+                        &*host,
+                        &[
+                            "CREATE TABLE IF NOT EXISTS nap (n INTEGER)",
+                            "INSERT INTO nap VALUES (1)",
+                        ],
+                    )
+                    .await?;
+                    let at = Some(bedrock_lib::wall_ms() + 500);
+                    host.handle(HostOp::SetAlarm { at }, Bytes::new()).await?;
+                    return Ok(pb::HttpResponse {
+                        body: b"0".to_vec(),
+                        ..Default::default()
+                    });
+                }
+                // A write in the event's last moment.
+                if url.ends_with("/stuck") {
+                    sleep(Duration::from_millis(29_900)).await;
+                    let write = ["CREATE TABLE IF NOT EXISTS s (n INTEGER)"];
+                    sql(&*host, &write).await?;
+                    return Ok(pb::HttpResponse::default());
+                }
+                // Sets the pending alarm again, at the very same time.
+                if url.ends_with("/again") {
+                    let HostReply::Json(at) = host.handle(HostOp::GetAlarm, Bytes::new()).await?
+                    else {
+                        unreachable!()
+                    };
+                    let at = at.as_u64();
+                    host.handle(HostOp::SetAlarm { at }, Bytes::new()).await?;
+                    return Ok(pb::HttpResponse {
+                        body: b"0".to_vec(),
+                        ..Default::default()
+                    });
+                }
                 if url.ends_with("/doom") {
                     sql(
                         &*host,
@@ -365,6 +408,16 @@ fn sandbox() -> TestSandbox {
                     assert!(failed.is_err());
                     if url.ends_with("/kv-uncaught") {
                         failed?;
+                    }
+                }
+                if url.ends_with("/too-large") {
+                    let rows = [
+                        "CREATE TABLE IF NOT EXISTS b (v BLOB)",
+                        "INSERT INTO b VALUES (zeroblob(110000000))",
+                    ];
+                    match sql(&*host, &rows).await {
+                        Err(Error::Handler(detail)) => assert!(detail.contains("SQLITE_TOOBIG")),
+                        other => panic!("an oversized transaction answered {other:?}"),
                     }
                 }
                 Ok(pb::HttpResponse {
@@ -511,6 +564,12 @@ async fn scenario() -> u64 {
                 other => panic!("an uncaught KV failure answered {other:?}"),
             }
             assert_eq!(count(&host).await.unwrap(), woken + 5);
+            // A transaction over the volume entry cap is the code's error, and the object keeps serving.
+            assert_eq!(
+                request(&host, "https://object/too-large").await.unwrap(),
+                woken + 6
+            );
+            assert_eq!(count(&host).await.unwrap(), woken + 7);
             // A Worker request: same bundle, same adapter, no actor.
             let mut worker = executor
                 .start(ExecutionSpec::Worker {
@@ -569,9 +628,16 @@ async fn stub(executor: &SandboxExecutor, worker: &str, namespace: &str) -> Resu
 }
 
 async fn limits() {
+    // While set, the slots answer heartbeats but store nothing.
+    let full = Arc::new(AtomicBool::new(false));
     let _slots: Vec<NodeHandle> = (0..3)
         .map(|i| {
-            let disk = SimEngine::new(&format!("volume-{i}"), Arc::new(|_| None), None, false);
+            let full = full.clone();
+            let faults = move |access| {
+                (access == Access::Write && full.load(Ordering::SeqCst))
+                    .then_some(Fault::Unavailable)
+            };
+            let disk = SimEngine::new(&format!("volume-{i}"), Arc::new(faults), None, false);
             slot_node(i, Arc::new(disk))
         })
         .collect();
@@ -638,9 +704,40 @@ async fn limits() {
             sleep(Duration::from_secs(2)).await;
             eventually(&host).await;
 
+            // A request queued behind a long alarm is refused at its own wall time, not when the alarm ends.
+            request(&host, "https://object/nap").await.unwrap();
+            sleep(Duration::from_secs(2)).await;
+            let started = bedrock_lib::monotonic_now();
+            match request(&host, "https://object/").await {
+                Err(Error::Handler(detail)) => assert!(detail.contains("waited"), "{detail}"),
+                other => panic!("a queued request answered {other:?}"),
+            }
+            assert_eq!(started.elapsed().as_secs(), 30);
+            sleep(Duration::from_secs(15)).await;
+            eventually(&host).await;
+
+            // A write that cannot reach its quorum holds the answer only until the drain ends, though the lease stays.
+            let cut = async {
+                sleep(Duration::from_millis(29_800)).await;
+                full.store(true, Ordering::SeqCst);
+            };
+            let started = bedrock_lib::monotonic_now();
+            let (stuck, ()) = tokio::join!(request(&host, "https://object/stuck"), cut);
+            assert!(matches!(stuck, Err(Error::Limit(Limit::Wall))), "{stuck:?}");
+            assert!(
+                started.elapsed() < Duration::from_millis(32_500),
+                "{:?}",
+                started.elapsed()
+            );
+            sleep(Duration::from_secs(15)).await;
+            full.store(false, Ordering::SeqCst);
+            eventually(&host).await;
+
             request(&host, "https://object/doom").await.unwrap();
             // Three of the seven runs: at 0.5 s, then 2 s and 4 s later.
             woken(&host, 10).await;
+            // The same time set again is a new alarm, with all its retries.
+            request(&host, "https://object/again").await.unwrap();
         })
         .await
         .unwrap();
@@ -653,7 +750,11 @@ async fn limits() {
             woken(&host, 150).await;
             let runs = request(&host, "https://object/alarms").await.unwrap();
             let next = request(&host, "https://object/alarm-at").await.unwrap();
-            assert_eq!((runs, next), (7, 0), "six retries, then dropped");
+            assert_eq!(
+                (runs, next),
+                (10, 0),
+                "three runs, then six retries of the alarm set again"
+            );
         })
         .await
         .unwrap();

@@ -71,7 +71,8 @@ Timer == /\ holder = "live" /\ running = 0 /\ Due(alarm) /\ running' = alarm
 \* Only an acknowledged handler commit clears or reschedules; a crash beforehand keeps it. A quorum acknowledges
 \* the entry, but the slots learn that it committed only from the holder's next append or heartbeat.
 Commit(t) == /\ holder = "live" /\ running # 0 /\ t \in {0, 2}
-             /\ alarm' = t /\ durable' = t /\ running' = 0 /\ learned' = FALSE /\ strikes' = 0 /\ stops' = 0
+             /\ alarm' = t /\ durable' = t /\ running' = 0 /\ learned' = FALSE /\ stops' = 0
+             /\ strikes' = IF Bug = "stale-strikes" THEN strikes ELSE 0
              /\ UNCHANGED <<clock, holder, expired, wake, valid, lateOnly, known>>
 \* The stop and its strike are one entry. 2 stands for the retry's later time.
 Exhausted == strikes >= (IF Bug = "early-drop" THEN MaxRetries - 1 ELSE MaxRetries)

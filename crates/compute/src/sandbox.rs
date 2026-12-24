@@ -46,9 +46,13 @@
 //!
 //! Limits (S-26): one storage op's SQL stops after 30 s and answers at most about 50 MB. An event runs at most its
 //! bundle's wall time ([`deploy::Limits`], an alarm handler [`ALARM_WALL`]), counted from when it reached this host; then no
-//! further op is accepted and it fails with [`Error::Limit`]. The adapter bounds CPU stalls and memory by killing the
+//! further op is accepted and it fails with [`Error::Limit`]. A write still in its quorum is waited for [`DRAIN`] longer,
+//! then the object gives its storage up. A caller's hop allows 60 s from the send, cold start included, so a cold start
+//! before a long event can end the hop first, with a transport error. The adapter bounds CPU stalls and memory by killing the
 //! process, so every event running there fails with that limit. Ops already committed stay. An alarm a limit stopped is
-//! retried after 2 to 64 s and dropped after [`ALARM_RETRIES`] retries. A stub `fetch` to an object that waits for this
+//! retried after 2 to 64 s and dropped after [`ALARM_RETRIES`] retries; a CPU or memory kill counts for every alarm it
+//! stopped, also one another event caused, as the host cannot tell whose it was. Setting or clearing an alarm, or
+//! completing it, starts the count anew. A stub `fetch` to an object that waits for this
 //! event (itself, or one that called it) is refused, as it would wait on its own input gate; two events that call each
 //! other's objects independently end by the time limit.
 
@@ -81,6 +85,7 @@ use tokio::sync::{OnceCell, RwLock, Semaphore};
 use tonic::{Request, Response, Status};
 
 use crate::actors::storage::{self, Storage};
+use crate::actors::volume;
 use crate::bindings::{self, KvOp};
 use crate::builtin::d1;
 use crate::runtime::{Batch, Error, ExecutionSpec, Executor, Instance, MessageOutcome};
@@ -339,7 +344,7 @@ impl std::fmt::Debug for AssetBody {
     }
 }
 
-/// One call's `ASSETS` bodies: what is left of its [`ASSET_BUDGET`], and whether it has ended.
+/// One call's `ASSETS` bodies: what is left of its [`ASSET_BUDGET`], and whether the call has ended.
 struct Bodies {
     budget: Arc<Semaphore>,
     ended: Arc<AtomicBool>,
@@ -889,13 +894,11 @@ impl Running {
         let deadline = self.arrived.unwrap_or(now) + wall;
         // Nothing ran, so the instance is sound: not a limit stop, which would end its wake.
         if deadline <= now {
-            return Err(Error::Handler(
-                "the event waited for the object past its wall-time limit".into(),
-            ));
+            return Err(Error::Handler(WAITED.into()));
         }
         let gate = Arc::new(Gate {
             host: self.host.clone(),
-            open: RwLock::new(true),
+            ops: RwLock::new(()),
             failed: Mutex::new(None),
             d1_queries: AtomicU64::new(0),
             kv_ops: AtomicU64::new(0),
@@ -903,26 +906,40 @@ impl Running {
             deadline,
             callers,
         });
-        let reply = {
+        let (reply, drained) = {
             let mut running = std::pin::pin!(self.loaded.call(&self.target, call, gate.clone()));
-            tokio::select! {
+            let early = tokio::select! {
                 biased;
-                reply = &mut running => reply,
-                () = tokio::time::sleep_until(deadline) => {
-                    // Polled on while the ops in flight finish: none is cancelled, and no new one starts.
-                    let mut closed = std::pin::pin!(async { *gate.open.write().await = false });
-                    tokio::select! {
+                reply = &mut running => Some(reply),
+                () = tokio::time::sleep_until(deadline) => None,
+            };
+            // The output gate: wait for every op of this call and refuse later ones.
+            let drain = (deadline + DRAIN).saturating_duration_since(bedrock_lib::monotonic_now());
+            let mut closed = std::pin::pin!(tokio::time::timeout(drain, async {
+                let _none = gate.ops.write().await;
+                gate.bodies.ended.store(true, Ordering::Release);
+            }));
+            match early {
+                Some(reply) => (reply, closed.await),
+                // Polled on while the ops in flight finish: none is cancelled, and no new one starts.
+                None => {
+                    let drained = tokio::select! {
                         biased;
-                        () = &mut closed => {}
+                        drained = &mut closed => drained,
                         _ = &mut running => closed.await,
-                    }
-                    Err(Error::Limit(Limit::Wall))
+                    };
+                    (Err(Error::Limit(Limit::Wall)), drained)
                 }
             }
         };
-        // The output gate: wait for every op of this call, refuse later ones, and fail the event if storage failed.
-        *gate.open.write().await = false;
-        gate.bodies.ended.store(true, Ordering::Release);
+        // A write is stuck in its quorum, and the caller's hop ends soon: give the storage up, which stops the object.
+        if drained.is_err() {
+            gate.bodies.ended.store(true, Ordering::Release);
+            if let Some(storage) = &self.host.storage {
+                storage.fence();
+            }
+            return Err(Error::Limit(Limit::Wall));
+        }
         // Nothing ran, and a Worker keeps no instance in the process that could be lost.
         if matches!(
             (&self.target, &reply),
@@ -1006,6 +1023,10 @@ impl Instance for Running {
         Ok(outcomes)
     }
 
+    fn wall(&self) -> Option<Duration> {
+        Some(self.host.settings.limits.unwrap_or_default().wall())
+    }
+
     async fn scheduled(&mut self, cron: &str, at_ms: u64) -> Result<(), Error> {
         let cron = cron.to_owned();
         self.run(Call::Scheduled { cron, at: at_ms }, Vec::new())
@@ -1017,7 +1038,11 @@ impl Instance for Running {
         self.host.alarm_written.store(false, Ordering::Relaxed);
         let ran = self.run(Call::Alarm(at_ms), Vec::new()).await;
         if let Err(error) = ran {
-            if matches!(error, Error::Limit(_)) && self.pending(at_ms)? {
+            // A storage given up takes no strike.
+            if matches!(error, Error::Limit(_))
+                && self.pending(at_ms)?
+                && self.host.storage()?.serving()
+            {
                 strike(self.host.storage()?, at_ms).await?;
             }
             return Err(error);
@@ -1025,11 +1050,7 @@ impl Instance for Running {
         // The handler ran. Clear the alarm unless it wrote one, even at the same time; a kill before the clear fires
         // it again, so alarms are at least once, as Cloudflare's are.
         if self.pending(at_ms)? {
-            self.host
-                .storage()?
-                .sql_with_alarm(|_| Ok(()), None)
-                .await?
-                .map_err(sql)?;
+            set_alarm(self.host.storage()?, None).await?;
         }
         Ok(())
     }
@@ -1043,15 +1064,32 @@ impl Running {
     }
 }
 
+const ALARM_TABLE: &str =
+    "CREATE TABLE IF NOT EXISTS _cf_ALARM (at INTEGER NOT NULL, strikes INTEGER NOT NULL)";
+
+/// Sets or clears the alarm and, in the same entry, the count of limit stops, which was the replaced alarm's.
+async fn set_alarm(storage: &Storage, at_ms: Option<u64>) -> Result<(), Error> {
+    storage
+        .sql_with_alarm(
+            |tx| {
+                tx.execute(ALARM_TABLE, [])?;
+                // A `WHERE`, so an empty table is not rewritten by every `setAlarm`.
+                tx.execute("DELETE FROM _cf_ALARM WHERE strikes > 0", [])
+                    .map(drop)
+            },
+            at_ms,
+        )
+        .await?
+        .map_err(sql)
+}
+
 /// Counts a limit stop of the alarm at `at_ms` and moves it, or drops it after the last retry, in one entry. The count
 /// is of this alarm: a row whose time is not the alarm's is left from an earlier one.
 async fn strike(storage: &Storage, at_ms: u64) -> Result<(), Error> {
-    const TABLE: &str =
-        "CREATE TABLE IF NOT EXISTS _cf_ALARM (at INTEGER NOT NULL, strikes INTEGER NOT NULL)";
     let at = at_ms.cast_signed();
     let strikes: u32 = storage
         .sql(|tx| {
-            tx.execute(TABLE, [])?;
+            tx.execute(ALARM_TABLE, [])?;
             tx.query_row("SELECT strikes FROM _cf_ALARM WHERE at = ?1", [at], |row| {
                 row.get(0)
             })
@@ -1079,10 +1117,11 @@ async fn strike(storage: &Storage, at_ms: u64) -> Result<(), Error> {
         .map_err(sql)
 }
 
-/// One call's view of the host: ops run while it is open.
+/// One call's view of the host: ops run until it has ended.
 struct Gate {
     host: Arc<Host>,
-    open: RwLock<bool>,
+    /// Read by every op while it runs.
+    ops: RwLock<()>,
     failed: Mutex<Option<Error>>,
     d1_queries: AtomicU64,
     kv_ops: AtomicU64,
@@ -1095,8 +1134,8 @@ struct Gate {
 #[async_trait]
 impl HostChannel for Gate {
     async fn handle(&self, op: HostOp, body: Bytes) -> Result<HostReply, Error> {
-        let open = self.open.read().await;
-        if !*open {
+        let _running = self.ops.read().await;
+        if self.bodies.ended.load(Ordering::Acquire) {
             return Err(Error::Handler("the event has finished".into()));
         }
         if matches!(op, HostOp::D1 { .. })
@@ -1185,6 +1224,9 @@ type ActorKey = (String, String);
 const CALLERS: &str = "bedrock-callers";
 const MAX_CALLERS: usize = 16;
 const STUB_MARGIN: Duration = Duration::from_secs(1);
+/// How long past its wall time an event waits for the ops in flight: a caller's hop allows 5 s past the longest.
+const DRAIN: Duration = Duration::from_secs(2);
+pub(crate) const WAITED: &str = "the event waited for the object past its wall-time limit";
 /// Retries of an alarm handler a limit stopped, as Cloudflare's.
 pub const ALARM_RETRIES: u32 = 6;
 
@@ -1240,7 +1282,14 @@ impl Host {
         f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
     ) -> Result<R, Error> {
         let at = (bedrock_lib::monotonic_now() + SQL_LIMIT).min(until);
-        Ok(self.storage()?.sql_until(at, f).await?.map_err(sql)?.0)
+        match self.storage()?.sql_until(at, f).await {
+            // Nothing was appended and the writer still serves: the code gets an error it can catch, as for D1, where
+            // a volume error would stop the object.
+            Err(volume::Error::TooLarge(bytes)) => Err(Error::Handler(format!(
+                "SQL: the transaction's changes ({bytes} bytes) exceed the maximum size: SQLITE_TOOBIG"
+            ))),
+            ran => Ok(ran?.map_err(sql)?.0),
+        }
     }
 
     async fn handle(
@@ -1289,10 +1338,7 @@ impl Host {
             HostOp::GetAlarm => json!(self.storage()?.alarm_ms()),
             HostOp::SetAlarm { at } => {
                 self.alarm_written.store(true, Ordering::Relaxed);
-                self.storage()?
-                    .sql_with_alarm(|_| Ok(()), at)
-                    .await?
-                    .map_err(sql)?;
+                set_alarm(self.storage()?, at).await?;
                 Json::Null
             }
         };

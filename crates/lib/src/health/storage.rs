@@ -22,7 +22,8 @@
 //! - **Restarts.** Quarantine is recorded in the engine itself, so a process that stops before its rebuild finishes starts
 //!   quarantined rather than serving damage nothing would notice: the whole instance, or the ranges a narrowed record
 //!   lists. A record that cannot be read as ranges means the whole instance. A rebuild removes it once it validated.
-//!   Recording is best effort, since the failing disk may refuse it.
+//!   Recording is best effort, since the failing disk may refuse it, except in an instance that was emptied: a full rebuild
+//!   writes the record in the same commit that empties it ([`emptied`], #227).
 //!
 //! Processes are per service, so a broken CDN cache disk never marks the same machine's KV node unhealthy.
 
@@ -50,6 +51,12 @@ const WHOLE: u64 = 1;
 const NARROWED: u64 = 2;
 /// `health:quarantined:{start:016x}-{end:016x}`, one per range holding discarded damage.
 const LISTED: &str = "health:quarantined:";
+/// The revision that records that the engine was emptied once, and with it which ranges it held. It outlives the
+/// quarantine: the directory may still list the node as ready for a range it no longer knows, so a range opened without
+/// stored progress is never taken for a new one here (#227).
+// ponytail: never cleared, so every later range of this engine bootstraps instead of replaying from revision 1; clear it
+// once the directory confirms the node's set if those recoveries compete for relay slots.
+pub const EMPTIED: &str = "health:emptied";
 
 /// `kv.md` §16: `Unhealthy` data cannot be trusted; `Rebuilding` is being restored and validated. Neither is served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EncodeLabelValue)]
@@ -403,6 +410,16 @@ pub fn quarantine(engine: &dyn StorageEngine) -> StorageResult<()> {
     engine.write(mark)
 }
 
+/// Records in an empty `engine` that it replaces one that held data: quarantined whole until a rebuild validated it, with
+/// the whole hash space listed as discarded, so new damage cannot narrow the quarantine to less, and [`EMPTIED`].
+pub fn emptied(engine: &dyn StorageEngine) -> StorageResult<()> {
+    let mut mark = WriteBatch::default();
+    mark.set_revision(EMPTIED, 1)
+        .set_revision(QUARANTINED, WHOLE)
+        .set_revision(format!("{LISTED}{:016x}-{:016x}", 0, 0), 1);
+    engine.write(mark)
+}
+
 /// Records in `engine` that `ranges` hold discarded damage, while the whole instance stays quarantined; with `narrowed`,
 /// that only the listed ranges stay quarantined.
 pub fn list(engine: &dyn StorageEngine, ranges: &[Range], narrowed: bool) -> StorageResult<()> {
@@ -585,6 +602,20 @@ impl Monitored {
         result
     }
 
+    /// Writes a batch that removes the quarantine record, unless new damage quarantined the source meanwhile. Such damage
+    /// is recorded only after the state changed, which waits for this write: the removal never takes the newer record with
+    /// it (#227).
+    fn release(&self, batch: WriteBatch) -> StorageResult<()> {
+        let written = {
+            let status = self.source.status.lock().unwrap();
+            if status.state == State::Unhealthy {
+                return Err(self.quarantined_error());
+            }
+            self.inner.write(batch)
+        };
+        self.call(|| written)
+    }
+
     fn failed(&self, error: &StorageError) {
         if self.health.failed(&self.source, error, false)
             && let Err(error) = quarantine(self.inner.as_ref())
@@ -629,6 +660,9 @@ impl StorageEngine for Monitored {
                     WriteOp::DeleteRange(range) => self.gate(Some(range))?,
                 }
             }
+        }
+        if batch.revisions.get(QUARANTINED) == Some(&None) {
+            return self.release(batch);
         }
         self.call(|| self.inner.write(batch))
     }

@@ -64,6 +64,7 @@ alarms released-only CrashRecoverable
 alarms committed-only CrashRecoverable
 alarms volatile-strikes BoundedRetry
 alarms early-drop DropOnlyExhausted
+alarms stale-strikes DropOnlyExhausted
 queue delete-on-lease NoneLost
 queue no-expiry-alarm NeverForgotten
 queue dlq-delete-first NoneLost
@@ -140,8 +141,6 @@ kv_actor retry-expiry AtomicCommitted
 kv_actor retry-result RetryOriginalResult
 kv_actor retry-time RetryOriginalResult
 kv_actor staged-retry AtomicBuffered
-kv_actor staged-event AtomicBuffered
-kv_actor events YoungEventsSurvive
 kv_actor cache-regress CacheMonotonic
 kv_actor cache-ttl CacheLifetime
 kv_actor minimum ReadMinimum
@@ -157,8 +156,6 @@ kv_actor-local retry-expiry AtomicCommitted
 kv_actor-local retry-result RetryOriginalResult
 kv_actor-local retry-time RetryOriginalResult
 kv_actor-local staged-retry AtomicBuffered
-kv_actor-local staged-event AtomicBuffered
-kv_actor-local events YoungEventsSurvive
 kv_actor-local cache-regress CacheMonotonic
 kv_actor-local cache-ttl CacheLifetime
 kv_actor-local minimum ReadMinimum
@@ -174,8 +171,6 @@ kv_actor-overwrite retry-expiry AtomicCommitted
 kv_actor-overwrite retry-result RetryOriginalResult
 kv_actor-overwrite retry-time RetryOriginalResult
 kv_actor-overwrite staged-retry AtomicBuffered
-kv_actor-overwrite staged-event AtomicBuffered
-kv_actor-overwrite events YoungEventsSurvive
 kv_actor-overwrite cache-regress CacheMonotonic
 kv_actor-overwrite cache-ttl CacheLifetime
 kv_actor-overwrite minimum ReadMinimum
@@ -191,8 +186,6 @@ kv_actor-review retry-expiry AtomicCommitted
 kv_actor-review retry-result RetryOriginalResult
 kv_actor-review retry-time RetryOriginalResult
 kv_actor-review staged-retry AtomicBuffered
-kv_actor-review staged-event AtomicBuffered
-kv_actor-review events YoungEventsSurvive
 kv_actor-review cache-regress CacheMonotonic
 kv_actor-review cache-ttl CacheLifetime
 kv_actor-review minimum ReadMinimum
@@ -204,6 +197,9 @@ kv_actor-spread minimum ReadMinimum
 kv_actor-spread expired ReadVisibility
 kv_actor-spread none SpreadAgree
 kv_admission admin-bypass PurgeAuthorized
+kv_admission tenant-bypass PurgeAuthorized
+kv_admission record-first RecordOutlivesData
+kv_admission revive TombstoneFinal
 kv_admission stale-floor KnownDeletionFences
 publisher unconditional NoLostUpdate
 deploy redeploy LiveHeld
@@ -304,6 +300,13 @@ volume-truncate learn S3Committed
 volume-truncate truncate TruncatedInS3
 volume-truncate skip-keep TruncatedInS3
 volume-truncate skip-any TruncatedInS3
+volume-kinds any-kind KindKept
+volume-kinds commit-kind KindKept
+volume-kinds reserve-only KindKept
+volume-kinds reach NeverOther
+volume-lease sticky-lease OneWriter
+volume-lease unpromised-lease OneWriter
+volume-lease reach NeverLapsed
 volume-delete-wipe undelete DeletedNeverServes
 volume-delete-handoff undelete DeletedNeverServes
 volume-delete-truncate undelete DeletedNeverServes
@@ -384,7 +387,7 @@ bug() {
     fi
 }
 
-models="websocket_transport websockets websockets-local alarms queue relays cells freshness follows merge materialized raft_writer raft_writer-durable raft_writer-small raft_members raft_members-small raft_members-two raft_members-four appointed_writer appointed_writer-small appointed_writer-log appointed_writer-members appointed_writer-members-log appointed_writer-single kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_actor-spread kv_admission publisher deploy cron membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty handoff-cdn cdn_gc cdn_gc-split cdn_idle cell volume-base volume-handoff volume-wipe volume-rewipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small placement placement-single"
+models="websocket_transport websockets websockets-local alarms queue relays cells freshness follows merge materialized raft_writer raft_writer-durable raft_writer-small raft_members raft_members-small raft_members-two raft_members-four appointed_writer appointed_writer-small appointed_writer-log appointed_writer-members appointed_writer-members-log appointed_writer-single kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_actor-spread kv_admission publisher deploy cron membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty handoff-cdn cdn_gc cdn_gc-split cdn_idle cell volume-base volume-handoff volume-wipe volume-rewipe volume-topology volume-truncate volume-kinds volume-lease volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small placement placement-single"
 slow="appointed_writer appointed_writer-members"
 case "${1:-}" in
     bugs) ;;

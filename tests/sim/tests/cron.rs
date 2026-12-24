@@ -127,6 +127,8 @@ struct Log {
     overtaken: bool,
     /// The deployment each start ran.
     started: Vec<String>,
+    /// [`TestSandbox::over_limit`] of every host.
+    over_limit: Arc<AtomicBool>,
 }
 
 struct Platform(Client, Arc<Mutex<Log>>);
@@ -176,6 +178,7 @@ impl Services for Platform {
 fn workers(log: Arc<Mutex<Log>>) -> Arc<SandboxExecutor> {
     let mut sandbox = TestSandbox::default();
     let dead = sandbox.dead.clone();
+    sandbox.over_limit = log.lock().unwrap().over_limit.clone();
     let platform = Platform(client(), log.clone());
     sandbox.code.insert(
         BUNDLE.to_vec(),
@@ -647,6 +650,16 @@ async fn scenario() -> Vec<String> {
                     .await
                     .unwrap_err();
             assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+
+            // A bundle stopped while loading fails its run: the schedule moves on instead of launching it until it loads.
+            let over = log.lock().unwrap().over_limit.clone();
+            over.store(true, Ordering::SeqCst);
+            let cut = bedrock_lib::wall_ms();
+            sleep(Duration::from_secs(360)).await;
+            let from = log.lock().unwrap().runs.len();
+            over.store(false, Ordering::SeqCst);
+            let next = runs(&log, from, 1).await;
+            assert!(next[0].at > cut + 4 * MINUTE, "{next:?} after {cut}");
 
             // A deployment without schedules stops them.
             activate(&deployer, "none").await;

@@ -434,7 +434,6 @@ async fn scenario(multicell: bool) -> Vec<String> {
         home_region: "eu".into(),
         storage: format!("kv/{kv_namespace}"),
         cache_ttl_seconds: 60,
-        state: kv::Lifecycle::Active as i32,
         created_at: 1,
         ..Default::default()
     };

@@ -277,7 +277,11 @@ impl Inner {
             Ok(writer) => writer,
             Err(error) => {
                 self.placement.failed(actor, version, &error);
-                return Err(error.into());
+                return Err(match error {
+                    // As when the actor is awake (#243).
+                    volume::Error::WrongKind => crate::sandbox::no_namespace(&actor.namespace),
+                    error => error.into(),
+                });
             }
         };
         let kind = KindLabel::of(actor.kind);
@@ -313,6 +317,7 @@ impl Inner {
             kind: actor.kind,
             lateness: self.metrics.lateness.get_or_create(&kind).clone(),
             storage: Mutex::new(Some(storage)),
+            wall: instance.wall(),
             instance: tokio::sync::Mutex::new(Some(instance)),
             last: Mutex::new(bedrock_lib::monotonic_now()),
             busy: AtomicUsize::new(0),
@@ -506,6 +511,8 @@ pub struct Awake {
     lateness: Histogram,
     /// `None` once stopped.
     storage: Mutex<Option<Storage>>,
+    /// [`Instance::wall`], readable while an event holds the gate.
+    wall: Option<std::time::Duration>,
     /// The input gate: one event at a time. `None` once stopped.
     instance: tokio::sync::Mutex<Option<Box<dyn Instance>>>,
     last: Mutex<Instant>,
@@ -536,6 +543,13 @@ impl Awake {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+    /// Stops serving.
+    fn take(&self) -> Option<Storage> {
+        self.storage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
     /// Whether this holder may still answer: not stopped, and its writer still serving.
     pub fn serving(&self) -> bool {
@@ -603,7 +617,17 @@ impl Awake {
             };
             let arrived = bedrock_lib::monotonic_now();
             let result = {
-                let mut instance = self.instance.lock().await;
+                let gate = self.instance.lock();
+                // A queued request is refused at its own deadline; the event ahead of it keeps the gate.
+                let mut instance = match self.wall {
+                    Some(wall) if matches!(event, Event::Request(_)) => tokio::time::timeout(
+                        (arrived + wall).saturating_duration_since(bedrock_lib::monotonic_now()),
+                        gate,
+                    )
+                    .await
+                    .map_err(|_| Error::Handler(crate::sandbox::WAITED.into()))?,
+                    _ => gate.await,
+                };
                 // Register before checking serving, so stop cannot miss an alarm entering its handler.
                 let stopped = self.stopped.notified();
                 tokio::pin!(stopped);
@@ -674,6 +698,10 @@ impl Awake {
                         "the instance no longer serves".into(),
                     ))),
                 };
+                // Before the gate opens: a queued event must not run on an instance a stopped handler may still change.
+                if matches!(result, Err(Error::Volume(_) | Error::Limit(_))) {
+                    drop(self.take());
+                }
                 match result {
                     Ok(_) if !self.serving() => Err(Error::Volume(volume::Error::Fenced(
                         "the writer stopped serving during the call".into(),
@@ -694,11 +722,7 @@ impl Awake {
     /// Drops the instance and returns the storage, once no event runs.
     async fn stop(&self) -> Option<Storage> {
         // Stop serving before cancellation: a timer finishing its own failed event may abort itself at the gate.
-        let storage = self
-            .storage
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let storage = self.take();
         // Wake hints can run outside the holder timer; cancel their handler before waiting for the gate.
         self.stopped.notify_waiters();
         if let Some(timer) = self.timer.get() {
@@ -720,13 +744,7 @@ struct Busy<'a> {
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
         if self.armed {
-            drop(
-                self.awake
-                    .storage
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take(),
-            );
+            drop(self.awake.take());
         }
         self.awake.touch();
         self.awake.busy.fetch_sub(1, Ordering::Relaxed);
