@@ -379,8 +379,7 @@ impl Router {
         let hash = ActorId::hash_of(&actor.id).map_err(placement)?;
         // One for all hosts tried: a host that stops may hold the event for seconds before it turns it away.
         let deadline = bedrock_lib::monotonic_now() + event_timeout(actor.kind);
-        // A cached table may predate a host that joined or name one that left: a miss fetches a newer one once, and so
-        // does a host that did not take the event.
+        // A cached table may predate a host that joined or name one that left: a miss fetches a newer one once.
         let mut table = self.client.routes(COMPUTE, None).await?;
         let mut fetched = false;
         let mut refused = Vec::new();
@@ -446,11 +445,8 @@ impl Router {
                 Ok(_) => return reply,
             }
             refused.push(member.node_id.clone());
-            // Without a newer table, this one may still name another host.
-            if let Ok(newer) = self.client.routes(COMPUTE, Some(table.revision)).await {
-                table = newer;
-            }
-            fetched = true;
+            // Fetched aside: this table may still name another host, and a relay that hangs would use up the deadline.
+            self.client.refresh(COMPUTE, table.revision);
         }
     }
 }

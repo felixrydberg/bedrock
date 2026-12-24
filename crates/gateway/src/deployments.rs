@@ -508,10 +508,7 @@ impl Deployments {
                         // A host that is leaving or gone: a later request to it may meet its close (#288). Fetched aside,
                         // since this table still names other hosts.
                         if status.code() == Code::ResourceExhausted || unsent(&status) {
-                            let (client, stale) = (self.client.clone(), table.revision);
-                            tokio::spawn(async move {
-                                let _ = client.routes(COMPUTE, Some(stale)).await;
-                            });
+                            self.client.refresh(COMPUTE, table.revision);
                         }
                         last = status;
                     }
