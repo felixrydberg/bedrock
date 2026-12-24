@@ -299,12 +299,10 @@ async fn request(run: &Run, n: usize, method: &str, path: &str, conditional: boo
         }
     }
     let what = format!("{worker} {method} {path}");
-    run.check(check_deployment(
-        "OneDeployment",
-        &what,
-        &expected,
-        (status, &body),
-    ));
+    report(
+        run,
+        check_deployment("OneDeployment", &what, &expected, (status, &body)),
+    );
 }
 
 /// A burst of requests over the site's paths.
@@ -389,12 +387,15 @@ async fn points(
         if run.garbles(Garble::Deploy(step)) {
             active.push('!');
         }
-        run.check(check_deployment(
-            invariant,
-            &format!("{step} of {id}: the active pointer of {worker} at {revision}"),
-            &[(200, id.as_bytes().to_vec())],
-            (200, active.as_bytes()),
-        ));
+        report(
+            run,
+            check_deployment(
+                invariant,
+                &format!("{step} of {id}: the active pointer of {worker} at {revision}"),
+                &[(200, id.as_bytes().to_vec())],
+                (200, active.as_bytes()),
+            ),
+        );
         return;
     }
 }
@@ -414,22 +415,22 @@ fn refused<T: std::fmt::Debug>(
     } else {
         format!("{result:?}")
     };
-    run.check(check_deployment(
-        "Deleted",
-        what,
-        &[(200, b"refused".to_vec())],
-        (200, observed.as_bytes()),
-    ));
+    report(
+        run,
+        check_deployment(
+            "Deleted",
+            what,
+            &[(200, b"refused".to_vec())],
+            (200, observed.as_bytes()),
+        ),
+    );
 }
 
-/// The deployer refused a step of its own site, which stops that site. Under `DropData` it finds its record gone before
-/// the check that bug is there to prove has looked, so that one is left to run.
-fn refused_step(run: &Run, detail: String) {
-    if run.bug != Some(Deliberate::Engine(Bug::DropData)) {
-        run.check(Err(Violation {
-            invariant: "Activated",
-            detail,
-        }));
+/// Every finding of this load goes through here. A deliberate bug aimed elsewhere can spoil a deployment too, and must
+/// not end the run before the check it targets has looked, so then the load reports nothing.
+fn report(run: &Run, result: Result<(), Violation>) {
+    if matches!(run.bug, None | Some(Deliberate::Garble(Garble::Deploy(_)))) {
+        run.check(result);
     }
 }
 
@@ -441,7 +442,13 @@ async fn activate(run: &Arc<Run>, deployer: &Deployer, n: usize, step: &'static 
     let revision = match result {
         Ok(revision) => revision,
         Err(error) => {
-            return refused_step(run, format!("{step} of {id} refused: {error}"));
+            return report(
+                run,
+                Err(Violation {
+                    invariant: "Activated",
+                    detail: format!("{step} of {id} refused: {error}"),
+                }),
+            );
         }
     };
     run.deploy.sites[n].lock().unwrap().current = Some(id.to_owned());
@@ -490,10 +497,15 @@ async fn restored(run: &Run, n: usize, id: &str) -> bool {
                 deadline = bedrock_lib::monotonic_now() + LIVENESS_BOUND;
             }
             if bedrock_lib::monotonic_now() >= deadline {
-                run.check(Err(Violation {
-                    invariant: "Restored",
-                    detail: format!("{worker} {method} {path} does not serve {id} again: {got:?}"),
-                }));
+                report(
+                    run,
+                    Err(Violation {
+                        invariant: "Restored",
+                        detail: format!(
+                            "{worker} {method} {path} does not serve {id} again: {got:?}"
+                        ),
+                    }),
+                );
             }
             pause().await;
         }
@@ -549,7 +561,13 @@ async fn lifecycle_of(run: Arc<Run>, n: usize) {
         let revision = match result {
             Ok(revision) => revision,
             Err(error) => {
-                return refused_step(&run, format!("deploy {id} refused: {error}"));
+                return report(
+                    &run,
+                    Err(Violation {
+                        invariant: "Activated",
+                        detail: format!("deploy {id} refused: {error}"),
+                    }),
+                );
             }
         };
         run.deploy.sites[n].lock().unwrap().current = Some(id.clone());
@@ -597,10 +615,13 @@ async fn lifecycle_of(run: Arc<Run>, n: usize) {
                 return;
             };
             if let Err(error) = result {
-                return run.check(Err(Violation {
-                    invariant: "Deleted",
-                    detail: format!("delete of {old} refused: {error}"),
-                }));
+                return report(
+                    &run,
+                    Err(Violation {
+                        invariant: "Deleted",
+                        detail: format!("delete of {old} refused: {error}"),
+                    }),
+                );
             }
             answered(&run, "delete");
             let Some(result) = retried(&run, || deployer.activate(worker, &old)).await else {
@@ -636,10 +657,13 @@ async fn replicated(run: &Run, worker: &str, revision: u64) {
             return;
         }
         if bedrock_lib::monotonic_now() >= deadline {
-            return run.check(Err(Violation {
-                invariant: "Converged",
-                detail: format!("replicas of {worker} hold {revisions:?}, not {revision}"),
-            }));
+            return report(
+                run,
+                Err(Violation {
+                    invariant: "Converged",
+                    detail: format!("replicas of {worker} hold {revisions:?}, not {revision}"),
+                }),
+            );
         }
         pause().await;
     }
