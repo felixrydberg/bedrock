@@ -141,8 +141,8 @@ non-empty `cached`.
 `bedrock-relay` serves Relay.Session on `listen`. `upstreams` retains preference order;
 the peer's negotiated tier must be higher. `replay_peers` names same-tier siblings:
 recovery sources and the [sibling stream](membership.md), not live parents. Only the relay a recovery entered asks its
-siblings; a relay that got the request forwarded asks only its `upstreams`, and refuses one that is not in a higher tier
-(#278). `upstreams` should therefore list every relay of the tier above: an upper relay that lost the writer does not ask
+siblings; a relay that got the request forwarded asks only its `upstreams`. Either refuses an upstream that is not in a
+higher tier (#278). `upstreams` should therefore list every relay of the tier above: an upper relay that lost the writer does not ask
 its siblings for a relay below it, which then needs another entry in the list.
 There is one persistent subscription per process; temporary recovery sessions are
 bounded and may use other peers. Control traffic remains separate from artifact
