@@ -357,6 +357,13 @@ On 2026-12-24, on GitHub's runners: `volume-topology` passed with the count abov
 22,462,970 distinct states, depth 39, on `main` as well as with `Others` and `SlotLeases` (#217) added. Its bugs all broke
 their invariants.
 
+On 2026-12-24 (#259), on GitHub's runners: `volume-lease-handoff-small` passed with 442,215 distinct states, depth 33, and
+`volume-lease` with 16,370,092, depth 38, the count it had before `Moved`. All bugs of both, and `moved-lease`,
+`gone-proof` and `reach` in `volume-lease-handoff`, broke what they must. In `volume-lease-handoff-small` no holder stops,
+so it checks no ordinary takeover and does not replace the full config. `SlotLeases` with `Change = "wipe"`, which is no
+committed config, first broke `NoLostAck`: `Grant` counted a repaired slot towards the claim, which the code never does.
+With that corrected it passed with 158,111,180 distinct states, depth 43.
+
 ## Cold tier: range databases (S-05, #113)
 
 `volume.tla` keeps one S3 sequence per actor, with SlateDB fencing between maintainers. `volume_cold.tla` checks that
