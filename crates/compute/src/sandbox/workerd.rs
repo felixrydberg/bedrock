@@ -198,7 +198,7 @@ impl Sandbox for Workerd {
             "vars": settings.vars,
             "bindings": settings.bindings.iter().map(|b| json!({
                 "name": b.name, "durable_object": b.durable_object, "region": b.region, "d1": b.d1,
-                "kv": b.kv, "queue": b.queue,
+                "kv": b.kv, "queue": b.queue, "workflow": b.workflow,
                 "assets": b.assets,
             })).collect::<Vec<_>>(),
         });
@@ -720,7 +720,10 @@ async fn send(
             class,
             id,
             instance,
-        } => json!({ "object": { "class": class, "id": id, "instance": instance } }),
+            workflow,
+        } => {
+            json!({ "object": { "class": class, "id": id, "instance": instance, "workflow": workflow } })
+        }
     };
     meta["url"] = json!(request.url);
     meta["target"] = target;

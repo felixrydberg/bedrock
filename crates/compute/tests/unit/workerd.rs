@@ -429,6 +429,9 @@ impl HostChannel for Memory {
     }
 }
 
+#[path = "workflow.rs"]
+mod workflow;
+
 use serde_json::{Value as Json, json};
 
 /// `BEDROCK_WORKERD`, which must name a file, else `workerd` on `PATH`, else none.
@@ -721,6 +724,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         class: "Counter".into(),
         id: id.to_string(),
         instance,
+        workflow: false,
     };
     for (n, path) in [(1, "/"), (2, "/alarm")] {
         let reply = loaded
@@ -767,6 +771,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         class: "Init".into(),
         id: id.to_string(),
         instance: 0,
+        workflow: false,
     };
     let bounded = |future| async {
         tokio::time::timeout(Duration::from_secs(10), future)
@@ -785,6 +790,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         class: "Deep".into(),
         id: id.to_string(),
         instance: 0,
+        workflow: false,
     };
     let reply = tokio::time::timeout(
         Duration::from_secs(10),
@@ -798,6 +804,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         class: "Later".into(),
         id: id.to_string(),
         instance: 0,
+        workflow: false,
     };
     let reply = loaded
         .call(&later, request("GET", "https://do/", ""), channel.clone())
@@ -819,6 +826,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         class: class.into(),
         id: id.to_string(),
         instance: 0,
+        workflow: false,
     };
     match loaded
         .call(
@@ -1445,6 +1453,7 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
         class: "Counter".into(),
         id: format!("eu_{}", "a".repeat(26)),
         instance: 0,
+        workflow: false,
     };
     let object = running(target, "ns", "tenant", Arc::new(Streamed::default()));
     let services = Arc::new(Objects(tokio::sync::Mutex::new(object)));
@@ -1608,6 +1617,7 @@ async fn stubs_call_an_objects_methods() {
             class: class.into(),
             id: format!("eu_{}", "a".repeat(26)),
             instance: 0,
+            workflow: false,
         };
         running(target, "ns", Arc::new(Streamed::default()))
     };
