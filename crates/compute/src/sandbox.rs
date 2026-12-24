@@ -966,8 +966,8 @@ struct Running {
     rpc: String,
     /// The running event's.
     sockets: Option<Arc<EventSockets>>,
-    /// The attachments set in this wake, also by an earlier deployment's code: an event that waited at the input gate may
-    /// bring an older one.
+    /// The attachments set or read in this wake, also by an earlier deployment's code: an event that waited at the input
+    /// gate may bring an older one.
     // ponytail: one for each socket that had one, until its terminal event or the wake's end; drop them with the roster
     // if a wake outlives many sockets whose Gateway was lost.
     attachments: BTreeMap<String, Vec<u8>>,
@@ -976,6 +976,8 @@ struct Running {
 /// An event's way to its [`Context`], which only the event's own future may use.
 struct EventSockets {
     lookups: mpsc::UnboundedSender<oneshot::Sender<Result<Arc<[Connection]>, Error>>>,
+    /// The last lookup's answer.
+    read: Mutex<Arc<[Connection]>>,
     effects: Mutex<Vec<pb::SocketEffect>>,
     limits: Option<bedrock_lib::websockets::Limits>,
 }
@@ -987,6 +989,7 @@ impl EventSockets {
         let connections = answered
             .await
             .map_err(|_| Error::Handler("the event has finished".into()))??;
+        *self.read.lock().unwrap_or_else(PoisonError::into_inner) = connections.clone();
         Ok(connections
             .iter()
             .filter(|c| c.outcome == pb::SocketOutcome::Accepted)
@@ -1170,6 +1173,7 @@ impl Instance for Running {
         let (lookups, mut asked) = mpsc::unbounded_channel();
         let sockets = Arc::new(EventSockets {
             lookups,
+            read: Mutex::default(),
             effects: Mutex::default(),
             limits: context.limits().cloned(),
         });
@@ -1207,7 +1211,19 @@ impl Instance for Running {
                 reply = run => reply,
                 () = answer => unreachable!("`sockets` holds a sender"),
             }
-        }?;
+        };
+        // Also what a failed event read. An older value, or one set in this wake, stays.
+        let read =
+            std::mem::take(&mut *sockets.read.lock().unwrap_or_else(PoisonError::into_inner));
+        for c in read
+            .iter()
+            .filter(|c| c.outcome == pb::SocketOutcome::Accepted)
+        {
+            self.attachments
+                .entry(c.reference.id.clone())
+                .or_insert_with(|| c.attachment.clone());
+        }
+        let reply = reply?;
         let effects = std::mem::take(
             &mut *sockets
                 .effects
