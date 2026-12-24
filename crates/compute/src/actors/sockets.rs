@@ -405,6 +405,16 @@ impl<'a> Context<'a> {
         Ok(snapshots.into())
     }
 
+    /// The limits of an event's effects, if this host holds sockets.
+    pub fn limits(&self) -> Option<&websockets::Limits> {
+        self.settings.map(|settings| &settings.limits)
+    }
+
+    /// The effects staged so far.
+    pub fn effects(&self) -> &[pb::SocketEffect] {
+        &self.effects
+    }
+
     /// Adds a handler's effects in order. One for a socket no longer in the roster is dropped, as its client is gone.
     pub async fn stage(&mut self, effects: Vec<pb::SocketEffect>) -> Result<(), Error> {
         if effects.is_empty() {

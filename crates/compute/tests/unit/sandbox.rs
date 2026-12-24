@@ -545,6 +545,7 @@ async fn a_call_ends_its_asset_bodies() {
         callers: Vec::new(),
         rpc: String::new(),
         sockets: None,
+        attachments: Default::default(),
         loaded,
         target: Target::Worker,
         host: Arc::new(Host {
@@ -1291,6 +1292,7 @@ async fn an_event_out_of_time_never_starts_and_a_short_one_calls_out() {
         callers: Vec::new(),
         rpc: String::new(),
         sockets: None,
+        attachments: Default::default(),
         loaded,
         target: Target::Worker,
         host: Arc::new(Host {

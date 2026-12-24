@@ -1239,6 +1239,7 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
         callers: Vec::new(),
         rpc: String::new(),
         sockets: None,
+        attachments: Default::default(),
         loaded: loaded.clone(),
         target,
         host: Arc::new(Host {
@@ -1402,6 +1403,7 @@ async fn stubs_call_an_objects_methods() {
         callers: Vec::new(),
         rpc: String::new(),
         sockets: None,
+        attachments: Default::default(),
         loaded: loaded.clone(),
         target,
         host: Arc::new(Host {
@@ -1561,6 +1563,7 @@ async fn assets_stream_through_workerd() {
         callers: Vec::new(),
         rpc: String::new(),
         sockets: None,
+        attachments: Default::default(),
         loaded,
         target: Target::Worker,
         host: Arc::new(Host {
@@ -1885,6 +1888,9 @@ impl HostChannel for SocketHost {
     async fn handle(&self, op: HostOp, _: Bytes) -> Result<HostReply, Error> {
         Ok(HostReply::Json(match op {
             HostOp::WebSockets => json!([["b", "[\"o\",[[\"n\",7]]]"]]),
+            HostOp::SocketEffects { effects } if format!("{effects:?}").contains("refused") => {
+                return Err(Error::Handler("socket event output limit".into()));
+            }
             HostOp::SocketEffects { effects } => {
                 self.0.lock().unwrap().push(format!("{effects:?}"));
                 Json::Null
@@ -2029,11 +2035,18 @@ async fn socket_handlers_run_through_workerd() {
         "{ran:?}"
     );
     assert!(effects.is_empty(), "{effects:?}");
-    // Its close was dropped too, so the socket is open again, with the attachment the Gateway has.
+    // So does one whose effects the host refuses.
+    let (ran, effects) = send("Room", "a", Kind::Message, b"refused", true).await;
+    assert!(
+        matches!(ran, Err(Error::Handler(ref e)) if e.contains("output limit")),
+        "{ran:?}"
+    );
+    assert!(effects.is_empty(), "{effects:?}");
+    // What they did to the socket is undone, and it is the same object: it is open, with the attachment from before.
     assert_eq!(
         message("bob").await,
         [
-            r#"[("a", Attachment("[\"o\",[[\"name\",\"bob\"]]]")), ("a", Text("\"old\" 1 undefined"))]"#
+            r#"[("a", Attachment("[\"o\",[[\"name\",\"bob\"]]]")), ("a", Text("{\"name\":\"bob\"} 4 undefined"))]"#
         ]
     );
 

@@ -5,7 +5,8 @@
 //
 // Differences from Cloudflare: `ctx.getWebSockets()` is async, takes no tag and leaves out sockets whose Gateway does not
 // answer; there is no `acceptWebSocket` yet; an attachment holds what a method call can; an event sends when it ends, so
-// one that fails sends nothing, and a failed WebSocket handler closes its socket (#190 / S-23). `ctx.storage.sql.exec` is async; `sql.batch` runs statements in one transaction and
+// one that fails, or that sends more than the host allows one event, sends nothing, and a failed WebSocket handler closes
+// its socket (#190 / S-23). `ctx.storage.sql.exec` is async; `sql.batch` runs statements in one transaction and
 // `transaction()` is refused; a Durable Object's KV values are JSON, not structured clones; stubs call methods
 // with plain data only: no functions, streams, stubs, class instances or cycles, and no property reads (#192 / S-25);
 // D1 bindings (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`; KV bindings
@@ -67,7 +68,7 @@ export default {
       objects.delete(objectKey(meta.target.object));
       return new Response(null, { status: 204 });
     }
-    const call = { id: meta.id, host: env.HOST, pending: [], effects: [] };
+    const call = { id: meta.id, host: env.HOST, pending: [], effects: [], undo: [] };
     try {
       const response = await current.run(call, () => dispatch(meta, request, env.BEDROCK, call));
       const status = response?.status ?? 204;
@@ -83,10 +84,9 @@ export default {
       return out;
     } catch (error) {
       await settle(call);
-      // Its effects are dropped, so its sockets are again what the Gateway says.
-      // ponytail: effects the host refuses later, over its limits, leave them ahead until the wake ends.
-      const sockets = meta.target.object && objects.get(objectKey(meta.target.object))?.sockets;
-      for (const [id] of call.effects) sockets?.delete(id);
+      // Its effects are dropped, so its sockets are again as before it.
+      call.ended = true;
+      for (const undo of call.undo.reverse()) undo();
       return new Response(String(error?.stack ?? error), { status: 500, headers: { "bedrock-error": "1" } });
     }
   },
@@ -182,6 +182,8 @@ function socket(o, id, attachment) {
     const call = caller();
     if (call.ended) throw new Error("the event has finished");
     call.effects.push([id, effect]);
+    const before = [ws.readyState, attachment];
+    call.undo.push(() => ([ws.readyState, attachment] = before));
   };
   ws = {
     readyState: WebSocket.OPEN,
@@ -249,9 +251,9 @@ async function invoke(instance, name, args) {
   return new Response(out);
 }
 
-// Values between a stub and its object (S-25), and socket attachments (S-23). Every value that is not a JSON scalar is `[tag, ...]`, objects included,
-// so no key or string of the caller's is ever taken for a tag. Both sides check the limits: the other isolate's code can
-// send what it likes.
+// Values between a stub and its object (S-25), and socket attachments (S-23). Every value that is not a JSON scalar is
+// `[tag, ...]`, objects included, so no key or string of the caller's is ever taken for a tag. Both sides check the
+// limits: the other isolate's code can send what it likes.
 const MAX_RPC = 32 << 20;
 const MAX_DEPTH = 64;
 const ERRORS = { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };

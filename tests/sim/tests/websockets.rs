@@ -737,7 +737,7 @@ mod handlers {
     use bedrock_lib::deploy::Deployment;
     use prost::bytes::Bytes;
 
-    const BUNDLES: [&[u8]; 2] = [b"v1", b"v2"];
+    const BUNDLES: [&[u8]; 3] = [b"v1", b"v2", b"v3"];
 
     /// The active deployment, by its index in [`BUNDLES`].
     #[derive(Default)]
@@ -838,6 +838,28 @@ mod handlers {
                 sql(&*host, CREATE).await?;
                 sql(&*host, &format!("INSERT INTO log VALUES ('{text}')")).await?;
                 if text.starts_with("left:") {
+                    return Ok(pb::HttpResponse::default());
+                }
+                if text == "flood" {
+                    // Refused while the handler runs, which then answers all the same.
+                    let flood = vec![(id.clone(), SocketEffect::Text("x".into())); 129];
+                    assert!(effects(&*host, flood).await.is_err());
+                    let large = SocketEffect::Blob(vec![0; 64 * 1024 + 1]);
+                    assert!(effects(&*host, vec![(id, large)]).await.is_err());
+                    return Ok(pb::HttpResponse::default());
+                }
+                if text == "mark" {
+                    let HostReply::Json(sockets) =
+                        host.handle(HostOp::WebSockets, Bytes::new()).await?
+                    else {
+                        panic!("no list")
+                    };
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let marks = sockets.as_array().unwrap().iter().map(|socket| {
+                        let id = socket[0].as_str().unwrap().to_owned();
+                        (id, SocketEffect::Attachment("marked".into()))
+                    });
+                    effects(&*host, marks.collect()).await?;
                     return Ok(pb::HttpResponse::default());
                 }
                 if text == "hang" {
@@ -985,6 +1007,20 @@ mod handlers {
         platform.0.store(1, Ordering::SeqCst);
         say(&mut b, "three").await;
         receive(&mut b, "v2:3:").await;
+
+        // A message that waits behind an event that changes its socket's attachment sees the change, also if the object
+        // restarts on a new deployment in between.
+        say(&mut b, "mark").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        say(&mut a, "four").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        platform.0.store(2, Ordering::SeqCst);
+        receive(&mut a, "v3:5:marked").await;
+
+        // Effects over the event's limits fail while the handler still runs.
+        say(&mut a, "flood").await;
+        say(&mut a, "five").await;
+        receive(&mut a, "v3:7:four").await;
 
         // A handler that throws sends nothing, and its socket closes. Its write stays.
         let mut c = connect(&fixture.gateways[0].address).await;

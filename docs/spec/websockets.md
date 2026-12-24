@@ -132,13 +132,18 @@ the event succeeded. The model's states and steps do not change.
   the event ends. If the event fails, its sends, closes and attachment changes
   are dropped. On Cloudflare, what a handler sent before it threw may already
   have reached the client.
+- **Limits.** The host refuses an event's effects over 128, 1 MiB or a message's
+  or attachment's size when the handler ends, and the event fails like one that
+  threw: a request answers an error and an alarm stays set. So one event reaches
+  at most 128 sockets, though a roster may hold 1,024.
 - **Attachments** hold what a stub's method call can carry (#192), such as
-  dates, maps and bytes. Any other value throws. Message, Close and Error events carry the socket's attachment
-  as it was when the Gateway sent the event. For Close and Error it is the last
+  dates, maps and bytes. Any other value throws. Message, Close and Error events
+  carry the socket's attachment as it was when the Gateway sent the event. For Close and Error it is the last
   one, as the transport is gone. An awake object prefers the value it set or
   read itself in this wake, as an event that waited at the input gate may bring
-  an older one. That leaves one gap: a message sent while an earlier holder's
-  last attachment change is still on its way brings the value before it.
+  an older one. That holds across a restart on a new deployment. One gap is
+  left: a message the Gateway sent before an earlier holder's last attachment
+  change reached it brings the value before that change.
 - **`getWebSockets`** is async and leaves out sockets of an unavailable Gateway.
   `acceptWebSocket`, tags and automatic responses are not offered.
 

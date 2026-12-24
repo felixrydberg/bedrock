@@ -305,7 +305,7 @@ pub enum HostOp {
     },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SocketEffect {
     Text(String),
@@ -883,6 +883,7 @@ impl SandboxExecutor {
             callers: Vec::new(),
             rpc: String::new(),
             sockets: None,
+            attachments: BTreeMap::new(),
             target,
             host: Arc::new(Host {
                 object: object.map(|(namespace, _)| namespace).zip(id),
@@ -931,12 +932,16 @@ struct Running {
     rpc: String,
     /// The running event's.
     sockets: Option<Arc<EventSockets>>,
+    /// The attachments set in this wake, also by an earlier deployment's code: an event that waited at the input gate may
+    /// bring an older one.
+    attachments: BTreeMap<String, Vec<u8>>,
 }
 
 /// An event's way to its [`Context`], which only the event's own future may use.
 struct EventSockets {
     lookups: mpsc::UnboundedSender<oneshot::Sender<Result<Arc<[Connection]>, Error>>>,
     effects: Mutex<Vec<pb::SocketEffect>>,
+    limits: Option<bedrock_lib::websockets::Limits>,
 }
 
 impl EventSockets {
@@ -953,7 +958,9 @@ impl EventSockets {
             .collect())
     }
 
-    fn stage(&self, effects: Vec<(String, SocketEffect)>) {
+    /// Refuses effects over the event's limits while it still runs, so that it fails as if its code had thrown: an alarm
+    /// stays set, and the code forgets them.
+    fn stage(&self, effects: Vec<(String, SocketEffect)>) -> Result<(), Error> {
         use pb::socket_effect::Action;
         let effects = effects.into_iter().map(|(id, effect)| pb::SocketEffect {
             id,
@@ -969,10 +976,25 @@ impl EventSockets {
                 }
             }),
         });
-        self.effects
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend(effects);
+        let limits = self
+            .limits
+            .as_ref()
+            .ok_or_else(|| Error::Unsupported("WebSocket host is not configured".into()))?;
+        let mut staged = self.effects.lock().unwrap_or_else(PoisonError::into_inner);
+        let effects: Vec<_> = effects.collect();
+        for effect in &effects {
+            limits
+                .effect(effect)
+                .map_err(|e| Error::Handler(e.message().into()))?;
+        }
+        let all = || staged.iter().chain(&effects);
+        if all().count() > limits.effects
+            || all().map(Message::encoded_len).sum::<usize>() > limits.effect_bytes
+        {
+            return Err(Error::Handler("socket event output limit".into()));
+        }
+        staged.extend(effects);
+        Ok(())
     }
 }
 
@@ -1112,6 +1134,7 @@ impl Instance for Running {
         let sockets = Arc::new(EventSockets {
             lookups,
             effects: Mutex::default(),
+            limits: context.limits().cloned(),
         });
         self.sockets = Some(sockets.clone());
         let reply = {
@@ -1123,7 +1146,14 @@ impl Instance for Running {
                     Event::Socket(event) if event.kind == pb::socket_event::Kind::Open as i32 => {
                         Ok(Vec::new())
                     }
-                    Event::Socket(event) => {
+                    Event::Socket(mut event) => {
+                        let id = event.connection.as_ref().map_or("", |c| &c.id);
+                        if let Some(own) = self.attachments.get(id) {
+                            event.attachment.clone_from(own);
+                        }
+                        if event.kind != pb::socket_event::Kind::Message as i32 {
+                            self.attachments.remove(id);
+                        }
                         // Boxed, as the other two are: it would make every event's future larger.
                         Box::pin(self.run(Call::Socket(event), Vec::new())).await?;
                         Ok(Vec::new())
@@ -1148,6 +1178,11 @@ impl Instance for Running {
                 .unwrap_or_else(PoisonError::into_inner),
         );
         context.stage(effects).await?;
+        for effect in context.effects() {
+            if let Some(pb::socket_effect::Action::Attachment(value)) = &effect.action {
+                self.attachments.insert(effect.id.clone(), value.clone());
+            }
+        }
         Ok(reply)
     }
 
@@ -1179,7 +1214,9 @@ impl Instance for Running {
         let started = Box::pin(executor.running(spec, Some((deployment, revision)))).await?;
         // The old code's connection settings (its pragmas) end with it.
         storage.close().await;
+        let attachments = std::mem::take(&mut self.attachments);
         *self = started;
+        self.attachments = attachments;
         Ok(())
     }
 
@@ -1491,7 +1528,7 @@ impl Host {
         let reply = match op {
             HostOp::WebSockets => sockets()?.list().await?,
             HostOp::SocketEffects { effects } => {
-                sockets()?.stage(effects);
+                sockets()?.stage(effects)?;
                 Json::Null
             }
             HostOp::Fetch {
