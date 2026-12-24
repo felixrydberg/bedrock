@@ -1208,6 +1208,7 @@ class Steps {
 
   async #output(key, row) {
     const output = row.output ?? (await engine({ do: "output", key }));
+    if (output === null) return this.#refused();
     return () => decode(output);
   }
 

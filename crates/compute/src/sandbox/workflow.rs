@@ -60,7 +60,7 @@ pub enum Engine {
         wake: u64,
         late: String,
     },
-    /// A recorded result that [`Engine::Begin`] left out for its size.
+    /// A recorded result that [`Engine::Begin`] left out for its size, or `null` when a restart erased it.
     Output { key: String },
     /// Ends the event: `run()` waits until `wake`, or for an event of `types`.
     Wait { wake: u64, types: Vec<String> },
@@ -292,7 +292,8 @@ pub(crate) fn engine(tx: &Transaction<'_>, op: &Engine, now: u64) -> Result<(Jso
         }
         Engine::Output { key } => {
             let output = "SELECT output FROM steps WHERE key = ?1";
-            let output: Option<String> = tx.query_row(output, [key], |row| row.get(0))?;
+            let output: Option<String> =
+                tx.query_row(output, [key], |row| row.get(0)).optional()?;
             Ok((json!(output), None))
         }
         Engine::Wait { wake, types } => {
