@@ -11,10 +11,7 @@ fn record(id: &str) -> Record {
         storage_bytes: Some(100),
         permissions: vec!["read".into()],
         cache_ttl_seconds: CACHE_TTL_SECONDS,
-        state: Lifecycle::Active as i32,
         created_at: 1,
-        deleting_at: 0,
-        purge_grant_hash: String::new(),
     }
 }
 
@@ -52,11 +49,10 @@ fn every_region_decodes_the_same_identity_from_the_same_bytes() {
 fn records_that_do_not_match_their_key_or_contract_are_corrupt() {
     // Not id(0): one mutation swaps in the all-zero ID.
     let (id, other) = (id(1), id(2));
-    let mutations: [fn(&mut Record); 5] = [
+    let mutations: [fn(&mut Record); 4] = [
         |r| r.format_version = 2,
         |r| r.storage = "kv/elsewhere".into(),
         |r| r.cache_ttl_seconds = 300,
-        |r| r.state = 7,
         |r| r.id = "0".repeat(32),
     ];
     for mutate in mutations {
@@ -82,15 +78,6 @@ fn a_namespaces_key_and_storage_never_cover_a_siblings() {
     // The writer stores namespace `a` under `kv/{a}/`; with fixed-length IDs no other namespace shares that prefix.
     assert!(!format!("{}/", storage(&b)).starts_with(&format!("{}/", storage(&a))));
     assert_eq!(key(&a), format!("kv/namespaces/{a}").into_bytes());
-}
-
-#[test]
-fn deletion_closes_namespace_admission() {
-    let id = id(0);
-    let mut namespace = record(&id);
-    assert_eq!(admit_open(&namespace), Ok(()));
-    namespace.set_state(Lifecycle::Deleting);
-    assert_eq!(admit_open(&namespace), Err(Rejected::Deleted));
 }
 
 #[test]
@@ -121,32 +108,11 @@ fn create_requests_need_bounded_printable_labels_within_cloudflares_limits() {
 }
 
 #[test]
-fn a_tenant_cannot_reuse_an_active_title() {
-    let mut records = vec![record(&id(0))];
+fn a_tenant_cannot_reuse_a_title() {
+    let records = vec![record(&id(0))];
     assert!(taken(&records, "customer-123", "store-A", ""));
     // Renaming a namespace to its own title, another tenant and other titles are free.
     assert!(!taken(&records, "customer-123", "store-A", &id(0)));
     assert!(!taken(&records, "customer-456", "store-A", ""));
     assert!(!taken(&records, "customer-123", "store-B", ""));
-    // A deleted namespace frees its title.
-    records[0].set_state(Lifecycle::Deleting);
-    assert!(!taken(&records, "customer-123", "store-A", ""));
-}
-
-#[test]
-fn storage_is_purgeable_only_after_the_grace_since_deletion() {
-    let grace = PURGE_GRACE.as_millis() as u64;
-    let mut namespace = record(&id(1));
-    assert!(
-        !purgeable(&namespace, u64::MAX),
-        "an active namespace keeps its storage"
-    );
-    namespace.set_state(Lifecycle::Deleting);
-    namespace.deleting_at = 1_000;
-    assert!(!purgeable(&namespace, 1_000 + grace - 1));
-    assert!(purgeable(&namespace, 1_000 + grace));
-    // No recorded deletion time, e.g. from a binary that predates it during an upgrade: never purged until deleting it
-    // again records one.
-    namespace.deleting_at = 0;
-    assert!(!purgeable(&namespace, u64::MAX));
 }
