@@ -108,8 +108,7 @@ pub struct Deployments {
     records: Mutex<LruCache<String, Arc<Deployment>>>,
     rows: Mutex<LruCache<(String, String), Option<PathRow>>>,
     artifacts: Mutex<Artifacts>,
-    /// A compute table revision whose hosts all failed a request, or that names a host that is gone or leaving, so the
-    /// next request fetches a newer one; 0 is none.
+    /// A compute table revision whose hosts all failed a request, so the next request fetches a newer one; 0 is none.
     stale: AtomicU64,
     /// Holds the clients' WebSockets.
     sockets: Arc<Sockets>,
@@ -506,9 +505,13 @@ impl Deployments {
                 match sent {
                     Ok(reply) => return Ok(worker_reply(reply)),
                     Err(status) if crate::actors::Dispatch::undispatched(&status) => {
-                        // Otherwise the breaker's probes go on to a host that stops, and one may meet its close (#288).
+                        // A host that is leaving or gone: a later request to it may meet its close (#288). Fetched aside,
+                        // since this table still names other hosts.
                         if status.code() == Code::ResourceExhausted || unsent(&status) {
-                            self.stale.fetch_max(table.revision, Ordering::Relaxed);
+                            let (client, stale) = (self.client.clone(), table.revision);
+                            tokio::spawn(async move {
+                                let _ = client.routes(COMPUTE, Some(stale)).await;
+                            });
                         }
                         last = status;
                     }

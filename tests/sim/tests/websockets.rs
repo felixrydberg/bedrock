@@ -18,7 +18,7 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 #[path = "support/websockets.rs"]
 #[allow(dead_code)] // Shared fixture controls are exercised by sibling contract tests.
 mod support;
-use support::{Fixture, actor, listen, offered, switching};
+use support::{Fixture, actor, offered, switching};
 
 type Socket = WebSocketStream<tokio::net::TcpStream>;
 #[derive(Default)]
@@ -771,7 +771,7 @@ async fn a_stopping_host_fails_no_actor_call_over_real_connections() {
             host: "compute-0".into(),
         };
         let service = bedrock_compute::actors::serve::Actors::new(fixture.hosts[0].clone(), holder);
-        let address = listen(0).await.local_addr().unwrap();
+        let address = support::listen(0).await.local_addr().unwrap();
         let router = tonic::transport::Server::builder()
             .add_service(pb::actors_server::ActorsServer::new(service));
         let mut server = bedrock_lib::transport::serve(router, address, None);
@@ -1327,6 +1327,58 @@ mod handlers {
         receive(&mut client, "all:two").await;
     }
 
+    /// A host that left refuses a Worker request once per Gateway: it then has a newer table (#288). Without one, the
+    /// other hosts of its old table still serve.
+    #[cfg(not(madsim))]
+    pub async fn leaving() {
+        use bedrock_compute::sandbox::Workers;
+        let (fixture, ..) = start(Limits::default()).await;
+        let workers: Vec<_> = (0..8).map(|n| format!("w-{n}")).collect();
+        for worker in &workers {
+            fixture.record(deploy::active_key(worker).unwrap(), "0".into());
+            let record = deployment(worker, "0").encode_to_vec();
+            fixture.record(deploy::deployment_key("0").unwrap(), record);
+        }
+        let refused = Arc::new(AtomicUsize::new(0));
+        let count = refused.clone();
+        let left = Workers::new(
+            Arc::new(bedrock_compute::runtime::RustExecutor::new([])),
+            "cell".into(),
+        )
+        .until(Arc::new(AtomicBool::new(true)));
+        let left = pb::workers_server::WorkersServer::with_interceptor(
+            left,
+            move |request: tonic::Request<()>| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(request)
+            },
+        );
+        let listener = support::listen(0).await;
+        let address = listener.local_addr().unwrap().to_string();
+        let router = tonic::transport::Server::builder().add_service(left);
+        tokio::spawn(
+            router.serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+
+        let other = ("compute-1", fixture.computes[1].clone());
+        for (gateway, offline) in fixture.gateways.iter().zip([true, false]) {
+            fixture.publish(&[("compute-0", address.clone()), other.clone()]);
+            gateway.client.routes("compute", None).await.unwrap();
+            fixture.publish(std::slice::from_ref(&other));
+            fixture.relay_offline(offline);
+            refused.store(0, Ordering::SeqCst);
+            let public = gateway.public("workers.test", Duration::from_secs(5)).await;
+            for worker in &workers {
+                // 502 is the Worker's forged answer; without a host it is 503.
+                let answer = open(&public, worker, "/forge").await.map(drop);
+                assert_eq!(answer, Err(502), "{worker}, relay offline: {offline}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let refused = refused.load(Ordering::SeqCst);
+            assert!(refused > 0 && (offline || refused == 1), "{refused}");
+        }
+    }
+
     /// Between the commit and the client's 101 (#267): a broadcast already reaches the new socket, and a client that
     /// leaves is one `webSocketError` for the object, which then no longer holds it.
     pub async fn before_the_answer() {
@@ -1487,6 +1539,12 @@ async fn customer_handlers_run_once_and_reply_after_their_writes() {
 #[tokio::test]
 async fn a_client_reaches_an_object_through_the_public_listener() {
     handlers::public().await;
+}
+
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn worker_requests_leave_a_host_that_left() {
+    handlers::leaving().await;
 }
 
 #[cfg(not(madsim))]

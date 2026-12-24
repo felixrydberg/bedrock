@@ -223,6 +223,8 @@ impl Placement for Fixed {
 /// Fixed authoritative topology/membership HINTS; no actor or socket outcomes are fabricated.
 struct Control {
     computes: Mutex<Vec<rp::Member>>,
+    /// Whether the relay refuses to answer with tables.
+    offline: AtomicBool,
     revision: AtomicU64,
     quicksilver: Mutex<Option<rp::Member>>,
     /// Quicksilver's records besides the topology.
@@ -248,6 +250,9 @@ impl rp::relay_server::Relay for Control {
         &self,
         request: Request<rp::RoutesRequest>,
     ) -> Result<Response<rp::RoutesReply>, Status> {
+        if self.offline.load(Ordering::SeqCst) {
+            return Err(Status::unavailable("the relay is offline"));
+        }
         let mut entries = Vec::new();
         if request.get_ref().service == "compute" {
             for member in self.computes.lock().unwrap().iter() {
@@ -572,6 +577,10 @@ impl Fixture {
         self.control.records.lock().unwrap().insert(key, value);
     }
 
+    pub fn relay_offline(&self, offline: bool) {
+        self.control.offline.store(offline, Ordering::SeqCst);
+    }
+
     pub fn publish_second_holder(&self) {
         self.control
             .computes
@@ -669,6 +678,7 @@ impl Fixture {
         }
         let control = Arc::new(Control {
             computes: Mutex::new(Vec::new()),
+            offline: AtomicBool::new(false),
             revision: AtomicU64::new(1),
             quicksilver: Mutex::new(None),
             records: Mutex::default(),
