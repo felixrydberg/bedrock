@@ -216,8 +216,17 @@ impl Writer {
 
     /// Leads and has applied everything committed before its term, so it may answer writes and relay sessions.
     pub fn serving(&self) -> bool {
-        self.current()
-            .is_some_and(|leader| leader.serves() && self.leads(leader.term))
+        self.serving_log().is_some()
+    }
+
+    /// The namespace's head, while [`Self::serving`].
+    pub fn head(&self, dataset: &str, namespace: &str) -> Option<u64> {
+        Some(self.serving_log()?.head(dataset, namespace).get())
+    }
+
+    fn serving_log(&self) -> Option<Arc<MemoryLog>> {
+        let leader = self.current()?;
+        (leader.serves() && self.leads(leader.term)).then(|| leader.log.clone())
     }
 
     /// Another writer took the store from this leadership. It serves nothing for the rest of its term, so a writer that

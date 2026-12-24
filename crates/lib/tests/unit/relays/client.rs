@@ -583,6 +583,7 @@ fn range(head: u64, recovered: bool) -> pb::ReplayRange {
         head,
         recovered,
         span: None,
+        ..Default::default()
     }
 }
 
