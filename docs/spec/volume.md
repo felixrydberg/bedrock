@@ -333,6 +333,10 @@ With the check on claims only it passed too, with 7,461,118 distinct states. The
 Every host is then outside `Others`, so `WrongKind` is false in every state and both guards are the ones from before:
 their state spaces do not change.
 
+On 2026-12-24, on GitHub's runners: `volume-topology` passed with the count above, and `volume-truncate` passed with
+22,462,970 distinct states, depth 39, on `main` as well as with `Others` and `SlotLeases` (#217) added. Its bugs all broke
+their invariants.
+
 ## Cold tier: range databases (S-05, #113)
 
 `volume.tla` keeps one S3 sequence per actor, with SlateDB fencing between maintainers. `volume_cold.tla` checks that
