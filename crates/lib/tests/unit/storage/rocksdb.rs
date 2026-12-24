@@ -773,7 +773,13 @@ impl Drop for SlowFlushes {
             .iter()
             .filter_map(|pipe| open(pipe).ok())
             .collect();
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        // The flush thread may still be busy elsewhere, and must not find the pipes closed when it gets here.
+        for _ in 0..600 {
+            if self._engine.background_errors().unwrap_or(1) > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         drop(ends);
     }
 }
@@ -832,6 +838,47 @@ fn writes_wait_for_slow_flushes() {
     for n in 0..WRITERS * EACH {
         assert!(engine.get(&n.to_be_bytes()).unwrap().is_some(), "{n}");
     }
+}
+
+/// RocksDB stops for good when it cannot start a new log, and does not count that as a background error.
+#[test]
+#[allow(clippy::disallowed_methods)] // bounds a real wait, and injects a fault in the instance's directory
+fn a_waiting_write_notices_that_rocksdb_stopped() {
+    let mut harness = Rocks::default();
+    let engine = Arc::new(harness.open());
+    let slow = SlowFlushes::new();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let writer = engine.clone();
+    std::thread::spawn(move || {
+        let refused = (0..400u32).find_map(|n| {
+            let mut batch = WriteBatch::default();
+            batch.put(n.to_be_bytes(), vec![7; 1 << 20]);
+            writer.write(batch).err()
+        });
+        drop(writer);
+        sender.send(refused).unwrap();
+    });
+    let waiting = (0..600).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        engine.unflushed(&engine.data()).unwrap() == 2
+    });
+    for n in 1..200 {
+        // Fails for the log in use.
+        let _ = std::fs::create_dir(engine.db.path().join(format!("{n:06}.log")));
+    }
+    let mut options = FlushOptions::default();
+    options.set_wait(false);
+    let stopped = engine.db.flush_cf_opt(&engine.data(), &options);
+    let counted = engine.background_errors();
+    let refused = receiver.recv_timeout(std::time::Duration::from_secs(30));
+    drop(slow);
+    assert!(waiting, "no write had to wait");
+    stopped.unwrap_err();
+    assert_eq!(counted, Ok(0));
+    refused
+        .expect("a write hangs")
+        .expect("no write was refused");
+    engine.health().unwrap_err();
 }
 
 /// Opening writes what it read from the log to a table file. Failing at that must not look like damage, which would delete

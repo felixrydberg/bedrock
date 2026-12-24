@@ -203,10 +203,9 @@ impl RocksDbAdapter {
     fn fill(&self, next: u64, from: &dyn Snapshot) -> StorageResult<()> {
         let (data, revisions) = (name(DATA, next), name(REVISIONS, next));
         for cf in [&data, &revisions] {
-            // Failing at this stops RocksDB's flushes without counting an error, and writes may be waiting for them.
             self.db
                 .create_cf(cf, &self.cf_options)
-                .map_err(|e| self.refuse(error(&self.instance, e)))?;
+                .map_err(|e| error(&self.instance, e))?;
         }
         let (data, revisions) = (self.handle(&data), self.handle(&revisions));
         // ponytail: the whole image goes into one batch, so it must fit in memory; ingest SST files when it doesn't.
@@ -464,6 +463,11 @@ impl StorageEngine for RocksDbAdapter {
             if self.background_errors()? > self.restored_errors.load(Ordering::Relaxed) {
                 return Err(self.refuse(self.unavailable("a flush failed")));
             }
+            // An error that stopped RocksDB's flushes for good may not be counted, as when it could not start a new log.
+            // Every write returns it, so an empty one asks for it.
+            self.db
+                .write(::rocksdb::WriteBatch::default())
+                .map_err(|e| self.refuse(error(&self.instance, e)))?;
             // Without the lock, so that a restore can start.
             drop(generation);
             pause();
@@ -534,16 +538,13 @@ impl StorageEngine for RocksDbAdapter {
             if created && kept == [true, true] {
                 self.needs_restart.store(true, Ordering::Relaxed);
             }
-            if created && kept.contains(&true) {
-                return Err(self.refuse(failed)); // as for a failed `create_cf`
-            }
             return Err(failed);
         }
         let old = std::mem::replace(&mut *generation, next);
         // Even a failed drop loses the handle, so the old generation is unreadable from here on.
         if let Err(e) = drop_cf(&self.db, &name(DATA, old)) {
             self.needs_restart.store(true, Ordering::Relaxed);
-            return Err(self.refuse(error(&self.instance, e)));
+            return Err(error(&self.instance, e));
         }
         self.restored_errors.store(errors, Ordering::Relaxed);
         self.failed.store(false, Ordering::Release);
