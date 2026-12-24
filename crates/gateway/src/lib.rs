@@ -27,7 +27,7 @@
 //!
 //! **Rate limits** (#102 / B-56). [`Gateway::admit`] checks a key and then limits its tenant under the `gateway`
 //! entries of `rate_limits`, answering `RESOURCE_EXHAUSTED` with `retry-after-ms`; the internal listener's own limit
-//! answers the same code without one. Only the D1 API takes keys, so without `api_host` a `gateway` policy would limit
+//! answers the same code without one. Only the APIs under `api_host` take keys, so without `api_host` a `gateway` policy would limit
 //! nothing and the config refuses one.
 //! Every public request, keyed or not, is first limited by source under the `gateway-public` entries: the TCP peer's
 //! address, or its /64 for IPv6, answering 429 with `Retry-After`. Behind a proxy that hides the client's address,
@@ -558,7 +558,7 @@ impl bedrock_lib::volume::actors_server::Actors for Gateway {
     }
 }
 
-/// The public listener's routes `app` (deployments and the D1 API at a cell Gateway, 404 above), every request first
+/// The public listener's routes `app` (deployments and the APIs at a cell Gateway, 404 above), every request first
 /// limited by its source.
 fn public_router(app: axum::Router, limits: Arc<bedrock_lib::ratelimit::Limiter>) -> axum::Router {
     app.layer(axum::middleware::from_fn_with_state(limits, limit_source))
