@@ -1732,6 +1732,8 @@ async fn an_allocation_v8_cannot_make_is_the_memory_limit() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn limits_kill_the_process_that_passes_them() {
+    // Shows why a process died, when an assertion below fails.
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
     let Some(binary) = binary() else {
         eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
         return;
