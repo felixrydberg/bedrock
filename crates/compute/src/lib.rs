@@ -311,7 +311,9 @@ async fn serve(
     let router = bedrock_lib::transport::server(tls.as_ref())
         .add_service(
             pb::actors_server::ActorsServer::new(
-                actors::serve::Actors::new(host, holder).with_kv(directory),
+                actors::serve::Actors::new(host, holder)
+                    .with_kv(directory)
+                    .with_metrics(&admin),
             )
             .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
             .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),
