@@ -217,6 +217,12 @@ message InvokeRequest {
   optional uint64 alarm_ms = 4;
   // Exactly one of a socket event, an alarm, or an opaque payload. The holder's normal event gate runs all three.
   optional SocketEvent socket = 5;
+  // Set by the calling host, never by customer code: the tenant whose deployment or API key sent the request, and the
+  // Durable Objects whose events wait for this one, each holding its input gate.
+  string owner = 6;
+  repeated Actor callers = 7;
+  // The method a Durable Object stub calls (S-25); the payload is then its arguments, not an HTTP request.
+  string rpc = 8;
 }
 // `holder` served the event, or with `redirect` holds the actor live elsewhere and `payload` is empty. A nonzero `code`
 // (a gRPC code, with `message`) is the host's failure: the event ran or may have, so it is an answer, never re-sent. Only

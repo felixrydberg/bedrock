@@ -313,10 +313,9 @@ impl bedrock_compute::sandbox::Services for Published {
     }
     async fn call(
         &self,
-        actor: bedrock_lib::volume::Actor,
-        payload: Vec<u8>,
+        request: bedrock_lib::volume::InvokeRequest,
     ) -> Result<Vec<u8>, bedrock_compute::runtime::Error> {
-        self.inner.call(actor, payload).await
+        self.inner.call(request).await
     }
     async fn compiled(&self, key: &Hash) -> Result<Option<Bytes>, bedrock_compute::runtime::Error> {
         self.inner.compiled(key).await

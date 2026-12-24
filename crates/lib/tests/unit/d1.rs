@@ -57,16 +57,13 @@ fn records_round_trip_and_invalid_ones_are_refused() {
 /// A host must tell a purge from every query a client could send, and an alarm's or socket event's empty payload.
 #[test]
 fn only_a_purge_event_reads_as_one() {
-    assert_eq!(purge_of(&purge_event("t1", 7)), Some(("t1".into(), 7)));
+    assert_eq!(purge_of(&purge_event(7)), Some(7));
     let request = |method: &str, body: &str| {
         let request = pb::HttpRequest {
             method: method.into(),
             url: "/query".into(),
             body: body.into(),
-            headers: vec![pb::Header {
-                name: OWNER.into(),
-                value: "t1".into(),
-            }],
+            headers: vec![],
         };
         purge_of(&request.encode_to_vec())
     };

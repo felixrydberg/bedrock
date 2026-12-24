@@ -547,18 +547,7 @@ impl bedrock_lib::volume::actors_server::Actors for Gateway {
             self.count(COMPUTE, "limited");
             return Err(Status::resource_exhausted("internal listener at its limit"));
         };
-        let request = request.into_inner();
-        let actor = request
-            .actor
-            .ok_or_else(|| Status::invalid_argument("missing actor"))?;
-        let result = if let Some(socket) = request.socket {
-            router.socket(actor, *socket).await
-        } else {
-            match request.alarm_ms {
-                Some(at_ms) => router.alarm(actor, at_ms).await.map(|()| Vec::new()),
-                None => router.route(actor, request.payload).await,
-            }
-        };
+        let result = router.route(request.into_inner()).await;
         self.count(COMPUTE, if result.is_ok() { "served" } else { "failed" });
         Ok(Response::new(bedrock_lib::volume::InvokeReply {
             payload: result?,
