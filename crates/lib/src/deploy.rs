@@ -419,6 +419,15 @@ impl Deployment {
                 )));
             }
         }
+        if !settings.crons.is_empty()
+            && !regions.is_empty()
+            && !regions.contains(&settings.cron_region)
+        {
+            return Err(Status::data_loss(format!(
+                "cron region {} is not in allowed_regions",
+                settings.cron_region
+            )));
+        }
         let targets = |b: &Binding| b.targets().count() + usize::from(b.assets);
         match settings.bindings.iter().find(|b| targets(b) > 1) {
             Some(b) => Err(Status::data_loss(format!(

@@ -2704,7 +2704,7 @@ async fn sql_until_interrupts_on_decrypt_meta_and_decrypt_page_timeout() {
         .unwrap();
 
     // First write encrypted SQLite state with DEK v1.
-    let (_states, placement) = start_volume_slots().await;
+    let (states, placement) = start_volume_slots().await;
     let cache1 = Arc::new(DekCache::new(DekCacheConfig::default()));
     let resolver1 = Arc::new(TenantKeyResolver::new(
         qs.client.clone(),
@@ -2715,7 +2715,7 @@ async fn sql_until_interrupts_on_decrypt_meta_and_decrypt_page_timeout() {
         )]))),
     ));
     let crypto1 = Arc::new(ActorCrypto::new(
-        resolver1,
+        resolver1.clone(),
         Arc::new(StaticTenant {
             tenant_id: "tenant-a".into(),
             region: "eu".into(),
@@ -2738,16 +2738,23 @@ async fn sql_until_interrupts_on_decrypt_meta_and_decrypt_page_timeout() {
         .await
         .unwrap()
         .unwrap();
-    // Write a second table under DEK v2 so cold host wakes with v2 while page 0/SIZE_KEY
-    // may still need an unwrap for v1 (or vice versa).
+    let crypto_v1 = ActorCrypto::new(
+        resolver1.clone(),
+        Arc::new(StaticTenant {
+            tenant_id: "tenant-a".into(),
+            region: "eu".into(),
+        }),
+    );
+    let ring_v1 = crypto_v1.unwrap_for_actor(&actor).await.unwrap();
+    // Rotate to DEK v2 so cold hosts wake with v2 while older ciphertext still needs v1 unwrap.
     manager
         .rotate_dek("tenant-a", "eu", &kek, sim.as_ref())
         .await
         .unwrap();
     assert_eq!(host1.evict_tenant_region("tenant-a", "eu").await, 1);
 
-    // Helper: fresh host whose provider blocks on the N-th unwrap (1 = wake v2, 2 = v1 unwrap).
-    let run_timeout = |gate_call: usize, warmup_size: bool| {
+    // Helper: fresh host whose provider blocks on call #2 (call #1 = wake v2, call #2 = v1 unwrap).
+    let run_gated_timeout = || {
         let qs_admin = qs.admin.clone();
         let qs_client = qs.client.clone();
         let sim = sim.clone();
@@ -2758,7 +2765,7 @@ async fn sql_until_interrupts_on_decrypt_meta_and_decrypt_page_timeout() {
             let release = Arc::new(Notify::new());
             let gated = Arc::new(GatedUnwrapProvider {
                 inner: sim,
-                gate_on_call: gate_call,
+                gate_on_call: 2,
                 calls: AtomicUsize::new(0),
                 entered: entered.clone(),
                 release: release.clone(),
@@ -2769,7 +2776,7 @@ async fn sql_until_interrupts_on_decrypt_meta_and_decrypt_page_timeout() {
                 cache,
                 Arc::new(RegionKeyProviders::from(BTreeMap::from([(
                     "eu".into(),
-                    gated as Arc<dyn KeyProvider>,
+                    gated.clone() as Arc<dyn KeyProvider>,
                 )]))),
             ));
             let crypto = Arc::new(ActorCrypto::new(
@@ -2785,41 +2792,58 @@ async fn sql_until_interrupts_on_decrypt_meta_and_decrypt_page_timeout() {
             });
             let host = make_host(&qs_admin, placement, crypto, exec.clone(), exec);
             host.acquire(&actor).await.unwrap();
+            assert_eq!(gated.calls.load(Ordering::SeqCst), 1);
             let storage = storages.lock().unwrap()[&actor.id].clone();
-            if warmup_size {
-                // Force SIZE_KEY to be encrypted under v2? Instead, read_chunk already runs after
-                // SIZE_KEY; simply use gate_call = 2 for decrypt_meta(SIZE_KEY).
-                // For decrypt_page, test via an expired deadline right before the page read below.
-                let past = tokio::time::Instant::now() - Duration::from_secs(1);
-                let res = storage
-                    .sql_until(past, |tx| {
+            let at = tokio::time::Instant::now() + Duration::from_millis(150);
+            let task = tokio::spawn(async move {
+                storage
+                    .sql_until(at, |tx| {
                         tx.query_row("SELECT x FROM t", [], |r| r.get::<_, String>(0))
                     })
                     .await
-                    .unwrap();
-                release.notify_waiters();
-                return res.unwrap_err().sqlite_error_code();
-            }
-            let at = tokio::time::Instant::now() + Duration::from_millis(50);
-            let res = storage
-                .sql_until(at, |tx| {
-                    tx.query_row("SELECT x FROM t", [], |r| r.get::<_, String>(0))
-                })
+                    .unwrap()
+            });
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
                 .await
+                .expect("sql_until must reach the gated v1 unwrap before timing out");
+            let res = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("sql_until must interrupt at its deadline without releasing the gate")
                 .unwrap();
+            assert_eq!(gated.calls.load(Ordering::SeqCst), 2);
             release.notify_waiters();
             res.unwrap_err().sqlite_error_code()
         }
     };
 
-    // Case 1: SIZE_KEY decrypt_meta blocks past deadline -> SQLITE_INTERRUPT.
+    // Case 1: SIZE_KEY decrypt_meta blocks past a future deadline -> SQLITE_INTERRUPT.
     assert_eq!(
-        run_timeout(2, false).await,
+        run_gated_timeout().await,
         Some(rusqlite::ErrorCode::OperationInterrupted)
     );
-    // Case 2: Already-expired deadline on cold SQLite read -> SQLITE_INTERRUPT.
+
+    // Case 2: Re-encrypt only SIZE_KEY under v2 (warmed on wake) while SQLite pages stay on v1,
+    // proving the timeout interrupts inside decrypt_page rather than SIZE_KEY or a pre-SQL check.
+    let key = (actor.namespace.clone(), actor.id.clone());
+    let size_enc_v1 = states[0].lock().unwrap().actors[&key].kv[SIZE_KEY].clone();
+    let size_plain = ring_v1.decrypt_meta(SIZE_KEY, &size_enc_v1).await.unwrap();
+    let crypto_v2 = ActorCrypto::new(
+        resolver1,
+        Arc::new(StaticTenant {
+            tenant_id: "tenant-a".into(),
+            region: "eu".into(),
+        }),
+    );
+    let ring_v2 = crypto_v2.unwrap_for_actor(&actor).await.unwrap();
+    let size_enc_v2 = ring_v2.encrypt_meta(SIZE_KEY, &size_plain).await.unwrap();
+    for state in &states {
+        let mut guard = state.lock().unwrap();
+        if let Some(slot) = guard.actors.get_mut(&key) {
+            slot.kv.insert(SIZE_KEY.to_vec(), size_enc_v2.clone());
+        }
+    }
     assert_eq!(
-        run_timeout(99, true).await,
+        run_gated_timeout().await,
         Some(rusqlite::ErrorCode::OperationInterrupted)
     );
 }

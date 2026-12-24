@@ -275,9 +275,22 @@ fn settings_refuse_bad_schedules() {
             .settings()
             .is_err()
     );
-    let mut unowned = settings(vec![every], "eu");
+    let mut unowned = settings(vec![every.clone()], "eu");
     unowned.owner.clear();
     assert!(unowned.settings().is_err());
+    let cron_with_allowlist = |allowed_regions: Vec<&str>| Deployment {
+        owner: "tenant".into(),
+        settings: Settings {
+            crons: vec![every.clone()],
+            cron_region: "eu".into(),
+            allowed_regions: allowed_regions.into_iter().map(String::from).collect(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        ..Default::default()
+    };
+    assert!(cron_with_allowlist(vec!["us"]).settings().is_err());
+    assert!(cron_with_allowlist(vec!["eu", "us"]).settings().is_ok());
     assert_eq!(cron_owner_key("eu_abc").unwrap(), b"cron/eu_abc");
 }
 
