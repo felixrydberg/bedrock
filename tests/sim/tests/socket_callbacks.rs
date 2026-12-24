@@ -9,7 +9,7 @@ use bedrock_compute::actors::sockets::Context;
 use bedrock_compute::runtime::{Error, Event, ExecutionSpec, Executor, Instance};
 use bedrock_lib::volume as pb;
 use bedrock_lib::websockets::Limits;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
 use tokio::sync::Notify;
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
@@ -74,10 +74,16 @@ impl Instance for Object {
             }
             Event::Request(request) => {
                 let command = request.payload;
+                if command == b"hold" {
+                    self.0.message_entered.notify_one();
+                    self.0.resume_message.notified().await;
+                    return Ok(Vec::new());
+                }
                 let connections = sockets.connections().await?;
-                if command == b"broadcast" {
+                if let Some(text) = command.strip_prefix(b"broadcast") {
+                    let text = if text.is_empty() { &b"wave"[..] } else { text };
                     for connection in connections.iter() {
-                        sockets.send(&connection.reference.id, b"wave".to_vec(), true)?;
+                        sockets.send(&connection.reference.id, text.to_vec(), true)?;
                     }
                     Ok(Vec::new())
                 } else {
@@ -245,6 +251,97 @@ async fn wait_terminal(backend: &Backend, id: &str, kind: pb::socket_event::Kind
     })
     .await
     .expect("terminal event was blocked by the lowered roster cap");
+}
+
+/// A message that waits for a busy object until its Gateway gives up never runs (#190), also if the host does not hear
+/// that the Gateway did.
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn a_message_that_outwaits_its_gateway_never_runs() {
+    in_node(async {
+        let backend = Arc::new(Backend::default());
+        let limits = Limits {
+            recovery_ms: 1000,
+            ..Limits::default()
+        };
+        let fixture = Fixture::new(Arc::new(Adapter(backend.clone())), limits).await;
+        let mut client = connect(&fixture.gateways[0].address).await;
+        let connection = backend.opened.lock().unwrap()[0].clone();
+        let awake = fixture.hosts[0].acquire(&actor()).await.unwrap();
+        let busy = tokio::spawn(async move { awake.invoke(b"hold".to_vec()).await });
+        backend.message_entered.notified().await;
+        client.send(Message::Text("late".into())).await.unwrap();
+        // This caller never gives up.
+        let awake = fixture.hosts[0].acquire(&actor()).await.unwrap();
+        let unheard = awake.socket(pb::SocketEvent {
+            connection: Some(connection),
+            kind: pb::socket_event::Kind::Message as i32,
+            frame: Some(pb::SocketFrame {
+                data: b"unheard".to_vec(),
+                text: true,
+            }),
+            ..Default::default()
+        });
+        let unheard = tokio::time::timeout(Duration::from_secs(3), unheard).await;
+        assert!(matches!(unheard, Ok(Err(Error::Handler(_)))), "{unheard:?}");
+        let ended = tokio::time::timeout(Duration::from_secs(3), client.next())
+            .await
+            .expect("the Gateway kept the socket");
+        assert!(
+            matches!(ended, None | Some(Err(_)) | Some(Ok(Message::Close(_)))),
+            "{ended:?}"
+        );
+        // The host counts from the message's arrival, later than its Gateway, and the simulator cancels no call.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        backend.resume_message.notify_one();
+        busy.await.unwrap().unwrap();
+        // Queued behind every event that still waits.
+        tokio::time::timeout(Duration::from_secs(3), snapshot(&fixture, 0))
+            .await
+            .expect("the late message runs");
+        let message = pb::socket_event::Kind::Message as i32;
+        assert!(!backend.events.lock().unwrap().contains(&message));
+    })
+    .await;
+}
+
+/// One event reaches a full roster (#190): 1,024 sockets of two Gateways, with the largest message that fits 1 MiB for
+/// all of them.
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+#[cfg_attr(not(madsim), ignore = "opens over 2,048 files: needs `ulimit -n 4096`")]
+async fn one_event_broadcasts_to_a_full_roster_over_two_gateways() {
+    in_node(async {
+        let limits = Limits::default();
+        let roster = limits.roster;
+        // What an effect takes beside its text.
+        let largest = limits.effect_bytes / roster - 42;
+        let fixture = Fixture::new(Arc::new(Adapter(Arc::new(Backend::default()))), limits).await;
+        let addresses = [0, 1].map(|at| fixture.gateways[at].address.clone());
+        let mut clients: Vec<Socket> = futures_util::stream::iter(0..roster)
+            .map(|at| {
+                let address = addresses[at % 2].clone();
+                async move { connect(&address).await }
+            })
+            .buffer_unordered(16)
+            .collect()
+            .await;
+        let awake = fixture.hosts[0].acquire(&actor()).await.unwrap();
+        let broadcast =
+            |bytes: usize| awake.invoke([&b"broadcast"[..], &vec![b'x'; bytes]].concat());
+        // A byte more for each is refused as a whole: nobody receives it.
+        assert!(broadcast(largest + 1).await.is_err());
+        broadcast(largest).await.unwrap();
+        for client in &mut clients {
+            let message = tokio::time::timeout(Duration::from_secs(3), client.next())
+                .await
+                .expect("a socket missed the broadcast")
+                .unwrap()
+                .unwrap();
+            assert_eq!(message, Message::Text("x".repeat(largest).into()));
+        }
+    })
+    .await;
 }
 
 #[cfg_attr(madsim, madsim::test)]

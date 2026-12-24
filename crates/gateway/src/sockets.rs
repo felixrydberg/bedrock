@@ -85,13 +85,22 @@ impl Sockets {
         Ok(())
     }
 
-    fn remove(&self, id: &str) {
+    /// Returns the last attachment, for the terminal event.
+    fn remove(&self, id: &str) -> Vec<u8> {
         let mut state = self.state();
-        if let Some(connection) = state.connections.remove(id) {
-            state.bytes -= connection.bytes;
-            let _ = connection.stop.send(true);
-            connection.notify.notify_one();
-        }
+        let Some(connection) = state.connections.remove(id) else {
+            return Vec::new();
+        };
+        state.bytes -= connection.bytes;
+        let _ = connection.stop.send(true);
+        connection.notify.notify_one();
+        connection.attachment
+    }
+
+    fn attachment(&self, id: &str) -> Vec<u8> {
+        let state = self.state();
+        let entry = state.connections.get(id);
+        entry.map_or_else(Vec::new, |entry| entry.attachment.clone())
     }
 
     fn reserve(&self, id: &str, bytes: usize) -> bool {
@@ -219,7 +228,7 @@ impl Sockets {
                         .await;
                 }
             }
-            owner.remove(&id);
+            let attachment = owner.remove(&id);
             let _ = owner
                 .event(
                     actor,
@@ -228,6 +237,7 @@ impl Sockets {
                         kind: terminal.0 as i32,
                         close: terminal.1,
                         frame: None,
+                        attachment,
                     },
                 )
                 .await;
@@ -318,6 +328,7 @@ impl Sockets {
                     kind: pb::socket_event::Kind::Message as i32,
                     frame: Some(frame),
                     close: None,
+                    attachment: self.attachment(id),
                 };
                 let result = self.event(actor.clone(), event).await;
                 self.consumed(id, bytes);
@@ -417,7 +428,6 @@ impl Sockets {
         // Callback visibility ends before the final flush; physical reservations end in the owner cleanup.
         if let Some(entry) = self.state().connections.get_mut(id) {
             entry.closing = true;
-            entry.attachment.clear();
         }
         // Tungstenite queued the protocol reply when the peer sent Close. Bound its final flush too.
         let _ = tokio::time::timeout(Duration::from_millis(self.limits.callback_ms), sink.close())
@@ -592,7 +602,6 @@ impl pb::sockets_server::Sockets for Sockets {
                             outcome = pb::SocketOutcome::Overloaded;
                             outcomes.insert(effect.id.clone(), outcome);
                             entry.closing = true;
-                            entry.attachment.clear();
                             let _ = entry.stop.send(true);
                             entry.notify.notify_one();
                         } else {

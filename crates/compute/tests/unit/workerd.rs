@@ -1314,6 +1314,8 @@ async fn a_queue_sends_and_consumes_in_workerd() {
         owner: String::new(),
         callers: Vec::new(),
         rpc: String::new(),
+        sockets: None,
+        attachments: Default::default(),
         loaded: loaded.clone(),
         target: Target::Worker,
         host: Arc::new(Host {
@@ -1433,6 +1435,8 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
         owner: String::new(),
         callers: Vec::new(),
         rpc: String::new(),
+        sockets: None,
+        attachments: Default::default(),
         loaded: loaded.clone(),
         target,
         host: Arc::new(Host {
@@ -1596,6 +1600,8 @@ async fn stubs_call_an_objects_methods() {
         owner: "tenant".into(),
         callers: Vec::new(),
         rpc: String::new(),
+        sockets: None,
+        attachments: Default::default(),
         loaded: loaded.clone(),
         target,
         host: Arc::new(Host {
@@ -1755,6 +1761,8 @@ async fn assets_stream_through_workerd() {
         owner: String::new(),
         callers: Vec::new(),
         rpc: String::new(),
+        sockets: None,
+        attachments: Default::default(),
         loaded,
         target: Target::Worker,
         host: Arc::new(Host {
@@ -2067,5 +2075,255 @@ async fn limits_kill_the_process_that_passes_them() {
 
     drop((other, loaded));
     drop(sandbox);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Answers `getWebSockets` with one socket and keeps the effects of each event.
+#[derive(Default)]
+struct SocketHost(Mutex<Vec<String>>);
+
+#[async_trait]
+impl HostChannel for SocketHost {
+    async fn handle(&self, op: HostOp, _: Bytes) -> Result<HostReply, Error> {
+        Ok(HostReply::Json(match op {
+            HostOp::WebSockets => json!([["b", "[\"o\",[[\"n\",7]]]"]]),
+            HostOp::SocketEffects { effects } if format!("{effects:?}").contains("refused") => {
+                return Err(Error::Handler("socket event output limit".into()));
+            }
+            HostOp::SocketEffects { effects } => {
+                self.0.lock().unwrap().push(format!("{effects:?}"));
+                Json::Null
+            }
+            op => panic!("{op:?}"),
+        }))
+    }
+}
+
+const SOCKET_BUNDLE: &str = r#"
+import { DurableObject } from "cloudflare:workers";
+export class Room extends DurableObject {
+  seen = new Map();
+  async webSocketMessage(ws, message) {
+    if (typeof message !== "string") return ws.send(new Uint8Array(message).reverse());
+    if (message === "throw") { ws.close(); throw new Error("boom"); }
+    if (message === "undo") { ws.serializeAttachment("changed"); throw new Error("boom"); }
+    if (message === "all") {
+      for (const other of await this.ctx.getWebSockets()) other.send(JSON.stringify(other.deserializeAttachment()));
+      return;
+    }
+    if (message === "values") {
+      const value = { at: new Date(5), map: new Map([[1, undefined]]), nan: NaN, bytes: new Uint8Array([1, 2]) };
+      ws.serializeAttachment(value);
+      const back = ws.deserializeAttachment();
+      const same = back.at.getTime() === 5 && back.map.has(1) && Number.isNaN(back.nan) && back.bytes[1] === 2;
+      let refused = 0;
+      for (const bad of [() => {}, new (class Named {})(), "x".repeat(2048)]) {
+        try { ws.serializeAttachment(bad); } catch { refused++; }
+      }
+      return ws.send(`${same} ${refused}`);
+    }
+    if (message === "bye") {
+      ws.close(4000, "done");
+      ws.close(4000, "twice");
+      try { ws.send("late"); } catch (e) { this.late = e instanceof TypeError; }
+      return;
+    }
+    this.seen.set(ws, (this.seen.get(ws) ?? 0) + 1);
+    const before = ws.deserializeAttachment();
+    ws.serializeAttachment({ name: message });
+    ws.send(`${JSON.stringify(before)} ${this.seen.get(ws)} ${this.late}`);
+  }
+  async tell(text) {
+    for (const ws of await this.ctx.getWebSockets()) ws.send(text);
+  }
+  async fetch() { await this.tell("fetch"); return new Response(); }
+  async alarm() { await this.tell("alarm"); }
+  async webSocketClose(ws, code, reason, wasClean) {
+    ws.close(code, reason);
+    for (const other of await this.ctx.getWebSockets()) {
+      other.send(`${JSON.stringify(ws.deserializeAttachment())} ${code} ${reason} ${wasClean}`);
+    }
+  }
+  async webSocketError(ws, error) {
+    for (const other of await this.ctx.getWebSockets()) other.send(`${error instanceof Error}`);
+  }
+}
+export class Silent extends DurableObject {}
+"#;
+
+/// The three WebSocket handlers through the shim (#190 / S-23): text and binary, effects in order, one socket object per
+/// wake, attachments, a close inside `webSocketClose`, and nothing sent by a handler that throws.
+#[tokio::test]
+async fn socket_handlers_run_through_workerd() {
+    use pb::socket_event::Kind;
+    let Some(binary) = binary() else {
+        eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("bwh-{}", std::process::id()));
+    let sandbox = Workerd::new(WorkerdConfig {
+        binary,
+        dir: dir.clone(),
+        compatibility_date: "2025-09-01".into(),
+    });
+    let loaded = sandbox
+        .launch(Arc::new(Bundle {
+            hash: Hash::of(SOCKET_BUNDLE.as_bytes()),
+            code: Bytes::from_static(SOCKET_BUNDLE.as_bytes()),
+            settings: Settings::default(),
+            compiled: None,
+        }))
+        .await
+        .unwrap();
+    let host = Arc::new(SocketHost::default());
+    let send = async |class: &str, id: &str, kind: Kind, data: &[u8], text: bool| {
+        let target = Target::Object {
+            class: class.into(),
+            id: "o".into(),
+            instance: 0,
+            workflow: false,
+        };
+        let event = pb::SocketEvent {
+            connection: Some(pb::SocketConnection {
+                id: id.into(),
+                gateway: None,
+            }),
+            kind: kind as i32,
+            frame: (kind == Kind::Message).then(|| pb::SocketFrame {
+                data: data.to_vec(),
+                text,
+            }),
+            close: (kind == Kind::Close).then(|| pb::SocketClose {
+                code: 1001,
+                reason: "gone".into(),
+            }),
+            // The largest attachment, whose characters all take an escape in the header that carries it.
+            attachment: match id {
+                "large" => format!("\"{}\"", "é".repeat(1023)).into_bytes(),
+                _ => b"\"old\"".to_vec(),
+            },
+        };
+        let ran = loaded
+            .call(&target, Call::Socket(Box::new(event)), host.clone())
+            .await;
+        (
+            ran.map(|_| ()),
+            std::mem::take(&mut *host.0.lock().unwrap()),
+        )
+    };
+    let message = async |text: &str| {
+        let (ran, effects) = send("Room", "a", Kind::Message, text.as_bytes(), true).await;
+        ran.unwrap();
+        effects
+    };
+
+    assert_eq!(
+        message("ann").await,
+        [
+            r#"[("a", Attachment("[\"o\",[[\"name\",\"ann\"]]]")), ("a", Text("\"old\" 1 undefined"))]"#
+        ]
+    );
+    // The same socket object, whose own attachment is newer than the one the event brings.
+    assert_eq!(
+        message("bob").await,
+        [
+            r#"[("a", Attachment("[\"o\",[[\"name\",\"bob\"]]]")), ("a", Text("{\"name\":\"ann\"} 2 undefined"))]"#
+        ]
+    );
+    let (ran, effects) = send("Room", "a", Kind::Message, &[1, 0, 255], false).await;
+    ran.unwrap();
+    assert_eq!(effects, [r#"[("a", Blob([255, 0, 1]))]"#]);
+    assert_eq!(message("all").await, [r#"[("b", Text("{\"n\":7}"))]"#]);
+    let (ran, effects) = send("Room", "a", Kind::Message, b"throw", true).await;
+    assert!(
+        matches!(ran, Err(Error::Handler(ref e)) if e.contains("boom")),
+        "{ran:?}"
+    );
+    assert!(effects.is_empty(), "{effects:?}");
+    // So does one whose effects the host refuses.
+    let (ran, effects) = send("Room", "a", Kind::Message, b"refused", true).await;
+    assert!(
+        matches!(ran, Err(Error::Handler(ref e)) if e.contains("output limit")),
+        "{ran:?}"
+    );
+    assert!(effects.is_empty(), "{effects:?}");
+    // What they did to the socket is undone, and it is the same object: it is open, with the attachment from before.
+    assert_eq!(
+        message("bob").await,
+        [
+            r#"[("a", Attachment("[\"o\",[[\"name\",\"bob\"]]]")), ("a", Text("{\"name\":\"bob\"} 4 undefined"))]"#
+        ]
+    );
+
+    let (ran, effects) = send("Room", "a", Kind::Close, b"", false).await;
+    ran.unwrap();
+    assert_eq!(
+        effects,
+        [r#"[("b", Text("{\"name\":\"bob\"} 1001 gone true"))]"#]
+    );
+    // This wake never saw `c`: its attachment is the event's.
+    let (ran, effects) = send("Room", "c", Kind::Close, b"", false).await;
+    ran.unwrap();
+    assert_eq!(effects, [r#"[("b", Text("\"old\" 1001 gone true"))]"#]);
+    let (ran, effects) = send("Room", "d", Kind::Error, b"", false).await;
+    ran.unwrap();
+    assert_eq!(effects, [r#"[("b", Text("true"))]"#]);
+
+    // `a` again is a new object; its close goes out once, and a send after it is refused.
+    assert_eq!(
+        message("bye").await,
+        [r#"[("a", Close { code: 4000, reason: "done" })]"#]
+    );
+    // A failed event's attachment is undone on a closed socket too.
+    let (ran, effects) = send("Room", "a", Kind::Message, b"undo", true).await;
+    assert!(
+        matches!(ran, Err(Error::Handler(ref e)) if e.contains("boom")),
+        "{ran:?}"
+    );
+    assert!(effects.is_empty(), "{effects:?}");
+    let (ran, effects) = send("Room", "a", Kind::Close, b"", false).await;
+    ran.unwrap();
+    assert_eq!(effects, [r#"[("b", Text("\"old\" 1001 gone true"))]"#]);
+    let (ran, effects) = send("Room", "e", Kind::Message, b"x", true).await;
+    ran.unwrap();
+    assert!(effects[0].ends_with(r#"1 true"))]"#), "{effects:?}");
+
+    // Every other event reaches the sockets the same way.
+    let rpc = Call::Rpc {
+        method: "tell".into(),
+        args: br#"["a",["rpc"]]"#.to_vec(),
+    };
+    let calls = [
+        ("fetch", request("GET", "https://do/", "")),
+        ("alarm", Call::Alarm(1)),
+        ("rpc", rpc),
+    ];
+    for (name, call) in calls {
+        let target = Target::Object {
+            class: "Room".into(),
+            id: "o".into(),
+            instance: 0,
+            workflow: false,
+        };
+        loaded.call(&target, call, host.clone()).await.unwrap();
+        let effects = std::mem::take(&mut *host.0.lock().unwrap());
+        assert_eq!(effects, [format!(r#"[("b", Text("{name}"))]"#)]);
+    }
+
+    let (ran, effects) = send("Room", "large", Kind::Message, b"x", true).await;
+    ran.unwrap();
+    assert!(effects[0].contains(&"é".repeat(1023)), "{effects:?}");
+
+    // An attachment keeps what JSON would change, and refuses what it cannot hold.
+    let (ran, effects) = send("Room", "f", Kind::Message, b"values", true).await;
+    ran.unwrap();
+    assert!(effects[0].ends_with(r#"Text("true 3"))]"#), "{effects:?}");
+
+    for kind in [Kind::Message, Kind::Close, Kind::Error] {
+        let (ran, effects) = send("Silent", "a", kind, b"x", true).await;
+        ran.unwrap();
+        assert!(effects.is_empty());
+    }
+    drop(loaded);
     let _ = std::fs::remove_dir_all(dir);
 }
