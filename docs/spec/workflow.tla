@@ -170,6 +170,12 @@ Kill ==
   /\ phase # "off" /\ phase' = "off" /\ held' = "-" /\ answered' = FALSE
   /\ UNCHANGED <<status, alarm, done, inbox, mine, run, sent, accepted, badStart, listed, entry, wire>>
 
+\* A `terminate` committed between the alarm's status read and the engine's: that one leaves an ended instance its
+\* alarm, which changes nothing here. The bug clears it.
+BeginEnded ==
+  /\ Bug = "begin-clears-ended-alarm" /\ phase = "off" /\ status \in Ended /\ alarm' = "none"
+  /\ UNCHANGED <<status, engine, listing>>
+
 (* The index. *)
 
 engine == <<done, inbox, phase, mine, held, run, sent, accepted, badStart>>
@@ -228,7 +234,7 @@ Delete ==
 Next ==
   \/ \E e \in Events : Send(e)
   \/ Pause \/ Resume \/ Terminate \/ Restart
-  \/ Begin \/ Start \/ EndStep \/ Wait \/ RecordTook \/ End \/ Finish \/ Kill
+  \/ Begin \/ BeginEnded \/ Start \/ EndStep \/ Wait \/ RecordTook \/ End \/ Finish \/ Kill
   \/ Take \/ Age \/ Late \/ Add \/ Retire \/ Unlist \/ Remove \/ Delete
 
 Spec == Init /\ [][Next]_vars

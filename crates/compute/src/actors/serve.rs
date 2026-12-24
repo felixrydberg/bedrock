@@ -160,6 +160,25 @@ impl Actors {
         volume::close(peers, relays, &self.holder.cell, id).await
     }
 
+    /// The answer to a call for a deleted workflow instance, whose ID stays taken. Only its owner learns that: anyone
+    /// else is told what a live instance would tell them.
+    async fn gone(&self, actor: &pb::Actor, owner: &str, call: &[u8]) -> pb::InvokeReply {
+        let Some(directory) = &self.kv else {
+            return failed(&self.holder, no_namespace(&actor.namespace));
+        };
+        match ActorNamespace::read(&directory.client, &actor.namespace, 0).await {
+            Ok((record, _)) if record.as_ref().is_some_and(|r| r.owner == owner) => {
+                pb::InvokeReply {
+                    holder: Some(self.holder.clone()),
+                    payload: gone_reply(call),
+                    ..Default::default()
+                }
+            }
+            Ok(_) => failed(&self.holder, no_namespace(&actor.namespace)),
+            Err(error) => refused(&self.holder, Status::unavailable(error.to_string())),
+        }
+    }
+
     /// A cron actor is destroyed only while its Worker's record says so (S-13): no schedule update can ask for it.
     async fn admit_cron_delete(
         &self,
@@ -387,9 +406,6 @@ impl pb::actors_server::Actors for Actors {
         };
         // Its bytes need not stay in memory while the event waits.
         drop(event);
-        // What a workflow instance's call answers if its actor was deleted at the end of its retention (#294).
-        let gone = (actor.kind == Kind::Workflow as i32 && request.rpc == workflow::RPC)
-            .then(|| gone_reply(&request.payload));
         let reply = match self.host.acquire(&actor).await {
             Ok(awake) => match match request.alarm_ms {
                 Some(at_ms) => awake.alarm(at_ms).await.map(|()| Vec::new()),
@@ -424,11 +440,18 @@ impl pb::actors_server::Actors for Actors {
                     ..Default::default()
                 }
             }
-            Err(Error::Volume(volume::Error::Deleted)) if gone.is_some() => pb::InvokeReply {
-                holder: Some(self.holder.clone()),
-                payload: gone.unwrap_or_default(),
-                ..Default::default()
-            },
+            // A workflow instance is deleted only at the end of its retention (#294). Its alarm still firing means that
+            // delete was interrupted: slots without the tombstone go on waking it, so finish it.
+            Err(Error::Volume(volume::Error::Deleted))
+                if actor.kind == Kind::Workflow as i32 && request.alarm_ms.is_some() =>
+            {
+                self.purge(&actor, Ok(()), Vec::new()).await
+            }
+            Err(Error::Volume(volume::Error::Deleted))
+                if actor.kind == Kind::Workflow as i32 && request.rpc == workflow::RPC =>
+            {
+                self.gone(&actor, &request.owner, &request.payload).await
+            }
             // A deleted namespace's object (#245), as when the record is gone.
             Err(Error::Volume(volume::Error::Deleted)) if actor.kind == Kind::Do as i32 => {
                 failed(&self.holder, no_namespace(&actor.namespace))
