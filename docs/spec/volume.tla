@@ -49,16 +49,20 @@ slots == <<promise, log, st, sv, copied, reserved, fl, gone>>
 holders == <<phase, epoch, hv, granted, hlog, ackd>>
 vars == <<slots, holders, acked, cp, s3, maint, tv, jointDone, owed, pass>>
 
-Nodes == {"a", "b", "c", "d"}
+\* The slots at a and b, which no change but "rewipe" tells apart. A config may make them model values and add
+\* SlotPerms to its symmetry.
+a == "a"
+b == "b"
+Nodes == {a, b, "c", "d"}
 \* Two slots that can both believe they are the maintainer; they track the commit point.
-Maintainers == {"a", "b"}
+Maintainers == {a, b}
 None == [e |-> 0, h |-> NoHost]
 Ballot(h) == [e |-> epoch[h], h |-> h]
 \* A log entry: the holder's ballot, and whether it is a DELETE.
 Entry(h, d) == [e |-> epoch[h], h |-> h, d |-> d]
 HasDel(L) == \E i \in DOMAIN L : L[i].d
 \* Slot positions: in a handoff or a wipe, d (or the repaired c) takes c's place.
-Pos(n) == CASE n = "a" -> 1 [] n = "b" -> 2 [] n = "c" -> 3
+Pos(n) == CASE n = a -> 1 [] n = b -> 2 [] n = "c" -> 3
                 [] n = "d" -> IF Change = "topology" THEN 4 ELSE 3
 \* Version 1 is the old slot set, 2 the joint transition, 3 the new set.
 Configs(v) == CASE v = 1 -> {{1, 2, 3}}
@@ -92,10 +96,14 @@ Moved(n) == LET h == promise[n].h IN
             /\ SlotLeases /\ Change = "handoff" /\ Bug # "moved-lease" /\ n = "d" /\ h # NoHost
             /\ Live(h) \/ phase[h] = "claiming"
             /\ "c" \in granted[h]
+\* With SlotLeases, what nothing reads again goes back to its first value, which only merges states: the slots a
+\* stopped holder counted, a fenced holder's acknowledgements, and the log and reservation of an owner that gave
+\* its range up (the new owner copied both after the seal).
+Stopped(h) == IF SlotLeases THEN [granted EXCEPT ![h] = {}] ELSE granted
 \* What a populating node copies from before it is ready.
 Sources(n) == CASE Change = "handoff" -> {"c"}
-                [] Change = "rewipe" -> {"a", "b", "c"} \ {n}
-                [] OTHER -> {"a", "b"}
+                [] Change = "rewipe" -> {a, b, "c"} \ {n}
+                [] OTHER -> {a, b}
 Max(x, y) == IF x > y THEN x ELSE y
 Min(x, y) == IF x < y THEN x ELSE y
 \* The holder's commit point: its last entry of its own epoch acknowledged at a quorum. Earlier
@@ -119,7 +127,7 @@ Init == /\ promise = [n \in Nodes |-> None] /\ log = [n \in Nodes |-> <<>>]
         /\ phase = [h \in Hosts |-> "idle"] /\ epoch = [h \in Hosts |-> 0] /\ hv = [h \in Hosts |-> 1]
         /\ granted = [h \in Hosts |-> {}] /\ hlog = [h \in Hosts |-> <<>>]
         /\ ackd = [h \in Hosts |-> [n \in Nodes |-> 0]]
-        /\ acked = {} /\ cp = [n \in Nodes |-> 0] /\ s3 = <<>> /\ maint = "a"
+        /\ acked = {} /\ cp = [n \in Nodes |-> 0] /\ s3 = <<>> /\ maint \in Maintainers
         /\ tv = 1 /\ jointDone = FALSE /\ owed = [n \in Nodes |-> {}]
         /\ pass = [at |-> "none", todo |-> {}, new |-> FALSE]
 
@@ -160,7 +168,7 @@ Grant(n, h) == /\ phase[h] \notin {"idle", "reserving", "fenced"} /\ TakesClaim(
                   THEN /\ granted' = [granted EXCEPT ![h] = @ \cup {n}]
                        /\ hlog' = [hlog EXCEPT ![h] =
                               IF Bug = "appoint" \/ Adv(log[n], hlog[h]) THEN log[n] ELSE @]
-                  ELSE /\ granted' = IF SlotLeases /\ phase[h] # "claiming" THEN [granted EXCEPT ![h] = @ \cup {n}] ELSE granted
+                  ELSE /\ granted' = IF SlotLeases /\ Live(h) THEN [granted EXCEPT ![h] = @ \cup {n}] ELSE granted
                        /\ UNCHANGED hlog
                /\ UNCHANGED <<owed, log, st, copied, reserved, fl, gone, phase, epoch, hv, ackd, acked, cp, s3, maint, tv, jointDone>>
 \* Acceptances at a quorum of every config of the version: the recovered log is fixed.
@@ -194,13 +202,14 @@ Write(h, d) == /\ phase[h] \in {"recover", "open"} /\ Len(hlog[h]) < MaxLen
                /\ UNCHANGED <<owed, slots, epoch, hv, granted, ackd, acked, cp, s3, maint, tv, jointDone>>
 Release(h) == /\ phase[h] = "open" /\ Len(hlog[h]) < MaxLen
               /\ hlog' = [hlog EXCEPT ![h] = Append(@, Entry(h, FALSE))]
-              /\ phase' = [phase EXCEPT ![h] = "released"]
-              /\ UNCHANGED <<owed, slots, epoch, hv, granted, ackd, acked, cp, s3, maint, tv, jointDone>>
+              /\ phase' = [phase EXCEPT ![h] = "released"] /\ granted' = Stopped(h)
+              /\ UNCHANGED <<owed, slots, epoch, hv, ackd, acked, cp, s3, maint, tv, jointDone>>
 \* Self-fence (fewer than two heartbeats acknowledged within 4 s, or fewer than two slots that can still
 \* count towards a quorum of its epoch) or a crash.
 Fence(h) == /\ phase[h] \in {"reserving", "claiming", "recover", "claimed", "open", "deleting"}
-            /\ phase' = [phase EXCEPT ![h] = "fenced"]
-            /\ UNCHANGED <<owed, slots, epoch, hv, granted, hlog, ackd, acked, cp, s3, maint, tv, jointDone>>
+            /\ phase' = [phase EXCEPT ![h] = "fenced"] /\ granted' = Stopped(h)
+            /\ ackd' = IF SlotLeases THEN [ackd EXCEPT ![h] = [n \in Nodes |-> 0]] ELSE ackd
+            /\ UNCHANGED <<owed, slots, epoch, hv, hlog, acked, cp, s3, maint, tv, jointDone>>
 
 \* ---- Slot ----
 \* An append (or the recovery tail copy) at the slot's promise: the slot takes the holder's log,
@@ -280,7 +289,7 @@ Seal == /\ st["c"] = "leave" /\ st' = [st EXCEPT !["c"] = "seal"]
 \* that left membership is this step too: they replace one at a time, none while a range copies or
 \* heals (#77 / B-58), which only removes behaviours; "rewipe" checks a disk lost meanwhile.
 Wipe(n) == /\ \/ Change = "wipe" /\ n = "c"
-              \/ Change = "rewipe" /\ n \in {"b", "c"} /\ \A m \in Nodes : st[m] # "pop"
+              \/ Change = "rewipe" /\ n \in {b, "c"} /\ \A m \in Nodes : st[m] # "pop"
            /\ st[n] = "vote" /\ copied[n] = {}
            /\ st' = [st EXCEPT ![n] = "pop"] /\ promise' = [promise EXCEPT ![n] = None]
            /\ log' = [log EXCEPT ![n] = <<>>] /\ reserved' = [reserved EXCEPT ![n] = 0]
@@ -343,7 +352,9 @@ Blank(n) == /\ Bug # "unblank"
 Ready(n) == /\ st[n] = "pop" /\ copied[n] = Sources(n)
             /\ st' = IF Change = "handoff" THEN [st EXCEPT ![n] = "vote", !["c"] = "off"]
                      ELSE [st EXCEPT ![n] = IF Blank(n) THEN "vote" ELSE "repaired"]
-            /\ UNCHANGED <<owed, promise, log, sv, copied, reserved, fl, gone, holders, acked, cp, s3, maint, tv, jointDone>>
+            /\ log' = IF SlotLeases /\ Change = "handoff" THEN [log EXCEPT !["c"] = <<>>] ELSE log
+            /\ reserved' = IF SlotLeases /\ Change = "handoff" THEN [reserved EXCEPT !["c"] = 0] ELSE reserved
+            /\ UNCHANGED <<owed, promise, sv, copied, fl, gone, holders, acked, cp, s3, maint, tv, jointDone>>
 \* Topology: the version moves to the joint sets, then to the new set once an entry has committed
 \* under joint majorities. A slot learns a newer version from a claim or append and then refuses
 \* older ones. Reading it from the topology record sooner only adds refusals, which a lost message
@@ -390,6 +401,7 @@ Step == \/ \E h \in Hosts : \/ Start(h) \/ Reserved(h)
 Next == (Step /\ UNCHANGED pass) \/ Close
 Spec == Init /\ [][Next]_vars
 HostPerms == Permutations(Hosts)
+SlotPerms == HostPerms \cup Permutations({a, b})
 
 Ballots == [e : 0..MaxEpoch, h : Hosts \cup {NoHost}]
 Entries == [e : 0..MaxEpoch, h : Hosts \cup {NoHost}, d : BOOLEAN]
@@ -404,7 +416,7 @@ TypeOK == /\ promise \in [Nodes -> Ballots] /\ reserved \in [Nodes -> 0..MaxEpoc
 \* acked holds <<sequence, entry, first ballot that committed it>>. No two entries commit at one
 \* sequence, and every acknowledged entry is in the recovered log of every holder that won a later
 \* claim, and of any other holder that won the same epoch (which must not happen).
-Later(h, b) == epoch[h] > b.e \/ (epoch[h] = b.e /\ h # b.h)
+Later(h, won) == epoch[h] > won.e \/ (epoch[h] = won.e /\ h # won.h)
 NoLostAck == /\ \A x, y \in acked : x[1] = y[1] => x[2] = y[2]
              /\ \A x \in acked, h \in Hosts :
                  (phase[h] \in {"recover", "claimed", "open", "deleting", "released"} /\ Later(h, x[3]))
@@ -417,7 +429,7 @@ NeverLapsed == \A n \in Nodes, h \in Hosts : Live(h) /\ ackd[h][n] > 0 => promis
 NeverMovedOn == \A h \in Hosts : Live(h) /\ promise["c"] = Ballot(h) /\ st["d"] = "vote" => promise["d"].h = h
 \* State constraint of volume-lease-handoff-small: the range moves only after a commit, no holder stops, and
 \* nothing is flushed.
-Serving == /\ s3 = <<>> /\ maint = "a" /\ \A h \in Hosts : phase[h] \notin {"fenced", "released"}
+Serving == /\ s3 = <<>> /\ \A h \in Hosts : phase[h] \notin {"fenced", "released"}
            /\ st["c"] = "vote" \/ acked # {}
 \* No holder serves the actor once its DELETE has committed (S-05b, #137).
 DeletedNeverServes == (\E x \in acked : x[2].d) => \A h \in Hosts : phase[h] # "open"
@@ -443,7 +455,7 @@ NoStaleAppend == [][\A x \in acked' \ acked, h \in Hosts :
                            => Len(hlog[h]) >= x[1] /\ hlog[h][x[1]] = x[2]]_vars
 \* An actor no holder ever touched votes at every slot that is not copying, however many slots lost
 \* their data: repairs alone never leave it short of a quorum (#77 / B-58).
-UntouchedVotes == (\A h \in Hosts : phase[h] = "idle") => \A n \in {"a", "b", "c"} : st[n] # "repaired"
+UntouchedVotes == (\A h \in Hosts : phase[h] = "idle") => \A n \in {a, b, "c"} : st[n] # "repaired"
 \* S3 holds only committed entries, in order.
 S3Committed == \A i \in 1..Len(s3) : \E x \in acked : x[1] = i /\ x[2] = s3[i]
 \* What a slot truncated is what S3 holds: reads of it go to S3 instead.
