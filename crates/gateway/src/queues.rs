@@ -132,9 +132,11 @@ impl Api {
                 };
                 let (old, _) = self.owned::<Queue>(&owner, id).await?;
                 let record = parse::<Spec>(&body)?.record(owner, old.created_at);
-                queue::update(client, writes, id, &record)
-                    .await
-                    .map_err(failed)?;
+                if let Err(error) = queue::update(client, writes, id, &record).await {
+                    // A delete that won the race answers 404, as it does from then on.
+                    self.owned::<Queue>(&record.owner, id).await?;
+                    return Err(failed(error));
+                }
                 Ok(success(show(id, &record), None))
             }
             ("DELETE", [id]) => {

@@ -36,6 +36,9 @@
 //! Actor requests (`Actors.Invoke`, #116 / S-08) are routed by [`actors::Router`] at the cell Gateway they enter and
 //! forwarded through the upper tiers like reads.
 
+// Proving the API's handler futures `Send` under madsim passes the default of 128.
+#![recursion_limit = "256"]
+
 pub mod actors;
 pub mod api;
 pub mod cells;
