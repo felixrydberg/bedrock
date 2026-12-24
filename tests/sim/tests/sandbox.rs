@@ -1049,6 +1049,18 @@ async fn restarts() {
             assert!(fetch.is_err() && rpc.is_err(), "{fetch:?} {rpc:?}");
             assert!(sent.elapsed() < Duration::from_secs(3));
             sleep(Duration::from_secs(41)).await;
+            // An alarm that restarts the object publishes the limit before its handler runs: a request that arrives
+            // behind it waits for the new deployment's 30 s, not the old one's 2 s.
+            method(&host, "nap").await.unwrap();
+            p.activate("new");
+            sleep(Duration::from_secs(1)).await;
+            let sent = bedrock_lib::monotonic_now();
+            assert!(count(&host).await.is_err());
+            assert!(
+                sent.elapsed() > Duration::from_secs(20),
+                "refused at the old limit"
+            );
+            sleep(Duration::from_secs(15)).await;
 
             // Restart before every event until the host is killed.
             let acknowledged = Arc::new(AtomicUsize::new(6));
