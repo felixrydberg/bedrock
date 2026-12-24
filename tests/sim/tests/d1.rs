@@ -34,6 +34,9 @@
 //!   and its alarm go on.
 //! - A delete whose record cannot be removed stays listed and is finished by repeating it. Its awake object keeps the
 //!   lease, and the heartbeat replies stop it.
+//! - A cell of another region, reached through its Gateway, is closed as well. While its volume node does not answer, a
+//!   delete is not confirmed, although the objects in the first region are refused. Repeating it finishes it.
+//! - A Compute host asked directly refuses to close another tenant's namespace, or one of another kind.
 //! - A volume node joins during a delete, and another loses its disk after it. Both refuse the namespace, and every slot
 //!   ends with tombstones only.
 //!
@@ -58,10 +61,11 @@ use bedrock_lib::actors::{
 use bedrock_lib::admin::Admin;
 use bedrock_lib::auth;
 use bedrock_lib::cdn::WriteApi;
-use bedrock_lib::client::Client;
+use bedrock_lib::client::{Client, gateways_key};
 use bedrock_lib::d1;
 use bedrock_lib::datasets::capabilities::VOLUME;
 use bedrock_lib::node::{ApiConfig, NodeConfig, RelayConfig, ServiceConfig};
+use bedrock_lib::replication::pb as rpb;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::namespace::NamespaceFactory;
@@ -1014,6 +1018,90 @@ async fn stop_deletes(cluster: Cluster) -> Vec<String> {
     trace
 }
 
+/// The cell of the second region: relays, a Quicksilver owner, a volume node, a Gateway and a Compute host.
+const FAR: (&str, &str, &str) = ("us", "iad1", "us-1a");
+const FAR_RELAYS: [&str; 3] = ["10.0.9.61", "10.0.9.62", "10.0.9.63"];
+const FAR_QUICKSILVER: &str = "10.0.9.64";
+const FAR_VOLUME: &str = "10.0.9.65";
+const FAR_GATEWAY: &str = "10.0.9.66";
+const FAR_COMPUTE: &str = "10.0.9.67";
+
+/// Starts the second region's cell and returns its volume node and Compute host. No object is placed there.
+fn far_cell(alarms: Alarms) -> (NodeId, NodeId) {
+    fn far(mut node: NodeConfig) -> NodeConfig {
+        node.location.region = FAR.0.into();
+        node.location.dc = FAR.1.into();
+        node.location.cell = FAR.2.into();
+        node
+    }
+    fn far_service(name: &str, ip: &str, datasets: &[&str]) -> ServiceConfig {
+        let mut config = harness::service(name, ip, FAR.2, &FAR_RELAYS, API, datasets);
+        config.node = far(config.node);
+        config
+    }
+    for ip in FAR_RELAYS {
+        spawn(&format!("relay-{ip}"), ip, move || {
+            let grace = Duration::from_secs(20);
+            let mut config = harness::cell_relay(ip, FAR.2, &[API], &FAR_RELAYS, TOKEN, grace);
+            config.node = far(config.node);
+            let membership = config.membership.as_mut().unwrap();
+            membership.replicas.insert(VOLUME.into(), 1);
+            bedrock_relay::run(config)
+        });
+    }
+    spawn("qs-far", FAR_QUICKSILVER, || {
+        bedrock_quicksilver::run(far_service("qs-far", FAR_QUICKSILVER, &["quicksilver"]))
+    });
+    spawn("gw-far", FAR_GATEWAY, || {
+        bedrock_gateway::run(GatewayConfig {
+            node: far(node("gw-far", FAR_GATEWAY)),
+            relays: addresses(&FAR_RELAYS),
+            internal_limit: bedrock_gateway::INTERNAL_LIMIT,
+            rate_limits: Vec::new(),
+            public_listen: format!("{FAR_GATEWAY}:7080").parse().unwrap(),
+            public_limit: bedrock_gateway::PUBLIC_LIMIT,
+            actor_cache: bedrock_gateway::actors::CACHE,
+            deployments_domain: None,
+            asset_cache_mb: bedrock_gateway::deployments::ASSET_CACHE_MB,
+            api_host: None,
+            api: Vec::new(),
+            write_token: None,
+            sockets: Default::default(),
+        })
+    });
+    let volume = spawn("volume-far", FAR_VOLUME, || {
+        bedrock_volume::run(VolumeConfig {
+            service: far_service("volume-far", FAR_VOLUME, &[]),
+            s3: None,
+            sibling_relays: BTreeMap::new(),
+            cache_mb: 64,
+        })
+    });
+    let compute = spawn("compute-far", FAR_COMPUTE, move || {
+        bedrock_compute::run_with_workers(
+            ComputeConfig {
+                node: far(node("compute-far", FAR_COMPUTE)),
+                relays: addresses(&FAR_RELAYS),
+                sockets: Default::default(),
+                sibling_relays: BTreeMap::new(),
+                workerd: None,
+                compiled: None,
+            },
+            Arc::new(Objects(alarms.clone())),
+        )
+    });
+    (volume.id(), compute.id())
+}
+
+/// Whether the volume node `name` holds the mark of `namespace`.
+fn marked(disks: &Disks, name: &str, namespace: &str) -> bool {
+    let disk = disks.get(format!("/data/{name}").as_ref(), "volume");
+    disk.is_some_and(|disk| {
+        let mark = disk.get(format!("m/closed/{namespace}").as_bytes());
+        mark.unwrap().is_some()
+    })
+}
+
 const OBJECTS: [&str; 3] = ["awake", "asleep", "alarmed"];
 
 fn object(namespace: &str, name: &str) -> pb::Actor {
@@ -1072,17 +1160,22 @@ async fn assert_erased(client: &Client, namespace: &str) {
 async fn namespace_deletion() -> Vec<String> {
     let alarms = Alarms::default();
     let cluster = cluster(alarms.clone());
+    let far = far_cell(alarms.clone());
     Handle::current()
         .create_node()
         .name("worker")
         .ip("10.0.9.90".parse().unwrap())
         .build()
-        .spawn(Box::pin(delete_namespaces(cluster, alarms)))
+        .spawn(Box::pin(delete_namespaces(cluster, far, alarms)))
         .await
         .unwrap()
 }
 
-async fn delete_namespaces(cluster: Cluster, alarms: Alarms) -> Vec<String> {
+async fn delete_namespaces(
+    cluster: Cluster,
+    (far_volume, far_compute): (NodeId, NodeId),
+    alarms: Alarms,
+) -> Vec<String> {
     let Cluster {
         disks,
         mut volumes,
@@ -1097,11 +1190,36 @@ async fn delete_namespaces(cluster: Cluster, alarms: Alarms) -> Vec<String> {
         put(&topology_at, topology().encode_to_vec(), "1")
     })
     .await;
+    let far_gateways = rpb::Gateways {
+        members: vec![rpb::Member {
+            node_id: "gw-far".into(),
+            cell: FAR.2.into(),
+            address: format!("{FAR_GATEWAY}:7000"),
+            ..Default::default()
+        }],
+    };
+    let far_topology = Topology {
+        region: FAR.0.into(),
+        dcs: vec![Dc {
+            name: FAR.1.into(),
+            cells: vec![FAR.2.into()],
+        }],
+        ..topology()
+    };
+    for (key, value) in [
+        (gateways_key(FAR.0, FAR.1), far_gateways.encode_to_vec()),
+        (topology_key(FAR.0), far_topology.encode_to_vec()),
+    ] {
+        until("the second region", minute, || {
+            put(&key, value.clone(), "1")
+        })
+        .await;
+    }
     let client = Arc::new(client());
     let owner = api_key(OWNER, &[namespaces::WRITE], auth::Status::Active).await;
     let d1_only = api_key(OWNER, &[READ, WRITE], auth::Status::Active).await;
     let other = api_key(OTHER, &[namespaces::WRITE], auth::Status::Active).await;
-    let namespaces = ["doomed", "kept", "unremoved", "moved"];
+    let namespaces = ["doomed", "kept", "unremoved", "unanswered", "moved"];
     for namespace in namespaces {
         let record = ActorNamespace {
             format_version: actors::FORMAT_VERSION,
@@ -1147,6 +1265,28 @@ async fn delete_namespaces(cluster: Cluster, alarms: Alarms) -> Vec<String> {
     assert_eq!(status, 404);
     trace.push("refused other keys".to_owned());
 
+    // The host checks the owner and the kind itself.
+    for (tenant, kind) in [(OTHER, Kind::Do), (OWNER, Kind::D1)] {
+        let request = pb::InvokeRequest {
+            actor: Some(pb::Actor {
+                kind: kind as i32,
+                ..object("kept", "awake")
+            }),
+            owner: tenant.into(),
+            close: Some(1),
+            ..Default::default()
+        };
+        let code = until("the host's refusal", minute, || async {
+            let address = format!("http://{}:7000", COMPUTES[0]);
+            let connected = pb::actors_client::ActorsClient::connect(address).await;
+            let reply = connected.ok()?.invoke(request.clone()).await.ok()?;
+            Some(reply.into_inner().code)
+        })
+        .await;
+        assert_eq!(code, tonic::Code::NotFound as i32, "{tenant} {kind:?}");
+    }
+    assert!((0..VOLUMES.len()).all(|i| !marked(&disks, &format!("volume-{i}"), "kept")));
+
     // One object of each namespace sleeps, one has an alarm after the delete, and one is awake and only read.
     let at = bedrock_lib::wall_ms() + 120_000;
     let at_bytes = at.to_be_bytes();
@@ -1171,6 +1311,7 @@ async fn delete_namespaces(cluster: Cluster, alarms: Alarms) -> Vec<String> {
     })
     .await;
     let confirmed = bedrock_lib::monotonic_now();
+    assert!(marked(&disks, "volume-far", "doomed"));
     assert!(bedrock_lib::wall_ms() < at, "too late to check the alarm");
     assert_erased(&client, "doomed").await;
     for volume in &volumes {
@@ -1232,6 +1373,21 @@ async fn delete_namespaces(cluster: Cluster, alarms: Alarms) -> Vec<String> {
     .await;
     trace.push("finished after the record could not be removed".to_owned());
 
+    // One volume node of the other region does not answer: the delete is not confirmed, and repeating it finishes it.
+    cut(far_volume, far_compute);
+    let status = delete_namespace(&owner, "unanswered").await;
+    assert_eq!(status, Some(503));
+    assert!(!marked(&disks, "volume-far", "unanswered"));
+    assert!(listed("unanswered").await);
+    assert_erased(&client, "unanswered").await;
+    mend(far_volume, far_compute);
+    until("the repeated delete", Duration::from_secs(120), || async {
+        (delete_namespace(&owner, "unanswered").await? == 200).then_some(())
+    })
+    .await;
+    assert!(marked(&disks, "volume-far", "unanswered"));
+    trace.push("finished after a volume node did not answer".to_owned());
+
     // A node joins during the delete and takes ranges over, then another starts again with an empty disk.
     let deleting = tokio::spawn(async move {
         until("the delete", Duration::from_secs(120), || async {
@@ -1249,14 +1405,10 @@ async fn delete_namespaces(cluster: Cluster, alarms: Alarms) -> Vec<String> {
     Handle::current().restart(volumes[wiped]);
     for i in [wiped, VOLUMES.len()] {
         until("the marks copied", Duration::from_secs(240), || async {
-            let disk = disks.get(format!("/data/volume-{i}").as_ref(), "volume")?;
-            ["doomed", "unremoved", "moved"]
+            let name = format!("volume-{i}");
+            ["doomed", "unremoved", "unanswered", "moved"]
                 .iter()
-                .all(|n| {
-                    disk.get(format!("m/closed/{n}").as_bytes())
-                        .unwrap()
-                        .is_some()
-                })
+                .all(|n| marked(&disks, &name, n))
                 .then_some(())
         })
         .await;
@@ -1266,7 +1418,7 @@ async fn delete_namespaces(cluster: Cluster, alarms: Alarms) -> Vec<String> {
     let counted = until("a kept object", minute, || event(&client, &actor, b"incr")).await;
     assert!(counted >= 2);
     until("only tombstones", minute, || async {
-        let objects = ["doomed", "unremoved", "moved"]
+        let objects = ["doomed", "unremoved", "unanswered", "moved"]
             .into_iter()
             .flat_map(|namespace| OBJECTS.map(|name| object(namespace, name)));
         objects
