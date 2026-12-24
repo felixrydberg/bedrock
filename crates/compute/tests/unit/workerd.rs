@@ -15,10 +15,12 @@ use futures_util::stream;
 use super::*;
 use crate::bindings::{KvOp, kv_value};
 use crate::builtin::d1;
-use crate::runtime::Instance;
+use crate::runtime::{Batch, Delivered, Instance};
 use crate::sandbox::{
     AssetBody, Host, Running, Services, WORKER_ASSET_BUDGET, execute, kv, unavailable,
 };
+use bedrock_lib::queue;
+use prost::Message as _;
 use tokio::sync::Semaphore;
 
 const BUNDLE: &str = r#"
@@ -1197,6 +1199,193 @@ impl Services for Objects {
         object.arrived(bedrock_lib::monotonic_now(), &request);
         object.invoke(request.payload).await
     }
+}
+
+const QUEUE_BUNDLE: &str = r#"
+export default {
+  async fetch(request, env) {
+    await env.Q.sendBatch([{ body: { n: 1 } }, { body: "two", contentType: "text" }], { delaySeconds: 2 });
+    return new Response("sent");
+  },
+  async queue(batch, env, ctx) {
+    const [first, second, third] = batch.messages;
+    if (first.body.n !== 1 || second.body !== "two" || batch.queue !== "jobs") throw new Error("wrong batch");
+    first.ack();
+    second.retry({ delaySeconds: 7 });
+    if (third.body === "throw") throw new Error("asked to");
+    if (third.body === "late") {
+      ctx.waitUntil(scheduler.wait(50).then(() => third.ack()));
+      throw new Error("asked to");
+    }
+    if (third.body === "rpc" && (await env.OBJ.get(env.OBJ.idFromName("a")).add(1, 2)) === 3) third.ack();
+    if (third.body === "odd") third.retry({ delaySeconds: -1.5 });
+    batch.retryAll();
+  },
+};
+"#;
+
+/// Keeps what the bindings sent.
+#[derive(Default)]
+struct Sent(std::sync::Mutex<Vec<pb::InvokeRequest>>);
+
+#[async_trait]
+impl Services for Sent {
+    async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
+        Ok(ActorNamespace {
+            kind: Kind::Do as i32,
+            owner: "tenant".into(),
+            ..Default::default()
+        })
+    }
+    async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
+        unreachable!()
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+        unreachable!()
+    }
+    async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
+        unreachable!()
+    }
+    async fn call(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
+        // An object's answer to a method call; a queue's send ignores it.
+        let reply = pb::HttpResponse {
+            status: 200,
+            body: br#"["o",[["value",3]]]"#.to_vec(),
+            ..Default::default()
+        };
+        self.0.lock().unwrap().push(request);
+        Ok(reply.encode_to_vec())
+    }
+}
+
+/// The producer binding and the `queue()` handler under a real workerd: content types, delays, and one outcome per
+/// message, also when the handler throws.
+#[tokio::test]
+async fn a_queue_sends_and_consumes_in_workerd() {
+    let Some(binary) = binary() else {
+        eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("bwq-{}", std::process::id()));
+    let sandbox = Workerd::new(WorkerdConfig {
+        binary,
+        dir: dir.clone(),
+        compatibility_date: "2025-09-01".into(),
+    });
+    let queue_id = format!("eu_{}", "a".repeat(26));
+    let settings = Settings {
+        bindings: vec![
+            Binding {
+                name: "Q".into(),
+                queue: queue_id.clone(),
+                ..Default::default()
+            },
+            Binding {
+                name: "OBJ".into(),
+                durable_object: "ns".into(),
+                region: "eu".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let loaded = sandbox
+        .launch(Arc::new(Bundle {
+            hash: Hash::of(QUEUE_BUNDLE.as_bytes()),
+            code: Bytes::from_static(QUEUE_BUNDLE.as_bytes()),
+            settings: settings.clone(),
+            compiled: None,
+        }))
+        .await
+        .unwrap();
+    let services = Arc::new(Sent::default());
+    let worker = || Running {
+        arrived: None,
+        restart: None,
+        revision: 0,
+        owner: String::new(),
+        callers: Vec::new(),
+        rpc: String::new(),
+        sockets: None,
+        attachments: Default::default(),
+        loaded: loaded.clone(),
+        target: Target::Worker,
+        host: Arc::new(Host {
+            storage: None,
+            settings: Arc::new(settings.clone()),
+            deployment_id: "d".into(),
+            record: Deployment {
+                owner: "tenant".into(),
+                ..Default::default()
+            },
+            services: services.clone(),
+            worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
+            alarm_written: false.into(),
+            object: None,
+        }),
+    };
+
+    let reply = worker()
+        .run(request("GET", "https://example.com/", ""), Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(text(&reply), "sent");
+    let request = services.0.lock().unwrap().remove(0);
+    assert_eq!(request.actor, Some(queue::actor(&queue_id)));
+    let request = queue::Request::decode(request.payload.as_slice()).unwrap();
+    let Some(queue::Op::Send(sent)) = request.op else {
+        panic!("not a send");
+    };
+    assert_eq!(sent.owner, "tenant");
+    let bodies: Vec<_> = sent
+        .messages
+        .iter()
+        .map(|m| (&m.body[..], m.content_type, m.delay_s))
+        .collect();
+    assert_eq!(
+        bodies,
+        [(&br#"{"n":1}"#[..], 0, Some(2)), (&b"two"[..], 1, Some(2))]
+    );
+
+    let consume = async |third: &str| {
+        let message = |id: &str, content_type, body: &str| Delivered {
+            id: id.into(),
+            content_type,
+            sent_ms: 1,
+            attempts: 1,
+            body: body.into(),
+        };
+        let batch = Batch {
+            queue: "jobs".into(),
+            messages: vec![
+                message("a", queue::ContentType::Json, r#"{"n":1}"#),
+                message("b", queue::ContentType::Text, "two"),
+                message("c", queue::ContentType::Text, third),
+            ],
+        };
+        let reply = worker()
+            .run(Call::Queue(Arc::new(batch)), Vec::new())
+            .await
+            .unwrap();
+        serde_json::from_str::<Json>(&text(&reply)).unwrap()
+    };
+    let ack = json!({ "ack": true, "delay_s": null });
+    let later = json!({ "ack": false, "delay_s": 7 });
+    let retry = json!({ "ack": false, "delay_s": null });
+    assert_eq!(consume("fine").await, json!([ack, later, retry]));
+    assert_eq!(consume("throw").await, json!([ack, later, retry]));
+    // What `waitUntil` decides counts also when the handler throws.
+    assert_eq!(consume("late").await, json!([ack, later, ack]));
+    let at_once = json!({ "ack": false, "delay_s": 0 });
+    assert_eq!(consume("odd").await, json!([ack, later, at_once]));
+    // The handler calls an object's method through its stub (#192 / S-25).
+    assert_eq!(consume("rpc").await, json!([ack, later, ack]));
+    let called = services.0.lock().unwrap().remove(0);
+    assert_eq!((&*called.rpc, &*called.owner), ("add", "tenant"));
+
+    drop(loaded);
+    drop(sandbox);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Code under a real workerd neither sees the owner nor sets it (#206): it travels outside the request, so a header of
