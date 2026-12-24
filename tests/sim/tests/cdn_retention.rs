@@ -73,7 +73,6 @@ async fn serve(hub: Hub, port: u16) -> (String, Server) {
 
 async fn relay(id: &str, tier: u32, upstream: &str, port: u16) -> (String, Server, Server) {
     let hub = Hub::relay(
-        id.into(),
         tier,
         peers(),
         vec![upstream.into()],
@@ -215,8 +214,7 @@ async fn scenario() {
     )
     .await
     .unwrap();
-    let (source, _source) =
-        serve(Hub::writer("writer".into(), writer.clone(), peers()), 18001).await;
+    let (source, _source) = serve(Hub::writer(writer.clone(), peers()), 18001).await;
     let (top, _top, _top_upstream) = relay("top", 3, &source, 18002).await;
     // Two cells, each with one holder per half of the hash space.
     let mut cells = Vec::new();

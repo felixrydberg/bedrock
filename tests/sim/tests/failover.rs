@@ -61,7 +61,6 @@ impl Relay {
         let others: Vec<String> = siblings.iter().filter(|s| *s != address).cloned().collect();
         let peers = peers();
         let hub = Hub::relay(
-            name.into(),
             tier,
             peers.clone(),
             vec![upstream.into()],
@@ -161,7 +160,7 @@ async fn scenario(tier: u32) -> Vec<String> {
     )
     .await
     .unwrap();
-    let source = Hub::writer("writer".into(), writer.clone(), peers());
+    let source = Hub::writer(writer.clone(), peers());
     let serving = source.clone();
     let writer_node = node("writer", WRITER);
     writer_node.spawn(async move {

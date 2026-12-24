@@ -16,6 +16,7 @@
 //!
 //! Range marks (#114 / S-06, `crate::repair`) sit outside the actor keys, each one record of hash spans: `m/held` (spans
 //! this node holds a complete copy of), `m/sealed` (spans a range handoff sealed: no reservation, claim or append),
+//! `m/seals` (how many spans it ever sealed),
 //! `m/repaired` (spans where an actor with no claim record here starts `repaired`, with floor 0, until a clean repair
 //! lifts it) and `m/fresh` (the store started empty while this node owned no range, so a range it is first given
 //! `ready` has nothing to copy).
