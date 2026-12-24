@@ -34,14 +34,14 @@ export class Main extends WorkflowEntrypoint {
   async run(event, step) {
     const first = await step.do("first", instant, async () => {
       await ran(this.env, "do:first:1");
-      return { at: new Date(5), n: event.payload.n };
+      return { at: new Date(5), n: event.payload.n, pad: "x".repeat(5000) };
     });
     const pair = await Promise.all([
       step.do("pair", instant, async () => { await ran(this.env, "do:pair:1"); return 1n; }),
       step.do("pair", instant, async () => { await ran(this.env, "do:pair:2"); }),
     ]);
     await step.sleep("nap", 300);
-    const third = await step.do("last", instant, async () => { await ran(this.env, "do:last:1"); return first.n + 1; });
+    const third = await step.do("last", instant, async () => { await ran(this.env, "do:last:1"); return first.n + first.pad.length; });
     return { at: first.at.getTime(), pair: [typeof pair[0], typeof pair[1]], third, id: event.instanceId };
   }
 }
@@ -69,7 +69,7 @@ export class Failing extends WorkflowEntrypoint {
   }
 }
 
-// Its process ends outside a step, every time.
+// Its event ends outside a step, every time.
 export class Stopped extends WorkflowEntrypoint {
   async run() { await new Promise(() => {}); }
 }
@@ -128,7 +128,8 @@ impl HostChannel for Actor {
         let stops = self.left.fetch_sub(1, Ordering::SeqCst) == 0;
         if stops {
             if self.applied {
-                self.memory.handle(op, body).await?;
+                // Failed or not, nobody hears of it.
+                let _ = self.memory.handle(op, body).await;
             }
             self.stopped.notify_one();
             return std::future::pending().await;
@@ -285,12 +286,13 @@ async fn a_recorded_step_never_runs_again_wherever_its_event_stops() {
                 }
             }
         }
+        actor.left.store(usize::MAX, Ordering::SeqCst);
         let status = method(&loaded, "Main", &actor, "status", r#"["a",[]]"#)
             .await
             .to_string();
         for says in [
             "\"complete\"",
-            r#"[["at",5],["pair",["a",["bigint","undefined"]]],["third",3],["id","one"]]"#,
+            r#"[["at",5],["pair",["a",["bigint","undefined"]]],["third",5002],["id","one"]]"#,
         ] {
             assert!(status.contains(says), "stop {left} {applied}: {status}");
         }
@@ -406,11 +408,10 @@ async fn workflows_retry_time_out_and_fail() {
     let actor = Actor::new(usize::MAX, false);
     method(&loaded, "Stopped", &actor, "create", r#"["a",["s"]]"#).await;
     for _ in 0..6 {
-        *actor.memory.alarm.lock().unwrap() = Some(0);
-        let stopped =
-            tokio::time::timeout(Duration::from_secs(1), alarm(&loaded, "Stopped", &actor));
-        assert!(stopped.await.is_err());
-        assert!(actor.alarm().unwrap() > 0, "it would never run again");
+        *actor.memory.alarm.lock().unwrap() = Some(1);
+        // workerd ends an event that waits for nothing.
+        assert_eq!(alarm(&loaded, "Stopped", &actor).await, Ok(true));
+        assert!(actor.alarm().unwrap() > 1, "it would never run again");
     }
     assert_eq!(alarm(&loaded, "Stopped", &actor).await, Ok(true));
     let status = method(&loaded, "Stopped", &actor, "status", r#"["a",[]]"#).await;

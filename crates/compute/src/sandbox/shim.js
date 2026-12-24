@@ -7,7 +7,7 @@
 // `transaction()` is refused; a Durable Object's KV values are JSON, not structured clones; stubs call methods
 // with plain data only: no functions, streams, stubs, class instances or cycles, and no property reads (#192 / S-25);
 // D1 bindings (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`; KV bindings
-// (#191 / S-24) take no `cacheTtl`. `ASSETS` (#188 / S-21) takes a path too, and answers no `ETag` or `Cache-Control`;
+// (#191 / S-24) take no `cacheTtl`; for workflows (#122 / S-14), see `Workflow`. `ASSETS` (#188 / S-21) takes a path too, and answers no `ETag` or `Cache-Control`;
 // its body ends with its event, and a `fetch` past what one event may leave unread (64 MiB held by the host) throws.
 // Its path is a URL's, as on Cloudflare and in browsers, so `/a/../b` and `/a\b` name `/b` and `/a/b`; the Gateway
 // takes a request's path as sent, which differs only for a client that sends such a path unparsed.
@@ -743,11 +743,12 @@ function state(o, id) {
 // before `run()` continues, so it never runs again; a step stopped before that runs again, as on Cloudflare.
 //
 // An unfinished instance always has an alarm. Rows are committed before the alarm moves, so a stop in between replays
-// from the old one. Code outside steps runs again on every replay, so it must be deterministic. A new deployment runs
-// the recorded steps' instance on: a step is its name, and how many times `run()` used that name before.
+// from the old one. Code outside steps runs again on every replay, so it must be deterministic. An instance goes on with
+// its Worker's newest deployment, which finds a recorded step by its name and how often `run()` used that name before.
 //
 // Not supported yet: events, pausing, terminating or restarting an instance, `createBatch`, rollbacks and retention.
-// `status()` waits for the steps that are running.
+// `status()` waits for the steps that are running, and fails past the caller's wall limit. A step's `timeout` is at most
+// 14 minutes, and a step its host's death stops has used an attempt.
 const MAX_STEPS = 1024;
 const MAX_STEP_VALUE = 1 << 20;
 const MAX_SLEEP = 5 * 365 * 86400_000;
@@ -841,8 +842,9 @@ class Workflow extends DurableObject {
       return () => finish("complete", output, null);
     })().catch((error) => () => finish("errored", null, failure(error)));
     // Rejects when storage failed: the event fails, and its alarm runs it again.
-    const wake = await Promise.race([ran, steps.suspended]);
-    steps.closed = true;
+    const wake = await Promise.race([ran, steps.suspended]).finally(() => {
+      steps.closed = true;
+    });
     if (typeof wake === "function") return wake();
     const status = wake > Date.now() ? "waiting" : "running";
     await storage.sql.exec("UPDATE instance SET status = ?, stops = 0", status);
