@@ -142,9 +142,10 @@ impl Running {
     /// Runs request `id`: an actor commits it before it answers.
     async fn run(&self, id: &[u8]) -> Result<(), Error> {
         let name = String::from_utf8(id.to_vec()).unwrap();
-        let mut ran = self.ran.lock().unwrap();
-        ran.entry(name).or_default().push(self.host.clone());
-        drop(ran);
+        {
+            let mut ran = self.ran.lock().unwrap();
+            ran.entry(name).or_default().push(self.host.clone());
+        }
         if let Some(storage) = &self.storage {
             storage
                 .commit(vec![pb::Change {
