@@ -103,7 +103,8 @@ message Follow {
 message Unfollow { string dataset = 1; string namespace = 2; Span span = 3; }
 message Recover {
   Follow follow = 1;
-  repeated string visited = 2;
+  // Another relay passes it on, so the receiver asks only its own upstreams.
+  bool forwarded = 2;
 }
 message RelayRequest {
   oneof kind {
