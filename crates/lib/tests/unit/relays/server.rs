@@ -1852,7 +1852,6 @@ impl pb::relay_server::Relay for Mute {
             let mut kind = pb::relay_frame::Kind::Welcome(pb::Welcome {
                 version: 1,
                 tier: 1,
-                ..Default::default()
             });
             while tx
                 .send(Ok(pb::RelayFrame { kind: Some(kind) }))

@@ -824,7 +824,10 @@ async fn scoped_remote_error_keeps_other_dataset_delivering_and_minimum_reads_av
 
     // Each queued recovery is sent once: nothing restarts it while its bootstrap is in progress.
     let consumers = BTreeMap::from([(auth_scope.clone(), auth)]);
-    assert_eq!(intake.due(&consumers, later()), [auth_scope.clone()]);
+    assert_eq!(
+        intake.due(&consumers, later()),
+        std::slice::from_ref(&auth_scope)
+    );
     let mut auth = consumers.into_values().next().unwrap();
     assert!(matches!(
         auth.request().kind,
@@ -887,7 +890,7 @@ fn a_quarantined_scope_asks_for_no_recovery_until_its_rebuild() {
     let mut consumers = BTreeMap::from([(scope.clone(), consumer)]);
     assert_eq!(
         intake.due(&consumers, later()),
-        [scope.clone()],
+        std::slice::from_ref(&scope),
         "a healthy engine retries"
     );
 
@@ -2765,7 +2768,7 @@ fn a_failing_recovery_is_retried_quickly_then_backs_off() {
         );
         let consumers = BTreeMap::from([(scope.clone(), consumer)]);
         assert!(intake.due(&consumers, before).is_empty());
-        assert_eq!(intake.due(&consumers, at), [scope.clone()]);
+        assert_eq!(intake.due(&consumers, at), std::slice::from_ref(&scope));
         consumer = consumers.into_values().next().unwrap();
     }
 }
