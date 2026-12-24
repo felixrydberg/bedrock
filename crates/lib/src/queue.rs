@@ -106,7 +106,10 @@ impl Record for Queue {
             // The year 10000, which RFC 3339 cannot represent.
             && self.created_at < 253_402_300_800_000
             && self.consumer.as_ref().is_none_or(|c| {
+                // The Gateway's customers name it; a Worker ID has no `/` ([`crate::deploy`]).
                 !c.worker.is_empty()
+                    && c.worker.len() <= records::MAX_NAME
+                    && !c.worker.contains('/')
                     && (1..=MAX_BATCH).contains(&c.max_batch_size)
                     && c.max_batch_timeout_s <= MAX_BATCH_TIMEOUT_S
                     && c.max_retries <= MAX_RETRIES
@@ -201,11 +204,6 @@ pub struct Retry {
     pub id: String,
     #[prost(uint32, optional, tag = "2")]
     pub delay_s: Option<u32>,
-}
-
-/// `queue/{id}`, for a well-formed actor ID.
-pub fn key(id: &str) -> Result<Vec<u8>, Status> {
-    records::key::<Queue>(id)
 }
 
 /// The actor that holds queue `id`.

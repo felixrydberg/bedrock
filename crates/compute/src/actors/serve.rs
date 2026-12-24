@@ -8,7 +8,7 @@ use bedrock_lib::d1;
 use bedrock_lib::datasets::capabilities::GATEWAY;
 use bedrock_lib::kv::{self, request::Operation};
 use bedrock_lib::queue::{self, Queue};
-use bedrock_lib::records;
+use bedrock_lib::records::{self, Record};
 use bedrock_lib::transport::Caller;
 use bedrock_lib::volume as pb;
 use prometheus_client::encoding::EncodeLabelSet;
@@ -183,7 +183,7 @@ impl Actors {
         crate::builtin::verify_kv_actor(&directory.client, actor, &record).await
     }
 
-    async fn admit_d1_purge(
+    async fn admit_purge<R: Record>(
         &self,
         actor: &pb::Actor,
         owner: &str,
@@ -192,21 +192,8 @@ impl Actors {
         let directory = self
             .kv
             .as_ref()
-            .ok_or_else(|| Status::unimplemented("D1 purges are not configured"))?;
-        d1::admit_purge(&directory.client, &actor.id, owner, revision).await
-    }
-
-    async fn admit_queue_purge(
-        &self,
-        actor: &pb::Actor,
-        owner: &str,
-        revision: u64,
-    ) -> Result<(), Status> {
-        let directory = self
-            .kv
-            .as_ref()
-            .ok_or_else(|| Status::unimplemented("queue purges are not configured"))?;
-        records::admit_purge::<Queue>(&directory.client, &actor.id, owner, revision).await
+            .ok_or_else(|| Status::unimplemented("purges are not configured"))?;
+        records::admit_purge::<R>(&directory.client, &actor.id, owner, revision).await
     }
 
     /// Deletes `actor` once `admitted`, answering `payload`, or names the live holder that must do it.
@@ -277,7 +264,9 @@ impl pb::actors_server::Actors for Actors {
         if actor == d1::actor(&actor.id)
             && let Some(revision) = d1::purge_of(&request.payload)
         {
-            let admitted = self.admit_d1_purge(&actor, &request.owner, revision).await;
+            let admitted = self
+                .admit_purge::<d1::Database>(&actor, &request.owner, revision)
+                .await;
             let done = pb::HttpResponse {
                 status: 200,
                 ..Default::default()
@@ -291,7 +280,7 @@ impl pb::actors_server::Actors for Actors {
             && let Some(revision) = queue::purge_of(&request.payload)
         {
             let admitted = self
-                .admit_queue_purge(&actor, &request.owner, revision)
+                .admit_purge::<Queue>(&actor, &request.owner, revision)
                 .await;
             let reply = self.purge(&actor, admitted, Vec::new()).await;
             return Ok(Response::new(reply));

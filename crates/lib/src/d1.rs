@@ -91,15 +91,6 @@ pub async fn read(
     records::read(client, id, min_revision).await
 }
 
-/// `owner`'s databases ([`records::list`]).
-pub async fn list(
-    client: &Client,
-    owner: &str,
-    min_revision: u64,
-) -> Result<(Vec<(String, Database)>, u64), Status> {
-    records::list(client, owner, min_revision).await
-}
-
 /// Creates a database in `region` ([`records::create`]).
 pub async fn create(
     client: &Client,
@@ -134,21 +125,6 @@ pub fn purge_of(payload: &[u8]) -> Option<u64> {
     let request = pb::HttpRequest::decode(payload).ok()?;
     (request.method == PURGE).then_some(())?;
     std::str::from_utf8(&request.body).ok()?.parse().ok()
-}
-
-/// [`records::admit_purge`] for a database.
-pub async fn admit_purge(
-    client: &Client,
-    id: &str,
-    owner: &str,
-    revision: u64,
-) -> Result<(), Status> {
-    records::admit_purge::<Database>(client, id, owner, revision).await
-}
-
-/// [`records::remove`] for a database.
-pub async fn remove(bulks: &dyn Bulks, id: &str) -> Result<(), cdn::Error> {
-    records::remove::<Database>(bulks, id).await
 }
 
 #[cfg(test)]

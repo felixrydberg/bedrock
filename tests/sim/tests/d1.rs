@@ -42,6 +42,7 @@ use bedrock_lib::d1;
 use bedrock_lib::datasets::capabilities::VOLUME;
 use bedrock_lib::node::{ApiConfig, NodeConfig, RelayConfig, ServiceConfig};
 use bedrock_lib::queue;
+use bedrock_lib::records;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::namespace::NamespaceFactory;
@@ -551,7 +552,7 @@ async fn atomicity() -> Vec<String> {
 
             // A database answers 404 once its record is gone.
             until("delete", Duration::from_secs(60), || async {
-                d1::remove(&writes(), &id).await.ok()?;
+                records::remove::<d1::Database>(&writes(), &id).await.ok()?;
                 Some(())
             })
             .await;
