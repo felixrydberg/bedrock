@@ -981,7 +981,8 @@ impl Instance for Running {
             return Err(no_namespace(namespace));
         }
         let method = std::mem::take(&mut self.rpc);
-        let call = if method.is_empty() {
+        let rpc = !method.is_empty();
+        let call = if !rpc {
             Call::Fetch(
                 pb::HttpRequest::decode(request.as_slice())
                     .map_err(|e| Error::Handler(format!("not an HTTP request: {e}")))?,
@@ -993,7 +994,11 @@ impl Instance for Running {
             }
         };
         let callers = std::mem::take(&mut self.callers);
-        Ok(self.run(call, callers).await?.encode_to_vec())
+        let mut response = self.run(call, callers).await?;
+        if rpc && response.body.len() > MAX_RPC {
+            response = rpc_too_large();
+        }
+        Ok(response.encode_to_vec())
     }
 
     fn arrived(&mut self, at: tokio::time::Instant, request: &pb::InvokeRequest) {
@@ -1205,6 +1210,18 @@ struct Host {
 /// An object's actor namespace and ID.
 type ActorKey = (String, String);
 const MAX_CALLERS: usize = 16;
+/// The most a method call's encoded arguments, or its answer, may take (S-25).
+const MAX_RPC: usize = 32 << 20;
+
+/// A method call's answer over [`MAX_RPC`], in the shim's encoding: the caller's code is thrown the shim's error.
+fn rpc_too_large() -> pb::HttpResponse {
+    pb::HttpResponse {
+        status: 200,
+        body: br#"["o",[["error",["e","DataCloneError","a method call carries at most 32 MiB",["u"]]]]]"#
+            .to_vec(),
+        ..Default::default()
+    }
+}
 const STUB_MARGIN: Duration = Duration::from_secs(1);
 /// How long past its wall time an event waits for the ops in flight: a caller's hop allows 5 s past the longest.
 const DRAIN: Duration = Duration::from_secs(2);
@@ -1312,6 +1329,10 @@ impl Host {
                 // An empty name would be taken for a `fetch`.
                 if method.is_empty() {
                     return Err(Error::Handler("a method has a name".into()));
+                }
+                // Refused before it is routed: the shim's count is only an early stop.
+                if body.len() > MAX_RPC {
+                    return Ok(HostReply::Response(rpc_too_large()));
                 }
                 return self
                     .stub(&binding, id, method, body.to_vec(), callers)

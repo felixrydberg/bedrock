@@ -1329,6 +1329,10 @@ export default {
     await fails("cycle", () => stub.echo(cycle));
     await fails("deep", () => stub.echo(deep));
     await fails("returned", () => stub.gives());
+    // Under 32 MiB of UTF-16 units, which the shim counts, and over it in bytes, which the host does.
+    const wide = () => "\u0800".repeat(12 * 1024 * 1024);
+    await fails("wideArgument", () => stub.echo(wide()));
+    await fails("wideResult", () => stub.wide());
     return Response.json(seen);
   },
 };
@@ -1338,6 +1342,7 @@ export class Counter extends DurableObject {
   add(a, b) { return a + b; }
   async boom() { throw new RangeError("kaboom"); }
   gives() { return () => 1; }
+  wide() { return "\u0800".repeat(12 * 1024 * 1024); }
   alarm() {}
 }
 export class Plain { echo(value) { return value; } }
@@ -1358,6 +1363,11 @@ async fn stubs_call_an_objects_methods() {
         compatibility_date: "2025-09-01".into(),
     });
     let settings = Settings {
+        // Room for the values over the size limit, which both isolates hold at once.
+        limits: Some(bedrock_lib::deploy::Limits {
+            memory_mb: 1024,
+            ..Default::default()
+        }),
         bindings: vec![Binding {
             name: "OBJ".into(),
             durable_object: "ns".into(),
@@ -1454,6 +1464,14 @@ async fn stubs_call_an_objects_methods() {
         ("cycle", "DataCloneError: a cycle"),
         ("deep", "DataCloneError: a method call nests"),
         ("returned", "DataCloneError: a function"),
+        (
+            "wideArgument",
+            "DataCloneError: a method call carries at most",
+        ),
+        (
+            "wideResult",
+            "DataCloneError: a method call carries at most",
+        ),
     ] {
         assert!(
             seen[name].as_str().unwrap().contains(says),

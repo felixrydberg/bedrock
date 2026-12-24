@@ -29,7 +29,7 @@ use bedrock_compute::sandbox::{
 use bedrock_lib::actors::{ActorNamespace, Kind};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::cdn::Hash;
-use bedrock_lib::deploy::{Binding, Deployment, Limit, Settings};
+use bedrock_lib::deploy::{Binding, Deployment, Limit, Limits, Settings};
 use bedrock_lib::placement::{Owner, State};
 use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::sim::{Access, Fault, Fingerprint, SimEngine};
@@ -122,6 +122,7 @@ impl Services for Platform {
             "ns" => "w",
             "lost" => "intruder",
             "queue" => "w",
+            "quick" => "peer",
             "unreadable" => return Err(Error::Handler("Quicksilver is down".into())),
             // As `ClientServices` answers without a record.
             _ => return Err(Error::Unsupported(format!("no actor namespace {id}"))),
@@ -151,9 +152,15 @@ impl Services for Platform {
             region: "eu".into(),
             ..Default::default()
         };
+        // Worker `peer`'s objects, in namespace `quick`, have less wall time than a caller of theirs.
+        let limits = (worker == "peer").then(|| Limits {
+            wall_ms: 5_000,
+            ..Default::default()
+        });
         let record = Deployment {
             bundle: Hash::of(BUNDLE).0.to_vec(),
             settings: Settings {
+                limits,
                 bindings: vec![
                     Binding {
                         name: "KV".into(),
@@ -161,6 +168,7 @@ impl Services for Platform {
                         ..Default::default()
                     },
                     object("ns"),
+                    object("quick"),
                 ]
                 .into_iter()
                 .chain(UNREACHABLE.map(object))
@@ -253,6 +261,21 @@ fn sandbox() -> TestSandbox {
                     },
                 };
                 let url = request.url;
+                // Calls a method of `quick`'s object that runs past its wall time.
+                if let Some((_, id)) = url.split_once("/hop/") {
+                    let slow = HostOp::Rpc {
+                        binding: "quick".into(),
+                        id: id.into(),
+                        method: "slow".into(),
+                    };
+                    return match host.handle(slow, Bytes::new()).await {
+                        Err(Error::Limit(Limit::Wall)) => Ok(pb::HttpResponse {
+                            body: b"limit".to_vec(),
+                            ..Default::default()
+                        }),
+                        other => panic!("{other:?}"),
+                    };
+                }
                 if url.ends_with("/nap") {
                     sql(
                         &*host,
@@ -772,6 +795,24 @@ async fn limits() {
                 }
                 other => panic!("a ring of method calls answered {other:?}"),
             }
+            // A method the callee's wall time stops gives the calling object the limit error.
+            let started = bedrock_lib::monotonic_now();
+            let hop = pb::HttpRequest {
+                url: format!("https://object/hop/{other}"),
+                ..Default::default()
+            };
+            let reply = host.acquire(&object()).await.unwrap();
+            let reply = reply
+                .request(pb::InvokeRequest {
+                    payload: hop.encode_to_vec(),
+                    owner: "tenant".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let reply = pb::HttpResponse::decode(reply.as_slice()).unwrap();
+            assert_eq!(reply.body, b"limit");
+            assert_eq!(started.elapsed().as_secs(), 5);
             match method("slow", String::new()).await {
                 Err(Error::Limit(Limit::Wall)) => {}
                 other => panic!("a slow method answered {other:?}"),
