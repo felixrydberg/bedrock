@@ -48,9 +48,13 @@ disconnection aborts recovery. No readiness follows a partial or corrupt transfe
   directory revision it was derived from. The ranges and revision come from the same atomic applied snapshot. The subscriber follows the ranges added. A range dropped from the set is
   the revoke: the subscriber confirms it against its own directory view, then unfollows and deletes the range, or
   refuses and reports a mismatch. Narrowing a held range after a split keeps its coverage if that was validated.
-  Otherwise the kept part recovers from a fresh baseline before it serves, whether or not it has data (#219); the
-  marker that it is held tells it from a new range. A new range starts from nothing and bootstraps where retained
-  history does not reach.
+  Otherwise the kept part recovers from a fresh baseline before it serves, whether or not it has data (#219).
+- **New ranges.** A range without a stored position always starts with a recovery, in every namespace, and holds nothing
+  until that is confirmed (#225). The subscriber cannot tell a range that is new to it from one the directory already lists
+  it as ready for: its disk may have been replaced, wiped for a rebuild (#227) or left without a position by a split. In a
+  new cluster the recovery installs an empty baseline at revision 0. Relays keep no baselines of these datasets and forward
+  the recovery to the writer, so a new range waits while the writer is unreachable. The marker that a range is held only says which ranges
+  have local data, so that a restart resumes them and a revoke deletes them.
 - **Bootstrap.** Each namespace of the range bootstraps at its own boundary under its own lease and installs
   atomically. Readiness requires every namespace confirmed and caught up.
 - **Relays.** A relay follows a dataset whole (`[0, 2⁶⁴)`) from its upstream as soon as one subscriber follows it
@@ -183,8 +187,8 @@ the session to recover that dataset's scopes at once (`Rebuilder`). Like a local
 the scope drains its old subscription; it is ready again only after a fresh validated
 bootstrap and its recovered confirmation (`LoseLocal`, `ReadyNotLost`). The model's `lost` is stored: the wipe
 commits the quarantine record with the empty state, and only a validated rebuild removes it, so an abandoned rebuild
-or a restart cannot forget it (#227). A second record, that the engine was once emptied, stays: such an engine no longer
-knows which ranges it held, so a range it opens without stored progress recovers instead of starting as new.
+or a restart cannot forget it (#227). The engine no longer
+knows which ranges it held, but each one it opens again recovers, as every range without a stored position does.
 
 ### Sibling interests
 
@@ -446,6 +450,11 @@ every invariant above plus `ReadyNotLost`: 26,865,595 generated states, 2,705,82
 targets from them. TLC 1.8.0 checked `relays.cfg` with unchanged bounds and `ReportedCaughtUp`: 887,882,633 generated
 states, 69,706,976 distinct, depth 35, no violation (1,216 s, 4 workers, GitHub runner). Bugs `unheard`, `floor` and
 `early` all violate `ReportedCaughtUp`, and every earlier bug still violates its own invariant.
+
+`ReplaceDisk` (#225, 2026-12-24) restarts the subscriber on an empty disk while the directory still lists it, and `Receive`
+starts every new range with a recovery. Bug `fresh` opens a range without a stored position as valid at revision 0 and
+violates `ConfirmedThroughTarget`. The committed bounds are unchanged and give 973,164,337 generated and 70,887,904 distinct
+states at depth 37, in 1,071 s on a GitHub runner; all 15 bugs are caught.
 
 With the [official TLA+ release](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0)
 jar saved as `scripts/tla2tools.jar` (checked in), run from `docs/spec`:
