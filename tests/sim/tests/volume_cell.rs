@@ -1296,16 +1296,32 @@ fn a_short_relay_outage_refuses_no_claim_and_a_long_one_stops_no_awake_actor() {
     }
 }
 
-#[test]
-fn an_owner_cut_off_in_the_middle_of_a_move_is_replaced_and_replays_per_seed() {
+/// One test per variant, so they run in parallel.
+fn replaced_mid_move(sealed: bool, back: bool) {
     for seed in seeds() {
-        for (sealed, back) in [(false, false), (true, false), (false, true), (true, true)] {
-            let run = || run_with(seed, move || cut_mid_move(sealed, back));
-            let first = run();
-            assert_eq!(first, run(), "seed {seed} changed its trace");
-            println!(
-                "volume cell (cut mid-move, sealed {sealed}, back {back}) seed {seed}: {first:?}"
-            );
-        }
+        let run = || run_with(seed, move || cut_mid_move(sealed, back));
+        let first = run();
+        assert_eq!(first, run(), "seed {seed} changed its trace");
+        println!("volume cell (cut mid-move, sealed {sealed}, back {back}) seed {seed}: {first:?}");
     }
+}
+
+#[test]
+fn an_owner_cut_off_mid_move_is_replaced() {
+    replaced_mid_move(false, false);
+}
+
+#[test]
+fn a_sealed_owner_cut_off_mid_move_is_replaced() {
+    replaced_mid_move(true, false);
+}
+
+#[test]
+fn an_owner_back_after_its_replacement_mid_move_changes_nothing() {
+    replaced_mid_move(false, true);
+}
+
+#[test]
+fn a_sealed_owner_back_after_its_replacement_mid_move_changes_nothing() {
+    replaced_mid_move(true, true);
 }
