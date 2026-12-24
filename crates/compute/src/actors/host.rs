@@ -627,16 +627,25 @@ impl Awake {
             let arrived = bedrock_lib::monotonic_now();
             let result = {
                 let gate = self.instance.lock();
-                let wall = *self.wall.lock().unwrap_or_else(PoisonError::into_inner);
-                // A queued request is refused at its own deadline; the event ahead of it keeps the gate.
-                let mut instance = match wall {
-                    Some(wall) if matches!(event, Event::Request(_)) => tokio::time::timeout(
-                        (arrived + wall).saturating_duration_since(bedrock_lib::monotonic_now()),
+                // A queued event is refused at its own deadline; the event ahead of it keeps the gate.
+                let wait = match &event {
+                    Event::Request(_) => *self.wall.lock().unwrap_or_else(PoisonError::into_inner),
+                    // Its Gateway has given up by then and closed the socket. Its cancelled call drops the event sooner,
+                    // unless their connection broke without a word.
+                    Event::Socket(_) => self
+                        .sockets
+                        .as_ref()
+                        .map(|settings| Duration::from_millis(settings.limits.recovery_ms)),
+                    Event::Alarm(_) => None,
+                };
+                let mut instance = match wait {
+                    Some(wait) => tokio::time::timeout(
+                        (arrived + wait).saturating_duration_since(bedrock_lib::monotonic_now()),
                         gate,
                     )
                     .await
                     .map_err(|_| Error::Handler(crate::sandbox::WAITED.into()))?,
-                    _ => gate.await,
+                    None => gate.await,
                 };
                 // Register before checking serving, so stop cannot miss an alarm entering its handler.
                 let stopped = self.stopped.notified();
