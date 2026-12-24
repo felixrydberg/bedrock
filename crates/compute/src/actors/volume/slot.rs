@@ -295,6 +295,19 @@ pub(super) fn buried(
     Ok(())
 }
 
+/// [`Error::WrongKind`] once two slots hold the actor as another kind (#243), as they do for a committed entry. One alone
+/// may hold an entry that never committed, so the claim tries again without it.
+pub(super) fn other_kind(answers: &[(usize, Result<pb::Answer, Status>)]) -> Result<(), Error> {
+    let refusals = answers
+        .iter()
+        .filter_map(|(_, a)| refused(a.as_ref().ok()?))
+        .filter(|r| *r == Refusal::WrongKind);
+    if refusals.count() >= 2 {
+        return Err(Error::WrongKind);
+    }
+    Ok(())
+}
+
 pub(super) fn not_imported() -> Error {
     Error::Unavailable("the actor is moving into this DC and is not imported yet".into())
 }

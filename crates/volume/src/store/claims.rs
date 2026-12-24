@@ -123,6 +123,7 @@ impl Store {
         let new = pb::ClaimRecord {
             reserved: epoch,
             version,
+            kind: actor.kind,
             ..old.clone()
         };
         let batch = WriteBatch::default();
