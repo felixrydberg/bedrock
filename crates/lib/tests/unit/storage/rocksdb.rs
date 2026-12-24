@@ -398,6 +398,51 @@ fn a_restore_that_fails_on_a_full_disk_can_be_retried() {
     assert!(failures > 0, "nothing failed");
 }
 
+/// A write that failed on a full disk leaves a torn record in the log. Opening reads the log only up to there, so a restore
+/// that kept using it lost its own records and every later write at the next restart (#265).
+#[test]
+#[allow(clippy::disallowed_methods)] // test fault injection damages the log and copies the files as a crash leaves them
+fn a_restore_leaves_a_torn_log_behind() {
+    let mut harness = Rocks::default();
+    let engine = harness.open();
+    engine.put(b"old", b"1").unwrap();
+    engine.put(b"torn", b"1").unwrap();
+    let files = || {
+        std::fs::read_dir(engine.db.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+    };
+    let log = files().find(|f| f.extension().is_some_and(|e| e == "log"));
+    let log = std::fs::OpenOptions::new()
+        .write(true)
+        .open(log.unwrap())
+        .unwrap();
+    let end = log.metadata().unwrap().len();
+    std::os::unix::fs::FileExt::write_all_at(&log, &[0xFF; 4], end - 4).unwrap();
+
+    let image = empty();
+    crate::health::storage::emptied(&image).unwrap();
+    engine.restore(&*image.snapshot().unwrap()).unwrap();
+    engine.put(b"later", b"1").unwrap();
+
+    let crashed = tempfile::tempdir().unwrap();
+    for file in files() {
+        std::fs::copy(&file, crashed.path().join(file.file_name().unwrap())).unwrap();
+    }
+    let options = RocksDbOptions::default();
+    for engine in [
+        RocksDbAdapter::open(crashed.path(), "crashed", &options).unwrap(),
+        reopened(engine),
+    ] {
+        assert_eq!(engine.get(b"old"), Ok(None));
+        assert_eq!(engine.get(b"later"), Ok(Some(b"1".to_vec())));
+        assert_eq!(
+            engine.snapshot().unwrap().revisions().unwrap(),
+            image.snapshot().unwrap().revisions().unwrap()
+        );
+    }
+}
+
 /// A drop that fails outright still loses the handle, so the engine moves on and says that it needs a restart (#265).
 #[test]
 fn a_restore_that_cannot_drop_the_old_data_asks_for_a_restart() {
