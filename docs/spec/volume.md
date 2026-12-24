@@ -357,12 +357,20 @@ On 2026-12-24, on GitHub's runners: `volume-topology` passed with the count abov
 22,462,970 distinct states, depth 39, on `main` as well as with `Others` and `SlotLeases` (#217) added. Its bugs all broke
 their invariants.
 
-On 2026-12-24 (#259), on GitHub's runners: `volume-lease-handoff-small` passed with 442,215 distinct states, depth 33, and
-`volume-lease` with 16,370,092, depth 38, the count it had before `Moved`. All bugs of both, and `moved-lease`,
-`gone-proof` and `reach` in `volume-lease-handoff`, broke what they must. In `volume-lease-handoff-small` no holder stops,
-so it checks no ordinary takeover and does not replace the full config. `SlotLeases` with `Change = "wipe"`, which is no
-committed config, first broke `NoLostAck`: `Grant` counted a repaired slot towards the claim, which the code never does.
-With that corrected it passed with 158,111,180 distinct states, depth 43.
+On 2026-12-24 (#259), on GitHub's runners: `volume-lease-handoff` passed with 14,609,944 distinct states, depth 42
+(1251 s), and `volume-lease-handoff-small` with 409,809, depth 33. The bugs of both broke what they must. No holder stops
+in the small one, so it checks no ordinary takeover and does not replace the full config. The full config first did not
+finish in 5 h 50 min. Two changes made it about seven times smaller, with the same bounds, invariants and bugs:
+
+- `a` and `b` are model values in its symmetry set. Only the first maintainer told them apart, so `Init` now allows
+  either. That adds no reachable state, since either can open the maintainer at once. `volume-handoff` (54,367,452) and
+  `volume-topology` (32,069,792) kept their distinct states; the depth of `volume-handoff` is now 41 instead of 42.
+- With `SlotLeases`, values nothing reads again go back to their first value (`Stopped`, `Fence`, `Ready`). A new action
+  that reads one of them must drop its reset. This also shrinks `volume-lease`, which had 16,370,092 before.
+
+`SlotLeases` with `Change = "wipe"`, which is no committed config, first broke `NoLostAck`: `Grant` counted a repaired
+slot towards the claim, which the code never does. With that corrected it passed with 158,111,180 distinct states, depth
+43, before the two changes above.
 
 ## Cold tier: range databases (S-05, #113)
 

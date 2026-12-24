@@ -681,6 +681,39 @@ pub fn check_served(
     )
 }
 
+/// An answer about a deployment (#101 / B-60): a public response or a control step's result, which must be exactly one of
+/// `expected`, the `(status, body)` each deployment that could be answering gives.
+pub fn check_deployment(
+    invariant: &'static str,
+    what: &str,
+    expected: &[(u16, Vec<u8>)],
+    observed: (u16, &[u8]),
+) -> Result<(), Violation> {
+    if expected
+        .iter()
+        .any(|(status, body)| *status == observed.0 && body == observed.1)
+    {
+        return Ok(());
+    }
+    let shown = |body: &[u8]| text(&body[..body.len().min(64)]);
+    let latest: Vec<_> = expected
+        .iter()
+        .rev()
+        .take(4)
+        .map(|(status, body)| (status, shown(body)))
+        .collect();
+    violation(
+        invariant,
+        format!(
+            "{what} answered {} {:?} ({} bytes), none of {} expected such as {latest:?}",
+            observed.0,
+            shown(observed.1),
+            observed.1.len(),
+            expected.len()
+        ),
+    )
+}
+
 /// `(start, end)`, `end` 0 meaning 2⁶⁴.
 pub type Range = (u64, u64);
 

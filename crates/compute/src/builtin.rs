@@ -20,6 +20,8 @@ mod cron;
 pub use cron::cron_handler;
 pub(crate) mod d1;
 pub use d1::d1_handler;
+mod queue;
+pub use queue::queue_handler;
 
 const META: &[u8] = b"m";
 const DATA: &[u8] = b"d/";

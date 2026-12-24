@@ -25,8 +25,8 @@ Expected(a) == {<<r, "in">> : r \in {s \in 1..a : "in" \in Ops(s)}}
 \* source's recovered confirmation; it is persisted with the installed state.
 \* assigned: what the relay last pushed. frames: pushes the subscriber has not processed.
 \* following: the subscriber follows the range. reported: the relay told the publisher the
-\* subscriber is ready, which the directory keeps until the range is revoked. lost: local storage
-\* was recreated empty (#23 / B-22 rebuild) and no validated baseline has been installed since.
+\* subscriber is ready, which the directory keeps until the range is revoked. lost: the subscriber
+\* has no baseline of the range: it is new here, or local storage was recreated empty (#23 / B-22 rebuild) or replaced.
 \* target: the head when the baseline installed. The source confirms recovery once the receiver applied
 \* through it; later revisions are the ordinary live tail. Waiting for the live head instead never ends
 \* while writes keep arriving faster than acknowledgements return, and the recovery holds its relay slot
@@ -116,6 +116,13 @@ LoseLocal == /\ lost' = TRUE /\ projected' = [n \in Namespaces |-> {}] /\ queued
              /\ goal' = Unset
              /\ UNCHANGED <<head, applied, connected, cached, boundary, pinned, retained,
                             assigned, frames, following, reported, target, known>>
+\* The node restarts on an empty disk while the directory still lists it (#225). It cannot tell the range from a new one,
+\* so both start with a recovery. Bug "fresh" opens a range without a stored position as valid at revision 0.
+ReplaceDisk == /\ following /\ applied' = [n \in Namespaces |-> 0] /\ projected' = [n \in Namespaces |-> {}]
+               /\ lost' = (Bug # "fresh") /\ pending' = (Bug # "fresh")
+               /\ connected' = FALSE /\ queued' = <<>> /\ frames' = <<>> /\ pinned' = FALSE /\ staging' = FALSE
+               /\ ready' = FALSE /\ goal' = Unset
+               /\ UNCHANGED <<head, cached, boundary, retained, assigned, following, reported, target, known>>
 \* The receiver's local readiness check.
 BecomeReady == /\ connected /\ following /\ ~staging /\ (~pending \/ Bug = "unconfirmed") /\ Caught /\ ~ready /\ ready' = TRUE
                /\ UNCHANGED <<head, applied, queued, connected, cached, boundary, pinned, staging, retained,
@@ -131,11 +138,13 @@ Revoke == /\ connected /\ assigned /\ Len(frames) < QueueLimit
           /\ UNCHANGED <<head, applied, queued, connected, cached, boundary, pinned, staging, retained,
                          projected, pending, ready, following, lost, target, known, goal>>
 \* The subscriber processes pushes in order. A revoke (confirmed against its own directory
-\* view, membership.tla) deletes the range: its coverage restarts from nothing.
+\* view, membership.tla) deletes the range. A range it does not follow yet starts with a recovery (#225).
 Receive == /\ frames # <<>> /\ frames' = Tail(frames)
            /\ IF Head(frames)
               THEN /\ following' = TRUE
-                   /\ UNCHANGED <<applied, queued, pinned, staging, projected, pending, ready, lost, target, goal>>
+                   /\ lost' = (lost \/ (~following /\ Bug # "fresh"))
+                   /\ pending' = (pending \/ (~following /\ Bug # "fresh"))
+                   /\ UNCHANGED <<applied, queued, pinned, staging, projected, ready, target, goal>>
               ELSE /\ following' = FALSE /\ queued' = <<>>
                    /\ applied' = [n \in Namespaces |-> 0] /\ projected' = [n \in Namespaces |-> {}]
                    /\ pinned' = FALSE /\ staging' = FALSE /\ pending' = FALSE /\ ready' = FALSE
@@ -179,7 +188,7 @@ Report == /\ Counts /\ \A n \in Namespaces : applied[n] >= goal[n] \/ (Bug = "ea
 Next == \/ \E n \in Namespaces : Commit(n) \/ Send(n) \/ Evict(n) \/ GC(n) \/ Hear(n) \/ Fix(n)
         \/ ApplyCoverage \/ Disconnect \/ Reconnect \/ ExpireLease
         \/ BeginBootstrap \/ InstallValidated \/ Confirm \/ BecomeReady
-        \/ Assign \/ Revoke \/ Receive \/ Report \/ LoseLocal \/ Split \/ LoseSource
+        \/ Assign \/ Revoke \/ Receive \/ Report \/ LoseLocal \/ ReplaceDisk \/ Split \/ LoseSource
 Spec == Init /\ [][Next]_vars
 TypeOK == /\ \A n \in Namespaces : applied[n] \in 0..head[n] /\ head[n] \in 0..MaxRevision
                                    /\ cached[n] \subseteq 1..head[n]
