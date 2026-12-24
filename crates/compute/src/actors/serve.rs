@@ -229,6 +229,7 @@ fn failed(holder: &pb::Holder, error: Error) -> pb::InvokeReply {
         Error::Unsupported(detail) => Status::unimplemented(detail),
         Error::Refused(detail) => Status::failed_precondition(detail),
         Error::Handler(detail) => Status::aborted(detail),
+        Error::Limit(limit) => Status::new(limit.code(), limit.message()),
     };
     refused(holder, status)
 }
@@ -252,15 +253,16 @@ impl pb::actors_server::Actors for Actors {
         if let Some(caller) = Caller::of(&request) {
             caller.require(&[GATEWAY], Some(&self.holder.cell))?;
         }
-        let request = request.into_inner();
+        let mut request = request.into_inner();
         bedrock_lib::actors::validate_event(&request)?;
         let actor = request
             .actor
+            .take()
             .ok_or_else(|| Status::invalid_argument("missing actor"))?;
         if actor == d1::actor(&actor.id)
-            && let Some((owner, revision)) = d1::purge_of(&request.payload)
+            && let Some(revision) = d1::purge_of(&request.payload)
         {
-            let admitted = self.admit_d1_purge(&actor, &owner, revision).await;
+            let admitted = self.admit_d1_purge(&actor, &request.owner, revision).await;
             let done = pb::HttpResponse {
                 status: 200,
                 ..Default::default()
@@ -311,9 +313,9 @@ impl pb::actors_server::Actors for Actors {
                     .await
                     .unwrap_or_else(|error| Err(Error::Handler(format!("alarm failed: {error}"))))
                     .map(|()| Vec::new()),
-                None => match request.socket {
+                None => match request.socket.take() {
                     Some(event) => awake.socket(*event).await,
-                    None => awake.invoke(request.payload).await,
+                    None => awake.request(request).await,
                 },
             } {
                 Ok(payload) => pb::InvokeReply {

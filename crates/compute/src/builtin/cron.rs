@@ -12,8 +12,8 @@
 //!   one each.
 //! - **Failures.** A Worker that cannot start, or that its sandbox could not be reached to run ([`Error::Refused`]), is
 //!   retried with the alarm. Any other run is recorded and not repeated, as Cloudflare does: also when it failed, passed
-//!   [`cron::RUN_LIMIT`] or took its sandbox down. The limit ends the wait, not the code: a handler that never yields
-//!   keeps its Worker's sandbox busy, as one in `fetch` does (`sandbox.rs`, limits).
+//!   [`cron::RUN_LIMIT`] or took its sandbox down. The bundle's limits apply too (`sandbox.rs`, limits): a run past its
+//!   wall time writes nothing more, and a handler that never yields has its process killed.
 //! - **Deletion** is admitted and done by `actors/serve.rs`, not here.
 
 use std::sync::Arc;
@@ -187,23 +187,31 @@ impl Instance for Cron {
             if due > now {
                 continue;
             }
-            let worker = self
+            let started = self
                 .workers
                 .start(ExecutionSpec::Worker {
                     worker: state.worker.clone(),
                     deployment: deployment.clone(),
                     min_revision: state.revision,
                 })
-                .await?;
+                .await;
+            let worker = match started {
+                // Stopped while loading: a failed run, so the schedule moves on and the next tick does not repeat it.
+                Err(error @ Error::Limit(_)) => Err(error),
+                started => Ok(started?),
+            };
             runs.push((i, schedule.cron.clone(), due, worker));
         }
         // Together, so one alarm event takes at most one run's limit however many are due.
-        let runs = runs
-            .into_iter()
-            .map(|(i, cron, due, mut worker)| async move {
-                let run = tokio::time::timeout(cron::RUN_LIMIT, worker.scheduled(&cron, due));
-                (i, run.await)
-            });
+        let runs = runs.into_iter().map(|(i, cron, due, worker)| async move {
+            let run = async {
+                match worker {
+                    Ok(mut worker) => worker.scheduled(&cron, due).await,
+                    Err(error) => Err(error),
+                }
+            };
+            (i, tokio::time::timeout(cron::RUN_LIMIT, run).await)
+        });
         for (i, outcome) in join_all(runs).await {
             let (worker, cron) = (&state.worker, &state.schedules[i].cron);
             match outcome {

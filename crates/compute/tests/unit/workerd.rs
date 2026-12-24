@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use bedrock_lib::cdn::{Hash, PathRow};
-use bedrock_lib::deploy::{Binding, Deployment, Settings};
+use bedrock_lib::deploy::{Binding, Deployment, Limit, Limits, Settings};
 use rusqlite::Connection;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1132,28 +1132,38 @@ impl Services for Streamed {
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         unreachable!()
     }
-    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+    async fn call(&self, _: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
         unreachable!()
     }
 }
 
+/// Written as classes extending Cloudflare's bases, the object's through one of its own.
 const OWNER_BUNDLE: &str = r#"
-export default {
-  async fetch(request, env) {
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+export default class extends WorkerEntrypoint {
+  async fetch(request) {
+    const env = this.env;
     const stub = env.OBJ.get(env.OBJ.idFromName("x"));
-    const forged = { "Bedrock-Owner": "tenant", "x-kept": "1" };
+    const forged = { "Bedrock-Owner": "forged", "x-kept": "1" };
     const seen = { env: JSON.stringify(env), inbound: [...request.headers] };
     try {
       seen.object = await (await stub.fetch("http://object/", { headers: forged })).json();
       seen.forwarded = await (await stub.fetch(new Request(request, { headers: forged }))).json();
     } catch (e) { seen.error = e.message; }
+    seen.entrypoint = this instanceof WorkerEntrypoint;
     return Response.json(seen);
-  },
-};
-export class Counter {
-  constructor(state, env) { this.env = env; }
+  }
+}
+class Named extends DurableObject {
+  name() { return this.ctx.id.toString(); }
+}
+export class Counter extends Named {
   async fetch(request) {
-    return Response.json({ headers: [...request.headers], env: JSON.stringify(this.env) });
+    return Response.json({
+      headers: [...request.headers],
+      env: JSON.stringify(this.env),
+      durable: this instanceof DurableObject && this.name().length > 0,
+    });
   }
 }
 "#;
@@ -1176,13 +1186,15 @@ impl Services for Objects {
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         unreachable!()
     }
-    async fn call(&self, _: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
-        self.0.lock().await.invoke(payload).await
+    async fn call(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
+        let mut object = self.0.lock().await;
+        object.arrived(bedrock_lib::monotonic_now(), &request);
+        object.invoke(request.payload).await
     }
 }
 
-/// Code under a real workerd neither sees the owner nor sets it (#206): the object gets the caller's other headers only,
-/// also from a Worker that sends `bedrock-owner` itself, and another tenant's Worker that claims the owner is refused.
+/// Code under a real workerd neither sees the owner nor sets it (#206): it travels outside the request, so a header of
+/// the old name is an ordinary one, and another tenant's Worker that claims the owner with it is refused.
 #[tokio::test]
 async fn customer_code_neither_sees_nor_sets_the_owner() {
     let Some(binary) = binary() else {
@@ -1214,9 +1226,12 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
         .await
         .unwrap();
     let running = |target, namespace: &str, owner: &str, services: Arc<dyn Services>| Running {
+        arrived: None,
+        owner: String::new(),
+        callers: Vec::new(),
+        rpc: String::new(),
         loaded: loaded.clone(),
         target,
-        namespace: namespace.into(),
         host: Arc::new(Host {
             storage: None,
             settings: Arc::new(settings.clone()),
@@ -1228,6 +1243,7 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
             services,
             worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: false.into(),
+            object: (!namespace.is_empty()).then(|| (namespace.into(), String::new())),
         }),
     };
     let target = Target::Object {
@@ -1240,7 +1256,7 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
     let ask = async |owner: &str| {
         let worker = running(Target::Worker, "", owner, services.clone());
         let reply = worker
-            .run(request("GET", "https://example.com/", ""))
+            .run(request("GET", "https://example.com/", ""), Vec::new())
             .await
             .unwrap();
         text(&reply)
@@ -1249,15 +1265,14 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
     let own = ask("tenant").await;
     let seen: Json = serde_json::from_str(&own).unwrap();
     assert_eq!(seen["error"], Json::Null, "{own}");
+    assert_eq!(seen["entrypoint"], true, "{own}");
+    assert_eq!(seen["object"]["durable"], true, "{own}");
     for call in ["object", "forwarded"] {
         let headers = seen[call]["headers"].as_array().unwrap();
         assert!(headers.contains(&json!(["x-kept", "1"])), "{own}");
     }
     // Not in any header or `env`, of the Worker or the object.
-    assert!(
-        !own.contains("tenant") && !own.contains("bedrock-owner"),
-        "{own}"
-    );
+    assert!(!own.contains("tenant"), "{own}");
 
     let foreign = ask("other").await;
     let seen: Json = serde_json::from_str(&foreign).unwrap();
@@ -1268,6 +1283,224 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
     drop(services);
     drop(loaded);
     drop(sandbox);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+const RPC_BUNDLE: &str = r#"
+import { DurableObject } from "cloudflare:workers";
+export default {
+  async fetch(request, env) {
+    const stub = env.OBJ.get(env.OBJ.idFromName("x"));
+    const sent = {
+      scalars: [undefined, null, NaN, -0, -Infinity, 10n, "s", true],
+      date: new Date(5),
+      map: new Map([[{ k: 1 }, new Set([2])]]),
+      bytes: [new Uint8Array([1, 2]), new Float16Array([1.5]), new Float64Array([1.5]), new Uint8Array([3]).buffer],
+      keys: JSON.parse('{"__proto__": {"own": 1}, "o": ["u"]}'),
+    };
+    const got = await stub.echo(sent);
+    const scalars = got.scalars.map((v) => (Object.is(v, -0) ? "-0" : `${typeof v}:${v}`));
+    const seen = {
+      awaited: (await stub) === stub,
+      scalars,
+      date: got.date instanceof Date && got.date.getTime(),
+      map: [...got.map].map(([k, v]) => [k, [...v]]),
+      bytes: got.bytes.map((b) => [b.constructor.name, [...new Uint8Array(b.buffer ?? b)].length]),
+      own: Object.keys(got.keys),
+      tag: got.keys.o,
+      polluted: ({}).own === 1 || Object.getPrototypeOf(got.keys) !== Object.prototype,
+      two: await stub.add(1, 1),
+    };
+    const fails = async (name, call) => {
+      try { await call(); seen[name] = "answered"; } catch (e) { seen[name] = `${e.name}: ${e.message}`; }
+    };
+    const cycle = {};
+    cycle.cycle = cycle;
+    let deep = 1;
+    for (let i = 0; i < 100; i++) deep = [deep];
+    await fails("thrown", () => stub.boom());
+    await fails("missing", () => stub.nope());
+    await fails("field", () => stub.field());
+    await fails("handler", () => stub.alarm());
+    await fails("fn", () => stub.echo(() => 1));
+    await fails("stream", () => stub.echo(new ReadableStream()));
+    await fails("stubArg", () => stub.echo(stub));
+    await fails("instance", () => stub.echo(new (class Thing {})()));
+    await fails("cycle", () => stub.echo(cycle));
+    await fails("deep", () => stub.echo(deep));
+    await fails("returned", () => stub.gives());
+    // Under 32 MiB of UTF-16 units, which the shim counts, and over it in bytes, which the host does.
+    const wide = () => "\u0800".repeat(12 * 1024 * 1024);
+    await fails("wideArgument", () => stub.echo(wide()));
+    await fails("wideResult", () => stub.wide());
+    return Response.json(seen);
+  },
+};
+export class Counter extends DurableObject {
+  field = () => 1;
+  echo(value) { return value; }
+  add(a, b) { return a + b; }
+  async boom() { throw new RangeError("kaboom"); }
+  gives() { return () => 1; }
+  wide() { return "\u0800".repeat(12 * 1024 * 1024); }
+  alarm() {}
+}
+export class Plain { echo(value) { return value; } }
+"#;
+
+/// A stub's method calls under a real workerd (#192 / S-25): values arrive as sent, what cannot be sent is refused by
+/// name, a thrown error reaches the caller, and an object takes no malformed arguments.
+#[tokio::test]
+async fn stubs_call_an_objects_methods() {
+    let Some(binary) = binary() else {
+        eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("bwr-{}", std::process::id()));
+    let sandbox = Workerd::new(WorkerdConfig {
+        binary,
+        dir: dir.clone(),
+        compatibility_date: "2025-09-01".into(),
+    });
+    let settings = Settings {
+        // Room for the values over the size limit, which both isolates hold at once.
+        limits: Some(bedrock_lib::deploy::Limits {
+            memory_mb: 1024,
+            ..Default::default()
+        }),
+        bindings: vec![Binding {
+            name: "OBJ".into(),
+            durable_object: "ns".into(),
+            region: "eu".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let loaded = sandbox
+        .launch(Arc::new(Bundle {
+            hash: Hash::of(RPC_BUNDLE.as_bytes()),
+            code: Bytes::from_static(RPC_BUNDLE.as_bytes()),
+            settings: settings.clone(),
+            compiled: None,
+        }))
+        .await
+        .unwrap();
+    let running = |target, namespace: &str, services: Arc<dyn Services>| Running {
+        arrived: None,
+        owner: "tenant".into(),
+        callers: Vec::new(),
+        rpc: String::new(),
+        loaded: loaded.clone(),
+        target,
+        host: Arc::new(Host {
+            storage: None,
+            settings: Arc::new(settings.clone()),
+            deployment_id: "d".into(),
+            record: Deployment {
+                owner: "tenant".into(),
+                ..Default::default()
+            },
+            services,
+            worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
+            alarm_written: false.into(),
+            object: (!namespace.is_empty()).then(|| (namespace.into(), String::new())),
+        }),
+    };
+    let object = |class: &str| {
+        let target = Target::Object {
+            class: class.into(),
+            id: format!("eu_{}", "a".repeat(26)),
+            instance: 0,
+        };
+        running(target, "ns", Arc::new(Streamed::default()))
+    };
+    let services = Arc::new(Objects(tokio::sync::Mutex::new(object("Counter"))));
+    let worker = running(Target::Worker, "", services.clone());
+    let reply = worker
+        .run(request("GET", "https://example.com/", ""), Vec::new())
+        .await
+        .unwrap();
+    let seen: Json = serde_json::from_str(&text(&reply)).unwrap();
+    assert_eq!(
+        seen["scalars"],
+        json!([
+            "undefined:undefined",
+            "object:null",
+            "number:NaN",
+            "-0",
+            "number:-Infinity",
+            "bigint:10",
+            "string:s",
+            "boolean:true"
+        ]),
+        "{seen}"
+    );
+    assert_eq!(seen["awaited"], true, "{seen}");
+    assert_eq!(seen["date"], 5, "{seen}");
+    assert_eq!(seen["map"], json!([[{ "k": 1 }, [2]]]), "{seen}");
+    assert_eq!(
+        seen["bytes"],
+        json!([
+            ["Uint8Array", 2],
+            ["Float16Array", 2],
+            ["Float64Array", 8],
+            ["ArrayBuffer", 1]
+        ]),
+        "{seen}"
+    );
+    assert_eq!(seen["own"], json!(["__proto__", "o"]), "{seen}");
+    assert_eq!(seen["tag"], json!(["u"]), "{seen}");
+    assert_eq!(seen["polluted"], false, "{seen}");
+    assert_eq!(seen["two"], 2, "{seen}");
+    assert_eq!(seen["thrown"], "RangeError: kaboom", "{seen}");
+    for (name, says) in [
+        ("missing", "no method \"nope\""),
+        ("field", "no method \"field\""),
+        ("handler", "no method \"alarm\""),
+        ("fn", "DataCloneError: a function"),
+        ("stream", "DataCloneError: an instance of ReadableStream"),
+        ("stubArg", "DataCloneError: an instance of Id"),
+        ("instance", "DataCloneError: an instance of Thing"),
+        ("cycle", "DataCloneError: a cycle"),
+        ("deep", "DataCloneError: a method call nests"),
+        ("returned", "DataCloneError: a function"),
+        (
+            "wideArgument",
+            "DataCloneError: a method call carries at most",
+        ),
+        (
+            "wideResult",
+            "DataCloneError: a method call carries at most",
+        ),
+    ] {
+        assert!(
+            seen[name].as_str().unwrap().contains(says),
+            "{name}: {seen}"
+        );
+    }
+
+    // What another isolate's code could send in the shim's place.
+    let nested = "[\"a\",[".repeat(100) + &"]]".repeat(100);
+    for (class, payload, says) in [
+        ("Counter", r#"["z"]"#, "not a method call's encoding"),
+        ("Counter", r#"{"a":1}"#, "not a method call's encoding"),
+        ("Counter", "1", "not a method call's arguments"),
+        ("Counter", &nested, "nests at most"),
+        ("Plain", r#"["a",[1]]"#, "does not extend DurableObject"),
+    ] {
+        let mut object = object(class);
+        let request = pb::InvokeRequest {
+            owner: "tenant".into(),
+            rpc: "echo".into(),
+            ..Default::default()
+        };
+        object.arrived(bedrock_lib::monotonic_now(), &request);
+        let reply = object.invoke(payload.as_bytes().to_vec()).await.unwrap();
+        let reply = text(&<pb::HttpResponse as prost::Message>::decode(reply.as_slice()).unwrap());
+        assert!(reply.contains(says), "{payload}: {reply}");
+    }
+
+    drop((worker, services, loaded, sandbox));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1291,6 +1524,11 @@ async fn assets_stream_through_workerd() {
             assets: true,
             ..Default::default()
         }],
+        // A response up to the message size limit is held in the process (S-26).
+        limits: Some(Limits {
+            memory_mb: 1024,
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let loaded = sandbox
@@ -1304,7 +1542,10 @@ async fn assets_stream_through_workerd() {
         .unwrap();
     let services = Arc::new(Streamed::default());
     let running = Running {
-        namespace: String::new(),
+        arrived: None,
+        owner: String::new(),
+        callers: Vec::new(),
+        rpc: String::new(),
         loaded,
         target: Target::Worker,
         host: Arc::new(Host {
@@ -1315,13 +1556,14 @@ async fn assets_stream_through_workerd() {
             services: services.clone(),
             worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: false.into(),
+            object: None,
         }),
     };
     let get = async |path: &str| {
         let url = format!("https://example.com/{path}");
         tokio::time::timeout(
             Duration::from_secs(60),
-            running.run(request("GET", &url, "")),
+            running.run(request("GET", &url, ""), Vec::new()),
         )
         .await
         .expect("an answer")
@@ -1394,6 +1636,227 @@ async fn assets_stream_through_workerd() {
     freed().await;
 
     drop(running);
+    drop(sandbox);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+const LIMIT_BUNDLE: &str = r#"
+import { waitUntil } from "cloudflare:workers";
+const kept = [];
+export default {
+  async fetch(request) {
+    const [, kind] = new URL(request.url).pathname.split("/");
+    if (kind === "spin") for (;;) {}
+    if (kind === "yield") {
+      for (const end = Date.now() + 2000; Date.now() < end; await new Promise((r) => setTimeout(r, 0))) {
+        for (const slice = Date.now() + 20; Date.now() < slice; ) {}
+      }
+    }
+    if (kind === "leave") waitUntil((async () => {
+      for (;; await new Promise((r) => setTimeout(r, 0))) for (const slice = Date.now() + 20; Date.now() < slice; ) {}
+    })());
+    if (kind === "sleep") await new Promise((r) => setTimeout(r, 3000));
+    if (kind === "hang") await new Promise(() => {});
+    if (kind === "buffers") for (;;) kept.push(new Uint8Array(1 << 20).fill(1));
+    if (kind === "wasm") for (const m = new WebAssembly.Memory({ initial: 1 }); ; ) {
+      m.grow(16);
+      new Uint8Array(m.buffer).fill(1, m.buffer.byteLength - (1 << 20));
+    }
+    if (kind === "heap") for (;;) kept.push(new Array(1 << 17).fill(1.5));
+    if (kind === "churn") {
+      // Bodies read and dropped, between yields and not: 2 GiB of garbage each.
+      for (let i = 0; i < 1024; i++) {
+        await new Response(new Uint8Array(4 << 20)).arrayBuffer();
+        if (i >= 512) await new Promise((r) => setTimeout(r, 0));
+      }
+    }
+    return new Response("ok");
+  },
+};
+"#;
+
+/// A stalled process whose queue is full refuses the ping: that is no answer, so it is killed all the same.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_refused_ping_does_not_hide_a_stall() {
+    let dir = std::env::temp_dir().join(format!("bwp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("worker.sock"), "").unwrap();
+    let spinning = Command::new("sh")
+        .args(["-c", "while :; do :; done"])
+        .spawn()
+        .unwrap();
+    let pid = spinning.id();
+    let child = Arc::new(Mutex::new(Some(spinning)));
+    let stopped = Arc::default();
+    let watch = watchdog(
+        pid,
+        child.clone(),
+        Arc::clone(&stopped),
+        dir.clone(),
+        Arc::default(),
+        Arc::default(),
+        1 << 20,
+        Duration::from_millis(300),
+    );
+    let ended = tokio::time::timeout(Duration::from_secs(20), watch).await;
+    let mut child = child.lock().unwrap().take().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(ended.is_ok(), "never killed");
+    assert_eq!(stopped.get(), Some(&Limit::Cpu));
+}
+
+/// V8's message when the backstop refuses it memory is a memory limit stop, not a failure to start.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_allocation_v8_cannot_make_is_the_memory_limit() {
+    let dir = std::env::temp_dir().join(format!("bwm-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let binary = dir.join("fake");
+    // Written by another process, so none forked by this one can hold it open for writing.
+    let script = "printf '#!/bin/sh\\necho \"# Fatal JavaScript out of memory: MemoryChunk allocation failed\"\\nexit 1\\n' \
+                  > \"$0\" && chmod 700 \"$0\"";
+    let written = Command::new("sh")
+        .args(["-c", script])
+        .arg(&binary)
+        .status()
+        .unwrap();
+    assert!(written.success());
+    let sandbox = Workerd::new(WorkerdConfig {
+        binary,
+        dir: dir.clone(),
+        compatibility_date: "2025-09-01".into(),
+    });
+    let launched = sandbox
+        .launch(Arc::new(Bundle {
+            hash: Hash::of(b""),
+            code: Bytes::new(),
+            settings: Settings::default(),
+            compiled: None,
+        }))
+        .await;
+    let _ = std::fs::remove_dir_all(dir);
+    match launched {
+        Err(Error::Limit(Limit::Memory)) => {}
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("launched"),
+    }
+}
+
+/// A real workerd under the host's watchdog (S-26): a stall, or memory past the limit, kills the process with every
+/// call in it, and no other; code that yields, and garbage, are left alone.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn limits_kill_the_process_that_passes_them() {
+    // Shows why a process died, when an assertion below fails.
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    let Some(binary) = binary() else {
+        eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("bwl-{}", std::process::id()));
+    let sandbox = Workerd::new(WorkerdConfig {
+        binary,
+        dir: dir.clone(),
+        compatibility_date: "2025-09-01".into(),
+    });
+    let launch = async |code: &'static str, memory_mb, cpu_stall_ms| {
+        sandbox
+            .launch(Arc::new(Bundle {
+                hash: Hash::of(code.as_bytes()),
+                code: Bytes::from_static(code.as_bytes()),
+                settings: Settings {
+                    limits: Some(Limits {
+                        cpu_stall_ms,
+                        memory_mb,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                compiled: None,
+            }))
+            .await
+    };
+    let call = async |loaded: &Arc<dyn Loaded>, path: &str| {
+        let url = format!("https://example.com/{path}");
+        let host = Arc::new(Memory::default());
+        loaded
+            .call(&Target::Worker, request("GET", &url, ""), host)
+            .await
+    };
+
+    let other = launch(LIMIT_BUNDLE, 64, 500).await.unwrap();
+    let loaded = launch(LIMIT_BUNDLE, 64, 500).await.unwrap();
+    assert_eq!(text(&call(&loaded, "yield").await.unwrap()), "ok");
+    // Nor is the bundle blamed when its host is held up, longer than the limits, with an answered ping still unread.
+    let held_up = async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        std::thread::sleep(Duration::from_millis(2500));
+    };
+    let (yielded, ()) = tokio::join!(call(&loaded, "yield"), held_up);
+    assert_eq!(text(&yielded.unwrap()), "ok");
+    tokio::time::sleep(3 * WATCH).await;
+    assert_eq!(loaded.limit_hit().await, None);
+    // Not a limit: workerd answers a promise nothing can settle.
+    let hung = call(&loaded, "hang").await;
+    assert!(
+        hung.as_ref().map_or(true, |r| r.status == 500),
+        "a hung promise answered {hung:?}"
+    );
+    assert_eq!(loaded.limit_hit().await, None);
+    let (sibling, spun) = tokio::join!(call(&loaded, "sleep"), call(&loaded, "spin"));
+    assert!(sibling.is_err() && spun.is_err(), "{sibling:?} {spun:?}");
+    assert_eq!(loaded.limit_hit().await, Some(Limit::Cpu));
+    assert!(!loaded.alive());
+
+    // workerd's own `waitUntil` outlives the event, and yields: nothing waits for it and no ping fails.
+    let left = launch(LIMIT_BUNDLE, 64, 0).await.unwrap();
+    assert_eq!(text(&call(&left, "leave").await.unwrap()), "ok");
+    for _ in 0..100 {
+        if !left.alive() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(left.limit_hit().await, Some(Limit::Cpu));
+    // The shortest stall limit still lets a bundle start.
+    drop(launch(LIMIT_BUNDLE, 64, 50).await.unwrap());
+
+    for path in ["buffers", "wasm", "heap"] {
+        let loaded = launch(LIMIT_BUNDLE, 64, 500).await.unwrap();
+        let answer = call(&loaded, path).await;
+        assert!(answer.is_err(), "{path}: {answer:?}");
+        assert_eq!(loaded.limit_hit().await, Some(Limit::Memory), "{path}");
+    }
+    const AT_LOAD: &str =
+        "const kept = []; for (;;) kept.push(new Uint8Array(1 << 20).fill(1)); export default {};";
+    assert!(matches!(
+        launch("for (;;) {}", 64, 500).await,
+        Err(Error::Limit(Limit::Cpu))
+    ));
+    // Killed by the watchdog, and by V8 itself at its heap cap.
+    const HEAP_AT_LOAD: &str =
+        "const kept = []; for (;;) kept.push(new Array(1 << 17).fill(1.5)); export default {};";
+    for (code, cpu_stall_ms) in [(AT_LOAD, 500), (HEAP_AT_LOAD, 0)] {
+        match launch(code, 64, cpu_stall_ms).await {
+            Err(Error::Limit(Limit::Memory)) => {}
+            Err(other) => panic!("loading over the limit: {other}"),
+            Ok(_) => panic!("loaded over the limit"),
+        }
+    }
+    // Several starts: the backstop must not depend on how far a process was when it first listened.
+    for memory_mb in [64, 64, 64, 64, 256] {
+        // Half of the churn never yields: the default stall limit, not this test's short one.
+        let loaded = launch(LIMIT_BUNDLE, memory_mb, 0).await.unwrap();
+        let answer = call(&loaded, "churn").await;
+        assert!(answer.is_ok(), "{memory_mb} MiB: {answer:?}");
+        assert_eq!(loaded.limit_hit().await, None);
+    }
+    assert_eq!(text(&call(&other, "ok").await.unwrap()), "ok");
+
+    drop((other, loaded));
     drop(sandbox);
     let _ = std::fs::remove_dir_all(dir);
 }

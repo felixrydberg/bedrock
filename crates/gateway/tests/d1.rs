@@ -50,6 +50,8 @@ struct Cluster {
     slow: std::time::Duration,
     /// Every event the compute host took.
     events: Vec<(vpb::Actor, vpb::HttpRequest)>,
+    /// The owner each of them carried.
+    owners: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -183,7 +185,11 @@ impl vpb::actors_server::Actors for Fake {
     ) -> Result<Response<vpb::InvokeReply>, Status> {
         let request = request.into_inner();
         let event = vpb::HttpRequest::decode(request.payload.as_slice()).unwrap();
-        self.lock().events.push((request.actor.unwrap(), event));
+        {
+            let mut cluster = self.lock();
+            cluster.events.push((request.actor.unwrap(), event));
+            cluster.owners.push(request.owner.clone());
+        }
         let slow = self.lock().slow;
         tokio::time::sleep(slow).await;
         let mut cluster = self.lock();
@@ -481,13 +487,11 @@ async fn a_query_reaches_only_its_owners_actor_with_no_header_of_the_client() {
         let expected = vpb::HttpRequest {
             method: "POST".into(),
             url: format!("/{action}"),
-            headers: vec![
-                header("content-type", "application/json"),
-                header("bedrock-owner", "t1"),
-            ],
+            headers: vec![header("content-type", "application/json")],
             body: body.into(),
         };
         assert_eq!(h.fake.events(), [(d1::actor(&id), expected)]);
+        assert_eq!(std::mem::take(&mut h.fake.lock().owners), ["t1"]);
     }
 
     // Another tenant's database is not there, like one that never was; no actor is asked.

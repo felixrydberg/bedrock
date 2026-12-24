@@ -224,7 +224,8 @@ impl Services for Slow {
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(b"fire"))
     }
-    async fn call(&self, actor: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+    async fn call(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
+        let actor = request.actor.unwrap();
         assert_eq!(actor.namespace, "ns");
         assert_eq!(actor.kind, Kind::Do as i32);
         self.started.notify_one();
@@ -311,6 +312,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
         services: Arc::new(Slow::default()),
         worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
         alarm_written: AtomicBool::new(false),
+        object: None,
     };
     for op in [
         HostOp::GetAlarm,
@@ -320,7 +322,8 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
         HostOp::Get { keys: vec![] },
     ] {
         assert!(matches!(
-            host.handle(op, Bytes::new(), &Bodies::new(0)).await,
+            host.handle(op, Bytes::new(), &Bodies::new(0), later(), &[])
+                .await,
             Err(Error::Handler(_))
         ));
     }
@@ -348,7 +351,8 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
         fetch("OBJ", "not-an-id"),
     ] {
         assert!(matches!(
-            host.handle(op, Bytes::new(), &Bodies::new(0)).await,
+            host.handle(op, Bytes::new(), &Bodies::new(0), later(), &[])
+                .await,
             Err(Error::Handler(_))
         ));
     }
@@ -428,7 +432,7 @@ impl Services for Assets {
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(b"keep"))
     }
-    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+    async fn call(&self, _: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
         unreachable!()
     }
 }
@@ -454,6 +458,7 @@ async fn asset_bodies_are_read_on_demand_within_the_calls_budget() {
         services,
         worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
         alarm_written: AtomicBool::new(false),
+        object: None,
     };
     // Room for two of the small bodies, each charged the floor.
     let bodies = Bodies::new(2 * ASSET_FLOOR as u32);
@@ -463,7 +468,7 @@ async fn asset_bodies_are_read_on_demand_within_the_calls_budget() {
             path: path.into(),
             head,
         };
-        host.handle(op, Bytes::new(), &bodies)
+        host.handle(op, Bytes::new(), &bodies, later(), &[])
     };
     let body = |reply| match reply {
         Ok(HostReply::Asset { body, .. }) => body.0,
@@ -528,7 +533,10 @@ async fn a_call_ends_its_asset_bodies() {
         .await
         .unwrap();
     let running = Running {
-        namespace: String::new(),
+        arrived: None,
+        owner: String::new(),
+        callers: Vec::new(),
+        rpc: String::new(),
         loaded,
         target: Target::Worker,
         host: Arc::new(Host {
@@ -546,10 +554,11 @@ async fn a_call_ends_its_asset_bodies() {
             services: Arc::new(Assets::default()),
             worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: AtomicBool::new(false),
+            object: None,
         }),
     };
     running
-        .run(Call::Fetch(pb::HttpRequest::default()))
+        .run(Call::Fetch(pb::HttpRequest::default()), Vec::new())
         .await
         .unwrap();
     let mut body = kept.lock().unwrap().take().unwrap().0;
@@ -651,7 +660,7 @@ impl Services for Namespaces {
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         unreachable!()
     }
-    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+    async fn call(&self, _: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
         unreachable!()
     }
     async fn kv(&self, owner: &str, namespace: &str, _: KvOp, _: &[u8]) -> Result<Vec<u8>, Error> {
@@ -691,12 +700,15 @@ async fn kv_bindings_carry_the_owner_and_a_call_has_at_most_1000() {
             worker_assets: Semaphore::new(0).into(),
             services: services.clone(),
             alarm_written: AtomicBool::new(false),
+            object: None,
         }),
-        open: RwLock::new(true),
+        ops: RwLock::new(()),
         failed: Mutex::new(None),
         d1_queries: Default::default(),
         kv_ops: Default::default(),
         bodies: Bodies::new(0),
+        deadline: later(),
+        callers: Vec::new(),
     };
     let op = |binding: &str| {
         serde_json::from_value::<HostOp>(
@@ -735,9 +747,10 @@ impl Services for Databases {
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         unreachable!()
     }
-    async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
-        let request = pb::HttpRequest::decode(payload.as_slice()).unwrap();
-        self.0.lock().unwrap().push((actor, request));
+    async fn call(&self, sent: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
+        assert_eq!(sent.owner, "tenant");
+        let request = pb::HttpRequest::decode(sent.payload.as_slice()).unwrap();
+        self.0.lock().unwrap().push((sent.actor.unwrap(), request));
         Ok(pb::HttpResponse {
             status: 200,
             body: br#"{"result":[],"success":true,"errors":[],"messages":[]}"#.to_vec(),
@@ -773,9 +786,12 @@ async fn d1_bindings_send_query_requests_and_a_call_has_at_most_1000() {
             services: services.clone(),
             worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: AtomicBool::new(false),
+            object: None,
         }),
-        open: RwLock::new(true),
+        ops: RwLock::new(()),
         bodies: Bodies::new(0),
+        deadline: later(),
+        callers: Vec::new(),
         failed: Mutex::new(None),
         d1_queries: Default::default(),
         kv_ops: Default::default(),
@@ -800,10 +816,6 @@ async fn d1_bindings_send_query_requests_and_a_call_has_at_most_1000() {
         assert_eq!(request.body, body.to_vec());
         // Nothing a Worker sends deletes a database.
         assert_eq!(bedrock_lib::d1::purge_of(&request.encode_to_vec()), None);
-        // The database refuses a binding to another tenant's by the owner it carries.
-        let owner = |h: &&pb::Header| h.name == crate::builtin::d1::OWNER;
-        let owners: Vec<_> = request.headers.iter().filter(owner).collect();
-        assert_eq!((owners.len(), owners[0].value.as_str()), (1, "tenant"));
     }
     for name in ["OTHER", "BAD"] {
         assert!(matches!(
@@ -879,7 +891,7 @@ impl Services for Cache {
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(CODE))
     }
-    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+    async fn call(&self, _: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
         unreachable!()
     }
     async fn compiled(&self, key: &Hash) -> Result<Option<Bytes>, Error> {
@@ -1209,4 +1221,79 @@ async fn customer_sql_has_a_deadline_and_a_result_budget() {
             );
         }
     });
+}
+
+/// An event that waited past its wall time runs nothing, and is no limit stop, which would end a sound object's wake.
+/// One with less than a second left can still call an object.
+#[tokio::test]
+async fn an_event_out_of_time_never_starts_and_a_short_one_calls_out() {
+    let services = Arc::new(Slow::default());
+    let (_, record) = services.deployment("", "", 0).await.unwrap();
+    let settings = Settings {
+        limits: Some(deploy::Limits {
+            wall_ms: 900,
+            ..Default::default()
+        }),
+        ..record.settings().unwrap()
+    };
+    let mut sandbox = TestSandbox::default();
+    sandbox.code.insert(
+        b"call".to_vec(),
+        Arc::new(|_, _, host| {
+            Box::pin(async move {
+                let op = HostOp::Fetch {
+                    binding: "OBJ".into(),
+                    id: format!("eu_{}", "a".repeat(26)),
+                    method: "GET".into(),
+                    url: "https://object/".into(),
+                    headers: Vec::new(),
+                };
+                match host.handle(op, Bytes::new()).await? {
+                    HostReply::Response(response) => Ok(response),
+                    other => panic!("{other:?}"),
+                }
+            })
+        }),
+    );
+    let loaded = sandbox
+        .launch(Arc::new(Bundle {
+            hash: Hash::of(b"call"),
+            code: Bytes::from_static(b"call"),
+            settings: settings.clone(),
+            compiled: None,
+        }))
+        .await
+        .unwrap();
+    let mut running = Running {
+        arrived: Some(bedrock_lib::monotonic_now()),
+        owner: String::new(),
+        callers: Vec::new(),
+        rpc: String::new(),
+        loaded,
+        target: Target::Worker,
+        host: Arc::new(Host {
+            storage: None,
+            settings: Arc::new(settings),
+            deployment_id: String::new(),
+            record,
+            services: services.clone(),
+            worker_assets: Semaphore::new(0).into(),
+            alarm_written: AtomicBool::new(false),
+            object: None,
+        }),
+    };
+    let fetch = || Call::Fetch(pb::HttpRequest::default());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    match running.run(fetch(), Vec::new()).await {
+        Err(Error::Handler(detail)) => assert!(detail.contains("waited"), "{detail}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!services.finished.load(Ordering::SeqCst), "it ran");
+    running.arrived = None;
+    running.run(fetch(), Vec::new()).await.unwrap();
+}
+
+/// A deadline no test reaches.
+fn later() -> tokio::time::Instant {
+    bedrock_lib::monotonic_now() + Duration::from_secs(3600)
 }

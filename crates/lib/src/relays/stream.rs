@@ -137,7 +137,7 @@ impl Hub {
         }) else {
             return Ok(());
         };
-        let mut announced = false;
+        let mut announced = None;
         let mut forced = force;
         let mut lease: Option<Arc<RecoveryLease>> = None;
         let mut local_recovery = false;
@@ -162,12 +162,16 @@ impl Hub {
             let Some((from, acked, bootstrap_acked)) = self.current(id, &key, generation) else {
                 return Ok(());
             };
+            let known = self.knows_head(&key.0);
             let h = if let Some(control) = &control {
                 Some(control.head(&key.0.1)?)
             } else {
                 self.source_head(&key.0)
             };
-            if !announced && let Some(head) = h {
+            // Again whenever the head becomes the writer's or stops being it: the subscriber may be a relay (#224).
+            if announced != Some(known)
+                && let Some(head) = h
+            {
                 let ranges = if control.is_some() {
                     Vec::new()
                 } else {
@@ -188,16 +192,19 @@ impl Hub {
                             namespace: key.0.1.clone(),
                             first,
                             last,
-                            head,
+                            // The log may have grown since the head was read.
+                            head: head.max(last),
                             recovered: false,
                             span: span(key.1),
+                            floor: !known,
+                            ..Default::default()
                         }),
                     )
                     .await
                 {
                     return Ok(());
                 }
-                announced = true;
+                announced = Some(known);
             }
             if local_recovery {
                 // Like the writer's lease: acknowledgement progress renews the slot, silence for IDLE gives it up.
@@ -250,11 +257,10 @@ impl Hub {
                         pb::relay_frame::Kind::Range(pb::ReplayRange {
                             dataset: key.0.0.clone(),
                             namespace: key.0.1.clone(),
-                            first: 0,
-                            last: 0,
                             head: target,
                             recovered: true,
                             span: span(key.1),
+                            ..Default::default()
                         }),
                     )
                     .await;

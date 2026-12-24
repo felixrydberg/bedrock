@@ -72,7 +72,8 @@ impl Instance for Object {
                 }
                 Ok(Vec::new())
             }
-            Event::Request(command) => {
+            Event::Request(request) => {
+                let command = request.payload;
                 let connections = sockets.connections().await?;
                 if command == b"broadcast" {
                     for connection in connections.iter() {

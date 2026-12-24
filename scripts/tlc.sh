@@ -62,6 +62,9 @@ alarms stale CurrentAlarmOnly
 alarms early-fallback LateFallbackOnly
 alarms released-only CrashRecoverable
 alarms committed-only CrashRecoverable
+alarms volatile-strikes BoundedRetry
+alarms early-drop DropOnlyExhausted
+alarms stale-strikes DropOnlyExhausted
 cell buffered DurableCommit
 cell uncommitted CommittedApply
 cell cas OrderedCAS
@@ -78,6 +81,9 @@ relays report ReportedHolds
 relays lost ReadyNotLost
 relays untargeted ConfirmedThroughTarget
 relays launder ConfirmedThroughTarget
+relays unheard ReportedCaughtUp
+relays floor ReportedCaughtUp
+relays early ReportedCaughtUp
 materialized torn AtomicBuffered
 materialized partial AtomicDurable
 materialized half AtomicBuffered
@@ -271,6 +277,7 @@ cdn_idle refetch StaysOut
 cdn_idle none Settles
 follows untagged NoFalseGap
 follows ahead HeldBeforeNext
+follows unnumbered KnownFromFollow
 merge lower GapFreeApply
 merge higher GapFreeApply
 merge drift OneCursor
