@@ -183,12 +183,14 @@ async function consume(worker, queue, request, env, ctx, call) {
     },
   };
   let failed = false;
-  try {
-    await worker.queue(batch, env, ctx);
-    await settle(call);
-  } catch (error) {
-    failed = true;
-    console.error(error?.stack ?? error);
+  // `waitUntil` work is awaited also when the handler throws, or the `ack` and `retry` it calls would be lost.
+  for (const step of [() => worker.queue(batch, env, ctx), () => settle(call)]) {
+    try {
+      await step();
+    } catch (error) {
+      failed = true;
+      console.error(error?.stack ?? error);
+    }
   }
   const otherwise = { ack: !failed, delay_s: null };
   return Response.json(decided.map((outcome) => outcome ?? all ?? otherwise));
