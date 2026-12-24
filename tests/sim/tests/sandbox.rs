@@ -13,7 +13,7 @@
 #![cfg(madsim)]
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -32,14 +32,13 @@ use bedrock_lib::cdn::Hash;
 use bedrock_lib::deploy::{Binding, Deployment, Limit, Settings};
 use bedrock_lib::placement::{Owner, State};
 use bedrock_lib::storage::StorageEngine;
-use bedrock_lib::storage::sim::{Fingerprint, SimEngine};
+use bedrock_lib::storage::sim::{Access, Fault, Fingerprint, SimEngine};
 use bedrock_lib::transport::{Peers, tls};
 use bedrock_lib::volume::volume_server::VolumeServer;
 use bedrock_lib::volume::{self as pb};
 use bedrock_volume::serve::Service;
 use bedrock_volume::store::Store;
 use futures_util::FutureExt;
-use madsim::net::NetSim;
 use madsim::runtime::{Handle, NodeHandle, Runtime};
 use prost::Message;
 use prost::bytes::Bytes;
@@ -628,9 +627,16 @@ async fn stub(executor: &SandboxExecutor, worker: &str, namespace: &str) -> Resu
 }
 
 async fn limits() {
-    let slots: Vec<NodeHandle> = (0..3)
+    // While set, the slots answer heartbeats but store nothing.
+    let full = Arc::new(AtomicBool::new(false));
+    let _slots: Vec<NodeHandle> = (0..3)
         .map(|i| {
-            let disk = SimEngine::new(&format!("volume-{i}"), Arc::new(|_| None), None, false);
+            let full = full.clone();
+            let faults = move |access| {
+                (access == Access::Write && full.load(Ordering::SeqCst))
+                    .then_some(Fault::Unavailable)
+            };
+            let disk = SimEngine::new(&format!("volume-{i}"), Arc::new(faults), None, false);
             slot_node(i, Arc::new(disk))
         })
         .collect();
@@ -644,7 +650,6 @@ async fn limits() {
         host
     };
     let first = compute(0);
-    let (node, volumes) = (first.id(), slots.iter().map(|s| s.id()).collect::<Vec<_>>());
     first
         .spawn(async move {
             let host = serving("first").await;
@@ -710,14 +715,10 @@ async fn limits() {
             sleep(Duration::from_secs(15)).await;
             eventually(&host).await;
 
-            // A write that cannot reach its quorum holds the answer only until the drain ends.
-            let net = NetSim::current();
+            // A write that cannot reach its quorum holds the answer only until the drain ends, though the lease stays.
             let cut = async {
                 sleep(Duration::from_millis(29_800)).await;
-                for slot in &volumes {
-                    net.clog_link(node, *slot);
-                    net.clog_link(*slot, node);
-                }
+                full.store(true, Ordering::SeqCst);
             };
             let started = bedrock_lib::monotonic_now();
             let (stuck, ()) = tokio::join!(request(&host, "https://object/stuck"), cut);
@@ -727,11 +728,8 @@ async fn limits() {
                 "{:?}",
                 started.elapsed()
             );
-            for slot in &volumes {
-                net.unclog_link(node, *slot);
-                net.unclog_link(*slot, node);
-            }
             sleep(Duration::from_secs(15)).await;
+            full.store(false, Ordering::SeqCst);
             eventually(&host).await;
 
             request(&host, "https://object/doom").await.unwrap();

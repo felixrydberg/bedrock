@@ -466,8 +466,11 @@ impl<'a> Context<'a> {
         result: Result<Vec<u8>, Error>,
         socket_event: bool,
     ) -> Result<Vec<u8>, Error> {
-        // A limit stop is the answer even when it took the storage with it, as for a write stuck in its quorum (S-26).
-        if !self.authority.serving() && !matches!(result, Err(Error::Limit(_))) {
+        // A limit stop ends the wake, maybe with its storage (S-26): nothing more is committed that could wait or fail.
+        if matches!(result, Err(Error::Limit(_))) {
+            return result;
+        }
+        if !self.authority.serving() {
             return Err(super::volume::Error::Fenced(
                 "the host stopped the actor before socket roster commit".into(),
             )

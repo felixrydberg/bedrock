@@ -326,7 +326,7 @@ impl std::fmt::Debug for AssetBody {
     }
 }
 
-/// One call's `ASSETS` bodies: what is left of its [`ASSET_BUDGET`], and whether it has ended.
+/// One call's `ASSETS` bodies: what is left of its [`ASSET_BUDGET`], and whether the call has ended.
 struct Bodies {
     budget: Arc<Semaphore>,
     ended: Arc<AtomicBool>,
@@ -879,7 +879,7 @@ impl Running {
         }
         let gate = Arc::new(Gate {
             host: self.host.clone(),
-            open: RwLock::new(true),
+            ops: RwLock::new(()),
             failed: Mutex::new(None),
             d1_queries: AtomicU64::new(0),
             kv_ops: AtomicU64::new(0),
@@ -897,7 +897,8 @@ impl Running {
             // The output gate: wait for every op of this call and refuse later ones.
             let drain = (deadline + DRAIN).saturating_duration_since(bedrock_lib::monotonic_now());
             let mut closed = std::pin::pin!(tokio::time::timeout(drain, async {
-                *gate.open.write().await = false
+                let _none = gate.ops.write().await;
+                gate.bodies.ended.store(true, Ordering::Release);
             }));
             match early {
                 Some(reply) => (reply, closed.await),
@@ -912,9 +913,9 @@ impl Running {
                 }
             }
         };
-        gate.bodies.ended.store(true, Ordering::Release);
         // A write is stuck in its quorum, and the caller's hop ends soon: give the storage up, which stops the object.
         if drained.is_err() {
+            gate.bodies.ended.store(true, Ordering::Release);
             if let Some(storage) = &self.host.storage {
                 storage.fence();
             }
@@ -1080,10 +1081,11 @@ async fn strike(storage: &Storage, at_ms: u64) -> Result<(), Error> {
         .map_err(sql)
 }
 
-/// One call's view of the host: ops run while it is open.
+/// One call's view of the host: ops run until it has ended.
 struct Gate {
     host: Arc<Host>,
-    open: RwLock<bool>,
+    /// Read by every op while it runs.
+    ops: RwLock<()>,
     failed: Mutex<Option<Error>>,
     d1_queries: AtomicU64,
     kv_ops: AtomicU64,
@@ -1096,9 +1098,8 @@ struct Gate {
 #[async_trait]
 impl HostChannel for Gate {
     async fn handle(&self, op: HostOp, body: Bytes) -> Result<HostReply, Error> {
-        let open = self.open.read().await;
-        // `ended` alone when the drain gave up.
-        if !*open || self.bodies.ended.load(Ordering::Acquire) {
+        let _running = self.ops.read().await;
+        if self.bodies.ended.load(Ordering::Acquire) {
             return Err(Error::Handler("the event has finished".into()));
         }
         if matches!(op, HostOp::D1 { .. })

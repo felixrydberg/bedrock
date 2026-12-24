@@ -544,6 +544,13 @@ impl Awake {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+    /// Stops serving.
+    fn take(&self) -> Option<Storage> {
+        self.storage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
     /// Whether this holder may still answer: not stopped, and its writer still serving.
     pub fn serving(&self) -> bool {
         self.storage
@@ -693,12 +700,7 @@ impl Awake {
                 };
                 // Before the gate opens: a queued event must not run on an instance a stopped handler may still change.
                 if matches!(result, Err(Error::Volume(_) | Error::Limit(_))) {
-                    drop(
-                        self.storage
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .take(),
-                    );
+                    drop(self.take());
                 }
                 match result {
                     Ok(_) if !self.serving() => Err(Error::Volume(volume::Error::Fenced(
@@ -720,11 +722,7 @@ impl Awake {
     /// Drops the instance and returns the storage, once no event runs.
     async fn stop(&self) -> Option<Storage> {
         // Stop serving before cancellation: a timer finishing its own failed event may abort itself at the gate.
-        let storage = self
-            .storage
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let storage = self.take();
         // Wake hints can run outside the holder timer; cancel their handler before waiting for the gate.
         self.stopped.notify_waiters();
         if let Some(timer) = self.timer.get() {
@@ -746,13 +744,7 @@ struct Busy<'a> {
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
         if self.armed {
-            drop(
-                self.awake
-                    .storage
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take(),
-            );
+            drop(self.awake.take());
         }
         self.awake.touch();
         self.awake.busy.fetch_sub(1, Ordering::Relaxed);
