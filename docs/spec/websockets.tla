@@ -202,7 +202,7 @@ EndedForgotten == s.ended \cap s.roster = {}
 ToldOnce == \A c \in Connections :
     /\ s.told[c] <= 1
     /\ s.told[c] = 1 => c \in s.retired \cup s.opened
-    /\ (c \in s.ended /\ c \in s.retired) => (s.told[c] = 1 \/ c \in s.quit)
+    /\ (c \in s.ended /\ c \in s.retired) => (s.told[c] = 1 \/ c \in s.quit \ s.opened)
 SlotKept == \A c \in s.roster \cap s.live : s.slot[c] = "target"
 PendingReached == s.reached
 AnsweredFirst == \A c \in Connections : s.delivered[c] # <<>> => c \in s.opened

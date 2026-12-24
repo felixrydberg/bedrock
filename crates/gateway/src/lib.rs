@@ -871,7 +871,8 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         );
     let router = router.add_optional_service(gateway.sockets().map(|sockets| {
         bedrock_lib::volume::sockets_server::SocketsServer::from_arc(sockets)
-            .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
+            // One event's effects, and room for the framing or a lookup's IDs.
+            .max_decoding_message_size(config.sockets.effect_bytes + (256 << 10))
             .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
     }));
     let mut server = bedrock_lib::transport::serve(router, config.node.listen, tls);

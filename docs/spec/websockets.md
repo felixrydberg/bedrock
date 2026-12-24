@@ -123,7 +123,8 @@ fields use `bedrock_lib::websockets::Limits` defaults:
 
 The Gateway holds the sockets of its public listener's clients (`Sockets::upgrade`) and serves the internal
 `Sockets.Bind`, `Sockets.Lookup` and `Sockets.Apply` RPCs. Only Compute may call them, and none of them waits, so the
-Gateway does not limit how many run at once.
+Gateway does not limit how many run at once. It reads at most `effect_bytes` and 256 KiB for one call. A call ends
+after `callback_ms`, so what arrives within that second is about the most they hold together.
 `Instance::event` carries typed socket events, ordinary requests and alarms through
 the existing actor gate; its borrowed socket context stages outgoing effects.
 The initial multi-service contract uses a test executor over real actor/volume
