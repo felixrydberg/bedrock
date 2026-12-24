@@ -558,7 +558,7 @@ async fn scenario() -> Vec<String> {
 }
 
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
-fn run(seed: u64) -> Vec<String> {
+fn run<F: Future<Output = Vec<String>> + 'static>(seed: u64, scenario: fn() -> F) -> Vec<String> {
     std::thread::spawn(move || harness::run(seed, scenario()))
     .join()
     .unwrap_or_else(|failure| {
@@ -569,14 +569,152 @@ fn run(seed: u64) -> Vec<String> {
     })
 }
 
+fn seeds() -> Vec<u64> {
+    std::env::var("BEDROCK_OPERATIONS_SEED")
+        .map(|value| vec![value.parse::<u64>().unwrap()])
+        .unwrap_or_else(|_| vec![1, 2, 42])
+}
+
 #[test]
 fn reads_hold_through_scale_out_drains_and_rolling_restart_and_replay_per_seed() {
-    let seeds = std::env::var("BEDROCK_OPERATIONS_SEED")
-        .map(|value| vec![value.parse::<u64>().unwrap()])
-        .unwrap_or_else(|_| vec![1, 2, 42]);
-    for seed in seeds {
-        let first = run(seed);
-        assert_eq!(first, run(seed), "seed {seed} changed its trace");
+    for seed in seeds() {
+        let first = run(seed, scenario);
+        assert_eq!(first, run(seed, scenario), "seed {seed} changed its trace");
         println!("operations seed {seed}: {first:?}");
+    }
+}
+
+/// #225: an owner the directory lists as ready returns on an empty disk. It took its ranges for new ones, valid at revision
+/// 0, and answered that existing keys are absent. It may refuse a read until it has recovered, never answer that.
+async fn replaced_disk() -> Vec<String> {
+    let disks = Arc::new(Disks::new(
+        Arc::new(|_| None),
+        None,
+        false,
+        Fingerprint::new(),
+    ));
+    let namespaces = Arc::new(MemoryFactory::default());
+    let engines = disks.clone();
+    install(Hooks {
+        engine: Box::new(move |dir, name| engines.open(dir, name) as Arc<dyn StorageEngine>),
+        namespaces: Box::new(move || namespaces.clone() as Arc<dyn NamespaceFactory>),
+        rpc: Box::new(|_| Box::pin(async { Ok(None) })),
+    });
+    harness::spawn("api", API, || {
+        bedrock_api::run(harness::api(API, TOKEN, S3))
+    });
+    for ip in RELAYS {
+        let config = harness::cell_relay(ip, CELL, &[API], &RELAYS, TOKEN, GRACE);
+        harness::spawn(&format!("relay-{ip}"), ip, move || {
+            bedrock_relay::run(config.clone())
+        });
+    }
+    let owner = spawn_owner(0);
+    let _other = spawn_owner(1);
+    let client = Handle::current()
+        .create_node()
+        .name("client")
+        .ip("10.0.6.90".parse().unwrap())
+        .build();
+    client
+        .spawn(async move {
+            let peers = Peers::new(&Admin::new());
+            let mut head = 0;
+            for n in 0..KEYS {
+                let written = harness::until_some(
+                    "a write",
+                    Duration::from_secs(60),
+                    Duration::from_millis(500),
+                    || async {
+                        harness::http_send(
+                            &format!("{API}:7002"),
+                            "PUT",
+                            &format!("/v1/quicksilver/{NAMESPACE}/k{n:02}"),
+                            Some(TOKEN),
+                            Some(&format!("disk-{n}")),
+                            "v".into(),
+                            Duration::from_secs(5),
+                        )
+                        .await
+                        .ok()
+                        .filter(|(status, _)| (200..300).contains(status))
+                    },
+                )
+                .await;
+                head = String::from_utf8_lossy(&written.1).trim().parse().unwrap();
+            }
+            // Asked directly, without a minimum revision, as a caller with an older routing table would.
+            let get = |n: u64| {
+                let channel = peers.channel(&format!("{}:7000", OWNERS[0]), Class::Control);
+                async move {
+                    let request = pb::GetRequest {
+                        dataset: "quicksilver".into(),
+                        namespace: NAMESPACE.into(),
+                        key: format!("k{n:02}").into_bytes(),
+                        min_revision: 0,
+                    };
+                    let read = async move {
+                        pb::reads_client::ReadsClient::new(channel.ok()?)
+                            .get(request)
+                            .await
+                            .ok()
+                    };
+                    let reply = tokio::time::timeout(Duration::from_secs(1), read).await;
+                    reply.ok().flatten().map(|reply| reply.into_inner())
+                }
+            };
+            let serves_all = || async {
+                for n in 0..KEYS {
+                    get(n).await.filter(|reply| reply.revision >= head)?;
+                }
+                Some(())
+            };
+            let step = Duration::from_millis(500);
+            harness::until_some("owner ready", Duration::from_secs(180), step, serves_all).await;
+
+            Handle::current().kill(owner.id());
+            disks.wipe(&harness::node(&name(0), OWNERS[0], CELL).data_dir);
+            Handle::current().restart(owner.id());
+            let restarted = bedrock_lib::monotonic_now();
+            let mut refused = 0;
+            for n in (0..KEYS).cycle() {
+                match get(n).await {
+                    Some(reply) => assert!(
+                        reply.value.is_some(),
+                        "k{n:02} answered absent at revision {} of {head}, {:?} after the restart",
+                        reply.revision,
+                        restarted.elapsed()
+                    ),
+                    None => refused += 1,
+                }
+                if n == KEYS - 1 && serves_all().await.is_some() {
+                    break;
+                }
+                assert!(
+                    restarted.elapsed() < Duration::from_secs(120),
+                    "the owner never recovered"
+                );
+                sleep(Duration::from_millis(1)).await;
+            }
+            assert!(refused > 0, "the owner never lost its disk");
+            vec![format!(
+                "recovered {head} after {} ms",
+                restarted.elapsed().as_millis()
+            )]
+        })
+        .await
+        .unwrap()
+}
+
+#[test]
+fn a_ready_owner_on_an_empty_disk_never_answers_absent() {
+    for seed in seeds() {
+        let first = run(seed, replaced_disk);
+        assert_eq!(
+            first,
+            run(seed, replaced_disk),
+            "seed {seed} changed its trace"
+        );
+        println!("replaced disk seed {seed}: {first:?}");
     }
 }
