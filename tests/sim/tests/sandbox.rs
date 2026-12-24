@@ -288,6 +288,7 @@ fn sandbox() -> TestSandbox {
                     }
                     Call::Scheduled { .. } => unreachable!("no cron triggers"),
                     Call::Socket(_) => unreachable!("no sockets"),
+                    Call::Queue(_) => unreachable!("no queues"),
                     Call::Fetch(request) => request,
                     // A method call runs as the fetch of its name and arguments, and calls on the same way.
                     Call::Rpc { method, args } => pb::HttpRequest {

@@ -170,7 +170,10 @@ the event succeeded. The model's states and steps do not change.
   message is not replayed and the socket closes. A handler that throws or hits
   a limit closes its socket too. So does a message that needs more than
   `recovery_ms` (15 s), waking and queueing included, even if the bundle's wall
-  limit is longer.
+  limit is longer. One that still waits for a busy object then never runs: the
+  Gateway's cancelled call drops it, and the host refuses it after the same time
+  if it never hears of that. A message of a retired socket is refused, so none
+  follows `webSocketClose` or `webSocketError`.
 - **A failed event sends nothing.** Every event of the object, a request, method
   call or alarm included, can send to its sockets, and all of it goes out when
   the event ends. If the event fails, its sends, closes and attachment changes

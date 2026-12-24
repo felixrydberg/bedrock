@@ -1224,8 +1224,7 @@ fn start_cluster(run: &Arc<Run>) -> Vec<Process> {
             compiled: None,
         };
         let id = spawn(run, &name, ip, move || {
-            let builtin = Arc::new(bedrock_compute::runtime::RustExecutor::new([]));
-            bedrock_compute::run_with_workers(config.clone(), builtin, deploy::workers())
+            bedrock_compute::run_with_workers(config.clone(), deploy::workers())
         });
         add(name, ip, &[], true, id);
     }
