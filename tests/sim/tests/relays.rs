@@ -114,18 +114,11 @@ fn run_relay(node: &NodeHandle, socket: std::net::SocketAddr, hub: Hub, upstream
 
 fn relay(name: &str, tier: u32, sources: &[&str], peers: Arc<Peers>) -> Hub {
     let log = Arc::new(MemoryEngine::new(name));
-    relay_with(name, tier, sources, peers, log)
+    relay_with(tier, sources, peers, log)
 }
 
-fn relay_with(
-    name: &str,
-    tier: u32,
-    sources: &[&str],
-    peers: Arc<Peers>,
-    log: Arc<MemoryEngine>,
-) -> Hub {
+fn relay_with(tier: u32, sources: &[&str], peers: Arc<Peers>, log: Arc<MemoryEngine>) -> Hub {
     Hub::relay(
-        name.into(),
         tier,
         peers,
         sources.iter().map(|s| (*s).into()).collect(),
@@ -196,7 +189,7 @@ async fn scenario() -> u64 {
     let source = serve(
         "writer",
         WRITER,
-        Hub::writer("writer".into(), writer.clone(), peers()),
+        Hub::writer(writer.clone(), peers()),
         false,
     );
     let top = serve("top", TOP, relay("top", 3, &[WRITER], peers()), true);
@@ -420,7 +413,7 @@ async fn restarted_behind() -> u64 {
     )
     .await
     .unwrap();
-    let hub = Hub::writer("writer".into(), writer.clone(), peers());
+    let hub = Hub::writer(writer.clone(), peers());
     serve("writer", WRITER, hub, false);
     let top = serve("top", TOP, relay("top", 3, &[WRITER], peers()), true);
     let leaf = Handle::current()
@@ -449,7 +442,7 @@ async fn restarted_behind() -> u64 {
             commit(&writer, Operation::Set(vec![1])).await;
         }
         let head = applied.load(Ordering::SeqCst) + 3;
-        let hub = relay_with("cell", 1, &[TOP], peers(), log.clone());
+        let hub = relay_with(1, &[TOP], peers(), log.clone());
         if cut {
             for (from, to) in links {
                 network.clog_link(from, to);

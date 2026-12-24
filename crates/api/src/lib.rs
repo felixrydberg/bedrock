@@ -149,11 +149,7 @@ pub async fn run(config: ApiConfig) -> Result<(), ConfigError> {
     let router = transport::server(tls.as_ref())
         .add_service(
             bedrock_lib::replication::pb::relay_server::RelayServer::new(
-                bedrock_lib::relays::Hub::writer(
-                    config.node.node_id.clone(),
-                    writer.clone(),
-                    peers,
-                ),
+                bedrock_lib::relays::Hub::writer(writer.clone(), peers),
             ),
         )
         .add_service(

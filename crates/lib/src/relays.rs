@@ -122,7 +122,6 @@ pub trait LocalControlSource: Send + Sync {
 pub struct Hub(Arc<Inner>);
 
 struct Inner {
-    id: String,
     tier: u32,
     /// The relay's cell; with TLS, leaf callers must belong to it (B-55).
     cell: OnceLock<String>,
@@ -260,31 +259,21 @@ fn queued_events(frame: &pb::RelayFrame) -> usize {
 }
 
 impl Hub {
-    pub fn writer(id: String, writer: Arc<Writer>, peers: Arc<Peers>) -> Self {
-        Self::new(
-            id,
-            WRITER,
-            peers,
-            Vec::new(),
-            Vec::new(),
-            Some(writer),
-            None,
-        )
+    pub fn writer(writer: Arc<Writer>, peers: Arc<Peers>) -> Self {
+        Self::new(WRITER, peers, Vec::new(), Vec::new(), Some(writer), None)
     }
 
     pub fn relay(
-        id: String,
         tier: u32,
         peers: Arc<Peers>,
         upstreams: Vec<String>,
         replay_peers: Vec<String>,
         replay: Option<Arc<Replay>>,
     ) -> Self {
-        Self::new(id, tier, peers, upstreams, replay_peers, None, replay)
+        Self::new(tier, peers, upstreams, replay_peers, None, replay)
     }
 
     fn new(
-        id: String,
         tier: u32,
         peers: Arc<Peers>,
         upstreams: Vec<String>,
@@ -294,7 +283,6 @@ impl Hub {
     ) -> Self {
         let (replay_queue, replay_pending) = mpsc::channel(MAX_EVENTS);
         Self(Arc::new(Inner {
-            id,
             tier,
             cell: OnceLock::new(),
             address: OnceLock::new(),
