@@ -1513,7 +1513,7 @@ async fn recover(address: &str) -> pb::relay_frame::Kind {
 
 fn bare(tier: u32, upstreams: &[&str], siblings: &[&str]) -> Hub {
     let owned = |addresses: &[&str]| addresses.iter().map(|a| a.to_string()).collect();
-    let id = format!("relay-{tier}");
+    let id = format!("{tier} {upstreams:?} {siblings:?}");
     Hub::relay(id, tier, peers(), owned(upstreams), owned(siblings), None)
 }
 
