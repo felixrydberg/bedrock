@@ -669,7 +669,7 @@ fn run(seed: u64, slow: bool, workers_only: bool) -> Vec<String> {
 fn check(slow: bool, workers_only: bool) {
     let seeds = std::env::var("BEDROCK_COMPUTE_STOP_SEED")
         .map(|value| vec![value.parse::<u64>().unwrap()])
-        .unwrap_or_else(|_| vec![1, 2, 3]);
+        .unwrap_or_else(|_| vec![1, 2, 3, 11]);
     for seed in seeds {
         assert_eq!(
             run(seed, slow, workers_only),
