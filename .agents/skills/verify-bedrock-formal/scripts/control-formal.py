@@ -53,6 +53,7 @@ COVERAGE_RULES: list[tuple[str, list[str]]] = [
     ("crates/gateway/src/", ["cells", "freshness", "websockets-local"]),
     ("crates/volume/src/", ["volume-base", "volume-handoff", "volume-wipe", "volume-truncate", "volume-delete-handoff", "volume-delete-truncate", "volume-delete-wipe", "volume_cold-split", "volume_cold-move"]),
     ("crates/compute/src/alarms", ["alarms"]),
+    ("crates/compute/src/sandbox", ["restart"]),
     ("crates/compute/src/", ["volume-base", "alarms", "kv_actor-local", "volume_dc-small"]),
 ]
 
