@@ -37,6 +37,8 @@ chrono = { version = "0.4", default-features = false }
 # RocksDB runs real threads and files, so simulation builds use the in-memory engine (B-23a).
 # Native object I/O stays outside simulation; namespace I/O uses its deterministic adapter model.
 [target.'cfg(not(madsim))'.dependencies]
+# The version hyper uses: its errors say whether a peer took a call (`transport::unsent`).
+h2 = "0.4"
 tonic-prost.workspace = true
 slatedb.workspace = true
 object_store.workspace = true

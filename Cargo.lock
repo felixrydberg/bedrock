@@ -401,6 +401,7 @@ dependencies = [
  "croner",
  "figment",
  "futures-util",
+ "h2",
  "http-body-util",
  "hyper",
  "hyper-util",
