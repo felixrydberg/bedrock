@@ -268,7 +268,7 @@ impl pb::relay_server::Relay for Hub {
                                     if selectable(&f) {
                                         hub.0.stats.followed(&f.dataset);
                                     }
-                                    hub.follow(id, f, Vec::new(), false).await
+                                    hub.follow(id, f, false, false).await
                                 }
                                 Some(pb::relay_request::Kind::Recover(r)) => {
                                     if tier != 0 { break }
@@ -279,7 +279,7 @@ impl pb::relay_server::Relay for Hub {
                                             hub.0.stats.recovering(&f.dataset);
                                         }
                                         let force = f.from == 0 && !f.namespace.is_empty();
-                                        hub.follow(id, f, r.visited, force).await
+                                        hub.follow(id, f, r.forwarded, force).await
                                     }
                                 }
                                 Some(pb::relay_request::Kind::Unfollow(f)) => {

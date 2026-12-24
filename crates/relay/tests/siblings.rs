@@ -38,7 +38,7 @@ async fn sibling_handshake_requires_the_same_cell_authority_before_sharing_membe
     .unwrap();
     running.abort();
     let identity = control.identity();
-    let cell = Hub::relay("relay".into(), 1, peers, Vec::new(), Vec::new(), None)
+    let cell = Hub::relay(1, peers, Vec::new(), Vec::new(), None)
         .with_cell("sto-1".into())
         .with_control(control);
     let server = Server(cell);
@@ -76,7 +76,6 @@ async fn sibling_handshake_requires_the_same_cell_authority_before_sharing_membe
     drop(stream);
 
     let upper = Server(Hub::relay(
-        "upper".into(),
         2,
         Arc::new(Peers::new(&Admin::new())),
         Vec::new(),

@@ -16,7 +16,6 @@ fn clock() -> u64 {
 
 fn relay() -> Hub {
     Hub::relay(
-        "cell".into(),
         1,
         Arc::new(Peers::new(&Admin::new())),
         Vec::new(),
