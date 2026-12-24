@@ -233,6 +233,50 @@ fn answered(run: &Run, request: &'static str) {
         .or_default() += 1;
 }
 
+/// What the site may answer right now, given what it did answer, and the request type the current deployment makes of
+/// it. `tagged` is the ETag sent and the deployment it names.
+fn allowed(
+    run: &Run,
+    n: usize,
+    method: &str,
+    path: &str,
+    status: u16,
+    body: &[u8],
+    tagged: Option<&(String, String)>,
+) -> (Vec<(u16, Vec<u8>)>, Option<&'static str>) {
+    let kind = SITES[n].1;
+    let site = run.deploy.sites[n].lock().unwrap();
+    let current = site.current.as_ref();
+    let type_of = current.map(|id| answer(kind, id, site.activated[id], method, path).0);
+    // A file or a Worker's answer names its deployment, so only that one can have sent it. A refusal names none, and
+    // any that was activated may have.
+    let text = String::from_utf8_lossy(body);
+    let named = match tagged {
+        Some((_, id)) if status == 304 => Some(id.clone()),
+        _ => text
+            .trim_start_matches("worker ")
+            .split(' ')
+            .next()
+            .filter(|id| site.activated.contains_key(*id))
+            .map(str::to_owned),
+    };
+    let ids: Vec<&String> = match &named {
+        Some(id) => vec![id],
+        None => site.activated.keys().collect(),
+    };
+    let expected = ids
+        .into_iter()
+        .map(|id| {
+            let (_, status, bytes) = answer(kind, id, site.activated[id], method, path);
+            match tagged {
+                Some((_, matched)) if matched == id => (304, Vec::new()),
+                _ => (status, bytes.to_vec()),
+            }
+        })
+        .collect();
+    (expected, type_of)
+}
+
 /// Sends one request and checks its answer against every deployment the site may be serving.
 async fn request(run: &Run, n: usize, method: &str, path: &str, conditional: bool) {
     let (worker, kind) = SITES[n];
@@ -257,38 +301,7 @@ async fn request(run: &Run, n: usize, method: &str, path: &str, conditional: boo
     if unavailable(status, &body) {
         return;
     }
-    let (expected, mut type_of) = {
-        let site = run.deploy.sites[n].lock().unwrap();
-        let current = site.current.as_ref();
-        let type_of = current.map(|id| answer(kind, id, site.activated[id], method, path).0);
-        // A file or a Worker's answer names its deployment, so only that one can have sent it. A refusal names none, and
-        // any that was activated may have.
-        let text = String::from_utf8_lossy(&body);
-        let named = match &tagged {
-            Some((_, id)) if status == 304 => Some(id.clone()),
-            _ => text
-                .trim_start_matches("worker ")
-                .split(' ')
-                .next()
-                .filter(|id| site.activated.contains_key(*id))
-                .map(str::to_owned),
-        };
-        let ids: Vec<&String> = match &named {
-            Some(id) => vec![id],
-            None => site.activated.keys().collect(),
-        };
-        let expected: Vec<_> = ids
-            .into_iter()
-            .map(|id| {
-                let (_, status, bytes) = answer(kind, id, site.activated[id], method, path);
-                match &tagged {
-                    Some((_, matched)) if matched == id => (304, Vec::new()),
-                    _ => (status, bytes.to_vec()),
-                }
-            })
-            .collect();
-        (expected, type_of)
-    };
+    let (expected, mut type_of) = allowed(run, n, method, path, status, &body, tagged.as_ref());
     if tagged.is_some() && status == 304 {
         type_of = Some("not-modified");
     }
@@ -493,8 +506,17 @@ async fn restored(run: &Run, n: usize, id: &str) -> bool {
             {
                 break;
             }
-            if got.as_ref().is_none_or(|(s, b)| unavailable(*s, b)) {
-                deadline = bedrock_lib::monotonic_now() + LIVENESS_BOUND;
+            // While it waits, another activated deployment may still answer; nothing else may.
+            match &got {
+                Some((s, b)) if !unavailable(*s, b) => {
+                    let expected = allowed(run, n, method, path, *s, b, None).0;
+                    let what = format!("{worker} {method} {path} after a rollback");
+                    report(
+                        run,
+                        check_deployment("OneDeployment", &what, &expected, (*s, b)),
+                    );
+                }
+                _ => deadline = bedrock_lib::monotonic_now() + LIVENESS_BOUND,
             }
             if bedrock_lib::monotonic_now() >= deadline {
                 report(
