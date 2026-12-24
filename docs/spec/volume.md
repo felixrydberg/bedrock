@@ -27,6 +27,12 @@ after a disk wipe. S-03 (#111), S-04 (#112) and S-06 (#114) implement it.
   that claim ended (#124 / S-16). The host says so only once its writer stopped answering: it fenced, or its claim
   failed. Two leftovers still over-approximate it: an ended claim not yet acknowledged, and the claims of a host that
   restarted.
+- **Leases per slot** (#217; `SlotLeases` is `TRUE` only in `volume-lease`). The other configs use the coarser premise
+  above: no slot sees a live holder's lease end, so none promises another host while the holder runs. The code allows
+  more. A slot that hears no heartbeat for 5 s may promise another host while the holder serves on with the other two.
+  With `SlotLeases`, a live holder's `granted` is the set of slots it counts towards its lease. `Lapse` stops counting
+  a slot, which may then promise another host. `Prove` counts it again, but only while it still promises the holder: in
+  the code, it answers a claim sent since its heartbeats came back. Only `Change = "none"` is checked this way.
 - **Maintainer.** Two slots (`a`, `b`) can each believe they are the maintainer. `OpenMaint` is SlateDB writer fencing:
   the newest opener fences the other. `Flush` appends one atomic batch to S3, up to the announced commit point.
 - **Backpressure and truncation** (S-05, #113; config `volume-truncate` only, so the other configs keep their state
@@ -102,6 +108,8 @@ Each deliberate bug in `scripts/tlc.sh` breaks the invariant named beside it:
 | `volume-kinds` | `any-kind` | `KindKept` | A slot never looks at the kind |
 | `volume-kinds` | `commit-kind` | `KindKept` | A slot refuses another kind only once it knows a commit |
 | `volume-kinds` | `reserve-only` | `KindKept` | Only the reservation checks the kind, not the claim |
+| `volume-lease` | `sticky-lease` | `OneWriter` | A slot counts towards a holder's lease because it promised the holder once, whatever it promised since |
+| `volume-lease` | `unpromised-lease` | `OneWriter` | A slot that never promised the holder counts towards its lease |
 | `volume-delete-wipe`, `volume-delete-handoff`, `volume-delete-truncate` | `undelete` | `DeletedNeverServes` | A tombstoned slot grants claims as a blank slot |
 
 ## Bounds
@@ -116,6 +124,7 @@ The third epoch multiplies the state space, so each config gets the bounds its c
 | `volume-topology` | topology | 2 | 1 | One claim per version is enough for the joint-majority checks |
 | `volume-truncate` | truncate | 2 | 2 | Two entries let a slot match the holder's log in part and truncate in part |
 | `volume-kinds` | wipe | 2 | 1 | One claim per kind and its first entry are enough for all three bugs; the wipe checks that a copied log keeps its kind |
+| `volume-lease` | none | 2 | 2 | A second claim while the first holder serves, and room for its no-op after the first holder's entry |
 | `volume-delete-wipe` | wipe | 2 | 2 | A `DELETE` around a wipe and the repair that copies its tombstone |
 | `volume-delete-handoff` | handoff | 2 | 2 | A `DELETE` around a range handoff |
 | `volume-delete-truncate` | truncate | 2 | 2 | A `DELETE` learned through a refused append, with truncation and skips |
@@ -323,6 +332,10 @@ states, depth 38 (131 s). `any-kind`, `commit-kind` and `reserve-only` broke `Ki
 With the check on claims only it passed too, with 7,461,118 distinct states. The other volume configs set `Others = {}`.
 Every host is then outside `Others`, so `WrongKind` is false in every state and both guards are the ones from before:
 their state spaces do not change.
+
+On 2026-12-24, on GitHub's runners: `volume-topology` passed with the count above, and `volume-truncate` passed with
+22,462,970 distinct states, depth 39, on `main` as well as with `Others` and `SlotLeases` (#217) added. Its bugs all broke
+their invariants.
 
 ## Cold tier: range databases (S-05, #113)
 

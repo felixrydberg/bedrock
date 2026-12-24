@@ -301,6 +301,72 @@ async fn cut_off(fingerprint: &Fingerprint, next: &mut usize) {
     Handle::current().kill(second.id());
 }
 
+/// Two slots lose touch with an idle holder in turn, each for longer than a lease, and promise another host meanwhile.
+/// Heartbeats the first one answers again must not keep the holder serving once the other host opens.
+async fn moved_on(fingerprint: &Fingerprint, next: &mut usize, nodes: &[NodeHandle]) {
+    let case = *next;
+    *next += 1;
+    let (first, second) = (compute(2 * case), compute(2 * case + 1));
+    let (ready, idle) = oneshot::channel();
+    let stopped = first.spawn(async move {
+        let host = host("idle-1");
+        let writer = open(&host, actor(case)).await;
+        writer.commit(change("k", 1), None, 1).await.unwrap();
+        // Long enough for every slot to learn the commit point: nothing is left to send.
+        sleep(Duration::from_secs(3)).await;
+        let _ = ready.send(());
+        while writer.serving() {
+            sleep(Duration::from_millis(50)).await;
+        }
+        bedrock_lib::monotonic_now()
+    });
+    idle.await.unwrap();
+    let net = NetSim::current();
+    let cut = |slot: usize| {
+        net.clog_link(first.id(), nodes[slot].id());
+        net.clog_link(nodes[slot].id(), first.id());
+    };
+    let heal = |slot: usize| {
+        net.unclog_link(first.id(), nodes[slot].id());
+        net.unclog_link(nodes[slot].id(), first.id());
+    };
+    cut(0);
+    sleep(Duration::from_secs(7)).await;
+    let refused = second
+        .spawn(async move {
+            Writer::open(host("idle-2"), actor(case), slots(), 0)
+                .await
+                .err()
+        })
+        .await
+        .unwrap();
+    assert!(matches!(refused, Some(Error::Held(_))), "{refused:?}");
+    heal(0);
+    sleep(Duration::from_secs(3)).await;
+    cut(2);
+    let opened = second
+        .spawn(async move {
+            let host = host("idle-2");
+            let _writer = open(&host, actor(case)).await;
+            bedrock_lib::monotonic_now()
+        })
+        .await
+        .unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(20), stopped)
+        .await
+        .expect("the idle holder never stopped serving")
+        .unwrap();
+    assert!(
+        stopped <= opened,
+        "the idle holder served {:?} after another host opened",
+        stopped.duration_since(opened)
+    );
+    heal(2);
+    fingerprint.mix(("moved on", opened.duration_since(stopped)));
+    Handle::current().kill(first.id());
+    Handle::current().kill(second.id());
+}
+
 /// With one slot repaired and one down, no epoch is reserved at a quorum, so nothing is claimed. Once the slot is back,
 /// a claim opens above every reservation the failed attempts left.
 async fn unreserved(
@@ -705,6 +771,7 @@ async fn scenario() -> u64 {
     let mut next = 0;
     holder_crashes(&fingerprint, &mut next).await;
     cut_off(&fingerprint, &mut next).await;
+    moved_on(&fingerprint, &mut next, &nodes).await;
     reads(&fingerprint, &mut next, &nodes).await;
     stale_epoch(&fingerprint, &mut next, &engines, &nodes).await;
     flushed_point(&fingerprint, &mut next, &engines, &nodes).await;

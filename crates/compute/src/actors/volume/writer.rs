@@ -124,7 +124,8 @@ impl Writer {
         // Leaves the heartbeat set on every early return and on cancellation.
         let mut joined = host.join(&slots, &actor);
         host.beat_all(&slots).await;
-        if host.live(&slots) < 2 {
+        let now = bedrock_lib::monotonic_now();
+        if host.live(&slots.clone().map(|slot| (slot, now))) < 2 {
             return Err(Error::Unavailable(
                 "fewer than two slots answered a heartbeat".into(),
             ));
@@ -178,6 +179,7 @@ impl Writer {
                 continue;
             }
             joined.claimed.push(epoch);
+            let sent = bedrock_lib::monotonic_now();
             let claims =
                 slots.iter().map(|slot| {
                     let (peers, slot) = (peers.clone(), slot.clone());
@@ -191,7 +193,15 @@ impl Writer {
                         call(&peers, &slot, |mut c| async move { c.claim(request).await }).await
                     }
                 });
-            let answers = gather(claims, |a| quorum(a) >= 2).await;
+            // Two of the slots that promised must also answer heartbeats, or the writer would stop as it opens.
+            let leased = |answers: &[(usize, Result<pb::Answer, Status>)]| {
+                let promised = answers
+                    .iter()
+                    .filter(|(_, a)| a.as_ref().is_ok_and(|a| refused(a) == Some(Refusal::None)));
+                let promised: Vec<_> = promised.map(|(i, _)| (slots[*i].clone(), sent)).collect();
+                host.live(&promised) >= 2
+            };
+            let answers = gather(claims, |a| quorum(a) >= 2 && leased(a)).await;
             buried(kind, &answers)?;
             other_kind(&answers)?;
             if quorum(&answers) >= 2 {
@@ -210,7 +220,7 @@ impl Writer {
                     .iter()
                     .filter(|(_, a)| counts(a))
                     .any(|(_, a)| slot_of(a.as_ref().expect("counted")).moved.is_some());
-                let state = recover(
+                let mut state = recover(
                     &peers,
                     &slots[from],
                     &actor,
@@ -239,7 +249,15 @@ impl Writer {
                 if kind != Kind::Delete && recovered_delete {
                     return Err(Error::Deleted);
                 }
-                return Self::start(Arc::new(Shared {
+                for (i, answer) in &answers {
+                    if answer
+                        .as_ref()
+                        .is_ok_and(|a| refused(a) == Some(Refusal::None))
+                    {
+                        state.proof[*i] = Some(sent);
+                    }
+                }
+                let shared = Arc::new(Shared {
                     joined,
                     actor,
                     epoch,
@@ -247,8 +265,8 @@ impl Writer {
                     deleting: kind == Kind::Delete,
                     state: Mutex::new(state),
                     changed: Arc::new(Notify::new()),
-                }))
-                .await;
+                });
+                return Self::start(shared).await;
             }
             let mut unimported = false;
             for (_, answer) in answers

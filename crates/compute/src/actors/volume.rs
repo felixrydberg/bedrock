@@ -6,14 +6,17 @@
 //!   slot, append a no-op at the new epoch and open once the no-op commits. A repaired slot's answers count towards no
 //!   quorum, and a claim refused for a live lease names the holder ([`Error::Held`]).
 //! - **Appends.** One task per slot sends the log from that slot's next entry, so a slow slot never holds up the other
-//!   two; a gap backs the slot off until its log matches, which also replaces an old epoch's uncommitted tail. An entry
+//!   two. A slot that did not grant the claim in time is sent it again before any append, so it catches up (#217). A
+//!   log gap backs the slot off until its log matches, which also replaces an old epoch's uncommitted tail. An entry
 //!   commits once two voting slots hold it and the claim's no-op (Raft's Figure 8 rule). Commits wait for room in a
 //!   window bounded by entries and bytes. Appends carry the commit point; an idle slot learns it within [`HEARTBEAT`].
 //! - **Lease.** [`Host`] heartbeats every volume node it holds actors on once per [`HEARTBEAT`]. A writer stops serving
-//!   for good once fewer than two of its slots acknowledged a heartbeat sent within [`FENCE`], or a slot promised a newer
-//!   epoch, or fewer than two slots still take its appends. A lease task wakes at that deadline, so a later heartbeat
-//!   cannot hide a lapse. Slots refuse another claim
-//!   for 5 s after the host's last heartbeat, so the writer stops first.
+//!   for good once fewer than two of the slots that promised its epoch acknowledged a heartbeat sent within [`FENCE`],
+//!   or a slot promised a newer epoch, or fewer than two slots still take its appends. A lease task wakes at that
+//!   deadline, so a later heartbeat cannot hide a lapse. Slots refuse another claim for 5 s after the host's last
+//!   heartbeat, so the writer stops first. A slot that heard no heartbeat for longer may have promised another holder,
+//!   and its heartbeats do not say so: it counts again only once it has answered the claim, sent again, with this
+//!   writer's epoch (#217).
 //! - **Reads** go to the nearest slot (the holder's cell first) with `min_seq` = the commit point, and to the next slot
 //!   when one is behind or not promised to this writer's epoch. A slot's overlay also holds this writer's own appended
 //!   but uncommitted entries, so a read may see this writer's pending writes, never another holder's: a claim truncates
