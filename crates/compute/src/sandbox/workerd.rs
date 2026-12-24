@@ -634,6 +634,27 @@ impl Loaded for Process {
                 json!({ "rpc": method }),
             ),
             Call::Alarm(at) => (event("http://alarm/"), json!({ "alarm": at })),
+            Call::Socket(socket) => {
+                let close = socket.close.unwrap_or(pb::SocketClose {
+                    // As in browsers: the peer named none.
+                    code: 1005,
+                    reason: String::new(),
+                });
+                let frame = socket.frame.unwrap_or_default();
+                let meta = json!({ "socket": {
+                    "id": socket.connection.unwrap_or_default().id,
+                    "kind": socket.kind,
+                    "text": frame.text,
+                    "attachment": String::from_utf8_lossy(&socket.attachment),
+                    "code": close.code,
+                    "reason": close.reason,
+                } });
+                let request = pb::HttpRequest {
+                    body: frame.data,
+                    ..event("http://socket/")
+                };
+                (request, meta)
+            }
             Call::Scheduled { cron, at } => (
                 event("http://scheduled/"),
                 json!({ "scheduled": { "cron": cron, "time": at } }),

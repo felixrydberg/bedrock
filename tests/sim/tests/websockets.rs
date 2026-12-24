@@ -722,3 +722,259 @@ fn sockets_survive_hibernation_move_and_owner_faults_and_replay() {
         );
     }
 }
+
+/// Customer handlers (#190 / S-23) over the same real sockets, Gateways and volume slots: the sandbox executor with a
+/// Rust closure as the object's code.
+mod handlers {
+    use super::*;
+    use bedrock_compute::bindings::KvOp;
+    use bedrock_compute::sandbox::test::TestSandbox;
+    use bedrock_compute::sandbox::{
+        Call, HostChannel, HostOp, HostReply, SandboxExecutor, Services, SocketEffect, Statement,
+    };
+    use bedrock_lib::actors::ActorNamespace;
+    use bedrock_lib::cdn::Hash;
+    use bedrock_lib::deploy::Deployment;
+    use prost::bytes::Bytes;
+
+    const BUNDLES: [&[u8]; 2] = [b"v1", b"v2"];
+
+    /// The active deployment, by its index in [`BUNDLES`].
+    #[derive(Default)]
+    struct Platform(AtomicUsize);
+
+    #[async_trait]
+    impl Services for Platform {
+        async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
+            Ok(ActorNamespace {
+                format_version: 1,
+                worker: "w".into(),
+                class: "Room".into(),
+                kind: actor().kind,
+                owner: "tenant".into(),
+            })
+        }
+        async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
+            let at = self.0.load(Ordering::SeqCst);
+            Ok((at.to_string(), at as u64 + 1))
+        }
+        async fn deployment(&self, _: &str, id: &str, _: u64) -> Result<Deployment, Error> {
+            Ok(Deployment {
+                bundle: Hash::of(BUNDLES[id.parse::<usize>().unwrap()]).0.to_vec(),
+                owner: "tenant".into(),
+                ..Default::default()
+            })
+        }
+        async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
+            let bundle = BUNDLES.into_iter().find(|code| Hash::of(code) == *hash);
+            Ok(Bytes::from_static(bundle.unwrap()))
+        }
+        async fn call(&self, _: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
+            unreachable!("no stubs")
+        }
+        async fn kv(&self, _: &str, _: &str, _: KvOp, _: &[u8]) -> Result<Vec<u8>, Error> {
+            unreachable!("no KV")
+        }
+    }
+
+    async fn sql(host: &dyn HostChannel, sql: &str) -> Result<serde_json::Value, Error> {
+        let statements = vec![Statement {
+            sql: sql.into(),
+            params: vec![],
+        }];
+        let op = HostOp::Sql { statements };
+        match host.handle(op, Bytes::new()).await? {
+            HostReply::Json(results) => Ok(results[0]["rows"].clone()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn effects(
+        host: &dyn HostChannel,
+        effects: Vec<(String, SocketEffect)>,
+    ) -> Result<(), Error> {
+        host.handle(HostOp::SocketEffects { effects }, Bytes::new())
+            .await
+            .map(drop)
+    }
+
+    /// Stores each message, then answers with the bundle's version, the count and the socket's earlier attachment,
+    /// which it replaces with the message.
+    async fn room(
+        version: &'static [u8],
+        call: Call,
+        host: Arc<dyn HostChannel>,
+        hung: Arc<Notify>,
+    ) -> Result<pb::HttpResponse, Error> {
+        let version = String::from_utf8_lossy(version);
+        sql(&*host, "CREATE TABLE IF NOT EXISTS log (text TEXT)").await?;
+        match call {
+            Call::Socket(event) => {
+                let id = event.connection.unwrap().id;
+                let before = String::from_utf8(event.attachment).unwrap();
+                let text = match event.frame {
+                    Some(frame) => String::from_utf8(frame.data).unwrap(),
+                    None => format!("left:{before}"),
+                };
+                sql(&*host, &format!("INSERT INTO log VALUES ('{text}')")).await?;
+                if text.starts_with("left:") {
+                    return Ok(pb::HttpResponse::default());
+                }
+                if text == "hang" {
+                    hung.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                let count = &sql(&*host, "SELECT count(*) FROM log").await?[0][0];
+                let reply = SocketEffect::Text(format!("{version}:{count}:{before}"));
+                let staged = vec![
+                    (id.clone(), SocketEffect::Attachment(text.clone())),
+                    (id, reply),
+                ];
+                effects(&*host, staged).await?;
+                if text == "throw" {
+                    return Err(Error::Handler("boom".into()));
+                }
+                Ok(pb::HttpResponse::default())
+            }
+            // Tells every socket its attachment, and answers the log.
+            Call::Fetch(_) => {
+                let HostReply::Json(sockets) =
+                    host.handle(HostOp::WebSockets, Bytes::new()).await?
+                else {
+                    panic!("no list")
+                };
+                let staged = sockets.as_array().unwrap().iter().map(|socket| {
+                    let text = |at: usize| socket[at].as_str().unwrap().to_owned();
+                    (text(0), SocketEffect::Text(format!("all:{}", text(1))))
+                });
+                effects(&*host, staged.collect()).await?;
+                Ok(pb::HttpResponse {
+                    status: 200,
+                    body: sql(&*host, "SELECT text FROM log")
+                        .await?
+                        .to_string()
+                        .into(),
+                    ..Default::default()
+                })
+            }
+            call => panic!("{call:?}"),
+        }
+    }
+
+    async fn say(socket: &mut Socket, text: &str) {
+        socket.send(Message::Text(text.into())).await.unwrap();
+    }
+
+    /// The log, read through `holder`; also a broadcast.
+    async fn log(fixture: &Fixture, holder: usize) -> String {
+        let request = pb::InvokeRequest {
+            owner: "tenant".into(),
+            payload: pb::HttpRequest::default().encode_to_vec(),
+            ..Default::default()
+        };
+        let awake = fixture.hosts[holder].acquire(&actor()).await.unwrap();
+        let reply = awake.request(request).await.unwrap();
+        let reply = pb::HttpResponse::decode(reply.as_slice()).unwrap();
+        String::from_utf8(reply.body).unwrap()
+    }
+
+    /// The socket ends without another frame.
+    async fn ends(socket: &mut Socket) {
+        let ended = tokio::time::timeout(Duration::from_secs(20), socket.next())
+            .await
+            .expect("the socket stayed open");
+        assert!(
+            matches!(ended, None | Some(Err(_)) | Some(Ok(Message::Close(_)))),
+            "{ended:?}"
+        );
+    }
+
+    /// Waits for `text` in the log, as a terminal event is not answered to the client.
+    async fn logged(fixture: &Fixture, holder: usize, text: &str) -> String {
+        let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(5);
+        loop {
+            let log = log(fixture, holder).await;
+            if log.contains(text) {
+                return log;
+            }
+            assert!(bedrock_lib::monotonic_now() < deadline, "no {text}: {log}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    pub async fn scenario() {
+        let platform = Arc::new(Platform::default());
+        let hung = Arc::new(Notify::new());
+        let mut sandbox = TestSandbox::default();
+        for bundle in BUNDLES {
+            let hung = hung.clone();
+            sandbox.code.insert(
+                bundle.to_vec(),
+                Arc::new(move |_, call, host| Box::pin(room(bundle, call, host, hung.clone()))),
+            );
+        }
+        let executor = SandboxExecutor::new(Arc::new(sandbox), platform.clone());
+        let fixture = Fixture::new(Arc::new(executor), Limits::default()).await;
+        let mut a = connect(&fixture.gateways[0].address).await;
+        let mut b = connect(&fixture.gateways[1].address).await;
+        say(&mut a, "one").await;
+        receive(&mut a, "v1:1:").await;
+
+        // A message wakes the hibernated object: its handler runs once, and its write and the socket's attachment
+        // are there.
+        wait_asleep(&fixture, 0).await;
+        say(&mut a, "two").await;
+        receive(&mut a, "v1:2:one").await;
+        assert_eq!(log(&fixture, 0).await, r#"[["one"],["two"]]"#);
+        receive(&mut a, "all:two").await;
+        receive(&mut b, "all:").await;
+
+        // A new deployment runs the next message; the sockets stay.
+        platform.0.store(1, Ordering::SeqCst);
+        say(&mut b, "three").await;
+        receive(&mut b, "v2:3:").await;
+
+        // A handler that throws sends nothing, and its socket closes. Its write stays.
+        let mut c = connect(&fixture.gateways[0].address).await;
+        say(&mut c, "throw").await;
+        ends(&mut c).await;
+        logged(&fixture, 0, "left:").await;
+        receive(&mut a, "all:two").await;
+
+        // The holder stops in the middle of a handler: the message is not replayed, and the write it had
+        // acknowledged is in the volume, where another holder finds it once.
+        say(&mut b, "hang").await;
+        hung.notified().await;
+        let _ = fixture.hosts[0].delete(&actor()).await;
+        ends(&mut b).await;
+        fixture.publish_second_holder();
+        let left = logged(&fixture, 1, "left:three").await;
+        assert_eq!(left.matches("hang").count(), 1, "{left}");
+
+        // No reply leaves before its write has a quorum.
+        let mut d = connect(&fixture.gateways[1].address).await;
+        for slot in &fixture.volumes_online[..2] {
+            slot.store(false, Ordering::SeqCst);
+        }
+        say(&mut d, "unwritten").await;
+        ends(&mut d).await;
+    }
+}
+
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn customer_handlers_run_once_and_reply_after_their_writes() {
+    handlers::scenario().await;
+}
+
+#[cfg(madsim)]
+#[madsim::test]
+async fn customer_handlers_run_once_and_reply_after_their_writes() {
+    madsim::runtime::Handle::current()
+        .create_node()
+        .ip("10.8.0.1".parse().unwrap())
+        .build()
+        .spawn(handlers::scenario())
+        .await
+        .unwrap();
+}

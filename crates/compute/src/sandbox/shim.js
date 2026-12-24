@@ -3,7 +3,9 @@
 // instantiated here, one per class and ID; workerd's own Durable Object storage is unused, so all state lives in the
 // host's volume-backed SQLite.
 //
-// Differences from Cloudflare: `ctx.storage.sql.exec` is async; `sql.batch` runs statements in one transaction and
+// Differences from Cloudflare: `ctx.getWebSockets()` is async, takes no tag and leaves out sockets whose Gateway does not
+// answer; there is no `acceptWebSocket` yet; attachments are JSON; a handler that throws closes its socket, and what it
+// sent is dropped (#190 / S-23). `ctx.storage.sql.exec` is async; `sql.batch` runs statements in one transaction and
 // `transaction()` is refused; a Durable Object's KV values are JSON, not structured clones; stubs call methods
 // with plain data only: no functions, streams, stubs, class instances or cycles, and no property reads (#192 / S-25);
 // D1 bindings (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`; KV bindings
@@ -65,7 +67,7 @@ export default {
       objects.delete(objectKey(meta.target.object));
       return new Response(null, { status: 204 });
     }
-    const call = { id: meta.id, host: env.HOST, pending: [] };
+    const call = { id: meta.id, host: env.HOST, pending: [], effects: [] };
     try {
       const response = await current.run(call, () => dispatch(meta, request, env.BEDROCK, call));
       const status = response?.status ?? 204;
@@ -74,6 +76,8 @@ export default {
       await settle(call);
       // A blockConcurrencyWhile callback this call started failed: the object is reset, and the event fails.
       if (call.failed) throw call.failed.reason;
+      call.ended = true;
+      if (call.effects.length) await op(call, { op: "socket_effects", effects: call.effects });
       const out = new Response(body, { status, headers: response?.headers });
       out.headers.delete("bedrock-error");
       return out;
@@ -118,7 +122,7 @@ async function dispatch(meta, request, settings, call) {
   if (!o) {
     const Class = user[object.class];
     if (typeof Class !== "function") throw new Error(`the bundle exports no class ${object.class}`);
-    o = { key, ready: Promise.resolve(), blocking: 0 };
+    o = { key, ready: Promise.resolve(), blocking: 0, sockets: new Map() };
     const instance = construct(Class, state(o, object.id), makeEnv(settings, caller));
     o.instance = instance;
     objects.set(key, o);
@@ -141,7 +145,75 @@ async function dispatch(meta, request, settings, call) {
     await o.instance.alarm?.({ retryCount: 0 });
     return undefined;
   }
+  if (meta.socket) return socketEvent(o, meta.socket, await request.arrayBuffer());
   return o.instance.fetch(customerRequest(meta, request));
+}
+
+// `SocketEvent.Kind` of `volume.proto`.
+const MESSAGE = 1;
+const CLOSE = 2;
+
+async function socketEvent(o, { id, kind, text, attachment, code, reason }, data) {
+  const ws = socket(o, id, attachment);
+  if (kind === MESSAGE) {
+    await o.instance.webSocketMessage?.(ws, text ? new TextDecoder("utf-8", { ignoreBOM: true }).decode(data) : data);
+    return;
+  }
+  // The Gateway has dropped it: nothing more can be sent, and closing it again does nothing.
+  ws.readyState = WebSocket.CLOSED;
+  o.sockets.delete(id);
+  if (kind === CLOSE) await o.instance.webSocketClose?.(ws, code, reason, true);
+  else await o.instance.webSocketError?.(ws, new Error("the WebSocket was lost"));
+}
+
+// Cloudflare's limit, and `websockets::Limits`' default.
+const MAX_ATTACHMENT = 2048;
+
+// The object's socket `id`: one per wake, so it can key a Map. `attachment` is the Gateway's; one set in this wake is
+// newer than any that comes with a later event, so a known socket keeps its own.
+function socket(o, id, attachment) {
+  let ws = o.sockets.get(id);
+  if (ws) return ws;
+  const stage = (effect) => {
+    const call = caller();
+    if (call.ended) throw new Error("the event has finished");
+    call.effects.push([id, effect]);
+  };
+  ws = {
+    readyState: WebSocket.OPEN,
+    send(message) {
+      if (ws.readyState !== WebSocket.OPEN) throw new TypeError("the WebSocket is closed");
+      if (message instanceof ArrayBuffer) message = new Uint8Array(message);
+      if (ArrayBuffer.isView(message)) {
+        stage({ blob: [...new Uint8Array(message.buffer, message.byteOffset, message.byteLength)] });
+      } else {
+        stage({ text: String(message).toWellFormed() });
+      }
+    },
+    close(code = 1000, reason = "") {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      // `websockets::close`.
+      const valid = (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999);
+      reason = String(reason).toWellFormed();
+      if (!Number.isInteger(code) || !valid || Buffer.byteLength(reason) > 123) {
+        throw new TypeError("invalid WebSocket close code or reason");
+      }
+      stage({ close: { code, reason } });
+      ws.readyState = WebSocket.CLOSING;
+    },
+    serializeAttachment(value) {
+      const json = JSON.stringify(value);
+      if (json === undefined) throw new TypeError("the attachment has no JSON form");
+      if (Buffer.byteLength(json) > MAX_ATTACHMENT) throw new Error(`an attachment holds at most ${MAX_ATTACHMENT} bytes`);
+      if (ws.readyState === WebSocket.OPEN) stage({ attachment: json });
+      attachment = json;
+    },
+    deserializeAttachment() {
+      return attachment ? JSON.parse(attachment) : null;
+    },
+  };
+  o.sockets.set(id, ws);
+  return ws;
 }
 
 // Names a stub never calls on an object: the handlers, and what an `await` of a stub would ask for.
@@ -708,6 +780,11 @@ function state(o, id) {
       return track(done);
     },
     waitUntil: (p) => wait(caller(), p),
+    async getWebSockets(tag) {
+      if (tag !== undefined) throw new Error("WebSocket tags are not supported");
+      const found = await run({ op: "web_sockets" });
+      return found.map(([id, attachment]) => socket(o, id, attachment)).filter((ws) => ws.readyState === WebSocket.OPEN);
+    },
   };
 }
 

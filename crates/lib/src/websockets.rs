@@ -157,6 +157,11 @@ pub fn event(value: &pb::SocketEvent, limits: &Limits) -> Result<(), Status> {
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing socket connection"))?,
     )?;
+    if value.attachment.len() > limits.attachment_bytes {
+        return Err(Status::resource_exhausted(
+            "WebSocket attachment exceeds attachment_bytes",
+        ));
+    }
     match pb::socket_event::Kind::try_from(value.kind) {
         Ok(pb::socket_event::Kind::Message) if value.close.is_none() => limits.frame(
             value
@@ -164,7 +169,9 @@ pub fn event(value: &pb::SocketEvent, limits: &Limits) -> Result<(), Status> {
                 .as_ref()
                 .ok_or_else(|| Status::invalid_argument("missing socket message"))?,
         ),
-        Ok(pb::socket_event::Kind::Open) if value.frame.is_none() && value.close.is_none() => {
+        Ok(pb::socket_event::Kind::Open)
+            if value.frame.is_none() && value.close.is_none() && value.attachment.is_empty() =>
+        {
             Ok(())
         }
         Ok(pb::socket_event::Kind::Close | pb::socket_event::Kind::Error)

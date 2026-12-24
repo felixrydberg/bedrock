@@ -239,6 +239,8 @@ message SocketEvent {
   Kind kind = 2;
   SocketFrame frame = 3;
   SocketClose close = 4;
+  // The attachment when the Gateway sent the event; empty for OPEN (#190 / S-23).
+  bytes attachment = 5;
 }
 message SocketEffect {
   string id = 1;

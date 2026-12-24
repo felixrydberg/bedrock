@@ -405,6 +405,24 @@ impl<'a> Context<'a> {
         Ok(snapshots.into())
     }
 
+    /// Adds a handler's effects in order. One for a socket no longer in the roster is dropped, as its client is gone.
+    pub async fn stage(&mut self, effects: Vec<pb::SocketEffect>) -> Result<(), Error> {
+        if effects.is_empty() {
+            return Ok(());
+        }
+        self.load().await?;
+        for effect in effects {
+            if self
+                .references
+                .as_ref()
+                .is_some_and(|r| r.contains_key(&effect.id))
+            {
+                self.push(effect)?;
+            }
+        }
+        Ok(())
+    }
+
     fn push(&mut self, effect: pb::SocketEffect) -> Result<(), Error> {
         let limits = &self.settings()?.limits;
         limits.effect(&effect).map_err(|e| failure(e.to_string()))?;
