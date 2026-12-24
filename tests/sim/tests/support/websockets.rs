@@ -9,7 +9,9 @@ use bedrock_compute::actors::host::{ActorHost, Placement};
 use bedrock_compute::actors::serve::Actors;
 use bedrock_compute::actors::volume::{Host, Slot};
 use bedrock_compute::runtime::{Error, Executor, RustExecutor};
-use bedrock_gateway::actors::Router;
+use bedrock_compute::sandbox::Workers;
+use bedrock_gateway::actors::{Dispatch, Router};
+use bedrock_gateway::deployments::Deployments;
 use bedrock_gateway::sockets::Sockets;
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::{Client, Location};
@@ -142,6 +144,22 @@ impl StorageEngine for ObservedEngine {
     }
 }
 
+/// The client's connection an object's request event came with, which its code is to accept.
+pub fn offered(payload: &[u8]) -> Option<pb::SocketConnection> {
+    let request = pb::HttpRequest::decode(payload).ok()?;
+    request.socket.map(|connection| *connection)
+}
+
+/// The answer of an event that accepted it.
+pub fn switching() -> Vec<u8> {
+    let response = pb::HttpResponse {
+        status: 101,
+        accepted: true,
+        ..Default::default()
+    };
+    response.encode_to_vec()
+}
+
 pub fn actor() -> pb::Actor {
     pb::Actor {
         namespace: "sockets".into(),
@@ -207,6 +225,8 @@ struct Control {
     computes: Mutex<Vec<rp::Member>>,
     revision: AtomicU64,
     quicksilver: Mutex<Option<rp::Member>>,
+    /// Quicksilver's records besides the topology.
+    records: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
 }
 type Frames = Pin<Box<dyn tokio_stream::Stream<Item = Result<rp::RelayFrame, Status>> + Send>>;
 #[tonic::async_trait]
@@ -268,10 +288,13 @@ impl rp::reads_server::Reads for Control {
         &self,
         request: Request<rp::GetRequest>,
     ) -> Result<Response<rp::GetReply>, Status> {
-        assert_eq!(
-            request.get_ref().key,
-            bedrock_lib::actors::topology_key("eu")
-        );
+        let key = &request.get_ref().key;
+        if *key != bedrock_lib::actors::topology_key("eu") {
+            return Ok(Response::new(rp::GetReply {
+                revision: 1,
+                value: self.records.lock().unwrap().get(key).cloned(),
+            }));
+        }
         let topology = bedrock_lib::actors::Topology {
             format_version: 1,
             region: "eu".into(),
@@ -304,9 +327,23 @@ pub struct OwnerEndpoint {
     pub stall_lookup: AtomicBool,
     pub lookup_started: Notify,
     pub lookups_before_unavailable: AtomicUsize,
+    /// Holds each answer after its object accepted and committed, before the client gets it.
+    pub hold_answers: AtomicBool,
+    pub answer_held: Notify,
+    pub release_answer: Notify,
 }
 #[tonic::async_trait]
 impl pb::sockets_server::Sockets for OwnerEndpoint {
+    async fn bind(
+        &self,
+        request: Request<pb::SocketBind>,
+    ) -> Result<Response<pb::SocketBound>, Status> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(Status::unavailable("owner partition"));
+        }
+        let current = self.current.lock().unwrap().clone();
+        pb::sockets_server::Sockets::bind(current.as_ref(), request).await
+    }
     async fn lookup(
         &self,
         request: Request<pb::SocketLookup>,
@@ -399,10 +436,38 @@ pub struct Gateway {
     pub address: String,
     pub endpoint: Arc<OwnerEndpoint>,
     owner: rp::Member,
-    router: Arc<Router>,
+    pub router: Arc<Router>,
+    client: Arc<Client>,
+    peers: Arc<Peers>,
     limits: Limits,
 }
 impl Gateway {
+    /// Serves deployments as the Gateway's public listener does, and returns its address. Each connection ends after
+    /// `lifetime` unless it was upgraded.
+    pub async fn public(&self, domain: &str, lifetime: std::time::Duration) -> String {
+        let deployments = Arc::new(Deployments::new(
+            &Admin::new(),
+            self.client.clone(),
+            self.peers.clone(),
+            self.endpoint.current.lock().unwrap().clone(),
+            Some(domain),
+            1,
+        ));
+        let listener = listen(8600).await;
+        let address = listener.local_addr().unwrap().to_string();
+        let limit = bedrock_lib::http::Limit {
+            permits: Arc::new(tokio::sync::Semaphore::new(16)),
+            lifetime,
+            refused: Default::default(),
+        };
+        tokio::spawn(bedrock_lib::http::serve(
+            listener,
+            deployments.router(),
+            None,
+            Some(limit),
+        ));
+        address
+    }
     pub fn restart_registry(&self) {
         *self.endpoint.current.lock().unwrap() = Arc::new(
             Sockets::new(self.owner.clone(), self.router.clone(), self.limits.clone()).unwrap(),
@@ -430,6 +495,7 @@ impl Fixture {
         let reference = pb::SocketConnection {
             id: "f".repeat(32),
             gateway: Some(self.gateways[0].owner.clone()),
+            tags: Vec::new(),
         };
         let mut target = actor();
         target.id = format!("eu_{}a", "c".repeat(25));
@@ -501,6 +567,11 @@ impl Fixture {
         reference.id
     }
 
+    /// Stores a Quicksilver record.
+    pub fn record(&self, key: Vec<u8>, value: Vec<u8>) {
+        self.control.records.lock().unwrap().insert(key, value);
+    }
+
     pub fn publish_second_holder(&self) {
         self.control
             .computes
@@ -526,6 +597,11 @@ impl Fixture {
         compute_limits: [Limits; 2],
         count: u16,
     ) -> Self {
+        // These clients only answer pings while a test reads them; `crates/gateway/tests/unit/sockets.rs` covers pings.
+        let limits = Limits {
+            ping_ms: 600_000,
+            ..limits
+        };
         let mut slots = Vec::new();
         let mut volumes_online = Vec::new();
         let mut stores = Vec::new();
@@ -587,6 +663,7 @@ impl Fixture {
             computes: Mutex::new(Vec::new()),
             revision: AtomicU64::new(1),
             quicksilver: Mutex::new(None),
+            records: Mutex::default(),
         });
         let relay = serve(
             tonic::transport::Server::builder()
@@ -638,7 +715,11 @@ impl Fixture {
             computes.push(
                 serve(
                     tonic::transport::Server::builder()
-                        .add_service(pb::actors_server::ActorsServer::new(service)),
+                        .add_service(pb::actors_server::ActorsServer::new(service))
+                        .add_service(pb::workers_server::WorkersServer::new(Workers::new(
+                            executor.clone(),
+                            "cell".into(),
+                        ))),
                     8300 + i,
                 )
                 .await,
@@ -661,8 +742,8 @@ impl Fixture {
             ));
             let router = Arc::new(Router::new(
                 &admin,
-                client,
-                peers,
+                client.clone(),
+                peers.clone(),
                 Location {
                     region: "eu".into(),
                     dc: "dc".into(),
@@ -691,6 +772,9 @@ impl Fixture {
                 stall_lookup: AtomicBool::new(false),
                 lookup_started: Notify::new(),
                 lookups_before_unavailable: AtomicUsize::new(usize::MAX),
+                hold_answers: AtomicBool::new(false),
+                answer_held: Notify::new(),
+                release_answer: Notify::new(),
             });
             let callback_server = tonic::transport::Server::builder().add_service(
                 pb::sockets_server::SocketsServer::from_arc(endpoint.clone())
@@ -711,19 +795,23 @@ impl Fixture {
             let listener = listen(8500 + i).await;
             let address = listener.local_addr().unwrap().to_string();
             let public = endpoint.clone();
+            let objects = router.clone();
             let observer = durability.clone();
             tokio::spawn(async move {
                 loop {
                     let (io, _) = listener.accept().await.unwrap();
                     let endpoint = public.clone();
                     let observer = observer.clone();
+                    let objects = objects.clone();
                     tokio::spawn(async move {
+                        // Every client's Worker passes its request to the one object.
                         let service = hyper::service::service_fn(move |request| {
                             let sockets = endpoint.current.lock().unwrap().clone();
                             let observer = observer.clone();
+                            let served = pass_on(endpoint.clone(), objects.clone());
                             async move {
                                 let response = sockets
-                                    .upgrade(actor(), request)
+                                    .upgrade("tenant", request, served)
                                     .await
                                     .map_err(|e| std::io::Error::other(e.to_string()));
                                 if response
@@ -747,6 +835,8 @@ impl Fixture {
                 endpoint,
                 owner,
                 router,
+                client,
+                peers,
                 limits: limits.clone(),
             });
         }
@@ -764,5 +854,49 @@ impl Fixture {
             control,
             second,
         }
+    }
+}
+
+type Served = Pin<Box<dyn Future<Output = Result<(PublicResponse, bool), Status>> + Send>>;
+type PublicResponse = hyper::Response<bedrock_gateway::sockets::Body>;
+
+fn pass_on(
+    endpoint: Arc<OwnerEndpoint>,
+    objects: Arc<Router>,
+) -> impl FnOnce(hyper::Request<hyper::body::Incoming>, pb::SocketConnection) -> Served {
+    move |request, socket| {
+        let event = pb::InvokeRequest {
+            actor: Some(actor()),
+            owner: "tenant".into(),
+            payload: pb::HttpRequest {
+                method: "GET".into(),
+                url: format!("http://object{}", request.uri().path()),
+                socket: Some(Box::new(socket)),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            ..Default::default()
+        };
+        Box::pin(async move {
+            let deadline = bedrock_lib::monotonic_now() + std::time::Duration::from_secs(15);
+            let reply = loop {
+                match objects.route(event.clone()).await {
+                    // The object's host is moving.
+                    Err(status)
+                        if Dispatch::undispatched(&status)
+                            && bedrock_lib::monotonic_now() < deadline =>
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    reply => break reply?,
+                }
+            };
+            let reply = pb::HttpResponse::decode(reply.as_slice()).unwrap();
+            if endpoint.hold_answers.load(Ordering::SeqCst) {
+                endpoint.answer_held.notify_one();
+                endpoint.release_answer.notified().await;
+            }
+            Ok((hyper::Response::default(), reply.accepted))
+        })
     }
 }

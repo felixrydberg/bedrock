@@ -73,6 +73,7 @@ fn terminal_events_pass_a_lowered_attachment_limit() {
                 dc: "dc".into(),
                 ..Default::default()
             }),
+            tags: Vec::new(),
         }),
         kind: kind as i32,
         frame: (kind == Kind::Message).then(Default::default),
@@ -81,6 +82,7 @@ fn terminal_events_pass_a_lowered_attachment_limit() {
     };
     event(&sent(Kind::Close), &limits).unwrap();
     event(&sent(Kind::Error), &limits).unwrap();
+    event(&sent(Kind::Abandoned), &limits).unwrap();
     assert_eq!(
         event(&sent(Kind::Message), &limits).unwrap_err().code(),
         tonic::Code::ResourceExhausted
@@ -131,4 +133,12 @@ fn socket_messages_preserve_text_binary_and_size_boundaries() {
         })
         .is_err()
     );
+}
+
+#[test]
+fn tags_have_cloudflares_limits() {
+    tags(&vec!["é".repeat(256); 10]).unwrap();
+    assert!(tags(&vec![String::new(); 11]).is_err());
+    // Two UTF-16 units each.
+    assert!(tags(&["😀".repeat(129)]).is_err());
 }

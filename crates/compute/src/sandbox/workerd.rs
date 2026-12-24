@@ -564,6 +564,10 @@ impl Drop for Registered<'_> {
     }
 }
 
+/// Marks a 101 between the shim and this host, both ways (#267). Forging it opens nothing: the host knows whether an
+/// object accepted the client's WebSocket.
+const UPGRADED: &str = "bedrock-upgraded";
+
 /// Hop-by-hop and framing headers, which each HTTP hop sets for itself.
 fn hop(name: &str) -> bool {
     [
@@ -625,7 +629,11 @@ impl Loaded for Process {
             ..Default::default()
         };
         let (request, mut meta) = match call {
-            Call::Fetch(request) => (request, json!({})),
+            Call::Fetch(request) => {
+                let upgrade = request.socket.as_ref().map(|socket| &socket.id);
+                let meta = json!({ "upgrade": upgrade });
+                (request, meta)
+            }
             Call::Rpc { method, args } => (
                 pb::HttpRequest {
                     body: args,
@@ -641,8 +649,10 @@ impl Loaded for Process {
                     reason: String::new(),
                 });
                 let frame = socket.frame.unwrap_or_default();
+                let connection = socket.connection.unwrap_or_default();
                 let meta = json!({ "socket": {
-                    "id": socket.connection.unwrap_or_default().id,
+                    "id": connection.id,
+                    "tags": connection.tags,
                     "kind": socket.kind,
                     "text": frame.text,
                     "attachment": String::from_utf8_lossy(&socket.attachment),
@@ -716,14 +726,21 @@ impl Process {
         if sent.is_err() {
             self.exiting().await;
         }
-        let (parts, body) = sent?;
+        let (mut parts, body) = sent?;
         if parts.headers.contains_key("bedrock-error") {
             return Err(Error::Handler(String::from_utf8_lossy(&body).into_owned()));
         }
+        // workerd cannot answer a plain request with a 101.
+        let upgraded = parts.headers.remove(UPGRADED).is_some();
         Ok(pb::HttpResponse {
-            status: parts.status.as_u16().into(),
+            status: if upgraded {
+                101
+            } else {
+                parts.status.as_u16().into()
+            },
             headers: headers(&parts.headers),
             body: body.to_vec(),
+            ..Default::default()
         })
     }
 }
@@ -899,9 +916,18 @@ async fn op(
             .header("content-type", "application/json")
             .body(full(value.to_string())),
         Ok(HostReply::Response(response)) => {
-            let mut builder = hyper::Response::builder().status(response.status as u16);
+            let mut builder = if response.status == 101 {
+                hyper::Response::builder().header(UPGRADED, "1")
+            } else {
+                hyper::Response::builder().status(response.status as u16)
+            };
             for header in response.headers {
-                if !header.name.eq_ignore_ascii_case("bedrock-error") && !hop(&header.name) {
+                let ours = ["bedrock-error", UPGRADED];
+                if !ours
+                    .iter()
+                    .any(|name| header.name.eq_ignore_ascii_case(name))
+                    && !hop(&header.name)
+                {
                     builder = builder.header(header.name, header.value);
                 }
             }

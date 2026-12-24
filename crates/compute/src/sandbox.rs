@@ -282,6 +282,9 @@ pub enum HostOp {
         url: String,
         #[serde(default)]
         headers: Vec<(String, String)>,
+        /// The client's connection, when this request passes its upgrade on (#267). Only the host sets it.
+        #[serde(skip)]
+        socket: Option<Box<pb::SocketConnection>>,
     },
     /// A D1 binding's query (#119 / S-11); the op's body is the query API's JSON body. Answers the database's response.
     D1 {
@@ -307,11 +310,17 @@ pub enum HostOp {
         #[serde(default)]
         head: bool,
     },
-    /// The object's sockets (S-23). Answers `[id, attachment]` for each.
+    /// The object's sockets (S-23). Answers `[id, attachment, tags]` for each.
     WebSockets,
-    /// All an event did to its sockets, by ID and in order.
+    /// All an event did to its sockets, by ID and in order, as the last thing it does.
     SocketEffects {
         effects: Vec<(String, SocketEffect)>,
+        /// The tags of the client's WebSocket, if the event accepts it (#267).
+        #[serde(default)]
+        accept: Option<Vec<String>>,
+        /// That WebSocket's connection. Only the host sets it.
+        #[serde(skip)]
+        socket: Option<Box<pb::SocketConnection>>,
     },
 }
 
@@ -975,26 +984,49 @@ struct Running {
 
 /// An event's way to its [`Context`], which only the event's own future may use.
 struct EventSockets {
-    lookups: mpsc::UnboundedSender<oneshot::Sender<Result<Arc<[Connection]>, Error>>>,
+    asks: mpsc::UnboundedSender<Ask>,
     /// The last lookup's answer.
     read: Mutex<Arc<[Connection]>>,
     effects: Mutex<Vec<pb::SocketEffect>>,
     limits: Option<bedrock_lib::websockets::Limits>,
 }
 
+/// What an event's code needs its [`Context`] for while it runs.
+enum Ask {
+    List(oneshot::Sender<Result<Arc<[Connection]>, Error>>),
+    Accept(
+        Box<pb::SocketConnection>,
+        oneshot::Sender<Result<(), Error>>,
+    ),
+}
+
 impl EventSockets {
-    async fn list(&self) -> Result<Json, Error> {
+    async fn ask<T>(
+        &self,
+        ask: impl FnOnce(oneshot::Sender<Result<T, Error>>) -> Ask,
+    ) -> Result<T, Error> {
         let (answer, answered) = oneshot::channel();
-        let _ = self.lookups.send(answer);
-        let connections = answered
+        let _ = self.asks.send(ask(answer));
+        answered
             .await
-            .map_err(|_| Error::Handler("the event has finished".into()))??;
+            .map_err(|_| Error::Handler("the event has finished".into()))?
+    }
+
+    async fn list(&self) -> Result<Json, Error> {
+        let connections = self.ask(Ask::List).await?;
         *self.read.lock().unwrap_or_else(PoisonError::into_inner) = connections.clone();
         Ok(connections
             .iter()
             .filter(|c| c.outcome == pb::SocketOutcome::Accepted)
-            .map(|c| json!([c.reference.id, String::from_utf8_lossy(&c.attachment)]))
+            .map(|c| {
+                let attachment = String::from_utf8_lossy(&c.attachment);
+                json!([c.reference.id, attachment, c.reference.tags])
+            })
             .collect())
+    }
+
+    async fn accept(&self, connection: Box<pb::SocketConnection>) -> Result<(), Error> {
+        self.ask(|answer| Ask::Accept(connection, answer)).await
     }
 
     /// Refuses effects over the event's limits while it still runs, so that it fails as if its code had thrown: an alarm
@@ -1062,6 +1094,10 @@ impl Running {
         if deadline <= now {
             return Err(Error::Handler(WAITED.into()));
         }
+        let upgrade = match &call {
+            Call::Fetch(request) => request.socket.clone(),
+            _ => None,
+        };
         let gate = Arc::new(Gate {
             host: self.host.clone(),
             ops: RwLock::new(()),
@@ -1072,6 +1108,8 @@ impl Running {
             deadline,
             callers,
             sockets: self.sockets.clone(),
+            upgrade: Mutex::new(upgrade),
+            accepted: AtomicBool::new(false),
         });
         let (reply, drained) = {
             let mut running = std::pin::pin!(self.loaded.call(&self.target, call, gate.clone()));
@@ -1134,7 +1172,15 @@ impl Running {
         {
             return Err(error);
         }
-        reply
+        let mut response = reply?;
+        response.accepted = response.status == 101 && gate.accepted.load(Ordering::Acquire);
+        if response.status == 101 && !response.accepted {
+            return Err(Error::Handler(
+                "a 101 answer needs a WebSocket that an object accepted with ctx.acceptWebSocket()"
+                    .into(),
+            ));
+        }
+        Ok(response)
     }
 }
 
@@ -1170,24 +1216,36 @@ impl Instance for Running {
     }
 
     async fn event(&mut self, event: Event, context: &mut Context<'_>) -> Result<Vec<u8>, Error> {
-        let (lookups, mut asked) = mpsc::unbounded_channel();
+        let (asks, mut asked) = mpsc::unbounded_channel();
         let sockets = Arc::new(EventSockets {
-            lookups,
+            asks,
             read: Mutex::default(),
             effects: Mutex::default(),
             limits: context.limits().cloned(),
         });
         self.sockets = Some(sockets.clone());
+        let tags = match &event {
+            Event::Socket(event) => event
+                .connection
+                .as_ref()
+                .and_then(|c| context.tags(&c.id))
+                .map(<[String]>::to_vec),
+            _ => None,
+        };
         let reply = {
             let run = async {
                 match event {
                     Event::Request(request) => self.invoke(request.payload).await,
                     Event::Alarm(at) => self.alarm(at).await.map(|()| Vec::new()),
-                    // The Gateway accepted it; no handler hears of it.
-                    Event::Socket(event) if event.kind == pb::socket_event::Kind::Open as i32 => {
-                        Ok(Vec::new())
-                    }
                     Event::Socket(mut event) => {
+                        if event.kind == pb::socket_event::Kind::Abandoned as i32 && tags.is_none()
+                        {
+                            // The accepting event failed, so the object has never had this socket.
+                            return Ok(Vec::new());
+                        }
+                        if let Some(connection) = &mut event.connection {
+                            connection.tags = tags.unwrap_or_default();
+                        }
                         let id = event.connection.as_ref().map_or("", |c| &c.id);
                         if let Some(own) = self.attachments.get(id) {
                             event.attachment.clone_from(own);
@@ -1203,7 +1261,14 @@ impl Instance for Running {
             };
             let answer = async {
                 while let Some(asked) = asked.recv().await {
-                    let _ = asked.send(context.connections().await);
+                    match asked {
+                        Ask::List(answer) => {
+                            let _ = answer.send(context.connections().await);
+                        }
+                        Ask::Accept(connection, answer) => {
+                            let _ = answer.send(context.accept(*connection).await);
+                        }
+                    }
                 }
             };
             tokio::select! {
@@ -1413,11 +1478,44 @@ struct Gate {
     deadline: tokio::time::Instant,
     callers: Vec<ActorKey>,
     sockets: Option<Arc<EventSockets>>,
+    /// The client's connection this call's request came with, until it accepts it or an object it calls does (#267).
+    upgrade: Mutex<Option<Box<pb::SocketConnection>>>,
+    accepted: AtomicBool,
+}
+
+impl Gate {
+    fn upgrade(&self) -> std::sync::MutexGuard<'_, Option<Box<pb::SocketConnection>>> {
+        self.upgrade.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Hands the client's connection to an op that may accept it, and returns it.
+    fn offer(&self, op: &mut HostOp) -> Option<Box<pb::SocketConnection>> {
+        match op {
+            HostOp::Fetch {
+                headers, socket, ..
+            } if headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket")
+            }) =>
+            {
+                *socket = self.upgrade().take();
+                socket.clone()
+            }
+            HostOp::SocketEffects {
+                accept: Some(_),
+                socket,
+                ..
+            } => {
+                *socket = self.upgrade().take();
+                socket.clone()
+            }
+            _ => None,
+        }
+    }
 }
 
 #[async_trait]
 impl HostChannel for Gate {
-    async fn handle(&self, op: HostOp, body: Bytes) -> Result<HostReply, Error> {
+    async fn handle(&self, mut op: HostOp, body: Bytes) -> Result<HostReply, Error> {
         let _running = self.ops.read().await;
         if self.bodies.ended.load(Ordering::Acquire) {
             return Err(Error::Handler("the event has finished".into()));
@@ -1455,6 +1553,7 @@ impl HostChannel for Gate {
         if matches!(op, HostOp::Fetch { .. } | HostOp::Rpc { .. }) {
             left -= STUB_MARGIN.min(left / 2);
         }
+        let offered = self.offer(&mut op);
         // Boxed: a stub's call nests another event's future in this one.
         let handled = Box::pin(self.host.handle(
             op,
@@ -1475,6 +1574,14 @@ impl HostChannel for Gate {
         } else {
             handled.await
         };
+        match (&handled, offered) {
+            // An object answered without it, so another may still have it. After an error it may be taken.
+            (Ok(HostReply::Response(response)), Some(socket)) if !response.accepted => {
+                *self.upgrade() = Some(socket);
+            }
+            (Ok(_), Some(_)) => self.accepted.store(true, Ordering::Release),
+            _ => {}
+        }
         match handled {
             Err(Error::Volume(error)) => {
                 let detail = format!("storage failed: {error}");
@@ -1609,8 +1716,23 @@ impl Host {
         let sockets = || sockets.ok_or_else(|| Error::Handler("a Worker has no sockets".into()));
         let reply = match op {
             HostOp::WebSockets => sockets()?.list().await?,
-            HostOp::SocketEffects { effects } => {
-                sockets()?.stage(effects)?;
+            HostOp::SocketEffects {
+                effects,
+                accept,
+                socket,
+            } => {
+                let sockets = sockets()?;
+                sockets.stage(effects)?;
+                if let Some(tags) = accept {
+                    let mut connection = socket.ok_or_else(|| {
+                        Error::Handler(
+                            "this request has no WebSocket to accept: it is not an upgrade, or another object has it"
+                                .into(),
+                        )
+                    })?;
+                    connection.tags = tags;
+                    sockets.accept(connection).await?;
+                }
                 Json::Null
             }
             HostOp::Fetch {
@@ -1619,6 +1741,7 @@ impl Host {
                 method,
                 url,
                 headers,
+                socket,
             } => {
                 let headers = headers.into_iter();
                 let request = pb::HttpRequest {
@@ -1628,6 +1751,7 @@ impl Host {
                         .map(|(name, value)| pb::Header { name, value })
                         .collect(),
                     body: body.to_vec(),
+                    socket,
                 };
                 let payload = request.encode_to_vec();
                 return self
@@ -1706,6 +1830,7 @@ impl Host {
                 value: "application/json".into(),
             }],
             body: body.to_vec(),
+            ..Default::default()
         };
         let reply = self
             .services
@@ -1820,6 +1945,7 @@ impl Host {
                 status,
                 headers: vec![header("content-type", "text/plain; charset=utf-8".into())],
                 body: body.into(),
+                ..Default::default()
             }))
         };
         let Some(path) = deploy::decode_path(path) else {
@@ -1846,6 +1972,7 @@ impl Host {
                     header(ASSET_SIZE, row.size.to_string()),
                 ],
                 body: Vec::new(),
+                ..Default::default()
             }));
         }
         let cost = row.size.clamp(ASSET_FLOOR, cdn::CHUNK) as u32;

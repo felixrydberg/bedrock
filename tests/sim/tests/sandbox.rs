@@ -430,6 +430,7 @@ fn sandbox() -> TestSandbox {
                             method: "GET".into(),
                             url: format!("https://object/ring/{rest}"),
                             headers: vec![],
+                            socket: None,
                         };
                         (op, Bytes::new())
                     };
@@ -460,6 +461,7 @@ fn sandbox() -> TestSandbox {
                         method: "GET".into(),
                         url: "https://object/".into(),
                         headers: vec![],
+                        socket: None,
                     };
                     return match host.handle(fetch, Bytes::new()).await? {
                         HostReply::Response(response) => Ok(response),

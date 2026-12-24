@@ -236,6 +236,25 @@ async fn close_lets_accepted_rpcs_finish_and_refuses_new_connections() {
     assert!(tokio::net::TcpStream::connect(addr).await.is_err());
 }
 
+/// While a node drains, others still reach it over connections they did not have before (#267).
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn a_draining_listener_takes_new_connections() {
+    let (mut listener, addr, _call, _) = slow_call(0).await;
+    let fresh = async {
+        let endpoint = Endpoint::from_shared(format!("http://{addr}")).unwrap();
+        let channel = endpoint.connect().await.unwrap();
+        crate::replication::pb::reads_client::ReadsClient::new(channel)
+            .get(crate::replication::pb::GetRequest::default())
+            .await
+    };
+    listener
+        .serve_while(tokio::time::timeout(Duration::from_secs(3), fresh))
+        .await
+        .expect("the new connection was served")
+        .unwrap();
+}
+
 #[cfg(not(madsim))]
 #[tokio::test]
 async fn close_cuts_off_rpcs_still_running_after_the_drain() {

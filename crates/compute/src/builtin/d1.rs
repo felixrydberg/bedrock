@@ -94,6 +94,7 @@ pub(crate) fn json_response(status: u16, body: Vec<u8>) -> pb::HttpResponse {
             value: "application/json".into(),
         }],
         body,
+        ..Default::default()
     }
 }
 
