@@ -3,7 +3,6 @@ use crate::admin::Admin;
 
 fn hub() -> Hub {
     Hub::relay(
-        "cell".into(),
         1,
         Arc::new(Peers::new(&Admin::new())),
         Vec::new(),
@@ -44,7 +43,6 @@ async fn reconnect_resumes_after_only_the_contiguous_cached_prefix() {
         replay.append(&replay_event(sequence), 6).unwrap();
     }
     let hub = Hub::relay(
-        "cell".into(),
         1,
         Arc::new(Peers::new(&Admin::new())),
         Vec::new(),
@@ -216,7 +214,6 @@ async fn cell_membership_uses_local_control_despite_central_history_and_unavaila
     central.namespace = "kv.cell".into();
     replay.append(&central, 1).unwrap();
     let hub = Hub::relay(
-        "one".into(),
         1,
         peers,
         vec!["unavailable:7000".into()],
@@ -554,14 +551,7 @@ async fn a_recovery_under_steady_writes_is_confirmed_at_its_target() {
 async fn a_closed_recovery_does_not_trip_its_sources() {
     let peers = Arc::new(Peers::new(&Admin::new()));
     let sources = vec!["first:7000".to_owned(), "second:7000".to_owned()];
-    let hub = Hub::relay(
-        "cell".into(),
-        1,
-        peers.clone(),
-        sources.clone(),
-        Vec::new(),
-        None,
-    );
+    let hub = Hub::relay(1, peers.clone(), sources.clone(), Vec::new(), None);
     let (frames, _) = subscriber(&hub, 1, 1);
     drop(frames);
     let stream = (("auth".into(), "keys".into()), None);
@@ -775,7 +765,6 @@ async fn a_full_replay_persistence_queue_never_blocks_live_history() {
         .unwrap(),
     );
     let hub = Hub::relay(
-        "cell".into(),
         1,
         Arc::new(Peers::new(&Admin::new())),
         Vec::new(),
@@ -829,11 +818,7 @@ async fn bootstrap_waits_for_a_slow_reader_instead_of_disconnecting() {
             .await
             .unwrap();
     }
-    let hub = Hub::writer(
-        "writer".into(),
-        writer.clone(),
-        Arc::new(Peers::new(&Admin::new())),
-    );
+    let hub = Hub::writer(writer.clone(), Arc::new(Peers::new(&Admin::new())));
     let (mut frames, closed) = subscriber(&hub, 1, MAX_EVENTS);
     let pumping = hub.clone();
     let task = tokio::spawn(async move {
@@ -1181,7 +1166,6 @@ async fn a_member_becomes_ready_only_against_the_writers_head() {
         replay.append(&replay_event(sequence), 20).unwrap();
     }
     let hub = Hub::relay(
-        "cell".into(),
         1,
         Arc::new(Peers::new(&Admin::new())),
         Vec::new(),
@@ -1257,7 +1241,7 @@ async fn a_relay_knows_the_head_only_while_its_upstream_does() {
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
     }
     let peers = || Arc::new(Peers::new(&Admin::new()));
-    let top = Hub::relay("top".into(), 3, peers(), Vec::new(), Vec::new(), None);
+    let top = Hub::relay(3, peers(), Vec::new(), Vec::new(), None);
     let key: Key = ("auth".into(), "keys".into());
     top.publish(replay_event(1));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1271,7 +1255,7 @@ async fn a_relay_knows_the_head_only_while_its_upstream_does() {
                 async { drop(stopped.await) },
             ),
     );
-    let cell = Hub::relay("cell".into(), 1, peers(), vec![address], Vec::new(), None);
+    let cell = Hub::relay(1, peers(), vec![address], Vec::new(), None);
     let (_frames, _) = subscriber(&cell, 1, MAX_EVENTS);
     let upstream = cell.start();
 
@@ -1900,7 +1884,6 @@ async fn a_recovery_leaves_a_source_that_only_ticks() {
     for (force, least, most) in [(false, IDLE, IDLE), (true, IDLE * 2 + PROGRESS, IDLE * 3)] {
         // A new hub: the first pass trips the breakers of its peers.
         let hub = Hub::relay(
-            "cell".into(),
             1,
             Arc::new(Peers::new(&Admin::new())),
             Vec::new(),

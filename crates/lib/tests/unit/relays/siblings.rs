@@ -6,7 +6,6 @@ const LONG: Duration = Duration::from_secs(3600);
 
 fn hub() -> Hub {
     Hub::relay(
-        "relay".into(),
         2,
         Arc::new(Peers::new(&Admin::new())),
         Vec::new(),

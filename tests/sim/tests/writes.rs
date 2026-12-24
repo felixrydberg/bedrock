@@ -418,7 +418,6 @@ async fn http_writes_commit_once_and_reach_subscribers_in_order() {
     tokio::spawn(
         tonic::transport::Server::builder()
             .add_service(pb::relay_server::RelayServer::new(Hub::writer(
-                "writer".into(),
                 writer.clone(),
                 Arc::new(Peers::new(&Admin::new())),
             )))
@@ -483,7 +482,6 @@ async fn simulated() {
             ));
             tonic::transport::Server::builder()
                 .add_service(pb::relay_server::RelayServer::new(Hub::writer(
-                    "writer".into(),
                     writer.clone(),
                     Arc::new(Peers::new(&Admin::new())),
                 )))
