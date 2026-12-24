@@ -17,6 +17,12 @@ pub enum Request {
     Create {
         id: String,
         params: String,
+        /// How long the instance is kept once complete or terminated, within [`RETENTION_MS`]; 7 days without one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        success_retention_ms: Option<u64>,
+        /// The same once errored.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_retention_ms: Option<u64>,
     },
     Status,
     SendEvent {
@@ -68,6 +74,57 @@ pub fn valid_id(id: &str) -> bool {
 pub fn valid_type(kind: &str) -> bool {
     (1..=100).contains(&kind.len())
         && (kind.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// How long an ended instance may be kept: a minute to 30 days.
+pub const RETENTION_MS: std::ops::RangeInclusive<u64> = 60_000..=30 * DAY_MS;
+pub const DEFAULT_RETENTION_MS: u64 = 7 * DAY_MS;
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// A text in the shim's encoding as JSON. What JSON has no form for becomes the nearest one: a date its milliseconds, a
+/// map its pairs, a set its items, bytes their base64 text, and `undefined` null.
+pub fn to_json(text: &str) -> Result<Value, serde_json::Error> {
+    fn walk(value: Value) -> Value {
+        let Value::Array(parts) = value else {
+            return value;
+        };
+        let mut parts = parts.into_iter();
+        let tag = parts.next().unwrap_or_default();
+        let first = parts.next().unwrap_or_default();
+        let items = |value: Value| match value {
+            Value::Array(items) => items,
+            _ => Vec::new(),
+        };
+        let pair = |value: Value| {
+            let mut pair = items(value).into_iter().map(walk);
+            (
+                pair.next().unwrap_or_default(),
+                pair.next().unwrap_or_default(),
+            )
+        };
+        match tag.as_str().unwrap_or_default() {
+            "a" | "s" => items(first).into_iter().map(walk).collect(),
+            "o" => Value::Object(
+                items(first)
+                    .into_iter()
+                    .map(|field| {
+                        let (key, value) = pair(field);
+                        (key.as_str().unwrap_or_default().to_owned(), value)
+                    })
+                    .collect(),
+            ),
+            "m" => (items(first).into_iter().map(pair))
+                .map(|(key, value)| json!([key, value]))
+                .collect(),
+            "d" | "n" | "i" => walk(first),
+            "e" => {
+                json!({ "name": walk(first), "message": walk(parts.next().unwrap_or_default()) })
+            }
+            "b" => parts.next().unwrap_or_default(),
+            _ => Value::Null,
+        }
+    }
+    serde_json::from_str(text).map(walk)
 }
 
 /// `value` in the shim's encoding, where an array is a tagged value.

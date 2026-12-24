@@ -12,6 +12,7 @@ use bedrock_lib::queue::{self, Queue};
 use bedrock_lib::records::{self, Record};
 use bedrock_lib::transport::{Caller, Peers};
 use bedrock_lib::volume as pb;
+use bedrock_lib::workflow::{self, Refusal};
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -279,6 +280,27 @@ fn refused(holder: &pb::Holder, status: Status) -> pb::InvokeReply {
     }
 }
 
+/// The answer to the call `payload` for an instance that is deleted: its ID stays taken.
+fn gone_reply(payload: &[u8]) -> Vec<u8> {
+    let (code, message) = match serde_json::from_slice(payload) {
+        Ok(workflow::Request::Create { id, .. }) => (
+            Refusal::Exists,
+            format!("the workflow instance {id} already exists"),
+        ),
+        _ => (
+            Refusal::Missing,
+            "the workflow instance does not exist".into(),
+        ),
+    };
+    pb::HttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&workflow::Reply::Refused { code, message })
+            .expect("a reply is JSON"),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
 #[tonic::async_trait]
 impl pb::actors_server::Actors for Actors {
     async fn invoke(
@@ -365,6 +387,9 @@ impl pb::actors_server::Actors for Actors {
         };
         // Its bytes need not stay in memory while the event waits.
         drop(event);
+        // What a workflow instance's call answers if its actor was deleted at the end of its retention (#294).
+        let gone = (actor.kind == Kind::Workflow as i32 && request.rpc == workflow::RPC)
+            .then(|| gone_reply(&request.payload));
         let reply = match self.host.acquire(&actor).await {
             Ok(awake) => match match request.alarm_ms {
                 Some(at_ms) => awake.alarm(at_ms).await.map(|()| Vec::new()),
@@ -399,6 +424,11 @@ impl pb::actors_server::Actors for Actors {
                     ..Default::default()
                 }
             }
+            Err(Error::Volume(volume::Error::Deleted)) if gone.is_some() => pb::InvokeReply {
+                holder: Some(self.holder.clone()),
+                payload: gone.unwrap_or_default(),
+                ..Default::default()
+            },
             // A deleted namespace's object (#245), as when the record is gone.
             Err(Error::Volume(volume::Error::Deleted)) if actor.kind == Kind::Do as i32 => {
                 failed(&self.holder, no_namespace(&actor.namespace))

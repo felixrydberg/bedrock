@@ -9,7 +9,10 @@
 //! `waiting` to `running`, and it runs once the event before it has left the gate or lost its claim. So an engine that
 //! outlives a `restart` never finds `running` and records nothing in the new run.
 
-use bedrock_lib::workflow::{Refusal, Reply, Request, valid_id, valid_type};
+use bedrock_lib::workflow::index::Entry;
+use bedrock_lib::workflow::{
+    DEFAULT_RETENTION_MS, RETENTION_MS, Refusal, Reply, Request, valid_id, valid_type,
+};
 use rusqlite::{OptionalExtension, Result, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
@@ -23,9 +26,13 @@ const MAX_VALUE: usize = 1 << 20;
 const MAX_EVENTS: u64 = 1024;
 /// Stops in a row, with no step started, after which the instance fails: code outside steps ends its process each time.
 const MAX_STOPS: u32 = 6;
+/// How long until an instance that is not listed, or whose entry or actor is not gone, tries again. At most the shortest
+/// retention, so that no add it sent is still on the way when retention begins.
+const RETRY_MS: u64 = 60_000;
 
 const TABLES: &str = "
-    CREATE TABLE instance (id TEXT, params TEXT, created INTEGER, status TEXT, output TEXT, error TEXT, stops INTEGER);
+    CREATE TABLE instance (id TEXT, params TEXT, created INTEGER, status TEXT, output TEXT, error TEXT, stops INTEGER,
+        listed INTEGER, ends INTEGER, done_ms INTEGER, failed_ms INTEGER);
     CREATE TABLE steps (key TEXT PRIMARY KEY, attempts INTEGER, wake INTEGER, output TEXT, error TEXT) WITHOUT ROWID;
     CREATE TABLE events (id INTEGER PRIMARY KEY, type TEXT, payload TEXT, at INTEGER);";
 
@@ -80,18 +87,94 @@ fn status(tx: &Transaction<'_>) -> Result<Option<String>> {
         .optional()
 }
 
-/// Ends the instance: the one place that writes its final status and alarm.
+fn ended(status: &str) -> bool {
+    matches!(status, "complete" | "errored" | "terminated")
+}
+
+/// Ends the instance: the one place that writes its final status and alarm. The alarm is its retention's end, or sooner
+/// for one that is not listed yet.
 fn end(
     tx: &Transaction<'_>,
     status: &str,
     output: Option<&str>,
     error: Option<&str>,
+    now: u64,
 ) -> Result<Alarm> {
+    let retention = if status == "errored" {
+        "failed_ms"
+    } else {
+        "done_ms"
+    };
     tx.execute(
-        "UPDATE instance SET status = ?1, output = ?2, error = ?3",
-        params![status, output, error],
+        &format!(
+            "UPDATE instance SET status = ?1, output = ?2, error = ?3, ends = ?4 + {retention}"
+        ),
+        params![status, output, error, now],
     )?;
-    Ok(Some(None))
+    let (listed, ends): (bool, u64) =
+        tx.query_row("SELECT listed, ends FROM instance", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    Ok(Some(Some(if listed { ends } else { now + RETRY_MS })))
+}
+
+/// What an alarm event of the instance is for, decided before any of the Worker's code runs (#294).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Due {
+    /// `run()`, or what [`Engine::Begin`] makes of the status. With an entry it also adds itself to the index.
+    Run(Option<Entry>),
+    /// It has ended and is not listed: add it.
+    Add(Entry),
+    /// Retention has begun: remove its entry, then delete the actor.
+    Remove(String),
+    /// Nothing yet.
+    Wait,
+}
+
+/// The alarm fired at `now`. Past its retention, an ended and listed instance moves to `deleting` here, against a
+/// `restart`: whichever commits first wins.
+pub(crate) fn due(tx: &Transaction<'_>, now: u64) -> Result<(Due, Alarm)> {
+    let Some(status) = status(tx)? else {
+        return Ok((Due::Run(None), None));
+    };
+    let (entry, listed, ends) = tx.query_row(
+        "SELECT id, created, listed, ends FROM instance",
+        [],
+        |row| {
+            let entry = Entry {
+                id: row.get(0)?,
+                created_ms: row.get(1)?,
+            };
+            Ok((entry, row.get::<_, bool>(2)?, row.get::<_, Option<u64>>(3)?))
+        },
+    )?;
+    let retry = Some(Some(now + RETRY_MS));
+    Ok(match status.as_str() {
+        "queued" | "waiting" | "running" => (Due::Run((!listed).then_some(entry)), None),
+        "deleting" => (Due::Remove(entry.id), retry),
+        status if ended(status) && !listed => (Due::Add(entry), retry),
+        status if ended(status) => match ends {
+            Some(ends) if ends > now => (Due::Wait, Some(Some(ends))),
+            _ => {
+                tx.execute("UPDATE instance SET status = 'deleting'", [])?;
+                (Due::Remove(entry.id), retry)
+            }
+        },
+        _ => (Due::Run(None), None),
+    })
+}
+
+/// The index has the instance. For an ended one that was all it waited for: its alarm moves to its retention's end.
+pub(crate) fn listed(tx: &Transaction<'_>, now: u64) -> Result<((), Alarm)> {
+    tx.execute("UPDATE instance SET listed = 1", [])?;
+    let Some(status) = status(tx)? else {
+        return Ok(((), None));
+    };
+    let ends: Option<u64> = tx.query_row("SELECT ends FROM instance", [], |row| row.get(0))?;
+    let alarm = ends
+        .filter(|_| ended(&status))
+        .map(|ends| Some(ends.max(now)));
+    Ok(((), alarm))
 }
 
 /// An `Error` in the shim's encoding.
@@ -108,7 +191,13 @@ pub(crate) fn call(tx: &Transaction<'_>, request: &Request, now: u64) -> Result<
     let large = |text: &str| text.len() > MAX_VALUE && text.encode_utf16().count() > MAX_VALUE;
     const LARGE: &str = "a workflow's parameters, events and results hold at most 1 MiB each";
     let status = status(tx)?;
-    if let Request::Create { id, params } = request {
+    if let Request::Create {
+        id,
+        params,
+        success_retention_ms,
+        error_retention_ms,
+    } = request
+    {
         if !valid_id(id) {
             return refused(Refusal::Invalid, "invalid workflow instance ID");
         }
@@ -119,18 +208,24 @@ pub(crate) fn call(tx: &Transaction<'_>, request: &Request, now: u64) -> Result<
         if large(params) {
             return refused(Refusal::Invalid, LARGE);
         }
+        let done = success_retention_ms.unwrap_or(DEFAULT_RETENTION_MS);
+        let failed = error_retention_ms.unwrap_or(DEFAULT_RETENTION_MS);
+        if !RETENTION_MS.contains(&done) || !RETENTION_MS.contains(&failed) {
+            return refused(Refusal::Invalid, "retention is 1 minute to 30 days");
+        }
         tx.execute_batch(TABLES)?;
         tx.execute(
-            "INSERT INTO instance VALUES (?1, ?2, ?3, 'queued', NULL, NULL, 0)",
-            params![id, params, now],
+            "INSERT INTO instance VALUES (?1, ?2, ?3, 'queued', NULL, NULL, 0, 0, NULL, ?4, ?5)",
+            params![id, params, now, done, failed],
         )?;
         return Ok((Reply::Done, Some(Some(now))));
     }
-    let Some(status) = status else {
+    // One whose retention has begun is gone for every call but `create`.
+    let Some(status) = status.filter(|status| status != "deleting") else {
         return refused(Refusal::Missing, "the workflow instance does not exist");
     };
     let status = status.as_str();
-    if matches!(status, "complete" | "errored" | "terminated")
+    if ended(status)
         && matches!(
             request,
             Request::SendEvent { .. } | Request::Pause | Request::Terminate
@@ -196,10 +291,10 @@ pub(crate) fn call(tx: &Transaction<'_>, request: &Request, now: u64) -> Result<
             }
             _ => None,
         },
-        Request::Terminate => end(tx, "terminated", None, None)?,
+        Request::Terminate => end(tx, "terminated", None, None, now)?,
         Request::Restart => {
             tx.execute_batch(
-                "UPDATE instance SET status = 'queued', output = NULL, error = NULL, stops = 0;
+                "UPDATE instance SET status = 'queued', output = NULL, error = NULL, stops = 0, ends = NULL;
                  DELETE FROM steps;
                  DELETE FROM events;",
             )?;
@@ -230,6 +325,8 @@ pub(crate) fn engine(tx: &Transaction<'_>, op: &Engine, now: u64) -> Result<(Jso
                 tx.execute("UPDATE instance SET status = 'paused'", [])?;
                 Ok((Json::Null, Some(None)))
             }
+            // A call ended it since the alarm fired, and set the alarm it needs.
+            "complete" | "errored" | "terminated" | "deleting" => Ok((Json::Null, None)),
             _ => Ok((Json::Null, Some(None))),
         },
         Engine::Start {
@@ -314,6 +411,10 @@ pub(crate) fn engine(tx: &Transaction<'_>, op: &Engine, now: u64) -> Result<(Jso
             }
             let status = if wake > now { "waiting" } else { "running" };
             tx.execute("UPDATE instance SET status = ?1, stops = 0", [status])?;
+            let listed: bool = tx.query_row("SELECT listed FROM instance", [], |row| row.get(0))?;
+            if !listed {
+                wake = wake.min(now + RETRY_MS);
+            }
             Ok((Json::Null, Some(Some(wake))))
         }
         Engine::Finish { output, error } => {
@@ -325,7 +426,7 @@ pub(crate) fn engine(tx: &Transaction<'_>, op: &Engine, now: u64) -> Result<(Jso
             } else {
                 "complete"
             };
-            let alarm = end(tx, status, output.as_deref(), error.as_deref())?;
+            let alarm = end(tx, status, output.as_deref(), error.as_deref(), now)?;
             Ok((Json::Null, alarm))
         }
     }
@@ -346,7 +447,7 @@ fn begin(tx: &Transaction<'_>, now: u64) -> Result<(Json, Alarm)> {
     )?;
     if stops >= MAX_STOPS {
         let error = error("the workflow was stopped outside its steps too many times");
-        return Ok((Json::Null, end(tx, "errored", None, Some(&error))?));
+        return Ok((Json::Null, end(tx, "errored", None, Some(&error), now)?));
     }
     tx.execute(
         "UPDATE instance SET status = 'running', stops = stops + 1",

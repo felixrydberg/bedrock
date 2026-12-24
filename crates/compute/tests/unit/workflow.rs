@@ -193,7 +193,15 @@ impl Actor {
 
     fn create(&self, id: &str, params: &str) {
         let (id, params) = (id.into(), params.into());
-        assert_eq!(self.call(&Request::Create { id, params }), Reply::Done);
+        assert_eq!(
+            self.call(&Request::Create {
+                id,
+                params,
+                success_retention_ms: None,
+                error_retention_ms: None,
+            }),
+            Reply::Done
+        );
     }
 
     /// The status, output and error.

@@ -18,6 +18,8 @@ impl Instance {
         let create = Request::Create {
             id: "one".into(),
             params: "1".into(),
+            success_retention_ms: None,
+            error_retention_ms: None,
         };
         assert_eq!(instance.call(create, 100), Reply::Done);
         assert_eq!(instance.alarm, Some(100));
@@ -206,6 +208,8 @@ fn bad_calls_change_nothing() {
     let create = |id: &str| Request::Create {
         id: id.into(),
         params: "1".into(),
+        success_retention_ms: None,
+        error_retention_ms: None,
     };
     assert_eq!(refused(create("one")), Refusal::Exists);
     assert_eq!(refused(create("")), Refusal::Invalid);

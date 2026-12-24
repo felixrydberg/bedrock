@@ -138,6 +138,12 @@ pub trait Instance: Send {
         None
     }
 
+    /// A workflow instance past its retention, with its index entry gone (#294): the host deletes its actor after this
+    /// event.
+    fn finished(&self) -> bool {
+        false
+    }
+
     /// For a workflow instance, the tenant whose calls ([`bedrock_lib::workflow`]) its host answers beside the input gate.
     fn workflow(&self) -> Option<String> {
         None

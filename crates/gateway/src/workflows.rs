@@ -1,21 +1,29 @@
-//! Cloudflare's Workflows HTTP API (#294, `statefull/v2.md` §8), on [`crate::api`]. So far only the list:
-//! `GET /client/v4/accounts/{account}/workflows/{namespace}/instances` (`cursor`, `per_page` up to 100), with the
-//! permission `workflows:read`. `{namespace}` is the workflow's actor namespace ID. The list comes from
-//! [`bedrock_lib::workflow::index`]'s index, so it may lag behind the instances.
+//! Cloudflare's Workflows HTTP API (#294, `statefull/v2.md` §8), on [`crate::api`].
+//!
+//! | Route under `/client/v4/accounts/{account}/workflows/{namespace}/instances` | Permission |
+//! |---|---|
+//! | `GET /` (`cursor`, `per_page` up to 100), `GET /{id}` | `workflows:read` |
+//! | `POST /`, `PATCH /{id}/status`, `POST /{id}/events/{type}` | `workflows:write` |
+//!
+//! `{namespace}` is the workflow's actor namespace ID. The list comes from [`bedrock_lib::workflow::index`], so it may
+//! lag behind the instances; every other route asks the instance itself ([`bedrock_lib::workflow`]).
 
 use std::collections::BTreeMap;
 
+use axum::body::Body;
 use axum::extract::Query;
 use axum::http::Uri;
 use axum::response::Response;
-use bedrock_lib::actors::{ActorNamespace, Kind, Topology};
-use bedrock_lib::workflow::index::{self, Entry, List, MAX_PAGE, Op, Page, Request};
+use bedrock_lib::actors::{ActorId, ActorNamespace, Kind, Regions, Topology};
+use bedrock_lib::volume as pb;
+use bedrock_lib::workflow::index::{self, Entry, List, MAX_PAGE, Op, Page};
+use bedrock_lib::workflow::{self, Refusal, Reply, Request, valid_id, valid_type};
 use prost::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tonic::Status;
 
-use crate::api::{Admit, Api, rfc3339, success};
+use crate::api::{Admit, Api, parse, read_body, rfc3339, success, too_large};
 use crate::namespaces::unreadable;
 
 /// The API-key permission to list and show instances.
@@ -27,6 +35,48 @@ pub const WRITE: &str = "workflows:write";
 struct Paging {
     cursor: Option<String>,
     per_page: Option<u32>,
+}
+
+/// A create request. A field this does not know is refused rather than ignored.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Spec {
+    instance_id: Option<String>,
+    params: Option<Value>,
+    #[serde(default)]
+    retention: Retention,
+}
+
+/// In milliseconds.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retention {
+    success_retention: Option<u64>,
+    error_retention: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Change {
+    status: Action,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    Pause,
+    Resume,
+    Terminate,
+    Restart,
+}
+
+/// A workflow namespace of the caller's account, and where its instances live.
+struct Workflow {
+    owner: String,
+    namespace: String,
+    region: String,
+    revision: u64,
+    regions: Regions,
 }
 
 /// A cursor is the last entry of the page before, as `{created_ms}.{id}`.
@@ -43,26 +93,184 @@ fn entry(cursor: &str) -> Result<Entry, Status> {
         .ok_or_else(|| Status::invalid_argument("invalid cursor"))
 }
 
+fn missing_instance() -> Status {
+    Status::not_found("instance not found")
+}
+
+/// `output` or `error` of an instance, from the shim's encoding.
+fn decoded(text: Option<String>) -> Result<Value, Status> {
+    text.map_or(Ok(Value::Null), |text| {
+        workflow::to_json(&text)
+            .map_err(|e| Status::internal(format!("not an instance's value: {e}")))
+    })
+}
+
 impl Api {
     pub(crate) async fn workflows(
         &self,
         method: &str,
         route: &[&str],
         uri: &Uri,
+        body: Body,
         admit: &Admit<'_>,
     ) -> Result<Response, Status> {
         match (method, route) {
-            ("GET", [namespace, "instances"]) => self.instances(admit(READ)?, namespace, uri).await,
+            ("GET", [namespace, "instances"]) => {
+                let workflow = self.workflow(admit(READ)?, namespace).await?;
+                self.instances(workflow, uri).await
+            }
+            ("GET", [namespace, "instances", id]) => {
+                let workflow = self.workflow(admit(READ)?, namespace).await?;
+                self.show(workflow, id).await
+            }
+            ("POST", [namespace, "instances"]) => {
+                let owner = admit(WRITE)?;
+                let Some(body) = read_body(body).await else {
+                    return Ok(too_large());
+                };
+                let spec = if body.is_empty() {
+                    Spec::default()
+                } else {
+                    parse::<Spec>(&body)?
+                };
+                let workflow = self.workflow(owner, namespace).await?;
+                let id = spec.instance_id.unwrap_or_else(bedrock_lib::uuid);
+                if !valid_id(&id) {
+                    return Err(Status::invalid_argument("invalid workflow instance ID"));
+                }
+                let create = Request::Create {
+                    id: id.clone(),
+                    // The shim's `undefined`.
+                    params: (spec.params.as_ref())
+                        .map_or_else(|| r#"["u"]"#.into(), workflow::from_json),
+                    success_retention_ms: spec.retention.success_retention,
+                    error_retention_ms: spec.retention.error_retention,
+                };
+                self.instance(&workflow, &id, &create).await?;
+                Ok(success(json!({ "id": id, "status": "queued" }), None))
+            }
+            ("PATCH", [namespace, "instances", id, "status"]) => {
+                let owner = admit(WRITE)?;
+                let Some(body) = read_body(body).await else {
+                    return Ok(too_large());
+                };
+                let call = match parse::<Change>(&body)?.status {
+                    Action::Pause => Request::Pause,
+                    Action::Resume => Request::Resume,
+                    Action::Terminate => Request::Terminate,
+                    Action::Restart => Request::Restart,
+                };
+                let workflow = self.workflow(owner, namespace).await?;
+                self.instance(&workflow, id, &call).await?;
+                Ok(success(Value::Null, None))
+            }
+            ("POST", [namespace, "instances", id, "events", kind]) => {
+                let owner = admit(WRITE)?;
+                let Some(body) = read_body(body).await else {
+                    return Ok(too_large());
+                };
+                if !valid_type(kind) {
+                    return Err(Status::invalid_argument("invalid event type"));
+                }
+                let payload = if body.is_empty() {
+                    r#"["u"]"#.into()
+                } else {
+                    workflow::from_json(&parse::<Value>(&body)?)
+                };
+                let workflow = self.workflow(owner, namespace).await?;
+                let send = Request::SendEvent {
+                    kind: (*kind).into(),
+                    payload,
+                };
+                self.instance(&workflow, id, &send).await?;
+                Ok(success(Value::Null, None))
+            }
             _ => Err(Status::not_found("no route for the URI")),
         }
     }
 
-    async fn instances(
+    /// `owner`'s workflow `namespace`. Another tenant's, and one of another kind, answer like none, before any actor is
+    /// woken.
+    async fn workflow(&self, owner: String, namespace: &str) -> Result<Workflow, Status> {
+        let missing = || Status::not_found("workflow not found");
+        if namespace.is_empty() || namespace.contains('\0') {
+            return Err(missing());
+        }
+        let client = &self.gateway.client;
+        let (record, revision) = ActorNamespace::read(client, namespace, 0)
+            .await
+            .map_err(unreadable)?;
+        let record = record
+            .filter(|r| r.owner == owner && r.kind == Kind::Workflow as i32)
+            .ok_or_else(missing)?;
+        let (topology, _) = Topology::read(client, &record.region, 0)
+            .await
+            .map_err(unreadable)?;
+        let regions = BTreeMap::from([(record.region.clone(), topology)]);
+        Ok(Workflow {
+            owner,
+            namespace: namespace.into(),
+            region: record.region,
+            revision,
+            regions,
+        })
+    }
+
+    /// Runs `call` on instance `id`. What the instance refuses becomes the request's error.
+    async fn instance(
         &self,
-        owner: String,
-        namespace: &str,
-        uri: &Uri,
-    ) -> Result<Response, Status> {
+        workflow: &Workflow,
+        id: &str,
+        call: &Request,
+    ) -> Result<Reply, Status> {
+        if !valid_id(id) {
+            return Err(missing_instance());
+        }
+        let address =
+            ActorId::from_name(&workflow.regions, &workflow.region, &workflow.namespace, id)
+                .map_err(unreadable)?;
+        let actor = pb::Actor {
+            namespace: workflow.namespace.clone(),
+            id: address.to_string(),
+            kind: Kind::Workflow as i32,
+        };
+        let payload = serde_json::to_vec(call).expect("a call is JSON");
+        let owner = workflow.owner.clone();
+        let answer = self.route(actor, payload, owner, workflow::RPC).await?;
+        let reply = pb::HttpResponse::decode(answer.as_slice())
+            .ok()
+            .and_then(|response| serde_json::from_slice::<Reply>(&response.body).ok())
+            .ok_or_else(|| Status::internal("not an instance's answer"))?;
+        match reply {
+            Reply::Refused { code, message } => Err(match code {
+                Refusal::Missing => missing_instance(),
+                Refusal::Exists | Refusal::Ended => Status::already_exists(message),
+                Refusal::Invalid => Status::invalid_argument(message),
+            }),
+            reply => Ok(reply),
+        }
+    }
+
+    async fn show(&self, workflow: Workflow, id: &str) -> Result<Response, Status> {
+        let reply = self.instance(&workflow, id, &Request::Status).await?;
+        let Reply::Status {
+            status,
+            output,
+            error,
+        } = reply
+        else {
+            return Err(Status::internal("not an instance's status"));
+        };
+        let shown = json!({
+            "id": id,
+            "status": status,
+            "output": decoded(output)?,
+            "error": decoded(error)?,
+        });
+        Ok(success(shown, None))
+    }
+
+    async fn instances(&self, workflow: Workflow, uri: &Uri) -> Result<Response, Status> {
         let Query(paging) = Query::<Paging>::try_from_uri(uri)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let limit = paging.per_page.unwrap_or(MAX_PAGE);
@@ -72,29 +280,16 @@ impl Api {
             )));
         }
         let after = paging.cursor.as_deref().map(entry).transpose()?;
-        let missing = || Status::not_found("workflow not found");
-        if namespace.is_empty() || namespace.contains('\0') {
-            return Err(missing());
-        }
-        let client = &self.gateway.client;
-        let (record, revision) = ActorNamespace::read(client, namespace, 0)
-            .await
+        let actor = index::actor(&workflow.regions, &workflow.region, &workflow.namespace)
             .map_err(unreadable)?;
-        // Another tenant's namespace, and one of another kind, answer like none before any actor is woken.
-        let record = record
-            .filter(|r| r.owner == owner && r.kind == Kind::Workflow as i32)
-            .ok_or_else(missing)?;
-        let (topology, _) = Topology::read(client, &record.region, 0)
-            .await
-            .map_err(unreadable)?;
-        let regions = BTreeMap::from([(record.region.clone(), topology)]);
-        let actor = index::actor(&regions, &record.region, namespace).map_err(unreadable)?;
-        let request = Request {
-            owner: owner.clone(),
-            revision,
+        let request = index::Request {
+            owner: workflow.owner.clone(),
+            revision: workflow.revision,
             op: Some(Op::List(List { after, limit })),
         };
-        let answer = self.route(actor, request.encode_to_vec(), owner).await?;
+        let answer = self
+            .route(actor, request.encode_to_vec(), workflow.owner, "")
+            .await?;
         let page = Page::decode(answer.as_slice())
             .map_err(|e| Status::internal(format!("not a page of instances: {e}")))?;
         let cursor = (page.entries.last())

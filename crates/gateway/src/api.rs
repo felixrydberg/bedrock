@@ -9,7 +9,7 @@
 //!   A key's `allowed_ips` is checked against the TCP peer, so behind a proxy that hides the client's address it admits
 //!   or refuses the proxy, and only the proxy can restrict clients by address.
 //! - **Management** writes the records ([`bedrock_lib::records`]) through the write API, so it needs `write_token`;
-//!   without one only D1 queries are served. That token grants every write `bedrock-api` takes, to a process that faces
+//!   without one only D1 queries and Workflows ([`crate::workflows`]) are served. That token grants every write `bedrock-api` takes, to a process that faces
 //!   the public.
 //! - **Delete** of a database or queue deletes the actor, then removes the record, and answers success once both are done. Both run even if the
 //!   client disconnects. There is no grace period and no undelete. A delete that is not confirmed leaves the record
@@ -118,7 +118,8 @@ impl Api {
             ),
             ["workflows", route @ ..] => (
                 "Workflows",
-                self.workflows(method, route, &parts.uri, &admit).await,
+                self.workflows(method, route, &parts.uri, body, &admit)
+                    .await,
             ),
             ["workers", "durable_objects", "namespaces", id]
                 if method == "DELETE" && self.writes.is_some() =>
@@ -194,7 +195,7 @@ impl Api {
         let finish = async move {
             let writes = api.writes.as_ref();
             let writes = writes.ok_or_else(|| Status::unimplemented("management is off"))?;
-            purged(&api.route(actor, purge, owner).await?)?;
+            purged(&api.route(actor, purge, owner, "").await?)?;
             records::remove::<R>(writes, &id).await.map_err(failed)
         };
         // Its own task: a client that disconnects does not stop it between the two steps.
@@ -204,12 +205,13 @@ impl Api {
         Ok(success(Value::Null, None))
     }
 
-    /// Sends `payload` to `actor` as `owner`'s and returns its answer.
+    /// Sends `payload` to `actor` as `owner`'s, with `rpc` as its method, and returns its answer.
     pub(crate) async fn route(
         &self,
         actor: pb::Actor,
         payload: Vec<u8>,
         owner: String,
+        rpc: &str,
     ) -> Result<Vec<u8>, Status> {
         let router = self.gateway.router.as_ref();
         let router = router.ok_or_else(|| Status::unimplemented("no actor routing"))?;
@@ -217,6 +219,7 @@ impl Api {
             actor: Some(actor),
             payload,
             owner,
+            rpc: rpc.into(),
             ..Default::default()
         };
         let answer = router.route(request).await;
@@ -300,6 +303,7 @@ fn refused(name: &str, status: Status) -> Response {
         Code::Unauthenticated => (StatusCode::UNAUTHORIZED, 10000),
         Code::PermissionDenied => (StatusCode::FORBIDDEN, 10000),
         Code::NotFound => (StatusCode::NOT_FOUND, 7404),
+        Code::AlreadyExists => (StatusCode::CONFLICT, 10000),
         Code::ResourceExhausted => (StatusCode::TOO_MANY_REQUESTS, 10000),
         Code::DataLoss | Code::Internal => (StatusCode::INTERNAL_SERVER_ERROR, 7500),
         _ => (StatusCode::SERVICE_UNAVAILABLE, 7500),

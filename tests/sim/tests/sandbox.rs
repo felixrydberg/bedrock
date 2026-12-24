@@ -1389,6 +1389,8 @@ async fn workflow_calls() {
             let create = Request::Create {
                 id: "one".into(),
                 params: "1".into(),
+                success_retention_ms: None,
+                error_retention_ms: None,
             };
             assert_eq!(run(create).await.unwrap(), Reply::Done);
             // Its commit alone starts it: no other call comes.

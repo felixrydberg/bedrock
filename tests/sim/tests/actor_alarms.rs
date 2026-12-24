@@ -936,6 +936,8 @@ export class Sleeper extends WorkflowEntrypoint {
             let create = Request::Create {
                 id: "one".into(),
                 params: nap.to_string(),
+                success_retention_ms: None,
+                error_retention_ms: None,
             };
             assert_eq!(call(&host, &create).await, Reply::Done);
             let until = bedrock_lib::monotonic_now() + Duration::from_secs(8);
