@@ -1,5 +1,6 @@
 //! The transactions of a workflow instance (#281), without its engine. Model: `docs/spec/workflow.tla`.
 
+use bedrock_lib::workflow::index::Entry;
 use rusqlite::Connection;
 
 use super::*;
@@ -49,6 +50,10 @@ impl Instance {
             payload: payload.into(),
         };
         self.call(event, now)
+    }
+
+    fn due(&mut self, now: u64) -> Due {
+        self.commit(|tx| due(tx, now))
     }
 
     fn status(&mut self) -> String {
@@ -173,7 +178,8 @@ fn a_paused_ended_or_restarted_instance_starts_and_records_nothing_wrong() {
     for end in ends {
         let mut i = Instance::new();
         end(&mut i);
-        assert_eq!(i.alarm, None);
+        // Not listed: it comes back to add itself.
+        assert_eq!(i.alarm, Some(100 + 60_000));
         for reply in [
             i.send("1", 110),
             i.call(Request::Pause, 110),
@@ -232,4 +238,76 @@ fn bad_calls_change_nothing() {
         }
     );
     assert!(missing && alarm.is_none(), "{reply:?}");
+}
+
+#[test]
+fn an_instance_adds_itself_and_is_gone_after_its_retention() {
+    const WEEK: u64 = 7 * 86400_000;
+    let entry = || Entry {
+        id: "one".into(),
+        created_ms: 100,
+    };
+    let mut i = Instance::new();
+    assert_eq!(i.due(100), Due::Run(Some(entry())));
+    i.engine(json!({"do": "finish", "output": "1"}), 200);
+    assert_eq!(i.alarm, Some(60_200));
+    // Ended and not listed, also while the index does not answer.
+    assert_eq!(i.due(60_200), Due::Add(entry()));
+    assert_eq!(i.alarm, Some(120_200));
+    i.commit(|tx| listed(tx, 120_200));
+    assert_eq!(i.alarm, Some(200 + WEEK));
+    assert_eq!(i.due(130_000), Due::Wait);
+    assert_eq!(i.alarm, Some(200 + WEEK));
+
+    // A restart that commits first keeps it, listed.
+    i.call(Request::Restart, 200 + WEEK);
+    assert_eq!(i.due(200 + WEEK), Due::Run(None));
+    i.engine(json!({"do": "finish", "error": "1"}), 300 + WEEK);
+    assert_eq!(i.alarm, Some(300 + 2 * WEEK));
+
+    // Once retention has begun nothing brings it back, and it tries until its entry is gone.
+    for now in [300 + 2 * WEEK, 400 + 2 * WEEK] {
+        assert_eq!(i.due(now), Due::Remove("one".into()));
+        assert_eq!(i.alarm, Some(now + 60_000));
+    }
+    for call in [Request::Status, Request::Restart] {
+        let reply = i.call(call, 500 + 2 * WEEK);
+        let missing = matches!(
+            reply,
+            Reply::Refused {
+                code: Refusal::Missing,
+                ..
+            }
+        );
+        assert!(missing, "{reply:?}");
+    }
+}
+
+#[test]
+fn retention_is_a_minute_to_thirty_days_and_one_each_for_success_and_error() {
+    let create = |ms: u64| Request::Create {
+        id: "two".into(),
+        params: "1".into(),
+        success_retention_ms: Some(ms),
+        error_retention_ms: Some(120_000),
+    };
+    let mut db = Connection::open_in_memory().unwrap();
+    for ms in [59_999, 30 * 86400_000 + 1] {
+        let tx = db.transaction().unwrap();
+        let (reply, _) = call(&tx, &create(ms), 0).unwrap();
+        assert!(matches!(reply, Reply::Refused { .. }), "{ms}");
+    }
+    for (end, ends) in [
+        (json!({"output": "1"}), 60_000),
+        (json!({"error": "1"}), 120_000),
+    ] {
+        let mut i = Instance::new();
+        i.db = Connection::open_in_memory().unwrap();
+        assert_eq!(i.call(create(60_000), 100), Reply::Done);
+        i.commit(|tx| listed(tx, 100));
+        let mut finish = end;
+        finish["do"] = "finish".into();
+        i.engine(finish, 200);
+        assert_eq!(i.alarm, Some(200 + ends));
+    }
 }

@@ -181,8 +181,9 @@ impl Actor {
         })
     }
 
+    /// Without the alarm of an ended instance's retention, days away (#294).
     fn alarm(&self) -> Option<u64> {
-        *self.memory.alarm.lock().unwrap()
+        (*self.memory.alarm.lock().unwrap()).filter(|at| *at < bedrock_lib::wall_ms() + 86400_000)
     }
 
     /// A call as the instance's host runs it.
@@ -202,6 +203,9 @@ impl Actor {
             }),
             Reply::Done
         );
+        // As if its add to the index was answered.
+        let now = bedrock_lib::wall_ms();
+        (self.memory).workflow(|tx| crate::sandbox::workflow::listed(tx, now));
     }
 
     /// The status, output and error.

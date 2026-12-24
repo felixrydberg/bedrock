@@ -1014,6 +1014,17 @@ async fn list_instances(client: &Client, hosts: &BTreeMap<String, NodeHandle>) {
     let theirs = format!("{OTHER}/workflows/listed/instances");
     let (status, _) = call("GET", &theirs, &other, Json::Null).await.unwrap();
     assert_eq!(status, 404, "another tenant's workflow");
+    for (method, route, body) in [
+        ("GET", "/first", Json::Null),
+        ("POST", "", json!({})),
+        ("PATCH", "/first/status", json!({ "status": "terminate" })),
+        ("POST", "/first/events/x", json!(1)),
+    ] {
+        let (status, _) = call(method, &format!("{theirs}{route}"), &other, body)
+            .await
+            .unwrap();
+        assert!(matches!(status, 403 | 404), "{method} {route}: {status}");
+    }
     let (status, _) = call("GET", &path, &writer, Json::Null).await.unwrap();
     assert_eq!(status, 403, "a key without workflows:read");
 }

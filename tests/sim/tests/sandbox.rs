@@ -40,6 +40,7 @@ use bedrock_lib::storage::sim::{Access, Fault, Fingerprint, SimEngine};
 use bedrock_lib::transport::{Peers, tls};
 use bedrock_lib::volume::volume_server::VolumeServer;
 use bedrock_lib::volume::{self as pb};
+use bedrock_lib::workflow::index;
 use bedrock_volume::serve::Service;
 use bedrock_volume::store::Store;
 use futures_util::FutureExt;
@@ -121,6 +122,20 @@ struct Platform {
     activated: Mutex<Vec<&'static str>>,
     /// Quicksilver answers with the oldest revision the read allows.
     stale: AtomicBool,
+    index: Arc<Index>,
+}
+
+/// A workflow's index, shared by the hosts: what reached it, and nothing while `down`.
+#[derive(Default)]
+struct Index {
+    down: AtomicBool,
+    log: Mutex<Vec<String>>,
+}
+
+impl Index {
+    fn has(&self, entry: &str) -> bool {
+        self.log.lock().unwrap().iter().any(|e| e == entry)
+    }
 }
 
 impl Platform {
@@ -161,6 +176,32 @@ impl Services for Platform {
             },
         })
     }
+    async fn index(
+        &self,
+        region: &str,
+        namespace: &str,
+        request: index::Request,
+    ) -> Result<(), Error> {
+        assert_eq!(
+            (region, namespace, &*request.owner),
+            ("eu", "flow", "tenant")
+        );
+        if self.index.down.load(Ordering::SeqCst) {
+            return Err(Error::Handler("the index is down".into()));
+        }
+        let push = |entry: String| self.index.log.lock().unwrap().push(entry);
+        match request.op.unwrap() {
+            index::Op::Add(add) => push(format!("add {}", add.instance.unwrap().id)),
+            index::Op::Remove(id) => {
+                push(format!("removing {id}"));
+                sleep(Duration::from_secs(5)).await;
+                push(format!("removed {id}"));
+            }
+            index::Op::List(_) => panic!("a host never lists"),
+        }
+        Ok(())
+    }
+
     async fn active(&self, _: &str, min_revision: u64) -> Result<(String, u64), Error> {
         let activated = self.activated.lock().unwrap();
         let revision = match self.stale.load(Ordering::SeqCst) {
@@ -1314,7 +1355,7 @@ fn engine(starts: Arc<AtomicUsize>) -> TestSandbox {
 
 /// #281: the calls to a workflow instance commit while its step holds the input gate.
 async fn workflow_calls() {
-    use bedrock_lib::workflow::{RPC, Reply, Request};
+    use bedrock_lib::workflow::{RPC, Refusal, Reply, Request};
     let _slots: Vec<NodeHandle> = (0..3)
         .map(|i| {
             let disk = SimEngine::new(&format!("volume-{i}"), Arc::new(|_| None), None, false);
@@ -1373,10 +1414,15 @@ async fn workflow_calls() {
         payload: payload.into(),
     };
     let starts = Arc::new(AtomicUsize::new(0));
+    let indexed = Arc::new(Index::default());
+    indexed.down.store(true, Ordering::SeqCst);
     let serving = {
-        let starts = starts.clone();
+        let (starts, indexed) = (starts.clone(), indexed.clone());
         move |name: &str| {
-            let platform = Arc::new(Platform::default());
+            let platform = Arc::new(Platform {
+                index: indexed.clone(),
+                ..Default::default()
+            });
             let sandbox = Arc::new(engine(starts.clone()));
             host(name, Arc::new(SandboxExecutor::new(sandbox, platform)))
         }
@@ -1389,7 +1435,7 @@ async fn workflow_calls() {
             let create = Request::Create {
                 id: "one".into(),
                 params: "1".into(),
-                success_retention_ms: None,
+                success_retention_ms: Some(60_000),
                 error_retention_ms: None,
             };
             assert_eq!(run(create).await.unwrap(), Reply::Done);
@@ -1450,11 +1496,50 @@ async fn workflow_calls() {
         .await
         .unwrap();
     Handle::current().kill(first.id());
-    compute(1)
+    // Without an index the instance ran all the same. It appears once the index answers.
+    assert!(indexed.log.lock().unwrap().is_empty());
+    indexed.down.store(false, Ordering::SeqCst);
+    let (second, start, index) = (compute(1), serving.clone(), indexed.clone());
+    second
         .spawn(async move {
-            let host = serving("second");
+            let host = start("second");
             let output = until(&host, "complete").await;
             assert!(output.contains(r#"["payload",3]"#), "{output}");
+            // Its retention ends, and the host dies while the entry is removed.
+            for _ in 0..300 {
+                if index.has("removing one") {
+                    break;
+                }
+                sleep(Duration::from_millis(500)).await;
+            }
+            assert!(index.has("add one") && index.has("removing one"));
+            let gone = call(&host, "tenant", Request::Restart).await.unwrap();
+            let missing = matches!(
+                gone,
+                Reply::Refused {
+                    code: Refusal::Missing,
+                    ..
+                }
+            );
+            assert!(missing, "{gone:?}");
+        })
+        .await
+        .unwrap();
+    Handle::current().kill(second.id());
+    assert!(!indexed.has("removed one"));
+    compute(2)
+        .spawn(async move {
+            let host = serving("third");
+            for _ in 0..120 {
+                match call(&host, "tenant", Request::Status).await {
+                    Err(Error::Volume(bedrock_compute::actors::volume::Error::Deleted)) => {
+                        assert!(indexed.has("removed one"));
+                        return;
+                    }
+                    _ => sleep(Duration::from_millis(500)).await,
+                }
+            }
+            panic!("the actor was never deleted");
         })
         .await
         .unwrap();
