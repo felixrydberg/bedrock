@@ -35,7 +35,7 @@ use bedrock_lib::cdn::{self, Hash, PathRow};
 use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::COMPUTE;
 use bedrock_lib::deploy::{self, ASSETS, Deployment, Limit, Missing, asset_path, decode_path};
-use bedrock_lib::transport::{Class, Peers};
+use bedrock_lib::transport::{Class, Peers, unsent};
 use bedrock_lib::volume as pb;
 use futures_util::future::BoxFuture;
 use lru::LruCache;
@@ -108,7 +108,8 @@ pub struct Deployments {
     records: Mutex<LruCache<String, Arc<Deployment>>>,
     rows: Mutex<LruCache<(String, String), Option<PathRow>>>,
     artifacts: Mutex<Artifacts>,
-    /// A compute table revision whose hosts all failed a request, so the next request fetches a newer one; 0 is none.
+    /// A compute table revision whose hosts all failed a request, or that names a host that is gone or stopping, so the
+    /// next request fetches a newer one; 0 is none.
     stale: AtomicU64,
     /// Holds the clients' WebSockets.
     sockets: Arc<Sockets>,
@@ -504,7 +505,13 @@ impl Deployments {
                     .await;
                 match sent {
                     Ok(reply) => return Ok(worker_reply(reply)),
-                    Err(status) if crate::actors::Dispatch::undispatched(&status) => last = status,
+                    Err(status) if crate::actors::Dispatch::undispatched(&status) => {
+                        // Otherwise the breaker's probes go on to a host that stops, and one may meet its close (#288).
+                        if status.code() == Code::ResourceExhausted || unsent(&status) {
+                            self.stale.fetch_max(table.revision, Ordering::Relaxed);
+                        }
+                        last = status;
+                    }
                     Err(status) => {
                         last = status;
                         break 'tables;

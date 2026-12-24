@@ -2253,8 +2253,8 @@ impl Workers {
         }
     }
 
-    /// Refuses requests once `host` is stopping, with `RESOURCE_EXHAUSTED`: a Gateway tries the next host, and its circuit
-    /// breaker soon leaves this one out.
+    /// Refuses requests once `host` is stopping, with `RESOURCE_EXHAUSTED`: a Gateway tries the next host and fetches a
+    /// newer table.
     pub fn with_host(mut self, host: ActorHost) -> Self {
         self.host = Some(host);
         self
