@@ -36,7 +36,8 @@
 //!   lease, and the heartbeat replies stop it.
 //! - A cell of another region, reached through its Gateway, is closed as well. While its volume node does not answer, a
 //!   delete is not confirmed, although the objects in the first region are refused. Repeating it finishes it.
-//! - A Compute host asked directly refuses to close another tenant's namespace, or one of another kind.
+//! - A Compute host asked directly refuses to close another tenant's namespace, or one of another kind. So does the
+//!   Gateway: a Workflow's namespace is not deleted.
 //! - A volume node joins during a delete, and another loses its disk after it. Both refuse the namespace, and every slot
 //!   ends with tombstones only.
 //!
@@ -1219,15 +1220,25 @@ async fn delete_namespaces(
     let owner = api_key(OWNER, &[namespaces::WRITE], auth::Status::Active).await;
     let d1_only = api_key(OWNER, &[READ, WRITE], auth::Status::Active).await;
     let other = api_key(OTHER, &[namespaces::WRITE], auth::Status::Active).await;
+    let record = ActorNamespace {
+        format_version: actors::FORMAT_VERSION,
+        worker: "worker".into(),
+        class: "Object".into(),
+        kind: Kind::Do as i32,
+        owner: OWNER.into(),
+    };
+    // A Workflow's namespace. Written first, so that every replica has it by the time its delete is refused.
+    let flows = ActorNamespace {
+        kind: Kind::Workflow as i32,
+        ..record.clone()
+    };
+    let key = actor_ns_key("flows");
+    let flows_at = until("a Workflow's record", minute, || {
+        put(&key, flows.encode_to_vec(), "1")
+    })
+    .await;
     let namespaces = ["doomed", "kept", "unremoved", "unanswered", "moved"];
     for namespace in namespaces {
-        let record = ActorNamespace {
-            format_version: actors::FORMAT_VERSION,
-            worker: "worker".into(),
-            class: "Object".into(),
-            kind: Kind::Do as i32,
-            owner: OWNER.into(),
-        };
         let key = actor_ns_key(namespace);
         until("a namespace record", minute, || {
             put(&key, record.encode_to_vec(), "1")
@@ -1263,29 +1274,43 @@ async fn delete_namespaces(
     }
     let status = until("an answer", minute, || delete_namespace(&owner, "absent")).await;
     assert_eq!(status, 404);
+    let status = until("an answer", minute, || delete_namespace(&owner, "flows")).await;
+    assert_eq!(status, 404);
+    assert!(listed("flows").await);
     trace.push("refused other keys".to_owned());
 
-    // The host checks the owner and the kind itself.
-    for (tenant, kind) in [(OTHER, Kind::Do), (OWNER, Kind::D1)] {
+    // The host checks the owner, the kind and the record's kind itself.
+    for (namespace, tenant, kind) in [
+        ("kept", OTHER, Kind::Do),
+        ("kept", OWNER, Kind::D1),
+        ("flows", OWNER, Kind::Do),
+    ] {
         let request = pb::InvokeRequest {
             actor: Some(pb::Actor {
                 kind: kind as i32,
-                ..object("kept", "awake")
+                ..object(namespace, "awake")
             }),
             owner: tenant.into(),
-            close: Some(1),
+            close: Some(flows_at),
             ..Default::default()
         };
         let code = until("the host's refusal", minute, || async {
             let address = format!("http://{}:7000", COMPUTES[0]);
             let connected = pb::actors_client::ActorsClient::connect(address).await;
             let reply = connected.ok()?.invoke(request.clone()).await.ok()?;
-            Some(reply.into_inner().code)
+            let code = reply.into_inner().code;
+            (code != tonic::Code::Unavailable as i32).then_some(code)
         })
         .await;
-        assert_eq!(code, tonic::Code::NotFound as i32, "{tenant} {kind:?}");
+        assert_eq!(
+            code,
+            tonic::Code::NotFound as i32,
+            "{namespace} {tenant} {kind:?}"
+        );
     }
-    assert!((0..VOLUMES.len()).all(|i| !marked(&disks, &format!("volume-{i}"), "kept")));
+    for namespace in ["kept", "flows"] {
+        assert!((0..VOLUMES.len()).all(|i| !marked(&disks, &format!("volume-{i}"), namespace)));
+    }
 
     // One object of each namespace sleeps, one has an alarm after the delete, and one is awake and only read.
     let at = bedrock_lib::wall_ms() + 120_000;
