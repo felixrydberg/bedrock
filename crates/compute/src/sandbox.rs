@@ -1036,7 +1036,8 @@ async fn set_alarm(storage: &Storage, at_ms: Option<u64>) -> Result<(), Error> {
         .sql_with_alarm(
             |tx| {
                 tx.execute(ALARM_TABLE, [])?;
-                tx.execute("DELETE FROM _cf_ALARM", []).map(drop)
+                // A `WHERE`, so an empty table is not rewritten by every `setAlarm`.
+                tx.execute("DELETE FROM _cf_ALARM WHERE strikes > 0", []).map(drop)
             },
             at_ms,
         )
