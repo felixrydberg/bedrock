@@ -577,8 +577,17 @@ impl Awake {
     /// Runs one event; its response leaves only after its commits and while this holder serves. An event whose caller
     /// is cancelled, or whose handler panics, may leave the instance's memory ahead of or behind its commits, so the
     /// actor stops and the next `Acquire` wakes it again from its slots.
-    pub async fn invoke(&self, request: Vec<u8>) -> Result<Vec<u8>, Error> {
-        self.event(Event::Request(request)).await
+    pub async fn invoke(&self, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
+        self.request(pb::InvokeRequest {
+            payload,
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// [`Awake::invoke`] with the owner and callers the request carries.
+    pub async fn request(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
+        self.event(Event::Request(Box::new(request))).await
     }
 
     /// A Wake hint: stale, duplicate and future alarms do nothing. Validation shares the request input gate.
@@ -649,7 +658,12 @@ impl Awake {
                                         number,
                                         self,
                                     );
-                                    instance.arrived(arrived);
+                                    match &event {
+                                        Event::Request(request) => {
+                                            instance.arrived(arrived, request)
+                                        }
+                                        _ => instance.arrived(arrived, &Default::default()),
+                                    }
                                     let result = match context.prepare(&event).await {
                                         Ok(()) => instance.event(event, &mut context).await,
                                         Err(error) => Err(error),

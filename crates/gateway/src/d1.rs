@@ -12,7 +12,7 @@
 //!   exist. The listener is plain HTTP, so keys are readable on the way unless TLS ends in front of it.
 //!   A key's `allowed_ips` is checked against the TCP peer, so behind a proxy that hides the client's address it admits
 //!   or refuses the proxy, and only the proxy can restrict clients by address.
-//! - **Queries** go to the database's actor as a new request: no header of the client's is in it, and its `bedrock-owner`
+//! - **Queries** go to the database's actor as a new request: no header of the client's is in it, and its `owner`
 //!   is the key's tenant.
 //! - **Management** writes the `d1/{id}` records through the write API, so it needs `write_token`; without one only
 //!   queries are served. That token grants every write `bedrock-api` takes, to a process that faces the public.
@@ -199,14 +199,11 @@ impl Api {
         let request = pb::HttpRequest {
             method: "POST".into(),
             url: format!("/{action}"),
-            headers: vec![
-                header("content-type", "application/json".into()),
-                header(d1::OWNER, owner),
-            ],
+            headers: vec![header("content-type", "application/json".into())],
             body: body.into(),
         };
         Ok(http_response(
-            self.route(id, request.encode_to_vec()).await?,
+            self.route(id, request.encode_to_vec(), owner).await?,
         ))
     }
 
@@ -239,7 +236,9 @@ impl Api {
             .await
             .map_err(failed)?
             .ok_or_else(no_database)?;
-        let purged = self.route(id, d1::purge_event(revision)).await?;
+        let purged = self
+            .route(id, d1::purge_event(revision), String::new())
+            .await?;
         // A host from before purges refuses the event as a query.
         if purged.status != 200 {
             return Err(Status::unavailable(format!(
@@ -252,10 +251,21 @@ impl Api {
     }
 
     /// Sends `payload` to database `id`'s actor and returns its answer.
-    async fn route(&self, id: &str, payload: Vec<u8>) -> Result<pb::HttpResponse, Status> {
+    async fn route(
+        &self,
+        id: &str,
+        payload: Vec<u8>,
+        owner: String,
+    ) -> Result<pb::HttpResponse, Status> {
         let router = self.gateway.router.as_ref();
         let router = router.ok_or_else(|| Status::unimplemented("no actor routing"))?;
-        let answer = router.route(d1::actor(id), payload).await;
+        let request = pb::InvokeRequest {
+            actor: Some(d1::actor(id)),
+            payload,
+            owner,
+            ..Default::default()
+        };
+        let answer = router.route(request).await;
         self.gateway
             .count(COMPUTE, if answer.is_ok() { "served" } else { "failed" });
         pb::HttpResponse::decode(answer?.as_slice())

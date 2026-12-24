@@ -10,7 +10,7 @@
 //!   `D1_ERROR: <SQLite message>: SQLITE_<CODE>` with code 7500; Cloudflare's documented limits (Workers Paid) are set on
 //!   the connection, so SQLite raises them itself.
 //! - **Record.** Each request reads `d1/{id}`: a missing or deleting database answers 404, and a request whose
-//!   `bedrock-owner` is not the database's owner answers 403.
+//!   `owner` is not the database's owner answers 403.
 
 use std::sync::Arc;
 
@@ -30,8 +30,6 @@ use tokio::time::Instant;
 use crate::actors::storage::{self, PAGE, Storage};
 use crate::actors::volume;
 use crate::runtime::{self, Instance};
-
-pub use bedrock_lib::d1::OWNER;
 
 /// Cloudflare's D1 limits (Workers Paid), from its D1 limits page.
 const LIMITS: [(Limit, i32); 7] = [
@@ -60,6 +58,7 @@ pub fn d1_handler(client: Arc<Client>) -> runtime::Handler {
             actor,
             storage,
             record_at: 0,
+            owner: String::new(),
         })
     })
 }
@@ -71,6 +70,8 @@ struct D1 {
     /// The newest revision the database's record was read at: a replica further behind must not bring back a database
     /// already seen deleted.
     record_at: u64,
+    /// The tenant the current request came from.
+    owner: String,
 }
 
 /// A refusal: the HTTP status, Cloudflare's error code and its message.
@@ -114,6 +115,10 @@ impl From<Refused> for Failure {
 
 #[async_trait]
 impl Instance for D1 {
+    fn arrived(&mut self, _at: tokio::time::Instant, request: &pb::InvokeRequest) {
+        self.owner.clone_from(&request.owner);
+    }
+
     async fn invoke(&mut self, payload: Vec<u8>) -> Result<Vec<u8>, runtime::Error> {
         let response = match self.handle(&payload).await {
             Ok(result) => json_response(200, envelope(Ok(result))),
@@ -194,7 +199,10 @@ impl D1 {
         }
         let raw = route(&request)?;
         let queries = parse(&request.body)?;
-        let owner = owner(&request)?;
+        if self.owner.is_empty() {
+            return Err(Refused(400, 7400, "the request names no owner".into()).into());
+        }
+        let owner = self.owner.clone();
         self.check(&owner).await?;
         let deadline = bedrock_lib::monotonic_now() + d1::TIMEOUT;
         let ran = self
@@ -292,22 +300,6 @@ pub(crate) fn parse(body: &[u8]) -> Result<Vec<Query>, Refused> {
         return Err(sql_error("D1_ERROR: No SQL statements detected."));
     }
     Ok(queries)
-}
-
-/// The request's owner: exactly one non-empty `bedrock-owner` header.
-pub(crate) fn owner(request: &pb::HttpRequest) -> Result<String, Refused> {
-    let mut owners = request
-        .headers
-        .iter()
-        .filter(|h| h.name.eq_ignore_ascii_case(OWNER));
-    match (owners.next(), owners.next()) {
-        (Some(owner), None) if !owner.value.is_empty() => Ok(owner.value.clone()),
-        _ => Err(Refused(
-            400,
-            7400,
-            format!("missing or invalid {OWNER} header"),
-        )),
-    }
 }
 
 /// A refusal raised inside the transaction, so that it rolls back.

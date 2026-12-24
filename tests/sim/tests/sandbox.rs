@@ -176,10 +176,11 @@ impl Services for Platform {
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(BUNDLE))
     }
-    async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
+    async fn call(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let host = self.host.get().expect("a host");
-        host.acquire(&actor).await?.invoke(payload).await
+        let actor = request.actor.as_ref().expect("an actor");
+        host.acquire(actor).await?.request(request).await
     }
     async fn kv(&self, owner: &str, namespace: &str, _: KvOp, _: &[u8]) -> Result<Vec<u8>, Error> {
         assert_eq!((owner, namespace), ("tenant", "kv-ns"));
@@ -287,8 +288,7 @@ fn sandbox() -> TestSandbox {
                         id: next.into(),
                         method: "GET".into(),
                         url: format!("https://object/ring/{rest}"),
-                        // The code cannot forge the chain.
-                        headers: vec![("Bedrock-Callers".into(), "[]".into())],
+                        headers: vec![],
                     };
                     return match host.handle(fetch, Bytes::new()).await? {
                         HostReply::Response(response) => Ok(response),
@@ -316,7 +316,7 @@ fn sandbox() -> TestSandbox {
                         id: object().id,
                         method: "GET".into(),
                         url: "https://object/".into(),
-                        headers: vec![("Bedrock-Owner".into(), "tenant".into())],
+                        headers: vec![],
                     };
                     return match host.handle(fetch, Bytes::new()).await? {
                         HostReply::Response(response) => Ok(response),
@@ -408,10 +408,12 @@ fn compute(n: usize) -> NodeHandle {
         .build()
 }
 
-fn owner(tenant: &str) -> pb::Header {
-    pb::Header {
-        name: "bedrock-owner".into(),
-        value: tenant.into(),
+/// `request` as `owner`'s Worker sends it.
+fn sent(owner: &str, request: &pb::HttpRequest) -> pb::InvokeRequest {
+    pb::InvokeRequest {
+        payload: request.encode_to_vec(),
+        owner: owner.into(),
+        ..Default::default()
     }
 }
 
@@ -424,13 +426,12 @@ async fn request(host: &ActorHost, url: &str) -> Result<u64, Error> {
     let request = pb::HttpRequest {
         method: "POST".into(),
         url: url.into(),
-        headers: vec![owner("tenant")],
         ..Default::default()
     };
     let reply = host
         .acquire(&object())
         .await?
-        .invoke(request.encode_to_vec())
+        .request(sent("tenant", &request))
         .await?;
     let response = pb::HttpResponse::decode(reply.as_slice()).unwrap();
     Ok(String::from_utf8(response.body).unwrap().parse().unwrap())
@@ -619,14 +620,13 @@ async fn limits() {
                 };
                 let request = pb::HttpRequest {
                     url: format!("https://object/later/{next}"),
-                    headers: vec![owner("tenant")],
                     ..Default::default()
                 };
                 let host = host.clone();
                 async move {
                     host.acquire(&actor)
                         .await?
-                        .invoke(request.encode_to_vec())
+                        .request(sent("tenant", &request))
                         .await
                 }
             };
@@ -721,17 +721,9 @@ async fn ownership() {
 
             // The object's host refuses by itself, whatever the caller's host let through.
             let awake = host.acquire(&object()).await.unwrap();
-            for headers in [
-                vec![],
-                vec![owner("")],
-                vec![owner("other")],
-                vec![owner("tenant"), owner("other")],
-            ] {
-                let request = pb::HttpRequest {
-                    headers,
-                    ..Default::default()
-                };
-                assert_unsupported(awake.invoke(request.encode_to_vec()).await, REFUSED);
+            for owner in ["", "other"] {
+                let request = sent(owner, &pb::HttpRequest::default());
+                assert_unsupported(awake.request(request).await, REFUSED);
             }
             let kv = pb::Actor {
                 kind: Kind::Kv as i32,

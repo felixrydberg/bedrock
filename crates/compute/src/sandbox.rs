@@ -81,7 +81,6 @@ use tonic::{Request, Response, Status};
 
 use crate::actors::storage::{self, Storage};
 use crate::bindings::{self, KvOp};
-use crate::builtin::d1;
 use crate::runtime::{Error, ExecutionSpec, Executor, Instance};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -396,7 +395,7 @@ pub trait Services: Send + Sync {
     /// The bundle with this SHA-256.
     async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error>;
     /// A binding's event for another actor, through this cell's Gateway; answers the actor's payload.
-    async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error>;
+    async fn call(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Error>;
     /// A KV binding's call for `owner` ([`bindings::kv`]).
     async fn kv(
         &self,
@@ -523,8 +522,8 @@ impl Services for ClientServices {
             .ok_or_else(|| Error::Handler("the CDN has no such artifact".into()))
     }
 
-    async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
-        bindings::call(&self.client, actor, payload)
+    async fn call(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
+        bindings::send(&self.client, request)
             .await
             .map_err(unavailable)
     }
@@ -824,6 +823,8 @@ impl Executor for SandboxExecutor {
         Ok(Box::new(Running {
             loaded,
             arrived: None,
+            owner: String::new(),
+            callers: Vec::new(),
             target,
             host: Arc::new(Host {
                 object: object.map(|(namespace, _)| namespace).zip(id),
@@ -846,6 +847,9 @@ struct Running {
     host: Arc<Host>,
     /// When the event about to run reached this host.
     arrived: Option<tokio::time::Instant>,
+    /// The tenant that sent it, and the objects whose events wait for it.
+    owner: String,
+    callers: Vec<ActorKey>,
 }
 
 impl Drop for Running {
@@ -938,36 +942,28 @@ impl Running {
 #[async_trait]
 impl Instance for Running {
     async fn invoke(&mut self, request: Vec<u8>) -> Result<Vec<u8>, Error> {
-        let mut request = pb::HttpRequest::decode(request.as_slice())
+        let request = pb::HttpRequest::decode(request.as_slice())
             .map_err(|e| Error::Handler(format!("not an HTTP request: {e}")))?;
-        let mut callers = Vec::new();
-        // An object answers only its owner's deployments, as a D1 database does (#206). The code never sees the owner.
-        if matches!(self.target, Target::Object { .. }) {
-            if !d1::owner(&request).is_ok_and(|owner| owner == self.host.record.owner) {
-                let namespace = self.host.object.as_ref().map_or("", |(id, _)| id);
-                return Err(no_namespace(namespace));
-            }
-            // The chain of waiting objects is the host's too; a Worker starts its own.
-            if let Some(header) = request
-                .headers
-                .iter()
-                .find(|h| h.name.eq_ignore_ascii_case(CALLERS))
-            {
-                callers = serde_json::from_str(&header.value)
-                    .map_err(|e| Error::Handler(format!("invalid caller chain: {e}")))?;
-            }
-            request.headers.retain(|h| {
-                !h.name.eq_ignore_ascii_case(d1::OWNER) && !h.name.eq_ignore_ascii_case(CALLERS)
-            });
+        // An object answers only its owner's deployments, as a D1 database does (#206).
+        if matches!(self.target, Target::Object { .. }) && self.owner != self.host.record.owner {
+            let namespace = self.host.object.as_ref().map_or("", |(id, _)| id);
+            return Err(no_namespace(namespace));
         }
+        let callers = std::mem::take(&mut self.callers);
         Ok(self
             .run(Call::Fetch(request), callers)
             .await?
             .encode_to_vec())
     }
 
-    fn arrived(&mut self, at: tokio::time::Instant) {
+    fn arrived(&mut self, at: tokio::time::Instant, request: &pb::InvokeRequest) {
         self.arrived = Some(at);
+        self.owner.clone_from(&request.owner);
+        self.callers = request
+            .callers
+            .iter()
+            .map(|a| (a.namespace.clone(), a.id.clone()))
+            .collect();
     }
 
     async fn scheduled(&mut self, cron: &str, at_ms: u64) -> Result<(), Error> {
@@ -1141,8 +1137,6 @@ struct Host {
 
 /// An object's actor namespace and ID.
 type ActorKey = (String, String);
-/// The header with a stub `fetch`'s chain of waiting objects, as JSON.
-const CALLERS: &str = "bedrock-callers";
 const MAX_CALLERS: usize = 16;
 const STUB_MARGIN: Duration = Duration::from_secs(1);
 /// Retries of an alarm handler a limit stopped, as Cloudflare's.
@@ -1272,21 +1266,20 @@ impl Host {
                 D1Path::Raw => "/raw",
             }
             .into(),
-            headers: vec![
-                pb::Header {
-                    name: "content-type".into(),
-                    value: "application/json".into(),
-                },
-                pb::Header {
-                    name: d1::OWNER.into(),
-                    value: self.record.owner.clone(),
-                },
-            ],
+            headers: vec![pb::Header {
+                name: "content-type".into(),
+                value: "application/json".into(),
+            }],
             body: body.to_vec(),
         };
         let reply = self
             .services
-            .call(bedrock_lib::d1::actor(&binding.d1), request.encode_to_vec())
+            .call(pb::InvokeRequest {
+                actor: Some(bedrock_lib::d1::actor(&binding.d1)),
+                payload: request.encode_to_vec(),
+                owner: self.record.owner.clone(),
+                ..Default::default()
+            })
             .await?;
         let response = pb::HttpResponse::decode(reply.as_slice())
             .map_err(|e| Error::Handler(format!("the database answered no HTTP response: {e}")))?;
@@ -1438,25 +1431,31 @@ impl Host {
                 "too many objects are calling each other".into(),
             ));
         }
-        let chain = serde_json::to_string(&chain).map_err(|e| Error::Handler(e.to_string()))?;
         let request = pb::HttpRequest {
             method,
             url,
-            // The object's host checks the owner again; one the customer's code sent, or passed on, is dropped.
             headers: headers
                 .into_iter()
-                .filter(|(name, _)| {
-                    !name.eq_ignore_ascii_case(d1::OWNER) && !name.eq_ignore_ascii_case(CALLERS)
-                })
-                .chain([
-                    (d1::OWNER.to_owned(), self.record.owner.clone()),
-                    (CALLERS.to_owned(), chain),
-                ])
                 .map(|(name, value)| pb::Header { name, value })
                 .collect(),
             body: body.to_vec(),
         };
-        let reply = self.services.call(actor, request.encode_to_vec()).await?;
+        // The object's host checks the owner again.
+        let callers = chain.into_iter().map(|(namespace, id)| pb::Actor {
+            namespace,
+            id,
+            kind: Kind::Do as i32,
+        });
+        let reply = self
+            .services
+            .call(pb::InvokeRequest {
+                actor: Some(actor),
+                payload: request.encode_to_vec(),
+                owner: self.record.owner.clone(),
+                callers: callers.collect(),
+                ..Default::default()
+            })
+            .await?;
         let response = pb::HttpResponse::decode(reply.as_slice())
             .map_err(|e| Error::Handler(format!("the object answered no HTTP response: {e}")))?;
         Ok(HostReply::Response(response))

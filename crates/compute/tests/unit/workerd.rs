@@ -1127,7 +1127,7 @@ impl Services for Streamed {
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         unreachable!()
     }
-    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+    async fn call(&self, _: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
         unreachable!()
     }
 }
@@ -1139,7 +1139,7 @@ export default class extends WorkerEntrypoint {
   async fetch(request) {
     const env = this.env;
     const stub = env.OBJ.get(env.OBJ.idFromName("x"));
-    const forged = { "Bedrock-Owner": "tenant", "x-kept": "1" };
+    const forged = { "Bedrock-Owner": "forged", "x-kept": "1" };
     const seen = { env: JSON.stringify(env), inbound: [...request.headers] };
     try {
       seen.object = await (await stub.fetch("http://object/", { headers: forged })).json();
@@ -1181,13 +1181,15 @@ impl Services for Objects {
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         unreachable!()
     }
-    async fn call(&self, _: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
-        self.0.lock().await.invoke(payload).await
+    async fn call(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
+        let mut object = self.0.lock().await;
+        object.arrived(bedrock_lib::monotonic_now(), &request);
+        object.invoke(request.payload).await
     }
 }
 
-/// Code under a real workerd neither sees the owner nor sets it (#206): the object gets the caller's other headers only,
-/// also from a Worker that sends `bedrock-owner` itself, and another tenant's Worker that claims the owner is refused.
+/// Code under a real workerd neither sees the owner nor sets it (#206): it travels outside the request, so a header of
+/// the old name is an ordinary one, and another tenant's Worker that claims the owner with it is refused.
 #[tokio::test]
 async fn customer_code_neither_sees_nor_sets_the_owner() {
     let Some(binary) = binary() else {
@@ -1220,6 +1222,8 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
         .unwrap();
     let running = |target, namespace: &str, owner: &str, services: Arc<dyn Services>| Running {
         arrived: None,
+        owner: String::new(),
+        callers: Vec::new(),
         loaded: loaded.clone(),
         target,
         host: Arc::new(Host {
@@ -1262,10 +1266,7 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
         assert!(headers.contains(&json!(["x-kept", "1"])), "{own}");
     }
     // Not in any header or `env`, of the Worker or the object.
-    assert!(
-        !own.contains("tenant") && !own.contains("bedrock-owner"),
-        "{own}"
-    );
+    assert!(!own.contains("tenant"), "{own}");
 
     let foreign = ask("other").await;
     let seen: Json = serde_json::from_str(&foreign).unwrap();
@@ -1318,6 +1319,8 @@ async fn assets_stream_through_workerd() {
     let services = Arc::new(Streamed::default());
     let running = Running {
         arrived: None,
+        owner: String::new(),
+        callers: Vec::new(),
         loaded,
         target: Target::Worker,
         host: Arc::new(Host {

@@ -183,10 +183,11 @@ impl pb::actors_server::Actors for Actors {
         if let Some(caller) = Caller::of(&request) {
             caller.require(&[GATEWAY], Some(&self.holder.cell))?;
         }
-        let request = request.into_inner();
+        let mut request = request.into_inner();
         bedrock_lib::actors::validate_event(&request)?;
         let actor = request
             .actor
+            .take()
             .ok_or_else(|| Status::invalid_argument("missing actor"))?;
         if actor == d1::actor(&actor.id)
             && let Some(revision) = d1::purge_revision(&request.payload)
@@ -249,9 +250,9 @@ impl pb::actors_server::Actors for Actors {
                     .await
                     .unwrap_or_else(|error| Err(Error::Handler(format!("alarm failed: {error}"))))
                     .map(|()| Vec::new()),
-                None => match request.socket {
+                None => match request.socket.take() {
                     Some(event) => awake.socket(*event).await,
-                    None => awake.invoke(request.payload).await,
+                    None => awake.request(request).await,
                 },
             } {
                 Ok(payload) => pb::InvokeReply {

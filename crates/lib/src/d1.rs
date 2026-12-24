@@ -27,8 +27,6 @@ const PREFIX: &str = "d1/";
 pub const FORMAT_VERSION: u32 = 1;
 /// Cloudflare's SQL query duration limit; it covers the whole batch.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
-/// The header a request's owner travels in: the tenant of a binding's deployment, or of a public request's API key.
-pub const OWNER: &str = "bedrock-owner";
 /// The year 10000 in Unix milliseconds, which RFC 3339 cannot represent.
 const YEAR_10000_MS: u64 = 253_402_300_800_000;
 /// The longest database name, in bytes.

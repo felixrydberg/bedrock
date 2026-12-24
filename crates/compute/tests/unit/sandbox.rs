@@ -224,7 +224,8 @@ impl Services for Slow {
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(b"fire"))
     }
-    async fn call(&self, actor: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+    async fn call(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
+        let actor = request.actor.unwrap();
         assert_eq!(actor.namespace, "ns");
         assert_eq!(actor.kind, Kind::Do as i32);
         self.started.notify_one();
@@ -431,7 +432,7 @@ impl Services for Assets {
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(b"keep"))
     }
-    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+    async fn call(&self, _: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
         unreachable!()
     }
 }
@@ -533,6 +534,8 @@ async fn a_call_ends_its_asset_bodies() {
         .unwrap();
     let running = Running {
         arrived: None,
+        owner: String::new(),
+        callers: Vec::new(),
         loaded,
         target: Target::Worker,
         host: Arc::new(Host {
@@ -656,7 +659,7 @@ impl Services for Namespaces {
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         unreachable!()
     }
-    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+    async fn call(&self, _: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
         unreachable!()
     }
     async fn kv(&self, owner: &str, namespace: &str, _: KvOp, _: &[u8]) -> Result<Vec<u8>, Error> {
@@ -743,9 +746,10 @@ impl Services for Databases {
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         unreachable!()
     }
-    async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
-        let request = pb::HttpRequest::decode(payload.as_slice()).unwrap();
-        self.0.lock().unwrap().push((actor, request));
+    async fn call(&self, sent: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
+        assert_eq!(sent.owner, "tenant");
+        let request = pb::HttpRequest::decode(sent.payload.as_slice()).unwrap();
+        self.0.lock().unwrap().push((sent.actor.unwrap(), request));
         Ok(pb::HttpResponse {
             status: 200,
             body: br#"{"result":[],"success":true,"errors":[],"messages":[]}"#.to_vec(),
@@ -809,10 +813,6 @@ async fn d1_bindings_send_query_requests_and_a_call_has_at_most_1000() {
             ("POST", "/raw")
         );
         assert_eq!(request.body, body.to_vec());
-        // The database refuses a binding to another tenant's by the owner it carries.
-        let owner = |h: &&pb::Header| h.name == crate::builtin::d1::OWNER;
-        let owners: Vec<_> = request.headers.iter().filter(owner).collect();
-        assert_eq!((owners.len(), owners[0].value.as_str()), (1, "tenant"));
     }
     for name in ["OTHER", "BAD"] {
         assert!(matches!(
@@ -888,7 +888,7 @@ impl Services for Cache {
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(CODE))
     }
-    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+    async fn call(&self, _: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
         unreachable!()
     }
     async fn compiled(&self, key: &Hash) -> Result<Option<Bytes>, Error> {
@@ -1263,6 +1263,8 @@ async fn an_event_out_of_time_never_starts_and_a_short_one_calls_out() {
         .unwrap();
     let mut running = Running {
         arrived: Some(bedrock_lib::monotonic_now()),
+        owner: String::new(),
+        callers: Vec::new(),
         loaded,
         target: Target::Worker,
         host: Arc::new(Host {
