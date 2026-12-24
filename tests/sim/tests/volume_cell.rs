@@ -846,6 +846,9 @@ async fn replaced_while_serving() -> Vec<String> {
     for relay in &relays {
         cut(relay.id(), nodes[2].id());
     }
+    // The relays notice the silence after 30 s and drop v3 20 s later. A node that joins sooner is given ranges by a
+    // planned move, which waits for v3.
+    sleep(Duration::from_secs(70)).await;
     let (name, ip) = VOLUMES[3];
     let _v4 = volume(name, ip, generations[3].clone());
     let new = observer
