@@ -81,6 +81,7 @@ relays report ReportedHolds
 relays lost ReadyNotLost
 relays untargeted ConfirmedThroughTarget
 relays launder ConfirmedThroughTarget
+relays fresh ConfirmedThroughTarget
 relays unheard ReportedCaughtUp
 relays floor ReportedCaughtUp
 relays early ReportedCaughtUp
