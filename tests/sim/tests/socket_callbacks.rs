@@ -9,7 +9,7 @@ use bedrock_compute::actors::sockets::Context;
 use bedrock_compute::runtime::{Error, Event, ExecutionSpec, Executor, Instance};
 use bedrock_lib::volume as pb;
 use bedrock_lib::websockets::Limits;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
 use tokio::sync::Notify;
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
