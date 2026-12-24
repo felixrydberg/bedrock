@@ -544,7 +544,8 @@ impl Delivery {
                 queue: self.record.name.clone(),
                 messages: leased.messages,
             };
-            match self.consume(&consumer.worker, &batch).await {
+            let owner = &self.record.owner;
+            match consume(&*self.workers, &consumer.worker, owner, &batch).await {
                 Ok(outcomes) => {
                     for (message, outcome) in batch.messages.iter().zip(outcomes) {
                         let id = message.id.clone();
@@ -578,24 +579,30 @@ impl Delivery {
             tokio::time::sleep(Duration::from_secs(attempt)).await;
         }
     }
+}
 
-    async fn consume(
-        &self,
-        worker: &str,
-        batch: &Batch,
-    ) -> Result<Vec<runtime::MessageOutcome>, Error> {
-        let mut instance = self
-            .workers
-            .start(ExecutionSpec::Worker {
-                worker: worker.into(),
-                deployment: String::new(),
-                min_revision: 0,
-            })
-            .await
-            // Nothing ran, whatever kept the Worker from starting: its messages keep their attempts, as a cron run does.
-            .map_err(|e| Error::Refused(e.to_string()))?;
-        instance.queue(&self.record.owner, batch).await
-    }
+/// Runs `worker`'s `queue()`, only if it is `owner`'s. [`Error::Refused`] when nothing ran.
+async fn consume(
+    workers: &dyn Executor,
+    worker: &str,
+    owner: &str,
+    batch: &Batch,
+) -> Result<Vec<runtime::MessageOutcome>, Error> {
+    let started = workers
+        .start(ExecutionSpec::Worker {
+            worker: worker.into(),
+            deployment: String::new(),
+            min_revision: 0,
+        })
+        .await;
+    let mut instance = started.map_err(|error| match error {
+        // Its code ran into a limit while loading: a failed attempt, as for a cron run, or it would spin until the
+        // messages pass their retention.
+        Error::Limit(_) => error,
+        // Whatever else kept it from starting: its messages keep their attempts.
+        error => Error::Refused(error.to_string()),
+    })?;
+    instance.queue(owner, batch).await
 }
 
 #[cfg(test)]

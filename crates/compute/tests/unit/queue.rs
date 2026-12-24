@@ -217,3 +217,28 @@ fn retention_does_not_wait_for_a_delivery() {
     let lease = run(&mut db, |tx| next_alarm(tx, &record, alarm)).unwrap();
     assert!(lease > alarm);
 }
+
+/// Whose Workers fail to start with what it answers.
+struct Failing(fn() -> Error);
+
+#[async_trait]
+impl Executor for Failing {
+    async fn start(&self, _: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
+        Err((self.0)())
+    }
+}
+
+/// A Worker stopped by a limit while loading failed its batch, once; any other failed start ran nothing.
+#[tokio::test]
+async fn only_a_limit_stop_while_loading_costs_an_attempt() {
+    let batch = Batch {
+        queue: "jobs".into(),
+        messages: Vec::new(),
+    };
+    let limit = Failing(|| Error::Limit(bedrock_lib::deploy::Limit::Cpu));
+    let stopped = consume(&limit, "worker", "tenant", &batch).await;
+    assert!(matches!(stopped, Err(Error::Limit(_))));
+    let missing = Failing(|| Error::Unsupported("no active deployment".into()));
+    let refused = consume(&missing, "worker", "tenant", &batch).await;
+    assert!(matches!(refused, Err(Error::Refused(_))));
+}
