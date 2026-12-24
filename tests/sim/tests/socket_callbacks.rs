@@ -311,7 +311,11 @@ async fn a_message_that_outwaits_its_gateway_never_runs() {
 #[cfg_attr(not(madsim), ignore = "opens over 2,048 files: needs `ulimit -n 4096`")]
 async fn one_event_broadcasts_to_a_full_roster_over_two_gateways() {
     in_node(async {
-        let limits = Limits::default();
+        let limits = Limits {
+            // The clients answer no ping while they wait for the others to connect.
+            ping_ms: 600_000,
+            ..Limits::default()
+        };
         let roster = limits.roster;
         // What an effect takes beside its text.
         let largest = limits.effect_bytes / roster - 42;

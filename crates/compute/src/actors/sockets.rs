@@ -34,6 +34,12 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
+    /// The budget of a lookup or a bind. A lower registration cap must not starve references recovered under an older cap.
+    fn lookup_ms(&self) -> u64 {
+        let waves = websockets::MAX_ROSTER.div_ceil(self.limits.callback_concurrency);
+        self.limits.callback_ms.max(waves as u64 + 1)
+    }
+
     fn budget(&self, owners: usize, callback_ms: u64) -> Duration {
         let waves = owners.div_ceil(self.limits.callback_concurrency).max(1) as u32;
         // Leave one timer tick per wave inside the shared deadline.
@@ -285,7 +291,7 @@ impl<'a> Context<'a> {
                     .bind(request)
                     .await
             }));
-        let budget = Duration::from_millis(settings.limits.callback_ms);
+        let budget = Duration::from_millis(settings.lookup_ms());
         tokio::time::timeout(budget, bind)
             .await
             .unwrap_or_else(|_| Err(Status::deadline_exceeded("Gateway callback deadline")))
@@ -326,11 +332,7 @@ impl<'a> Context<'a> {
                 .1
                 .push(reference.clone());
         }
-        // A lower registration cap must not starve references recovered under an older cap.
-        let callback_ms = settings
-            .limits
-            .callback_ms
-            .max(websockets::MAX_ROSTER.div_ceil(settings.limits.callback_concurrency) as u64 + 1);
+        let callback_ms = settings.lookup_ms();
         let deadline = bedrock_lib::monotonic_now() + Duration::from_millis(callback_ms);
         let actor = self.actor;
         let client = &settings.client;

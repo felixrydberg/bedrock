@@ -224,7 +224,7 @@ share reserves one millisecond for timer rounding within the total deadline.
 A 1 ms budget with two sequential owners is rejected rather than promising
 two network attempts under a deadline the runtime timers cannot enforce.
 
-Lookup uses a separate bounded total budget of at least
+Lookup, and Bind, use a separate bounded total budget of at least
 ceil(4096 / callback_concurrency) + 1 milliseconds, independent of the current
 registration cap. A larger configured callback budget still applies. This
 preserves positive Lookup slices after lowering the cap; Apply keeps its
