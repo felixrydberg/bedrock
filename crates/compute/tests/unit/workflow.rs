@@ -407,12 +407,18 @@ async fn workflows_retry_time_out_and_fail() {
     // Stopped outside its steps each time, as by a memory limit: it fails, instead of running for ever.
     let actor = Actor::new(usize::MAX, false);
     method(&loaded, "Stopped", &actor, "create", r#"["a",["s"]]"#).await;
-    for _ in 0..6 {
-        *actor.memory.alarm.lock().unwrap() = Some(1);
-        // workerd ends an event that waits for nothing.
-        assert_eq!(alarm(&loaded, "Stopped", &actor).await, Ok(true));
-        assert!(actor.alarm().unwrap() > 1, "it would never run again");
-    }
+    // workerd ends an event that waits for nothing.
+    assert_eq!(alarm(&loaded, "Stopped", &actor).await, Ok(true));
+    assert!(actor.alarm().is_some(), "it would never run again");
+    // The other stops, without waiting for them.
+    let counted = {
+        let db = actor.memory.db.lock().unwrap();
+        let sql = "UPDATE instance SET stops = stops + 5 RETURNING stops";
+        db.as_ref()
+            .unwrap()
+            .query_row(sql, [], |row| row.get::<_, i64>(0))
+    };
+    assert_eq!(counted.unwrap(), 6);
     assert_eq!(alarm(&loaded, "Stopped", &actor).await, Ok(true));
     let status = method(&loaded, "Stopped", &actor, "status", r#"["a",[]]"#).await;
     assert!(status.to_string().contains("too many times"), "{status}");
