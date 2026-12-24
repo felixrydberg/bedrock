@@ -112,8 +112,8 @@ struct Platform {
 }
 
 /// Namespaces a Durable Object binding must not reach, bound under their own names: two built-in actors' without a
-/// record, `tenant`'s own of another kind, and one whose record cannot be read.
-const UNREACHABLE: [&str; 4] = ["cron", "kv-ns", "queue", "unreadable"];
+/// record, `tenant`'s own of other kinds, and one whose record cannot be read.
+const UNREACHABLE: [&str; 5] = ["cron", "kv-ns", "queue", "flow", "unreadable"];
 
 #[async_trait]
 impl Services for Platform {
@@ -121,7 +121,7 @@ impl Services for Platform {
         let worker = match id {
             "ns" => "w",
             "lost" => "intruder",
-            "queue" => "w",
+            "queue" | "flow" => "w",
             "quick" => "peer",
             "unreadable" => return Err(Error::Handler("Quicksilver is down".into())),
             // As `ClientServices` answers without a record.
@@ -131,7 +131,11 @@ impl Services for Platform {
             format_version: 1,
             worker: worker.into(),
             class: "Counter".into(),
-            kind: if id == "queue" { Kind::Queue } else { Kind::Do } as i32,
+            kind: match id {
+                "queue" => Kind::Queue,
+                "flow" => Kind::Workflow,
+                _ => Kind::Do,
+            } as i32,
             owner: "tenant".into(),
         })
     }
@@ -152,6 +156,12 @@ impl Services for Platform {
             region: "eu".into(),
             ..Default::default()
         };
+        let workflow = |name: &str, namespace: &str| Binding {
+            name: name.into(),
+            workflow: namespace.into(),
+            region: "eu".into(),
+            ..Default::default()
+        };
         // Worker `peer`'s objects, in namespace `quick`, have less wall time than a caller of theirs.
         let limits = (worker == "peer").then(|| Limits {
             wall_ms: 5_000,
@@ -169,6 +179,8 @@ impl Services for Platform {
                     },
                     object("ns"),
                     object("quick"),
+                    workflow("workflow", "flow"),
+                    workflow("objects", "ns"),
                 ]
                 .into_iter()
                 .chain(UNREACHABLE.map(object))
@@ -888,7 +900,13 @@ async fn ownership() {
 
             // A refused call never leaves the caller's host, so it wakes and claims nothing.
             assert_unsupported(stub(&executor, "intruder", "ns").await, REFUSED);
-            for namespace in ["cron", "kv-ns", "queue"] {
+            assert_unsupported(
+                stub(&executor, "intruder", "workflow").await,
+                "no actor namespace flow",
+            );
+            // A workflow binding reaches no objects, and a Durable Object binding no workflow.
+            assert_unsupported(stub(&executor, "w", "objects").await, REFUSED);
+            for namespace in ["cron", "kv-ns", "queue", "flow"] {
                 assert_unsupported(
                     stub(&executor, "w", namespace).await,
                     &format!("no actor namespace {namespace}"),
@@ -932,6 +950,7 @@ async fn ownership() {
                 Ok(_) => panic!("another tenant's code started"),
             }
             assert_eq!(count(&host).await.unwrap(), 3);
+            assert_eq!(stub(&executor, "w", "workflow").await.unwrap(), "1");
         })
         .await
         .unwrap();

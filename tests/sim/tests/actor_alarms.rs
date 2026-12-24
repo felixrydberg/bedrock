@@ -893,6 +893,8 @@ export class Sleeper extends WorkflowEntrypoint {
         from.split_once(']').unwrap().0
     }
 
+    // A real workerd needs the real file system.
+    #[allow(clippy::disallowed_methods)]
     #[test]
     fn a_sleeping_workflow_wakes_on_time_after_its_host_died() {
         let named = std::env::var_os("BEDROCK_WORKERD").map(std::path::PathBuf::from);
