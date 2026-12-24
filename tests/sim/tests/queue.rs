@@ -573,7 +573,7 @@ async fn settled(log: &Mutex<Log>, sent: &BTreeSet<String>) {
     .await;
 }
 
-#[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run(seed: u64) -> Vec<String> {
     std::thread::Builder::new()
         .stack_size(64 << 20)
