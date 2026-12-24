@@ -708,6 +708,42 @@ fn a_torn_store_that_cannot_write_tables_is_not_taken_for_damaged() {
     assert_eq!(open().unwrap().get(b"old"), Ok(Some(b"1".to_vec())));
 }
 
+/// The replay cache rebuilds itself on traffic, so a full disk must not turn it off until the relay restarts.
+#[test]
+fn the_replay_cache_rebuilds_after_a_failed_write() {
+    use crate::relays::replay::Replay;
+    use crate::replication::{Event, Operation};
+    let mut harness = Rocks::default();
+    let engine = Arc::new(harness.open());
+    let replay = Replay::open(engine.clone(), Default::default()).unwrap();
+    let append = |sequence| {
+        let event = Event {
+            dataset: "kv".into(),
+            namespace: "n".into(),
+            stream: "kv-0".into(),
+            sequence,
+            epoch: 1,
+            committed_at: 1,
+            key: b"key".to_vec(),
+            operation: Operation::Set(b"value".to_vec()),
+        };
+        replay.append(&event, 0)
+    };
+    append(1).unwrap();
+    let full = FullDisk::new(&engine);
+    append(2).unwrap_err();
+    replay.rebuild().unwrap_err();
+    drop(full);
+    assert!(!replay.healthy());
+
+    replay.rebuild().unwrap();
+    assert!(replay.healthy());
+    append(3).unwrap();
+    let (_files, engine) = after_a_crash(&engine);
+    let reopened = Replay::open(Arc::new(engine), Default::default()).unwrap();
+    assert_eq!(reopened.ranges("kv", "n"), [(3, 3)]);
+}
+
 /// Reads that still succeed must not keep a store that takes no writes in service, and a quarantine of some ranges must
 /// become a full restore, as nothing can be discarded.
 #[tokio::test]
