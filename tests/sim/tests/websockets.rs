@@ -756,6 +756,7 @@ mod handlers {
                 class: "Room".into(),
                 kind: actor().kind,
                 owner: "tenant".into(),
+                region: String::new(),
             })
         }
         async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
