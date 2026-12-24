@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use axum::extract::Query;
 use axum::http::Uri;
 use axum::response::Response;
-use bedrock_lib::actors::{self, ActorNamespace, Kind, Topology};
+use bedrock_lib::actors::{ActorNamespace, Kind, Topology};
 use bedrock_lib::workflow::{self, Entry, List, MAX_PAGE, Op, Page, Request};
 use prost::Message;
 use serde::Deserialize;
