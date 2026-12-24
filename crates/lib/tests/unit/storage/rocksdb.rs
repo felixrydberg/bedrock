@@ -459,6 +459,79 @@ fn leaves_a_torn_log_behind(image: &crate::storage::memory::MemoryEngine) {
     }
 }
 
+/// Makes one write fail as on a full disk that took only part of its record: `/dev/full` stands in for the log's file.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // test fault injection swaps an open file
+fn fail_a_write(engine: &RocksDbAdapter) {
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, BorrowedFd};
+    unsafe extern "C" {
+        fn dup2(from: c_int, to: c_int) -> c_int;
+    }
+    let files = |dir: &Path| -> Vec<_> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    };
+    let log = files(engine.db.path())
+        .into_iter()
+        .filter(|f| f.extension().is_some_and(|e| e == "log"))
+        .max()
+        .unwrap();
+    let fd: c_int = files(Path::new("/proc/self/fd"))
+        .into_iter()
+        .find(|fd| std::fs::read_link(fd).is_ok_and(|to| to == log))
+        .and_then(|fd| fd.file_name()?.to_str()?.parse().ok())
+        .expect("RocksDB holds its log open");
+    // SAFETY: the engine keeps the descriptor open, and nothing else writes to it meanwhile.
+    let kept = unsafe { BorrowedFd::borrow_raw(fd) }
+        .try_clone_to_owned()
+        .unwrap();
+    let mut log = std::fs::File::from(kept);
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    log.write_all(&[0xFF; 5]).unwrap();
+    // SAFETY: all three descriptors are open.
+    assert_eq!(unsafe { dup2(full.as_raw_fd(), fd) }, fd);
+    let failed = engine.put(b"torn", b"1");
+    // SAFETY: as above.
+    assert_eq!(unsafe { dup2(log.as_raw_fd(), fd) }, fd);
+    assert!(
+        matches!(failed, Err(StorageError::IoError(_))),
+        "{failed:?}"
+    );
+}
+
+/// Opens a copy of the engine's files, as a crash leaves them.
+#[allow(clippy::disallowed_methods)] // copies the instance's files
+fn after_a_crash(engine: &RocksDbAdapter) -> (TempDir, RocksDbAdapter) {
+    let crashed = tempfile::tempdir().unwrap();
+    for file in std::fs::read_dir(engine.db.path()).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), crashed.path().join(file.file_name())).unwrap();
+    }
+    let opened =
+        RocksDbAdapter::open(crashed.path(), "crashed", &RocksDbOptions::default()).unwrap();
+    (crashed, opened)
+}
+
+/// RocksDB keeps using a log that a failed write tore, and opening stops reading at the tear (#270).
+#[test]
+fn a_write_after_a_failed_one_survives_a_crash() {
+    let mut harness = Rocks::default();
+    let engine = harness.open();
+    engine.put(b"old", b"1").unwrap();
+    fail_a_write(&engine);
+
+    engine.put(b"later", b"1").unwrap();
+
+    let (_files, engine) = after_a_crash(&engine);
+    assert_eq!(engine.get(b"old"), Ok(Some(b"1".to_vec())));
+    assert_eq!(engine.get(b"later"), Ok(Some(b"1".to_vec())));
+}
+
 /// A drop that fails outright still loses the handle, so the engine moves on and says that it needs a restart (#265).
 #[test]
 fn a_restore_that_cannot_drop_the_old_data_asks_for_a_restart() {
@@ -600,6 +673,29 @@ mod ranges {
         engine.put(b"later", b"1").unwrap();
         assert_eq!(engine.get(&l2_key(1, "n", &0u32.to_be_bytes())), Ok(None));
         assert_eq!(engine.get(&l2_key(1, "n", b"new")), Ok(Some(b"1".to_vec())));
+        let kept = l2_key(HALF, "n", &7u32.to_be_bytes());
+        assert_eq!(engine.get(&kept), Ok(Some([b'v'; 200].to_vec())));
+    }
+
+    /// Found reviewing #265: the rebuild's deletes and every write after it stayed behind the tear (#270).
+    #[test]
+    fn a_range_discarded_after_a_failed_write_survives_a_crash() {
+        let mut harness = Rocks::default();
+        let engine = harness.open();
+        fill(&engine, 1, true);
+        fill(&engine, HALF, true);
+        let unflushed = l2_key(1, "n", b"unflushed");
+        engine.put(&unflushed, b"1").unwrap();
+        damage(&engine, 1);
+        fail_a_write(&engine);
+
+        engine.discard(&l2_span(1, 2)).unwrap();
+        engine.put(b"later", b"1").unwrap();
+
+        let (_files, engine) = after_a_crash(&engine);
+        engine.verify().unwrap();
+        assert_eq!(engine.get(&unflushed), Ok(None));
+        assert_eq!(engine.get(b"later"), Ok(Some(b"1".to_vec())));
         let kept = l2_key(HALF, "n", &7u32.to_be_bytes());
         assert_eq!(engine.get(&kept), Ok(Some([b'v'; 200].to_vec())));
     }
