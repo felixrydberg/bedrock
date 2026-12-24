@@ -643,7 +643,7 @@ impl Awake {
                         gate,
                     )
                     .await
-                    .map_err(|_| Error::Handler(crate::sandbox::WAITED.into()))?,
+                    .map_err(|_| Error::Handler(crate::sandbox::BUSY.into()))?,
                     _ => gate.await,
                 };
                 // Register before checking serving, so stop cannot miss an alarm entering its handler.

@@ -108,6 +108,7 @@ async function dispatch(meta, request, settings, call) {
     const env = makeEnv(settings, () => call);
     // A `WorkerEntrypoint` class, or an object of handlers.
     const worker = typeof user.default === "function" ? construct(user.default, ctx, env) : user.default;
+    if (meta.queue) return consume(worker, meta.queue, request, env, ctx, call);
     if (!meta.scheduled) return worker.fetch(customerRequest(meta, request), env, ctx);
     const { cron, time: scheduledTime } = meta.scheduled;
     await worker.scheduled({ cron, scheduledTime, type: "scheduled", noRetry() {} }, env, ctx);
@@ -148,6 +149,57 @@ async function dispatch(meta, request, settings, call) {
     return undefined;
   }
   return o.instance.fetch(customerRequest(meta, request));
+}
+
+// One batch for `queue()`; answers one outcome per message. A thrown handler retries every message it did not `ack`.
+async function consume(worker, queue, request, env, ctx, call) {
+  const bytes = new Uint8Array(await request.arrayBuffer());
+  let at = 0;
+  let all;
+  const decided = queue.messages.map(() => undefined);
+  // Always whole seconds in range: one bad delay must not cost the batch its outcomes.
+  const delayOf = (options) =>
+    options?.delaySeconds == null ? null : Math.min(Math.max(Math.trunc(options.delaySeconds) || 0, 0), 86400);
+  const messages = queue.messages.map((m, i) => {
+    const raw = bytes.slice(at, (at += m.len));
+    const text = () => new TextDecoder().decode(raw);
+    const body = m.type === "bytes" ? raw.buffer : m.type === "text" ? text() : JSON.parse(text());
+    return {
+      id: m.id,
+      timestamp: new Date(m.time),
+      attempts: m.attempts,
+      body,
+      // The first call on a message wins, and one on the message beats `ackAll` or `retryAll`.
+      ack() {
+        decided[i] ??= { ack: true, delay_s: null };
+      },
+      retry(options) {
+        decided[i] ??= { ack: false, delay_s: delayOf(options) };
+      },
+    };
+  });
+  const batch = {
+    queue: queue.name,
+    messages,
+    ackAll() {
+      all ??= { ack: true, delay_s: null };
+    },
+    retryAll(options) {
+      all ??= { ack: false, delay_s: delayOf(options) };
+    },
+  };
+  let failed = false;
+  // `waitUntil` work is awaited also when the handler throws, or the `ack` and `retry` it calls would be lost.
+  for (const step of [() => worker.queue(batch, env, ctx), () => settle(call)]) {
+    try {
+      await step();
+    } catch (error) {
+      failed = true;
+      console.error(error?.stack ?? error);
+    }
+  }
+  const otherwise = { ack: !failed, delay_s: null };
+  return Response.json(decided.map((outcome) => outcome ?? all ?? otherwise));
 }
 
 // Names a stub never calls on an object: the handlers, and what an `await` of a stub would ask for.
@@ -344,9 +396,35 @@ function makeEnv(settings, call) {
     if (binding.d1) env[binding.name] = database(binding, call);
     if (binding.kv) env[binding.name] = kvNamespace(binding, call);
     if (binding.workflow) env[binding.name] = workflow(binding, call);
+    if (binding.queue) env[binding.name] = producer(binding, call);
     if (binding.assets) env[binding.name] = assets(binding, call);
   }
   return env;
+}
+
+// A queue binding: `send` and `sendBatch` resolve once the queue has committed the messages.
+function producer(binding, call) {
+  const encode = (body, options) => {
+    const type = options?.contentType ?? "json";
+    let bytes;
+    if (type === "bytes") {
+      bytes = ArrayBuffer.isView(body) ? new Uint8Array(body.buffer, body.byteOffset, body.byteLength) : new Uint8Array(body);
+    } else {
+      const text = type === "text" ? body : JSON.stringify(body);
+      if (typeof text !== "string") throw new TypeError("the message has no serializable body");
+      bytes = new TextEncoder().encode(text);
+    }
+    return { bytes, meta: { len: bytes.byteLength, content_type: type, delay_seconds: options?.delaySeconds ?? null } };
+  };
+  const send = async (messages) => {
+    const op = { op: "queue", binding: binding.name, messages: messages.map((m) => m.meta) };
+    await host(call(), op, new Blob(messages.map((m) => m.bytes)));
+  };
+  return {
+    send: async (body, options) => send([encode(body, options)]),
+    sendBatch: async (messages, options) =>
+      send(Array.from(messages, (m) => encode(m.body, { delaySeconds: options?.delaySeconds, ...m }))),
+  };
 }
 
 class Id {
@@ -449,8 +527,8 @@ function workflow(binding, call) {
     const object = objects.get(objects.idFromName(id));
     const status = () =>
       object.status().catch((error) => {
-        // The host's refusal (`sandbox::WAITED`): an event of the instance held its gate all the while.
-        if (error.message.includes("the event waited for the object past its wall-time limit")) return { status: "running" };
+        // The host's refusal (`sandbox::BUSY`): an event of the instance held its gate all the while.
+        if (error.message.includes("the event waited for the object behind another event")) return { status: "running" };
         throw error;
       });
     return { object, handle: { id, status } };
@@ -758,9 +836,9 @@ function state(o, id) {
 // renamed step is a new one and runs; the record of a step no longer in the code is ignored. Steps that run side by side
 // need names of their own: which of two with the same name comes first may differ in a replay.
 //
-// Not supported yet: a step inside a step, events, pausing, terminating or restarting an instance, `createBatch`, rollbacks and retention.
-// A step's `timeout` is at most
-// 14 minutes, and a step its host's death stops has used an attempt.
+// Not supported yet: a step inside a step, events, pausing, terminating or restarting an instance, `createBatch`,
+// rollbacks and retention. A step's `timeout` is at most 14 minutes, and a step its host's death stops has used an
+// attempt. The function of a step that timed out is not stopped, as on Cloudflare: it may still act while the event runs.
 const MAX_STEPS = 1024;
 const MAX_STEP_VALUE = 1 << 20;
 const MAX_SLEEP = 5 * 365 * 86400_000;
@@ -789,7 +867,7 @@ function recorded(value) {
 
 function failure(error) {
   const { name, message, stack } = error instanceof Error ? error : new Error(String(error));
-  const plain = Object.assign(new Error(String(message).slice(0, 4096)), { name });
+  const plain = Object.assign(new Error(String(message).slice(0, 4096)), { name: String(name).slice(0, 4096) });
   plain.stack = String(stack).slice(0, 4096);
   return encode(plain);
 }
@@ -954,6 +1032,8 @@ class Steps {
   async #commit(key, row) {
     if (this.closed) return NEVER;
     if (!this.#rows.has(key) && this.#rows.size >= MAX_STEPS) throw new RangeError(`a workflow has at most ${MAX_STEPS} steps`);
+    // Before the write, so that steps side by side count each other. A failed write ends the event.
+    this.#rows.set(key, row);
     try {
       await this.#storage.sql.batch([
         ["INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)", key, row.attempts, row.wake, row.output ?? null, row.error ?? null],
@@ -963,7 +1043,6 @@ class Steps {
       this.#fail(error);
       return NEVER;
     }
-    this.#rows.set(key, row);
   }
 
   async #sleep(key, until) {

@@ -31,7 +31,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bedrock_compute::ComputeConfig;
-use bedrock_compute::runtime::RustExecutor;
 use bedrock_gateway::GatewayConfig;
 use bedrock_gateway::d1::{READ, WRITE};
 use bedrock_lib::actors::{self, ActorId, Dc, Regions, Topology, topology_key};
@@ -109,17 +108,14 @@ fn compute_name(ip: &str) -> String {
 fn compute(ip: &'static str) -> NodeHandle {
     let name = compute_name(ip);
     spawn(&name.clone(), ip, move || {
-        bedrock_compute::run(
-            ComputeConfig {
-                node: node(&compute_name(ip), ip),
-                relays: addresses(&RELAYS),
-                sockets: Default::default(),
-                sibling_relays: BTreeMap::new(),
-                workerd: None,
-                compiled: None,
-            },
-            Arc::new(RustExecutor::new([])),
-        )
+        bedrock_compute::run(ComputeConfig {
+            node: node(&compute_name(ip), ip),
+            relays: addresses(&RELAYS),
+            sockets: Default::default(),
+            sibling_relays: BTreeMap::new(),
+            workerd: None,
+            compiled: None,
+        })
     })
 }
 

@@ -120,7 +120,7 @@ fn a_binding_names_one_target() {
     };
     assert!(mixed(["B", "ASSETS"]).settings().is_ok());
     assert!(mixed(["B", "B"]).settings().is_err());
-    // A Durable Object, D1, KV or workflow binding reaches its owner's data, so it needs one.
+    // A Durable Object, D1, KV, queue or workflow binding reaches its owner's data, so it needs one.
     let unowned = |deployment| Deployment {
         owner: String::new(),
         ..deployment

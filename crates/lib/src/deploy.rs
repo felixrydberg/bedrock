@@ -235,7 +235,9 @@ pub struct Binding {
     /// The namespace ID of a KV binding (#191 / S-24), whose record is at `kv/namespaces/{id}` in Quicksilver.
     #[prost(string, tag = "6")]
     pub kv: String,
-    // Tag 7 is the queue binding's (#120).
+    /// The queue ID of a producer binding (S-12, #120), whose record is at `queue/{id}` in Quicksilver.
+    #[prost(string, tag = "7")]
+    pub queue: String,
     /// The actor namespace (`actor_ns/{id}`) of a workflow binding (#122 / S-14).
     #[prost(string, tag = "8")]
     pub workflow: String,
@@ -244,9 +246,15 @@ pub struct Binding {
 impl Binding {
     /// What the binding names that belongs to a tenant: at most one is set.
     fn targets(&self) -> impl Iterator<Item = &String> {
-        [&self.durable_object, &self.d1, &self.kv, &self.workflow]
-            .into_iter()
-            .filter(|target| !target.is_empty())
+        [
+            &self.durable_object,
+            &self.d1,
+            &self.kv,
+            &self.queue,
+            &self.workflow,
+        ]
+        .into_iter()
+        .filter(|target| !target.is_empty())
     }
 }
 
@@ -286,7 +294,7 @@ impl Deployment {
                 .any(|b| b.targets().next().is_some())
         {
             return Err(Status::data_loss(
-                "a Durable Object, D1, KV or workflow binding needs the deployment's owner",
+                "a Durable Object, D1, KV, queue or workflow binding needs the deployment's owner",
             ));
         }
         let targets = |b: &Binding| b.targets().count() + usize::from(b.assets);

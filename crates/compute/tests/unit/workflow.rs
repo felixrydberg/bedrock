@@ -20,7 +20,7 @@ export default {
       try { await call(); seen[name] = "answered"; } catch (e) { seen[name] = e.message; }
     };
     await fails("missing", () => env.WF.get("one"));
-    const made = await env.WF.create({ id: "one", params: { n: 2 } });
+    const made = await env.WF.create({ id: "one", params: { n: 2, nap: 5000 } });
     seen.id = made.id;
     seen.queued = await made.status();
     await fails("twice", () => env.WF.create({ id: "one" }));
@@ -44,7 +44,7 @@ export class Main extends WorkflowEntrypoint {
       step.do("pair", instant, async () => { await ran(this.env, "do:pair:1"); return 1n; }),
       step.do("pair", instant, async () => { await ran(this.env, "do:pair:2"); }),
     ]);
-    await step.sleep("nap", 300);
+    await step.sleep("nap", event.payload.nap ?? 300);
     const third = await step.do("last", instant, async () => { await ran(this.env, "do:last:1"); return first.n + first.pad.length; });
     return { at: first.at.getTime(), pair: [typeof pair[0], typeof pair[1]], third, id: event.instanceId };
   }
@@ -73,6 +73,8 @@ export class Failing extends WorkflowEntrypoint {
     await fails("final", () => step.do("final", async () => { await ran(this.env, "final"); throw new NonRetryableError("never"); }));
     await fails("timeout", () => step.do("slow", { retries: { limit: 0, delay: 0 }, timeout: 50 }, () => new Promise(() => {})));
     await fails("large", () => step.do("large", { retries: { limit: 0, delay: 0 } }, async () => "x".repeat(2 << 20)));
+    await step.do("named", { retries: { limit: 0 } }, () => { throw Object.assign(new Error(), { name: "N".repeat(5000) }); })
+      .catch((e) => { out.named = e.name.length; });
     await fails("long", () => step.do("long", { timeout: "15 minutes" }, async () => 1));
     await fails("past", () => step.sleepUntil("past", new Date(5)));
     // The sleep that lost the race does not hold the instance.
@@ -90,6 +92,15 @@ export class Late extends WorkflowEntrypoint {
   async run(event, step) {
     await new Promise((done) => setTimeout(done, 10_500));
     return step.do("late", async () => "done");
+  }
+}
+
+// Two last steps side by side, with room for one.
+export class Full extends WorkflowEntrypoint {
+  async run(event, step) {
+    for (let i = 0; i < 1023; i++) await step.sleep(`${i}`, 0);
+    const last = await Promise.allSettled([step.sleep("a", 0), step.sleep("b", 0)]);
+    return last.map((step) => step.reason?.message ?? "slept").join();
   }
 }
 
@@ -472,7 +483,8 @@ async fn workflows_retry_time_out_and_fail() {
     fire("Main", &actor).await;
     assert_eq!((actor.alarm(), actor.runs().get("do:last:1")), (at, None));
     // The sleep's alarm, twice.
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    let left = at.unwrap().saturating_sub(bedrock_lib::wall_ms());
+    tokio::time::sleep(Duration::from_millis(left + 10)).await;
     for _ in 0..2 {
         fire("Main", &actor).await;
         assert_eq!(actor.runs()["do:last:1"], 1);
@@ -483,7 +495,14 @@ async fn workflows_retry_time_out_and_fail() {
 
     // A status that waited behind a running event, and one that failed otherwise.
     for (refusal, says) in [
-        (crate::sandbox::WAITED, json!({"status": "running"})),
+        (crate::sandbox::BUSY, json!({"status": "running"})),
+        (
+            crate::sandbox::WAITED,
+            json!(format!(
+                "handler failed: aborted: {}",
+                crate::sandbox::WAITED
+            )),
+        ),
         ("KV is down", json!("handler failed: aborted: KV is down")),
     ] {
         let worker = Arc::new(Caller {
@@ -524,6 +543,7 @@ async fn workflows_retry_time_out_and_fail() {
         r#"\"final\":\"NonRetryableError: never\""#,
         r#"\"timeout\":\"Error: the step ran past its timeout"#,
         r#"\"large\":\"RangeError: "#,
+        r#"\"named\":4096"#,
         r#"\"long\":\"TypeError: invalid duration 15 minutes"#,
         r#"\"past\":\"RangeError: cannot sleep until"#,
         r#"\"race\":\"quick\""#,
@@ -537,6 +557,16 @@ async fn workflows_retry_time_out_and_fail() {
         (runs["flaky"], runs["bad"], runs["final"]),
         (3, 3, 1),
         "{runs:?}"
+    );
+
+    let actor = Actor::new(usize::MAX, false);
+    method(&loaded, "Full", &actor, "create", r#"["a",["u"]]"#).await;
+    while alarm(&loaded, "Full", &actor).await == Ok(true) {}
+    let status = method(&loaded, "Full", &actor, "status", r#"["a",[]]"#).await;
+    let status = status.to_string();
+    assert!(
+        status.contains("slept,a workflow has at most 1024 steps"),
+        "{status}"
     );
 
     // Stopped outside its steps each time, as by a memory limit: it fails, instead of running for ever.
