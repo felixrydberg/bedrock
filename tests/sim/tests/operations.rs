@@ -619,7 +619,7 @@ async fn replaced_disk() -> Vec<String> {
     client
         .spawn(async move {
             let peers = Peers::new(&Admin::new());
-            let mut head = 0;
+            let mut head = 0u64;
             for n in 0..KEYS {
                 let written = harness::until_some(
                     "a write",
@@ -641,7 +641,10 @@ async fn replaced_disk() -> Vec<String> {
                     },
                 )
                 .await;
-                head = String::from_utf8_lossy(&written.1).trim().parse().unwrap();
+                head = String::from_utf8_lossy(&written.1)
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap();
             }
             // Asked directly, without a minimum revision, as a caller with an older routing table would.
             let get = |n: u64| {
