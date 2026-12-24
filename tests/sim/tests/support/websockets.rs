@@ -580,6 +580,15 @@ impl Fixture {
             .push(self.second.clone());
         self.control.revision.fetch_add(1, Ordering::SeqCst);
     }
+    /// Publishes a host that is gone: nothing listens at its address.
+    pub fn publish_gone_holder(&self) {
+        let gone = rp::Member {
+            address: "http://127.0.0.1:1".into(),
+            ..self.second.clone()
+        };
+        self.control.computes.lock().unwrap().push(gone);
+        self.control.revision.fetch_add(1, Ordering::SeqCst);
+    }
     pub async fn new(executor: Arc<dyn Executor>, limits: Limits) -> Self {
         Self::new_with_gateways(executor, limits, 2).await
     }

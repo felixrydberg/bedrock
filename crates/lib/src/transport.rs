@@ -409,7 +409,8 @@ pub fn host_of(addr: &str) -> &str {
 /// Whether `status` proves that the peer did not take the call, so that it may be sent elsewhere: connecting failed, the
 /// TLS handshake included, or the peer closed the connection with a GOAWAY that leaves the call out (RFC 9113 §6.8; h2
 /// fails only calls it had not sent yet, or that came after the last one the peer took, with the peer's GOAWAY). A
-/// connection that broke proves nothing. The proof is lost once a peer passes the status on.
+/// connection that broke proves nothing, nor does hyper's `Canceled`: from 1.13 on it also covers a call whose headers
+/// may just have gone out. The proof is lost once a peer passes the status on.
 pub fn unsent(status: &Status) -> bool {
     #[cfg(not(madsim))]
     {

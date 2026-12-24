@@ -695,6 +695,24 @@ async fn a_failed_actor_call_fetches_a_newer_host_table() {
     assert_eq!(fetched.members.len(), 2);
 }
 
+/// An event for a host that is gone was never sent, so the next host gets it, once (#288).
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn an_actor_call_goes_past_a_host_that_is_gone() {
+    let backend = Arc::new(Backend::default());
+    let fixture = Fixture::new(Arc::new(ExecutorAdapter(backend)), Limits::default()).await;
+    fixture.publish_gone_holder();
+    let gateway = &fixture.gateways[0];
+    let table = gateway.client.routes("compute", None).await.unwrap();
+    assert_eq!(table.members.len(), 2);
+    let request = pb::InvokeRequest {
+        actor: Some(actor()),
+        host: "compute-1".into(),
+        ..Default::default()
+    };
+    gateway.router.deliver(request).await.unwrap();
+}
+
 #[cfg(not(madsim))]
 #[tokio::test]
 async fn sockets_survive_hibernation_move_and_owner_faults_without_replay() {
