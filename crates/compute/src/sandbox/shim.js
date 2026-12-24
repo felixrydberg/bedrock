@@ -118,10 +118,14 @@ async function dispatch(meta, request, settings, call) {
   if (!o) {
     const Class = user[object.class];
     if (typeof Class !== "function") throw new Error(`the bundle exports no class ${object.class}`);
+    // Fails the event, whose alarm stays: a rollback then finds the object as it was.
+    if (Class.prototype instanceof WorkflowEntrypoint !== object.workflow) {
+      throw new Error(`the class ${object.class} is ${object.workflow ? "not " : ""}a workflow`);
+    }
     o = { key, ready: Promise.resolve(), blocking: 0 };
     const args = [state(o, object.id), makeEnv(settings, caller)];
     const instance =
-      Class.prototype instanceof WorkflowEntrypoint ? construct(Workflow, ...args, Class) : construct(Class, ...args);
+      object.workflow ? construct(Workflow, ...args, Class) : construct(Class, ...args);
     o.instance = instance;
     objects.set(key, o);
   }

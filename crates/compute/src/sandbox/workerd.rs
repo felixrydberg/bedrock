@@ -698,7 +698,10 @@ async fn send(
             class,
             id,
             instance,
-        } => json!({ "object": { "class": class, "id": id, "instance": instance } }),
+            workflow,
+        } => {
+            json!({ "object": { "class": class, "id": id, "instance": instance, "workflow": workflow } })
+        }
     };
     meta["url"] = json!(request.url);
     meta["target"] = target;

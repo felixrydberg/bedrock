@@ -55,7 +55,7 @@
 //! then the object gives its storage up. A caller's hop allows 60 s from the send, cold start included, so a cold start
 //! before a long event can end the hop first, with a transport error. The adapter bounds CPU stalls and memory by killing the
 //! process, so every event running there fails with that limit. Ops already committed stay. An alarm a limit stopped is
-//! retried after 2 to 64 s and dropped after [`ALARM_RETRIES`] retries; a CPU or memory kill counts for every alarm it
+//! retried after 2 to 64 s and dropped after [`ALARM_RETRIES`] retries, a workflow's never; a CPU or memory kill counts for every alarm it
 //! stopped, also one another event caused, as the host cannot tell whose it was. Setting or clearing an alarm, or
 //! completing it, starts the count anew. A stub `fetch` to an object that waits for this
 //! event (itself, or one that called it) is refused, as it would wait on its own input gate; two events that call each
@@ -152,10 +152,12 @@ pub enum Target {
     Worker,
     /// Object `id` of the exported Durable Object class `class`, in this wake of it: a new `instance` per
     /// [`Executor::start`], so an object woken again never sees an earlier wake's in-memory state.
+    /// `workflow` says whether the class must be a workflow (#122 / S-14).
     Object {
         class: String,
         id: String,
         instance: u64,
+        workflow: bool,
     },
 }
 
@@ -794,7 +796,6 @@ impl SandboxExecutor {
         restart: Option<(String, u64)>,
     ) -> Result<Running, Error> {
         let mut object = None;
-        let mut kind = 0;
         let (target, worker, deployment, min_revision, storage) = match spec {
             ExecutionSpec::Worker {
                 worker,
@@ -819,9 +820,9 @@ impl SandboxExecutor {
                     class: namespace.class,
                     id: actor.id,
                     instance: self.instances.fetch_add(1, Ordering::Relaxed),
+                    workflow: actor.kind == Kind::Workflow as i32,
                 };
                 object = Some((actor.namespace, namespace.owner));
-                kind = actor.kind;
                 let (deployment, revision) = restart.unwrap_or_default();
                 (
                     target,
@@ -853,7 +854,7 @@ impl SandboxExecutor {
         Ok(Running {
             loaded,
             arrived: None,
-            restart: object.is_some().then(|| (self.clone(), worker, kind)),
+            restart: object.is_some().then(|| (self.clone(), worker)),
             revision,
             owner: String::new(),
             callers: Vec::new(),
@@ -895,8 +896,8 @@ struct Running {
     host: Arc<Host>,
     /// When the event about to run reached this host.
     arrived: Option<tokio::time::Instant>,
-    /// What an object restarts with: its executor, its Worker and its actor kind. `None` for a Worker.
-    restart: Option<(SandboxExecutor, String, i32)>,
+    /// What an object restarts with: its executor and its Worker. `None` for a Worker.
+    restart: Option<(SandboxExecutor, String)>,
     /// The deployments revision this instance has seen: a lagging replica never takes it back to an older deployment.
     revision: u64,
     /// The tenant that sent it, and the objects whose events wait for it.
@@ -1038,8 +1039,7 @@ impl Instance for Running {
 
     /// Restarts an object on its Worker's active deployment if that is another one (module docs).
     async fn refresh(&mut self) -> Result<(), Error> {
-        let (Some((executor, worker, kind)), Some((namespace, id))) =
-            (&self.restart, &self.host.object)
+        let (Some((executor, worker)), Some((namespace, id))) = (&self.restart, &self.host.object)
         else {
             return Ok(());
         };
@@ -1057,7 +1057,11 @@ impl Instance for Running {
             actor: pb::Actor {
                 namespace: namespace.clone(),
                 id: id.clone(),
-                kind: *kind,
+                kind: if self.workflow() {
+                    Kind::Workflow
+                } else {
+                    Kind::Do
+                } as i32,
             },
             storage: storage.clone(),
         };
@@ -1100,7 +1104,7 @@ impl Instance for Running {
                 && self.pending(at_ms)?
                 && self.host.storage()?.serving()
             {
-                strike(self.host.storage()?, at_ms).await?;
+                strike(self.host.storage()?, at_ms, self.workflow()).await?;
             }
             return Err(error);
         }
@@ -1114,6 +1118,10 @@ impl Instance for Running {
 }
 
 impl Running {
+    fn workflow(&self) -> bool {
+        matches!(self.target, Target::Object { workflow: true, .. })
+    }
+
     /// Whether the alarm that fired is still set: the handler wrote none, not even at the same time.
     fn pending(&self, at_ms: u64) -> Result<bool, Error> {
         let storage = self.host.storage()?;
@@ -1141,8 +1149,9 @@ async fn set_alarm(storage: &Storage, at_ms: Option<u64>) -> Result<(), Error> {
 }
 
 /// Counts a limit stop of the alarm at `at_ms` and moves it, or drops it after the last retry, in one entry. The count
-/// is of this alarm: a row whose time is not the alarm's is left from an earlier one.
-async fn strike(storage: &Storage, at_ms: u64) -> Result<(), Error> {
+/// is of this alarm: a row whose time is not the alarm's is left from an earlier one. With `keep` it is never dropped: a
+/// workflow without its alarm would never go on, and its engine counts the stops of its own code.
+async fn strike(storage: &Storage, at_ms: u64, keep: bool) -> Result<(), Error> {
     let at = at_ms.cast_signed();
     let strikes: u32 = storage
         .sql(|tx| {
@@ -1155,7 +1164,8 @@ async fn strike(storage: &Storage, at_ms: u64) -> Result<(), Error> {
         .await?
         .map_err(sql)?
         .unwrap_or(0);
-    let next = (strikes < ALARM_RETRIES).then(|| bedrock_lib::wall_ms() + (2000 << strikes));
+    let next = (keep || strikes < ALARM_RETRIES)
+        .then(|| bedrock_lib::wall_ms() + (2000 << strikes.min(ALARM_RETRIES)));
     storage
         .sql_with_alarm(
             |tx| {

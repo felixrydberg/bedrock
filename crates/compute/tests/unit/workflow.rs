@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use super::*;
 
 const BUNDLE: &str = r#"
-import { WorkflowEntrypoint } from "cloudflare:workers";
+import { DurableObject, WorkflowEntrypoint } from "cloudflare:workers";
 import { NonRetryableError } from "cloudflare:workflows";
 
 export default {
@@ -91,6 +91,10 @@ export class Late extends WorkflowEntrypoint {
     await new Promise((done) => setTimeout(done, 10_500));
     return step.do("late", async () => "done");
   }
+}
+
+export class Plain extends DurableObject {
+  alarm() {}
 }
 
 // Its event ends outside a step, every time.
@@ -203,6 +207,7 @@ fn target(class: &str) -> Target {
         class: class.into(),
         id: "id".into(),
         instance: WAKES.fetch_add(1, Ordering::Relaxed),
+        workflow: true,
     }
 }
 
@@ -359,6 +364,37 @@ async fn a_recorded_step_never_runs_again_wherever_its_event_stops() {
         }
     }
     assert!(next > 16, "the workflow has only {next} ops");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A deployment whose class is of the wrong kind fails the event, so the host keeps the alarm, and a rollback goes on.
+#[tokio::test]
+async fn a_class_of_the_wrong_kind_runs_nothing() {
+    let Some((sandbox, bundle, dir)) = launch("bwk").await else {
+        return;
+    };
+    let loaded = sandbox.launch(bundle).await.unwrap();
+    let actor = Actor::new(usize::MAX, false);
+    method(&loaded, "Main", &actor, "create", CREATE).await;
+    let at = actor.alarm();
+    let mut object = target("Main");
+    if let Target::Object { workflow, .. } = &mut object {
+        *workflow = false;
+    }
+    for (target, says) in [
+        (target("Plain"), "the class Plain is not a workflow"),
+        (object, "the class Main is a workflow"),
+    ] {
+        match loaded.call(&target, Call::Alarm(0), actor.clone()).await {
+            Err(Error::Handler(detail)) => assert!(detail.contains(says), "{detail}"),
+            other => panic!("{target:?} answered {other:?}"),
+        }
+        assert_eq!((actor.alarm(), actor.runs().len()), (at, 0));
+    }
+    while alarm(&loaded, "Main", &actor).await == Ok(true) {}
+    let status = method(&loaded, "Main", &actor, "status", r#"["a",[]]"#).await;
+    assert!(status.to_string().contains("\"complete\""), "{status}");
+    drop(loaded);
     let _ = std::fs::remove_dir_all(dir);
 }
 

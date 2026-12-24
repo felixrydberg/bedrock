@@ -936,6 +936,31 @@ async fn limits() {
                 (10, 0),
                 "three runs, then six retries of the alarm set again"
             );
+
+            // A workflow's alarm outlives as many stops: without it the instance would never go on.
+            let flow = pb::Actor {
+                namespace: "flow".into(),
+                kind: Kind::Workflow as i32,
+                ..object()
+            };
+            let ask = async |url: &str| {
+                let request = pb::HttpRequest {
+                    url: url.into(),
+                    ..Default::default()
+                };
+                let awake = host.acquire(&flow).await.unwrap();
+                let reply = awake.request(sent("tenant", &request)).await.unwrap();
+                let body = pb::HttpResponse::decode(reply.as_slice()).unwrap().body;
+                String::from_utf8(body).unwrap().parse::<u64>().unwrap()
+            };
+            ask("https://object/doom").await;
+            // Seven runs take 126.5 s, and the next is 128 s later.
+            for _ in 0..150 {
+                let _ = host.acquire(&flow).await;
+                sleep(Duration::from_secs(1)).await;
+            }
+            assert_eq!(ask("https://object/alarms").await, 7);
+            assert_ne!(ask("https://object/alarm-at").await, 0);
         })
         .await
         .unwrap();
