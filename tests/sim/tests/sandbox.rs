@@ -1414,10 +1414,12 @@ async fn workflow_calls() {
             assert_eq!(ran.load(Ordering::SeqCst), 1, "the recorded step ran again");
 
             // Restarted in its step: that one is stopped, and the new run does not wait for it.
+            let awake = host.acquire(&flow()).await.unwrap();
             run(Request::Restart).await.unwrap();
             until(&host, "running").await;
             sleep(Duration::from_secs(1)).await;
             assert_eq!(ran.load(Ordering::SeqCst), 2);
+            assert!(awake.serving(), "a restart stopped the run it began");
             let restarted = bedrock_lib::monotonic_now();
             run(Request::Restart).await.unwrap();
             while ran.load(Ordering::SeqCst) == 2 {

@@ -691,20 +691,25 @@ impl Awake {
             .storage()
             .ok_or_else(|| fenced("the instance no longer serves"))?;
         let now = bedrock_lib::wall_ms();
-        let run =
-            storage.sql_moving_alarm(None, |tx| crate::sandbox::workflow::call(tx, &call, now));
-        let reply = tokio::time::timeout(event_timeout(self.kind), run)
+        // An event that takes the gate only after this transaction belongs to the run that it starts.
+        let run = storage.sql_moving_alarm(None, |tx| {
+            let (reply, alarm) = crate::sandbox::workflow::call(tx, &call, now)?;
+            Ok(((reply, self.instance.try_lock().is_err()), alarm))
+        });
+        let (reply, held) = tokio::time::timeout(event_timeout(self.kind), run)
             .await
             .map_err(|_| fenced("the call ran longer than any caller waits"))??
             .map_err(|e| Error::Handler(format!("SQL: {e}")))?;
-        // Before the stop: the writer is released only once no clone is left.
-        drop(storage);
-        if !self.serving() {
+        // Not `self.serving()`: the call is committed also if another one has stopped the actor since.
+        if !storage.serving() {
             return Err(fenced("the writer stopped serving during the call"));
         }
+        // Before the stop: the writer is released only once no clone is left.
+        drop(storage);
         use bedrock_lib::workflow::{Reply, Request};
         if matches!(call, Request::Terminate | Request::Restart)
             && reply == Reply::Done
+            && held
             && self.instance.try_lock().is_err()
         {
             drop(self.stop().await);

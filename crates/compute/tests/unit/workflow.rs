@@ -35,12 +35,12 @@ export default {
     if (path === "/batch") {
       const some = (result) => ({ created: result.created.map((i) => i.id), errors: result.errors });
       await env.WF.create({ id: "old" });
-      await fails("array", () => env.WF.createBatch([{ id: "new" }]));
       await fails("both", () => env.WF.createBatch({ count: 1, instances: [] }));
       await fails("none", () => env.WF.createBatch({ count: 0 }));
       await fails("invalid", () => env.WF.createBatch({ instances: [{ id: "new" }, { id: "-" }] }));
       await fails("untouched", () => env.WF.get("new"));
       seen.batch = some(await env.WF.createBatch({ instances: [{ id: "new" }, { id: "new" }, { id: "f", params: () => 1 }, { id: "old" }] }));
+      seen.array = (await env.WF.createBatch([{ id: "old" }, { id: "g", params: () => 1 }, { id: "a" }, { id: "a" }])).map((i) => i.id);
       seen.count = some(await env.WF.createBatch({ count: 3, params: 1 })).created.length;
       return Response.json(seen);
     }
@@ -503,7 +503,10 @@ async fn workflows_retry_time_out_and_fail() {
         "{seen}"
     );
     assert_eq!(seen["queued"], json!({"status": "queued"}));
-    assert_eq!(seen["twice"], "the workflow instance one already exists");
+    assert_eq!(
+        seen["twice"],
+        "(instance.already_exists) the workflow instance one already exists"
+    );
     assert!(
         seen["name"].as_str().unwrap().contains("instance ID"),
         "{seen}"
@@ -636,6 +639,7 @@ async fn a_binding_controls_its_instances_and_creates_batches() {
     );
     let seen = ask(&loaded, &Actor::new(usize::MAX, false), "/batch").await;
     assert_eq!(seen["batch"]["created"], json!(["new"]), "{seen}");
+    assert_eq!(seen["array"], json!(["a"]), "{seen}");
     let codes: Vec<_> = (seen["batch"]["errors"].as_array().unwrap().iter())
         .map(|e| (e["index"].clone(), e["id"].clone(), e["code"].clone()))
         .collect();
@@ -646,7 +650,7 @@ async fn a_binding_controls_its_instances_and_creates_batches() {
     );
     assert_eq!(seen["count"], 3);
     assert_eq!(seen["untouched"], "the workflow instance does not exist");
-    for refused in ["array", "both", "none", "invalid"] {
+    for refused in ["both", "none", "invalid"] {
         assert_ne!(seen[refused], "answered", "{seen}");
     }
     drop(loaded);

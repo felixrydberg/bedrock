@@ -710,7 +710,13 @@ function workflow(binding, call) {
       return handle;
     },
     async createBatch(batched) {
-      if (Array.isArray(batched)) throw new Error("createBatch() with an array is not supported: pass { instances }");
+      // The deprecated form answers only the instances it created, and nothing of a taken ID or parameters it cannot store.
+      if (Array.isArray(batched)) {
+        const { created, errors } = await this.createBatch({ instances: batched });
+        const failed = errors.find(({ code }) => code === 10001);
+        if (failed) throw new Error(failed.message);
+        return created;
+      }
       const { instances, count, params } = batched ?? {};
       if ((instances === undefined) === (count === undefined)) throw new TypeError("createBatch() takes either `instances` or `count`");
       const entries = instances ?? (Number.isInteger(count) && count <= 100 ? Array(Math.max(count, 0)).fill({ params }) : []);
@@ -1050,7 +1056,7 @@ function state(o, id) {
 // renamed step is a new one and runs; the record of a step no longer in the code is ignored. Steps that run side by side
 // need names of their own: which of two with the same name comes first may differ in a replay.
 //
-// Not supported yet: a step inside a step, rollbacks, `restart({ from })`, the array form of `createBatch`, and retention.
+// Not supported yet: a step inside a step, rollbacks, `restart({ from })`, and retention.
 // A step's `timeout` is at most 14 minutes, and a step its host's death stops has used an attempt. The function of a step
 // that timed out is not stopped, as on Cloudflare: it may still act while the event runs. An event for a wait beside a
 // running step reaches it once that step has ended, as the end of a sleep does.

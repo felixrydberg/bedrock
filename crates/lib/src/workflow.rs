@@ -3,10 +3,9 @@
 //! transaction beside the actor's input gate, so none waits for a running step.
 //!
 //! Parameters, event payloads, results and errors are texts in the encoding of `compute`'s `shim.js`, which keeps what
-//! JSON cannot, such as dates. [`from_json`] encodes a JSON value.
+//! JSON cannot, such as dates.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 /// `InvokeRequest::rpc` of these calls.
 pub const RPC: &str = "workflow";
@@ -68,21 +67,6 @@ pub fn valid_id(id: &str) -> bool {
 pub fn valid_type(kind: &str) -> bool {
     (1..=100).contains(&kind.len())
         && (kind.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
-/// `value` in the shim's encoding, where an array is a tagged value.
-pub fn from_json(value: &Value) -> String {
-    fn walk(value: &Value) -> Value {
-        match value {
-            Value::Array(items) => json!(["a", items.iter().map(walk).collect::<Vec<_>>()]),
-            Value::Object(fields) => {
-                let fields: Vec<_> = fields.iter().map(|(k, v)| json!([k, walk(v)])).collect();
-                json!(["o", fields])
-            }
-            plain => plain.clone(),
-        }
-    }
-    walk(value).to_string()
 }
 
 #[cfg(test)]
