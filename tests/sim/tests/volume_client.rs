@@ -6,6 +6,8 @@
 //! - A claim at an epoch not reserved at a quorum never opens: with one slot repaired and one down, no slot is claimed.
 //! - Reads never return state older than the commit point, while the nearest slot falls behind.
 //! - Deleting an actor whose holder crashed mid-commit waits out its lease, and no later claim opens it (#137 / S-05b).
+//! - Two slots that hold an actor as another kind refuse a claim at once; one with an entry that never committed does not
+//!   keep the actor from opening (#243).
 //! - A seed replays its trace.
 //!
 //! The simulated network has no TLS, so calls carry no `Caller`; `crates/volume/tests/unit/serve.rs` checks callers.
@@ -591,6 +593,87 @@ async fn deleted(fingerprint: &Fingerprint, next: &mut usize, engines: &[Arc<Sim
     Handle::current().kill(second.id());
 }
 
+/// #243: a call that names the actor as another kind is refused, also with a slot down. Then slot 0 alone holds an entry
+/// of the other kind that never committed: the actor still opens, whether the other two slots refuse its first epoch at
+/// the reservation or, as when another claim came in between, at the claim.
+async fn other_kind(
+    fingerprint: &Fingerprint,
+    next: &mut usize,
+    engines: &[Arc<SimEngine>],
+    nodes: &[NodeHandle],
+) {
+    let case = *next;
+    *next += 1;
+    let other = pb::Actor {
+        kind: 1,
+        ..actor(case)
+    };
+    let key = store::claim_key(&store::Actor::new(&other).unwrap());
+    let edit = |i: usize, edit: &dyn Fn(&mut pb::ClaimRecord)| {
+        let bytes = engines[i].get(&key).unwrap().unwrap();
+        let mut claim = pb::ClaimRecord::decode(bytes.as_slice()).unwrap();
+        edit(&mut claim);
+        engines[i].put(&key, &claim.encode_to_vec()).unwrap();
+    };
+    let node = compute(2 * case);
+    // Opens, checks that `n` commits are there, commits one more, and lets every slot take it.
+    let serve = |n: u64| {
+        node.spawn(async move {
+            let host = host("kinds");
+            let writer = match Writer::open(host.clone(), actor(case), slots(), 0).await {
+                Ok(writer) => writer,
+                Err(error) => panic!("the actor did not open after {n} commits: {error}"),
+            };
+            let read = writer.read(vec![b"k".to_vec()]).await.unwrap();
+            assert_eq!(number(&read[0]).unwrap_or(0), n);
+            writer
+                .commit(change("k", n + 1), None, n + 1)
+                .await
+                .unwrap();
+            sleep(Duration::from_secs(1)).await;
+            let epoch = writer.epoch();
+            writer.release(n + 1).await.unwrap();
+            sleep(Duration::from_secs(1)).await;
+            epoch
+        })
+    };
+    let mut epochs = vec![serve(0).await.unwrap()];
+    for down in [false, true] {
+        if down {
+            Handle::current().kill(nodes[0].id());
+        }
+        let other = other.clone();
+        let refused = node
+            .spawn(async move { Writer::open(host("kinds"), other, slots(), 0).await.err() })
+            .await
+            .unwrap();
+        assert!(
+            matches!(refused, Some(Error::WrongKind)),
+            "slot down {down}: {refused:?}"
+        );
+    }
+    Handle::current().restart(nodes[0].id());
+    sleep(Duration::from_secs(6)).await;
+
+    edit(0, &|claim| {
+        *claim = pb::ClaimRecord {
+            epoch: 1,
+            reserved: 1,
+            end: Some(pb::LogEnd { seq: 1, epoch: 1 }),
+            kind: other.kind,
+            ..Default::default()
+        }
+    });
+    epochs.push(serve(1).await.unwrap());
+    for i in [1, 2] {
+        edit(i, &|claim| claim.reserved = 0);
+    }
+    epochs.push(serve(2).await.unwrap());
+    assert!(epochs.is_sorted_by(|a, b| a < b), "{epochs:?}");
+    fingerprint.mix(("other kind", epochs));
+    Handle::current().kill(node.id());
+}
+
 async fn scenario() -> u64 {
     let fingerprint = Fingerprint::new();
     let engines: Vec<Arc<SimEngine>> = (0..3)
@@ -612,6 +695,7 @@ async fn scenario() -> u64 {
     flushed_point(&fingerprint, &mut next, &engines, &nodes).await;
     unreserved(&fingerprint, &mut next, &engines, &nodes).await;
     deleted(&fingerprint, &mut next, &engines).await;
+    other_kind(&fingerprint, &mut next, &engines, &nodes).await;
     for node in &nodes {
         Handle::current().kill(node.id());
     }

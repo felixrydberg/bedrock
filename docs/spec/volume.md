@@ -63,7 +63,8 @@ after a disk wipe. S-03 (#111), S-04 (#112) and S-06 (#114) implement it.
   committed. The claim check alone keeps `KindKept`; the reservation check keeps a refused call from using up an epoch.
   A claim that wrote no entry fixes nothing. The first kind to commit an entry keeps the actor: the slots
   cannot tell which kind was meant (`NeverOther` shows it). A slot that alone took an entry of a kind that then lost
-  refuses the actor's kind until a repair replaces its log. Meanwhile the actor needs both other slots, and wiping one
+  refuses the actor's kind until a repair replaces its log. So the holder takes `WrongKind` as final only from two
+  slots, and otherwise claims again above the epochs it saw. Meanwhile the actor needs both other slots, and wiping one
   of them leaves it without a quorum for good. The model checks safety only, so no invariant covers this.
 
 Messages are abstract. A grant the holder has received stays counted after the slot that sent it is wiped or hands

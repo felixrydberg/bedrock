@@ -16,7 +16,7 @@ use super::host::Host;
 use super::slot::{
     ATTEMPTS, CHUNK_PAGES, Error, FENCE, HEARTBEAT, LOG_PAGE, LOG_PAGE_BYTES, MAX_ENTRY_BYTES,
     RETRY, SCAN_LIMIT, Slot, WINDOW_BYTES, WINDOW_ENTRIES, buried, call, call_moving, counts,
-    gather, not_imported, quorum, refused, slot_of, too_large, transient,
+    gather, not_imported, other_kind, quorum, refused, slot_of, too_large, transient,
 };
 use super::state::{Shared, State, late_heartbeats, lease, replicate};
 
@@ -154,24 +154,20 @@ impl Writer {
             });
             let answers = gather(reserves, |a| quorum(a) >= 2).await;
             buried(kind, &answers)?;
+            other_kind(&answers)?;
             let mut seen = epoch;
             let mut unimported = false;
-            let mut wrong_kind = false;
             for (_, answer) in &answers {
                 if let Ok(answer) = answer {
                     if refused(answer) == Some(Refusal::StaleVersion) {
                         return Err(Error::StaleVersion);
                     }
                     unimported |= refused(answer) == Some(Refusal::NotImported);
-                    wrong_kind |= refused(answer) == Some(Refusal::WrongKind);
                     let slot = slot_of(answer);
                     seen = seen.max(slot.reserved).max(slot.epoch);
                 }
             }
             if quorum(&answers) < 2 {
-                if wrong_kind {
-                    return Err(Error::WrongKind);
-                }
                 // An import needs only two slots, so the third may refuse while the other two grant.
                 if unimported && unimported_before {
                     return Err(not_imported());
@@ -197,6 +193,7 @@ impl Writer {
                 });
             let answers = gather(claims, |a| quorum(a) >= 2).await;
             buried(kind, &answers)?;
+            other_kind(&answers)?;
             if quorum(&answers) >= 2 {
                 let granted = answers.iter().filter(|(_, a)| counts(a)).map(|(i, a)| {
                     (
@@ -264,7 +261,6 @@ impl Writer {
                         return Err(Error::Held(slot.holder.unwrap_or_default()));
                     }
                     Some(Refusal::StaleVersion) => return Err(Error::StaleVersion),
-                    Some(Refusal::WrongKind) => return Err(Error::WrongKind),
                     Some(Refusal::Deleted) => {}
                     Some(Refusal::NotImported) => unimported = true,
                     _ => seen = seen.max(slot.reserved).max(slot.epoch),
