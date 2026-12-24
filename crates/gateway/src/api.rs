@@ -1,11 +1,11 @@
 //! The management and data APIs of a cell Gateway, under the Cloudflare paths, on the public listener under the Host
-//! `api_host`: D1 ([`crate::d1`]), Queues ([`crate::queues`]), Workflows ([`crate::workflows`]) and `DELETE workers/durable_objects/namespaces/{id}` with
-//! permission `workers:write` ([`crate::namespaces`], #245). Any other Host is deployment traffic
-//! ([`crate::deployments`]), whose paths these routes never shadow.
+//! `api_host`: D1 ([`crate::d1`]), Queues ([`crate::queues`]), Workflows ([`crate::workflows`]) and
+//! `DELETE workers/durable_objects/namespaces/{id}` with permission `workers:write` ([`crate::namespaces`], #245). Any
+//! other Host is deployment traffic ([`crate::deployments`]), whose paths these routes never shadow.
 //!
 //! - **Admission.** Every request carries an API key (`Authorization: Bearer`), which [`Gateway::admit`] checks before the
-//!   body is read. `{account}` must be the key's tenant. Another tenant's database or queue answers 404, like one that
-//!   does not exist. The listener is plain HTTP, so keys are readable on the way unless TLS ends in front of it.
+//!   body is read. `{account}` must be the key's tenant. Another tenant's database, queue or workflow answers 404, like
+//!   one that does not exist. The listener is plain HTTP, so keys are readable on the way unless TLS ends in front of it.
 //!   A key's `allowed_ips` is checked against the TCP peer, so behind a proxy that hides the client's address it admits
 //!   or refuses the proxy, and only the proxy can restrict clients by address.
 //! - **Management** writes the records ([`bedrock_lib::records`]) through the write API, so it needs `write_token`;

@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use tonic::Status;
 
 use crate::api::{Admit, Api, rfc3339, success};
+use crate::namespaces::unreadable;
 
 /// The API-key permission to list and show instances.
 pub const READ: &str = "workflows:read";
@@ -35,17 +36,11 @@ fn entry(cursor: &str) -> Result<Entry, Status> {
         .and_then(|(created, id)| {
             Some(Entry {
                 id: id.into(),
-                created_ms: created.parse().ok()?,
+                // SQLite's integers are signed: the index could not compare with a larger one.
+                created_ms: u64::try_from(created.parse::<i64>().ok()?).ok()?,
             })
         })
         .ok_or_else(|| Status::invalid_argument("invalid cursor"))
-}
-
-fn unreadable(error: actors::Error) -> Status {
-    match error {
-        actors::Error::Read(code, detail) => Status::new(code, detail),
-        error => Status::data_loss(error.to_string()),
-    }
 }
 
 impl Api {
@@ -116,3 +111,7 @@ impl Api {
         Ok(success(shown.into(), Some(info)))
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/workflows.rs"]
+mod tests;

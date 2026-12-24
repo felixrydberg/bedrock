@@ -36,7 +36,7 @@ const PAUSE: Duration = Duration::from_secs(1);
 /// How long a delete keeps passing before it answers unavailable.
 const DEADLINE: Duration = Duration::from_secs(30);
 
-fn unreadable(error: actors::Error) -> Status {
+pub(crate) fn unreadable(error: actors::Error) -> Status {
     match error {
         actors::Error::Read(code, detail) => Status::new(code, detail),
         error => Status::data_loss(error.to_string()),
