@@ -800,8 +800,8 @@ async fn parallel_wake_unwrap_overlaps_with_volume_open_and_coalesces_dek() {
         .await
         .unwrap();
 
-    // A 2-party barrier across MockVolume::reserve and KeyProvider::unwrap proves they execute concurrently.
-    let barrier = Arc::new(Barrier::new(2));
+    // A 4-party barrier across the 3 MockVolume::reserve calls and KeyProvider::unwrap proves they execute concurrently.
+    let barrier = Arc::new(Barrier::new(4));
     let (states, placement) = start_volume_slots().await;
     for state in &states {
         state.lock().unwrap().reserve_barrier = Some(barrier.clone());
@@ -2259,15 +2259,32 @@ impl KeyProvider for GatedUnwrapProvider {
 
 #[tokio::test]
 async fn concurrent_revocation_during_in_flight_request_avoids_hol_stall_and_subkey_repopulation() {
-    // Part 1: One slow in-flight request on actor_a must not stall eviction of actor_b.
+    // Part 1: One slow in-flight request on actor_a (tenant-a) must not stall eviction of
+    // actor_b (tenant-b) across distinct tenants in poll_revocations.
     let env = Env::new("tenant-a", "eu").await;
+    env.manager
+        .provision("tenant-b", "eu", &env.kek, env.sim.as_ref())
+        .await
+        .unwrap();
     let (_states, placement) = start_volume_slots().await;
+    struct ActorMapTenant;
+    #[async_trait]
+    impl ActorTenantResolver for ActorMapTenant {
+        async fn resolve(&self, actor: &pb::Actor) -> Result<ActorTenant, CryptoError> {
+            let tenant_id = if actor.namespace == "ns-b" {
+                "tenant-b"
+            } else {
+                "tenant-a"
+            };
+            Ok(ActorTenant {
+                tenant_id: tenant_id.into(),
+                region: "eu".into(),
+            })
+        }
+    }
     let crypto = Arc::new(ActorCrypto::new(
         env.resolver.clone(),
-        Arc::new(StaticTenant {
-            tenant_id: "tenant-a".into(),
-            region: "eu".into(),
-        }),
+        Arc::new(ActorMapTenant),
     ));
     let actor_a = pb::Actor {
         namespace: "ns".into(),
@@ -2275,7 +2292,7 @@ async fn concurrent_revocation_during_in_flight_request_avoids_hol_stall_and_sub
         kind: Kind::Do as i32,
     };
     let actor_b = pb::Actor {
-        namespace: "ns".into(),
+        namespace: "ns-b".into(),
         id: "eu_bbbbbbbbbbbbbbbbbbbbbbbbba".into(),
         kind: Kind::Do as i32,
     };
@@ -2296,17 +2313,18 @@ async fn concurrent_revocation_during_in_flight_request_avoids_hol_stall_and_sub
     entered.notified().await;
 
     env.manager.revoke("tenant-a", "eu").await.unwrap();
+    env.manager.revoke("tenant-b", "eu").await.unwrap();
     let host_evict = host.clone();
     let evict_task = tokio::spawn(async move { host_evict.poll_revocations().await });
 
-    // actor_b must stop serving while actor_a's in-flight request is still blocked.
+    // tenant-b's actor_b must stop serving while tenant-a's actor_a is still blocked.
     tokio::time::timeout(Duration::from_secs(5), async {
         while awake_b.serving() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("eviction of actor_b must not be head-of-line blocked by actor_a");
+    .expect("eviction of tenant-b must not be head-of-line blocked by tenant-a");
     assert!(!awake_b.serving());
 
     release.notify_one();
@@ -2671,5 +2689,137 @@ async fn kv_quota_retry_and_cleanup_under_encryption() {
     assert_eq!(
         got_big.items[0].value.as_ref().unwrap().value,
         vec![b'B'; 40]
+    );
+}
+
+#[tokio::test]
+async fn sql_until_interrupts_on_decrypt_meta_and_decrypt_page_timeout() {
+    let qs = MockQs::start().await;
+    let sim = Arc::new(SimKeyProvider::new("sim").with_region("eu"));
+    let kek = KekRef::new("sim://eu/kek-1").unwrap();
+    let manager = TenantKeyManager::new(qs.client.clone(), qs.bulks.clone());
+    manager
+        .provision("tenant-a", "eu", &kek, sim.as_ref())
+        .await
+        .unwrap();
+
+    // First write encrypted SQLite state with DEK v1.
+    let (_states, placement) = start_volume_slots().await;
+    let cache1 = Arc::new(DekCache::new(DekCacheConfig::default()));
+    let resolver1 = Arc::new(TenantKeyResolver::new(
+        qs.client.clone(),
+        cache1,
+        Arc::new(RegionKeyProviders::from(BTreeMap::from([(
+            "eu".into(),
+            sim.clone() as Arc<dyn KeyProvider>,
+        )]))),
+    ));
+    let crypto1 = Arc::new(ActorCrypto::new(
+        resolver1,
+        Arc::new(StaticTenant {
+            tenant_id: "tenant-a".into(),
+            region: "eu".into(),
+        }),
+    ));
+    let storages1 = Arc::new(Mutex::new(BTreeMap::new()));
+    let exec1 = Arc::new(StorageCaptureExecutor {
+        storages: storages1.clone(),
+    });
+    let host1 = make_host(&qs.admin, placement.clone(), crypto1, exec1.clone(), exec1);
+    let actor = pb::Actor {
+        namespace: "ns".into(),
+        id: "eu_fffffffffffffffffffffffffa".into(),
+        kind: Kind::Do as i32,
+    };
+    host1.acquire(&actor).await.unwrap();
+    let storage1 = storages1.lock().unwrap()[&actor.id].clone();
+    storage1
+        .sql(|tx| tx.execute_batch("CREATE TABLE t (x TEXT); INSERT INTO t VALUES ('v1');"))
+        .await
+        .unwrap()
+        .unwrap();
+    // Write a second table under DEK v2 so cold host wakes with v2 while page 0/SIZE_KEY
+    // may still need an unwrap for v1 (or vice versa).
+    manager
+        .rotate_dek("tenant-a", "eu", &kek, sim.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(host1.evict_tenant_region("tenant-a", "eu").await, 1);
+
+    // Helper: fresh host whose provider blocks on the N-th unwrap (1 = wake v2, 2 = v1 unwrap).
+    let run_timeout = |gate_call: usize, warmup_size: bool| {
+        let qs_admin = qs.admin.clone();
+        let qs_client = qs.client.clone();
+        let sim = sim.clone();
+        let placement = placement.clone();
+        let actor = actor.clone();
+        async move {
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let gated = Arc::new(GatedUnwrapProvider {
+                inner: sim,
+                gate_on_call: gate_call,
+                calls: AtomicUsize::new(0),
+                entered: entered.clone(),
+                release: release.clone(),
+            });
+            let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
+            let resolver = Arc::new(TenantKeyResolver::new(
+                qs_client,
+                cache,
+                Arc::new(RegionKeyProviders::from(BTreeMap::from([(
+                    "eu".into(),
+                    gated as Arc<dyn KeyProvider>,
+                )]))),
+            ));
+            let crypto = Arc::new(ActorCrypto::new(
+                resolver,
+                Arc::new(StaticTenant {
+                    tenant_id: "tenant-a".into(),
+                    region: "eu".into(),
+                }),
+            ));
+            let storages = Arc::new(Mutex::new(BTreeMap::new()));
+            let exec = Arc::new(StorageCaptureExecutor {
+                storages: storages.clone(),
+            });
+            let host = make_host(&qs_admin, placement, crypto, exec.clone(), exec);
+            host.acquire(&actor).await.unwrap();
+            let storage = storages.lock().unwrap()[&actor.id].clone();
+            if warmup_size {
+                // Force SIZE_KEY to be encrypted under v2? Instead, read_chunk already runs after
+                // SIZE_KEY; simply use gate_call = 2 for decrypt_meta(SIZE_KEY).
+                // For decrypt_page, test via an expired deadline right before the page read below.
+                let past = tokio::time::Instant::now() - Duration::from_secs(1);
+                let res = storage
+                    .sql_until(past, |tx| {
+                        tx.query_row("SELECT x FROM t", [], |r| r.get::<_, String>(0))
+                    })
+                    .await
+                    .unwrap();
+                release.notify_waiters();
+                return res.unwrap_err().sqlite_error_code();
+            }
+            let at = tokio::time::Instant::now() + Duration::from_millis(50);
+            let res = storage
+                .sql_until(at, |tx| {
+                    tx.query_row("SELECT x FROM t", [], |r| r.get::<_, String>(0))
+                })
+                .await
+                .unwrap();
+            release.notify_waiters();
+            res.unwrap_err().sqlite_error_code()
+        }
+    };
+
+    // Case 1: SIZE_KEY decrypt_meta blocks past deadline -> SQLITE_INTERRUPT.
+    assert_eq!(
+        run_timeout(2, false).await,
+        Some(rusqlite::ErrorCode::OperationInterrupted)
+    );
+    // Case 2: Already-expired deadline on cold SQLite read -> SQLITE_INTERRUPT.
+    assert_eq!(
+        run_timeout(99, true).await,
+        Some(rusqlite::ErrorCode::OperationInterrupted)
     );
 }

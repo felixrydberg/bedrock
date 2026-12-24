@@ -138,17 +138,20 @@ impl<B: Bulks> TenantKeyManager<B> {
 
     /// Re-wraps every key version under `new_kek_ref` without changing `key_version` or rewriting data.
     ///
-    /// Calls [`KeyProvider::rewrap`] when `new_kek_ref` matches an entry's current `kek_ref`, or
-    /// `unwrap` + `wrap` when migrating to a different `kek_ref`. Refuses revoked records and
-    /// returns [`CryptoError::NotFound`] when missing.
+    /// Resolves destination and source [`KeyProvider`]s through `providers` for `region`. Calls
+    /// [`KeyProvider::rewrap`] when `new_kek_ref` matches an entry's current `kek_ref`, or unwraps
+    /// via the entry's resolved source provider and wraps via the destination provider when
+    /// migrating to a different `kek_ref`. Refuses revoked records and returns
+    /// [`CryptoError::NotFound`] when missing.
     pub async fn rotate_kek(
         &self,
         tenant_id: &str,
         region: &str,
         new_kek_ref: &KekRef,
-        provider: &dyn KeyProvider,
+        providers: &RegionKeyProviders,
     ) -> Result<TenantKeyRecord, CryptoError> {
         let path = tenant_key_path(tenant_id, region)?;
+        let dest_provider = providers.resolve(region, new_kek_ref)?;
         let key = path.clone().into_bytes();
         let mut at = 0;
 
@@ -166,10 +169,13 @@ impl<B: Bulks> TenantKeyManager<B> {
                 let current_kek = KekRef::new(&entry.kek_ref)?;
                 let current_wrapped = WrappedDek::new(entry.wrapped_dek.clone())?;
                 let rewrapped = if &current_kek == new_kek_ref {
-                    provider.rewrap(&current_kek, &current_wrapped).await?
+                    dest_provider.rewrap(&current_kek, &current_wrapped).await?
                 } else {
-                    let dek = provider.unwrap(&current_kek, &current_wrapped).await?;
-                    provider.wrap(new_kek_ref, &dek).await?
+                    let source_provider = providers.resolve(region, &current_kek)?;
+                    let dek = source_provider
+                        .unwrap(&current_kek, &current_wrapped)
+                        .await?;
+                    dest_provider.wrap(new_kek_ref, &dek).await?
                 };
                 entry.kek_ref = new_kek_ref.as_str().to_owned();
                 entry.wrapped_dek = rewrapped.into_bytes();
@@ -206,6 +212,15 @@ impl<B: Bulks> TenantKeyManager<B> {
         for _ in 0..PLANS {
             let (existing, rev) = read_with_retry(&self.client, tenant_id, region, at).await?;
             let mut record = existing.ok_or_else(|| CryptoError::NotFound(path.clone()))?;
+            if let Some((ref wrapped, created_at_ms)) = prepared_wrapped
+                && record.versions.iter().any(|entry| {
+                    entry.kek_ref == kek_ref.as_str()
+                        && entry.wrapped_dek == wrapped.as_bytes()
+                        && entry.created_at_ms == created_at_ms
+                })
+            {
+                return Ok(record);
+            }
             if record.key_state()? == KeyState::Revoked {
                 return Err(CryptoError::Revoked {
                     tenant: tenant_id.to_owned(),

@@ -28,7 +28,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -67,6 +67,14 @@ const RUNTIME_MB: u64 = 64;
 const PING_AFTER: Duration = Duration::from_millis(20);
 /// The CPU a process may burn after its last call ended, plus a tenth of the time since: garbage collection, not work.
 const LEFT_BEHIND: Duration = Duration::from_secs(1);
+/// Fixed child file descriptor carrying the RAM-only settings JSON (vars + decrypted secrets).
+const SETTINGS_FD: libc::c_int = 3;
+/// Directory passed to `workerd serve -I` so `embed "/<SETTINGS_FD>"` reads the inherited descriptor.
+#[cfg(target_os = "linux")]
+const SETTINGS_FD_DIR: &str = "/proc/self/fd";
+/// Directory passed to `workerd serve -I` so `embed "/<SETTINGS_FD>"` reads the inherited descriptor.
+#[cfg(not(target_os = "linux"))]
+const SETTINGS_FD_DIR: &str = "/dev/fd";
 
 pub struct Workerd {
     config: WorkerdConfig,
@@ -74,15 +82,71 @@ pub struct Workerd {
     reclaim: std::sync::Once,
 }
 
-/// Overwrites `path` with zeros, flushes data to storage, and unlinks it.
-fn scrub_and_remove(path: &Path) {
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-    {
-        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+/// Creates an anonymous, RAM-only, close-on-exec file descriptor backed by `memfd_create`.
+#[cfg(target_os = "linux")]
+fn create_ram_file() -> std::io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: `memfd_create` takes a valid NUL-terminated name pointer and flags; returns a new owned fd or -1.
+    let fd = unsafe { libc::memfd_create(c"bedrock-settings".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a newly created, open, exclusively owned descriptor returned by `memfd_create`.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Creates an immediately unlinked, close-on-exec POSIX shared-memory descriptor on non-Linux Unix.
+#[cfg(not(target_os = "linux"))]
+fn create_ram_file() -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    static NEXT_SHM: AtomicU64 = AtomicU64::new(0);
+    loop {
+        // Keep the name within macOS's 31-byte PSHMNAMLEN limit.
+        let name = std::ffi::CString::new(format!(
+            "/bs{:x}-{:x}",
+            std::process::id(),
+            NEXT_SHM.fetch_add(1, Ordering::Relaxed)
+        ))
+        .expect("shm name contains no interior NUL");
+        // SAFETY: `name` is a valid NUL-terminated C string; `shm_open` returns a new owned fd or -1.
+        let fd = unsafe {
+            libc::shm_open(
+                name.as_ptr(),
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                continue;
+            }
+            return Err(err);
+        }
+        // SAFETY: `fd` is a newly created, open, exclusively owned descriptor returned by `shm_open`.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        // Unlink immediately so the shared-memory object has no persistent name.
+        // SAFETY: `name` is a valid NUL-terminated C string.
+        let _ = unsafe { libc::shm_unlink(name.as_ptr()) };
+        // Ensure the original fd is close-on-exec; only `SETTINGS_FD` is inherited in `pre_exec`.
+        // SAFETY: `file` owns a valid open descriptor.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return Ok(file);
+    }
+}
+
+/// Overwrites a RAM-only settings descriptor's contents with zeros, truncates it to zero bytes, and closes it.
+fn scrub_and_close(mut file: std::fs::File) {
+    use std::io::{Seek, SeekFrom};
+    use std::os::fd::AsRawFd;
+    let len = file
+        .metadata()
+        .map(|m| m.len())
+        .or_else(|_| file.seek(SeekFrom::End(0)))
+        .unwrap_or(0);
+    if len > 0 && file.seek(SeekFrom::Start(0)).is_ok() {
         let zeros = [0u8; 4096];
         let mut remaining = len;
         while remaining > 0 {
@@ -92,9 +156,39 @@ fn scrub_and_remove(path: &Path) {
             }
             remaining -= chunk as u64;
         }
-        let _ = file.sync_data();
     }
-    let _ = std::fs::remove_file(path);
+    // SAFETY: `file` owns a valid open descriptor for the duration of this call.
+    while unsafe { libc::ftruncate(file.as_raw_fd(), 0) } < 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+    {}
+    drop(file);
+}
+
+/// RAII wrapper around the RAM-only settings descriptor that scrubs and closes it on drop.
+struct SettingsFd(Option<std::fs::File>);
+
+impl SettingsFd {
+    fn new(contents: &[u8]) -> std::io::Result<Self> {
+        use std::io::{Seek, SeekFrom};
+        let mut settings = Self(Some(create_ram_file()?));
+        let file = settings.0.as_mut().expect("settings fd open");
+        file.write_all(contents)?;
+        file.seek(SeekFrom::Start(0))?;
+        Ok(settings)
+    }
+
+    fn as_raw_fd(&self) -> libc::c_int {
+        use std::os::fd::AsRawFd;
+        self.0.as_ref().expect("settings fd open").as_raw_fd()
+    }
+}
+
+impl Drop for SettingsFd {
+    fn drop(&mut self) {
+        if let Some(file) = self.0.take() {
+            scrub_and_close(file);
+        }
+    }
 }
 
 /// Removes the bundle directories of hosts that are gone (a crash runs no `Drop`); a live host's stay.
@@ -118,7 +212,6 @@ fn reclaim(root: &Path) {
             && pid > 0
             && gone(pid)
         {
-            scrub_and_remove(&entry.path().join("settings.json"));
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -220,7 +313,7 @@ impl Sandbox for Workerd {
         }
         let limits = settings.limits.unwrap_or_default();
         let memory = u64::from(limits.memory_mb());
-        // Secrets are merged solely into this ephemeral isolate config; never persisted or logged.
+        // Secrets are merged solely into a RAM-only descriptor for this isolate; never written to disk or logged.
         let merged_vars = bundle.secrets.merge_vars(&settings.vars);
         let mut env = json!({
             "vars": merged_vars.as_map(),
@@ -242,17 +335,7 @@ impl Sandbox for Workerd {
             }
         }
         drop(merged_vars);
-        let settings_path = dir.join("settings.json");
-        {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&settings_path)
-                .map_err(io("files"))?;
-            file.write_all(&env_bytes).map_err(io("files"))?;
-        }
+        let settings_fd = SettingsFd::new(&env_bytes).map_err(io("settings"))?;
         drop(env_bytes);
         for (name, contents) in [
             ("shim.js", SHIM.as_bytes()),
@@ -267,12 +350,14 @@ impl Sandbox for Workerd {
         let mut command = Command::new(&self.config.binary);
         command
             .arg("serve")
+            .arg("-I")
+            .arg(SETTINGS_FD_DIR)
             .arg(dir.join("config.capnp"))
             .arg("--experimental")
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(io("log"))?)
             .stderr(log);
-        die_with_host(&mut command);
+        configure_child(&mut command, settings_fd.as_raw_fd());
         let child = command.spawn().map_err(io("spawn"))?;
         let pid = child.id();
         *process.lock() = Some(child);
@@ -292,7 +377,7 @@ impl Sandbox for Workerd {
         let sock = process.dir.join("worker.sock");
         while UnixStream::connect(&sock).await.is_err() {
             if !process.alive() || bedrock_lib::monotonic_now() > deadline {
-                scrub_and_remove(&settings_path);
+                drop(settings_fd);
                 if let Some(limit) = process.limit_hit().await {
                     return Err(Error::Limit(limit));
                 }
@@ -301,8 +386,8 @@ impl Sandbox for Workerd {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // workerd has embedded `settings.json` into isolate memory; scrub and unlink it from disk now.
-        scrub_and_remove(&settings_path);
+        // workerd has embedded the RAM-only settings descriptor into isolate memory; scrub and close it now.
+        drop(settings_fd);
         // It listens before it has run the bundle's top level: wait for that too, so a kill while loading fails the
         // launch. The stall limit runs out first, so code that spins there is stopped by it, not retried on another host.
         let deadline = deadline + limits.cpu_stall();
@@ -475,38 +560,56 @@ async fn watchdog(
     }
 }
 
-/// The child is killed when the host dies, even by SIGKILL, which runs no `Drop`. Linux ties this to the thread that
-/// spawns the child: a launch on a thread that exits first loses its process, which the next call finds dead and
-/// launches again.
-#[cfg(target_os = "linux")]
-fn die_with_host(command: &mut Command) {
+/// Configures the forked child before exec: maps the RAM-only settings descriptor onto [`SETTINGS_FD`], and on Linux
+/// disables core dumps and ties the child's lifetime to this host thread (`PR_SET_PDEATHSIG`).
+///
+/// Linux ties `PR_SET_PDEATHSIG` to the thread that spawns the child: a launch on a thread that exits first loses its
+/// process, which the next call finds dead and launches again. On non-Linux Unix (macOS development), children have no
+/// `PR_SET_PDEATHSIG` and may outlive SIGKILL.
+fn configure_child(command: &mut Command, settings_fd: libc::c_int) {
     use std::os::unix::process::CommandExt;
+    #[cfg(target_os = "linux")]
     let host = std::process::id();
     // SAFETY: between fork and exec the closure makes only async-signal-safe calls and does not allocate.
     unsafe {
         command.pre_exec(move || {
-            // No core dump of a process the backstop aborts: it holds a tenant's memory.
-            let none = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            if libc::setrlimit(libc::RLIMIT_CORE, &none) != 0
-                || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
+            #[cfg(target_os = "linux")]
             {
-                return Err(std::io::Error::last_os_error());
+                // No core dump of a process the backstop aborts: it holds a tenant's memory.
+                let none = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::setrlimit(libc::RLIMIT_CORE, &none) != 0
+                    || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // The host may have died before the prctl took effect.
+                if libc::getppid() as u32 != host {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
             }
-            // The host may have died before the prctl took effect.
-            if libc::getppid() as u32 != host {
-                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            if settings_fd == SETTINGS_FD {
+                // `dup2(fd, fd)` is a no-op and preserves `FD_CLOEXEC`; clear it explicitly.
+                if libc::fcntl(SETTINGS_FD, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            } else {
+                loop {
+                    if libc::dup2(settings_fd, SETTINGS_FD) >= 0 {
+                        break;
+                    }
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::EINTR) {
+                        return Err(err);
+                    }
+                }
             }
             Ok(())
         });
     }
 }
-
-// ponytail: other unix hosts (macOS development) keep orphans after a SIGKILL.
-#[cfg(not(target_os = "linux"))]
-fn die_with_host(_: &mut Command) {}
 
 /// The workerd config: the shim as the main module, the bundle beside it, and the host as the `HOST` service.
 fn config(dir: &Path, date: &str, memory_mb: u64) -> String {
@@ -527,7 +630,7 @@ const config :Workerd.Config = (
       compatibilityFlags = ["nodejs_compat"],
       bindings = [
         (name = "HOST", service = "host"),
-        (name = "BEDROCK", json = embed "settings.json"),
+        (name = "BEDROCK", json = embed "/{SETTINGS_FD}"),
       ],
     )),
     (name = "host", external = (address = "unix:{dir}/host.sock", http = ())),
@@ -600,8 +703,6 @@ impl Drop for Process {
         for task in [&self.server, &self.watchdog].into_iter().flatten() {
             task.abort();
         }
-        // Scrub `settings.json` (which holds merged plaintext secrets) before removing the directory.
-        scrub_and_remove(&self.dir.join("settings.json"));
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }

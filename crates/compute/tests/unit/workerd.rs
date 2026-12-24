@@ -2495,3 +2495,180 @@ async fn socket_handlers_run_through_workerd() {
     drop(loaded);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn config_embeds_ram_only_settings_fd() {
+    let rendered = config(Path::new("/tmp/b1-0"), "2025-09-01", 128);
+    assert!(
+        rendered.contains(&format!(
+            r#"(name = "BEDROCK", json = embed "/{SETTINGS_FD}"),"#
+        )),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("settings.json"), "{rendered}");
+}
+
+#[test]
+fn settings_fd_is_rewound_and_scrubbed_on_drop() {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::fd::FromRawFd;
+
+    let payload = b"{\"vars\":{\"API_TOKEN\":\"super-secret-ram-only-token-9f8e7d\"}}";
+    let settings_fd = SettingsFd::new(payload).unwrap();
+    // SAFETY: `settings_fd` owns a valid open descriptor; `dup` returns a new owned fd or -1.
+    let dup_fd = unsafe { libc::dup(settings_fd.as_raw_fd()) };
+    assert!(
+        dup_fd >= 0,
+        "dup failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `dup_fd` is a newly created, open, exclusively owned descriptor returned by `dup`.
+    let mut probe = unsafe { std::fs::File::from_raw_fd(dup_fd) };
+
+    // `SettingsFd::new` leaves the descriptor rewound to offset 0.
+    let mut read_back = Vec::new();
+    probe.read_to_end(&mut read_back).unwrap();
+    assert_eq!(read_back, payload);
+
+    // Dropping `SettingsFd` scrubs the backing RAM object with zeros and truncates it.
+    drop(settings_fd);
+    probe.seek(SeekFrom::Start(0)).unwrap();
+    let mut after = Vec::new();
+    probe.read_to_end(&mut after).unwrap();
+    if cfg!(target_os = "linux") {
+        assert!(after.is_empty(), "expected truncated memfd, got {after:?}");
+    } else {
+        assert!(
+            after.iter().all(|b| *b == 0),
+            "expected scrubbed shm object, got {after:?}"
+        );
+    }
+}
+
+/// Recursively checks `root`: fails if any entry is named `settings.json` or any regular file contains any needle.
+/// Returns `true` if `config.capnp` was seen anywhere under `root`.
+fn assert_no_secrets_on_disk(root: &Path, needles: &[&[u8]]) -> bool {
+    let mut saw_config = false;
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    for entry in entries {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        assert_ne!(
+            entry.file_name(),
+            "settings.json",
+            "settings.json must never be written to disk: {}",
+            path.display()
+        );
+        let file_type = entry.file_type().unwrap();
+        if file_type.is_dir() {
+            saw_config |= assert_no_secrets_on_disk(&path, needles);
+        } else if file_type.is_file() {
+            if entry.file_name() == "config.capnp" {
+                saw_config = true;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            for needle in needles {
+                assert!(
+                    !bytes.windows(needle.len()).any(|window| window == *needle),
+                    "secret bytes leaked into {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    saw_config
+}
+
+const SECRETS_BUNDLE: &str = r#"
+export default {
+  async fetch(request, env) {
+    return Response.json({
+      plain: env.PLAIN,
+      secret: env.API_TOKEN,
+      overridden: env.SHARED,
+    });
+  },
+};
+"#;
+
+/// Merged `vars` and decrypted `secrets` reach a real workerd through the RAM-only descriptor without ever writing
+/// `settings.json` or secret bytes anywhere under `workerd.dir`.
+#[tokio::test]
+async fn secrets_reach_workerd_without_touching_disk() {
+    let Some(binary) = binary() else {
+        eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("bwk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sandbox = Workerd::new(WorkerdConfig {
+        binary,
+        dir: dir.clone(),
+        compatibility_date: "2025-09-01".into(),
+    });
+    let secret_value = "super-secret-ram-only-token-9f8e7d";
+    let override_secret = "override-secret-ram-only-4c2b1a";
+    let needles = [secret_value.as_bytes(), override_secret.as_bytes()];
+    let settings = Settings {
+        vars: [
+            ("PLAIN".to_owned(), "visible-var".to_owned()),
+            ("SHARED".to_owned(), "plain-value".to_owned()),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let secrets = bedrock_lib::crypto::secrets::ResolvedSecrets::new(
+        [
+            ("API_TOKEN".to_owned(), secret_value.to_owned()),
+            ("SHARED".to_owned(), override_secret.to_owned()),
+        ]
+        .into(),
+    );
+    let loaded = sandbox
+        .launch(Arc::new(Bundle {
+            hash: Hash::of(SECRETS_BUNDLE.as_bytes()),
+            code: Bytes::from_static(SECRETS_BUNDLE.as_bytes()),
+            settings,
+            compiled: None,
+            secrets,
+        }))
+        .await
+        .unwrap();
+
+    // While the Worker is running: bundle files exist, `settings.json` does not, and no file holds secret bytes.
+    assert!(
+        assert_no_secrets_on_disk(&dir, &needles),
+        "expected active bundle config.capnp under {}",
+        dir.display()
+    );
+
+    let reply = loaded
+        .call(
+            &Target::Worker,
+            request("GET", "https://example.com/", ""),
+            Arc::new(Memory::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Json>(&reply.body).unwrap(),
+        json!({
+            "plain": "visible-var",
+            "secret": secret_value,
+            "overridden": override_secret,
+        })
+    );
+
+    assert!(assert_no_secrets_on_disk(&dir, &needles));
+
+    drop(loaded);
+    assert!(
+        std::fs::read_dir(&dir).unwrap().next().is_none(),
+        "a stopped bundle left its files"
+    );
+    assert!(!assert_no_secrets_on_disk(&dir, &needles));
+    let _ = std::fs::remove_dir_all(dir);
+}

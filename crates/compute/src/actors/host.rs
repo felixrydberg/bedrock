@@ -328,19 +328,22 @@ impl ActorHost {
                 ));
             }
         }
-        let mut evicted = 0;
-        for (tenant_id, region) in pairs {
+        let checks = pairs.into_iter().map(|(tenant_id, region)| async move {
             match self.0.crypto.is_revoked(&tenant_id, &region).await {
                 Ok(true) | Err(CryptoError::Revoked { .. }) => {
-                    evicted += self.evict_tenant_region(&tenant_id, &region).await;
+                    self.evict_tenant_region(&tenant_id, &region).await
                 }
-                Ok(false) => {}
+                Ok(false) => 0,
                 Err(error) => {
                     tracing::warn!(%error, tenant = %tenant_id, region = %region, "revocation poll failed");
+                    0
                 }
             }
-        }
-        evicted
+        });
+        futures_util::future::join_all(checks)
+            .await
+            .into_iter()
+            .sum()
     }
 
     /// Spawns a background task polling revocations every `interval` until aborted or the host drops.

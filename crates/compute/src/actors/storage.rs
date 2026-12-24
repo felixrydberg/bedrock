@@ -285,12 +285,13 @@ impl Storage {
             let size = match size.first().and_then(|v| v.value.as_deref()) {
                 None => 0,
                 Some(bytes) => {
-                    let raw = match self.0.keys.decrypt_meta(SIZE_KEY, bytes).await {
-                        Ok(plain) => plain,
-                        Err(err) => {
+                    let raw = match within(at, self.0.keys.decrypt_meta(SIZE_KEY, bytes)).await {
+                        Some(Ok(plain)) => plain,
+                        Some(Err(err)) => {
                             self.handle_crypto_error(&err);
                             return Err(crypto_error_to_volume(err));
                         }
+                        None => return interrupted(),
                     };
                     u64::from_be_bytes(raw.as_slice().try_into().map_err(|_| {
                         Error::Rpc(Status::data_loss("the SQLite size key is not 8 bytes"))
@@ -329,14 +330,19 @@ impl Storage {
                             (<[u8; 4]>::try_from(value.key.as_slice()), value.value)
                         {
                             let page_no = u32::from_be_bytes(n);
-                            let plain = match self.0.keys.decrypt_page(page_no, &bytes).await {
-                                Ok(plain) => plain,
-                                Err(err) => {
-                                    lock(&pages).evict(CACHE_PAGES);
-                                    self.handle_crypto_error(&err);
-                                    return Err(crypto_error_to_volume(err));
-                                }
-                            };
+                            let plain =
+                                match within(at, self.0.keys.decrypt_page(page_no, &bytes)).await {
+                                    Some(Ok(plain)) => plain,
+                                    Some(Err(err)) => {
+                                        lock(&pages).evict(CACHE_PAGES);
+                                        self.handle_crypto_error(&err);
+                                        return Err(crypto_error_to_volume(err));
+                                    }
+                                    None => {
+                                        lock(&pages).evict(CACHE_PAGES);
+                                        return interrupted();
+                                    }
+                                };
                             decrypted.push((page_no, plain));
                         }
                     }

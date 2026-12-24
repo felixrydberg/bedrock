@@ -747,6 +747,129 @@ async fn check() -> Vec<String> {
     // A delete rerun after it finished changes nothing.
     full.delete(WORKER, id, &site).await.unwrap();
     trace.push(format!("{id} deleted at {released}"));
+
+    // Activation refuses missing/invalid/mismatched secret bundles and mismatched cron owners.
+    let api = WriteApi {
+        addresses: vec![format!("{API}:7002")],
+        token: TOKEN.into(),
+        tls: None,
+    };
+    let qs_ns = deploy::NAMESPACE;
+    let secret_worker = "w-sec";
+    let sec_dep = Deployment {
+        worker_id: secret_worker.into(),
+        state: deploy::State::Live as i32,
+        owner: "tenant-a".into(),
+        settings: prost::Message::encode_to_vec(&deploy::Settings {
+            secrets_version: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    api.commit(
+        bedrock_lib::datasets::capabilities::QUICKSILVER,
+        qs_ns,
+        vec![(
+            deploy::deployment_key("d-sec").unwrap(),
+            Some(prost::Message::encode_to_vec(&sec_dep)),
+        )],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        full.activate(secret_worker, "d-sec").await,
+        Err(Error::Invalid(_))
+    ));
+    let sec_key = deploy::secrets_key(secret_worker, 1).unwrap();
+    api.commit(
+        bedrock_lib::datasets::capabilities::QUICKSILVER,
+        qs_ns,
+        vec![(sec_key.clone(), Some(vec![0xff]))],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        full.activate(secret_worker, "d-sec").await,
+        Err(Error::Invalid(_))
+    ));
+    let mut bundle = deploy::WorkerSecretsBundle {
+        tenant_id: "tenant-b".into(),
+        worker_id: secret_worker.into(),
+        version: 1,
+        ciphertext: vec![1, 2, 3],
+        wrapped_deks: std::collections::BTreeMap::from([("eu".into(), vec![4, 5, 6])]),
+        kek_refs: std::collections::BTreeMap::from([("eu".into(), "sim://eu/kek".into())]),
+        home_region: "eu".into(),
+        pinned: false,
+        created_at_ms: 1,
+    };
+    api.commit(
+        bedrock_lib::datasets::capabilities::QUICKSILVER,
+        qs_ns,
+        vec![(
+            sec_key.clone(),
+            Some(prost::Message::encode_to_vec(&bundle)),
+        )],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        full.activate(secret_worker, "d-sec").await,
+        Err(Error::Invalid(_))
+    ));
+    bundle.tenant_id = "tenant-a".into();
+    api.commit(
+        bedrock_lib::datasets::capabilities::QUICKSILVER,
+        qs_ns,
+        vec![(sec_key, Some(prost::Message::encode_to_vec(&bundle)))],
+        None,
+    )
+    .await
+    .unwrap();
+    full.activate(secret_worker, "d-sec").await.unwrap();
+
+    let cron_worker = "w-cron-owner";
+    let cron_actor_id = "eu_ownercheckactor";
+    let cron_dep = Deployment {
+        worker_id: cron_worker.into(),
+        state: deploy::State::Live as i32,
+        owner: "tenant-b".into(),
+        settings: prost::Message::encode_to_vec(&deploy::Settings {
+            crons: vec!["* * * * *".into()],
+            cron_region: "eu".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    api.commit(
+        bedrock_lib::datasets::capabilities::QUICKSILVER,
+        qs_ns,
+        vec![
+            (
+                deploy::deployment_key("d-cron-owner").unwrap(),
+                Some(prost::Message::encode_to_vec(&cron_dep)),
+            ),
+            (
+                deploy::cron_key(cron_worker).unwrap(),
+                Some(cron_actor_id.as_bytes().to_vec()),
+            ),
+            (
+                deploy::cron_owner_key(cron_actor_id).unwrap(),
+                Some(b"tenant-a".to_vec()),
+            ),
+        ],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        full.activate(cron_worker, "d-cron-owner").await,
+        Err(Error::Invalid(_))
+    ));
+    trace.push("activation preconditions enforced".into());
     trace
 }
 

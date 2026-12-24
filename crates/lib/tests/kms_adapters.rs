@@ -888,7 +888,7 @@ mod http_tests {
         #[allow(clippy::disallowed_methods)]
         std::fs::write(token_file.path(), "  s.token-v1\n").unwrap();
 
-        let provider = OpenBaoTransit::new(OpenBaoTransitConfig {
+        let provider = OpenBaoTransit::new_insecure_for_tests(OpenBaoTransitConfig {
             region: "eu-central-1".into(),
             addr,
             mount: "transit".into(),
@@ -1103,7 +1103,7 @@ mod http_tests {
             .with_state(state.clone());
         let (addr, server) = spawn_mock(app).await;
 
-        let provider = AwsKmsProvider::new(AwsKmsConfig {
+        let provider = AwsKmsProvider::new_insecure_for_tests(AwsKmsConfig {
             region: "eu-central-1".into(),
             endpoint_override: Some(addr),
             access_key_id: Zeroizing::new("AKIATEST".into()),
@@ -1229,7 +1229,7 @@ mod http_tests {
             )
         );
 
-        let provider_80 = AwsKmsProvider::new(AwsKmsConfig {
+        let provider_80 = AwsKmsProvider::new_insecure_for_tests(AwsKmsConfig {
             endpoint_override: Some("http://KMS.LOCAL:80".into()),
             ..cfg_443.clone()
         })
@@ -1251,7 +1251,7 @@ mod http_tests {
             .route("/custom/kms", post(kms_handler))
             .with_state(state.clone());
         let (addr, server) = spawn_mock(app).await;
-        let provider = AwsKmsProvider::new(AwsKmsConfig {
+        let provider = AwsKmsProvider::new_insecure_for_tests(AwsKmsConfig {
             region: "eu-central-1".into(),
             endpoint_override: Some(format!("{addr}/custom/kms")),
             access_key_id: Zeroizing::new("AKIATEST".into()),
@@ -1296,7 +1296,7 @@ mod http_tests {
         );
         let (bao_addr, bao_server) = spawn_mock(bao_redirect_app).await;
 
-        let bao = OpenBaoTransit::new(OpenBaoTransitConfig {
+        let bao = OpenBaoTransit::new_insecure_for_tests(OpenBaoTransitConfig {
             region: "eu-central-1".into(),
             addr: bao_addr,
             mount: "transit".into(),
@@ -1329,7 +1329,7 @@ mod http_tests {
         );
         let (kms_addr, kms_server) = spawn_mock(kms_redirect_app).await;
 
-        let kms = AwsKmsProvider::new(AwsKmsConfig {
+        let kms = AwsKmsProvider::new_insecure_for_tests(AwsKmsConfig {
             region: "eu-central-1".into(),
             endpoint_override: Some(kms_addr),
             access_key_id: Zeroizing::new("AKIATEST".into()),
@@ -1478,6 +1478,7 @@ mod http_tests {
             );
         }
         for bad_addr in [
+            "http://bao.eu.internal",
             "ftp://bao.eu.internal",
             "bao.eu.internal",
             "https://",
@@ -1583,6 +1584,7 @@ mod http_tests {
             ));
         }
         for bad_ep in [
+            "http://kms.local",
             "ftp://kms.local",
             "https://",
             "https://user:pass@kms.local",
@@ -1599,5 +1601,100 @@ mod http_tests {
                 "expected InvalidInput for aws endpoint={bad_ep:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_ok_and_error_responses_are_rejected() {
+        let big = "x".repeat(64 * 1024 + 1);
+        let big_ok = big.clone();
+        let big_err = big.clone();
+        let app = Router::new()
+            .route(
+                "/v1/{mount}/{op}/{key}",
+                post(
+                    move |axum::extract::Path((_, _, key)): axum::extract::Path<(
+                        String,
+                        String,
+                        String,
+                    )>| {
+                        let ok_body = big_ok.clone();
+                        let err_body = big_err.clone();
+                        async move {
+                            if key == "err" {
+                                (StatusCode::BAD_GATEWAY, err_body)
+                            } else {
+                                (StatusCode::OK, ok_body)
+                            }
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/kms-ok",
+                post({
+                    let body = big.clone();
+                    move || {
+                        let body = body.clone();
+                        async move { (StatusCode::OK, body) }
+                    }
+                }),
+            )
+            .route(
+                "/kms-err",
+                post({
+                    let body = big.clone();
+                    move || {
+                        let body = body.clone();
+                        async move { (StatusCode::BAD_REQUEST, body) }
+                    }
+                }),
+            );
+        let (addr, server) = spawn_mock(app).await;
+        let dek = Dek::from_bytes([0x42; 32]);
+
+        let bao = OpenBaoTransit::new_insecure_for_tests(OpenBaoTransitConfig {
+            region: "eu-central-1".into(),
+            addr: addr.clone(),
+            mount: "transit".into(),
+            token: Some(Zeroizing::new("s.test".into())),
+            token_file: None,
+            tls_ca_pem: None,
+            tls_client_cert_pem: None,
+            tls_client_key_pem: None,
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let bao_ok_kek = KekRef::new("openbao://eu-central-1/transit/ok").unwrap();
+        let bao_err_kek = KekRef::new("openbao://eu-central-1/transit/err").unwrap();
+        assert!(matches!(
+            bao.wrap(&bao_ok_kek, &dek).await,
+            Err(CryptoError::Unavailable(msg)) if msg.contains("exceeded")
+        ));
+        assert!(matches!(
+            bao.wrap(&bao_err_kek, &dek).await,
+            Err(CryptoError::Unavailable(msg)) if msg.contains("exceeded")
+        ));
+
+        let kms_kek = KekRef::new("arn:aws:kms:eu-central-1:123456789012:key/k1").unwrap();
+        for path in ["/kms-ok", "/kms-err"] {
+            let kms = AwsKmsProvider::new_insecure_for_tests(AwsKmsConfig {
+                region: "eu-central-1".into(),
+                endpoint_override: Some(format!("{addr}{path}")),
+                access_key_id: Zeroizing::new("AKIATEST".into()),
+                secret_access_key: Zeroizing::new("SECRETTEST".into()),
+                session_token: None,
+                timeout: Duration::from_secs(5),
+            })
+            .unwrap();
+            assert!(
+                matches!(
+                    kms.wrap(&kms_kek, &dek).await,
+                    Err(CryptoError::Unavailable(msg)) if msg.contains("exceeded")
+                ),
+                "expected oversized response rejection for {path}"
+            );
+        }
+
+        server.abort();
     }
 }

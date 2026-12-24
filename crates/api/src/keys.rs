@@ -101,13 +101,13 @@ async fn rotate_kek(
     if !keys.writer.serving() {
         return not_leader(&keys.writer);
     }
-    let (kek_ref, provider) = match prepare_mutation(&keys, &tenant_id, &region, &body) {
+    let (kek_ref, _) = match prepare_mutation(&keys, &tenant_id, &region, &body) {
         Ok(ready) => ready,
         Err((status, msg)) => return json_error(status, &msg),
     };
     match keys
         .manager
-        .rotate_kek(&tenant_id, &region, &kek_ref, provider.as_ref())
+        .rotate_kek(&tenant_id, &region, &kek_ref, &keys.providers)
         .await
     {
         Ok(record) => json_ok(&record),

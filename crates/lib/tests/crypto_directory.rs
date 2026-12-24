@@ -122,6 +122,8 @@ struct TestBulks {
     state: Arc<Mutex<StoreState>>,
     inject_conflict_once: Arc<AtomicBool>,
     conflict_count: Arc<AtomicUsize>,
+    inject_lost_ack_once: Arc<AtomicBool>,
+    lost_ack_count: Arc<AtomicUsize>,
     report_head: Arc<AtomicBool>,
 }
 
@@ -162,6 +164,11 @@ impl Bulks for TestBulks {
                     state.entries.remove(&k);
                 }
             }
+        }
+        drop(state);
+        if self.inject_lost_ack_once.swap(false, Ordering::SeqCst) {
+            self.lost_ack_count.fetch_add(1, Ordering::SeqCst);
+            return Err(cdn::Error::Unavailable("simulated lost ack".into()));
         }
         Ok(rev)
     }
@@ -259,6 +266,8 @@ async fn setup_cluster() -> TestCluster {
         state: state.clone(),
         inject_conflict_once: Arc::new(AtomicBool::new(false)),
         conflict_count: Arc::new(AtomicUsize::new(0)),
+        inject_lost_ack_once: Arc::new(AtomicBool::new(false)),
+        lost_ack_count: Arc::new(AtomicUsize::new(0)),
         report_head: Arc::new(AtomicBool::new(true)),
     };
     TestCluster {
@@ -495,11 +504,15 @@ async fn rotate_kek_preserves_ciphertext_and_rotate_dek_retains_versions() {
 
     let kek1 = KekRef::new("sim://eu-west-1/kek-v1").unwrap();
     let kek2 = KekRef::new("sim://eu-west-1/kek-v2").unwrap();
+    let region_providers = Arc::new(
+        RegionKeyProviders::new()
+            .with_region("eu-west-1", provider.clone() as Arc<dyn KeyProvider>),
+    );
 
     // Missing records return NotFound.
     assert!(matches!(
         manager
-            .rotate_kek("t1", "eu-west-1", &kek1, provider.as_ref())
+            .rotate_kek("t1", "eu-west-1", &kek1, &region_providers)
             .await,
         Err(CryptoError::NotFound(_))
     ));
@@ -515,18 +528,13 @@ async fn rotate_kek_preserves_ciphertext_and_rotate_dek_retains_versions() {
         .await
         .unwrap();
 
-    let mut providers = BTreeMap::new();
-    providers.insert(
-        "eu-west-1".to_owned(),
-        provider.clone() as Arc<dyn KeyProvider>,
-    );
     let admin = Admin::new();
     let metrics = Arc::new(CryptoMetrics::register(&admin, "c1", "arn1"));
     let cache = Arc::new(DekCache::new(DekCacheConfig::default()).with_metrics(metrics.clone()));
     let resolver = TenantKeyResolver::new(
         cluster.client.clone(),
         cache.clone(),
-        Arc::new(RegionKeyProviders::from(providers)),
+        region_providers.clone(),
     )
     .with_metrics(metrics);
 
@@ -545,7 +553,7 @@ async fn rotate_kek_preserves_ciphertext_and_rotate_dek_retains_versions() {
     // Rotate KEK in-place (same kek_ref, bumped KMS KEK version -> calls rewrap).
     provider.rotate_kek(&kek1);
     let rewrapped = manager
-        .rotate_kek("t1", "eu-west-1", &kek1, provider.as_ref())
+        .rotate_kek("t1", "eu-west-1", &kek1, &region_providers)
         .await
         .unwrap();
     assert_eq!(provider.rewrap_count(), 1);
@@ -557,7 +565,7 @@ async fn rotate_kek_preserves_ciphertext_and_rotate_dek_retains_versions() {
 
     // Rotate KEK to a new kek_ref (calls unwrap + wrap).
     let migrated = manager
-        .rotate_kek("t1", "eu-west-1", &kek2, provider.as_ref())
+        .rotate_kek("t1", "eu-west-1", &kek2, &region_providers)
         .await
         .unwrap();
     assert_eq!(migrated.active_version, 1);
@@ -629,16 +637,15 @@ async fn revoke_is_terminal_idempotent_and_immediately_evicts_resolver_cache() {
         .await
         .unwrap();
 
-    let mut providers = BTreeMap::new();
-    providers.insert(
-        "us-west-2".to_owned(),
-        provider.clone() as Arc<dyn KeyProvider>,
+    let region_providers = Arc::new(
+        RegionKeyProviders::new()
+            .with_region("us-west-2", provider.clone() as Arc<dyn KeyProvider>),
     );
     let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
     let resolver = TenantKeyResolver::new(
         cluster.client.clone(),
         cache.clone(),
-        Arc::new(RegionKeyProviders::from(providers)),
+        region_providers.clone(),
     );
 
     assert!(!resolver.is_revoked("t1", "us-west-2").await.unwrap());
@@ -660,7 +667,7 @@ async fn revoke_is_terminal_idempotent_and_immediately_evicts_resolver_cache() {
     ));
     assert!(matches!(
         manager
-            .rotate_kek("t1", "us-west-2", &kek, provider.as_ref())
+            .rotate_kek("t1", "us-west-2", &kek, &region_providers)
             .await,
         Err(CryptoError::Revoked { .. })
     ));
@@ -896,16 +903,15 @@ async fn rotate_kek_rewraps_all_versions_and_preserves_decryption() {
     assert_eq!(before.active_version, 2);
     assert_eq!(before.versions.len(), 2);
 
-    let mut providers = BTreeMap::new();
-    providers.insert(
-        "eu-west-1".to_owned(),
-        provider.clone() as Arc<dyn KeyProvider>,
+    let region_providers = Arc::new(
+        RegionKeyProviders::new()
+            .with_region("eu-west-1", provider.clone() as Arc<dyn KeyProvider>),
     );
     let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
     let resolver = TenantKeyResolver::new(
         cluster.client.clone(),
         cache.clone(),
-        Arc::new(RegionKeyProviders::from(providers)),
+        region_providers.clone(),
     );
 
     let v1 = KeyVersion::first();
@@ -933,7 +939,7 @@ async fn rotate_kek_rewraps_all_versions_and_preserves_decryption() {
 
     // Rotate KEK to kek2 across all versions.
     let rotated = manager
-        .rotate_kek("t1", "eu-west-1", &kek2, provider.as_ref())
+        .rotate_kek("t1", "eu-west-1", &kek2, &region_providers)
         .await
         .unwrap();
     assert_eq!(rotated.active_version, 2);
@@ -987,12 +993,15 @@ async fn rotate_kek_and_revoke_retry_on_conflict() {
         .await
         .unwrap();
 
+    let region_providers = RegionKeyProviders::new()
+        .with_region("us-east-1", provider.clone() as Arc<dyn KeyProvider>);
+
     cluster
         .bulks
         .inject_conflict_once
         .store(true, Ordering::SeqCst);
     let rotated = manager
-        .rotate_kek("t1", "us-east-1", &kek2, provider.as_ref())
+        .rotate_kek("t1", "us-east-1", &kek2, &region_providers)
         .await
         .unwrap();
     assert_eq!(cluster.bulks.conflict_count.load(Ordering::SeqCst), 1);
@@ -1005,4 +1014,197 @@ async fn rotate_kek_and_revoke_retry_on_conflict() {
     let revoked = manager.revoke("t1", "us-east-1").await.unwrap();
     assert_eq!(cluster.bulks.conflict_count.load(Ordering::SeqCst), 2);
     assert_eq!(revoked.key_state().unwrap(), KeyState::Revoked);
+}
+
+#[tokio::test]
+async fn rotate_kek_migrates_across_providers_in_same_region_and_preserves_rewrap() {
+    let cluster = setup_cluster().await;
+    let source_provider = Arc::new(SimKeyProvider::new("openbao").with_region("eu-central-1"));
+    let dest_provider = Arc::new(SimKeyProvider::new("aws-kms").with_region("eu-central-1"));
+    let region_providers = Arc::new(
+        RegionKeyProviders::new()
+            .with_region(
+                "eu-central-1",
+                source_provider.clone() as Arc<dyn KeyProvider>,
+            )
+            .with_prefix(
+                "eu-central-1",
+                "arn:aws:kms:eu-central-1:123456789012:",
+                dest_provider.clone() as Arc<dyn KeyProvider>,
+            ),
+    );
+    let manager = TenantKeyManager::new(cluster.client.clone(), cluster.bulks.clone());
+    let kek_source = KekRef::new("openbao://eu-central-1/tenant-k1").unwrap();
+    let kek_dest = KekRef::new("arn:aws:kms:eu-central-1:123456789012:key/byok-1").unwrap();
+
+    manager
+        .provision("t1", "eu-central-1", &kek_source, source_provider.as_ref())
+        .await
+        .unwrap();
+    manager
+        .rotate_dek("t1", "eu-central-1", &kek_source, source_provider.as_ref())
+        .await
+        .unwrap();
+
+    let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
+    let resolver = TenantKeyResolver::new(
+        cluster.client.clone(),
+        cache.clone(),
+        region_providers.clone(),
+    );
+
+    let v1 = KeyVersion::first();
+    let (_, dek1) = resolver
+        .resolve("t1", "eu-central-1", Some(v1))
+        .await
+        .unwrap();
+    let (v2, dek2) = resolver.resolve("t1", "eu-central-1", None).await.unwrap();
+    assert_eq!(v2.get(), 2);
+
+    let aad1 = Aad::kv_value("ns-1", b"k1", v1);
+    let ct1 = encrypt(
+        &derive_subkey(&dek1, "kv_value", "ns-1"),
+        v1,
+        &aad1,
+        b"openbao-v1",
+    )
+    .unwrap();
+    let aad2 = Aad::kv_value("ns-1", b"k2", v2);
+    let ct2 = encrypt(
+        &derive_subkey(&dek2, "kv_value", "ns-1"),
+        v2,
+        &aad2,
+        b"openbao-v2",
+    )
+    .unwrap();
+
+    source_provider.reset_counts();
+    dest_provider.reset_counts();
+
+    // Migrate all versions from default provider (openbao) to prefix provider (aws-kms BYOK).
+    let migrated = manager
+        .rotate_kek("t1", "eu-central-1", &kek_dest, &region_providers)
+        .await
+        .unwrap();
+    assert_eq!(migrated.active_version, 2);
+    assert_eq!(migrated.versions.len(), 2);
+    assert_eq!(migrated.versions[0].kek_ref, kek_dest.as_str());
+    assert_eq!(migrated.versions[1].kek_ref, kek_dest.as_str());
+    assert_eq!(source_provider.unwrap_count(), 2);
+    assert_eq!(source_provider.wrap_count(), 0);
+    assert_eq!(source_provider.rewrap_count(), 0);
+    assert_eq!(dest_provider.wrap_count(), 2);
+    assert_eq!(dest_provider.unwrap_count(), 0);
+    assert_eq!(dest_provider.rewrap_count(), 0);
+
+    // Destroying the old KEK proves all versions now unwrap solely from the destination provider.
+    source_provider.destroy_kek(&kek_source);
+    cache.evict_all();
+    let (_, dek1_after) = resolver
+        .resolve("t1", "eu-central-1", Some(v1))
+        .await
+        .unwrap();
+    let (_, dek2_after) = resolver
+        .resolve("t1", "eu-central-1", Some(v2))
+        .await
+        .unwrap();
+    assert_eq!(dek1_after.as_bytes(), dek1.as_bytes());
+    assert_eq!(dek2_after.as_bytes(), dek2.as_bytes());
+    let (_, pt1) = decrypt(
+        &derive_subkey(&dek1_after, "kv_value", "ns-1"),
+        Some(v1),
+        &aad1,
+        &ct1,
+    )
+    .unwrap();
+    let (_, pt2) = decrypt(
+        &derive_subkey(&dek2_after, "kv_value", "ns-1"),
+        Some(v2),
+        &aad2,
+        &ct2,
+    )
+    .unwrap();
+    assert_eq!(pt1.as_slice(), b"openbao-v1");
+    assert_eq!(pt2.as_slice(), b"openbao-v2");
+
+    // Same-reference KEK rotation still uses destination provider's rewrap path.
+    source_provider.reset_counts();
+    dest_provider.reset_counts();
+    dest_provider.rotate_kek(&kek_dest);
+    let rewrapped = manager
+        .rotate_kek("t1", "eu-central-1", &kek_dest, &region_providers)
+        .await
+        .unwrap();
+    assert_eq!(dest_provider.rewrap_count(), 2);
+    assert_eq!(dest_provider.unwrap_count(), 0);
+    assert_eq!(dest_provider.wrap_count(), 0);
+    assert_eq!(source_provider.unwrap_count(), 0);
+    assert_ne!(
+        rewrapped.versions[0].wrapped_dek,
+        migrated.versions[0].wrapped_dek
+    );
+    assert_ne!(
+        rewrapped.versions[1].wrapped_dek,
+        migrated.versions[1].wrapped_dek
+    );
+
+    cache.evict_all();
+    let (_, dek1_rewrapped) = resolver
+        .resolve("t1", "eu-central-1", Some(v1))
+        .await
+        .unwrap();
+    let (_, dek2_rewrapped) = resolver
+        .resolve("t1", "eu-central-1", Some(v2))
+        .await
+        .unwrap();
+    assert_eq!(dek1_rewrapped.as_bytes(), dek1.as_bytes());
+    assert_eq!(dek2_rewrapped.as_bytes(), dek2.as_bytes());
+}
+
+#[tokio::test]
+async fn rotate_dek_lost_ack_retry_is_idempotent() {
+    let cluster = setup_cluster().await;
+    let provider = Arc::new(SimKeyProvider::new("sim").with_region("us-east-1"));
+    let manager = TenantKeyManager::new(cluster.client.clone(), cluster.bulks.clone());
+    let kek = KekRef::new("sim://us-east-1/kek-1").unwrap();
+
+    manager
+        .provision("t1", "us-east-1", &kek, provider.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(provider.wrap_count(), 1);
+
+    // First commit actually lands in Quicksilver, then loses its ack so commit_with_retry retries
+    // and hits a conflict. rotate_dek must recognize its prepared version and append only v2.
+    cluster
+        .bulks
+        .inject_lost_ack_once
+        .store(true, Ordering::SeqCst);
+    let rotated = manager
+        .rotate_dek("t1", "us-east-1", &kek, provider.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(cluster.bulks.lost_ack_count.load(Ordering::SeqCst), 1);
+    assert_eq!(rotated.active_version, 2);
+    assert_eq!(rotated.versions.len(), 2);
+    assert_eq!(rotated.versions[0].key_version, 1);
+    assert_eq!(rotated.versions[1].key_version, 2);
+    assert_eq!(provider.wrap_count(), 2);
+
+    let (stored, _) = manager.read("t1", "us-east-1", 0).await.unwrap().unwrap();
+    assert_eq!(stored, rotated);
+
+    // An ordinary conflict (concurrent unrelated write) still retries and appends exactly v3.
+    cluster
+        .bulks
+        .inject_conflict_once
+        .store(true, Ordering::SeqCst);
+    let v3 = manager
+        .rotate_dek("t1", "us-east-1", &kek, provider.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(cluster.bulks.conflict_count.load(Ordering::SeqCst), 1);
+    assert_eq!(v3.active_version, 3);
+    assert_eq!(v3.versions.len(), 3);
+    assert_eq!(provider.wrap_count(), 3);
 }

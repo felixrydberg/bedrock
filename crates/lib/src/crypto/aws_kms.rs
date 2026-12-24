@@ -468,7 +468,10 @@ mod client {
         }
     }
 
-    fn parse_endpoint(endpoint: &str) -> Result<(String, String, String), CryptoError> {
+    fn parse_endpoint(
+        endpoint: &str,
+        allow_http: bool,
+    ) -> Result<(String, String, String), CryptoError> {
         if endpoint
             .chars()
             .any(|c| c.is_whitespace() || c.is_control())
@@ -479,10 +482,14 @@ mod client {
         }
         let url = reqwest::Url::parse(endpoint)
             .map_err(|_| CryptoError::InvalidInput("invalid AWS KMS endpoint URL".into()))?;
-        if !matches!(url.scheme(), "https" | "http") {
-            return Err(CryptoError::InvalidInput(
-                "AWS KMS endpoint must start with https:// or http://".into(),
-            ));
+        let allowed_scheme = url.scheme() == "https" || (allow_http && url.scheme() == "http");
+        if !allowed_scheme {
+            let msg = if allow_http {
+                "AWS KMS endpoint must start with https:// or http://"
+            } else {
+                "AWS KMS endpoint must start with https://"
+            };
+            return Err(CryptoError::InvalidInput(msg.into()));
         }
         let Some(host_str) = url.host_str().filter(|h| !h.is_empty()) else {
             return Err(CryptoError::InvalidInput(
@@ -518,6 +525,16 @@ mod client {
 
     impl AwsKmsProvider {
         pub fn new(config: AwsKmsConfig) -> Result<Self, CryptoError> {
+            Self::new_inner(config, false)
+        }
+
+        /// Test-only constructor permitting plaintext `http://` mock endpoints.
+        #[cfg(any(test, feature = "test-support"))]
+        pub fn new_insecure_for_tests(config: AwsKmsConfig) -> Result<Self, CryptoError> {
+            Self::new_inner(config, true)
+        }
+
+        fn new_inner(config: AwsKmsConfig, allow_http: bool) -> Result<Self, CryptoError> {
             if config.region.is_empty()
                 || config
                     .region
@@ -550,7 +567,7 @@ mod client {
                 .endpoint_override
                 .clone()
                 .unwrap_or_else(|| format!("https://kms.{}.amazonaws.com/", config.region));
-            let (endpoint, host, canonical_uri) = parse_endpoint(&raw_endpoint)?;
+            let (endpoint, host, canonical_uri) = parse_endpoint(&raw_endpoint, allow_http)?;
             let http = reqwest::Client::builder()
                 .tls_backend_rustls()
                 .redirect(reqwest::redirect::Policy::none())
@@ -631,6 +648,11 @@ mod client {
             while let Some(chunk) = response.chunk().await.map_err(|_| {
                 CryptoError::Unavailable("failed to read AWS KMS response body".into())
             })? {
+                if chunk.len() > MAX_RESPONSE_BYTES.saturating_sub(bytes.len()) {
+                    return Err(CryptoError::Unavailable(format!(
+                        "AWS KMS response body exceeded {MAX_RESPONSE_BYTES} bytes"
+                    )));
+                }
                 bytes.extend_from_slice(&chunk);
                 drop(chunk);
             }

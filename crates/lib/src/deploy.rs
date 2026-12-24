@@ -969,35 +969,131 @@ impl Deployer {
         deployment_id: &str,
         mut plan: impl FnMut(&[Option<Vec<u8>>]) -> Result<(Changes, Settings, String), Error>,
     ) -> Result<u64, Error> {
-        let keys = [
+        let base_keys = [
             deployment_key(deployment_id)?,
             active_key(worker_id)?,
             cron_key(worker_id)?,
         ];
         let mut armed: Option<String> = None;
-        for arms in 0..=ARMS {
+        let mut checked_cron_actor: Option<String> = None;
+        let mut checked_secrets_version: Option<u64> = None;
+        let mut arms = 0;
+        let mut expansions = 0;
+        while arms <= ARMS {
+            let mut keys = base_keys.to_vec();
+            let cron_owner_idx = if let Some(id) = &checked_cron_actor {
+                let idx = keys.len();
+                keys.push(cron_owner_key(id)?);
+                Some((idx, id.clone()))
+            } else {
+                None
+            };
+            let secret_idx = checked_secrets_version
+                .map(|version| {
+                    let idx = keys.len();
+                    keys.push(secrets_key(worker_id, version)?);
+                    Ok::<_, Error>((idx, version))
+                })
+                .transpose()?;
+
             let (mut unarmed, mut actor) = (None, None);
+            let mut expand_to: Option<(Option<String>, Option<u64>)> = None;
             let revision = self
                 .transact(&keys, |found| {
-                    (unarmed, actor) = (None, None);
-                    let (mut changes, settings, owner) = plan(found)?;
+                    (unarmed, actor, expand_to) = (None, None, None);
+                    let (mut changes, settings, owner) = plan(&found[..3])?;
+                    if settings.secrets_version > 0 {
+                        match &secret_idx {
+                            Some((idx, version)) if *version == settings.secrets_version => {
+                                let Some(raw) = found[*idx].as_deref() else {
+                                    return Err(Error::Invalid(format!(
+                                        "deployment {deployment_id}: secret bundle version {version} is missing for Worker {worker_id}"
+                                    )));
+                                };
+                                let bundle = WorkerSecretsBundle::decode(raw).map_err(|err| {
+                                    Error::Invalid(format!(
+                                        "deployment {deployment_id}: invalid secret bundle version {version}: {err}"
+                                    ))
+                                })?;
+                                bundle.validate().map_err(|status| {
+                                    Error::Invalid(format!(
+                                        "deployment {deployment_id}: invalid secret bundle version {version}: {}",
+                                        status.message()
+                                    ))
+                                })?;
+                                if bundle.tenant_id != owner
+                                    || bundle.worker_id != worker_id
+                                    || bundle.version != *version
+                                {
+                                    return Err(Error::Invalid(format!(
+                                        "deployment {deployment_id}: secret bundle identity mismatch for Worker {worker_id} version {version}"
+                                    )));
+                                }
+                            }
+                            _ => {
+                                expand_to =
+                                    Some((checked_cron_actor.clone(), Some(settings.secrets_version)));
+                                return Ok(Vec::new());
+                            }
+                        }
+                    }
                     match cron_actor(found[2].as_deref(), &settings, armed.as_deref())? {
                         CronActor::Unneeded => {}
                         CronActor::Unarmed(recorded) => {
+                            if let Some(id) = &recorded {
+                                match &cron_owner_idx {
+                                    Some((idx, expected_id)) if expected_id == id => {
+                                        if found[*idx].as_deref() != Some(owner.as_bytes()) {
+                                            return Err(Error::Invalid(format!(
+                                                "the Worker's cron actor {id} belongs to another owner"
+                                            )));
+                                        }
+                                    }
+                                    _ => {
+                                        expand_to =
+                                            Some((Some(id.clone()), checked_secrets_version));
+                                        return Ok(Vec::new());
+                                    }
+                                }
+                            }
                             unarmed = Some((recorded, settings.cron_region, owner));
                             return Ok(Vec::new());
                         }
                         CronActor::Armed { id, arming } => {
+                            match &cron_owner_idx {
+                                Some((idx, expected_id)) if expected_id == &id => {
+                                    if found[*idx].as_deref() != Some(owner.as_bytes()) {
+                                        return Err(Error::Invalid(format!(
+                                            "the Worker's cron actor {id} belongs to another owner"
+                                        )));
+                                    }
+                                }
+                                _ => {
+                                    expand_to = Some((Some(id), checked_secrets_version));
+                                    return Ok(Vec::new());
+                                }
+                            }
                             if arming {
-                                changes.push((keys[2].clone(), Some(id.clone().into_bytes())));
+                                changes.push((base_keys[2].clone(), Some(id.clone().into_bytes())));
                             }
                             actor = Some(id);
                         }
                     }
-                    changes.push((keys[1].clone(), Some(deployment_id.into())));
+                    changes.push((base_keys[1].clone(), Some(deployment_id.into())));
                     Ok(changes)
                 })
                 .await?;
+            if let Some((next_cron, next_secret)) = expand_to {
+                if expansions >= PLANS {
+                    return Err(Error::Unavailable(format!(
+                        "deployment prerequisites changed during activation {PLANS} times in a row"
+                    )));
+                }
+                checked_cron_actor = next_cron;
+                checked_secrets_version = next_secret;
+                expansions += 1;
+                continue;
+            }
             let Some((recorded, region, owner)) = unarmed else {
                 if let Some(id) = actor {
                     self.reread_crons(&id, worker_id, revision).await;
@@ -1009,6 +1105,7 @@ impl Deployer {
                     .arm_cron_actor(worker_id, &region, &owner, recorded, revision)
                     .await?;
             }
+            arms += 1;
         }
         Err(Error::Unavailable(format!(
             "the Worker's cron actor changed during activation {ARMS} times in a row"
@@ -1085,7 +1182,19 @@ impl Deployer {
         revision: u64,
     ) -> Result<Option<String>, Error> {
         let (id, revision) = match recorded {
-            Some(id) => (id, revision),
+            Some(id) => {
+                let owner_key = cron_owner_key(&id)?;
+                self.transact(std::slice::from_ref(&owner_key), |found| {
+                    if found[0].as_deref() != Some(owner.as_bytes()) {
+                        return Err(Error::Invalid(format!(
+                            "the Worker's cron actor {id} belongs to another owner"
+                        )));
+                    }
+                    Ok(Vec::new())
+                })
+                .await?;
+                (id, revision)
+            }
             None => {
                 let id = self.new_cron_actor(region).await?;
                 let key = cron_key(worker)?;

@@ -354,7 +354,7 @@ impl pb::actors_server::Actors for Actors {
             let payload = bedrock_lib::kv::Reply::default().encode_to_vec();
             return Ok(Response::new(self.purge(&actor, admitted, payload).await));
         }
-        let mut min_revision = 0;
+        let mut min_revision = event.as_ref().map_or(0, |kv| kv.directory_min_revision);
         if actor.kind == bedrock_lib::actors::Kind::Cron as i32
             && request.socket.is_none()
             && request.alarm_ms.is_none()

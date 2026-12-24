@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -115,10 +116,16 @@ impl pb::relay_server::Relay for TestRelay {
     }
 }
 
+type CompetingBundle = (Vec<u8>, Vec<u8>);
+
 #[derive(Clone)]
 struct TestBulks {
     writer: Arc<Writer>,
     state: Arc<Mutex<StoreState>>,
+    inject_lost_ack_once: Arc<AtomicBool>,
+    lost_ack_count: Arc<AtomicUsize>,
+    inject_competing_bundle_once: Arc<Mutex<Option<CompetingBundle>>>,
+    conflict_count: Arc<AtomicUsize>,
 }
 
 #[async_trait]
@@ -132,6 +139,23 @@ impl Bulks for TestBulks {
     ) -> Result<u64, cdn::Error> {
         assert_eq!(dataset, QUICKSILVER);
         assert_eq!(namespace, deploy::NAMESPACE);
+        let competing = self.inject_competing_bundle_once.lock().unwrap().take();
+        if let Some((key, value)) = competing {
+            let rev = Bulks::commit(
+                &self.writer,
+                dataset,
+                namespace,
+                vec![(key.clone(), Some(value.clone()))],
+                None,
+            )
+            .await?;
+            let mut state = self.state.lock().unwrap();
+            state.revision = rev;
+            state.entries.insert(key, value);
+            drop(state);
+            self.conflict_count.fetch_add(1, Ordering::SeqCst);
+            return Err(cdn::Error::Conflict(rev));
+        }
         let rev =
             Bulks::commit(&self.writer, dataset, namespace, changes.clone(), expected).await?;
         let mut state = self.state.lock().unwrap();
@@ -145,6 +169,11 @@ impl Bulks for TestBulks {
                     state.entries.remove(&k);
                 }
             }
+        }
+        drop(state);
+        if self.inject_lost_ack_once.swap(false, Ordering::SeqCst) {
+            self.lost_ack_count.fetch_add(1, Ordering::SeqCst);
+            return Err(cdn::Error::Unavailable("simulated lost ack".into()));
         }
         Ok(rev)
     }
@@ -234,6 +263,10 @@ async fn setup_cluster() -> TestCluster {
     let bulks = TestBulks {
         writer,
         state: state.clone(),
+        inject_lost_ack_once: Arc::new(AtomicBool::new(false)),
+        lost_ack_count: Arc::new(AtomicUsize::new(0)),
+        inject_competing_bundle_once: Arc::new(Mutex::new(None)),
+        conflict_count: Arc::new(AtomicUsize::new(0)),
     };
     TestCluster {
         client,
@@ -1058,4 +1091,118 @@ async fn unpinned_home_region_check_kek_redaction_missing_provider_and_debug_red
     assert_eq!(debug, "ResolvedSecrets([REDACTED])");
     assert!(!debug.contains("TOP_SECRET_KEY"));
     assert!(!debug.contains("top-secret-value"));
+}
+
+#[tokio::test]
+async fn publish_lost_ack_retry_is_idempotent_and_competing_bundle_is_rejected() {
+    let cluster = setup_cluster().await;
+    let (eu, _, providers, eu_kek, _) = setup_providers();
+    let eu_only = BTreeMap::from([("eu".into(), eu_kek.clone())]);
+
+    // 1. Exact-match idempotent retry: commit lands, ack is lost, retry hits Conflict and observes
+    // its own encoded bundle -> returns Ok(prepared_bundle) without re-wrapping or failing.
+    cluster
+        .bulks
+        .inject_lost_ack_once
+        .store(true, Ordering::SeqCst);
+    let published = publish_worker_secrets(
+        &cluster.client,
+        &cluster.bulks,
+        &providers,
+        SecretWriteRequest {
+            tenant_id: "t1",
+            worker_id: "w-lost-ack",
+            version: 1,
+            secrets: &BTreeMap::from([("API_SECRET".into(), "idempotent-secret".into())]),
+            region_keks: &eu_only,
+            home_region: "eu",
+            pinned: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(cluster.bulks.lost_ack_count.load(Ordering::SeqCst), 1);
+    assert_eq!(eu.wrap_count(), 1);
+
+    let lost_ack_key = deploy::secrets_key("w-lost-ack", 1).unwrap();
+    let stored = cluster
+        .state
+        .lock()
+        .unwrap()
+        .entries
+        .get(&lost_ack_key)
+        .unwrap()
+        .clone();
+    assert_eq!(stored, published.encode_to_vec());
+
+    let resolver = WorkerSecretResolver::new(
+        cluster.client.clone(),
+        Arc::new(DekCache::new(DekCacheConfig::default())),
+        providers.clone(),
+        "eu",
+    );
+    let resolved = resolver.resolve("t1", "w-lost-ack", 1, 0).await.unwrap();
+    assert_eq!(
+        resolved.get("API_SECRET").map(String::as_str),
+        Some("idempotent-secret")
+    );
+
+    // 2. Differing bundle at the same version (concurrent writer wins the slot before our commit)
+    // is still rejected with CryptoError::InvalidInput and leaves the winning bundle intact.
+    let competing_dek = Dek::generate();
+    let competing_derived = aead::derive_subkey(&competing_dek, "worker-secret", "w-race");
+    let competing_plain = SecretMap {
+        entries: BTreeMap::from([("API_SECRET".into(), "winner-secret".into())]),
+    }
+    .encode_to_vec();
+    let competing_ct = aead::encrypt(
+        &competing_derived,
+        KeyVersion::first(),
+        &Aad::worker_secret("t1", "w-race", 1, "eu", true),
+        &competing_plain,
+    )
+    .unwrap();
+    let competing_wrapped = eu.wrap(&eu_kek, &competing_dek).await.unwrap();
+    let competing_bundle = WorkerSecretsBundle {
+        tenant_id: "t1".into(),
+        worker_id: "w-race".into(),
+        version: 1,
+        ciphertext: competing_ct,
+        wrapped_deks: BTreeMap::from([("eu".into(), competing_wrapped.into_bytes())]),
+        kek_refs: BTreeMap::from([("eu".into(), eu_kek.as_str().to_owned())]),
+        home_region: "eu".into(),
+        pinned: true,
+        created_at_ms: 1,
+    };
+    let race_key = deploy::secrets_key("w-race", 1).unwrap();
+    *cluster.bulks.inject_competing_bundle_once.lock().unwrap() =
+        Some((race_key, competing_bundle.encode_to_vec()));
+
+    let err = publish_worker_secrets(
+        &cluster.client,
+        &cluster.bulks,
+        &providers,
+        SecretWriteRequest {
+            tenant_id: "t1",
+            worker_id: "w-race",
+            version: 1,
+            secrets: &BTreeMap::from([("API_SECRET".into(), "loser-secret".into())]),
+            region_keks: &eu_only,
+            home_region: "eu",
+            pinned: true,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(cluster.bulks.conflict_count.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        err,
+        CryptoError::InvalidInput(ref msg) if msg.contains("already exists")
+    ));
+
+    let winner = resolver.resolve("t1", "w-race", 1, 0).await.unwrap();
+    assert_eq!(
+        winner.get("API_SECRET").map(String::as_str),
+        Some("winner-secret")
+    );
 }

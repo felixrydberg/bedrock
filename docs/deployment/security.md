@@ -232,14 +232,16 @@ renewals fail. Shorter lifetimes shrink the revocation window and the tolerated 
 
 ## Per-tenant envelope encryption (OpenBao Transit and AWS KMS)
 
-Bedrock uses Level 1 blind storage for customer actor state, analytics data, and Worker `env` secrets (#231). Each tenant gets a 256-bit DEK per region, wrapped by a regional
-KEK and stored only in wrapped form in `quicksilver/infrastructure` under `tenants/{tenant_id}/keys/{region}`. S3
-buckets, RocksDB SSDs, local caches, and backups store only ciphertext.
+Bedrock currently provides Level 1 blind storage for customer actor state and Worker `env` secrets (#231). Analytics
+encryption and `bedrock-analytics` plaintext handling are deferred until `bedrock-analytics` lands. Each tenant gets a
+256-bit DEK per region, wrapped by a regional KEK and stored only in wrapped form in `quicksilver/infrastructure` under
+`tenants/{tenant_id}/keys/{region}`. S3 buckets, RocksDB SSDs, local caches, and backups store only ciphertext.
 
-**Explicit RAM boundary:** While an actor, Worker, or analytics query runs, the unwrapped DEK and plaintext data live in
-`bedrock-compute` (and `bedrock-analytics` during WAL flush) RAM. They are zeroized on eviction and never written to
-disk, logs, or metrics. Protecting live RAM from a compromised root operator requires Confidential VMs (AMD SEV-SNP or
-Intel TDX) with attested KMS unwrap; that deployment upgrade keeps the on-disk and S3 format unchanged.
+**Explicit RAM boundary:** While an actor or Worker runs, the unwrapped DEK and plaintext data live in `bedrock-compute`
+RAM (analytics plaintext handling during WAL flush or queries awaits `bedrock-analytics`). They are zeroized on
+eviction and never written to disk, logs, or metrics. Protecting live RAM from a compromised root operator requires
+Confidential VMs (AMD SEV-SNP or Intel TDX) with attested KMS unwrap; that deployment upgrade keeps the on-disk and S3
+format unchanged.
 
 ### Independent per-region OpenBao Transit clusters
 
@@ -305,8 +307,12 @@ encrypt, decrypt, and re-encrypt on that key:
 }
 ```
 
-Revoking or disabling the key causes AWS KMS to return `DisabledException` or `AccessDeniedException`, which Bedrock
-maps to `CryptoError::Revoked` and fails closed.
+Revoking or disabling the key causes future AWS KMS unwrap requests to return `DisabledException` or
+`AccessDeniedException`, which Bedrock maps to `CryptoError::Revoked` and fails closed on cold wakes and after DEK cache
+expiry. Disabling an AWS KMS key alone does not immediately evict already-awake actors or live Worker sandboxes; to stop
+already-awake actors within the revocation poll interval, revoke the tenant key record in Quicksilver via
+`POST /control/tenants/{tenant_id}/keys/{region}/revoke`. Already-loaded Worker sandboxes retain their injected `env`
+until restarted or evicted.
 
 ### Encryption metrics
 

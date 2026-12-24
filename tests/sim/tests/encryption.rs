@@ -1129,8 +1129,10 @@ fn kek_and_dek_rotation_preserve_reads_and_upgrade_writes() {
 
                 // KEK rotation re-wraps DEKs without rewriting any Volume data.
                 let before_kek_rotate = volumes.snapshot_all();
+                let rotate_providers = RegionKeyProviders::new()
+                    .with_region("eu", sim.clone() as Arc<dyn KeyProvider>);
                 let rotated_kek = manager
-                    .rotate_kek("tenant-rot", "eu", &kek2, sim.as_ref())
+                    .rotate_kek("tenant-rot", "eu", &kek2, &rotate_providers)
                     .await
                     .unwrap();
                 assert_eq!(rotated_kek.active_version, 1);

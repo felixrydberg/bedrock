@@ -318,6 +318,16 @@ mod client {
 
     impl OpenBaoTransit {
         pub fn new(config: OpenBaoTransitConfig) -> Result<Self, CryptoError> {
+            Self::new_inner(config, false)
+        }
+
+        /// Test-only constructor permitting plaintext `http://` mock endpoints.
+        #[cfg(any(test, feature = "test-support"))]
+        pub fn new_insecure_for_tests(config: OpenBaoTransitConfig) -> Result<Self, CryptoError> {
+            Self::new_inner(config, true)
+        }
+
+        fn new_inner(config: OpenBaoTransitConfig, allow_http: bool) -> Result<Self, CryptoError> {
             let OpenBaoTransitConfig {
                 region,
                 addr,
@@ -358,10 +368,15 @@ mod client {
             }
             let parsed_addr = reqwest::Url::parse(&addr)
                 .map_err(|_| CryptoError::InvalidInput("invalid openbao addr URL".into()))?;
-            if !matches!(parsed_addr.scheme(), "https" | "http") {
-                return Err(CryptoError::InvalidInput(
-                    "openbao addr must start with https:// or http://".into(),
-                ));
+            let allowed_scheme =
+                parsed_addr.scheme() == "https" || (allow_http && parsed_addr.scheme() == "http");
+            if !allowed_scheme {
+                let msg = if allow_http {
+                    "openbao addr must start with https:// or http://"
+                } else {
+                    "openbao addr must start with https://"
+                };
+                return Err(CryptoError::InvalidInput(msg.into()));
             }
             if parsed_addr.host_str().is_none_or(str::is_empty) {
                 return Err(CryptoError::InvalidInput(
@@ -500,6 +515,11 @@ mod client {
             while let Some(chunk) = response.chunk().await.map_err(|_| {
                 CryptoError::Unavailable("failed to read openbao response body".into())
             })? {
+                if chunk.len() > MAX_RESPONSE_BYTES.saturating_sub(bytes.len()) {
+                    return Err(CryptoError::Unavailable(format!(
+                        "openbao response body exceeded {MAX_RESPONSE_BYTES} bytes"
+                    )));
+                }
                 bytes.extend_from_slice(&chunk);
                 drop(chunk);
             }

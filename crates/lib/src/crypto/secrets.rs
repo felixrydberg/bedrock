@@ -152,7 +152,12 @@ pub async fn publish_worker_secrets<B: Bulks>(
     let mut at = 0;
     for _ in 0..PLANS {
         let (existing, rev) = read_secret_slot(client, &key, at).await?;
-        if existing.is_some() {
+        if let Some(existing_bytes) = existing {
+            if let Some((bundle, encoded)) = &prepared
+                && existing_bytes == *encoded
+            {
+                return Ok(bundle.clone());
+            }
             return Err(CryptoError::InvalidInput(format!(
                 "secret version {} already exists for worker {}",
                 req.version, req.worker_id
