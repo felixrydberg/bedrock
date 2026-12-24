@@ -10,7 +10,7 @@ use prost::Message;
 
 use super::claims::endings;
 use super::keys::alarm_actor;
-use super::spans::{FRESH, HELD, Marks, REPAIRED, SEALED, SEALS, STALE};
+use super::spans::{FRESH, HELD, REPAIRED, SEALED, SEALS, STALE};
 use super::{
     Actor, Error, Spans, Store, bad_alarm_key, claim_key, corrupt, deletes, end, invalid,
     prefix_len, span,
