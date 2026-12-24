@@ -1206,10 +1206,7 @@ fn start_cluster(run: &Arc<Run>) -> Vec<Process> {
             workerd: None,
             compiled: None,
         };
-        let id = spawn(run, &name, ip, move || {
-            let builtin = Arc::new(bedrock_compute::runtime::RustExecutor::new([]));
-            bedrock_compute::run(config.clone(), builtin)
-        });
+        let id = spawn(run, &name, ip, move || bedrock_compute::run(config.clone()));
         add(name, ip, &[], true, id);
     }
     let config = bedrock_gateway::GatewayConfig {

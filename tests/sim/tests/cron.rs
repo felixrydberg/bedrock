@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bedrock_compute::ComputeConfig;
-use bedrock_compute::runtime::{Error, RustExecutor};
+use bedrock_compute::runtime::Error;
 use bedrock_compute::sandbox::test::TestSandbox;
 use bedrock_compute::sandbox::{Call, SandboxExecutor, Services};
 use bedrock_gateway::GatewayConfig;
@@ -227,7 +227,6 @@ fn compute(ip: &'static str, log: Arc<Mutex<Log>>) -> NodeHandle {
                 workerd: None,
                 compiled: None,
             },
-            Arc::new(RustExecutor::new([])),
             workers(log.clone()),
         )
     })
