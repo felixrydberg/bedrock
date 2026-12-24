@@ -106,9 +106,9 @@ impl Placement for Fixed {
     }
 }
 
-/// Every Worker's active deployment is `d`, the `counter` bundle, until another is activated, bound to namespace `ns` of `tenant`, which runs class
-/// `Counter` of Worker `w`. Worker `intruder` is of tenant `other`; `lost` is `tenant`'s namespace that names it. Calls go
-/// to the host and are counted.
+/// Every Worker's active deployment is `d`, the `counter` bundle, until another is activated. Each is bound to namespace
+/// `ns` of `tenant`, which runs class `Counter` of Worker `w`. Worker `intruder` is of tenant `other`; `lost` is
+/// `tenant`'s namespace that names it. Calls go to the host and are counted.
 #[derive(Default)]
 struct Platform {
     host: OnceLock<ActorHost>,

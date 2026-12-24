@@ -213,10 +213,12 @@ impl Storage {
         Ok(committed.map(|(result, _)| result))
     }
 
-    /// Closes the database between two transactions: the next one opens it again from its committed pages.
+    /// Closes the SQLite connection between two transactions, and its settings with it. The committed pages stay cached.
     pub(crate) async fn close(&self) {
         let _serial = self.0.sql.lock().await;
-        *self.lock() = None;
+        if let Some(db) = self.lock().as_mut() {
+            db.connection = None;
+        }
     }
 
     async fn transaction<R>(
