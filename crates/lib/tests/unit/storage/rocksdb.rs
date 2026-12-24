@@ -343,37 +343,139 @@ fn a_restore_lasts_through_a_reopen() {
     assert_eq!(engine.get(b"new"), Ok(Some(b"1".to_vec())));
 }
 
-#[test]
-fn a_restore_retries_with_leftover_column_families() {
-    let mut harness = Rocks::default();
-    let source = empty();
-    let mut batch = WriteBatch::default();
-    batch.put(*b"new", *b"1").set_revision("ns", 4);
-    source.write(batch).unwrap();
+/// Makes RocksDB fail to write every `OPTIONS` file but the next `allowed`, as on a full disk (#265): it writes one after
+/// every change to the column families, which that failure does not undo. Dropping the directories frees the space.
+#[allow(clippy::disallowed_methods)] // test fault injection adds directories to the instance's files
+fn block_options(engine: &RocksDbAdapter, allowed: u64) -> Vec<TempDir> {
+    let path = engine.db.path();
+    let last = std::fs::read_dir(path)
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            let digits: String = name.chars().filter(char::is_ascii_digit).collect();
+            digits.parse::<u64>().ok()
+        })
+        .max()
+        .unwrap();
+    (last + 1 + allowed..last + 40)
+        .map(|n| {
+            tempfile::Builder::new()
+                .prefix(&format!("OPTIONS-{n:06}.dbtmp"))
+                .rand_bytes(0)
+                .tempdir_in(path)
+                .unwrap()
+        })
+        .collect()
+}
 
-    for leftovers in [&[DATA, REVISIONS][..], &[DATA], &[REVISIONS]] {
+#[test]
+fn a_restore_that_fails_on_a_full_disk_can_be_retried() {
+    let mut harness = Rocks::default();
+    let source = harness.open();
+    source.put(b"new", b"1").unwrap();
+    let mut failures = 0;
+    for allowed in 0..6 {
         let engine = harness.open();
         engine.put(b"old", b"1").unwrap();
-        // A failed restore can leave either or both families when its cleanup also fails.
-        for base in leftovers {
-            let cf = name(base, 1);
-            engine.db.create_cf(&cf, &Options::default()).unwrap();
-            let cf = engine.handle(&cf);
-            if *base == DATA {
-                engine.db.put_cf(&cf, data_key(b"stale"), b"2").unwrap();
-            } else {
-                engine.db.put_cf(&cf, "stale", 99u64.to_be_bytes()).unwrap();
-            }
+
+        let blocked = block_options(&engine, allowed);
+        for _ in 0..3 {
+            let restored = engine.restore(&*source.snapshot().unwrap());
+            failures += u32::from(restored.is_err());
+            let holds = |key: &[u8]| engine.get(key).unwrap().is_some();
+            assert_ne!(holds(b"old"), holds(b"new"), "{allowed}: {restored:?}");
+            assert!(restored.is_err() || holds(b"new"));
         }
+        drop(blocked);
 
         engine.restore(&*source.snapshot().unwrap()).unwrap();
-
-        assert_eq!(engine.get(b"new"), Ok(Some(b"1".to_vec())));
+        engine.put(b"later", b"1").unwrap();
+        let engine = reopened(engine);
         assert_eq!(engine.get(b"old"), Ok(None));
-        assert_eq!(engine.get(b"stale"), Ok(None));
-        assert_eq!(engine.revision("ns"), Ok(Some(4)));
-        assert_eq!(engine.revision("stale"), Ok(None));
+        assert_eq!(engine.get(b"new"), Ok(Some(b"1".to_vec())));
+        assert_eq!(engine.get(b"later"), Ok(Some(b"1".to_vec())));
     }
+    assert!(failures > 0, "nothing failed");
+}
+
+/// A write that failed on a full disk leaves a torn record in the log. Opening reads the log only up to there, so a restore
+/// that kept using it lost its own records and every later write at the next restart (#265).
+#[test]
+fn a_restore_leaves_a_torn_log_behind() {
+    let marked = empty();
+    crate::health::storage::emptied(&marked).unwrap();
+    // The Gateway replaces an unreadable `auth/keys` copy with an image that holds nothing at all.
+    for image in [marked, empty()] {
+        leaves_a_torn_log_behind(&image);
+    }
+}
+
+// Test fault injection damages the log and copies the files as a crash leaves them.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn leaves_a_torn_log_behind(image: &crate::storage::memory::MemoryEngine) {
+    let mut harness = Rocks::default();
+    let engine = harness.open();
+    engine.put(b"old", b"1").unwrap();
+    engine.put(b"torn", b"1").unwrap();
+    let files = || {
+        std::fs::read_dir(engine.db.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+    };
+    let log = files().find(|f| f.extension().is_some_and(|e| e == "log"));
+    let log = std::fs::OpenOptions::new()
+        .write(true)
+        .open(log.unwrap())
+        .unwrap();
+    let end = log.metadata().unwrap().len();
+    std::os::unix::fs::FileExt::write_all_at(&log, &[0xFF; 4], end - 4).unwrap();
+
+    let crash = || {
+        let crashed = tempfile::tempdir().unwrap();
+        for file in files() {
+            std::fs::copy(&file, crashed.path().join(file.file_name().unwrap())).unwrap();
+        }
+        crashed
+    };
+    engine.restore(&*image.snapshot().unwrap()).unwrap();
+    let restored = crash();
+    engine.put(b"later", b"1").unwrap();
+    let written = crash();
+
+    let open = |dir: &TempDir| {
+        RocksDbAdapter::open(dir.path(), "crashed", &RocksDbOptions::default()).unwrap()
+    };
+    for (engine, later) in [
+        (open(&written), Some(b"1".to_vec())),
+        (reopened(engine), Some(b"1".to_vec())),
+        (open(&restored), None),
+    ] {
+        assert_eq!(engine.get(b"old"), Ok(None));
+        assert_eq!(engine.get(b"later"), Ok(later));
+        assert_eq!(
+            engine.snapshot().unwrap().revisions().unwrap(),
+            image.snapshot().unwrap().revisions().unwrap()
+        );
+    }
+}
+
+/// A drop that fails outright still loses the handle, so the engine moves on and says that it needs a restart (#265).
+#[test]
+fn a_restore_that_cannot_drop_the_old_data_asks_for_a_restart() {
+    let mut harness = Rocks::default();
+    let source = harness.open();
+    source.put(b"new", b"1").unwrap();
+    let engine = harness.open();
+    engine.db.drop_cf(DATA).unwrap();
+
+    engine.restore(&*source.snapshot().unwrap()).unwrap_err();
+
+    assert_eq!(engine.get(b"new"), Ok(Some(b"1".to_vec())));
+    let again = engine.restore(&*source.snapshot().unwrap()).unwrap_err();
+    assert!(again.to_string().contains("restart"), "{again}");
+    let engine = reopened(engine);
+    engine.restore(&*source.snapshot().unwrap()).unwrap();
+    assert_eq!(engine.get(b"new"), Ok(Some(b"1".to_vec())));
 }
 
 /// A crash before the old `data` is dropped has not committed, even with the new generation complete.

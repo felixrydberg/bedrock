@@ -9,9 +9,7 @@ use tonic::Status;
 use super::consumer::Consumer;
 use super::handoff::{holdings, join, settle};
 use super::intake::{Action, Intake};
-use super::{
-    Membership, Progress, Pushed, Rebuilds, Scope, Selection, Target, changed, range, span,
-};
+use super::{Membership, Progress, Pushed, Rebuilds, Scope, changed, range, span};
 use crate::replication::log::Watched;
 use crate::replication::pb;
 use crate::transport::{Class, Peers};
@@ -214,6 +212,7 @@ impl Driver {
                     if poll.is_none() && progress.lock().unwrap().fresh.proving() {
                         poll = Some(tokio::time::interval(super::super::fresh::POLL));
                     }
+                    let retry = intake.next_retry();
                     tokio::select! {
                         biased;
                         update = announce(member, sent.clone()) => {
@@ -237,7 +236,9 @@ impl Driver {
                             send(&requests, pb::RelayRequest {
                                 kind: Some(pb::relay_request::Kind::Progress(true)),
                             }).await?;
-                            for scope in intake.due(consumers) {
+                        },
+                        _ = async { tokio::time::sleep_until(retry.unwrap()).await }, if retry.is_some() => {
+                            for scope in intake.due(consumers, crate::monotonic_now()) {
                                 send(&requests, consumers.get(&scope).unwrap().request()).await?;
                             }
                         },
@@ -342,29 +343,6 @@ impl Driver {
                 ),
                 _ => return Err(Status::data_loss("unexpected relay frame")),
             };
-            // A range stream's first frame for a namespace creates that namespace's consumer.
-            if !consumers.contains_key(&scope)
-                && let (dataset, namespace, Some(range)) = &scope
-                && let Some(engine) = pushed.groups.get(&(dataset.clone(), *range))
-            {
-                let target = Target {
-                    selection: Selection {
-                        dataset: dataset.clone(),
-                        namespace: String::new(),
-                    },
-                    engine: engine.clone(),
-                    prefix: Vec::new(),
-                    span: Some(*range),
-                };
-                let consumer = Consumer::in_range(&target, namespace, *range)?;
-                changed(progress, changes, |state| {
-                    state.scopes.insert(
-                        scope.clone(),
-                        (consumer.applied, None, consumer.validated()),
-                    );
-                });
-                consumers.insert(scope.clone(), consumer);
-            }
             let Some(consumer) = consumers.get_mut(&scope) else {
                 if let (dataset, _, Some(range)) = &scope
                     && pushed.retired.contains(&(dataset.clone(), *range))

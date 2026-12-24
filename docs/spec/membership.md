@@ -114,7 +114,7 @@ all membership changes until it returns.
 1. Assignment writes new owners as `populating`.
 2. Every relay pushes each of its leaf members the full set of ranges it owns per dataset, in any state, tagged
    with the directory revision it read. The member follows each new range as one stream that carries every
-   namespace of the dataset ([relays.md](relays.md#range-streams)), bootstrapping where needed.
+   namespace of the dataset ([relays.md](relays.md#range-streams)), starting with a recovery (#225).
 3. The holding relay counts the member ready for a range once its bootstrap is confirmed and it has acknowledged
    through the head the relay saw then. It counts only acknowledgements sent after the member processed every
    pushed set. It shares that ready bit with its siblings, never the acknowledgements; the publisher writes the

@@ -48,7 +48,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bedrock_compute::ComputeConfig;
 use bedrock_compute::actors::storage::Storage;
-use bedrock_compute::runtime::{Error, ExecutionSpec, Executor, Instance, RustExecutor};
+use bedrock_compute::runtime::{Error, ExecutionSpec, Executor, Instance};
 use bedrock_gateway::GatewayConfig;
 use bedrock_gateway::d1::{READ, WRITE};
 use bedrock_gateway::namespaces;
@@ -207,7 +207,6 @@ fn compute(ip: &'static str, alarms: Alarms) -> NodeHandle {
                 workerd: None,
                 compiled: None,
             },
-            Arc::new(RustExecutor::new([])),
             Arc::new(Objects(alarms.clone())),
         )
     })

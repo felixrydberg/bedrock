@@ -172,7 +172,7 @@ record, including `handoff-volume-faulty`, which did not finish locally:
 
 | Model | Generated states | Distinct states | Time |
 |---|---:|---:|---:|
-| `relays` (2026-12-24, GitHub runner) | 887,882,633 | 69,706,976 | 1,216 s |
+| `relays` (2026-12-24, GitHub runner) | 973,164,337 | 70,887,904 | 1,071 s |
 | `follows` | 11,894 | 3,294 | 1 s |
 | `merge` | 262 | 112 | 1 s |
 | `materialized` | 2,207 | 888 | 1 s |

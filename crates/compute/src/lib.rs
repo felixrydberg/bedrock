@@ -225,27 +225,25 @@ fn sandbox_executor(
     Ok(Arc::new(RustExecutor::new([])))
 }
 
-/// Runs the host until Ctrl-C or SIGTERM. KV, D1 and cron actors run here; other built-in kinds run in `builtin`. `main` and the simulation both start
+/// Runs the host until Ctrl-C or SIGTERM. KV, D1, cron and queue actors run here. `main` and the simulation both start
 /// here.
 // ponytail: awake actors are not released on shutdown; their slots' 5 s lease lets another host claim them. Events
 // accepted before shutdown get [`bedrock_lib::transport::DRAIN`] to finish.
-pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<(), ConfigError> {
-    serve(config, builtin, None).await
+pub async fn run(config: ComputeConfig) -> Result<(), ConfigError> {
+    serve(config, None).await
 }
 
 /// [`run`] with `workers` running customer code, for simulation, which has no sandbox.
 #[cfg(feature = "test-support")]
 pub async fn run_with_workers(
     config: ComputeConfig,
-    builtin: Arc<dyn Executor>,
     workers: Arc<dyn Executor>,
 ) -> Result<(), ConfigError> {
-    serve(config, builtin, Some(workers)).await
+    serve(config, Some(workers)).await
 }
 
 async fn serve(
     config: ComputeConfig,
-    builtin: Arc<dyn Executor>,
     workers: Option<Arc<dyn Executor>>,
 ) -> Result<(), ConfigError> {
     if config.relays.is_empty() {
@@ -284,17 +282,18 @@ async fn serve(
         dc,
         volume::Host::start(peers.clone(), holder.clone()),
         Arc::new(placement),
-        Arc::new(
-            RustExecutor::new([
-                (Kind::Kv, builtin::kv_handler(&admin, directory.clone())),
-                (Kind::D1, builtin::d1_handler(client.clone())),
-                (
-                    Kind::Cron,
-                    builtin::cron_handler(client.clone(), customer.clone()),
-                ),
-            ])
-            .with_fallback(builtin),
-        ),
+        Arc::new(RustExecutor::new([
+            (Kind::Kv, builtin::kv_handler(&admin, directory.clone())),
+            (Kind::D1, builtin::d1_handler(client.clone())),
+            (
+                Kind::Cron,
+                builtin::cron_handler(client.clone(), customer.clone()),
+            ),
+            (
+                Kind::Queue,
+                builtin::queue_handler(client.clone(), customer.clone()),
+            ),
+        ])),
         customer.clone(),
     )
     .with_sockets(&admin, client.clone(), config.sockets.clone())

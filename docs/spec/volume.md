@@ -383,24 +383,31 @@ On 2026-12-24, on GitHub's runners: `volume-topology` passed with the count abov
 22,462,970 distinct states, depth 39, on `main` as well as with `Others` and `SlotLeases` (#217) added. Its bugs all broke
 their invariants.
 
-On 2026-12-24 (#259), on GitHub's runners: `volume-lease-handoff-small` passed with 442,215 distinct states, depth 33, and
-`volume-lease` with 16,370,092, depth 38, the count it had before `Moved`. All bugs of both, and `moved-lease`,
-`gone-proof` and `reach` in `volume-lease-handoff`, broke what they must. In `volume-lease-handoff-small` no holder stops,
-so it checks no ordinary takeover and does not replace the full config. `SlotLeases` with `Change = "wipe"`, which is no
-committed config, first broke `NoLostAck`: `Grant` counted a repaired slot towards the claim, which the code never does.
-With that corrected it passed with 158,111,180 distinct states, depth 43.
+On 2026-12-24 (#259), on GitHub's runners: `volume-lease-handoff` passed with 14,609,944 distinct states, depth 42
+(1251 s), and `volume-lease-handoff-small` with 409,809, depth 33. The bugs of both broke what they must. No holder stops
+in the small one, so it checks no ordinary takeover and does not replace the full config. The full config first did not
+finish in 5 h 50 min. Two changes made it about seven times smaller, with the same bounds, invariants and bugs:
 
-On 2026-12-24 (#245), on GitHub's runners with 4 workers and a 10 GB heap. `Unflushed` keeps the `volume-close-*` configs from
-flushing, as what S3 holds does not matter to a close:
+- `a` and `b` are model values in its symmetry set. Only the first maintainer told them apart, so `Init` now allows
+  either. That adds no reachable state, since either can open the maintainer at once. `volume-handoff` (54,367,452) and
+  `volume-topology` (32,069,792) kept their distinct states; the depth of `volume-handoff` is now 41 instead of 42.
+- With `SlotLeases`, values nothing reads again go back to their first value (`Stopped`, `Fence`, `Ready`). A new action
+  that reads one of them must drop its reset. This also shrinks `volume-lease`, which had 16,370,092 before.
+
+`SlotLeases` with `Change = "wipe"`, which is no committed config, first broke `NoLostAck`: `Grant` counted a repaired
+slot towards the claim, which the code never does. With that corrected it passed with 158,111,180 distinct states, depth
+43, before the two changes above.
+
+On 2026-12-24 (#245), on GitHub's runners with 4 workers and a 10 GB heap, with the smaller lease states of #259.
+`Unflushed` keeps the `volume-close-*` configs from flushing, as what S3 holds does not matter to a close:
 
 | Config | Generated states | Distinct states | Depth | Time | Result |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `volume-close-wipe` | 293,693,685 | 63,401,880 | 47 | 2,475 s | Passed |
+| `volume-close-wipe` | 92,158,401 | 16,709,711 | 42 | 755 s | Passed |
 | `volume-delete-handoff` | 464,306,343 | 112,611,258 | 43 | 4,083 s | Passed |
-| `volume-lease-handoff-small` | 4,312,606 | 442,215 | 33 | 43 s | Passed |
 
-Their bugs and those of `volume-close-handoff` broke their invariants, and `reach` broke `NeverClosed` in both: a delete is confirmed after the
-actor committed something. `pass` is constant without `Closes`, so the other configs keep their state spaces.
+Their bugs and those of `volume-close-handoff` broke their invariants, and `reach` broke `NeverClosed` in both
+`volume-close-*` configs: a delete is confirmed after the actor committed something. `pass` is constant without `Closes`, so the other configs keep their state spaces.
 
 ## Cold tier: range databases (S-05, #113)
 

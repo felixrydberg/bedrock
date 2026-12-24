@@ -1831,3 +1831,98 @@ fn a_range_stream_carries_exactly_its_own_changes_of_a_bulk() {
     // A range with none of the keys gets no event, so its delivery carries coverage of the revision alone.
     assert_eq!(carried(only(b"c")), None);
 }
+
+/// A recovery source that knows no head: it welcomes, then only ticks.
+#[cfg(madsim)]
+struct Mute(Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(madsim)]
+#[tonic::async_trait]
+impl pb::relay_server::Relay for Mute {
+    type SessionStream = tokio_stream::wrappers::ReceiverStream<Result<pb::RelayFrame, Status>>;
+
+    async fn session(
+        &self,
+        request: tonic::Request<tonic::Streaming<pb::RelayRequest>>,
+    ) -> Result<tonic::Response<Self::SessionStream>, Status> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            let _requests = request;
+            let mut kind = pb::relay_frame::Kind::Welcome(pb::Welcome {
+                version: 1,
+                tier: 1,
+            });
+            while tx
+                .send(Ok(pb::RelayFrame { kind: Some(kind) }))
+                .await
+                .is_ok()
+            {
+                tokio::time::sleep(PROGRESS).await;
+                kind = pb::relay_frame::Kind::Tick(true);
+            }
+        });
+        Ok(tonic::Response::new(rx.into()))
+    }
+
+    async fn routes(
+        &self,
+        _: tonic::Request<pb::RoutesRequest>,
+    ) -> Result<tonic::Response<pb::RoutesReply>, Status> {
+        Err(Status::unimplemented("mute"))
+    }
+
+    async fn cells(
+        &self,
+        _: tonic::Request<pb::CellsRequest>,
+    ) -> Result<tonic::Response<pb::CellsReply>, Status> {
+        Err(Status::unimplemented("mute"))
+    }
+}
+
+/// #228: ticks do not keep a recovery on a source that knows no head, so it moves on within the idle limit. A source asked
+/// for a baseline gets longer: it may tick while it captures the snapshot.
+#[cfg(madsim)]
+#[tokio::test]
+async fn a_recovery_leaves_a_source_that_only_ticks() {
+    let mut sources = Vec::new();
+    let mut sessions = Vec::new();
+    for port in [7101, 7102] {
+        let address = format!("127.0.0.1:{port}");
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let service = pb::relay_server::RelayServer::new(Mute(count.clone()));
+        let socket = address.parse().unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve(socket)
+                .await
+        });
+        sources.push(address);
+        sessions.push(count);
+    }
+    tokio::task::yield_now().await;
+    let stream = (("auth".into(), "keys".into()), None);
+    for (force, least, most) in [(false, IDLE, IDLE), (true, IDLE * 2 + PROGRESS, IDLE * 3)] {
+        // A new hub: the first pass trips the breakers of its peers.
+        let hub = Hub::relay(
+            "cell".into(),
+            1,
+            Arc::new(Peers::new(&Admin::new())),
+            Vec::new(),
+            sources.clone(),
+            None,
+        );
+        let (_frames, _) = subscriber(&hub, 1, MAX_EVENTS);
+        let started = crate::monotonic_now();
+        let error = tokio::time::timeout(most * 2 + PROGRESS, hub.proxy(1, &stream, 1, &[], force))
+            .await
+            .expect("ticks kept the recovery on one source")
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+        assert!(started.elapsed() >= least * 2, "left a source too early");
+        for count in &sessions {
+            assert_eq!(count.swap(0, std::sync::atomic::Ordering::Relaxed), 1);
+        }
+    }
+}
