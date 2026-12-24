@@ -265,3 +265,45 @@ fn settings_refuse_bad_schedules() {
             .is_err()
     );
 }
+
+#[test]
+fn limits_are_checked_and_their_replies_read_back() {
+    let with = |limits| {
+        Deployment {
+            settings: Settings {
+                limits: Some(limits),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            ..Default::default()
+        }
+        .settings()
+    };
+    let unset = Limits::default();
+    assert!(with(unset).is_ok());
+    assert_eq!(
+        (unset.wall(), unset.cpu_stall(), unset.memory_mb()),
+        (Duration::from_secs(30), Duration::from_secs(10), 256)
+    );
+    for (wall_ms, cpu_stall_ms, memory_mb, ok) in [
+        (MAX_WALL_MS, 50, 64, true),
+        (1, 30_000, 1024, true),
+        (MAX_WALL_MS + 1, 0, 0, false),
+        (0, 49, 0, false),
+        (0, 30_001, 0, false),
+        (0, 0, 63, false),
+        (0, 0, 1025, false),
+    ] {
+        let limits = Limits {
+            wall_ms,
+            cpu_stall_ms,
+            memory_mb,
+        };
+        assert_eq!(with(limits).is_ok(), ok, "{limits:?}");
+    }
+    for limit in [Limit::Cpu, Limit::Wall, Limit::Memory] {
+        let code = limit.code() as i32;
+        assert_eq!(Limit::of(code, limit.message()), Some(limit));
+        assert_eq!(Limit::of(code, "something else"), None);
+    }
+}
