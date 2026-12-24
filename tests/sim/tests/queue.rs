@@ -136,7 +136,7 @@ impl Services for Platform {
         Ok(Bytes::from_static(BUNDLE))
     }
 
-    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+    async fn call(&self, _: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
         unreachable!("no bindings")
     }
 }
@@ -471,16 +471,17 @@ async fn scenario() -> Vec<String> {
             Handle::current().kill(hosts[&host].id());
             settled(&log, &sent).await;
 
-            let log = log.lock().unwrap();
-            assert!(
-                log.dead
-                    .iter()
-                    .all(|b| !b.starts_with("ok") && !b.starts_with("twice")),
-                "{:?}",
-                log.dead
-            );
-            let trace = format!("{:?} {:?}", log.acked, log.dead);
-            drop(log);
+            let trace = {
+                let log = log.lock().unwrap();
+                assert!(
+                    log.dead
+                        .iter()
+                        .all(|b| !b.starts_with("ok") && !b.starts_with("twice")),
+                    "{:?}",
+                    log.dead
+                );
+                format!("{:?} {:?}", log.acked, log.dead)
+            };
 
             // Delete (#264): another owner's purge is refused, the owner's deletes the actor, whose record then names
             // no queue anyone can send to.
