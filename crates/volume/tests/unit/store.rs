@@ -1864,7 +1864,7 @@ async fn a_received_range_counts_as_received_for_one_lease() {
     assert!(store.finish_copy(10, 20, 1, forgotten, true).unwrap());
     assert!(store.received(10) && store.received(19));
     assert!(!store.received(9) && !store.received(20));
-    tokio::time::advance(LEASE).await;
+    tokio::time::sleep(LEASE).await;
     assert!(!store.received(10));
 }
 
