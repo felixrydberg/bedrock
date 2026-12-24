@@ -308,6 +308,40 @@ async fn a_message_that_outwaits_its_gateway_never_runs() {
     .await;
 }
 
+/// A Gateway that gives up on a message whose handler already runs leaves the object running, and so the calls queued
+/// behind that message (#286).
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn a_message_its_gateway_gave_up_on_keeps_the_object() {
+    in_node(async {
+        let backend = Arc::new(Backend::default());
+        let limits = Limits {
+            recovery_ms: 1000,
+            ..Limits::default()
+        };
+        let fixture = Fixture::new(Arc::new(Adapter(backend.clone())), limits).await;
+        let mut client = connect(&fixture.gateways[0].address).await;
+        client.send(Message::Text("slow".into())).await.unwrap();
+        backend.message_entered.notified().await;
+        let awake = fixture.hosts[0].acquire(&actor()).await.unwrap();
+        let mut queued = tokio::spawn(async move { awake.invoke(b"snapshot".to_vec()).await });
+        // The Gateway closes the socket once it has given up.
+        let ended = tokio::time::timeout(Duration::from_secs(3), client.next())
+            .await
+            .expect("the Gateway kept the socket");
+        assert!(
+            matches!(ended, None | Some(Err(_)) | Some(Ok(Message::Close(_)))),
+            "{ended:?}"
+        );
+        // Time for the cancelled call to reach the host, where it must not end the message.
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut queued).await;
+        assert!(early.is_err(), "the message was cut off: {early:?}");
+        backend.resume_message.notify_one();
+        queued.await.unwrap().unwrap();
+    })
+    .await;
+}
+
 /// One event reaches a full roster (#190): 1,024 sockets of two Gateways, with the largest message that fits 1 MiB for
 /// all of them.
 #[cfg_attr(madsim, madsim::test)]
