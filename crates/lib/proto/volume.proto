@@ -139,7 +139,9 @@ message HeartbeatRequest { Holder holder = 1; repeated Ended ended = 2; }
 message Ended { Actor actor = 1; uint64 epoch = 2; }
 // `ended`: the endings this slot recorded, or has no use for (not its range, buried, or an older epoch); the host
 // resends the others.
-message HeartbeatReply { repeated Ended ended = 1; }
+// `seals` changes with every range this node seals for a handoff: a holder's older proofs of its promises then no longer
+// count towards its leases (#259).
+message HeartbeatReply { repeated Ended ended = 1; uint64 seals = 2; }
 
 message ReadRequest { Actor actor = 1; repeated bytes keys = 2; uint64 min_seq = 3; }
 // `value` is absent when the key is deleted or was never written.

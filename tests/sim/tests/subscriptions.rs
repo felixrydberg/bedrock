@@ -262,7 +262,7 @@ async fn source(
 ) {
     use tokio_stream::StreamExt;
     loop {
-        let hub = Hub::writer("writer".into(), writer.clone(), peers());
+        let hub = Hub::writer(writer.clone(), peers());
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let listener = tokio::net::TcpListener::bind(address).await.unwrap();
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener)
@@ -296,7 +296,7 @@ async fn source(
         .name("source")
         .ip(address.ip())
         .init(move || {
-            let hub = Hub::writer("writer".into(), writer.clone(), peers());
+            let hub = Hub::writer(writer.clone(), peers());
             async move {
                 tonic::transport::Server::builder()
                     .add_service(pb::relay_server::RelayServer::new(hub))

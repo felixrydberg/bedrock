@@ -413,7 +413,7 @@ fn the_lease_deadline_follows_the_second_newest_acknowledged_heartbeat() {
         for ((slot, _), sent) in slots.iter().zip(sent) {
             let mut nodes = host.lock();
             let node = nodes.get_mut(&slot.address).unwrap();
-            (node.run, node.acked) = (Some(now), Some(sent));
+            node.runs = vec![(now, sent)];
         }
         // Two slots must have acknowledged within FENCE: the lease ends FENCE after the second newest.
         assert_eq!(host.deadline(&slots), Some(sent[1] + FENCE));
@@ -439,7 +439,7 @@ fn writer(mut state: State) -> Writer {
     let joined = host.join(&slots, &pb::Actor::default());
     let now = bedrock_lib::monotonic_now();
     for node in host.lock().values_mut() {
-        (node.run, node.acked) = (Some(now), Some(now));
+        node.runs = vec![(now, now)];
     }
     state.proof = [Some(now); SLOTS];
     Writer {
@@ -506,6 +506,41 @@ fn a_writer_with_fewer_than_two_slots_taking_appends_stops_serving() {
     });
 }
 
+/// #259: a node that seals any range voids the proofs of every actor on it. A writer with only two slots left keeps the
+/// lease its last heartbeats gave it while it proves them again, but no later heartbeat extends it.
+#[tokio::test(start_paused = true)]
+async fn a_seal_leaves_a_writer_the_lease_it_had() {
+    let writer = writer(state(1, 0));
+    let host = &writer.shared.joined.host;
+    let slots = &writer.shared.joined.slots;
+    writer.shared.lock().proof[2] = None;
+    let proof = bedrock_lib::monotonic_now();
+    let answered = |i: usize, sent, seals| {
+        let mut nodes = host.lock();
+        let node = nodes.get_mut(&slots[i].address).unwrap();
+        node.answered(sent, bedrock_lib::monotonic_now(), seals);
+    };
+    // The node seals one range after another, faster than the writer proves its slots.
+    for seals in 1..=3 {
+        tokio::time::sleep(HEARTBEAT).await;
+        let now = bedrock_lib::monotonic_now();
+        answered(0, now, 0);
+        answered(1, now, seals);
+        assert!(host.unproven(&slots[1], Some(proof)));
+        assert!(writer.serving(), "the lease outlives the seal");
+    }
+    // An answer that a later one overtook starts no run.
+    let runs = host.lock()[&slots[1].address].runs.clone();
+    answered(1, proof, 0);
+    assert_eq!(host.lock()[&slots[1].address].runs, runs);
+    tokio::time::sleep(FENCE - 3 * HEARTBEAT).await;
+    answered(0, bedrock_lib::monotonic_now(), 0);
+    assert!(
+        !writer.serving(),
+        "a heartbeat after the seal extended the lease"
+    );
+}
+
 /// #217: a slot that has not taken the claim would let another host claim, and so would one whose heartbeats paused since
 /// it last showed its promise. Neither holds the lease.
 #[test]
@@ -519,7 +554,7 @@ fn a_slot_without_a_proof_from_this_run_of_heartbeats_holds_no_lease() {
         assert!(!host.unproven(&slots[1], sent));
         assert!(writer.serving(), "slots 0 and 1 hold the lease");
         let later = sent.unwrap() + Duration::from_millis(1);
-        host.lock().get_mut(&slots[1].address).unwrap().run = Some(later);
+        host.lock().get_mut(&slots[1].address).unwrap().runs = vec![(later, later)];
         assert!(host.unproven(&slots[1], sent));
         assert!(
             !writer.serving(),

@@ -323,27 +323,20 @@ impl Hub {
         id: u64,
         key: &StreamKey,
         generation: u64,
-        visited: &[String],
+        forwarded: bool,
         force: bool,
     ) -> Result<(), Status> {
         // Only the relay a recovery entered takes a slot: relays forwarding to each other would otherwise wait on each other's.
-        let _permit = if visited.is_empty() {
-            Some(self.recovery_permit().await?)
+        // Only it asks its siblings, too: every later hop goes up a tier, so no path comes back (#278).
+        let (_permit, siblings) = if forwarded {
+            (None, &[][..])
         } else {
-            None
+            (
+                Some(self.recovery_permit().await?),
+                &self.0.replay_peers[..],
+            )
         };
-        if visited.contains(&self.0.id) || visited.len() >= 8 {
-            return Err(Status::failed_precondition("recovery forwarding loop"));
-        }
-        let mut visited = visited.to_vec();
-        visited.push(self.0.id.clone());
-        let candidates: Vec<_> = self
-            .0
-            .replay_peers
-            .iter()
-            .chain(&self.0.upstreams)
-            .cloned()
-            .collect();
+        let candidates: Vec<_> = siblings.iter().chain(&self.0.upstreams).cloned().collect();
         let mut last = Status::unavailable("no recovery source");
         for peer in self.0.peers.health().route(&candidates) {
             let result = async {
@@ -382,14 +375,6 @@ impl Hub {
                     ..Default::default()
                 };
                 let requested_from = request.from;
-                tx.send(pb::RelayRequest {
-                    kind: Some(pb::relay_request::Kind::Recover(pb::Recover {
-                        follow: Some(request),
-                        visited: visited.clone(),
-                    })),
-                })
-                .await
-                .unwrap();
                 let channel = self
                     .0
                     .peers
@@ -407,13 +392,23 @@ impl Hub {
                     )
                     .await?
                     .into_inner();
+                let lowest = self.0.tier + u32::from(!siblings.contains(peer));
                 let welcome = tokio::time::timeout(IDLE, stream.message())
                     .await
                     .map_err(|_| Status::deadline_exceeded("recovery handshake timeout"))??;
-                if !matches!(welcome.and_then(|f| f.kind), Some(pb::relay_frame::Kind::Welcome(w)) if w.version == 1 && w.tier > 0 && w.tier <= 4)
+                if !matches!(welcome.and_then(|f| f.kind), Some(pb::relay_frame::Kind::Welcome(w)) if w.version == 1 && w.tier >= lowest && w.tier <= 4)
                 {
                     return Err(Status::failed_precondition("invalid recovery handshake"));
                 }
+                // Not before its tier is known: upstreams configured in a circle would pass it on forever.
+                tx.send(pb::RelayRequest {
+                    kind: Some(pb::relay_request::Kind::Recover(pb::Recover {
+                        follow: Some(request),
+                        forwarded: true,
+                    })),
+                })
+                .await
+                .map_err(|_| Status::unavailable("recovery requests closed"))?;
                 let mut target = None;
                 let mut recovering = force;
                 let mut progress = tokio::time::interval(PROGRESS);

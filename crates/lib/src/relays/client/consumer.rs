@@ -335,7 +335,7 @@ impl Consumer {
             follow.from = 0;
             pb::relay_request::Kind::Recover(pb::Recover {
                 follow: Some(follow),
-                visited: Vec::new(),
+                forwarded: false,
             })
         } else {
             pb::relay_request::Kind::Follow(self.follow())
