@@ -539,6 +539,8 @@ async fn a_call_ends_its_asset_bodies() {
         .unwrap();
     let running = Running {
         arrived: None,
+        restart: None,
+        revision: 0,
         loaded,
         target: Target::Worker,
         host: Arc::new(Host {
@@ -1278,6 +1280,8 @@ async fn an_event_out_of_time_never_starts_and_a_short_one_calls_out() {
         .unwrap();
     let mut running = Running {
         arrived: Some(bedrock_lib::monotonic_now()),
+        restart: None,
+        revision: 0,
         loaded,
         target: Target::Worker,
         host: Arc::new(Host {

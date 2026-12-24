@@ -1314,6 +1314,8 @@ async fn assets_stream_through_workerd() {
     let services = Arc::new(Streamed::default());
     let running = Running {
         arrived: None,
+        restart: None,
+        revision: 0,
         loaded,
         target: Target::Worker,
         host: Arc::new(Host {
