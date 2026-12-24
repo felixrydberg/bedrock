@@ -886,8 +886,14 @@ mod handlers {
                 let log = sql(&*host, "SELECT text FROM log").await?.to_string();
                 if log.contains("flood") && !log.contains("again") {
                     sql(&*host, "INSERT INTO log VALUES ('again')").await?;
-                    let id = "0".repeat(64);
+                    let HostReply::Json(sockets) =
+                        host.handle(HostOp::WebSockets, Bytes::new()).await?
+                    else {
+                        panic!("no list")
+                    };
+                    let id = sockets[0][0].as_str().unwrap().to_owned();
                     effects(&*host, vec![(id, SocketEffect::Text("x".into())); 129]).await?;
+                    return Ok(pb::HttpResponse::default());
                 }
                 tell(&*host, "alarm").await?;
                 Ok(pb::HttpResponse::default())
