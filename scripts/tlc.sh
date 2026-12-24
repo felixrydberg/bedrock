@@ -292,6 +292,13 @@ volume-truncate learn S3Committed
 volume-truncate truncate TruncatedInS3
 volume-truncate skip-keep TruncatedInS3
 volume-truncate skip-any TruncatedInS3
+volume-kinds any-kind KindKept
+volume-kinds commit-kind KindKept
+volume-kinds reserve-only KindKept
+volume-kinds reach NeverOther
+volume-lease sticky-lease OneWriter
+volume-lease unpromised-lease OneWriter
+volume-lease reach NeverLapsed
 volume-delete-wipe undelete DeletedNeverServes
 volume-delete-handoff undelete DeletedNeverServes
 volume-delete-truncate undelete DeletedNeverServes
@@ -372,7 +379,7 @@ bug() {
     fi
 }
 
-models="websocket_transport websockets websockets-local alarms relays cells freshness follows merge materialized raft_writer raft_writer-durable raft_writer-small raft_members raft_members-small raft_members-two raft_members-four appointed_writer appointed_writer-small appointed_writer-log appointed_writer-members appointed_writer-members-log appointed_writer-single kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_actor-spread kv_admission publisher deploy cron membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty handoff-cdn cdn_gc cdn_gc-split cdn_idle cell volume-base volume-handoff volume-wipe volume-rewipe volume-topology volume-truncate volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small placement placement-single"
+models="websocket_transport websockets websockets-local alarms relays cells freshness follows merge materialized raft_writer raft_writer-durable raft_writer-small raft_members raft_members-small raft_members-two raft_members-four appointed_writer appointed_writer-small appointed_writer-log appointed_writer-members appointed_writer-members-log appointed_writer-single kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_actor-spread kv_admission publisher deploy cron membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty handoff-cdn cdn_gc cdn_gc-split cdn_idle cell volume-base volume-handoff volume-wipe volume-rewipe volume-topology volume-truncate volume-kinds volume-lease volume-delete-wipe volume-delete-handoff volume-delete-truncate volume_cold-split volume_cold-move volume_dc volume_dc-small placement placement-single"
 slow="appointed_writer appointed_writer-members"
 case "${1:-}" in
     bugs) ;;
