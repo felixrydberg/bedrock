@@ -2697,7 +2697,7 @@ async fn measure_an_erase_pass() {
     store.recover().unwrap();
     println!("{closed} objects to erase, {open} others, {long} of them with {LONG} entries");
 
-    // Eight other actors append one entry after another.
+    // Eight other actors append an entry every 10 ms.
     let writers = |until: Arc<std::sync::atomic::AtomicBool>, first: usize| {
         let tasks: Vec<_> = (first..first + 8)
             .map(|i| {
@@ -2721,6 +2721,8 @@ async fn measure_an_erase_pass() {
                         let answer = store.append(&actor, &request).unwrap().answer;
                         assert_eq!(refused(&answer), Refusal::None);
                         took.push(began.elapsed());
+                        // Or a long pass outlasts the entries an actor may have unflushed.
+                        std::thread::sleep(std::time::Duration::from_millis(10));
                     }
                     took
                 })
