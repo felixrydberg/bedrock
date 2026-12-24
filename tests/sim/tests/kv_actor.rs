@@ -1,6 +1,8 @@
 //! #126 / S-18: the real built-in KV holder, Gateway and three durable volume slots.
 //! Replay with BEDROCK_KV_ACTOR_SEED=42 and RUSTFLAGS="--cfg madsim".
 #![cfg(madsim)]
+// The scenario's future is one deep type; proving it `Send` needs more than the default.
+#![recursion_limit = "256"]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -34,6 +36,7 @@ use bedrock_lib::transport::{Peers, tls};
 use bedrock_lib::volume as pb;
 use bedrock_sim::harness;
 use bedrock_volume::{serve::Service, store::Store};
+use futures_util::future::join_all;
 use http_body_util::Full;
 use hyper::body::Bytes;
 use madsim::net::NetSim;
@@ -801,6 +804,91 @@ async fn deletes(
     finish(id).await;
 }
 
+/// #223: with a Worker flooding a namespace with LISTs, REST reads and writes on it still answer within a caller's
+/// timeout and another namespace admits its own; over the limit, both paths are refused alike.
+async fn limits_hold(client: &kv::DirectoryView, root: &str) {
+    let done = AtomicBool::new(false);
+    let refused = AtomicU64::new(0);
+    let flood = join_all((0..8).map(|_| async {
+        while !done.load(Ordering::Relaxed) {
+            if let Err(error) = bound(client, bound_list(None), "").await {
+                assert_eq!(error.message(), kv::LISTS_BUSY, "{error}");
+                refused.fetch_add(1, Ordering::Relaxed);
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }));
+    let probe = async {
+        until("the flood reaches the limit", || async {
+            (refused.load(Ordering::Relaxed) > 0).then_some(())
+        })
+        .await;
+        for i in 0..5 {
+            let path = format!("{root}/values/flood-{i}");
+            for (method, body) in [("PUT", "v"), ("GET", ""), ("DELETE", "")] {
+                let started = bedrock_lib::monotonic_now();
+                assert_eq!(rest(CACHES[0], method, &path, body).await.0, 200);
+                assert!(started.elapsed() < bedrock_lib::client::TIMEOUT);
+            }
+        }
+        let other = bindings::kv(client, "tenant", OTHER, bound_list(None), b"").await;
+        other.unwrap();
+        // The binding refuses another tenant before it calls the holder, so it learns nothing about the flood.
+        for op in [bound_list(None), bound_put("k", None, None)] {
+            let error = bindings::kv(client, "stranger", REST_NS, op, b"").await;
+            assert_eq!(error.unwrap_err().message(), "namespace not found");
+        }
+        done.store(true, Ordering::Relaxed);
+    };
+    tokio::join!(flood, probe);
+
+    // Ten writes at once are all admitted.
+    let puts = (0..10).map(|_| bound(client, bound_put("burst", None, None), "v"));
+    for put in join_all(puts).await {
+        put.unwrap();
+    }
+
+    // A flood over either path is refused past the limit, and the rest hear why.
+    let refusal = |body: &[u8], message: &str| String::from_utf8_lossy(body).contains(message);
+    let paths: Vec<String> = (0..24)
+        .map(|i| format!("{root}/values/burst-{i}"))
+        .collect();
+    let keys = format!("{root}/keys?prefix=b-");
+    for (answers, message) in [
+        (
+            join_all((0..6).map(|i| rest(CACHES[i % 2], "GET", &keys, ""))).await,
+            kv::LISTS_BUSY,
+        ),
+        (
+            join_all(paths.iter().map(|path| rest(CACHES[0], "PUT", path, "v"))).await,
+            kv::WRITES_BUSY,
+        ),
+    ] {
+        assert!(
+            answers.iter().any(|(status, _)| *status == 200),
+            "{answers:?}"
+        );
+        assert!(
+            answers.iter().any(|(status, _)| *status == 429),
+            "{answers:?}"
+        );
+        for (status, body) in &answers {
+            assert!(
+                *status == 200 || *status == 429 && refusal(body, message),
+                "{status}"
+            );
+        }
+    }
+    let writes =
+        join_all((0..24).map(|_| bound(client, bound_put("burst", None, None), "v"))).await;
+    assert!(writes.iter().any(Result::is_ok));
+    let refused: Vec<_> = writes.into_iter().filter_map(Result::err).collect();
+    assert!(!refused.is_empty());
+    for error in refused {
+        assert_eq!(error.message(), kv::WRITES_BUSY, "{error}");
+    }
+}
+
 #[allow(clippy::disallowed_methods)] // madsim's simulated system clock supplies API expiry timestamps.
 fn now_seconds() -> u64 {
     std::time::SystemTime::now()
@@ -1258,6 +1346,8 @@ async fn scenario() -> Vec<String> {
             );
             binding_matches_rest(&client, &root, gateway).await;
             trace.push("Worker binding matches REST".into());
+            limits_hold(&client, &root).await;
+            trace.push("a flooded namespace keeps serving".into());
             sleep(Duration::from_secs(61)).await;
             assert_eq!(rest(CACHES[0], "GET", &format!("{root}/values/ttl?min_revision=5"), "").await.0, 404);
             let warm_started = bedrock_lib::monotonic_now();

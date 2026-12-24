@@ -7,7 +7,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, State};
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use base64::Engine;
@@ -109,8 +109,9 @@ impl Values {
     }
 
     async fn call(&self, record: &Record, operation: Operation) -> Result<Reply, Status> {
+        // The holder limits each namespace's LISTs itself (#223): a permit here is the cell's, shared by all namespaces.
         let _permit =
-            if matches!(operation, Operation::Get(_) | Operation::List(_)) {
+            if matches!(operation, Operation::Get(_)) {
                 Some(self.limiter.acquire(&self.cell).await.map_err(|error| {
                     Status::unavailable(format!("holder read capacity: {error}"))
                 })?)
@@ -870,6 +871,13 @@ fn error_response(error: Status) -> Response {
         tonic::Code::DataLoss | tonic::Code::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
+    if kv::busy(&error) {
+        let mut response = namespaces::err_envelope(StatusCode::TOO_MANY_REQUESTS, error.message());
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return response;
+    }
     namespaces::err_envelope(status, error.message())
 }
 
