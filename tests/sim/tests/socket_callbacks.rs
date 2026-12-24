@@ -17,7 +17,7 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 #[allow(dead_code)] // The shared fixture also serves the sibling lifecycle contract.
 #[path = "support/websockets.rs"]
 mod support;
-use support::{Fixture, actor};
+use support::{Fixture, actor, offered, switching};
 
 type Socket = WebSocketStream<tokio::net::TcpStream>;
 #[derive(Default)]
@@ -51,13 +51,9 @@ impl Instance for Object {
                 self.0.events.lock().unwrap().push(event.kind);
                 let reference = event.connection.unwrap();
                 match pb::socket_event::Kind::try_from(event.kind).unwrap() {
-                    pb::socket_event::Kind::Open => {
-                        self.0.opened.lock().unwrap().push(reference.clone());
-                        if self.0.attachment_bytes != 0 {
-                            sockets.attachment(&reference.id, vec![7; self.0.attachment_bytes])?;
-                        }
-                    }
-                    pb::socket_event::Kind::Close | pb::socket_event::Kind::Error => {
+                    pb::socket_event::Kind::Abandoned
+                    | pb::socket_event::Kind::Close
+                    | pb::socket_event::Kind::Error => {
                         self.0
                             .terminal
                             .lock()
@@ -74,6 +70,14 @@ impl Instance for Object {
             }
             Event::Request(request) => {
                 let command = request.payload;
+                if let Some(reference) = offered(&command) {
+                    sockets.accept(reference.clone()).await?;
+                    if self.0.attachment_bytes != 0 {
+                        sockets.attachment(&reference.id, vec![7; self.0.attachment_bytes])?;
+                    }
+                    self.0.opened.lock().unwrap().push(reference);
+                    return Ok(switching());
+                }
                 let connections = sockets.connections().await?;
                 if let Some(text) = command.strip_prefix(b"broadcast") {
                     let text = if text.is_empty() { &b"wave"[..] } else { text };
@@ -187,7 +191,6 @@ async fn text_and_close_in_one_write_dispatch_message_before_close() {
     assert_eq!(
         *backend.events.lock().unwrap(),
         vec![
-            pb::socket_event::Kind::Open as i32,
             pb::socket_event::Kind::Message as i32,
             pb::socket_event::Kind::Close as i32,
         ]
@@ -353,7 +356,7 @@ async fn capacity_reconciliation_reclaims_only_confirmed_missing_connections() {
         assert_eq!(
             backend.opened.lock().unwrap().len(),
             2,
-            "at-cap Open dispatched despite a live candidate"
+            "a full roster accepted a socket despite a live candidate"
         );
         fixture.gateways[0]
             .endpoint

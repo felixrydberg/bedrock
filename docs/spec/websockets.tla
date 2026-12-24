@@ -45,9 +45,9 @@ BindOther(c) == /\ c \in s.live /\ s.slot[c] # "other"
 Register(c) == /\ s.actor = "serving" /\ c \in s.accepting
                /\ s' = [s EXCEPT !.roster = @ \cup {c}, !.view = @ \cup {c}, !.accepting = {}]
 AcceptFails == /\ s.accepting # {} /\ s' = [s EXCEPT !.accepting = {}]
-\* The client gets its 101.
-Accept(c) == /\ c \in s.live /\ c \notin s.accepted /\ c \notin s.retired
-             /\ (c \in s.roster \/ Bug = "accept-before-commit")
+\* The client gets its 101, also to hear that the object has already closed it.
+Accept(c) == /\ c \in s.live /\ c \notin s.accepted /\ (c \notin s.retired \/ c \in s.quit)
+             /\ (c \in s.roster \/ c \in s.quit \/ Bug = "accept-before-commit")
              /\ s' = [s EXCEPT !.accepted = @ \cup {c}, !.opened = @ \cup {c}]
 \* The Gateway drops a socket at any time, answered or not. Only a bound one has an object to tell.
 \* Graceful accepted input has drained before this final logical cleanup;

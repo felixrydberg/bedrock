@@ -49,13 +49,25 @@ fn actor() -> pb::Actor {
 }
 
 fn register(owner: &Sockets, digit: char) -> (String, Arc<Notify>, watch::Receiver<bool>) {
+    register_for(owner, "tenant", digit)
+}
+
+/// An open connection of `tenant`, accepted by [`actor`].
+fn register_for(
+    owner: &Sockets,
+    tenant: &str,
+    digit: char,
+) -> (String, Arc<Notify>, watch::Receiver<bool>) {
     let id = digit.to_string().repeat(32);
     let (stop, stopped) = watch::channel(false);
     let notify = Arc::new(Notify::new());
-    owner.state().connections.insert(
+    owner.state().insert(
         id.clone(),
         Connection {
-            actor: (actor().namespace, actor().id),
+            actor: Some(actor()),
+            tenant: tenant.into(),
+            open: true,
+            heard: bedrock_lib::monotonic_now(),
             attachment: Vec::new(),
             last: (0, 0),
             closing: false,
@@ -307,6 +319,7 @@ async fn real_socket_receives_queued_frames_and_close_releases_the_transport() {
     let connection = pb::SocketConnection {
         id: id.clone(),
         gateway: Some(owner.owner.clone()),
+        tags: Vec::new(),
     };
     let running_owner = owner.clone();
     let task = tokio::spawn(async move {
@@ -386,6 +399,7 @@ async fn wire(
     let connection = pb::SocketConnection {
         id: id.clone(),
         gateway: Some(owner.owner.clone()),
+        tags: Vec::new(),
     };
     let running = owner.clone();
     let task_id = id.clone();
@@ -484,6 +498,7 @@ async fn overflow_does_not_admit_a_replacement_until_the_physical_owner_cleans_u
         let connection = pb::SocketConnection {
             id: held_id.clone(),
             gateway: Some(running.owner.clone()),
+            tags: Vec::new(),
         };
         let _ = running
             .run(actor(), connection, server, notify, stopped)
@@ -505,19 +520,9 @@ async fn overflow_does_not_admit_a_replacement_until_the_physical_owner_cleans_u
         lookup(&owner, &id).await.outcome,
         pb::SocketOutcome::Missing as i32
     );
-    let request = hyper::Request::builder()
-        .method("GET")
-        .uri("/")
-        .header("Host", "localhost")
-        .header("Connection", "Upgrade")
-        .header("Upgrade", "websocket")
-        .header("Sec-WebSocket-Version", "13")
-        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
-        .body(())
-        .unwrap();
     assert_eq!(
-        owner.upgrade(actor(), request).await.unwrap_err().code(),
-        tonic::Code::ResourceExhausted
+        refused(&owner, "other", handshake()).await,
+        tonic::Code::Unavailable
     );
     assert_eq!(owner.state().bytes, 1);
     assert!(!task.is_finished());
@@ -557,4 +562,188 @@ async fn a_closing_connection_keeps_its_attachment_for_the_terminal_event() {
     assert_eq!(seen.outcome, pb::SocketOutcome::Missing as i32);
     assert!(seen.attachment.is_empty());
     assert_eq!(owner.remove(&id), b"ann");
+}
+
+fn handshake() -> hyper::Request<()> {
+    hyper::Request::builder()
+        .method("GET")
+        .uri("/")
+        .header("Host", "localhost")
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("Sec-WebSocket-Protocol", "chat, other")
+        .body(())
+        .unwrap()
+}
+
+/// Why `request` is refused before its Worker runs.
+async fn refused(owner: &Arc<Sockets>, tenant: &str, request: hyper::Request<()>) -> tonic::Code {
+    let serve = |_, _| async { panic!("the Worker ran") };
+    let answer = owner.upgrade(tenant, request, serve).await;
+    answer.unwrap_err().code()
+}
+
+fn text(id: &str, bytes: usize) -> pb::SocketEffect {
+    let frame = pb::SocketFrame {
+        data: vec![b'x'; bytes],
+        text: true,
+    };
+    effect(id, pb::socket_effect::Action::Send(frame))
+}
+
+/// One tenant at its limits leaves another's sockets and upgrades alone (#267).
+#[tokio::test]
+async fn a_full_tenant_leaves_other_tenants_their_share() {
+    let owner = owner(Limits {
+        tenant_connections: 1,
+        queue_bytes: 8,
+        tenant_queue_bytes: 8,
+        total_queue_bytes: 16,
+        ..Limits::default()
+    });
+    let (full, _, _) = register_for(&owner, "full", '1');
+    let (other, _, _) = register_for(&owner, "other", '2');
+    assert_eq!(
+        refused(&owner, "full", handshake()).await,
+        tonic::Code::ResourceExhausted
+    );
+    // A second socket of the tenant, from before the limit was lowered, shares its bytes.
+    let (second, _, _) = register_for(&owner, "full", '3');
+    let sent = apply(
+        &owner,
+        1,
+        1,
+        vec![text(&full, 8), text(&second, 1), text(&other, 8)],
+    )
+    .await;
+    let outcomes: Vec<_> = sent.iter().map(|r| r.outcome).collect();
+    assert_eq!(
+        outcomes,
+        [
+            pb::SocketOutcome::Accepted as i32,
+            pb::SocketOutcome::Overloaded as i32,
+            pb::SocketOutcome::Accepted as i32,
+        ]
+    );
+    for id in [full, second, other] {
+        owner.remove(&id);
+    }
+    assert!(owner.state().tenants.is_empty());
+    assert_eq!(owner.state().bytes, 0);
+}
+
+/// An unfinished handshake, a connection nothing accepted and a stopping Gateway hold no place.
+#[tokio::test]
+async fn an_upgrade_without_an_object_leaves_nothing_behind() {
+    let owner = owner(Limits::default());
+    let mut unfinished = handshake();
+    unfinished.headers_mut().remove("sec-websocket-key");
+    assert_eq!(
+        refused(&owner, "tenant", unfinished).await,
+        tonic::Code::InvalidArgument
+    );
+    // An answer the host vouches for, though no object bound the connection.
+    let serve = |_, _| async { Ok((hyper::Response::default(), true)) };
+    let answer = owner.upgrade("tenant", handshake(), serve).await;
+    assert_eq!(answer.unwrap_err().code(), tonic::Code::Unavailable);
+    owner.drain().await;
+    assert!(owner.state().connections.is_empty());
+    assert_eq!(
+        refused(&owner, "tenant", handshake()).await,
+        tonic::Code::Unavailable
+    );
+}
+
+/// Only the first object to bind a connection holds it, and until its client has the 101 a lookup neither lists it as
+/// gone nor lets another object see it.
+#[tokio::test]
+async fn a_connection_is_bound_once_and_not_missing_before_its_answer() {
+    let owner = owner(Limits::default());
+    let id = owner.open("tenant").unwrap().connection.id;
+    let bind = async |object: &str| {
+        let actor = pb::Actor {
+            id: object.into(),
+            ..actor()
+        };
+        let request = pb::SocketBind {
+            actor: Some(actor),
+            id: id.clone(),
+        };
+        owner.bind(Request::new(request)).await.map(drop)
+    };
+    bind(&actor().id).await.unwrap();
+    assert_eq!(
+        bind("eu_other").await.unwrap_err().code(),
+        tonic::Code::AlreadyExists
+    );
+    assert_eq!(
+        lookup(&owner, &id).await.outcome,
+        pb::SocketOutcome::Accepted as i32
+    );
+    owner.state().connections.get_mut(&id).unwrap().closing = true;
+    assert_eq!(
+        lookup(&owner, &id).await.outcome,
+        pb::SocketOutcome::Unavailable as i32
+    );
+    owner.remove(&id);
+    assert_eq!(
+        bind(&actor().id).await.unwrap_err().code(),
+        tonic::Code::NotFound
+    );
+}
+
+/// A client that is gone without a FIN is dropped after two silent periods; one that only answers pings stays.
+#[tokio::test]
+async fn silent_clients_are_dropped_and_idle_ones_kept() {
+    let owner = owner(Limits {
+        ping_ms: 200,
+        ..Limits::default()
+    });
+    // Never read, so it never answers a ping.
+    let (_, _gone, dropped) = wire(&owner, 'a').await;
+    let (id, mut idle, kept) = wire(&owner, 'b').await;
+    let answering = tokio::spawn(async move { while idle.next().await.is_some() {} });
+    tokio::time::timeout(Duration::from_secs(5), dropped)
+        .await
+        .expect("a vanished client kept its place")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!kept.is_finished(), "an idle client was dropped");
+    owner.state().connections[&id].stop.send(true).unwrap();
+    kept.await.unwrap();
+    answering.await.unwrap();
+}
+
+#[test]
+fn the_101_keeps_the_workers_headers_but_not_its_framing() {
+    let answer = |protocol: &'static str| {
+        let request = handshake();
+        let ours = tungstenite::handshake::server::create_response(&request).unwrap();
+        let response = hyper::Response::builder()
+            .header("set-cookie", "a=1")
+            .header("sec-websocket-protocol", protocol)
+            .header("sec-websocket-accept", "forged")
+            .header("sec-websocket-extensions", "permessage-deflate")
+            .header("content-length", "5")
+            .body(Body::empty())
+            .unwrap();
+        switching(ours, response, request.headers())
+    };
+    let response = answer("other").unwrap();
+    assert_eq!(response.status(), 101);
+    let headers = response.headers();
+    assert_eq!(headers["set-cookie"], "a=1");
+    assert_eq!(headers["sec-websocket-protocol"], "other");
+    // RFC 6455's example.
+    assert_eq!(
+        headers["sec-websocket-accept"],
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+    for name in ["sec-websocket-extensions", "content-length"] {
+        assert!(!headers.contains_key(name), "{name}");
+    }
+    // A client would close a socket whose subprotocol it did not offer.
+    assert_eq!(answer("none").unwrap_err().code(), tonic::Code::Internal);
 }

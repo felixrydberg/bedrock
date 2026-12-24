@@ -320,7 +320,7 @@ impl Gateway {
         self
     }
 
-    /// Live socket owner, mountable on the future public listener.
+    /// Holds the WebSockets of the public listener's clients.
     pub fn sockets(&self) -> Option<Arc<sockets::Sockets>> {
         self.sockets.clone()
     }
@@ -783,32 +783,37 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
     let mut public_app =
         axum::Router::new().fallback(|| async { axum::http::StatusCode::NOT_FOUND });
     if let Role::Cell(cell) = &gateway.role {
-        let deployments = Arc::new(deployments::Deployments::new(
-            &admin,
-            client.clone(),
-            peers.clone(),
-            config.deployments_domain.as_deref(),
-            config.asset_cache_mb,
-        ));
-        public_app = axum::Router::new().fallback(move |request: axum::extract::Request| {
-            let deployments = deployments.clone();
-            async move { deployments.serve(request).await }
-        });
         let home = Location {
             region: config.node.location.region.clone(),
             dc: config.node.location.dc.clone(),
             cell: cell.clone(),
         };
-        let router = actors::Router::new(&admin, client, peers.clone(), home, config.actor_cache);
+        let router = actors::Router::new(
+            &admin,
+            client.clone(),
+            peers.clone(),
+            home,
+            config.actor_cache,
+        );
         gateway = gateway.with_actors(router);
-        gateway.sockets = Some(Arc::new(
+        let sockets = Arc::new(
             sockets::Sockets::new(
                 member(&config.node),
                 gateway.router.as_ref().unwrap().clone(),
                 config.sockets.clone(),
             )
             .map_err(|e| ConfigError(e.to_string()))?,
+        );
+        gateway.sockets = Some(sockets.clone());
+        let deployments = Arc::new(deployments::Deployments::new(
+            &admin,
+            client,
+            peers.clone(),
+            sockets,
+            config.deployments_domain.as_deref(),
+            config.asset_cache_mb,
         ));
+        public_app = deployments.router();
     }
     if let (Some(session), Some(engine)) = (&session, keys_engine) {
         gateway = gateway.with_keys(session.proven(), engine);
@@ -892,9 +897,20 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         }
     };
     admin.set_ready(false);
-    if let Some(session) = session {
-        session.drain().await;
-    }
+    // While the internal listener still serves the objects' callbacks.
+    let sockets = gateway.sockets();
+    tokio::join!(
+        async {
+            if let Some(sockets) = sockets {
+                sockets.drain().await;
+            }
+        },
+        async {
+            if let Some(session) = session {
+                session.drain().await;
+            }
+        },
+    );
     server.close().await;
     public.abort();
     tracing::info!("shutting down");

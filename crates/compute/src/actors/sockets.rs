@@ -88,12 +88,19 @@ pub struct Context<'a> {
     settings: Option<&'a Settings>,
     references: Option<BTreeMap<String, pb::SocketConnection>>,
     snapshots: Option<Arc<[Connection]>>,
-    opening: Option<pb::SocketConnection>,
+    accepted: Option<pb::SocketConnection>,
+    /// The roster's entry of a terminal event's socket.
+    known: Option<pb::SocketConnection>,
     retiring: BTreeSet<String>,
     effects: Vec<pb::SocketEffect>,
     bytes: usize,
     event: u64,
     authority: &'a super::host::Awake,
+}
+
+/// Whether an event comes from the connection the roster names; tags are the roster's own.
+fn same(saved: &pb::SocketConnection, reference: &pb::SocketConnection) -> bool {
+    saved.id == reference.id && saved.gateway == reference.gateway
 }
 
 fn key(id: &str) -> Vec<u8> {
@@ -119,6 +126,7 @@ fn decode(value: pb::Value) -> Result<Option<pb::SocketConnection>, Error> {
     let reference = pb::SocketConnection::decode(bytes.as_slice())
         .map_err(|error| corrupt(format!("socket roster: {error}")))?;
     websockets::connection(&reference).map_err(|error| corrupt(error.to_string()))?;
+    websockets::tags(&reference.tags).map_err(|error| corrupt(error.to_string()))?;
     if key(&reference.id) != value.key {
         return Err(corrupt("invalid socket roster key".into()));
     }
@@ -139,7 +147,8 @@ impl<'a> Context<'a> {
             settings,
             references: None,
             snapshots: None,
-            opening: None,
+            accepted: None,
+            known: None,
             retiring: BTreeSet::new(),
             effects: Vec::new(),
             bytes: 0,
@@ -207,10 +216,7 @@ impl<'a> Context<'a> {
         websockets::event(event, &self.settings()?.limits).map_err(|e| failure(e.to_string()))?;
         let reference = event.connection.as_ref().expect("validated connection");
         let kind = pb::socket_event::Kind::try_from(event.kind).expect("validated kind");
-        if matches!(
-            kind,
-            pb::socket_event::Kind::Close | pb::socket_event::Kind::Error
-        ) {
+        if kind != pb::socket_event::Kind::Message {
             let id_key = key(&reference.id);
             let mut values = self.storage.get(vec![id_key.clone()]).await?;
             if values.len() != 1 || values[0].key != id_key {
@@ -218,53 +224,83 @@ impl<'a> Context<'a> {
                     "invalid socket roster read",
                 ))));
             }
-            if let Some(saved) = decode(values.remove(0))?
-                && &saved != reference
-            {
+            self.known = decode(values.remove(0))?;
+            if self.known.as_ref().is_some_and(|s| !same(s, reference)) {
                 return Err(failure("connection owner does not match its roster"));
             }
             self.retiring.insert(reference.id.clone());
             return Ok(());
         }
         self.load().await?;
-        match kind {
-            pb::socket_event::Kind::Open => {
-                if self
-                    .references
-                    .as_ref()
-                    .unwrap()
-                    .contains_key(&reference.id)
-                {
-                    return Err(failure("connection is already registered"));
-                }
-                let limit = self.settings()?.limits.roster;
-                if self.references.as_ref().unwrap().len() >= limit {
-                    self.lookup(true).await?;
-                    let retiring = &self.retiring;
-                    self.references
-                        .as_mut()
-                        .unwrap()
-                        .retain(|id, _| !retiring.contains(id));
-                }
-                if self.references.as_ref().unwrap().len() >= limit {
-                    return Err(failure("actor connection limit"));
-                }
-                self.opening = Some(reference.clone());
-                self.references
-                    .as_mut()
-                    .unwrap()
-                    .insert(reference.id.clone(), reference.clone());
-            }
-            kind => match self.references.as_ref().unwrap().get(&reference.id) {
-                Some(saved) if saved != reference => {
-                    return Err(failure("connection owner does not match its roster"));
-                }
-                None if kind == pb::socket_event::Kind::Message => {
-                    return Err(failure("connection was retired"));
-                }
-                _ => {}
-            },
+        match self.references.as_ref().unwrap().get(&reference.id) {
+            Some(saved) if same(saved, reference) => Ok(()),
+            Some(_) => Err(failure("connection owner does not match its roster")),
+            None => Err(failure("connection was retired")),
         }
+    }
+
+    /// The tags of the socket this event is from; `None` if the roster does not hold it.
+    pub fn tags(&self, id: &str) -> Option<&[String]> {
+        let listed = self.references.as_ref().and_then(|r| r.get(id));
+        let known = self.known.as_ref().filter(|known| known.id == id);
+        listed.or(known).map(|entry| entry.tags.as_slice())
+    }
+
+    /// Accepts the client's connection this event came with (#267): its Gateway keeps it for this object from here on,
+    /// and it joins the roster when the event commits. Call it last: the Gateway tells the object if the client leaves,
+    /// and that must wait only for the commit.
+    pub async fn accept(&mut self, mut connection: pb::SocketConnection) -> Result<(), Error> {
+        websockets::connection(&connection)
+            .and_then(|()| websockets::tags(&connection.tags))
+            .map_err(|e| failure(e.message()))?;
+        if self.accepted.is_some() {
+            return Err(failure("the event has already accepted its WebSocket"));
+        }
+        self.load().await?;
+        let limit = self.settings()?.limits.roster;
+        if self.references.as_ref().unwrap().len() >= limit {
+            self.lookup(true).await?;
+            let retiring = &self.retiring;
+            self.references
+                .as_mut()
+                .unwrap()
+                .retain(|id, _| !retiring.contains(id));
+        }
+        let references = self.references.as_mut().unwrap();
+        if references.len() >= limit {
+            return Err(failure("the object holds its most WebSockets"));
+        }
+        if references.contains_key(&connection.id) {
+            return Err(failure("connection is already registered"));
+        }
+        let settings = self.settings()?;
+        let member = connection.gateway.take().expect("validated owner");
+        let request = pb::SocketBind {
+            actor: Some(self.actor.clone()),
+            id: connection.id.clone(),
+        };
+        let bind: futures_util::future::BoxFuture<'_, Result<pb::SocketBound, Status>> =
+            Box::pin(settings.client.call_member(&member, |channel| async move {
+                pb::sockets_client::SocketsClient::new(channel)
+                    .bind(request)
+                    .await
+            }));
+        let budget = Duration::from_millis(settings.limits.callback_ms);
+        tokio::time::timeout(budget, bind)
+            .await
+            .unwrap_or_else(|_| Err(Status::deadline_exceeded("Gateway callback deadline")))
+            .map_err(|e| {
+                failure(format!(
+                    "the client's Gateway no longer holds it: {}",
+                    e.message()
+                ))
+            })?;
+        connection.gateway = Some(member);
+        self.references
+            .as_mut()
+            .unwrap()
+            .insert(connection.id.clone(), connection.clone());
+        self.accepted = Some(connection);
         Ok(())
     }
 
@@ -506,7 +542,7 @@ impl<'a> Context<'a> {
         }
         if result.is_err() {
             self.effects.clear();
-            self.opening = None;
+            self.accepted = None;
         }
         for effect in &self.effects {
             if matches!(effect.action, Some(pb::socket_effect::Action::Close(_))) {
@@ -522,7 +558,7 @@ impl<'a> Context<'a> {
                 value: None,
             })
             .collect();
-        if let Some(reference) = &self.opening
+        if let Some(reference) = &self.accepted
             && !self.retiring.contains(&reference.id)
         {
             changes.push(pb::Change {

@@ -64,6 +64,7 @@ fn only_a_purge_event_reads_as_one() {
             url: "/query".into(),
             body: body.into(),
             headers: vec![],
+            ..Default::default()
         };
         purge_of(&request.encode_to_vec())
     };

@@ -9,6 +9,7 @@ fn main() {
     tonic_build::configure()
         // Keep ordinary actor requests small when the optional socket event carries an owner route.
         .boxed(".bedrock.volume.InvokeRequest.socket")
+        .boxed(".bedrock.volume.HttpRequest.socket")
         // A volume entry may carry 200 MiB, and its writer sends it to three slots: they share its values (#208).
         .bytes([
             ".bedrock.replication.Delivery.events",

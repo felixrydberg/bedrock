@@ -203,6 +203,7 @@ impl Api {
             url: format!("/{action}"),
             headers: vec![header("content-type", "application/json".into())],
             body: body.into(),
+            ..Default::default()
         };
         Ok(http_response(
             self.route(id, request.encode_to_vec(), owner).await?,

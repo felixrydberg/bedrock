@@ -99,3 +99,11 @@ fn socket_messages_preserve_text_binary_and_size_boundaries() {
         .is_err()
     );
 }
+
+#[test]
+fn tags_have_cloudflares_limits() {
+    tags(&vec!["é".repeat(256); 10]).unwrap();
+    assert!(tags(&vec![String::new(); 11]).is_err());
+    // Two UTF-16 units each.
+    assert!(tags(&["😀".repeat(129)]).is_err());
+}
