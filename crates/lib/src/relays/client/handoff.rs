@@ -520,9 +520,14 @@ pub(super) fn narrow(
         if pushed.groups.contains_key(&(dataset.to_owned(), kept)) {
             continue;
         }
-        // Every namespace, also those of a held range that was unreadable and so had no consumers (#219).
+        // Every namespace marked above, also those of a held range that was unreadable and so had no consumers (#219).
         // Read before the group exists: if this fails, the next pushed set still adds the part and asks where it resumes.
-        let resumed = Consumer::missing(dataset, kept, engine, |_| false)?;
+        let mut resumed = Consumer::resumed(&group, kept)?;
+        // A namespace without a mark recovers too (#227).
+        let held: BTreeSet<Scope> = resumed.iter().map(Consumer::scope).collect();
+        resumed.extend(Consumer::missing(dataset, kept, engine, |scope| {
+            held.contains(scope)
+        })?);
         pushed
             .groups
             .insert((dataset.to_owned(), kept), engine.clone());
