@@ -712,6 +712,7 @@ async fn scenario(multicell: bool) -> Vec<String> {
                             host: String::new(),
                             alarm_ms: None,
                             socket: None,
+                            ..Default::default()
                         })
                         .await
                         .ok()

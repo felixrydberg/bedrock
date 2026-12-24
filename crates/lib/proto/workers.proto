@@ -12,7 +12,7 @@ message HttpResponse { uint32 status = 1; repeated Header headers = 2; bytes bod
 
 // A stateless Worker request (#118 / S-10): any healthy Compute host runs the active deployment of `worker` in its
 // sandbox, with no claim, lease or actor ID. A Durable Object's `InvokeRequest.payload` and `InvokeReply.payload` are
-// the same `HttpRequest` and `HttpResponse`, encoded.
+// the same `HttpRequest` and `HttpResponse`, encoded; with `InvokeRequest.rpc` set, the payload is the method's arguments.
 service Workers {
   rpc Invoke(WorkerRequest) returns (WorkerReply);
 }

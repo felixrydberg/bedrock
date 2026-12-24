@@ -13,7 +13,7 @@
 //!
 //! #203 / S-11b acceptance, on the same cluster through the Gateway's public D1 API with real API keys:
 //!
-//! - Databases are created, queried, listed and deleted. Every request carries forged `bedrock-owner` headers, and every
+//! - Databases are created, queried, listed and deleted. Every request carries forged owner headers, and every
 //!   wrong key is refused.
 //! - A database is warm when its delete answers success. The next `SELECT`, public or from a binding, is refused, and two
 //!   slots hold its tombstone. It stays refused while its record reads as active again, as in a replica that lags.
@@ -191,17 +191,19 @@ fn topology() -> Topology {
 /// One query request of `owner` to database `id` through the Gateway: `Some((status, envelope))`, or `None` when the call failed
 /// on the way and may or may not have run.
 async fn query(client: &Client, id: &str, body: Json, owner: &str) -> Option<(u32, Json)> {
-    let headers = vec![pb::Header {
-        name: "bedrock-owner".into(),
-        value: owner.into(),
-    }];
     let request = pb::HttpRequest {
         method: "POST".into(),
         url: "/query".into(),
-        headers,
         body: body.to_string().into_bytes(),
+        ..Default::default()
     };
-    let reply = bedrock_compute::bindings::call(client, d1::actor(id), request.encode_to_vec())
+    let request = pb::InvokeRequest {
+        actor: Some(d1::actor(id)),
+        payload: request.encode_to_vec(),
+        owner: owner.into(),
+        ..Default::default()
+    };
+    let reply = bedrock_compute::bindings::send(client, request)
         .await
         .ok()?;
     let response = pb::HttpResponse::decode(reply.as_slice()).unwrap();
@@ -640,8 +642,13 @@ async fn delete_databases(
     trace.push("created, queried and listed".to_owned());
 
     // A purge in another owner's name deletes nothing.
-    let purge = d1::purge_event(OTHER, 0);
-    let refused = bedrock_compute::bindings::call(&client, d1::actor(users), purge)
+    let purge = pb::InvokeRequest {
+        actor: Some(d1::actor(users)),
+        payload: d1::purge_event(0),
+        owner: OTHER.into(),
+        ..Default::default()
+    };
+    let refused = bedrock_compute::bindings::send(&client, purge)
         .await
         .unwrap_err();
     assert_eq!(refused.code(), tonic::Code::PermissionDenied);
@@ -740,8 +747,13 @@ async fn delete_databases(
         assert_eq!(status, 404);
     }
     // So does a purge that another delete overtook.
-    let purge = d1::purge_event(OWNER, 0);
-    let overtaken = bedrock_compute::bindings::call(&client, d1::actor(orders), purge)
+    let purge = pb::InvokeRequest {
+        actor: Some(d1::actor(orders)),
+        payload: d1::purge_event(0),
+        owner: OWNER.into(),
+        ..Default::default()
+    };
+    let overtaken = bedrock_compute::bindings::send(&client, purge)
         .await
         .unwrap_err();
     assert_eq!(overtaken.code(), tonic::Code::NotFound);
