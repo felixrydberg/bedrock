@@ -1484,11 +1484,12 @@ async fn recover(address: &str) -> pb::relay_frame::Kind {
     });
     tx.send(request(recover)).await.unwrap();
     loop {
-        match frame(&mut stream).await {
-            kind @ (pb::relay_frame::Kind::Bootstrap(_) | pb::relay_frame::Kind::Error(_)) => {
-                return kind;
-            }
-            _ => {}
+        let kind = frame(&mut stream).await;
+        if matches!(
+            kind,
+            pb::relay_frame::Kind::Bootstrap(_) | pb::relay_frame::Kind::Error(_)
+        ) {
+            return kind;
         }
     }
 }
