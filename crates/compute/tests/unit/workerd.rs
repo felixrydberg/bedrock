@@ -1093,7 +1093,10 @@ impl Services for Streamed {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
+        unreachable!()
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
         unreachable!()
     }
     async fn path_row(&self, _: &str, path: &str, _: u64) -> Result<Option<PathRow>, Error> {
@@ -1180,7 +1183,10 @@ impl Services for Objects {
             ..Default::default()
         })
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
+        unreachable!()
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
         unreachable!()
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
@@ -1227,6 +1233,8 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
         .unwrap();
     let running = |target, namespace: &str, owner: &str, services: Arc<dyn Services>| Running {
         arrived: None,
+        restart: None,
+        revision: 0,
         owner: String::new(),
         callers: Vec::new(),
         rpc: String::new(),
@@ -1387,6 +1395,8 @@ async fn stubs_call_an_objects_methods() {
         .unwrap();
     let running = |target, namespace: &str, services: Arc<dyn Services>| Running {
         arrived: None,
+        restart: None,
+        revision: 0,
         owner: "tenant".into(),
         callers: Vec::new(),
         rpc: String::new(),
@@ -1543,6 +1553,8 @@ async fn assets_stream_through_workerd() {
     let services = Arc::new(Streamed::default());
     let running = Running {
         arrived: None,
+        restart: None,
+        revision: 0,
         owner: String::new(),
         callers: Vec::new(),
         rpc: String::new(),
