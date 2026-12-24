@@ -2675,7 +2675,7 @@ async fn measure_an_erase_pass() {
     };
     let dir = std::env::temp_dir().join(format!("bedrock-erase-{}", bedrock_lib::uuid()));
     let engine = bedrock_lib::storage::open_local(&dir, "volume").unwrap();
-    let store = Arc::new(Store::new(engine));
+    let store = Arc::new(Store::new(engine).with_max_unflushed(u64::MAX));
     // Built in memory and copied a thousand actors at a time, as each append would wait for the disk.
     let actors: Vec<(Actor, u64)> = (0..closed)
         .map(|i| (nth("closed", i), 1))

@@ -522,6 +522,9 @@ impl Store {
         at: u64,
     ) -> Result<Outcome, Error> {
         let (mut logged, mut overlay) = (0, 0);
+        // Key by key: deleting a namespace erases many small actors at once (#245), and a range delete for each would slow
+        // down every later scan of the store.
+        let mut batch = WriteBatch::default();
         for item in self.engine.scan(&KeyRange::prefix(actor.prefix.clone()))? {
             let (key, value) = item?;
             let name = &key[actor.prefix.len()..];
@@ -531,6 +534,7 @@ impl Store {
             } else if name.starts_with(b"data/") {
                 overlay += size;
             }
+            batch.delete(key);
         }
         let end = end(&new);
         let tomb = pb::ClaimRecord {
@@ -545,8 +549,6 @@ impl Store {
             deleted_at_ms: at,
             ..new
         };
-        let mut batch = WriteBatch::default();
-        batch.delete_range(KeyRange::prefix(actor.prefix.clone()));
         let fsync = self.save_and_commit(batch, actor, old, &tomb)?;
         self.unflushed.fetch_sub(logged, Ordering::Relaxed);
         self.mark(&actor.prefix, &tomb);
