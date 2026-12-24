@@ -751,21 +751,24 @@ function state(o, id) {
 // An unfinished instance always has an alarm. Rows are committed before the alarm moves, so a stop in between replays
 // from the old one. Code outside steps runs again on every replay, so it must be deterministic. An instance goes on with
 // its Worker's newest deployment, which finds a recorded step by its name and how often `run()` used that name before. A
-// renamed step is a new one and runs; the record of a step no longer in the code is ignored.
+// renamed step is a new one and runs; the record of a step no longer in the code is ignored. Steps that run side by side
+// need names of their own: which of two with the same name comes first may differ in a replay.
 //
-// Not supported yet: events, pausing, terminating or restarting an instance, `createBatch`, rollbacks and retention.
+// Not supported yet: a step inside a step, events, pausing, terminating or restarting an instance, `createBatch`, rollbacks and retention.
 // A step's `timeout` is at most
 // 14 minutes, and a step its host's death stops has used an attempt.
 const MAX_STEPS = 1024;
 const MAX_STEP_VALUE = 1 << 20;
 const MAX_SLEEP = 5 * 365 * 86400_000;
-// An event starts no step later than this, so that calls get their turn and a step has nearly the 15 minutes of an alarm.
+// An event starts no further step later than this, so that calls get their turn and a step has nearly the 15 minutes of an alarm.
 const EVENT_MS = 10_000;
 const MAX_STEP_MS = 14 * 60_000;
 // Stops in a row, with no step started, after which the instance fails: code outside steps ends its process each time.
 const MAX_STOPS = 6;
 const UNITS = { second: 1000, minute: 60_000, hour: 3600_000, day: 86400_000, week: 604800_000, month: 2592000_000, year: 31536000_000 };
 const NEVER = new Promise(() => {});
+// Set while a step's function runs.
+const inStep = new AsyncLocalStorage();
 
 function duration(value, max) {
   const [, count, unit] = /^(\d+(?:\.\d+)?) (\w+?)s?$/.exec(value) ?? [];
@@ -868,6 +871,7 @@ class Steps {
   #rows;
   #used = new Map();
   #running = 0;
+  #started = false;
   #finished = 0;
   #beside = false;
   #wake = Infinity;
@@ -909,6 +913,8 @@ class Steps {
   // `run` gives the step's outcome as a function, or nothing when the step waits for a later event.
   async #track(kind, name, run) {
     if (this.closed) return NEVER;
+    // A replay skips a recorded step's function, so the names used in it would be counted differently.
+    if (inStep.getStore()) throw Object.assign(new Error("a step cannot start another step"), { name: "NonRetryableError" });
     if (typeof name !== "string" || name.length > 256) throw new TypeError("a step's name is a string of at most 256 characters");
     const label = `${kind}:${name}`;
     const count = (this.#used.get(label) ?? 0) + 1;
@@ -983,9 +989,12 @@ class Steps {
       };
     }
     const now = Date.now();
-    if (row?.wake > now || now >= this.#until) return this.#wait(Math.max(row?.wake ?? now, now));
+    // The first one always starts: `run()` may need longer than that to reach it, in every event.
+    if (row?.wake > now || (this.#started && now >= this.#until)) return this.#wait(Math.max(row?.wake ?? now, now));
+    this.#started = true;
     const attempt = (row?.attempts ?? 0) + 1;
-    const retry = () => Date.now() + Math.min(first * grow(attempt), MAX_SLEEP);
+    // Finite, as no delay times infinity is not a number.
+    const retry = () => Date.now() + Math.min(first * Math.min(grow(attempt), MAX_SLEEP), MAX_SLEEP);
     // Before it runs, so a step that ends its process is not retried for ever.
     await this.#commit(key, { attempts: attempt, wake: retry(), error: row?.error ?? null });
     let timer;
@@ -994,17 +1003,19 @@ class Steps {
         timer = setTimeout(() => reject(new Error(`the step ran past its timeout of ${timeout} ms`)), timeout);
       });
       const resolved = { retries: { limit, delay, backoff }, timeout: config.timeout ?? "10 minutes" };
-      const value = await Promise.race([(async () => fn({ attempt, config: resolved }))(), late]);
+      const value = await Promise.race([(async () => inStep.run(true, fn, { attempt, config: resolved }))(), late]);
       const output = recorded(value);
       await this.#commit(key, { attempts: attempt, wake: null, output, done: true });
       return () => decode(output);
     } catch (error) {
       const last = attempt > limit || error?.name === "NonRetryableError";
       const wake = last ? null : retry();
-      await this.#commit(key, { attempts: attempt, wake, error: failure(error) });
+      const failed = failure(error);
+      await this.#commit(key, { attempts: attempt, wake, error: failed });
       if (last) {
+        // As a replay throws it, so that `run()` takes the same branch.
         return () => {
-          throw error;
+          throw decode(failed);
         };
       }
       this.#wait(wake);

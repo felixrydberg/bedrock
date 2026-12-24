@@ -78,7 +78,18 @@ export class Failing extends WorkflowEntrypoint {
     // The sleep that lost the race does not hold the instance.
     out.race = await Promise.race([step.sleep("day", "1 day"), step.do("quick", async () => "quick")]);
     await new Promise((done) => setTimeout(done, 200));
+    await fails("nested", () => step.do("outer", () => step.do("quick", async () => "inner")));
+    class Own extends Error {}
+    await step.do("own", { retries: { limit: 0 } }, () => { throw new Own(); }).catch((e) => { out.own = e instanceof Own; });
     if (event.payload) throw new TypeError(JSON.stringify(out));
+  }
+}
+
+// Reaches its step only after the time in which an event starts further ones.
+export class Late extends WorkflowEntrypoint {
+  async run(event, step) {
+    await new Promise((done) => setTimeout(done, 10_500));
+    return step.do("late", async () => "done");
   }
 }
 
@@ -352,6 +363,21 @@ async fn a_recorded_step_never_runs_again_wherever_its_event_stops() {
 }
 
 #[tokio::test]
+async fn a_workflow_slow_to_reach_a_step_still_runs_it() {
+    let Some((sandbox, bundle, dir)) = launch("bwt").await else {
+        return;
+    };
+    let loaded = sandbox.launch(bundle).await.unwrap();
+    let actor = Actor::new(usize::MAX, false);
+    method(&loaded, "Late", &actor, "create", r#"["a",["t"]]"#).await;
+    assert_eq!(alarm(&loaded, "Late", &actor).await, Ok(true));
+    let status = method(&loaded, "Late", &actor, "status", r#"["a",[]]"#).await;
+    assert!(status.to_string().contains("\"complete\""), "{status}");
+    drop(loaded);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn workflows_retry_time_out_and_fail() {
     let Some((sandbox, bundle, dir)) = launch("bwf").await else {
         return;
@@ -465,6 +491,8 @@ async fn workflows_retry_time_out_and_fail() {
         r#"\"long\":\"TypeError: invalid duration 15 minutes"#,
         r#"\"past\":\"RangeError: cannot sleep until"#,
         r#"\"race\":\"quick\""#,
+        r#"\"nested\":\"NonRetryableError: a step cannot start another step\""#,
+        r#"\"own\":false"#,
     ] {
         assert!(status.contains(says), "{says}: {status}");
     }
