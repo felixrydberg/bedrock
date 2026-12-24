@@ -20,7 +20,6 @@ jobs:
     timeout-minutes: 350
     env:
       CARGO_TERM_COLOR: always
-      CARGO_TARGET_DIR: target
       TLC_WORKERS: 4
       TLC_HEAP: 10g
     steps:
@@ -30,9 +29,30 @@ jobs:
           components: rustfmt, clippy
       - name: Install libclang
         run: sudo apt-get update && sudo apt-get install -y libclang-dev
+      # CI's dependency caches from main. The environment is part of their keys, so it must match the CI job's.
+      - if: ${{ contains(inputs.command, 'cargo ') && !contains(inputs.command, 'madsim') }}
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check
+          save-if: false
+      - if: ${{ contains(inputs.command, 'madsim') }}
+        uses: Swatinem/rust-cache@v2
+        env:
+          RUSTFLAGS: --cfg madsim
+        with:
+          shared-key: madsim
+          save-if: false
+      - if: ${{ contains(inputs.command, 'vopr.sh') }}
+        uses: Swatinem/rust-cache@v2
+        env:
+          CARGO_TARGET_DIR: target
+        with:
+          shared-key: vopr
+          save-if: false
       - run: npm install --global workerd@1.20261210.1
       - run: bash -euo pipefail -c "$COMMAND"
         env:
+          CARGO_TARGET_DIR: target
           COMMAND: ${{ inputs.command }}
       # The runner is thrown away, so print what the scripts keep about a failure.
       - if: failure()
