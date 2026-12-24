@@ -78,6 +78,36 @@ async fn only_ready_or_leaving_owners_serve_slot_requests() {
     }
 }
 
+/// #259: the holder may still count the node its range came from, so the new owner takes no other host's claim for one
+/// lease, although the holder never heartbeats it.
+#[tokio::test(start_paused = true)]
+async fn a_received_range_refuses_another_hosts_claim_for_one_lease() {
+    let service = service(State::Ready);
+    let claim = |host: &str, epoch| {
+        Request::new(pb::ClaimRequest {
+            actor: Some(actor()),
+            holder: Some(pb::Holder {
+                cell: "cell-1".into(),
+                host: host.into(),
+            }),
+            epoch,
+            version: 0,
+        })
+    };
+    let refused = async |epoch| {
+        let answer = service.claim(claim("other", epoch)).await.unwrap();
+        pb::Refusal::try_from(answer.into_inner().refused).unwrap()
+    };
+    service.claim(claim("holder", 1)).await.unwrap();
+    // Past the wait after a start.
+    tokio::time::sleep(LEASE).await;
+    let forgotten = service.store.start_copy(0, 0, 1);
+    assert!(service.store.finish_copy(0, 0, 1, forgotten, true).unwrap());
+    assert_eq!(refused(2).await, pb::Refusal::LeaseLive);
+    tokio::time::sleep(LEASE).await;
+    assert_eq!(refused(2).await, pb::Refusal::None);
+}
+
 /// #124 / S-16: a heartbeat acknowledges the endings it recorded or has no use for, and leaves one it could not write
 /// with the host, which resends it.
 #[tokio::test]

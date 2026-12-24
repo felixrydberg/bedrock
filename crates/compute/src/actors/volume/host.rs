@@ -34,6 +34,9 @@ pub(super) struct Node {
     /// longer than that. After a longer gap the node may have promised an actor to another host. A run also ends when the
     /// node seals a range ([`Self::seals`]).
     pub(super) run: Option<Instant>,
+    /// When the run before this one started, and when its newest acknowledged heartbeat was sent. That heartbeat still
+    /// holds the leases proven in its run for [`FENCE`], so writers have time to prove them again.
+    pub(super) prior: Option<(Instant, Instant)>,
     /// How many ranges the node had sealed as of its last answer. It answers for a sealed range's actors no more, and the
     /// range's new owner may promise them to another host (#259).
     pub(super) seals: u64,
@@ -44,6 +47,36 @@ pub(super) struct Node {
     /// Unacknowledged endings restored from [`Host::dormant_ended`] when this node was rejoined; shared fairly with
     /// [`Self::ended`] in each heartbeat so a restored backlog cannot starve freshly abandoned claims.
     pub(super) restored_ended: Vec<pb::Ended>,
+}
+
+impl Node {
+    /// Records the answer to a heartbeat sent at `sent`, which arrived at `now` and counted `seals`.
+    pub(super) fn answered(&mut self, sent: Instant, now: Instant, seals: u64) {
+        let paused = self
+            .acked
+            .is_none_or(|last| now.duration_since(last) >= FENCE);
+        // An answer that a later heartbeat's overtook says nothing new.
+        let sealed = seals != self.seals && self.acked.is_none_or(|last| sent > last);
+        if paused || sealed {
+            self.prior = self.run.zip(self.acked);
+            self.run = Some(now);
+        }
+        if sealed {
+            self.seals = seals;
+        }
+        self.acked = self.acked.max(Some(sent));
+    }
+
+    /// When the newest heartbeat was sent that holds a lease proven at `proof`. A proof from before the prior run says
+    /// nothing: the slot may have promised another host since.
+    fn held(&self, proof: Instant) -> Option<Instant> {
+        if self.run.is_some_and(|run| proof >= run) {
+            return self.acked;
+        }
+        self.prior
+            .filter(|(run, _)| proof >= *run)
+            .map(|(_, acked)| acked)
+    }
 }
 
 /// Picks up to `limit` endings for one heartbeat, guaranteeing freshly abandoned claims up to half
@@ -144,16 +177,7 @@ impl Host {
         if let Ok(reply) = beat.await {
             let mut nodes = self.lock();
             if let Some(node) = nodes.get_mut(&slot.address) {
-                let now = bedrock_lib::monotonic_now();
-                if node
-                    .acked
-                    .is_none_or(|last| now.duration_since(last) >= FENCE)
-                    || reply.seals != node.seals
-                {
-                    node.run = Some(now);
-                    node.seals = reply.seals;
-                }
-                node.acked = node.acked.max(Some(sent));
+                node.answered(sent, bedrock_lib::monotonic_now(), reply.seals);
                 requeue(&mut node.ended, &ended, &reply.ended);
                 requeue(&mut node.restored_ended, &ended, &reply.ended);
                 if node.users == 0 && node.ended.is_empty() && node.restored_ended.is_empty() {
@@ -190,6 +214,7 @@ impl Host {
                 users: 0,
                 acked: None,
                 run: None,
+                prior: None,
                 seals: 0,
                 since: bedrock_lib::monotonic_now(),
                 ended: Vec::new(),
@@ -236,17 +261,12 @@ impl Host {
             .count()
     }
 
-    /// When the newest acknowledged heartbeat was sent to each of `slots` whose proof of its promise was asked for in
-    /// the current run. An older proof says nothing: the slot may have promised another host since.
+    /// When the newest heartbeat was sent that holds the lease at each of `slots` ([`Node::held`]).
     fn held(&self, slots: &[(Slot, Instant)]) -> Vec<Instant> {
         let nodes = self.lock();
         slots
             .iter()
-            .filter_map(|(slot, proof)| {
-                let node = nodes.get(&slot.address)?;
-                node.acked
-                    .filter(|_| node.run.is_some_and(|run| *proof >= run))
-            })
+            .filter_map(|(slot, proof)| nodes.get(&slot.address)?.held(*proof))
             .collect()
     }
 

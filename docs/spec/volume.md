@@ -39,6 +39,9 @@ after a disk wipe. S-03 (#111), S-04 (#112) and S-06 (#114) implement it.
   - The heartbeat answer counts the ranges the node ever sealed (`HeartbeatReply.seals`). The count changes in the same
     durable step as the seal. When it changes, the host starts a new run of heartbeats, and its writers there repeat
     their claims. A sealed range refuses the repeat, so the slot stops counting (`Prove` needs `Takes`).
+  - The seal voids the proofs of every actor on that node, also in ranges that stay. The last heartbeat before it still
+    holds their leases for its 4 s, but no later one does (`Lapse` after `Seal`). Writers prove their slots again within
+    about a second, so an actor that has only two slots left goes on too.
   - The new owner treats every holder in a range as live for 5 s after its copy ended (`Moved`). The holder counts the
     old owner for at most 4 s after the seal, which came before the copy. The wait starts in the step that lets the
     range answer, and a restarted node waits 5 s anyway.
