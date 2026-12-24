@@ -859,13 +859,17 @@ class Workflow extends DurableObject {
   }
 }
 
-// The steps of one event's `run()`. The event ends once no step runs and one waits.
-// ponytail: other work that `run()` awaits meanwhile, outside a step, is cut off and starts again with the next event.
+// The steps of one event's `run()`. The event ends once no step runs and one waits. If another step finished meanwhile,
+// `run()` may be going on without the one that waits, as after a `Promise.race`, so the event then stays open until
+// `#until` for work outside steps.
+// ponytail: such work that takes longer, or that no finished step precedes, starts again once the waiting step is due.
 class Steps {
   #storage;
   #rows;
   #used = new Map();
   #running = 0;
+  #finished = 0;
+  #beside = false;
   #wake = Infinity;
   #until = Date.now() + EVENT_MS;
   #suspend;
@@ -910,21 +914,30 @@ class Steps {
     const count = (this.#used.get(label) ?? 0) + 1;
     this.#used.set(label, count);
     this.#running++;
+    const finished = this.#finished;
     let outcome;
     try {
       outcome = await run(`${label}:${count}`);
     } finally {
       this.#running--;
+      if (outcome) this.#finished++;
+      // One step waits, and another finished since it started.
+      if (this.#wake !== Infinity && this.#finished !== finished) this.#beside = true;
       // After the code that waits for this step has had its turn, and perhaps started another.
-      setTimeout(() => {
-        if (this.#running === 0 && this.#wake !== Infinity) this.#suspend(this.#wake);
-      });
+      setTimeout(() => this.#rest());
     }
     return outcome ? outcome() : NEVER;
   }
 
   #wait(until) {
     this.#wake = Math.min(this.#wake, until);
+  }
+
+  #rest() {
+    if (this.#running > 0 || this.#wake === Infinity) return;
+    const left = Math.min(this.#until, this.#wake) - Date.now();
+    if (this.#beside && left > 0) setTimeout(() => this.#rest(), left);
+    else this.#suspend(this.#wake);
   }
 
   // Never answers the step when storage fails: that ends the event, not the step.

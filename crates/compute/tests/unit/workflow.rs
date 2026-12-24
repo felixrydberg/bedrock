@@ -77,6 +77,7 @@ export class Failing extends WorkflowEntrypoint {
     await fails("past", () => step.sleepUntil("past", new Date(5)));
     // The sleep that lost the race does not hold the instance.
     out.race = await Promise.race([step.sleep("day", "1 day"), step.do("quick", async () => "quick")]);
+    await new Promise((done) => setTimeout(done, 200));
     if (event.payload) throw new TypeError(JSON.stringify(out));
   }
 }
@@ -194,7 +195,7 @@ fn target(class: &str) -> Target {
     }
 }
 
-async fn launch(dir: &str) -> Option<(Workerd, Arc<dyn Loaded>, PathBuf)> {
+async fn launch(dir: &str) -> Option<(Workerd, Arc<Bundle>, PathBuf)> {
     let Some(binary) = binary() else {
         eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
         return None;
@@ -227,8 +228,7 @@ async fn launch(dir: &str) -> Option<(Workerd, Arc<dyn Loaded>, PathBuf)> {
         settings,
         compiled: None,
     };
-    let loaded = sandbox.launch(Arc::new(bundle)).await.unwrap();
-    Some((sandbox, loaded, dir))
+    Some((sandbox, Arc::new(bundle), dir))
 }
 
 async fn method(
@@ -274,15 +274,16 @@ async fn alarm(loaded: &Arc<dyn Loaded>, class: &str, actor: &Arc<Actor>) -> Res
 
 const CREATE: &str = r#"["a",["one",["o",[["n",2]]]]]"#;
 
-/// A stop at every op of an instance's life, before and after the op took effect, so also between a step's or a sleep's
+/// workerd killed at every op of an instance's life, before and after the op took effect, so also between a step's or a sleep's
 /// record and the next alarm: the instance still completes with the same result, and no step whose result was recorded runs again.
 #[tokio::test]
 async fn a_recorded_step_never_runs_again_wherever_its_event_stops() {
-    let Some((_sandbox, loaded, dir)) = launch("bww").await else {
+    let Some((sandbox, bundle, dir)) = launch("bww").await else {
         return;
     };
     let run = async |left: usize, applied: bool| {
         let actor = Actor::new(left, applied);
+        let mut loaded = sandbox.launch(bundle.clone()).await.unwrap();
         let created = tokio::select! {
             created = method(&loaded, "Main", &actor, "create", CREATE) => Some(created),
             () = actor.stopped.notified() => None,
@@ -290,6 +291,8 @@ async fn a_recorded_step_never_runs_again_wherever_its_event_stops() {
         let mut stopped = created.is_none();
         let mut before = (actor.recorded(), actor.runs());
         if stopped {
+            drop(loaded);
+            loaded = sandbox.launch(bundle.clone()).await.unwrap();
             // Its caller got no answer: created or not, and a second call makes sure.
             method(&loaded, "Main", &actor, "create", CREATE).await;
         }
@@ -299,6 +302,8 @@ async fn a_recorded_step_never_runs_again_wherever_its_event_stops() {
                 Ok(false) => break,
                 Err(()) => {
                     stopped = true;
+                    drop(loaded);
+                    loaded = sandbox.launch(bundle.clone()).await.unwrap();
                     before = (actor.recorded(), actor.runs());
                 }
             }
@@ -334,24 +339,24 @@ async fn a_recorded_step_never_runs_again_wherever_its_event_stops() {
     let mut next = 0;
     loop {
         let stops = futures_util::future::join_all(
-            (next..next + 8).flat_map(|left| [run(left, false), run(left, true)]),
+            (next..next + 4).flat_map(|left| [run(left, false), run(left, true)]),
         )
         .await;
-        next += 8;
+        next += 4;
         if stops.iter().any(|stopped| !stopped) {
             break;
         }
     }
     assert!(next > 16, "the workflow has only {next} ops");
-    drop(loaded);
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn workflows_retry_time_out_and_fail() {
-    let Some((_sandbox, loaded, dir)) = launch("bwf").await else {
+    let Some((sandbox, bundle, dir)) = launch("bwf").await else {
         return;
     };
+    let loaded = sandbox.launch(bundle).await.unwrap();
     // The binding.
     let actor = Actor::new(usize::MAX, false);
     let worker = Arc::new(Caller {
