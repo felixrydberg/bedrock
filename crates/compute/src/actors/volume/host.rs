@@ -27,16 +27,12 @@ pub struct Host {
 pub(super) struct Node {
     slot: Slot,
     pub(super) users: usize,
-    /// When the newest acknowledged heartbeat was sent.
-    pub(super) acked: Option<Instant>,
-    /// When the current run of heartbeats started: no lease of this host's can have ended on the node since. Each
-    /// acknowledgement of a run arrived within [`FENCE`] of when the one before it was sent, and a slot's lease lasts
-    /// longer than that. After a longer gap the node may have promised an actor to another host. A run also ends when the
-    /// node seals a range ([`Self::seals`]).
-    pub(super) run: Option<Instant>,
-    /// When the run before this one started, and when its newest acknowledged heartbeat was sent. That heartbeat still
-    /// holds the leases proven in its run for [`FENCE`], so writers have time to prove them again.
-    pub(super) prior: Option<(Instant, Instant)>,
+    /// The runs of heartbeats, newest last: when each started, and when its newest acknowledged heartbeat was sent. No
+    /// lease of this host's can have ended on the node during a run: each acknowledgement arrived within [`FENCE`] of when
+    /// the one before it was sent, and a slot's lease lasts longer than that. After a longer gap the node may have promised
+    /// an actor to another host. A run also ends when the node seals a range ([`Self::seals`]); its last heartbeat still
+    /// holds the leases proven in it for [`FENCE`], so writers have time to prove them again.
+    pub(super) runs: Vec<(Instant, Instant)>,
     /// How many ranges the node had sealed as of its last answer. It answers for a sealed range's actors no more, and the
     /// range's new owner may promise them to another host (#259).
     pub(super) seals: u64,
@@ -52,30 +48,25 @@ pub(super) struct Node {
 impl Node {
     /// Records the answer to a heartbeat sent at `sent`, which arrived at `now` and counted `seals`.
     pub(super) fn answered(&mut self, sent: Instant, now: Instant, seals: u64) {
-        let paused = self
-            .acked
-            .is_none_or(|last| now.duration_since(last) >= FENCE);
-        // An answer that a later heartbeat's overtook says nothing new.
-        let sealed = seals != self.seals && self.acked.is_none_or(|last| sent > last);
-        if paused || sealed {
-            self.prior = self.run.zip(self.acked);
-            self.run = Some(now);
+        match self.runs.last_mut() {
+            // An answer that a later heartbeat's overtook says nothing new.
+            Some((_, acked)) if sent <= *acked => {}
+            Some((_, acked)) if now.duration_since(*acked) < FENCE && seals == self.seals => {
+                *acked = sent;
+            }
+            _ => {
+                self.runs
+                    .retain(|(_, acked)| now.duration_since(*acked) < FENCE);
+                self.runs.push((now, sent));
+                self.seals = seals;
+            }
         }
-        if sealed {
-            self.seals = seals;
-        }
-        self.acked = self.acked.max(Some(sent));
     }
 
-    /// When the newest heartbeat was sent that holds a lease proven at `proof`. A proof from before the prior run says
-    /// nothing: the slot may have promised another host since.
+    /// When the newest heartbeat was sent that holds a lease proven at `proof`: the newest of the run it was proven in.
     fn held(&self, proof: Instant) -> Option<Instant> {
-        if self.run.is_some_and(|run| proof >= run) {
-            return self.acked;
-        }
-        self.prior
-            .filter(|(run, _)| proof >= *run)
-            .map(|(_, acked)| acked)
+        let run = self.runs.iter().rev().find(|(run, _)| proof >= *run);
+        run.map(|(_, acked)| *acked)
     }
 }
 
@@ -136,7 +127,8 @@ impl Host {
         let mut nodes = self.lock();
         let mut retired = Vec::new();
         nodes.retain(|addr, n| {
-            let keep = n.users > 0 || now.duration_since(n.acked.unwrap_or(n.since)) < DEAD_NODE;
+            let keep = n.users > 0
+                || now.duration_since(n.runs.last().map_or(n.since, |r| r.1)) < DEAD_NODE;
             if !keep && (!n.ended.is_empty() || !n.restored_ended.is_empty()) {
                 let mut stashed = std::mem::take(&mut n.restored_ended);
                 stashed.extend(std::mem::take(&mut n.ended));
@@ -212,9 +204,7 @@ impl Host {
             Node {
                 slot: slot.clone(),
                 users: 0,
-                acked: None,
-                run: None,
-                prior: None,
+                runs: Vec::new(),
                 seals: 0,
                 since: bedrock_lib::monotonic_now(),
                 ended: Vec::new(),
@@ -272,8 +262,9 @@ impl Host {
 
     /// Whether `slot` has given no `proof` of its promise yet, or a run of heartbeats started since.
     pub(super) fn unproven(&self, slot: &Slot, proof: Option<Instant>) -> bool {
-        let run = self.lock().get(&slot.address).and_then(|n| n.run);
-        proof.is_none_or(|proof| run.is_some_and(|run| proof < run))
+        let nodes = self.lock();
+        let run = nodes.get(&slot.address).and_then(|n| n.runs.last());
+        proof.is_none_or(|proof| run.is_some_and(|(run, _)| proof < *run))
     }
 }
 
