@@ -16,7 +16,7 @@ use super::host::Host;
 use super::slot::{
     ATTEMPTS, CHUNK_PAGES, Error, FENCE, HEARTBEAT, LOG_PAGE, LOG_PAGE_BYTES, MAX_ENTRY_BYTES,
     RETRY, SCAN_LIMIT, Slot, WINDOW_BYTES, WINDOW_ENTRIES, buried, call, call_moving, counts,
-    gather, not_imported, quorum, refused, slot_of, too_large, transient,
+    gather, not_imported, other_kind, quorum, refused, slot_of, too_large, transient,
 };
 use super::state::{Shared, State, late_heartbeats, lease, replicate};
 
@@ -124,7 +124,8 @@ impl Writer {
         // Leaves the heartbeat set on every early return and on cancellation.
         let mut joined = host.join(&slots, &actor);
         host.beat_all(&slots).await;
-        if host.live(&slots) < 2 {
+        let now = bedrock_lib::monotonic_now();
+        if host.live(&slots.clone().map(|slot| (slot, now))) < 2 {
             return Err(Error::Unavailable(
                 "fewer than two slots answered a heartbeat".into(),
             ));
@@ -154,6 +155,7 @@ impl Writer {
             });
             let answers = gather(reserves, |a| quorum(a) >= 2).await;
             buried(kind, &answers)?;
+            other_kind(&answers)?;
             let mut seen = epoch;
             let mut unimported = false;
             for (_, answer) in &answers {
@@ -177,6 +179,7 @@ impl Writer {
                 continue;
             }
             joined.claimed.push(epoch);
+            let sent = bedrock_lib::monotonic_now();
             let claims =
                 slots.iter().map(|slot| {
                     let (peers, slot) = (peers.clone(), slot.clone());
@@ -190,8 +193,17 @@ impl Writer {
                         call(&peers, &slot, |mut c| async move { c.claim(request).await }).await
                     }
                 });
-            let answers = gather(claims, |a| quorum(a) >= 2).await;
+            // Two of the slots that promised must also answer heartbeats, or the writer would stop as it opens.
+            let leased = |answers: &[(usize, Result<pb::Answer, Status>)]| {
+                let promised = answers
+                    .iter()
+                    .filter(|(_, a)| a.as_ref().is_ok_and(|a| refused(a) == Some(Refusal::None)));
+                let promised: Vec<_> = promised.map(|(i, _)| (slots[*i].clone(), sent)).collect();
+                host.live(&promised) >= 2
+            };
+            let answers = gather(claims, |a| quorum(a) >= 2 && leased(a)).await;
             buried(kind, &answers)?;
+            other_kind(&answers)?;
             if quorum(&answers) >= 2 {
                 let granted = answers.iter().filter(|(_, a)| counts(a)).map(|(i, a)| {
                     (
@@ -208,7 +220,7 @@ impl Writer {
                     .iter()
                     .filter(|(_, a)| counts(a))
                     .any(|(_, a)| slot_of(a.as_ref().expect("counted")).moved.is_some());
-                let state = recover(
+                let mut state = recover(
                     &peers,
                     &slots[from],
                     &actor,
@@ -237,7 +249,15 @@ impl Writer {
                 if kind != Kind::Delete && recovered_delete {
                     return Err(Error::Deleted);
                 }
-                return Self::start(Arc::new(Shared {
+                for (i, answer) in &answers {
+                    if answer
+                        .as_ref()
+                        .is_ok_and(|a| refused(a) == Some(Refusal::None))
+                    {
+                        state.proof[*i] = Some(sent);
+                    }
+                }
+                let shared = Arc::new(Shared {
                     joined,
                     actor,
                     epoch,
@@ -245,8 +265,8 @@ impl Writer {
                     deleting: kind == Kind::Delete,
                     state: Mutex::new(state),
                     changed: Arc::new(Notify::new()),
-                }))
-                .await;
+                });
+                return Self::start(shared).await;
             }
             let mut unimported = false;
             for (_, answer) in answers
@@ -506,12 +526,19 @@ impl Writer {
         let mut order: Vec<usize> = (0..SLOTS).collect();
         order.sort_by_key(|&i| shared.joined.slots[i].cell != shared.joined.host.holder.cell);
         let mut last = String::from("no slot answered");
-        for i in order {
-            // A writer that stopped serving may be behind a newer holder.
-            if !self.serving() {
-                return Err(self.shared.lock().stopped());
-            }
-            match call(&shared.joined.host.peers, &shared.joined.slots[i], &f).await {
+        for (attempt, i) in order.into_iter().enumerate() {
+            // The reply's size is unknown. A hung slot asked first costs only `CALL`; a serving writer has at most one, so
+            // the next slot may take as long as the largest reply needs.
+            let bytes = if attempt == 0 { 0 } else { MAX_ENTRY_BYTES };
+            let slot = &shared.joined.slots[i];
+            let reply = tokio::select! {
+                biased;
+                // A writer that stopped serving may be behind a newer holder. Its read ends now, as the actor's gate and
+                // its next wake wait for it.
+                Err(error) = self.wait::<()>(|_| None) => return Err(error),
+                reply = call_moving(&shared.joined.host.peers, slot, bytes, &f) => reply,
+            };
+            match reply {
                 Ok(reply) => match answer(&reply).map(|a| (refused(a), slot_of(a).epoch)) {
                     Some((Some(Refusal::None), epoch)) if epoch == shared.epoch => {
                         if !self.serving() {

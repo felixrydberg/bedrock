@@ -277,7 +277,11 @@ impl Inner {
             Ok(writer) => writer,
             Err(error) => {
                 self.placement.failed(actor, version, &error);
-                return Err(error.into());
+                return Err(match error {
+                    // As when the actor is awake (#243).
+                    volume::Error::WrongKind => crate::sandbox::no_namespace(&actor.namespace),
+                    error => error.into(),
+                });
             }
         };
         let kind = KindLabel::of(actor.kind);
