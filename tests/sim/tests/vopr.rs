@@ -2748,15 +2748,16 @@ fn deliberate_bugs_break_their_invariants() {
         };
         // A served read can meet an engine bug before the sampled copies do, whichever the schedule gives first (#77 /
         // B-58, user decision 2026-12-05).
-        let served = match bug {
-            Deliberate::Engine(_) => Some("MinRevisionReads"),
+        let served: &[&str] = match bug {
+            // A listing of namespaces is a served read as well.
+            Deliberate::Engine(_) => &["MinRevisionReads", "NamespaceLifecycle"],
             // A shifted revision lands on another write's sequence, or on none.
-            Deliberate::Garble(Garble::KvPut | Garble::KvDelete) => Some("NoLostAck"),
-            _ => None,
+            Deliberate::Garble(Garble::KvPut | Garble::KvDelete) => &["NoLostAck"],
+            _ => &[],
         };
         match simulate(11, options) {
             Err(violation) => assert!(
-                violation.invariant == invariant || Some(violation.invariant) == served,
+                violation.invariant == invariant || served.contains(&violation.invariant),
                 "{bug:?}: {violation}"
             ),
             Ok(_) => panic!("{bug:?} went unnoticed"),
