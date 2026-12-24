@@ -874,15 +874,8 @@ async fn replaced_while_serving() -> Vec<String> {
     let _v4 = volume(name, ip, generations[3].clone());
     let new = observer
         .spawn(async {
-            let started = bedrock_lib::monotonic_now();
-            let last = Mutex::new(Directory::new());
             until("v4 in v3's place", Duration::from_secs(300), || async {
-                let now = directory().await;
-                if *last.lock().unwrap() != now {
-                    println!("DIAG {:?} {now:?}", started.elapsed());
-                    *last.lock().unwrap() = now.clone();
-                }
-                ready_owners(&now).is_some_and(|o| o == ["v1", "v2", "v4"])
+                ready_owners(&directory().await).is_some_and(|o| o == ["v1", "v2", "v4"])
             })
             .await;
             slots().await.expect("slots from the current routes")
@@ -935,7 +928,6 @@ async fn replaced_while_serving() -> Vec<String> {
         }
     }
     trace.push(format!("{committed} of the hosts committed"));
-    println!("{trace:?}");
     assert_eq!(committed, 1, "one host serves the actor: {trace:?}");
     trace
 }
