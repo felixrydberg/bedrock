@@ -180,8 +180,9 @@ the event succeeded. The model's states and steps do not change.
   limit is longer. One that still waits for a busy object then never runs: the
   Gateway's cancelled call drops it, and the host refuses it after the same time
   from its arrival if it never hears of that. One whose handler already runs
-  finishes within the bundle's limits, and the object stays awake (#286). A
-  message of a retired socket is refused, so none
+  finishes within the bundle's limits, and the object stays awake (#286). If it
+  runs for another `recovery_ms`, the object does not hear of that socket's end,
+  as that event waits no longer either. A message of a retired socket is refused, so none
   follows `webSocketClose` or `webSocketError`.
 - **A failed event sends nothing.** Every event of the object, a request, method
   call or alarm included, can send to its sockets, and all of it goes out when
