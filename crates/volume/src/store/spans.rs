@@ -479,9 +479,9 @@ impl Store {
     }
 
     /// Whether this node holds no complete copy of `[start, end)` (it lost its disk and has not repaired yet, #282), the
-    /// span holds a repaired actor that still waits for a claim to vote here, or it is still marked repaired: an actor first written there later starts repaired, so the span heals only once a clean repair lifts
-    /// the mark (sweep seed 133, #77 / B-58). Every repaired actor is among the alarm hints until then (`heal`), so
-    /// only those are read.
+    /// span holds a repaired actor that still waits for a claim to vote here, or it is still marked repaired: an actor
+    /// first written there later starts repaired, so the span heals only once a clean repair lifts the mark (sweep seed
+    /// 133, #77 / B-58). Every repaired actor is among the alarm hints until then (`heal`), so only those are read.
     // ponytail: one claim read per hinted actor in the span; an in-memory count per span if hints grow large.
     fn healing(&self, start: u64, end: u64) -> StorageResult<bool> {
         let marks = self.marks();

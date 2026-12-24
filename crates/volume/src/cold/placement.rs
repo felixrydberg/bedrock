@@ -248,10 +248,10 @@ impl crate::repair::Peers for Cells {
         let reply = self
             .call_volume(member, |mut c| async move { c.repair(request).await })
             .await;
-        // The source no longer serves the span as this view says: the next fetch must be newer.
-        if let Err(status) = &reply
-            && status.code() == tonic::Code::FailedPrecondition
-        {
+        // The source no longer serves the span as this view says, or the relays lost it and dropped it from a newer view
+        // (#282): the next fetch must be newer. A view in use never expires, so without this the retries would ask a
+        // lost source for good.
+        if reply.is_err() {
             self.lookup.stale(&source.cell, table.revision);
         }
         reply

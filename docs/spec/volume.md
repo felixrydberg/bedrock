@@ -309,7 +309,8 @@ relay checks it, is `handoff.tla` with `Reported` ([membership.md](membership.md
   copy (seed 302). Copies in other ranges do not count, since an actor lies in one range (#282). At most `max_moving`
   ranges (16 by default) are in handoff or replacement at once, which bounds the load on the owners copied from.
 - **A lost owner in the middle of a move** (#282). The relays drop a `leaving` owner they lost, as above, and the
-  `populating` one then repairs from the other slots, after `HOLD`. `volume.tla` needs no config for it. An owner that
+  `populating` one then repairs from the other slots, after `HOLD`. A copy that fails reads the routes again, so it stops
+  asking the lost owner. `volume.tla` needs no config for it. An owner that
   had not sealed the range is `c` in `volume-replace`: it still answers hosts. One that had sealed it is the same `c`
   when no message reaches it any more. A copy from the sealed owner that ends after the drop is `volume-handoff`'s.
 - **Repair** copies from every `ready` or `leaving` owner of the range in every cell of the DC, keeping only actors
