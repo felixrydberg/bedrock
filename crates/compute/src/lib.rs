@@ -320,9 +320,11 @@ async fn serve(
             .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),
         )
         .add_service(
-            pb::workers_server::WorkersServer::new(sandbox::Workers::new(customer, cell.clone()))
-                .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
-                .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),
+            pb::workers_server::WorkersServer::new(
+                sandbox::Workers::new(customer, cell.clone()).with_host(actors.clone()),
+            )
+            .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),
         );
     let mut server = bedrock_lib::transport::serve(router, node.listen, tls);
     let mut shutdown = std::pin::pin!(node::shutdown_signal());

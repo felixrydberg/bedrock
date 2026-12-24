@@ -4,8 +4,6 @@
 //!
 //! - No request, socket message or Worker request fails that never ran, and none runs twice. A handler that was running
 //!   when the process ended may fail: the caller cannot know whether it committed.
-//! - A call sent in the last [`CLOSING`] before the host's listener closed may fail too, although it never ran: nothing
-//!   tells its caller so. The same happens over real connections.
 //! - The same when the host's relays answer its leave late, so that it drains for seconds.
 //!
 //! Replay one seed with `BEDROCK_COMPUTE_STOP_SEED=42` and the documented simulation flags.
@@ -66,7 +64,6 @@ const BEFORE: Duration = Duration::from_secs(3);
 const AFTER: Duration = Duration::from_secs(15);
 /// How long the relays keep a slow drain waiting.
 const SLOW: Duration = Duration::from_secs(3);
-const CLOSING: Duration = Duration::from_millis(50);
 /// How long an actor's event runs before its commit, so that events queue.
 const WORK: Duration = Duration::from_millis(20);
 
@@ -622,9 +619,8 @@ async fn scenario(slow: bool, workers_only: bool) -> Vec<String> {
             .iter()
             .filter(|(id, hosts)| !id.starts_with("warm") && hosts.len() > 1)
             .collect();
-        let (cut, unsent): (Vec<_>, Vec<_>) = failures
-            .iter()
-            .partition(|f| ran.contains_key(&f.id) || (f.sent <= took && f.sent + CLOSING >= took));
+        let (cut, unsent): (Vec<_>, Vec<_>) =
+            failures.iter().partition(|f| ran.contains_key(&f.id));
         let list = |failures: &[&Failure]| {
             failures.iter().fold(String::new(), |list, f| {
                 format!(
@@ -634,7 +630,7 @@ async fn scenario(slow: bool, workers_only: bool) -> Vec<String> {
             })
         };
         println!(
-            "stopped in {took:?}; {} ran, {} failed after they ran or as the host closed:{}",
+            "stopped in {took:?}; {} ran, {} failed after they ran:{}",
             ran.len(),
             cut.len(),
             list(&cut)

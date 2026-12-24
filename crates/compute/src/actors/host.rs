@@ -37,6 +37,9 @@ use crate::runtime::{Error, Event, ExecutionSpec, Executor, Instance};
 
 /// An actor with no event for this long sleeps.
 pub const IDLE: Duration = Duration::from_secs(10);
+/// How long a stopping host answers that it is stopping, at least. Each Gateway still calling it then fetches a newer
+/// table, so that none is calling when the listener closes: a call in flight then can fail without having run (#288).
+const LINGER: Duration = Duration::from_secs(1);
 
 /// Where an actor's slots are.
 #[async_trait]
@@ -255,9 +258,14 @@ impl ActorHost {
         result
     }
 
-    /// For shutdown: takes no more events, lets each actor finish those it has and releases it. An event that arrives
-    /// meanwhile waits for its actor's release and is then redirected. An actor still busy after
-    /// [`bedrock_lib::transport::DRAIN`] is left to its lease.
+    /// Whether [`ActorHost::stop`] was called.
+    pub fn stopping(&self) -> bool {
+        self.0.stopping.get()
+    }
+
+    /// For shutdown, once the cell's tables no longer name this host: takes no more events, lets each actor finish those
+    /// it has and releases it. An event that arrives meanwhile waits for its actor's release and is then redirected. An
+    /// actor still busy after [`bedrock_lib::transport::DRAIN`] is left to its lease. Takes at least [`LINGER`].
     pub async fn stop(&self) {
         self.0.stopping.update(|stopping| *stopping = true);
         let released = async {
@@ -266,7 +274,8 @@ impl ActorHost {
             }
         };
         let drain = bedrock_lib::transport::DRAIN;
-        if tokio::time::timeout(drain, released).await.is_err() {
+        let released = tokio::time::timeout(drain, released);
+        if tokio::join!(released, sleep(LINGER)).0.is_err() {
             tracing::warn!(?drain, "actors still running at shutdown keep their leases");
         }
     }

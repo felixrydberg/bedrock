@@ -580,13 +580,12 @@ impl Fixture {
             .push(self.second.clone());
         self.control.revision.fetch_add(1, Ordering::SeqCst);
     }
-    /// Publishes a host that is gone: nothing listens at its address.
-    pub fn publish_gone_holder(&self) {
-        let gone = rp::Member {
-            address: "http://127.0.0.1:1".into(),
-            ..self.second.clone()
-        };
-        self.control.computes.lock().unwrap().push(gone);
+    /// Publishes these Compute hosts, as (name, address), in place of the table's.
+    pub fn publish(&self, hosts: &[(&str, String)]) {
+        let hosts = hosts
+            .iter()
+            .map(|(name, address)| member(name, "compute", address.clone()));
+        *self.control.computes.lock().unwrap() = hosts.collect();
         self.control.revision.fetch_add(1, Ordering::SeqCst);
     }
     pub async fn new(executor: Arc<dyn Executor>, limits: Limits) -> Self {

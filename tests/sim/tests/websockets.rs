@@ -18,7 +18,7 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 #[path = "support/websockets.rs"]
 #[allow(dead_code)] // Shared fixture controls are exercised by sibling contract tests.
 mod support;
-use support::{Fixture, actor, offered, switching};
+use support::{Fixture, actor, listen, offered, switching};
 
 type Socket = WebSocketStream<tokio::net::TcpStream>;
 #[derive(Default)]
@@ -701,7 +701,11 @@ async fn a_failed_actor_call_fetches_a_newer_host_table() {
 async fn an_actor_call_goes_past_a_host_that_is_gone() {
     let backend = Arc::new(Backend::default());
     let fixture = Fixture::new(Arc::new(ExecutorAdapter(backend)), Limits::default()).await;
-    fixture.publish_gone_holder();
+    let gone = "127.0.0.1:1".to_owned();
+    fixture.publish(&[
+        ("compute-0", fixture.computes[0].clone()),
+        ("compute-1", gone),
+    ]);
     let gateway = &fixture.gateways[0];
     let table = gateway.client.routes("compute", None).await.unwrap();
     assert_eq!(table.members.len(), 2);
@@ -711,6 +715,95 @@ async fn an_actor_call_goes_past_a_host_that_is_gone() {
         ..Default::default()
     };
     gateway.router.deliver(request).await.unwrap();
+}
+
+/// Records the payload of each event it runs.
+#[cfg(not(madsim))]
+#[derive(Clone, Default)]
+struct Recorder(Arc<Mutex<Vec<Vec<u8>>>>);
+
+#[cfg(not(madsim))]
+#[async_trait]
+impl Executor for Recorder {
+    async fn start(&self, _: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+#[cfg(not(madsim))]
+#[async_trait]
+impl Instance for Recorder {
+    async fn invoke(&mut self, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
+        self.0.lock().unwrap().push(payload);
+        Ok(Vec::new())
+    }
+}
+
+/// A real listener that closes fails calls in flight that never ran. So a stopping host first turns its callers away, and
+/// none is left when it closes (#288). `compute_stop` simulates whole processes, but not HTTP/2 connections.
+#[cfg(not(madsim))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopping_host_fails_no_actor_call_over_real_connections() {
+    let mut failed = Vec::new();
+    for _ in 0..5 {
+        let recorder = Recorder::default();
+        let fixture = Fixture::new(Arc::new(recorder.clone()), Limits::default()).await;
+        let holder = pb::Holder {
+            cell: "cell".into(),
+            host: "compute-0".into(),
+        };
+        let service = bedrock_compute::actors::serve::Actors::new(fixture.hosts[0].clone(), holder);
+        let address = listen(0).await.local_addr().unwrap();
+        let router = tonic::transport::Server::builder()
+            .add_service(pb::actors_server::ActorsServer::new(service));
+        let mut server = bedrock_lib::transport::serve(router, address, None);
+        fixture.publish(&[("compute-0", address.to_string())]);
+        let done = Arc::new(AtomicBool::new(false));
+        let callers: Vec<_> = (0..8)
+            .map(|caller| {
+                let (router, done) = (fixture.gateways[0].router.clone(), done.clone());
+                let mut actor = actor();
+                actor.id = actor.id.replacen('b', &"cdefghij"[caller..=caller], 1);
+                tokio::spawn(async move {
+                    let mut failed = Vec::new();
+                    for n in 0.. {
+                        if done.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let payload = format!("{caller}/{n}").into_bytes();
+                        let request = pb::InvokeRequest {
+                            actor: Some(actor.clone()),
+                            payload: payload.clone(),
+                            ..Default::default()
+                        };
+                        if let Err(status) = router.route(request).await {
+                            failed.push((payload, status));
+                        }
+                    }
+                    failed
+                })
+            })
+            .collect();
+        let load = tokio::time::sleep(Duration::from_millis(500));
+        server.serve_while(load).await;
+        assert_eq!(fixture.hosts[0].awake().await, 8);
+        // As `bedrock_compute::run` stops, once its session has drained.
+        fixture.publish(&[("compute-1", fixture.computes[1].clone())]);
+        server.serve_while(fixture.hosts[0].stop()).await;
+        server.close().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        done.store(true, Ordering::SeqCst);
+        for caller in callers {
+            failed.extend(caller.await.unwrap());
+        }
+        let mut ran = recorder.0.lock().unwrap().clone();
+        let events = ran.len();
+        ran.sort();
+        ran.dedup();
+        assert_eq!(ran.len(), events, "an event ran twice");
+        println!("{events} ran, {} failed so far", failed.len());
+    }
+    assert!(failed.is_empty(), "{failed:?}");
 }
 
 #[cfg(not(madsim))]

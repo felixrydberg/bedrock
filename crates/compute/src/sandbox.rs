@@ -93,6 +93,7 @@ use serde_json::{Value as Json, json};
 use tokio::sync::{OnceCell, RwLock, Semaphore, mpsc, oneshot};
 use tonic::{Request, Response, Status};
 
+use crate::actors::host::ActorHost;
 use crate::actors::sockets::{Connection, Context};
 use crate::actors::storage::{self, Storage};
 use crate::actors::volume;
@@ -2240,11 +2241,22 @@ fn to_json(value: ValueRef<'_>) -> Json {
 pub struct Workers {
     executor: Arc<dyn Executor>,
     cell: String,
+    host: Option<ActorHost>,
 }
 
 impl Workers {
     pub fn new(executor: Arc<dyn Executor>, cell: String) -> Self {
-        Self { executor, cell }
+        Self {
+            executor,
+            cell,
+            host: None,
+        }
+    }
+
+    /// Refuses requests with `RESOURCE_EXHAUSTED` once `host` is stopping.
+    pub fn with_host(mut self, host: ActorHost) -> Self {
+        self.host = Some(host);
+        self
     }
 }
 
@@ -2256,6 +2268,9 @@ impl pb::workers_server::Workers for Workers {
     ) -> Result<Response<pb::WorkerReply>, Status> {
         if let Some(caller) = bedrock_lib::transport::Caller::of(&request) {
             caller.require(&[GATEWAY], Some(&self.cell))?;
+        }
+        if self.host.as_ref().is_some_and(ActorHost::stopping) {
+            return Err(Status::resource_exhausted("the host is stopping"));
         }
         let request = request.into_inner();
         let spec = ExecutionSpec::Worker {
