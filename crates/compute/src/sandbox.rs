@@ -1225,6 +1225,9 @@ fn rpc_too_large() -> pb::HttpResponse {
 const STUB_MARGIN: Duration = Duration::from_secs(1);
 /// How long past its wall time an event waits for the ops in flight: a caller's hop allows 5 s past the longest.
 const DRAIN: Duration = Duration::from_secs(2);
+/// How long a workflow's `status()` waits for the event ahead of it: a refusal then means that it runs (#122 / S-14).
+pub(crate) const STATUS_WAIT: Duration = Duration::from_secs(1);
+/// The shim's `status()` looks for this text.
 pub(crate) const WAITED: &str = "the event waited for the object past its wall-time limit";
 /// Retries of an alarm handler a limit stopped, as Cloudflare's.
 pub const ALARM_RETRIES: u32 = 6;

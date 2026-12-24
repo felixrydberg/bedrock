@@ -443,7 +443,13 @@ function workflow(binding, call) {
   const objects = namespace({ ...binding, durable_object: binding.workflow }, call);
   const instance = (id) => {
     const object = objects.get(objects.idFromName(id));
-    return { object, handle: { id, status: () => object.status() } };
+    const status = () =>
+      object.status().catch((error) => {
+        // The host's refusal (`sandbox::WAITED`): an event of the instance held its gate all the while.
+        if (error.message.includes("the event waited for the object past its wall-time limit")) return { status: "running" };
+        throw error;
+      });
+    return { object, handle: { id, status } };
   };
   return {
     async create({ id = crypto.randomUUID(), params } = {}) {
@@ -744,10 +750,11 @@ function state(o, id) {
 //
 // An unfinished instance always has an alarm. Rows are committed before the alarm moves, so a stop in between replays
 // from the old one. Code outside steps runs again on every replay, so it must be deterministic. An instance goes on with
-// its Worker's newest deployment, which finds a recorded step by its name and how often `run()` used that name before.
+// its Worker's newest deployment, which finds a recorded step by its name and how often `run()` used that name before. A
+// renamed step is a new one and runs; the record of a step no longer in the code is ignored.
 //
 // Not supported yet: events, pausing, terminating or restarting an instance, `createBatch`, rollbacks and retention.
-// `status()` waits for the steps that are running, and fails past the caller's wall limit. A step's `timeout` is at most
+// A step's `timeout` is at most
 // 14 minutes, and a step its host's death stops has used an attempt.
 const MAX_STEPS = 1024;
 const MAX_STEP_VALUE = 1 << 20;

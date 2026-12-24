@@ -11,6 +11,10 @@ import { NonRetryableError } from "cloudflare:workflows";
 
 export default {
   async fetch(request, env) {
+    if (request.url.endsWith("/status")) {
+      const instance = { status: () => env.WF.get("one").then((i) => i.status()) };
+      return Response.json(await instance.status().catch((e) => e.message));
+    }
     const seen = {};
     const fails = async (name, call) => {
       try { await call(); seen[name] = "answered"; } catch (e) { seen[name] = e.message; }
@@ -43,6 +47,14 @@ export class Main extends WorkflowEntrypoint {
     await step.sleep("nap", 300);
     const third = await step.do("last", instant, async () => { await ran(this.env, "do:last:1"); return first.n + first.pad.length; });
     return { at: first.at.getTime(), pair: [typeof pair[0], typeof pair[1]], third, id: event.instanceId };
+  }
+}
+
+// `Main` as a later deployment has it: "pair" and "nap" are gone, and "last" has another name.
+export class Renamed extends WorkflowEntrypoint {
+  async run(event, step) {
+    const first = await step.do("first", async () => ran(this.env, "do:first:1"));
+    return step.do("final", async () => { await ran(this.env, "do:final:1"); return first.n; });
   }
 }
 
@@ -142,6 +154,8 @@ impl HostChannel for Actor {
 struct Caller {
     loaded: Arc<dyn Loaded>,
     actor: Arc<Actor>,
+    /// What the instance's host answers instead of calling it.
+    refusal: Option<String>,
 }
 
 #[async_trait]
@@ -154,6 +168,9 @@ impl HostChannel for Caller {
             panic!("a workflow binding sent {op:?}");
         };
         assert_eq!(binding, "WF");
+        if let Some(refusal) = &self.refusal {
+            return Err(Error::Handler(refusal.clone()));
+        }
         let args = body.to_vec();
         let reply = self
             .loaded
@@ -257,8 +274,8 @@ async fn alarm(loaded: &Arc<dyn Loaded>, class: &str, actor: &Arc<Actor>) -> Res
 
 const CREATE: &str = r#"["a",["one",["o",[["n",2]]]]]"#;
 
-/// A stop at every op of an instance's life, before and after the op took effect: the instance still completes with the
-/// same result, and no step whose result was recorded runs again.
+/// A stop at every op of an instance's life, before and after the op took effect, so also between a step's or a sleep's
+/// record and the next alarm: the instance still completes with the same result, and no step whose result was recorded runs again.
 #[tokio::test]
 async fn a_recorded_step_never_runs_again_wherever_its_event_stops() {
     let Some((_sandbox, loaded, dir)) = launch("bww").await else {
@@ -340,6 +357,7 @@ async fn workflows_retry_time_out_and_fail() {
     let worker = Arc::new(Caller {
         loaded: loaded.clone(),
         actor: actor.clone(),
+        refusal: None,
     });
     let reply = loaded
         .call(
@@ -377,6 +395,53 @@ async fn workflows_retry_time_out_and_fail() {
     assert!(status.to_string().contains("\"waiting\""), "{status}");
     assert!(actor.alarm().unwrap() > bedrock_lib::wall_ms());
     assert_eq!(actor.runs().get("do:last:1"), None);
+    // An alarm before the sleep ends runs nothing, and leaves the instance its alarm.
+    let fire = async |class: &str, actor: &Arc<Actor>| {
+        let ran = loaded.call(&target(class), Call::Alarm(0), actor.clone());
+        ran.await.unwrap();
+    };
+    let at = actor.alarm();
+    fire("Main", &actor).await;
+    assert_eq!((actor.alarm(), actor.runs().get("do:last:1")), (at, None));
+    // The sleep's alarm, twice.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    for _ in 0..2 {
+        fire("Main", &actor).await;
+        assert_eq!(actor.runs()["do:last:1"], 1);
+        assert_eq!(actor.alarm(), None);
+        let status = method(&loaded, "Main", &actor, "status", r#"["a",[]]"#).await;
+        assert!(status.to_string().contains("\"complete\""), "{status}");
+    }
+
+    // A status that waited behind a running event, and one that failed otherwise.
+    for (refusal, says) in [
+        (crate::sandbox::WAITED, json!({"status": "running"})),
+        ("KV is down", json!("aborted: KV is down")),
+    ] {
+        let worker = Arc::new(Caller {
+            loaded: loaded.clone(),
+            actor: actor.clone(),
+            refusal: Some(format!("aborted: {refusal}")),
+        });
+        let status = request("GET", "https://example.com/status", "");
+        let reply = loaded.call(&Target::Worker, status, worker).await.unwrap();
+        assert_eq!(serde_json::from_str::<Json>(&text(&reply)).unwrap(), says);
+    }
+
+    // A deployment that renamed and removed steps goes on: the renamed one runs, no recorded one does.
+    let actor = Actor::new(usize::MAX, false);
+    method(&loaded, "Main", &actor, "create", CREATE).await;
+    while actor.recorded().len() < 3 {
+        assert_eq!(alarm(&loaded, "Main", &actor).await, Ok(true));
+    }
+    while alarm(&loaded, "Renamed", &actor).await == Ok(true) {}
+    let status = method(&loaded, "Renamed", &actor, "status", r#"["a",[]]"#).await;
+    assert!(status.to_string().contains(r#"["output",2]"#), "{status}");
+    let runs = actor.runs();
+    assert_eq!(
+        (runs["do:first:1"], runs["do:final:1"], runs.len()),
+        (1, 1, 4)
+    );
 
     let actor = Actor::new(usize::MAX, false);
     method(&loaded, "Failing", &actor, "create", r#"["a",["f",true]]"#).await;

@@ -932,11 +932,13 @@ async fn ownership() {
                 let request = sent(owner, &pb::HttpRequest::default());
                 assert_unsupported(awake.request(request).await, REFUSED);
             }
-            let kv = pb::Actor {
-                kind: Kind::Kv as i32,
-                ..object()
-            };
-            assert_unsupported(host.acquire(&kv).await, REFUSED);
+            for kind in [Kind::Kv, Kind::Workflow] {
+                let other = pb::Actor {
+                    kind: kind as i32,
+                    ..object()
+                };
+                assert_unsupported(host.acquire(&other).await, REFUSED);
+            }
             // `tenant`'s namespace, whose Worker is now another tenant's. The caller is not told about the Worker.
             let lost = pb::Actor {
                 namespace: "lost".into(),

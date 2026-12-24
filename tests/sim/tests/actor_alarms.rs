@@ -345,14 +345,16 @@ async fn scenario() -> Vec<&'static str> {
         "pending future alarm kept actor in memory"
     );
     // #243: a call that names the sleeping actor as another kind is refused and leaves its alarm to fire.
-    let wrong = pb::Actor {
-        kind: Kind::Do as i32,
-        ..target.clone()
-    };
-    match host.acquire(&wrong).await {
-        Err(Error::Unsupported(detail)) => assert_eq!(detail, "no actor namespace ns"),
-        Err(other) => panic!("{other}"),
-        Ok(_) => panic!("a cron actor woke as a Durable Object"),
+    for kind in [Kind::Do, Kind::Workflow] {
+        let wrong = pb::Actor {
+            kind: kind as i32,
+            ..target.clone()
+        };
+        match host.acquire(&wrong).await {
+            Err(Error::Unsupported(detail)) => assert_eq!(detail, "no actor namespace ns"),
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("a cron actor woke as another kind"),
+        }
     }
     let until = bedrock_lib::monotonic_now()
         + Duration::from_millis(at.saturating_sub(now_ms()))
@@ -801,7 +803,10 @@ mod workflow {
 import { WorkflowEntrypoint } from "cloudflare:workers";
 export class Sleeper extends WorkflowEntrypoint {
   async run(event, step) {
-    const token = await step.do("token", async () => crypto.randomUUID());
+    const token = await step.do("token", async () => {
+      await new Promise((done) => setTimeout(done, 3000));
+      return crypto.randomUUID();
+    });
     await step.sleep("nap", event.payload);
     return { token, woke: Date.now() };
   }
@@ -870,7 +875,7 @@ export class Sleeper extends WorkflowEntrypoint {
         (host, holder, dir)
     }
 
-    async fn method(host: &ActorHost, name: &str, args: &str) -> String {
+    async fn call(host: &ActorHost, name: &str, args: &str) -> Result<String, Error> {
         let actor = pb::Actor {
             kind: Kind::Workflow as i32,
             ..actor('w')
@@ -883,8 +888,12 @@ export class Sleeper extends WorkflowEntrypoint {
             rpc: name.into(),
             ..Default::default()
         };
-        let reply = awake.request(request).await.unwrap();
-        String::from_utf8(pb::HttpResponse::decode(reply.as_slice()).unwrap().body).unwrap()
+        let reply = pb::HttpResponse::decode(awake.request(request).await?.as_slice()).unwrap();
+        Ok(String::from_utf8(reply.body).unwrap())
+    }
+
+    async fn method(host: &ActorHost, name: &str, args: &str) -> String {
+        call(host, name, args).await.unwrap()
     }
 
     /// `name`'s value in an encoded status.
@@ -921,13 +930,26 @@ export class Sleeper extends WorkflowEntrypoint {
         let (dead, slept) = first.block_on(async {
             let (host, _, dir) = compute(binary.clone(), "bwfa", slots.clone());
             method(&host, "create", &format!(r#"["a",["one",{nap}]]"#)).await;
-            let until = bedrock_lib::monotonic_now() + Duration::from_secs(5);
+            let until = bedrock_lib::monotonic_now() + Duration::from_secs(8);
+            let mut refused = 0;
             loop {
-                if method(&host, "status", r#"["a",[]]"#)
-                    .await
-                    .contains("\"waiting\"")
-                {
-                    return (dir, now_ms());
+                let asked = bedrock_lib::monotonic_now();
+                match call(&host, "status", r#"["a",[]]"#).await {
+                    Ok(status) if status.contains("\"waiting\"") => {
+                        assert!(refused > 0, "no status met the running step");
+                        return (dir, now_ms());
+                    }
+                    Ok(_) => {}
+                    // Behind the running step, for a second only.
+                    Err(Error::Handler(detail)) => {
+                        assert!(
+                            detail.contains("the event waited for the object"),
+                            "{detail}"
+                        );
+                        assert!(asked.elapsed() < Duration::from_secs(2));
+                        refused += 1;
+                    }
+                    Err(error) => panic!("{error}"),
                 }
                 assert!(bedrock_lib::monotonic_now() < until, "it never slept");
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -937,6 +959,16 @@ export class Sleeper extends WorkflowEntrypoint {
         first.shutdown_background();
         volumes.block_on(async {
             let (host, holder, dir) = compute(binary, "bwfb", slots);
+            // #243: the slots know the sleeping instance as a workflow.
+            let wrong = pb::Actor {
+                kind: Kind::Do as i32,
+                ..actor('w')
+            };
+            match host.acquire(&wrong).await {
+                Err(Error::Unsupported(detail)) => assert_eq!(detail, "no actor namespace ns"),
+                Err(other) => panic!("{other}"),
+                Ok(_) => panic!("a workflow woke as a Durable Object"),
+            }
             let address = serve(Actors::new(host.clone(), holder)).await;
             let mut scanner = Scanner::new(
                 store,

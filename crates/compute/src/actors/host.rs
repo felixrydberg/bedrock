@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bedrock_lib::actors::{KindLabel, SLOTS};
+use bedrock_lib::actors::{Kind, KindLabel, SLOTS};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::volume as pb;
 use prometheus_client::metrics::counter::Counter;
@@ -628,7 +628,15 @@ impl Awake {
             let result = {
                 let gate = self.instance.lock();
                 // A queued request is refused at its own deadline; the event ahead of it keeps the gate.
-                let mut instance = match self.wall {
+                let wall = match &event {
+                    Event::Request(request)
+                        if self.actor.kind == Kind::Workflow as i32 && request.rpc == "status" =>
+                    {
+                        self.wall.min(Some(crate::sandbox::STATUS_WAIT))
+                    }
+                    _ => self.wall,
+                };
+                let mut instance = match wall {
                     Some(wall) if matches!(event, Event::Request(_)) => tokio::time::timeout(
                         (arrived + wall).saturating_duration_since(bedrock_lib::monotonic_now()),
                         gate,
