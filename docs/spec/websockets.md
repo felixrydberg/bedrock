@@ -102,16 +102,55 @@ fields use `bedrock_lib::websockets::Limits` defaults:
 | Message / attachment | 64 KiB / 2 KiB |
 | Pending per connection | 64 messages, 1 MiB (including in-flight input) |
 | Gateway | 4,096 connections, 64 MiB pending across connections |
-| Actor roster / event effects | 1,024 references / 128 effects, 1 MiB |
+| Actor roster / event effects | 1,024 references / 1,024 effects, 1 MiB |
 | Owner callbacks / input recovery | 4 concurrent, 1 s configured callback budget / 15 s |
 
 The Gateway exposes `Sockets::upgrade` as a mountable HTTP handler, plus internal
-`Sockets.Lookup` and `Sockets.Apply` RPCs. The public listener remains B-57b / #140.
+`Sockets.Lookup` and `Sockets.Apply` RPCs. The public listener does not mount it yet, so no deployed code can open a
+socket.
 `Instance::event` carries typed socket events, ordinary requests and alarms through
 the existing actor gate; its borrowed socket context stages outgoing effects.
-S-10 / #118 ships the customer Sandbox without socket handlers; wiring them is a
-follow-up (user decision 2026-12-13). The initial
-multi-service contract uses a test executor over real actor/volume services.
+The initial multi-service contract uses a test executor over real actor/volume
+services.
+
+## Customer handlers (#190 / S-23)
+
+The sandbox runs `webSocketMessage`, `webSocketClose` and `webSocketError` as
+events of the object, like a request or an alarm: the same input gate, restart
+check (#189) and limits (#193). What a handler sends, closes or attaches leaves
+the sandbox in one ordered batch when the handler ends, and is staged only if
+the event succeeded. The model's states and steps do not change.
+
+- **Delivery** stays at most once (`NoReplay`). If a holder stops in the middle
+  of a handler, the writes it had acknowledged stay, no reply is sent, the
+  message is not replayed and the socket closes. A handler that throws or hits
+  a limit closes its socket too. So does a message that needs more than
+  `recovery_ms` (15 s), waking and queueing included, even if the bundle's wall
+  limit is longer. One that still waits for a busy object then never runs: the
+  Gateway's cancelled call drops it, and the host refuses it after the same time
+  from its arrival if it never hears of that. A message of a retired socket is refused, so none
+  follows `webSocketClose` or `webSocketError`.
+- **A failed event sends nothing.** Every event of the object, a request, method
+  call or alarm included, can send to its sockets, and all of it goes out when
+  the event ends. If the event fails, its sends, closes and attachment changes
+  are dropped. On Cloudflare, what a handler sent before it threw may already
+  have reached the client.
+- **Limits.** The host refuses an event's effects over 1,024, 1 MiB or a
+  message's or attachment's size when the handler ends, and the event fails like
+  one that threw: a request answers an error and an alarm stays set. One event
+  can so reach a full roster once. The 1 MiB counts a message once for each
+  socket it goes to, with 42 bytes beside its text or data: a broadcast to 1,024
+  sockets has at most 982 bytes for its message.
+- **Attachments** hold what a stub's method call can carry (#192), such as
+  dates, maps and bytes. Any other value throws. Message, Close and Error events
+  carry the socket's attachment as it was when the Gateway sent the event. For Close and Error it is the last
+  one, as the transport is gone. An awake object prefers the value it set or
+  read itself in this wake, as an event that waited at the input gate may bring
+  an older one. That holds across a restart on a new deployment. One gap is
+  left: a message the Gateway sent before an earlier holder's last attachment
+  change reached it brings the value before that change.
+- **`getWebSockets`** is async and leaves out sockets of an unavailable Gateway.
+  `acceptWebSocket`, tags and automatic responses are not offered.
 
 `tests/sim/tests/websockets.rs` runs in normal and `cfg(madsim)` builds. Set
 `BEDROCK_WEBSOCKETS_SEED` to replay one seed; the default checks seeds 1 and 2

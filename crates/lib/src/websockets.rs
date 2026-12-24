@@ -39,7 +39,7 @@ impl Default for Limits {
             total_queue_bytes: 64 * 1024 * 1024,
             connections: 4096,
             roster: 1024,
-            effects: 128,
+            effects: 1024,
             effect_bytes: 1024 * 1024,
             callback_concurrency: 4,
             callback_ms: 1000,
@@ -157,6 +157,14 @@ pub fn event(value: &pb::SocketEvent, limits: &Limits) -> Result<(), Status> {
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing socket connection"))?,
     )?;
+    // Not on Close or Error: the actor must hear of them also after the limit was lowered.
+    if value.kind == pb::socket_event::Kind::Message as i32
+        && value.attachment.len() > limits.attachment_bytes
+    {
+        return Err(Status::resource_exhausted(
+            "WebSocket attachment exceeds attachment_bytes",
+        ));
+    }
     match pb::socket_event::Kind::try_from(value.kind) {
         Ok(pb::socket_event::Kind::Message) if value.close.is_none() => limits.frame(
             value
@@ -164,7 +172,9 @@ pub fn event(value: &pb::SocketEvent, limits: &Limits) -> Result<(), Status> {
                 .as_ref()
                 .ok_or_else(|| Status::invalid_argument("missing socket message"))?,
         ),
-        Ok(pb::socket_event::Kind::Open) if value.frame.is_none() && value.close.is_none() => {
+        Ok(pb::socket_event::Kind::Open)
+            if value.frame.is_none() && value.close.is_none() && value.attachment.is_empty() =>
+        {
             Ok(())
         }
         Ok(pb::socket_event::Kind::Close | pb::socket_event::Kind::Error)
