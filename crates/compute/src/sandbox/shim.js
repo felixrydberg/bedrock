@@ -4,16 +4,19 @@
 // host's volume-backed SQLite.
 //
 // Differences from Cloudflare: `ctx.storage.sql.exec` is async; `sql.batch` runs statements in one transaction and
-// `transaction()` is refused; a Durable Object's KV values are JSON, not structured clones; stubs offer `fetch`, not JS
-// RPC; D1 bindings (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`; KV bindings
+// `transaction()` is refused; a Durable Object's KV values are JSON, not structured clones; stubs call methods
+// with plain data only: no functions, streams, stubs, class instances or cycles, and no property reads (#192 / S-25);
+// D1 bindings (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`; KV bindings
 // (#191 / S-24) take no `cacheTtl`. `ASSETS` (#188 / S-21) takes a path too, and answers no `ETag` or `Cache-Control`;
 // its body ends with its event, and a `fetch` past what one event may leave unread (64 MiB held by the host) throws.
 // Its path is a URL's, as on Cloudflare and in browsers, so `/a/../b` and `/a\b` name `/b` and `/a/b`; the Gateway
 // takes a request's path as sent, which differs only for a client that sends such a path unparsed.
 
 import * as user from "./user.js";
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { createHash } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { Buffer } from "node:buffer";
 
 const objects = new Map();
 const ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
@@ -24,6 +27,28 @@ const MAX_RESPONSE = 256 << 20;
 const MAX_KV_VALUE = 25 << 20;
 // The call whose code is running: work an event left behind keeps its own call, so it never acts as a later event.
 const current = new AsyncLocalStorage();
+
+// workerd's base classes refuse any context but its own, and the shim hands out its own: a subclass is re-parented onto
+// a base that takes it, which still passes `instanceof`.
+const BASES = [DurableObject, WorkerEntrypoint].map((real) => {
+  function base(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+  Object.setPrototypeOf(base.prototype, real.prototype);
+  return [real, base];
+});
+
+function construct(Class, ctx, env) {
+  for (let c = Class; c; c = Object.getPrototypeOf(c)) {
+    for (const [real, base] of BASES) {
+      if (Object.getPrototypeOf(c) !== real) continue;
+      Object.setPrototypeOf(c, base);
+      Object.setPrototypeOf(c.prototype, base.prototype);
+    }
+  }
+  return new Class(ctx, env);
+}
 
 function caller() {
   const call = current.getStore();
@@ -81,9 +106,11 @@ async function dispatch(meta, request, settings, call) {
   if (!object) {
     const ctx = { waitUntil: (p) => wait(call, p), passThroughOnException() {} };
     const env = makeEnv(settings, () => call);
-    if (!meta.scheduled) return user.default.fetch(customerRequest(meta, request), env, ctx);
+    // A `WorkerEntrypoint` class, or an object of handlers.
+    const worker = typeof user.default === "function" ? construct(user.default, ctx, env) : user.default;
+    if (!meta.scheduled) return worker.fetch(customerRequest(meta, request), env, ctx);
     const { cron, time: scheduledTime } = meta.scheduled;
-    await user.default.scheduled({ cron, scheduledTime, type: "scheduled", noRetry() {} }, env, ctx);
+    await worker.scheduled({ cron, scheduledTime, type: "scheduled", noRetry() {} }, env, ctx);
     return undefined;
   }
   const key = objectKey(object);
@@ -92,7 +119,7 @@ async function dispatch(meta, request, settings, call) {
     const Class = user[object.class];
     if (typeof Class !== "function") throw new Error(`the bundle exports no class ${object.class}`);
     o = { key, ready: Promise.resolve(), blocking: 0 };
-    const instance = new Class(state(o, object.id), makeEnv(settings, caller));
+    const instance = construct(Class, state(o, object.id), makeEnv(settings, caller));
     o.instance = instance;
     objects.set(key, o);
   }
@@ -109,11 +136,159 @@ async function dispatch(meta, request, settings, call) {
     if (objects.get(key) === o) objects.delete(key);
     throw error;
   }
+  if (meta.rpc != null) return invoke(o.instance, meta.rpc, await request.text());
   if (meta.alarm != null) {
     await o.instance.alarm?.({ retryCount: 0 });
     return undefined;
   }
   return o.instance.fetch(customerRequest(meta, request));
+}
+
+// Names a stub never calls on an object: the handlers, and what an `await` of a stub would ask for.
+const RESERVED = ["constructor", "fetch", "alarm", "webSocketMessage", "webSocketClose", "webSocketError", "dup", "then"];
+
+// The object's side of a stub's method call. A thrown error is the caller's to handle: the event succeeded.
+async function invoke(instance, name, args) {
+  let out;
+  try {
+    // As on Cloudflare, only a `DurableObject` has methods to call, and only its class's, not the instance's fields.
+    if (!(instance instanceof DurableObject)) {
+      throw new TypeError("the object's class does not extend DurableObject, which a method call needs");
+    }
+    let method;
+    for (let p = Object.getPrototypeOf(instance); p && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
+      const found = Object.getOwnPropertyDescriptor(p, name);
+      if (!found) continue;
+      method = found.value;
+      break;
+    }
+    if (RESERVED.includes(name) || typeof method !== "function") {
+      throw new TypeError(`the object has no method "${name}"`);
+    }
+    const given = decode(args);
+    if (!Array.isArray(given)) throw new TypeError("not a method call's arguments");
+    out = encode({ value: await method.apply(instance, given) });
+  } catch (error) {
+    out = encode({ error: error instanceof Error ? error : new Error(String(error)) });
+  }
+  return new Response(out);
+}
+
+// Values between a stub and its object (S-25). Every value that is not a JSON scalar is `[tag, ...]`, objects included,
+// so no key or string of the caller's is ever taken for a tag. Both sides check the limits: the other isolate's code can
+// send what it likes.
+const MAX_RPC = 32 << 20;
+const MAX_DEPTH = 64;
+const ERRORS = { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
+const VIEWS = {
+  ArrayBuffer,
+  DataView,
+  Int8Array,
+  Uint8Array,
+  Uint8ClampedArray,
+  Int16Array,
+  Uint16Array,
+  Int32Array,
+  Uint32Array,
+  Float16Array,
+  Float32Array,
+  Float64Array,
+  BigInt64Array,
+  BigUint64Array,
+};
+
+function refused(what) {
+  return new DOMException(what, "DataCloneError");
+}
+
+function encode(value) {
+  const open = new Set();
+  let size = 0;
+  const count = (length) => {
+    // Before the whole text is built.
+    if ((size += length) > MAX_RPC) throw refused("a method call carries at most 32 MiB");
+  };
+  const walk = (v, depth) => {
+    count(8);
+    if (v === null || typeof v === "boolean") return v;
+    if (typeof v === "string") {
+      count(v.length);
+      return v;
+    }
+    if (typeof v === "number") return Number.isFinite(v) && !Object.is(v, -0) ? v : ["n", Object.is(v, -0) ? "-0" : String(v)];
+    if (v === undefined) return ["u"];
+    if (typeof v === "bigint") return ["i", String(v)];
+    if (typeof v !== "object") throw refused(`a ${typeof v} cannot be sent in a method call`);
+    if (depth >= MAX_DEPTH) throw refused(`a method call nests at most ${MAX_DEPTH} values`);
+    if (open.has(v)) throw refused("a cycle cannot be sent in a method call");
+    open.add(v);
+    const inner = (x) => walk(x, depth + 1);
+    const proto = Object.getPrototypeOf(v);
+    let out;
+    if (Array.isArray(v)) out = ["a", Array.from(v, inner)];
+    else if (proto === Object.prototype || proto === null) out = ["o", Object.entries(v).map(([k, x]) => [inner(k), inner(x)])];
+    else if (v instanceof Date) out = ["d", inner(v.getTime())];
+    else if (v instanceof Map) out = ["m", Array.from(v, ([k, x]) => [inner(k), inner(x)])];
+    else if (v instanceof Set) out = ["s", Array.from(v, inner)];
+    else if (v instanceof Error) out = ["e", inner(String(v.name)), inner(String(v.message)), inner(v.stack)];
+    else if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) {
+      const bytes = v instanceof ArrayBuffer ? Buffer.from(v) : Buffer.from(v.buffer, v.byteOffset, v.byteLength);
+      count((bytes.byteLength * 4) / 3);
+      const kind = v instanceof ArrayBuffer ? "ArrayBuffer" : (v[Symbol.toStringTag] ?? "Uint8Array");
+      out = ["b", kind, bytes.toString("base64")];
+    } else throw refused(`an instance of ${v.constructor?.name} cannot be sent in a method call`);
+    open.delete(v);
+    return out;
+  };
+  return JSON.stringify(walk(value, 0));
+}
+
+function decode(text) {
+  if (text.length > MAX_RPC) throw refused("a method call carries at most 32 MiB");
+  const bad = () => new TypeError("not a method call's encoding");
+  const walk = (v, depth) => {
+    if (v === null || ["boolean", "string", "number"].includes(typeof v)) return v;
+    if (!Array.isArray(v)) throw bad();
+    if (depth > MAX_DEPTH) throw refused(`a method call nests at most ${MAX_DEPTH} values`);
+    const inner = (x) => walk(x, depth + 1);
+    const pair = ([k, x]) => [inner(k), inner(x)];
+    const [tag, a, b, c] = v;
+    switch (tag) {
+      case "u":
+        return undefined;
+      case "n":
+        return Number(a);
+      case "i":
+        return BigInt(a);
+      case "a":
+        return a.map(inner);
+      // `fromEntries` defines each key on the object itself, `__proto__` too.
+      case "o":
+        return Object.fromEntries(a.map(pair));
+      case "d":
+        return new Date(inner(a));
+      case "m":
+        return new Map(a.map(pair));
+      case "s":
+        return new Set(a.map(inner));
+      case "e": {
+        const name = inner(a);
+        const error = new (Object.hasOwn(ERRORS, name) ? ERRORS[name] : Error)(inner(b));
+        error.name = name;
+        error.stack = inner(c);
+        return error;
+      }
+      case "b": {
+        if (!Object.hasOwn(VIEWS, a)) throw bad();
+        // A copy of its own: a `Buffer` is a slice of a shared pool.
+        const bytes = new Uint8Array(Buffer.from(b, "base64")).buffer;
+        return a === "ArrayBuffer" ? bytes : new VIEWS[a](bytes);
+      }
+      default:
+        throw bad();
+    }
+  };
+  return walk(JSON.parse(text), 0);
 }
 
 // One instance per wake of an object (`Target::Object.instance`), dropped when the wake ends.
@@ -216,8 +391,22 @@ function namespace(binding, call) {
   };
 }
 
+// A method call on a stub, sent as `fetch` is.
+function rpc(binding, id, method, args, call) {
+  const owner = call();
+  const sent = (async () => {
+    const response = await host(owner, { op: "rpc", binding: binding.name, id, method }, encode(args));
+    const reply = decode(await response.text());
+    if (reply.error) throw reply.error;
+    return reply.value;
+  })();
+  wait(owner, sent);
+  return sent;
+}
+
+// Every other name is a method of the object; `then` is none, so a stub can be awaited.
 function stub(binding, id, call) {
-  return {
+  const own = {
     id: new Id(id),
     fetch(input, init) {
       // The call that started the fetch owns it, and its output gate waits for it from the start.
@@ -238,6 +427,12 @@ function stub(binding, id, call) {
       return sent;
     },
   };
+  return new Proxy(own, {
+    get(target, name) {
+      if (typeof name !== "string" || name === "then" || name in target) return target[name];
+      return (...args) => rpc(binding, id, name, args, call);
+    },
+  });
 }
 
 // The deployment's static assets (#188 / S-21): the host resolves the URL's path as the Gateway does.

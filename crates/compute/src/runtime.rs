@@ -95,8 +95,9 @@ pub trait Executor: Send + Sync {
 pub trait Instance: Send {
     async fn invoke(&mut self, request: Vec<u8>) -> Result<Vec<u8>, Error>;
 
-    /// When the next actor event reached this host: its wall-time limit counts its wait at the input gate.
-    fn arrived(&mut self, _at: tokio::time::Instant) {}
+    /// Before each event: when it reached this host, as its wall-time limit counts its wait at the input gate, and for
+    /// a request the message it came in, payload included.
+    fn arrived(&mut self, _at: tokio::time::Instant, _request: &pb::InvokeRequest) {}
 
     /// How long a request may wait at the input gate and run, counted from when it arrived.
     fn wall(&self) -> Option<std::time::Duration> {
@@ -106,7 +107,7 @@ pub trait Instance: Send {
     /// Every actor event shares the host's input/output gate. Effects are borrowed for this event only.
     async fn event(&mut self, event: Event, _sockets: &mut Context<'_>) -> Result<Vec<u8>, Error> {
         match event {
-            Event::Request(request) => self.invoke(request).await,
+            Event::Request(request) => self.invoke(request.payload).await,
             Event::Alarm(at) => self.alarm(at).await.map(|()| Vec::new()),
             Event::Socket(_) => Err(Error::Unsupported(
                 "this instance has no WebSocket handler".into(),
@@ -133,7 +134,7 @@ pub trait Instance: Send {
 /// Typed actor events; opaque application requests are never decoded as socket events.
 #[derive(Clone)]
 pub enum Event {
-    Request(Vec<u8>),
+    Request(Box<pb::InvokeRequest>),
     Alarm(u64),
     Socket(Box<pb::SocketEvent>),
 }

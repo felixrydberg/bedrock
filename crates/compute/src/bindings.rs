@@ -129,10 +129,13 @@ pub async fn call(client: &Client, actor: pb::Actor, payload: Vec<u8>) -> Result
     let request = pb::InvokeRequest {
         actor: Some(actor),
         payload,
-        host: String::new(),
-        alarm_ms: None,
-        socket: None,
+        ..Default::default()
     };
+    send(client, request).await
+}
+
+/// [`call`] with the owner and callers set.
+pub async fn send(client: &Client, request: pb::InvokeRequest) -> Result<Vec<u8>, Status> {
     let reply = client.invoke_actor(request).await?;
     if reply.code != 0 {
         return Err(Status::new(reply.code.into(), reply.message));

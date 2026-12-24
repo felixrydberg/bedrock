@@ -137,6 +137,7 @@ impl Services for Platform {
             "ns" => "w",
             "lost" => "intruder",
             "queue" => "w",
+            "quick" => "peer",
             "unreadable" => return Err(Error::Handler("Quicksilver is down".into())),
             // As `ClientServices` answers without a record.
             _ => return Err(Error::Unsupported(format!("no actor namespace {id}"))),
@@ -172,6 +173,16 @@ impl Services for Platform {
             region: "eu".into(),
             ..Default::default()
         };
+        // Worker `peer`'s objects, in namespace `quick`, have less wall time than a caller of theirs.
+        let wall_ms = match (worker, id) {
+            ("peer", _) => 5_000,
+            (_, "brief") => 2_000,
+            _ => 0,
+        };
+        let limits = Some(Limits {
+            wall_ms,
+            ..Default::default()
+        });
         let record = Deployment {
             bundle: Hash::of(match id {
                 "d" => BUNDLE,
@@ -181,6 +192,7 @@ impl Services for Platform {
             .0
             .to_vec(),
             settings: Settings {
+                limits,
                 bindings: vec![
                     Binding {
                         name: "KV".into(),
@@ -188,14 +200,11 @@ impl Services for Platform {
                         ..Default::default()
                     },
                     object("ns"),
+                    object("quick"),
                 ]
                 .into_iter()
                 .chain(UNREACHABLE.map(object))
                 .collect(),
-                limits: (id == "brief").then(|| Limits {
-                    wall_ms: 2000,
-                    ..Default::default()
-                }),
                 ..Default::default()
             }
             .encode_to_vec(),
@@ -209,10 +218,11 @@ impl Services for Platform {
         let bundle = bundles.into_iter().find(|code| Hash::of(code) == *hash);
         Ok(Bytes::from_static(bundle.expect("a known bundle")))
     }
-    async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
+    async fn call(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let host = self.host.get().expect("a host");
-        host.acquire(&actor).await?.invoke(payload).await
+        let actor = request.actor.as_ref().expect("an actor");
+        host.acquire(actor).await?.request(request).await
     }
     async fn kv(&self, owner: &str, namespace: &str, _: KvOp, _: &[u8]) -> Result<Vec<u8>, Error> {
         assert_eq!((owner, namespace), ("tenant", "kv-ns"));
@@ -278,8 +288,28 @@ fn sandbox() -> TestSandbox {
                     }
                     Call::Scheduled { .. } => unreachable!("no cron triggers"),
                     Call::Fetch(request) => request,
+                    // A method call runs as the fetch of its name and arguments, and calls on the same way.
+                    Call::Rpc { method, args } => pb::HttpRequest {
+                        url: format!("rpc://object/{method}/{}", String::from_utf8(args).unwrap()),
+                        ..Default::default()
+                    },
                 };
                 let url = request.url;
+                // Calls a method of `quick`'s object that runs past its wall time.
+                if let Some((_, id)) = url.split_once("/hop/") {
+                    let slow = HostOp::Rpc {
+                        binding: "quick".into(),
+                        id: id.into(),
+                        method: "slow".into(),
+                    };
+                    return match host.handle(slow, Bytes::new()).await {
+                        Err(Error::Limit(Limit::Wall)) => Ok(pb::HttpResponse {
+                            body: b"limit".to_vec(),
+                            ..Default::default()
+                        }),
+                        other => panic!("{other:?}"),
+                    };
+                }
                 if url.ends_with("/nap") {
                     sql(
                         &*host,
@@ -369,15 +399,27 @@ fn sandbox() -> TestSandbox {
                             ..Default::default()
                         });
                     }
-                    let fetch = HostOp::Fetch {
-                        binding: "ns".into(),
-                        id: next.into(),
-                        method: "GET".into(),
-                        url: format!("https://object/ring/{rest}"),
-                        // The code cannot forge the chain.
-                        headers: vec![("Bedrock-Callers".into(), "[]".into())],
+                    let (op, body) = if url.starts_with("rpc://") {
+                        let method = "ring".into();
+                        let binding = "ns".into();
+                        let id = next.into();
+                        let op = HostOp::Rpc {
+                            binding,
+                            id,
+                            method,
+                        };
+                        (op, Bytes::from(rest.to_owned()))
+                    } else {
+                        let op = HostOp::Fetch {
+                            binding: "ns".into(),
+                            id: next.into(),
+                            method: "GET".into(),
+                            url: format!("https://object/ring/{rest}"),
+                            headers: vec![],
+                        };
+                        (op, Bytes::new())
                     };
-                    return match host.handle(fetch, Bytes::new()).await? {
+                    return match host.handle(op, body).await? {
                         HostReply::Response(response) => Ok(response),
                         other => panic!("{other:?}"),
                     };
@@ -403,7 +445,7 @@ fn sandbox() -> TestSandbox {
                         id: object().id,
                         method: "GET".into(),
                         url: "https://object/".into(),
-                        headers: vec![("Bedrock-Owner".into(), "tenant".into())],
+                        headers: vec![],
                     };
                     return match host.handle(fetch, Bytes::new()).await? {
                         HostReply::Response(response) => Ok(response),
@@ -431,7 +473,7 @@ fn sandbox() -> TestSandbox {
                 if url.ends_with("/pause") {
                     sleep(Duration::from_secs(2)).await;
                 }
-                if url.ends_with("/slow") {
+                if url.ends_with("/slow") || url.ends_with("/slow/") {
                     let late = host.clone();
                     tokio::spawn(async move {
                         sleep(Duration::from_secs(40)).await;
@@ -531,10 +573,12 @@ fn compute(n: usize) -> NodeHandle {
         .build()
 }
 
-fn owner(tenant: &str) -> pb::Header {
-    pb::Header {
-        name: "bedrock-owner".into(),
-        value: tenant.into(),
+/// `request` as `owner`'s Worker sends it.
+fn sent(owner: &str, request: &pb::HttpRequest) -> pb::InvokeRequest {
+    pb::InvokeRequest {
+        payload: request.encode_to_vec(),
+        owner: owner.into(),
+        ..Default::default()
     }
 }
 
@@ -547,14 +591,24 @@ async fn request(host: &ActorHost, url: &str) -> Result<u64, Error> {
     let request = pb::HttpRequest {
         method: "POST".into(),
         url: url.into(),
-        headers: vec![owner("tenant")],
         ..Default::default()
     };
-    let reply = host
-        .acquire(&object())
-        .await?
-        .invoke(request.encode_to_vec())
-        .await?;
+    answer(host, sent("tenant", &request)).await
+}
+
+/// A method call that does what a request to `/{path}` does.
+async fn method(host: &ActorHost, path: &str) -> Result<u64, Error> {
+    let request = pb::InvokeRequest {
+        payload: path.into(),
+        owner: "tenant".into(),
+        rpc: "run".into(),
+        ..Default::default()
+    };
+    answer(host, request).await
+}
+
+async fn answer(host: &ActorHost, request: pb::InvokeRequest) -> Result<u64, Error> {
+    let reply = host.acquire(&object()).await?.request(request).await?;
     let response = pb::HttpResponse::decode(reply.as_slice()).unwrap();
     Ok(String::from_utf8(response.body).unwrap().parse().unwrap())
 }
@@ -755,14 +809,13 @@ async fn limits() {
                 };
                 let request = pb::HttpRequest {
                     url: format!("https://object/later/{next}"),
-                    headers: vec![owner("tenant")],
                     ..Default::default()
                 };
                 let host = host.clone();
                 async move {
                     host.acquire(&actor)
                         .await?
-                        .invoke(request.encode_to_vec())
+                        .request(sent("tenant", &request))
                         .await
                 }
             };
@@ -800,6 +853,53 @@ async fn limits() {
             );
             sleep(Duration::from_secs(15)).await;
             full.store(false, Ordering::SeqCst);
+            eventually(&host).await;
+
+            // A method call is refused and stopped as a fetch is.
+            let method = async |rpc: &str, args: String| {
+                let request = pb::InvokeRequest {
+                    payload: args.into_bytes(),
+                    owner: "tenant".into(),
+                    rpc: rpc.into(),
+                    ..Default::default()
+                };
+                host.acquire(&object()).await?.request(request).await
+            };
+            // What a method wrote is durable when it returns: the next event counts it.
+            let before = count(&host).await.unwrap();
+            let reply = method("add", String::new()).await.unwrap();
+            let reply = pb::HttpResponse::decode(reply.as_slice()).unwrap();
+            assert_eq!(reply.body, (before + 1).to_string().into_bytes());
+            assert_eq!(count(&host).await.unwrap(), before + 2);
+            match method("ring", format!("{other},{me}")).await {
+                Err(Error::Handler(detail)) => {
+                    assert!(detail.contains("would deadlock"), "{detail}")
+                }
+                other => panic!("a ring of method calls answered {other:?}"),
+            }
+            // A method the callee's wall time stops gives the calling object the limit error.
+            let started = bedrock_lib::monotonic_now();
+            let hop = pb::HttpRequest {
+                url: format!("https://object/hop/{other}"),
+                ..Default::default()
+            };
+            let reply = host.acquire(&object()).await.unwrap();
+            let reply = reply
+                .request(pb::InvokeRequest {
+                    payload: hop.encode_to_vec(),
+                    owner: "tenant".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let reply = pb::HttpResponse::decode(reply.as_slice()).unwrap();
+            assert_eq!(reply.body, b"limit");
+            assert_eq!(started.elapsed().as_secs(), 5);
+            match method("slow", String::new()).await {
+                Err(Error::Limit(Limit::Wall)) => {}
+                other => panic!("a slow method answered {other:?}"),
+            }
+            sleep(Duration::from_secs(15)).await;
             eventually(&host).await;
 
             request(&host, "https://object/doom").await.unwrap();
@@ -922,9 +1022,11 @@ async fn restarts() {
             ran();
             for id in ["unreadable", "broken"] {
                 p.activate(id);
-                match count(&host).await {
-                    Err(Error::Handler(_)) => {}
-                    other => panic!("{id} answered {other:?}"),
+                for refused in [count(&host).await, method(&host, "").await] {
+                    match refused {
+                        Err(Error::Handler(_)) => {}
+                        other => panic!("{id} answered {other:?}"),
+                    }
                 }
                 sleep(Duration::from_secs(1)).await;
             }
@@ -937,12 +1039,14 @@ async fn restarts() {
             // All of it in one wake, so under one claim.
             assert!(Arc::ptr_eq(&awake, &host.acquire(&object()).await.unwrap()));
 
-            // A request queued behind a long alarm waits as long as the new deployment allows, not the first one.
+            // A method call restarts the object too. Events queued behind a long alarm then wait as long as the new
+            // deployment allows, not the first one.
             p.activate("brief");
-            request(&host, "https://object/nap").await.unwrap();
+            method(&host, "nap").await.unwrap();
             sleep(Duration::from_secs(1)).await;
             let sent = bedrock_lib::monotonic_now();
-            assert!(count(&host).await.is_err());
+            let (fetch, rpc) = tokio::join!(count(&host), method(&host, ""));
+            assert!(fetch.is_err() && rpc.is_err(), "{fetch:?} {rpc:?}");
             assert!(sent.elapsed() < Duration::from_secs(3));
             sleep(Duration::from_secs(41)).await;
 
@@ -1044,17 +1148,9 @@ async fn ownership() {
 
             // The object's host refuses by itself, whatever the caller's host let through.
             let awake = host.acquire(&object()).await.unwrap();
-            for headers in [
-                vec![],
-                vec![owner("")],
-                vec![owner("other")],
-                vec![owner("tenant"), owner("other")],
-            ] {
-                let request = pb::HttpRequest {
-                    headers,
-                    ..Default::default()
-                };
-                assert_unsupported(awake.invoke(request.encode_to_vec()).await, REFUSED);
+            for owner in ["", "other"] {
+                let request = sent(owner, &pb::HttpRequest::default());
+                assert_unsupported(awake.request(request).await, REFUSED);
             }
             let kv = pb::Actor {
                 kind: Kind::Kv as i32,

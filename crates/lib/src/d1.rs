@@ -28,8 +28,6 @@ const PREFIX: &str = "d1/";
 pub const FORMAT_VERSION: u32 = 1;
 /// Cloudflare's SQL query duration limit; it covers the whole batch.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
-/// The header a request's owner travels in: the tenant of a binding's deployment, or of a public request's API key.
-pub const OWNER: &str = "bedrock-owner";
 /// The year 10000 in Unix milliseconds, which RFC 3339 cannot represent.
 const YEAR_10000_MS: u64 = 253_402_300_800_000;
 /// The longest database name, in bytes.
@@ -240,32 +238,23 @@ fn topology_error(error: actors::Error) -> cdn::Error {
     }
 }
 
-/// The event that deletes `owner`'s database: an HTTP `DELETE` with the [`OWNER`] header of a query, whose body is the
-/// `revision` the record was read at. Only platform code builds one: public and binding requests are `POST`, and the host
-/// takes events from its own cell's Gateways. A host that did it answers status 200.
-pub fn purge_event(owner: &str, revision: u64) -> Vec<u8> {
+/// The event that deletes a database: an HTTP `DELETE` whose body is the `revision` its record was read at, sent with its
+/// owner as a query is. Only platform code builds one: public and binding requests are `POST`, and the host takes events
+/// from its own cell's Gateways. A host that did it answers status 200.
+pub fn purge_event(revision: u64) -> Vec<u8> {
     pb::HttpRequest {
         method: PURGE.into(),
-        headers: vec![pb::Header {
-            name: OWNER.into(),
-            value: owner.into(),
-        }],
         body: revision.to_string().into_bytes(),
         ..Default::default()
     }
     .encode_to_vec()
 }
 
-/// The owner and revision of a [`purge_event`]; `None` for any other payload.
-pub fn purge_of(payload: &[u8]) -> Option<(String, u64)> {
-    let mut request = pb::HttpRequest::decode(payload).ok()?;
+/// The revision of a [`purge_event`]; `None` for any other payload.
+pub fn purge_of(payload: &[u8]) -> Option<u64> {
+    let request = pb::HttpRequest::decode(payload).ok()?;
     (request.method == PURGE).then_some(())?;
-    let revision = std::str::from_utf8(&request.body).ok()?.parse().ok()?;
-    let owner = request.headers.pop().filter(|h| h.name == OWNER)?;
-    request
-        .headers
-        .is_empty()
-        .then_some((owner.value, revision))
+    std::str::from_utf8(&request.body).ok()?.parse().ok()
 }
 
 /// Whether the host may delete database `id`'s actor: only while its record at `revision` or later is `owner`'s.

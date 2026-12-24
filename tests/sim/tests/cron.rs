@@ -164,7 +164,7 @@ impl Services for Platform {
         Ok(Bytes::from_static(BUNDLE))
     }
 
-    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+    async fn call(&self, _: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
         unreachable!("no bindings")
     }
 }
