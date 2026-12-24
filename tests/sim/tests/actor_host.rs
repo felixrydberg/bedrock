@@ -536,6 +536,17 @@ async fn cancelled_delete(fingerprint: &Fingerprint, next: &mut usize, sandbox: 
             );
             let next = number(&call(&host, &target, b"incr").await);
             assert_eq!(next, 3, "idle reacquisition recovers the next commit");
+
+            // An event that never ends stops the actor once no caller can still wait for it (#286).
+            let awake = host.acquire(&target).await.unwrap();
+            let started = bedrock_lib::monotonic_now();
+            let stuck = awake.invoke(b"block".to_vec()).await;
+            assert!(matches!(stuck, Err(Error::Volume(_))), "{stuck:?}");
+            assert_eq!(
+                started.elapsed().as_secs(),
+                bedrock_lib::client::event_timeout(target.kind).as_secs()
+            );
+            assert_eq!(number(&call(&host, &target, b"incr").await), 4);
             next
         })
         .await
