@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bedrock_lib::actors::Kind;
+use bedrock_lib::deploy::Limit;
 use bedrock_lib::volume as pb;
 
 use crate::actors::sockets::Context;
@@ -27,6 +28,8 @@ pub enum Error {
     Refused(String),
     /// The handler failed; nothing it did is lost or sent.
     Handler(String),
+    /// A resource limit stopped the event (S-26). Ops it committed stay; it is not retried.
+    Limit(Limit),
 }
 
 impl std::fmt::Display for Error {
@@ -37,6 +40,7 @@ impl std::fmt::Display for Error {
             Self::Unsupported(detail) => write!(f, "unsupported: {detail}"),
             Self::Refused(detail) => write!(f, "refused: {detail}"),
             Self::Handler(detail) => write!(f, "handler failed: {detail}"),
+            Self::Limit(limit) => f.write_str(limit.message()),
         }
     }
 }
@@ -90,6 +94,14 @@ pub trait Executor: Send + Sync {
 #[async_trait]
 pub trait Instance: Send {
     async fn invoke(&mut self, request: Vec<u8>) -> Result<Vec<u8>, Error>;
+
+    /// When the next actor event reached this host: its wall-time limit counts its wait at the input gate.
+    fn arrived(&mut self, _at: tokio::time::Instant) {}
+
+    /// How long a request may wait at the input gate and run, counted from when it arrived.
+    fn wall(&self) -> Option<std::time::Duration> {
+        None
+    }
 
     /// Every actor event shares the host's input/output gate. Effects are borrowed for this event only.
     async fn event(&mut self, event: Event, _sockets: &mut Context<'_>) -> Result<Vec<u8>, Error> {

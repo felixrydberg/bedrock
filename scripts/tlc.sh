@@ -62,6 +62,9 @@ alarms stale CurrentAlarmOnly
 alarms early-fallback LateFallbackOnly
 alarms released-only CrashRecoverable
 alarms committed-only CrashRecoverable
+alarms volatile-strikes BoundedRetry
+alarms early-drop DropOnlyExhausted
+alarms stale-strikes DropOnlyExhausted
 cell buffered DurableCommit
 cell uncommitted CommittedApply
 cell cas OrderedCAS

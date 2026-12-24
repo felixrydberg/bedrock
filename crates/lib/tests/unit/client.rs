@@ -715,5 +715,8 @@ async fn get_artifact_refetches_a_stale_table_a_bounded_number_of_times() {
 #[test]
 fn only_d1_events_outlast_the_control_deadline() {
     assert!(event_timeout(Kind::D1 as i32) > crate::d1::TIMEOUT + TIMEOUT);
-    assert_eq!(event_timeout(Kind::Do as i32), TIMEOUT);
+    // A host stops an object's event at its wall-time limit, which must reach the caller first.
+    assert!(
+        event_timeout(Kind::Do as i32) > Duration::from_millis(crate::deploy::MAX_WALL_MS.into())
+    );
 }
