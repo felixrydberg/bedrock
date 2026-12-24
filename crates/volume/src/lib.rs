@@ -109,6 +109,8 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
     let directory = service.directory.clone();
     let overlay = service.object_overlay();
     let (members, target) = membership::View::new(VOLUME, &node.location.cell);
+    // No claim before the first confirmation.
+    store.confirm(bedrock_lib::monotonic_now(), Vec::new());
     let tls = bedrock_lib::transport::tls::start(node, VOLUME, &admin).await?;
     let peers = Arc::new(bedrock_lib::transport::Peers::new(&admin).with_tls(tls.clone()));
     let siblings = sibling_relays.keys().cloned().collect();
@@ -193,6 +195,13 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
     // The repair loop copies only from a validated directory view, with its generations; it says when a range became
     // held.
     let assignments = Arc::new(std::sync::RwLock::new(None));
+    let mut confirming = std::pin::pin!(confirmations(
+        &store,
+        &peers,
+        &config.relays,
+        &directory,
+        &node.node_id
+    ));
     let mut alarming = std::pin::pin!(alarm_loop(alarms, assignments.clone()));
     let (held_tx, mut held_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut erasing = std::pin::pin!(erase(store.clone(), overlay));
@@ -204,6 +213,7 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
             ()=&mut shutdown=>break,
             ()=&mut flushing=>unreachable!("the flush loop runs until shutdown"),
             ()=&mut repairing=>unreachable!("the repair loop runs until shutdown"),
+            ()=&mut confirming=>unreachable!("the confirmation loop runs until shutdown"),
             ()=&mut alarming=>unreachable!("the alarm loop runs until shutdown"),
             ()=&mut erasing=>unreachable!("the erase loop runs until shutdown"),
             Some(())=held_rx.recv()=>session.report(),
@@ -249,6 +259,54 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
     serving.close().await;
     tracing::info!("shutting down");
     Ok(())
+}
+
+/// How often a node confirms its ranges with its relays: a few times per [`repair::CONFIRMED`].
+const CONFIRM: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The spans `node` serves in `directory`.
+fn served(directory: &Directory, node: &str) -> Vec<(u64, u64)> {
+    ranges(directory)
+        .filter(|(_, owners)| {
+            owners
+                .iter()
+                .any(|o| o.node == node && o.state != State::Populating)
+        })
+        .map(|(span, _)| span)
+        .collect()
+}
+
+/// Confirms this node's ranges with a majority of the relays every [`CONFIRM`], and within a second of a change in its
+/// own view, so a range it was just given takes claims soon (#268). It does not use that view as the answer: a node cut
+/// off from the relays, alone or with a minority of them, keeps an old one.
+async fn confirmations(
+    store: &store::Store,
+    peers: &Arc<bedrock_lib::transport::Peers>,
+    relays: &[String],
+    directory: &std::sync::RwLock<Directory>,
+    node: &str,
+) {
+    let mut last: Option<(tokio::time::Instant, Vec<(u64, u64)>)> = None;
+    loop {
+        let view = served(
+            &directory.read().unwrap_or_else(PoisonError::into_inner),
+            node,
+        );
+        let due = last
+            .as_ref()
+            .is_none_or(|(asked, spans)| asked.elapsed() >= CONFIRM || *spans != view);
+        if due {
+            let asked = bedrock_lib::monotonic_now();
+            if let Some(table) = bedrock_lib::client::newest_table(peers, relays, VOLUME).await {
+                let spans = (table.directories.get(VOLUME))
+                    .map(|current| served(current, node))
+                    .unwrap_or_default();
+                store.confirm(asked, spans.clone());
+                last = Some((asked, spans));
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
 }
 
 /// How often a node measures the ranges it holds for placement (#111 / S-03).

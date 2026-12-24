@@ -38,6 +38,11 @@ pub(super) const RETAIN: u64 = 4096;
 pub(super) const RETAIN_BYTES: usize = 64 << 20;
 /// Reserve and claim rounds before [`super::Writer::open`] gives up.
 pub(super) const ATTEMPTS: usize = 8;
+// A heartbeat call, then a reserve and a claim call and a pause per round.
+const _: () = assert!(
+    CALL.as_millis() + ATTEMPTS as u128 * (2 * CALL.as_millis() + RETRY.as_millis())
+        <= bedrock_lib::volume::CLAIM_ATTEMPT.as_millis()
+);
 /// Log entries per recovery page; the server also bounds pages by encoded bytes (#126 / S-18).
 pub(super) const LOG_PAGE: u32 = 64;
 /// The most keys one `Scan` answer carries (`Store::scan` clamps to it).
