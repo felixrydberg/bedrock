@@ -23,7 +23,7 @@ reordering/epoch admission, or queue overflow between events; its registered
 negative controls exclude those cases. A local pass is not a full-model pass.
 
 The roster holds connection references and their owning Gateway. Attachments
-exist only at that Gateway and disappear on close or restart. Acceptance follows
+exist only at that Gateway and disappear on close or restart. The client's 101 follows
 the roster commit. A delivered close removes the reference; a lost close leaves
 a candidate. A certified owner's NotFound can remove it; a timeout preserves it
 as unavailable. Wake recovers the candidate roster, not a claim that every
@@ -31,6 +31,15 @@ candidate is still live.
 
 Restarting an awake object on a newly active deployment (#189 / S-22, `restart.tla`) happens between two events under
 the same claim. It changes no state here: the holder keeps serving at its epoch, and the roster and sockets stay.
+
+A socket opens within one ordinary event (#267). The event that accepts it first
+binds it at its Gateway (`Bind`, once: `BindOther` is refused), then commits it to
+the roster with its own writes (`Register`). Output can go to it from then on and
+waits at the Gateway, so a later event cannot miss a client that is still waiting
+for its 101. If that event fails (`AcceptFails`), the object never had the socket. A
+client that is gone before its 101 is reported once to the object that bound its
+socket (`Tell`), and the Gateway keeps the connection until then: a lookup before
+that answers unavailable, not missing.
 
 An explicit actor close retires its ID even while the owner is unreachable.
 The physical socket may remain open temporarily, but later input for that ID
@@ -65,6 +74,11 @@ The invariants have deliberate negative controls registered in `scripts/tlc.sh`:
 | Bug | Required failure |
 | --- | --- |
 | `accept-before-commit` | `AcceptedRecorded` |
+| `miss-pending` | `PendingReached` |
+| `output-before-101` | `AnsweredFirst` |
+| `rebind` | `SlotKept` |
+| `silent-abandon`, `early-terminal` | `EndedForgotten` |
+| `phantom-close`, `prune-abandoned` | `ToldOnce` |
 | `forget-roster` | `RecoveredRoster` |
 | `keep-attachment` | `AttachmentLifetime` |
 | `reuse-id` | `IncarnationSafe` |
@@ -102,16 +116,46 @@ fields use `bedrock_lib::websockets::Limits` defaults:
 | Message / attachment | 64 KiB / 2 KiB |
 | Pending per connection | 64 messages, 1 MiB (including in-flight input) |
 | Gateway | 4,096 connections, 64 MiB pending across connections |
+| One tenant at a Gateway | 1,024 connections, 16 MiB pending (#267) |
+| Silent client | pinged after 30 s, dropped after 60 s (`ping_ms` and twice that) |
 | Actor roster / event effects | 1,024 references / 1,024 effects, 1 MiB |
 | Owner callbacks / input recovery | 4 concurrent, 1 s configured callback budget / 15 s |
 
-The Gateway exposes `Sockets::upgrade` as a mountable HTTP handler, plus internal
-`Sockets.Lookup` and `Sockets.Apply` RPCs. The public listener does not mount it yet, so no deployed code can open a
-socket.
+The Gateway holds the sockets of its public listener's clients (`Sockets::upgrade`) and serves the internal
+`Sockets.Bind`, `Sockets.Lookup` and `Sockets.Apply` RPCs. Only Compute may call them, and none of them waits, so the
+Gateway does not limit how many run at once.
 `Instance::event` carries typed socket events, ordinary requests and alarms through
 the existing actor gate; its borrowed socket context stages outgoing effects.
 The initial multi-service contract uses a test executor over real actor/volume
 services.
+
+## Opening a socket (#267)
+
+1. **Gateway.** An upgrade is a GET like any other: it follows the deployment's routes, so it reaches the Worker through
+   `worker_first`, or as a missing asset with `missing: worker`. The Gateway checks the handshake (400), reserves a
+   connection for the deployment's owner and gives it an ID, all before the Worker runs. A tenant at its limit gets
+   429; a full or stopping Gateway answers 503.
+2. **Worker.** The connection travels in `HttpRequest.socket`, which only hosts read and write. The customer's request
+   just says `Upgrade: websocket`. Passing that request to a stub passes the connection on. If the object answers
+   without accepting it, the Worker may try another object.
+3. **Object.** `ctx.acceptWebSocket(server, tags)` takes the connection of the event's own request, once. When the event
+   ends with a 101, the object's host binds the connection for the object it is running (`Sockets.Bind`) and commits
+   the roster entry with the event. No name or ID from the isolate decides which object gets the socket. The object
+   must be of the Worker's tenant, as for every stub call (#206).
+4. **101.** The Gateway answers it only if the object's host says that the event accepted the connection
+   (`HttpResponse.accepted`). A 101 that a Worker makes up is an error. The Worker's headers go along, except the ones
+   that belong to the connection. A subprotocol that the client did not offer is a 502.
+
+A client that is gone before its 101 is an `ABANDONED` event: the object hears one `webSocketError`, and the socket
+leaves the roster. If the accepting event failed, nothing is called.
+
+A stopping Gateway refuses new upgrades, closes its sockets with 1001 and waits at most 5 s for their objects to hear
+of it. Pings and their answers never reach the object, so they do not wake it. An open socket outlives the public
+listener's limits on a connection's lifetime and count.
+
+Differences from Cloudflare: a WebSocket that a Worker or an object accepts itself with `accept()` is not supported,
+and neither is a WebSocket to another server. The Worker has to check `Origin`, as there: the Gateway passes it on
+unchecked.
 
 ## Customer handlers (#190 / S-23)
 
@@ -147,7 +191,8 @@ the event succeeded. The model's states and steps do not change.
   left: a message the Gateway sent before an earlier holder's last attachment
   change reached it brings the value before that change.
 - **`getWebSockets`** is async and leaves out sockets of an unavailable Gateway.
-  `acceptWebSocket`, tags and automatic responses are not offered.
+  With a tag it answers the sockets accepted with it; `getTags` answers a socket's. A socket has at most 10 tags of
+  256 characters, stored with its roster entry. Automatic responses are not offered.
 
 `tests/sim/tests/websockets.rs` runs in normal and `cfg(madsim)` builds. Set
 `BEDROCK_WEBSOCKETS_SEED` to replay one seed; the default checks seeds 1 and 2

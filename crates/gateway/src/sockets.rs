@@ -148,6 +148,7 @@ impl Sockets {
         websockets::connection(&pb::SocketConnection {
             id: "0".repeat(32),
             gateway: Some(owner.clone()),
+            tags: Vec::new(),
         })?;
         Ok(Self {
             owner,

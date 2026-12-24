@@ -495,6 +495,7 @@ impl Fixture {
         let reference = pb::SocketConnection {
             id: "f".repeat(32),
             gateway: Some(self.gateways[0].owner.clone()),
+            tags: Vec::new(),
         };
         let mut target = actor();
         target.id = format!("eu_{}a", "c".repeat(25));
