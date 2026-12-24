@@ -66,6 +66,8 @@ pub enum Error {
     Moved,
     /// The actor is deleted (S-05b): no claim serves it again.
     Deleted,
+    /// The slots hold the actor as another kind (#243).
+    WrongKind,
 }
 
 impl std::fmt::Display for Error {
@@ -82,6 +84,7 @@ impl std::fmt::Display for Error {
             }
             Self::Moved => write!(f, "the actor moved to another DC"),
             Self::Deleted => write!(f, "the actor is deleted"),
+            Self::WrongKind => write!(f, "the actor is of another kind"),
         }
     }
 }
@@ -288,6 +291,19 @@ pub(super) fn buried(
     let enough = if kind == Kind::Delete { 2 } else { 1 };
     if tombstones >= enough {
         return Err(Error::Deleted);
+    }
+    Ok(())
+}
+
+/// [`Error::WrongKind`] once two slots hold the actor as another kind (#243), as they do for a committed entry. One alone
+/// may hold an entry that never committed, so the claim tries again without it.
+pub(super) fn other_kind(answers: &[(usize, Result<pb::Answer, Status>)]) -> Result<(), Error> {
+    let refusals = answers
+        .iter()
+        .filter_map(|(_, a)| refused(a.as_ref().ok()?))
+        .filter(|r| *r == Refusal::WrongKind);
+    if refusals.count() >= 2 {
+        return Err(Error::WrongKind);
     }
     Ok(())
 }

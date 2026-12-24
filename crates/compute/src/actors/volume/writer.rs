@@ -16,7 +16,7 @@ use super::host::Host;
 use super::slot::{
     ATTEMPTS, CHUNK_PAGES, Error, FENCE, HEARTBEAT, LOG_PAGE, LOG_PAGE_BYTES, MAX_ENTRY_BYTES,
     RETRY, SCAN_LIMIT, Slot, WINDOW_BYTES, WINDOW_ENTRIES, buried, call, call_moving, counts,
-    gather, not_imported, quorum, refused, slot_of, too_large, transient,
+    gather, not_imported, other_kind, quorum, refused, slot_of, too_large, transient,
 };
 use super::state::{Shared, State, late_heartbeats, lease, replicate};
 
@@ -154,6 +154,7 @@ impl Writer {
             });
             let answers = gather(reserves, |a| quorum(a) >= 2).await;
             buried(kind, &answers)?;
+            other_kind(&answers)?;
             let mut seen = epoch;
             let mut unimported = false;
             for (_, answer) in &answers {
@@ -192,6 +193,7 @@ impl Writer {
                 });
             let answers = gather(claims, |a| quorum(a) >= 2).await;
             buried(kind, &answers)?;
+            other_kind(&answers)?;
             if quorum(&answers) >= 2 {
                 let granted = answers.iter().filter(|(_, a)| counts(a)).map(|(i, a)| {
                     (
