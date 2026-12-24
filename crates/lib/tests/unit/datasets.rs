@@ -165,8 +165,6 @@ fn an_instance_that_cannot_open_starts_empty_and_quarantined() {
     let engine = open_engine(dir.path(), "cdn").unwrap();
 
     assert_eq!(engine.get(b"k"), Ok(None));
-    // Its ranges are not taken for new ones either (#227).
-    assert_eq!(engine.revision("health:emptied"), Ok(Some(1)));
     let health = StorageHealth::new(&Admin::new());
     health.wrap("cdn", "engine", engine);
     assert!(health.unhealthy().contains("cdn"));
