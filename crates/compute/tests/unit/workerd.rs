@@ -16,7 +16,9 @@ use super::*;
 use crate::bindings::{KvOp, kv_value};
 use crate::builtin::d1;
 use crate::runtime::Instance;
-use crate::sandbox::{AssetBody, Host, Running, Services, WORKER_ASSET_BUDGET, execute, kv};
+use crate::sandbox::{
+    AssetBody, Host, Running, Services, WORKER_ASSET_BUDGET, execute, kv, unavailable,
+};
 use tokio::sync::Semaphore;
 
 const BUNDLE: &str = r#"
@@ -315,7 +317,10 @@ impl HostChannel for Memory {
                 let mut kv = self.kv.lock().unwrap();
                 let answer = match call {
                     KvOp::Put { key, .. } if key == "refused" => {
-                        return Err(Error::Handler("KV write failed".into()));
+                        // As a namespace over its limit (#223) refuses it.
+                        return Err(unavailable(tonic::Status::resource_exhausted(
+                            bedrock_lib::kv::WRITES_BUSY,
+                        )));
                     }
                     KvOp::Get { key } => kv_value(kv.get(&key).cloned()).unwrap(),
                     KvOp::Put {
@@ -864,7 +869,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         let answer: Json = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!((&answer[0], &answer[1]), (&json!(calls), &json!(seen)));
         let error = answer[2].as_str().expect("the failed write did not throw");
-        assert!(error.contains("KV write failed"), "{error}");
+        assert!(error.contains(bedrock_lib::kv::WRITES_BUSY), "{error}");
         assert_eq!(
             host.kv.lock().unwrap()["object"].value,
             calls.to_string().into_bytes(),
@@ -1478,11 +1483,50 @@ async fn a_refused_ping_does_not_hide_a_stall() {
     assert_eq!(stopped.get(), Some(&Limit::Cpu));
 }
 
+/// V8's message when the backstop refuses it memory is a memory limit stop, not a failure to start.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_allocation_v8_cannot_make_is_the_memory_limit() {
+    let dir = std::env::temp_dir().join(format!("bwm-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let binary = dir.join("fake");
+    // Written by another process, so none forked by this one can hold it open for writing.
+    let script = "printf '#!/bin/sh\\necho \"# Fatal JavaScript out of memory: MemoryChunk allocation failed\"\\nexit 1\\n' \
+                  > \"$0\" && chmod 700 \"$0\"";
+    let written = Command::new("sh")
+        .args(["-c", script])
+        .arg(&binary)
+        .status()
+        .unwrap();
+    assert!(written.success());
+    let sandbox = Workerd::new(WorkerdConfig {
+        binary,
+        dir: dir.clone(),
+        compatibility_date: "2025-09-01".into(),
+    });
+    let launched = sandbox
+        .launch(Arc::new(Bundle {
+            hash: Hash::of(b""),
+            code: Bytes::new(),
+            settings: Settings::default(),
+            compiled: None,
+        }))
+        .await;
+    let _ = std::fs::remove_dir_all(dir);
+    match launched {
+        Err(Error::Limit(Limit::Memory)) => {}
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("launched"),
+    }
+}
+
 /// A real workerd under the host's watchdog (S-26): a stall, or memory past the limit, kills the process with every
 /// call in it, and no other; code that yields, and garbage, are left alone.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn limits_kill_the_process_that_passes_them() {
+    // Shows why a process died, when an assertion below fails.
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
     let Some(binary) = binary() else {
         eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
         return;
@@ -1521,6 +1565,15 @@ async fn limits_kill_the_process_that_passes_them() {
     let other = launch(LIMIT_BUNDLE, 64, 500).await.unwrap();
     let loaded = launch(LIMIT_BUNDLE, 64, 500).await.unwrap();
     assert_eq!(text(&call(&loaded, "yield").await.unwrap()), "ok");
+    // Nor is the bundle blamed when its host is held up, longer than the limits, with an answered ping still unread.
+    let held_up = async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        std::thread::sleep(Duration::from_millis(2500));
+    };
+    let (yielded, ()) = tokio::join!(call(&loaded, "yield"), held_up);
+    assert_eq!(text(&yielded.unwrap()), "ok");
+    tokio::time::sleep(3 * WATCH).await;
+    assert_eq!(loaded.limit_hit().await, None);
     // Not a limit: workerd answers a promise nothing can settle.
     let hung = call(&loaded, "hang").await;
     assert!(
@@ -1558,12 +1611,18 @@ async fn limits_kill_the_process_that_passes_them() {
         launch("for (;;) {}", 64, 500).await,
         Err(Error::Limit(Limit::Cpu))
     ));
-    match launch(AT_LOAD, 64, 500).await {
-        Err(Error::Limit(Limit::Memory)) => {}
-        Err(other) => panic!("loading over the limit: {other}"),
-        Ok(_) => panic!("loaded over the limit"),
+    // Killed by the watchdog, and by V8 itself at its heap cap.
+    const HEAP_AT_LOAD: &str =
+        "const kept = []; for (;;) kept.push(new Array(1 << 17).fill(1.5)); export default {};";
+    for (code, cpu_stall_ms) in [(AT_LOAD, 500), (HEAP_AT_LOAD, 0)] {
+        match launch(code, 64, cpu_stall_ms).await {
+            Err(Error::Limit(Limit::Memory)) => {}
+            Err(other) => panic!("loading over the limit: {other}"),
+            Ok(_) => panic!("loaded over the limit"),
+        }
     }
-    for memory_mb in [64, 256] {
+    // Several starts: the backstop must not depend on how far a process was when it first listened.
+    for memory_mb in [64, 64, 64, 64, 256] {
         // Half of the churn never yields: the default stall limit, not this test's short one.
         let loaded = launch(LIMIT_BUNDLE, memory_mb, 0).await.unwrap();
         let answer = call(&loaded, "churn").await;

@@ -137,3 +137,15 @@ async fn hot_namespaces_are_ordered_by_the_summed_rate_of_their_listed_keys() {
         ])
     );
 }
+
+/// #223: the holder's limit refusal is a retryable 429; the same code for a quota stays 413.
+#[test]
+fn a_namespace_limit_is_429_and_a_quota_413() {
+    let busy = error_response(Status::resource_exhausted(kv::WRITES_BUSY));
+    assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(busy.headers()[header::RETRY_AFTER], "1");
+    let quota = error_response(Status::resource_exhausted(
+        "namespace storage quota exceeded",
+    ));
+    assert_eq!(quota.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
