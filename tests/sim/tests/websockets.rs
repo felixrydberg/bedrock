@@ -1375,7 +1375,8 @@ mod handlers {
             fixture.relay_offline(offline);
             refused.store(0, Ordering::SeqCst);
             let public = gateway.public("workers.test", Duration::from_secs(5)).await;
-            for worker in &workers {
+            // Twice, so that a Worker whose first host left comes back to it.
+            for worker in workers.iter().chain(&workers) {
                 // 502 is the Worker's forged answer; without a host it is 503.
                 let answer = open(&public, worker, "/forge").await.map(drop);
                 assert_eq!(answer, Err(502), "{worker}, relay offline: {offline}");
