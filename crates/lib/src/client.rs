@@ -16,6 +16,8 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -141,26 +143,27 @@ struct RefreshLabels {
 /// `service`'s newest table among the current answers of a majority of a cell's `relays`, or `None` without a majority. A
 /// directory write commits once a majority logged it, and an answer is current only once its relay applied its whole
 /// log, so one of them holds every write committed before this asks: lagging relays cannot hide an owner
-/// (`docs/spec/cell.tla` CurrentStart, #107 / B-66).
+/// (`docs/spec/cell.tla` CurrentStart, #107 / B-66). All are asked at once, and the first majority is enough: a relay that
+/// does not answer costs no time.
 pub async fn newest_table(
     peers: &Arc<Peers>,
     relays: &[String],
     service: &str,
 ) -> Option<Arc<Table>> {
-    let mut answers = 0;
-    let mut newest: Option<Arc<Table>> = None;
-    for relay in relays {
-        let client = Client::ephemeral(peers.clone(), vec![relay.clone()]);
-        if let Ok(table) = client.routes(service, None).await
-            && table.current
-        {
-            answers += 1;
-            if newest.as_ref().is_none_or(|n| table.revision > n.revision) {
-                newest = Some(table);
-            }
+    let mut asked: FuturesUnordered<_> = (relays.iter())
+        .map(|relay| {
+            let client = Client::ephemeral(peers.clone(), vec![relay.clone()]);
+            async move { client.routes(service, None).await }
+        })
+        .collect();
+    let mut answers = Vec::new();
+    while let Some(answer) = asked.next().await {
+        answers.extend(answer.ok().filter(|table| table.current));
+        if answers.len() * 2 > relays.len() {
+            return answers.into_iter().max_by_key(|table| table.revision);
         }
     }
-    newest.filter(|_| answers * 2 > relays.len())
+    None
 }
 
 pub struct Client {

@@ -12,7 +12,8 @@
 //!
 //! Nodes that join after the delete without copying a range have no mark: a whole new DC, or two new cells of one. There,
 //! only the missing record refuses the namespace, so a host whose replica of the record still lags from before the
-//! delete could create an object, which nobody can reach afterwards.
+//! delete could create an object, which nobody can reach afterwards. The same holds for a DC added so shortly before the
+//! delete that this Gateway's replica of the topology does not show it yet.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

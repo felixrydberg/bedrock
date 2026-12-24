@@ -586,6 +586,8 @@ impl Store {
         };
         let through = owed.min(old.committed);
         // The actor's stripe lock is held, so the obligation cannot change under this check.
+        // A tombstone owes nothing: a flush under way when its namespace closed (#245) can end after the erase pass.
+        let owe = owe && old.deleted.is_none();
         let owed = self
             .owed
             .lock()

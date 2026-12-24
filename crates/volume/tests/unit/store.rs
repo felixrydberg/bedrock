@@ -2560,6 +2560,9 @@ fn a_flush_across_a_close_hides_no_object_from_the_erase_pass() {
     store.truncate_owing(&actor(), 1).unwrap();
     assert!(store.expired(0, 0, u64::MAX, 9).unwrap().is_empty());
     erase_all(&store);
+    // The flush can also end after the pass: the tombstone then owes the other slots nothing.
+    store.truncate_owing(&actor(), 1).unwrap();
+    assert_eq!(records(&store).len(), 1);
     assert_eq!(store.expired(0, 0, u64::MAX, 9).unwrap().len(), 1);
     assert_eq!(store.unflushed(), 0);
     assert!(store.dirty(0, 0).is_empty() && store.owed().is_empty());
