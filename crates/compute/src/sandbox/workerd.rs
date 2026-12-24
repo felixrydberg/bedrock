@@ -198,7 +198,7 @@ impl Sandbox for Workerd {
             "vars": settings.vars,
             "bindings": settings.bindings.iter().map(|b| json!({
                 "name": b.name, "durable_object": b.durable_object, "region": b.region, "d1": b.d1,
-                "kv": b.kv,
+                "kv": b.kv, "workflow": b.workflow,
                 "assets": b.assets,
             })).collect::<Vec<_>>(),
         });

@@ -793,16 +793,16 @@ impl Executor for SandboxExecutor {
                 min_revision,
             } => (Target::Worker, worker, deployment, min_revision, None),
             ExecutionSpec::Actor { actor, storage } => {
-                if actor.kind != Kind::Do as i32 {
+                if ![Kind::Do as i32, Kind::Workflow as i32].contains(&actor.kind) {
                     return Err(Error::Unsupported(format!(
                         "no handler for actor kind {}",
                         actor.kind
                     )));
                 }
                 let namespace = self.services.namespace(&actor.namespace).await?;
-                if namespace.kind != Kind::Do as i32 {
+                if namespace.kind != actor.kind {
                     return Err(Error::Unsupported(format!(
-                        "actor namespace {} is not a Durable Object namespace",
+                        "actor namespace {} is of another kind",
                         actor.namespace
                     )));
                 }
@@ -1517,23 +1517,28 @@ impl Host {
         payload: Vec<u8>,
         callers: &[ActorKey],
     ) -> Result<HostReply, Error> {
-        let binding = self
+        let (target, kind) = self
             .settings
             .bindings
             .iter()
-            .find(|b| b.name == binding && !b.durable_object.is_empty())
+            .find(|b| b.name == binding)
+            .and_then(|b| {
+                [(&b.durable_object, Kind::Do), (&b.workflow, Kind::Workflow)]
+                    .into_iter()
+                    .find(|(target, _)| !target.is_empty())
+            })
             .ok_or_else(|| Error::Handler(format!("no Durable Object binding {binding}")))?;
         ActorId::hash_of(&id).map_err(|e| Error::Handler(format!("invalid object ID: {e}")))?;
         // As for a KV binding: another tenant's namespace, or a built-in actor's, is refused before a call wakes or
         // claims anything there, and an unreadable record fails the call unsent.
-        let namespace = self.services.namespace(&binding.durable_object).await?;
-        if namespace.owner != self.record.owner || namespace.kind != Kind::Do as i32 {
-            return Err(no_namespace(&binding.durable_object));
+        let namespace = self.services.namespace(target).await?;
+        if namespace.owner != self.record.owner || namespace.kind != kind as i32 {
+            return Err(no_namespace(target));
         }
         let actor = pb::Actor {
-            namespace: binding.durable_object.clone(),
+            namespace: target.clone(),
             id,
-            kind: Kind::Do as i32,
+            kind: kind as i32,
         };
         // Every object in the chain holds its input gate until this event ends.
         let chain: Vec<ActorKey> = callers.iter().chain(&self.object).cloned().collect();
