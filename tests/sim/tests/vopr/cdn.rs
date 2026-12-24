@@ -131,8 +131,8 @@ fn faults(chaos: &Arc<Chaos>, cache: bool, bug: Option<Deliberate>) -> ArtifactF
     })
 }
 
-/// Commits the publisher's bulks through the write API with an idempotency key each, retried until acknowledged as the
-/// writers do, so the history knows every revision.
+/// Commits a publisher's bulks and a deployer's transactions through the write API with an idempotency key each, retried
+/// until answered as the writers do, so the history knows every revision.
 struct Api {
     run: Arc<Run>,
     deployment: String,
@@ -148,11 +148,9 @@ impl Bulks for Api {
         changes: Changes,
         expected: Option<u64>,
     ) -> Result<u64, Error> {
-        assert_eq!(dataset, CDN);
-        assert!(expected.is_none());
         let n = self.next.fetch_add(1, Ordering::SeqCst);
         let operation = format!("{}-{n}", self.deployment);
-        let stream = (CDN.to_owned(), namespace.to_owned());
+        let stream = (dataset.to_owned(), namespace.to_owned());
         let body = pb::Bulk {
             changes: changes
                 .iter()
@@ -166,16 +164,21 @@ impl Bulks for Api {
             if self.run.failed() {
                 return Err(Error::Unavailable("the run failed".into()));
             }
-            let answer = harness::http_send(
-                &format!("{API}:7002"),
-                "POST",
-                &format!("/v1/{CDN}/{namespace}"),
-                Some(TOKEN),
-                Some(&operation),
-                body.clone(),
-                Duration::from_secs(5),
-            )
-            .await;
+            let address = format!("{API}:7002");
+            let mut request = hyper::Request::builder()
+                .method("POST")
+                .uri(format!("/v1/{dataset}/{namespace}"))
+                .header("host", &address)
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("idempotency-key", &operation);
+            if let Some(expected) = expected {
+                request = request.header("if-match", expected.to_string());
+            }
+            let request = request.body(http_body_util::Full::new(body.clone().into()));
+            let answer =
+                bedrock_lib::http::send(&address, None, request.unwrap(), Duration::from_secs(5))
+                    .await
+                    .map(|(status, body)| (status.as_u16(), body));
             match answer {
                 Ok((200, body)) => {
                     let sequence = std::str::from_utf8(&body).unwrap().parse().unwrap();
@@ -186,8 +189,15 @@ impl Bulks for Api {
                     self.run.check(acknowledged);
                     self.run
                         .record(format!("ack {operation} {stream:?} {sequence}"));
-                    answered(&self.run, "bulk");
+                    if dataset == CDN {
+                        answered(&self.run, "bulk");
+                    }
                     return Ok(sequence);
+                }
+                // The body is the head.
+                Ok((412, body)) => {
+                    let head = std::str::from_utf8(&body).unwrap().trim().parse().unwrap();
+                    return Err(Error::Conflict(head));
                 }
                 Ok((status @ (400 | 413), body)) => panic!(
                     "the CDN load sent an invalid bulk: {status} {}",
@@ -196,6 +206,23 @@ impl Bulks for Api {
                 _ => pause().await,
             }
         }
+    }
+}
+
+/// The write API as one load's deployer and publisher see it; `name` keeps its idempotency keys apart.
+pub fn api(run: &Arc<Run>, name: String) -> Arc<dyn Bulks> {
+    Arc::new(Api {
+        run: run.clone(),
+        deployment: name,
+        next: AtomicU64::new(0),
+    })
+}
+
+/// Records artifacts about to be published, which [`converge`] then requires while referenced.
+pub fn publishing(run: &Run, files: &[File]) {
+    let mut published = run.cdn.published.lock().unwrap();
+    for file in files {
+        published.insert(file.sha256, bytes_of(file));
     }
 }
 
@@ -333,12 +360,7 @@ async fn publish(run: &Run, publisher: &Publisher, id: &str, files: &[File]) -> 
         // Its artifact is still published, so only the check of its row can see it.
         sent[0].path = None;
     }
-    {
-        let mut published = run.cdn.published.lock().unwrap();
-        for file in files {
-            published.insert(file.sha256, bytes_of(file));
-        }
-    }
+    publishing(run, files);
     loop {
         if run.failed() {
             return None;

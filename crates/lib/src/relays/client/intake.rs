@@ -84,8 +84,9 @@ impl Intake {
             }
             other => other,
         };
-        // Drain the previous subscription until a retry installs a fresh baseline. Coverage stays validated.
-        if self.failed.contains(scope) && consumer.recover {
+        // Drain the previous subscription until a fresh baseline installs, also that of a range revoked and assigned again.
+        // Coverage stays validated.
+        if consumer.recover {
             match &action {
                 Action::Delivery(delivery) => {
                     consumer.delivery_events(delivery)?;
