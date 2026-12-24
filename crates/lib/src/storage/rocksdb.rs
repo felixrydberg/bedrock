@@ -236,6 +236,7 @@ impl RocksDbAdapter {
         let mut options = FlushOptions::default();
         options.set_wait(false);
         // Or RocksDB first waits for compactions to make room in level 0, without end while they fail (#292).
+        const { assert!(size_of::<FlushOptions>() == size_of::<*mut u8>()) };
         // SAFETY: `FlushOptions` is only this pointer, valid while `options` lives. The crate has no setter for it.
         unsafe {
             librocksdb_sys::rocksdb_flushoptions_set_allow_write_stall(
