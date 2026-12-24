@@ -386,7 +386,7 @@ TypeOK == /\ promise \in [Nodes -> Ballots] /\ reserved \in [Nodes -> 0..MaxEpoc
 \* acked holds <<sequence, entry, first ballot that committed it>>. No two entries commit at one
 \* sequence, and every acknowledged entry is in the recovered log of every holder that won a later
 \* claim, and of any other holder that won the same epoch (which must not happen).
-Later(h, b) == epoch[h] > b.e \/ (epoch[h] = b.e /\ h # b.h)
+Later(h, won) == epoch[h] > won.e \/ (epoch[h] = won.e /\ h # won.h)
 NoLostAck == /\ \A x, y \in acked : x[1] = y[1] => x[2] = y[2]
              /\ \A x \in acked, h \in Hosts :
                  (phase[h] \in {"recover", "claimed", "open", "deleting", "released"} /\ Later(h, x[3]))
@@ -399,7 +399,7 @@ NeverLapsed == \A n \in Nodes, h \in Hosts : Live(h) /\ ackd[h][n] > 0 => promis
 NeverMovedOn == \A h \in Hosts : Live(h) /\ promise["c"] = Ballot(h) /\ st["d"] = "vote" => promise["d"].h = h
 \* State constraint of volume-lease-handoff-small: the range moves only after a commit, no holder stops, and
 \* nothing is flushed.
-Serving == /\ s3 = <<>> /\ maint = a /\ \A h \in Hosts : phase[h] \notin {"fenced", "released"}
+Serving == /\ s3 = <<>> /\ \A h \in Hosts : phase[h] \notin {"fenced", "released"}
            /\ st["c"] = "vote" \/ acked # {}
 \* No holder serves the actor once its DELETE has committed (S-05b, #137).
 DeletedNeverServes == (\E x \in acked : x[2].d) => \A h \in Hosts : phase[h] # "open"
