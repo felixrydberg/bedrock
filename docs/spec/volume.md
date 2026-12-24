@@ -27,8 +27,8 @@ after a disk wipe. S-03 (#111), S-04 (#112) and S-06 (#114) implement it.
   that claim ended (#124 / S-16). The host says so only once its writer stopped answering: it fenced, or its claim
   failed. Two leftovers still over-approximate it: an ended claim not yet acknowledged, and the claims of a host that
   restarted.
-- **Leases per slot** (#217; `SlotLeases` is `TRUE` only in `volume-lease` and
-  `volume-lease-handoff`). The other configs use the coarser premise
+- **Leases per slot** (#217; `SlotLeases` is `TRUE` only in the `volume-lease`
+  and `volume-replace` configs). The other configs use the coarser premise
   above: no slot sees a live holder's lease end, so none promises another host while the holder runs. The code allows
   more. A slot that hears no heartbeat for 5 s may promise another host while the holder serves on with the other two.
   With `SlotLeases`, a live holder's `granted` is the set of slots it counts towards its lease. `Lapse` stops counting
@@ -49,6 +49,13 @@ after a disk wipe. S-03 (#111), S-04 (#112) and S-06 (#114) implement it.
     most 5 s after each move of its own range, and its two other slots can take over meanwhile.
   - The writer keeps the slots it opened with. One moved range leaves it two, and it goes on. After a second one it
     stops, and the next event claims the actor where its slots are then.
+- **A replaced owner that still answers** (#268, `volume-replace`, `volume-replace-epochs`). The relays may give `c`'s
+  range to `d` while `c`, cut off from them, still answers hosts (`Replace`). Both then stand for one slot, so a holder
+  with `a` and `c` and one with `b` and `d` would each have a quorum. `c` therefore stops taking reservations and claims,
+  and `d` copies only after that and after the attempts then in flight. `c` still takes its holder's appends and proves
+  its lease. The model lets one holder use both `c` and `d`, which the code never does; that only adds behaviours. Two
+  things are left out. The maintainer and S3: `FlushCommitted` checks instead that whatever could be flushed is
+  committed. And imports from another DC (S-17): a slot checks an import as it checks a claim, which unit tests cover.
 - **Maintainer.** Two slots (`a`, `b`) can each believe they are the maintainer. `OpenMaint` is SlateDB writer fencing:
   the newest opener fences the other. `Flush` appends one atomic batch to S3, up to the announced commit point.
 - **Backpressure and truncation** (S-05, #113; config `volume-truncate` only, so the other configs keep their state
@@ -95,6 +102,14 @@ after a disk wipe. S-03 (#111), S-04 (#112) and S-06 (#114) implement it.
     lease from the restart. Two deletes at once both wait, as neither relies on having set the mark itself.
   - **One pass covers every cell.** A range can be copied from another cell's owner, so cells are not confirmed one by
     one.
+  - **A replaced owner (#268) need not hear of the delete.** `volume-close-replace` checks it: the owner left the
+    directory and has no mark, but a holder needs one more slot, and the other two refuse it. While it is still listed,
+    a pass that cannot reach it fails. A node takes a mark whether or not the relays confirmed its ranges.
+  - **Known limit: two replaced owners.** Two owners of a range are cut off from the relays, a host still reaches both,
+    and a delete marks the other owner and the first replacement before the second owner is replaced. A closed object
+    does not count as healing, so that replacement goes ahead and the delete is confirmed, while the host keeps serving
+    the object with the two cut-off owners until it loses one of them. That is accepted: it needs all of this at once
+    and affects no open namespace. `volume-close-replace` has one replacement, so it does not model this.
   - **Not modeled:** a node that joins a cell without copying the range from an owner, as all nodes of a new DC, or of
     two new cells of one DC, do. They have no mark. Until its replica of the namespace's record shows the removal, a
     host could create an object there. That is accepted: nothing reads or lists it once the record is gone everywhere.
@@ -151,10 +166,12 @@ Each deliberate bug in `scripts/tlc.sh` breaks the invariant named beside it:
 | `volume-lease` | `unpromised-lease` | `OneWriter` | A slot that never promised the holder counts towards its lease |
 | `volume-lease-handoff`, `-small` | `moved-lease` | `OneWriter` | The new owner of a range takes another claim while the holder still counts the old owner |
 | `volume-lease-handoff`, `-small` | `gone-proof` | `OneWriter` | An owner that gave its range up still proves the promise it kept |
+| `volume-replace`, `-epochs` | `unconfirmed` | `NoLostAck` | A replaced owner goes on taking claims |
+| `volume-replace`, `-epochs` | `early-copy` | `NoLostAck` | The new owner copies before the replaced one stopped taking claims |
 | `volume-delete-wipe`, `volume-delete-handoff`, `volume-delete-truncate` | `undelete` | `DeletedNeverServes` | A tombstoned slot grants claims as a blank slot |
-| `volume-close-handoff`, `volume-close-wipe` | `close-copy` | `ClosedEverywhere` | The copy of a range does not carry the mark |
-| `volume-close-handoff` | `close-once` | `ClosedEverywhere` | The delete is confirmed after its first pass |
-| `volume-close-handoff`, `volume-close-wipe` | `close-early` | `ClosedNeverServes` | The next pass starts without waiting out a lease |
+| `volume-close-handoff`, `volume-close-wipe`, `volume-close-replace` | `close-copy` | `ClosedEverywhere` | The copy of a range does not carry the mark |
+| `volume-close-handoff`, `volume-close-replace` | `close-once` | `ClosedEverywhere` | The delete is confirmed after its first pass |
+| `volume-close-handoff`, `volume-close-wipe`, `volume-close-replace` | `close-early` | `ClosedNeverServes` | The next pass starts without waiting out a lease |
 
 ## Bounds
 
@@ -171,11 +188,14 @@ The third epoch multiplies the state space, so each config gets the bounds its c
 | `volume-lease` | none | 2 | 2 | A second claim while the first holder serves, and room for its no-op after the first holder's entry |
 | `volume-lease-handoff` | handoff | 2 | 2 | As `volume-lease`, with the range moving at any point of either claim |
 | `volume-lease-handoff-small` | handoff | 2 | 2 | The same for a quicker run (`Serving`): the range moves only after a commit, no holder stops and nothing is flushed |
+| `volume-replace` | replace | 2 | 2 | Two competing claims around the replacement, with leases per slot |
+| `volume-replace-epochs` | replace | 3 | 2 | A third claim, so the actor already has data when two hosts compete |
 | `volume-delete-wipe` | wipe | 2 | 2 | A `DELETE` around a wipe and the repair that copies its tombstone |
 | `volume-delete-handoff` | handoff | 2 | 2 | A `DELETE` around a range handoff |
 | `volume-delete-truncate` | truncate | 2 | 2 | A `DELETE` learned through a refused append, with truncation and skips |
 | `volume-close-handoff` | handoff | 2 | 1 | A close at any point of two claims and a range handoff, with `SlotLeases` |
-| `volume-close-wipe` | wipe | 2 | 1 | The same with a wipe and its repair; `close-once` needs a node that joins, so only the handoff has it |
+| `volume-close-wipe` | wipe | 2 | 1 | The same with a wipe and its repair; `close-once` needs a node that joins, so only the handoff and the replacement have it |
+| `volume-close-replace` | replace | 2 | 1 | The same with an owner cut off from the relays (#268), which no pass reaches once it is replaced |
 
 Two hosts, symmetric except in `volume-kinds`. `MaxEpoch 3` with `MaxLen 2` grew past 38 million distinct states for
 `handoff`, and past 61 million for `volume-kinds`, without finishing.
@@ -295,13 +315,25 @@ relay checks it, is `handoff.tla` with `Reported` ([membership.md](membership.md
   starts `repaired` with floor 0. A repair that copied at least two slots of every part of the range, none of which
   reported its range repaired, lifts the mark, and such an actor votes (`Blank` in `volume.tla`, #77 / B-58). Where
   the node's own view lists two other owners, a repair whose routes list fewer sources for some part waits and tries
-  again, so a lagging route table does not leave the mark behind (soak seed 1). Such a repair also copies only
-  `HOLD` (40 s) after the node first tried it, longer than a host's claim attempt runs: a grant the lost copy gave an
-  attempt in flight at the loss is then at a peer too, or the attempt never completes a quorum. Copying at once let a
+  again, so a lagging route table does not leave the mark behind (soak seed 1). Every repair copies only
+  `HOLD` (60 s) after the node first tried it for this assignment of the range: the 20 s below, and then the longest a
+  host's claim attempt runs. A grant the lost copy gave an attempt in flight at the loss is then at a peer too, or the
+  attempt never completes a quorum. Copying at once let a
   slot judge itself blank before a peer saw the attempt; after two such losses two holders claimed one epoch (`Held`,
   bug `unheld` in `rewipe`). Otherwise the mark stays until the range leaves the node.
   Without the lift, each removed owner's replacement added a repaired slot for every actor never claimed since, and two
   of them left a new actor no quorum (`UntouchedVotes` in `rewipe`).
+- **Confirmed ranges** (#268, `Replace`). A node cut off from the relays goes on serving from its last directory, and
+  hosts may still reach it after the relays replaced it. So it takes a new reservation, claim or import (S-17) only if
+  a majority of its relays, asked within the last 20 s (`CONFIRMED`), named it for that actor's range. It asks all of them every 5 s,
+  and has none at startup. A minority is not enough: relays cut off with the node still name it. The check runs right
+  before the write. A refusal is `UNAVAILABLE`, which a host treats as a slot that did not answer: it needs the other
+  two, and tries again. Appends, reads, heartbeats and a repeated claim go on without a confirmation, so awake actors do
+  not notice.
+  A relay outage of up to about 8 s goes unnoticed. **A cell without a relay majority for over 20 s takes no new
+  claims**: actors that sleep there cannot wake until the relays are back. In a DC of three cells the other two slots
+  still form a quorum; in a DC with one cell all three slots are in it, so no actor of that DC can wake (accepted
+  2026-12-24).
 - **Heal.** An actor with a record waits for a claim above its floor. The node therefore hints every repaired actor
   to its alarm scanner as due at 0, a time no alarm matches, also after a restart. A released actor, or one whose
   lease ended, is woken through the Gateway: its host claims it, which lifts the slot, finds nothing due and releases
@@ -412,6 +444,16 @@ On 2026-12-24 (#245), on GitHub's runners with 4 workers and a 10 GB heap, with 
 Their bugs broke their invariants, and `reach` broke `NeverClosed` in both `volume-close-*` configs: a delete is
 confirmed after the actor committed something. `pass` is constant without `Closes`, so the other configs keep their state
 spaces.
+
+On 2026-12-24 (#268), on GitHub's runners with 4 workers and an 11 GB heap, `volume-replace` passed: 26,240,849 generated
+and 4,564,781 distinct states, depth 39, 6 minutes. Its bugs broke `NoLostAck` after 22 states, and `reach` broke
+`NeverReplaced`. A first version that also kept the maintainer, `owed` and `copied` where nothing reads them again passed
+too, with 378,692,650 generated and 54,280,872 distinct states, depth 40.
+
+The bugs of `volume-replace-epochs` broke `NoLostAck` too, and its `reach` broke `NeverReplaced`. After #245 joined the
+model, `volume-close-handoff` kept its count above. The full pass of `volume-replace-epochs`, that of
+`volume-close-replace` with its bugs, and `volume-replace` on the joined model had not finished when this was written:
+their results are in the text of [PR 283](https://github.com/felixrydberg/bedrock/pull/283).
 
 ## Cold tier: range databases (S-05, #113)
 
