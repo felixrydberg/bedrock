@@ -306,6 +306,17 @@ impl Future for Listener {
 }
 
 impl Listener {
+    /// Runs `work` while this listener still takes new connections. A listener that fails does not end `work`.
+    pub async fn serve_while<T>(&mut self, work: impl Future<Output = T>) -> T {
+        let mut work = std::pin::pin!(work);
+        loop {
+            tokio::select! {biased;
+                done = &mut work => return done,
+                result = &mut *self => tracing::warn!(?result, "listener failed while draining"),
+            }
+        }
+    }
+
     /// Stops accepting connections and lets accepted RPCs finish for up to [`DRAIN`]; a streaming RPC holds it for all
     /// of that. RPCs still running then are cut off when the process exits, as in a crash: their callers see the call
     /// fail, and a write one made may have committed. Simulation builds stop at once and leave handlers running.

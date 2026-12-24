@@ -290,6 +290,7 @@ impl HostChannel for Memory {
                     status,
                     headers: Vec::new(),
                     body: envelope,
+                    ..Default::default()
                 }));
             }
             HostOp::Fetch {
@@ -312,6 +313,7 @@ impl HostChannel for Memory {
                         String::from_utf8_lossy(&body)
                     )
                     .into_bytes(),
+                    ..Default::default()
                 }));
             }
             HostOp::Kv { binding, call } => {
@@ -365,6 +367,7 @@ impl HostChannel for Memory {
                     status: 200,
                     headers: Vec::new(),
                     body: answer,
+                    ..Default::default()
                 }));
             }
             // The path arrives still encoded, without the query.
@@ -401,6 +404,7 @@ impl HostChannel for Memory {
                     status,
                     headers,
                     body: body.into(),
+                    ..Default::default()
                 }));
             }
             HostOp::GetAlarm => json!(*self.alarm.lock().unwrap()),
@@ -455,6 +459,7 @@ fn request(method: &str, url: &str, body: &str) -> Call {
             value: "text/plain".into(),
         }],
         body: body.as_bytes().to_vec(),
+        ..Default::default()
     })
 }
 
@@ -2086,13 +2091,33 @@ struct SocketHost(Mutex<Vec<String>>);
 impl HostChannel for SocketHost {
     async fn handle(&self, op: HostOp, _: Bytes) -> Result<HostReply, Error> {
         Ok(HostReply::Json(match op {
-            HostOp::WebSockets => json!([["b", "[\"o\",[[\"n\",7]]]"]]),
-            HostOp::SocketEffects { effects } if format!("{effects:?}").contains("refused") => {
+            HostOp::WebSockets => json!([["b", "[\"o\",[[\"n\",7]]]", ["red", "big"]]]),
+            HostOp::SocketEffects { effects, .. } if format!("{effects:?}").contains("refused") => {
                 return Err(Error::Handler("socket event output limit".into()));
             }
-            HostOp::SocketEffects { effects } => {
-                self.0.lock().unwrap().push(format!("{effects:?}"));
+            HostOp::SocketEffects {
+                effects, accept, ..
+            } => {
+                let accept = accept.map_or(String::new(), |tags| format!("{tags:?} "));
+                self.0.lock().unwrap().push(format!("{accept}{effects:?}"));
                 Json::Null
+            }
+            // The object the Worker's stub reaches: it accepts at `/ws`.
+            HostOp::Fetch { url, headers, .. } => {
+                let upgrade = headers.contains(&("upgrade".into(), "websocket".into()));
+                let status = if url.ends_with("/ws") && upgrade {
+                    101
+                } else {
+                    200
+                };
+                return Ok(HostReply::Response(pb::HttpResponse {
+                    status,
+                    headers: vec![pb::Header {
+                        name: "x-object".into(),
+                        value: "1".into(),
+                    }],
+                    ..Default::default()
+                }));
             }
             op => panic!("{op:?}"),
         }))
@@ -2105,6 +2130,7 @@ export class Room extends DurableObject {
   seen = new Map();
   async webSocketMessage(ws, message) {
     if (typeof message !== "string") return ws.send(new Uint8Array(message).reverse());
+    if (message === "tags") return ws.send(this.ctx.getTags(ws).join());
     if (message === "throw") { ws.close(); throw new Error("boom"); }
     if (message === "undo") { ws.serializeAttachment("changed"); throw new Error("boom"); }
     if (message === "all") {
@@ -2136,7 +2162,30 @@ export class Room extends DurableObject {
   async tell(text) {
     for (const ws of await this.ctx.getWebSockets()) ws.send(text);
   }
-  async fetch() { await this.tell("fetch"); return new Response(); }
+  async fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === "/") { await this.tell("fetch"); return new Response(); }
+    const [client, server] = Object.values(new WebSocketPair());
+    const tries = [];
+    const refused = (act) => { try { act(); tries.push("done"); } catch (e) { tries.push(e.constructor.name); } };
+    if (path === "/refused") {
+      refused(() => server.accept());
+      refused(() => this.ctx.acceptWebSocket({}));
+      refused(() => this.ctx.acceptWebSocket(server, Array(11).fill("t")));
+      refused(() => this.ctx.acceptWebSocket(server, ["t".repeat(257)]));
+      if (request.headers.get("upgrade") !== "websocket") refused(() => this.ctx.acceptWebSocket(server));
+      return new Response(tries.join());
+    }
+    this.ctx.acceptWebSocket(server, ["red", "red", "new"]);
+    if (path === "/other") return new Response("no socket");
+    if (path === "/throw") throw new Error("after it accepted");
+    server.serializeAttachment({ name: "new" });
+    server.send(this.ctx.getTags(server).join());
+    refused(() => this.ctx.acceptWebSocket(new WebSocketPair()[1]));
+    for (const tag of ["red", "big", "none"]) server.send(`${tag} ${(await this.ctx.getWebSockets(tag)).length}`);
+    server.send(`${tries} ${(await this.ctx.getWebSockets()).length} ${server.readyState}`);
+    return new Response(null, { status: 101, webSocket: client, headers: { "x-room": "1", connection: "x-hop", "x-hop": "1" } });
+  }
   async alarm() { await this.tell("alarm"); }
   async webSocketClose(ws, code, reason, wasClean) {
     ws.close(code, reason);
@@ -2149,6 +2198,15 @@ export class Room extends DurableObject {
   }
 }
 export class Silent extends DurableObject {}
+export default {
+  async fetch(request, env) {
+    const answer = await env.ROOM.get(env.ROOM.idFromName("r")).fetch(request);
+    // A Worker may wrap the answer, as long as it keeps the socket.
+    if (!answer.webSocket) return new Response(`${answer.status}`);
+    if (request.headers.get("x-own")) return new Response(null, { status: 101, webSocket: new WebSocketPair()[0] });
+    return new Response(null, { status: 101, webSocket: answer.webSocket, headers: { ...Object.fromEntries(answer.headers), "x-worker": "1" } });
+  },
+};
 "#;
 
 /// The three WebSocket handlers through the shim (#190 / S-23): text and binary, effects in order, one socket object per
@@ -2170,7 +2228,15 @@ async fn socket_handlers_run_through_workerd() {
         .launch(Arc::new(Bundle {
             hash: Hash::of(SOCKET_BUNDLE.as_bytes()),
             code: Bytes::from_static(SOCKET_BUNDLE.as_bytes()),
-            settings: Settings::default(),
+            settings: Settings {
+                bindings: vec![Binding {
+                    name: "ROOM".into(),
+                    durable_object: "ns".into(),
+                    region: "eu".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
             compiled: None,
         }))
         .await
@@ -2187,6 +2253,7 @@ async fn socket_handlers_run_through_workerd() {
             connection: Some(pb::SocketConnection {
                 id: id.into(),
                 gateway: None,
+                tags: vec!["mine".into()],
             }),
             kind: kind as i32,
             frame: (kind == Kind::Message).then(|| pb::SocketFrame {
@@ -2265,9 +2332,13 @@ async fn socket_handlers_run_through_workerd() {
     let (ran, effects) = send("Room", "c", Kind::Close, b"", false).await;
     ran.unwrap();
     assert_eq!(effects, [r#"[("b", Text("\"old\" 1001 gone true"))]"#]);
-    let (ran, effects) = send("Room", "d", Kind::Error, b"", false).await;
-    ran.unwrap();
-    assert_eq!(effects, [r#"[("b", Text("true"))]"#]);
+    // Also for one whose client never got its 101.
+    for kind in [Kind::Error, Kind::Abandoned] {
+        let (ran, effects) = send("Room", "d", kind, b"", false).await;
+        ran.unwrap();
+        assert_eq!(effects, [r#"[("b", Text("true"))]"#]);
+    }
+    assert_eq!(message("tags").await, [r#"[("a", Text("mine"))]"#]);
 
     // `a` again is a new object; its close goes out once, and a send after it is refused.
     assert_eq!(
@@ -2308,6 +2379,94 @@ async fn socket_handlers_run_through_workerd() {
         loaded.call(&target, call, host.clone()).await.unwrap();
         let effects = std::mem::take(&mut *host.0.lock().unwrap());
         assert_eq!(effects, [format!(r#"[("b", Text("{name}"))]"#)]);
+    }
+
+    // A client's WebSocket (#267): what the accepting event sent, attached and tagged goes out as one last op, and the
+    // answer is a 101. It is an object's socket only then.
+    let upgrade = async |target: &Target, path: &str, id: Option<&str>| {
+        let Call::Fetch(mut request) = request("GET", &format!("https://do{path}"), "") else {
+            unreachable!()
+        };
+        request.socket = id.map(|id| {
+            Box::new(pb::SocketConnection {
+                id: id.into(),
+                ..Default::default()
+            })
+        });
+        let ran = loaded
+            .call(target, Call::Fetch(request), host.clone())
+            .await;
+        (ran, std::mem::take(&mut *host.0.lock().unwrap()))
+    };
+    let room = Target::Object {
+        class: "Room".into(),
+        id: "o".into(),
+        instance: 0,
+        workflow: false,
+    };
+    let (ran, effects) = upgrade(&room, "/ws", Some("new")).await;
+    let response = ran.unwrap();
+    assert_eq!(response.status, 101);
+    let names: Vec<_> = response.headers.iter().map(|h| &h.name[..]).collect();
+    assert!(
+        names.contains(&"x-room") && !names.contains(&UPGRADED) && !names.contains(&"x-hop"),
+        "{names:?}"
+    );
+    assert_eq!(
+        effects,
+        [
+            r#"["red", "new"] [("new", Attachment("[\"o\",[[\"name\",\"new\"]]]")), ("new", Text("red,new")), ("new", Text("red 2")), ("new", Text("big 1")), ("new", Text("none 0")), ("new", Text("Error 2 1"))]"#
+        ]
+    );
+    let (ran, effects) = send("Room", "new", Kind::Message, b"tags", true).await;
+    ran.unwrap();
+    assert_eq!(effects, [r#"[("new", Text("red,new"))]"#]);
+    // Another answer, or a failure, accepts nothing.
+    let (ran, effects) = upgrade(&room, "/other", Some("other")).await;
+    assert_eq!(ran.unwrap().status, 200);
+    assert!(effects.is_empty(), "{effects:?}");
+    let (ran, effects) = upgrade(&room, "/throw", Some("thrown")).await;
+    assert!(matches!(ran, Err(Error::Handler(_))), "{ran:?}");
+    assert!(effects.is_empty(), "{effects:?}");
+    for (id, expected) in [
+        (Some("refused"), "Error,TypeError,TypeError,TypeError"),
+        (None, "Error,TypeError,Error,Error,Error"),
+    ] {
+        let (ran, _) = upgrade(&room, "/refused", id).await;
+        assert_eq!(String::from_utf8(ran.unwrap().body).unwrap(), expected);
+    }
+    // A Worker passes the object's 101 on with headers of its own, or sees that there is none.
+    let (ran, _) = upgrade(&Target::Worker, "/ws", Some("stub")).await;
+    let response = ran.unwrap();
+    assert_eq!(response.status, 101);
+    let names: Vec<_> = response.headers.iter().map(|h| &h.name[..]).collect();
+    assert!(
+        names.contains(&"x-object") && names.contains(&"x-worker"),
+        "{names:?}"
+    );
+    // Not with a socket of its own.
+    let Call::Fetch(mut own) = request("GET", "https://do/ws", "") else {
+        unreachable!()
+    };
+    own.headers.push(pb::Header {
+        name: "x-own".into(),
+        value: "1".into(),
+    });
+    own.socket = Some(Box::new(pb::SocketConnection {
+        id: "own".into(),
+        ..Default::default()
+    }));
+    let ran = loaded
+        .call(&Target::Worker, Call::Fetch(own), host.clone())
+        .await;
+    assert!(
+        matches!(ran, Err(Error::Handler(ref e)) if e.contains("a 101 answer needs")),
+        "{ran:?}"
+    );
+    for (path, id) in [("/ws", None), ("/plain", Some("stub"))] {
+        let (ran, _) = upgrade(&Target::Worker, path, id).await;
+        let response = ran.unwrap();
+        assert_eq!((response.status, &response.body[..]), (200, &b"200"[..]));
     }
 
     let (ran, effects) = send("Room", "large", Kind::Message, b"x", true).await;

@@ -261,6 +261,7 @@ async fn replies_wait_for_every_op_of_their_call_and_later_ops_are_refused() {
                     method: "GET".into(),
                     url: "http://object/".into(),
                     headers: vec![],
+                    socket: None,
                 };
                 tokio::spawn(async move { host.handle(fetch, Bytes::new()).await.unwrap() });
                 // The op is inside the gate before the answer.
@@ -355,6 +356,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
         method: "GET".into(),
         url: "http://x/".into(),
         headers: vec![],
+        socket: None,
     };
     let host = Host {
         settings: Arc::new(
@@ -743,6 +745,8 @@ async fn kv_bindings_carry_the_owner_and_a_call_has_at_most_1000() {
         deadline: later(),
         callers: Vec::new(),
         sockets: None,
+        upgrade: Mutex::default(),
+        accepted: AtomicBool::new(false),
     };
     let op = |binding: &str| {
         serde_json::from_value::<HostOp>(
@@ -830,6 +834,8 @@ async fn d1_bindings_send_query_requests_and_a_call_has_at_most_1000() {
         deadline: later(),
         callers: Vec::new(),
         sockets: None,
+        upgrade: Mutex::default(),
+        accepted: AtomicBool::new(false),
         failed: Mutex::new(None),
         d1_queries: Default::default(),
         kv_ops: Default::default(),
@@ -1290,6 +1296,7 @@ async fn an_event_out_of_time_never_starts_and_a_short_one_calls_out() {
                     method: "GET".into(),
                     url: "https://object/".into(),
                     headers: Vec::new(),
+                    socket: None,
                 };
                 match host.handle(op, Bytes::new()).await? {
                     HostReply::Response(response) => Ok(response),
