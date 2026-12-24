@@ -803,8 +803,12 @@ async fn delete_a_queue(client: &Client) {
     .await;
     let gone = bedrock_compute::bindings::call(client, queue::actor(&id), send.clone()).await;
     assert_eq!(gone.unwrap_err().code(), tonic::Code::NotFound);
-    let (status, _) = call("GET", &path, &key, Json::Null).await.unwrap();
-    assert_eq!(status, 404);
+    // The Gateway's replica may still have the record.
+    until("the queue to be gone", minute, || async {
+        let (status, _) = call("GET", &path, &key, Json::Null).await?;
+        (status == 404).then_some(())
+    })
+    .await;
 }
 
 /// Creates `owner`'s database `name` through the public API, with one table and one row.

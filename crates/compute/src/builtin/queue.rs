@@ -600,6 +600,7 @@ async fn consume(
             worker: worker.into(),
             deployment: String::new(),
             min_revision: 0,
+            owner: Some(owner.into()),
         })
         .await;
     let mut instance = started.map_err(|error| match error {
@@ -609,7 +610,7 @@ async fn consume(
         // Whatever else kept it from starting: its messages keep their attempts.
         error => Error::Refused(error.to_string()),
     })?;
-    instance.queue(owner, batch).await
+    instance.queue(batch).await
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@
 //!
 //! A queue's consumer is part of it, not a resource of its own: `PUT` replaces the name, the settings and the consumer,
 //! and leaving the consumer out removes it. A dead-letter queue is named by its ID. Deleting one is allowed: the queues
-//! that use it keep their dead letters until their consumer is changed ([`bedrock_lib::queue`]).
+//! that use it try again to move their dead letters there, each only within the queue's retention time ([`bedrock_lib::queue`]).
 
 use std::sync::Arc;
 
