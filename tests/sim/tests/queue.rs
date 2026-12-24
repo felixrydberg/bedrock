@@ -575,12 +575,15 @@ async fn settled(log: &Mutex<Log>, sent: &BTreeSet<String>) {
 
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run(seed: u64) -> Vec<String> {
-    std::thread::spawn(move || {
-        let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
-        runtime.set_time_limit(Duration::from_secs(7200));
-        runtime.block_on(Box::pin(scenario()))
-    })
-    .join()
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
+            runtime.set_time_limit(Duration::from_secs(7200));
+            runtime.block_on(Box::pin(scenario()))
+        })
+        .unwrap()
+        .join()
     .unwrap_or_else(|failure| {
         eprintln!(
             "Replay: BEDROCK_QUEUE_SEED={seed} RUSTFLAGS=\"--cfg madsim\" cargo test -p bedrock-sim --test queue -- --nocapture"
