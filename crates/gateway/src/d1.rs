@@ -102,6 +102,7 @@ impl Api {
             url: format!("/{action}"),
             headers: vec![header("content-type", "application/json".into())],
             body: body.into(),
+            ..Default::default()
         };
         let answer = self
             .route(d1::actor(id), request.encode_to_vec(), owner)
