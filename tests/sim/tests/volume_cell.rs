@@ -12,6 +12,8 @@
 //! A third scenario (#107 / B-66) cuts the cell's leading relay off just before its followers apply the first owners, and
 //! wipes an owner that only the two lagging relays can answer for: it must not take its empty disk for a new node's.
 //!
+//! A fourth scenario (#268) cuts an owner off from the relays, but not from the hosts, until the relays replace it.
+//!
 //! Every acknowledged commit is read back afterwards, and a seed replays the same trace. Replay one seed with
 //! `BEDROCK_VOLUME_CELL_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
@@ -813,6 +815,100 @@ async fn stale_start() -> Vec<String> {
     trace
 }
 
+/// #268: `v3` loses its relays but still answers hosts, and the relays give its range to `v4`. A host with the old
+/// routes claims the actor for the first time at `v1` and `v3` while one with the new routes claims it at `v2` and
+/// `v4`. Each has two of its three slots, so only `v3` can keep both from serving.
+async fn replaced_while_serving() -> Vec<String> {
+    let Cell {
+        relays,
+        generations,
+        nodes,
+        observer,
+        ..
+    } = boot(3).await;
+    let find = |observer: &NodeHandle| {
+        observer.spawn(async {
+            until("the first owners", Duration::from_secs(120), || async {
+                ready_owners(&directory().await).is_some_and(|o| o == ["v1", "v2", "v3"])
+            })
+            .await;
+            slots().await.expect("slots from the current routes")
+        })
+    };
+    let old = find(&observer).await.unwrap();
+    // Longer than a volume node takes to report the sizes that show its range whole.
+    sleep(Duration::from_secs(40)).await;
+    let net = NetSim::current();
+    let cut = |a: NodeId, b: NodeId| {
+        net.clog_link(a, b);
+        net.clog_link(b, a);
+    };
+    for relay in &relays {
+        cut(relay.id(), nodes[2].id());
+    }
+    let (name, ip) = VOLUMES[3];
+    let _v4 = volume(name, ip, generations[3].clone());
+    let new = observer
+        .spawn(async {
+            until("v4 in v3's place", Duration::from_secs(300), || async {
+                ready_owners(&directory().await).is_some_and(|o| o == ["v1", "v2", "v4"])
+            })
+            .await;
+            slots().await.expect("slots from the current routes")
+        })
+        .await
+        .unwrap();
+    let mut trace = vec![format!("{:?} became {:?}", names(&old), names(&new))];
+
+    // Each host reaches two of its slots: the old routes' host not v2, the new routes' host not v1.
+    let mut opened = Vec::new();
+    for ((name, ip), (slots, lost)) in ["compute-1", "compute-2"]
+        .into_iter()
+        .zip(HOLDERS)
+        .zip([(old, nodes[1].id()), (new, nodes[0].id())])
+    {
+        let computer = Handle::current()
+            .create_node()
+            .name(name)
+            .ip(ip.parse().unwrap())
+            .build();
+        cut(computer.id(), lost);
+        let writer = computer
+            .spawn(async move {
+                let holder = pb::Holder {
+                    cell: CELL.into(),
+                    host: name.into(),
+                };
+                let host = Host::start(Arc::new(Peers::new(&Admin::new())), holder);
+                Writer::open(host, actor(), slots, 0).await
+            })
+            .await
+            .unwrap();
+        trace.push(match &writer {
+            Ok(writer) => format!("{name} opened at epoch {}", writer.epoch()),
+            Err(error) => format!("{name} refused: {error:?}"),
+        });
+        opened.push((computer, writer));
+    }
+    let mut committed = 0;
+    for (n, (computer, writer)) in (1..).zip(opened) {
+        if let Ok(writer) = writer {
+            let commit = computer
+                .spawn(async move {
+                    let commit = writer.commit(change(n), None, n);
+                    tokio::time::timeout(Duration::from_secs(5), commit).await
+                })
+                .await
+                .unwrap();
+            committed += usize::from(matches!(commit, Ok(Ok(_))));
+        }
+    }
+    trace.push(format!("{committed} of the hosts committed"));
+    println!("{trace:?}");
+    assert_eq!(committed, 1, "one host serves the actor: {trace:?}");
+    trace
+}
+
 fn run(seed: u64, follow: bool) -> Vec<String> {
     run_with(seed, move || scenario(follow))
 }
@@ -884,5 +980,18 @@ fn a_wiped_owner_never_starts_fresh_from_relays_that_lag_its_assignment() {
             "seed {seed} changed its trace"
         );
         println!("volume cell (stale start) seed {seed}: {first:?}");
+    }
+}
+
+#[test]
+fn a_replaced_owner_cut_off_from_its_relays_lets_no_second_host_serve() {
+    for seed in seeds() {
+        let first = run_with(seed, replaced_while_serving);
+        assert_eq!(
+            first,
+            run_with(seed, replaced_while_serving),
+            "seed {seed} changed its trace"
+        );
+        println!("volume cell (replaced owner) seed {seed}: {first:?}");
     }
 }
