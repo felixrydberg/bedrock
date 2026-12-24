@@ -75,7 +75,7 @@ use bedrock_lib::storage::namespace::NamespaceFactory;
 use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
 use bedrock_lib::transport::Peers;
 use bedrock_lib::volume as pb;
-use bedrock_lib::workflow;
+use bedrock_lib::workflow::index;
 use bedrock_sim::harness;
 use bedrock_volume::{VolumeConfig, store};
 use futures_util::FutureExt;
@@ -941,19 +941,19 @@ async fn list_instances(client: &Client, hosts: &BTreeMap<String, NodeHandle>) {
     })
     .await;
     let regions = BTreeMap::from([("eu".to_owned(), topology())]);
-    let index = workflow::index_actor(&regions, "eu", "listed").unwrap();
-    let request = |owner: &str, op| workflow::Request {
+    let index = index::actor(&regions, "eu", "listed").unwrap();
+    let request = |owner: &str, op| index::Request {
         owner: owner.into(),
         revision: 0,
         op: Some(op),
     };
     let add = |owner: &str, id: &str, created_ms, age: Duration| {
-        let instance = Some(workflow::Entry {
+        let instance = Some(index::Entry {
             id: id.into(),
             created_ms,
         });
         let sent_ms = bedrock_lib::wall_ms() - age.as_millis() as u64;
-        let op = workflow::Op::Add(workflow::Add { instance, sent_ms });
+        let op = index::Op::Add(index::Add { instance, sent_ms });
         request(owner, op).encode_to_vec()
     };
     for (id, created_ms) in [("first", 1), ("second", 2), ("third", 3), ("second", 2)] {
@@ -967,12 +967,12 @@ async fn list_instances(client: &Client, hosts: &BTreeMap<String, NodeHandle>) {
     }
     for refused in [
         add(OTHER, "theirs", 4, Duration::ZERO),
-        add(OWNER, "late", 4, workflow::ADD_LIMIT * 2),
+        add(OWNER, "late", 4, index::ADD_LIMIT * 2),
     ] {
         let answer = bedrock_compute::bindings::call(client, index.clone(), refused).await;
         assert_eq!(answer.unwrap_err().code(), tonic::Code::FailedPrecondition);
     }
-    let remove = request(OWNER, workflow::Op::Remove("third".into())).encode_to_vec();
+    let remove = request(OWNER, index::Op::Remove("third".into())).encode_to_vec();
     until("a remove", minute, || async {
         bedrock_compute::bindings::call(client, index.clone(), remove.clone())
             .await

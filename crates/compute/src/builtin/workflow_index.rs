@@ -1,11 +1,11 @@
-//! The index of a workflow's instances (#294, [`bedrock_lib::workflow`]): one SQLite table of IDs and creation times.
+//! The index of a workflow's instances (#294, [`bedrock_lib::workflow::index`]): one SQLite table of IDs and creation times.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use bedrock_lib::actors::{ActorNamespace, Kind};
 use bedrock_lib::client::Client;
-use bedrock_lib::workflow::{ADD_LIMIT, Entry, List, MAX_PAGE, Op, Page, Request};
+use bedrock_lib::workflow::index::{ADD_LIMIT, Entry, List, MAX_PAGE, Op, Page, Request};
 use prost::Message;
 use rusqlite::{Transaction, params};
 

@@ -1,7 +1,7 @@
 //! Cloudflare's Workflows HTTP API (#294, `statefull/v2.md` §8), on [`crate::api`]. So far only the list:
 //! `GET /client/v4/accounts/{account}/workflows/{namespace}/instances` (`cursor`, `per_page` up to 100), with the
 //! permission `workflows:read`. `{namespace}` is the workflow's actor namespace ID. The list comes from
-//! [`bedrock_lib::workflow`]'s index, so it may lag behind the instances.
+//! [`bedrock_lib::workflow::index`]'s index, so it may lag behind the instances.
 
 use std::collections::BTreeMap;
 
@@ -9,7 +9,7 @@ use axum::extract::Query;
 use axum::http::Uri;
 use axum::response::Response;
 use bedrock_lib::actors::{ActorNamespace, Kind, Topology};
-use bedrock_lib::workflow::{self, Entry, List, MAX_PAGE, Op, Page, Request};
+use bedrock_lib::workflow::index::{self, Entry, List, MAX_PAGE, Op, Page, Request};
 use prost::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -88,8 +88,7 @@ impl Api {
             .await
             .map_err(unreadable)?;
         let regions = BTreeMap::from([(record.region.clone(), topology)]);
-        let actor =
-            workflow::index_actor(&regions, &record.region, namespace).map_err(unreadable)?;
+        let actor = index::actor(&regions, &record.region, namespace).map_err(unreadable)?;
         let request = Request {
             owner: owner.clone(),
             revision,

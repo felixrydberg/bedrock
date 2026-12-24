@@ -138,6 +138,11 @@ pub trait Instance: Send {
         None
     }
 
+    /// For a workflow instance, the tenant whose calls ([`bedrock_lib::workflow`]) its host answers beside the input gate.
+    fn workflow(&self) -> Option<String> {
+        None
+    }
+
     /// Every actor event shares the host's input/output gate. Effects are borrowed for this event only.
     async fn event(&mut self, event: Event, _sockets: &mut Context<'_>) -> Result<Vec<u8>, Error> {
         match event {

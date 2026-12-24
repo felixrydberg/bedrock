@@ -11,6 +11,8 @@
 //!   and starts only over such a deployment (#206).
 //! - An awake object restarts on a newly active deployment between two events, under the same claim: no event runs on
 //!   the old bundle after it, no acknowledged write is lost, and nothing runs while the new one cannot start (#189).
+//! - A workflow instance's calls commit beside its running step: a pause lets it finish, a restart or end stops it, and
+//!   an accepted event outlives the host (#281).
 //! - A seed replays its trace.
 #![cfg(madsim)]
 
@@ -44,6 +46,7 @@ use futures_util::FutureExt;
 use madsim::runtime::{Handle, NodeHandle, Runtime};
 use prost::Message;
 use prost::bytes::Bytes;
+use serde_json::json;
 use tokio::time::sleep;
 
 const SLOT_IPS: [&str; 3] = ["10.0.1.1", "10.0.1.2", "10.0.1.3"];
@@ -1247,6 +1250,232 @@ async fn ownership() {
         })
         .await
         .unwrap();
+}
+
+/// One commit of a workflow's engine.
+async fn commit(
+    host: &dyn HostChannel,
+    step: serde_json::Value,
+) -> Result<serde_json::Value, Error> {
+    let mut op = step;
+    op["op"] = "workflow".into();
+    let op = serde_json::from_value(op).unwrap();
+    match host.handle(op, Bytes::new()).await? {
+        HostReply::Json(reply) => Ok(reply),
+        _ => unreachable!(),
+    }
+}
+
+/// A workflow whose run is a step of 30 s and a wait, as `shim.js` replays it. `starts` counts the step's runs.
+fn engine(starts: Arc<AtomicUsize>) -> TestSandbox {
+    let mut sandbox = TestSandbox::default();
+    sandbox.code.insert(
+        BUNDLE.to_vec(),
+        Arc::new(move |_, call: Call, host: Arc<dyn HostChannel>| {
+            let starts = starts.clone();
+            async move {
+                assert!(matches!(call, Call::Alarm(_)), "{call:?}");
+                let done = Ok(pb::HttpResponse::default());
+                let begun = commit(&*host, json!({"do": "begin"})).await?;
+                if begun.is_null() {
+                    return done;
+                }
+                let steps = begun["steps"].as_array().unwrap();
+                if !steps
+                    .iter()
+                    .any(|step| step["key"] == "a" && step["done"] == true)
+                {
+                    let start = json!({"do": "start", "key": "a", "attempts": 1, "wake": 0});
+                    if commit(&*host, start).await? == false {
+                        commit(&*host, json!({"do": "wait", "wake": 0, "types": []})).await?;
+                        return done;
+                    }
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    sleep(Duration::from_secs(30)).await;
+                    let record = json!({"do": "record", "key": "a", "attempts": 1, "output": "1"});
+                    commit(&*host, record).await?;
+                }
+                let day = bedrock_lib::wall_ms() + 86_400_000;
+                let take =
+                    json!({"do": "take", "key": "w", "type": "x", "wake": day, "late": "late"});
+                let taken = commit(&*host, take).await?;
+                let end = match &taken["output"] {
+                    serde_json::Value::Null => json!({"do": "wait", "wake": day, "types": ["x"]}),
+                    output => json!({"do": "finish", "output": output}),
+                };
+                commit(&*host, end).await?;
+                done
+            }
+            .boxed()
+        }),
+    );
+    sandbox
+}
+
+/// #281: the calls to a workflow instance commit while its step holds the input gate.
+async fn workflow_calls() {
+    use bedrock_lib::workflow::{RPC, Reply, Request};
+    let _slots: Vec<NodeHandle> = (0..3)
+        .map(|i| {
+            let disk = SimEngine::new(&format!("volume-{i}"), Arc::new(|_| None), None, false);
+            slot_node(i, Arc::new(disk))
+        })
+        .collect();
+    sleep(Duration::from_secs(6)).await;
+    let flow = || pb::Actor {
+        namespace: "flow".into(),
+        kind: Kind::Workflow as i32,
+        ..object()
+    };
+    let call = async move |host: &ActorHost, owner: &str, call: Request| {
+        let request = pb::InvokeRequest {
+            payload: serde_json::to_vec(&call).unwrap(),
+            owner: owner.into(),
+            rpc: RPC.into(),
+            ..Default::default()
+        };
+        let sent = bedrock_lib::monotonic_now();
+        let reply = host.acquire(&flow()).await?.request(request).await?;
+        // A step runs for 30 s, and waking a stopped actor takes a few.
+        assert!(
+            sent.elapsed() < Duration::from_secs(12),
+            "{call:?} waited for the step"
+        );
+        let reply = pb::HttpResponse::decode(reply.as_slice()).unwrap();
+        Ok::<Reply, Error>(serde_json::from_slice(&reply.body).unwrap())
+    };
+    // An actor that was stopped wakes again once its writer is released.
+    let status = async move |host: &ActorHost| {
+        for _ in 0..40 {
+            match call(host, "tenant", Request::Status).await {
+                Ok(Reply::Status { status, output, .. }) => {
+                    return (status, output.unwrap_or_default());
+                }
+                Ok(other) => panic!("{other:?}"),
+                Err(_) => sleep(Duration::from_millis(500)).await,
+            }
+        }
+        panic!("the instance never answered");
+    };
+    // Its alarm needs an awake actor here: no volume node scans for due ones.
+    let until = async move |host: &ActorHost, wanted: &str| {
+        for _ in 0..120 {
+            let (status, output) = status(host).await;
+            if status == wanted {
+                return output;
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        panic!("never {wanted}");
+    };
+    let event = |payload: &str| Request::SendEvent {
+        kind: "x".into(),
+        payload: payload.into(),
+    };
+    let starts = Arc::new(AtomicUsize::new(0));
+    let serving = {
+        let starts = starts.clone();
+        move |name: &str| {
+            let platform = Arc::new(Platform::default());
+            let sandbox = Arc::new(engine(starts.clone()));
+            host(name, Arc::new(SandboxExecutor::new(sandbox, platform)))
+        }
+    };
+    let (first, start, ran) = (compute(0), serving.clone(), starts.clone());
+    first
+        .spawn(async move {
+            let host = start("first");
+            let run = |request| call(&host, "tenant", request);
+            let create = Request::Create {
+                id: "one".into(),
+                params: "1".into(),
+            };
+            assert_eq!(run(create).await.unwrap(), Reply::Done);
+            // Its commit alone starts it: no other call comes.
+            sleep(Duration::from_secs(3)).await;
+            assert_eq!(ran.load(Ordering::SeqCst), 1, "the alarm did not fire");
+            until(&host, "running").await;
+            // Another tenant sees and changes nothing.
+            for request in [Request::Status, Request::Terminate] {
+                assert_unsupported(
+                    call(&host, "other", request).await,
+                    "no actor namespace flow",
+                );
+            }
+
+            // Paused in its step, which ends and is recorded. The event is kept meanwhile.
+            run(Request::Pause).await.unwrap();
+            run(event("2")).await.unwrap();
+            assert_eq!(status(&host).await.0, "waitingForPause");
+            until(&host, "paused").await;
+            sleep(Duration::from_secs(5)).await;
+            assert_eq!(status(&host).await.0, "paused");
+            run(Request::Resume).await.unwrap();
+            sleep(Duration::from_secs(3)).await;
+            let (ended, output) = status(&host).await;
+            assert_eq!(ended, "complete", "the alarm did not fire");
+            assert!(output.contains(r#"["payload",2]"#), "{output}");
+            assert_eq!(ran.load(Ordering::SeqCst), 1, "the recorded step ran again");
+
+            // Restarted in its step: that one is stopped, and the new run does not wait for it.
+            run(Request::Restart).await.unwrap();
+            until(&host, "running").await;
+            sleep(Duration::from_secs(1)).await;
+            assert_eq!(ran.load(Ordering::SeqCst), 2);
+            let restarted = bedrock_lib::monotonic_now();
+            run(Request::Restart).await.unwrap();
+            while ran.load(Ordering::SeqCst) == 2 {
+                status(&host).await;
+                sleep(Duration::from_millis(200)).await;
+            }
+            assert!(
+                restarted.elapsed() < Duration::from_secs(15),
+                "{:?}",
+                restarted.elapsed()
+            );
+            // Ended in its step: nothing goes on.
+            run(Request::Terminate).await.unwrap();
+            sleep(Duration::from_secs(40)).await;
+            assert_eq!(status(&host).await.0, "terminated");
+            assert_eq!(ran.load(Ordering::SeqCst), 3);
+
+            // An event accepted while the step runs outlives the host.
+            run(Request::Restart).await.unwrap();
+            until(&host, "running").await;
+            sleep(Duration::from_secs(1)).await;
+            run(event("3")).await.unwrap();
+        })
+        .await
+        .unwrap();
+    Handle::current().kill(first.id());
+    compute(1)
+        .spawn(async move {
+            let host = serving("second");
+            let output = until(&host, "complete").await;
+            assert!(output.contains(r#"["payload",3]"#), "{output}");
+        })
+        .await
+        .unwrap();
+}
+
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // As above: the scenario needs the stack.
+#[test]
+fn workflow_calls_commit_beside_a_running_step() {
+    for seed in 1..=3 {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || {
+                let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
+                runtime.set_time_limit(Duration::from_secs(600));
+                runtime.block_on(workflow_calls());
+            })
+            .unwrap()
+            .join()
+            .unwrap_or_else(|failure| {
+                eprintln!("Failed at seed {seed}");
+                std::panic::resume_unwind(failure)
+            });
+    }
 }
 
 // A fresh test thread resets the simulator's seeded std map hashing, and debug-build futures need the stack.

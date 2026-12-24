@@ -19,13 +19,14 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bedrock_lib::actors::{Kind, KindLabel, SLOTS};
+use bedrock_lib::actors::{KindLabel, SLOTS};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::event_timeout;
 use bedrock_lib::volume as pb;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
+use prost::Message;
 use tokio::time::{Instant, sleep};
 
 use super::sockets::{Context, Settings};
@@ -319,6 +320,7 @@ impl Inner {
             lateness: self.metrics.lateness.get_or_create(&kind).clone(),
             storage: Mutex::new(Some(storage)),
             wall: Mutex::new(instance.wall()),
+            workflow: instance.workflow(),
             instance: Arc::new(tokio::sync::Mutex::new(Some(instance))),
             last: Mutex::new(bedrock_lib::monotonic_now()),
             busy: AtomicUsize::new(0),
@@ -514,6 +516,8 @@ pub struct Awake {
     storage: Mutex<Option<Storage>>,
     /// [`Instance::wall`] as of the last event, readable while the next one holds the gate.
     wall: Mutex<Option<std::time::Duration>>,
+    /// [`Instance::workflow`].
+    workflow: Option<String>,
     /// The input gate: one event at a time. `None` once stopped.
     instance: Arc<tokio::sync::Mutex<Option<Box<dyn Instance>>>>,
     last: Mutex<Instant>,
@@ -630,16 +634,20 @@ impl Awake {
                 awake: self.clone(),
                 armed: false,
             };
+            if let (Event::Request(request), Some(tenant)) = (&event, &self.workflow)
+                && request.rpc == bedrock_lib::workflow::RPC
+            {
+                // Its own task: a commit that is dropped fences the storage, under a running step.
+                let call = self.clone().beside(request.clone(), tenant.clone(), busy);
+                return tokio::spawn(call).await.unwrap_or_else(|error| {
+                    Err(Error::Handler(format!("the call failed: {error}")))
+                });
+            }
             let arrived = bedrock_lib::monotonic_now();
             let gate = self.instance.clone().lock_owned();
             let wall = *self.wall.lock().unwrap_or_else(PoisonError::into_inner);
             // A queued event is refused at its own deadline; the event ahead of it keeps the gate.
             let wait = match &event {
-                Event::Request(request)
-                    if self.actor.kind == Kind::Workflow as i32 && request.rpc == "status" =>
-                {
-                    wall.min(Some(crate::sandbox::STATUS_WAIT))
-                }
                 Event::Request(_) => wall,
                 // Its Gateway has given up by then and closed the socket. Its cancelled call drops the event sooner,
                 // unless their connection broke without a word.
@@ -663,6 +671,50 @@ impl Awake {
                 .await
                 .unwrap_or_else(|error| Err(Error::Handler(format!("the event failed: {error}"))))
         })
+    }
+
+    /// Runs a workflow instance's call as one transaction beside the input gate (#281). One that ends the current run
+    /// stops the event that is at it.
+    async fn beside(
+        self: Arc<Self>,
+        request: Box<pb::InvokeRequest>,
+        tenant: String,
+        _busy: Busy,
+    ) -> Result<Vec<u8>, Error> {
+        let fenced = |why: &str| Error::Volume(volume::Error::Fenced(why.into()));
+        if request.owner != tenant {
+            return Err(crate::sandbox::no_namespace(&self.actor.namespace));
+        }
+        let call = serde_json::from_slice(&request.payload)
+            .map_err(|e| Error::Handler(format!("not a workflow call: {e}")))?;
+        let storage = self
+            .storage()
+            .ok_or_else(|| fenced("the instance no longer serves"))?;
+        let now = bedrock_lib::wall_ms();
+        let run =
+            storage.sql_moving_alarm(None, |tx| crate::sandbox::workflow::call(tx, &call, now));
+        let reply = tokio::time::timeout(event_timeout(self.kind), run)
+            .await
+            .map_err(|_| fenced("the call ran longer than any caller waits"))??
+            .map_err(|e| Error::Handler(format!("SQL: {e}")))?;
+        // Before the stop: the writer is released only once no clone is left.
+        drop(storage);
+        if !self.serving() {
+            return Err(fenced("the writer stopped serving during the call"));
+        }
+        use bedrock_lib::workflow::{Reply, Request};
+        if matches!(call, Request::Terminate | Request::Restart)
+            && reply == Reply::Done
+            && self.instance.try_lock().is_err()
+        {
+            drop(self.stop().await);
+        }
+        Ok(pb::HttpResponse {
+            status: 200,
+            body: serde_json::to_vec(&reply).expect("a reply is JSON"),
+            ..Default::default()
+        }
+        .encode_to_vec())
     }
 
     /// Runs `event` behind the input gate, which `instance` holds.
