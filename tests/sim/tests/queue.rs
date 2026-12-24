@@ -21,7 +21,7 @@ use bedrock_compute::sandbox::{Call, SandboxExecutor, Services};
 use bedrock_gateway::GatewayConfig;
 use bedrock_lib::actors::{self, ActorNamespace, Dc, Topology, topology_key};
 use bedrock_lib::admin::Admin;
-use bedrock_lib::cdn::{self, Hash, Origin, Publisher, WriteApi};
+use bedrock_lib::cdn::{self, Bulks, Hash, Origin, Publisher, WriteApi};
 use bedrock_lib::client::{Client, Location};
 use bedrock_lib::datasets::capabilities::VOLUME;
 use bedrock_lib::deploy::{self, Deployer, Deployment, Settings, State};
@@ -34,10 +34,9 @@ use bedrock_lib::storage::{StorageEngine, StorageResult};
 use bedrock_lib::transport::Peers;
 use bedrock_lib::volume as pb;
 use bedrock_sim::harness;
-use bedrock_volume::VolumeConfig;
+use bedrock_volume::{VolumeConfig, store};
 use futures_util::FutureExt;
 use madsim::runtime::{Handle, NodeHandle, Runtime};
-use madsim::time::sleep;
 use prost::Message;
 use prost::bytes::Bytes;
 
@@ -362,7 +361,7 @@ async fn scenario() -> Vec<String> {
             })
         });
     }
-    let gateway = harness::spawn("gw", GATEWAY, || {
+    harness::spawn("gw", GATEWAY, || {
         bedrock_gateway::run(GatewayConfig {
             node: node("gw", GATEWAY),
             relays: addresses(&RELAYS),

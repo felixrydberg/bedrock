@@ -356,12 +356,12 @@ struct Actor {
 }
 
 impl Actor {
-    async fn record(&self) -> Result<Queue, Error> {
-        queue::read(&self.client, &self.actor.id, 0)
+    /// `None` when this host's directory does not have the queue.
+    async fn record(&self) -> Result<Option<Queue>, Error> {
+        Ok(queue::read(&self.client, &self.actor.id, 0)
             .await
             .map_err(|e| Error::Handler(format!("reading the queue: {e}")))?
-            .0
-            .ok_or_else(|| Error::Handler("queue not found".into()))
+            .0)
     }
 
     /// Runs `f` on the rows and sets the alarm to what is then next, in one entry.
@@ -389,6 +389,7 @@ impl Instance for Actor {
             .map_err(|e| Error::Handler(format!("not a queue request: {e}")))?
             .op;
         let record = self.record().await?;
+        let record = record.ok_or_else(|| Error::Handler("queue not found".into()))?;
         let now = bedrock_lib::wall_ms();
         match op {
             Some(Op::Send(sent)) => {
@@ -415,9 +416,16 @@ impl Instance for Actor {
     }
 
     async fn alarm(&mut self, _at_ms: u64) -> Result<(), Error> {
-        // A queue whose record is gone is being deleted: nothing to deliver, and the alarm is left to the purge.
-        let record = self.record().await?;
         let now = bedrock_lib::wall_ms();
+        // A queue with messages has a record, so a missing one is a directory that is behind: look again later, rather
+        // than spend the alarm's retries.
+        let Some(record) = self.record().await? else {
+            self.storage
+                .sql_with_alarm(|_| Ok(()), Some(now + RECHECK_MS))
+                .await?
+                .map_err(|e| Error::Handler(format!("SQL: {e}")))?;
+            return Ok(());
+        };
         let leased = self
             .apply(&record, now, |tx| {
                 expire(tx, &record, now)?;
