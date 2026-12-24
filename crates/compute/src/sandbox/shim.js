@@ -164,7 +164,9 @@ async function invoke(instance, name, args) {
     if (RESERVED.includes(name) || typeof method !== "function") {
       throw new TypeError(`the object has no method "${name}"`);
     }
-    out = encode({ value: await method.apply(instance, decode(args)) });
+    const given = decode(args);
+    if (!Array.isArray(given)) throw new TypeError("not a method call's arguments");
+    out = encode({ value: await method.apply(instance, given) });
   } catch (error) {
     out = encode({ error: error instanceof Error ? error : new Error(String(error)) });
   }

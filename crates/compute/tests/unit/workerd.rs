@@ -1307,6 +1307,7 @@ export default {
       map: [...got.map].map(([k, v]) => [k, [...v]]),
       bytes: got.bytes.map((b) => [b.constructor.name, [...new Uint8Array(b.buffer ?? b)].length]),
       own: Object.keys(got.keys),
+      tag: got.keys.o,
       polluted: ({}).own === 1 || Object.getPrototypeOf(got.keys) !== Object.prototype,
       two: await stub.add(1, 1),
     };
@@ -1433,6 +1434,7 @@ async fn stubs_call_an_objects_methods() {
         "{seen}"
     );
     assert_eq!(seen["own"], json!(["__proto__", "o"]), "{seen}");
+    assert_eq!(seen["tag"], json!(["u"]), "{seen}");
     assert_eq!(seen["polluted"], false, "{seen}");
     assert_eq!(seen["two"], 2, "{seen}");
     assert_eq!(seen["thrown"], "RangeError: kaboom", "{seen}");
@@ -1459,6 +1461,7 @@ async fn stubs_call_an_objects_methods() {
     for (class, payload, says) in [
         ("Counter", r#"["z"]"#, "not a method call's encoding"),
         ("Counter", r#"{"a":1}"#, "not a method call's encoding"),
+        ("Counter", "1", "not a method call's arguments"),
         ("Counter", &nested, "nests at most"),
         ("Plain", r#"["a",[1]]"#, "does not extend DurableObject"),
     ] {

@@ -665,6 +665,12 @@ async fn limits() {
                 };
                 host.acquire(&object()).await?.request(request).await
             };
+            // What a method wrote is durable when it returns: the next event counts it.
+            let before = count(&host).await.unwrap();
+            let reply = method("add", String::new()).await.unwrap();
+            let reply = pb::HttpResponse::decode(reply.as_slice()).unwrap();
+            assert_eq!(reply.body, (before + 1).to_string().into_bytes());
+            assert_eq!(count(&host).await.unwrap(), before + 2);
             match method("ring", format!("{other},{me}")).await {
                 Err(Error::Handler(detail)) => {
                     assert!(detail.contains("would deadlock"), "{detail}")

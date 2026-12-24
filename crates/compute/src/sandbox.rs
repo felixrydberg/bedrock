@@ -957,7 +957,9 @@ impl Running {
 impl Instance for Running {
     async fn invoke(&mut self, request: Vec<u8>) -> Result<Vec<u8>, Error> {
         // An object answers only its owner's deployments, as a D1 database does (#206).
-        if matches!(self.target, Target::Object { .. }) && self.owner != self.host.record.owner {
+        if matches!(self.target, Target::Object { .. })
+            && (self.owner.is_empty() || self.owner != self.host.record.owner)
+        {
             let namespace = self.host.object.as_ref().map_or("", |(id, _)| id);
             return Err(no_namespace(namespace));
         }
