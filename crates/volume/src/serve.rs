@@ -7,6 +7,8 @@
 //!   owner, and it seals the span before the first record goes out.
 //! - **Leases.** Each Compute host heartbeats once per second; an actor's lease is live while its holder's host was seen
 //!   within [`LEASE`]. A restarted node has seen no one yet, so for its first [`LEASE`] it treats every holder as live.
+//!   It does the same for a range it just received, whose holders heartbeat the old owner (#259). The reply counts the
+//!   ranges this node sealed, so a host learns that its older proofs may be void.
 //!   A heartbeat also names claims its host stopped running without a `RELEASE`; their leases end at once (#124 / S-16).
 //! - **Callers.** Over mutual TLS, holder calls must come from that holder's Compute host, and `Truncate` and `Repair`
 //!   from a volume node. A claimant recovers its log through `Log`, which only the holder the slot promised may read.
@@ -371,7 +373,7 @@ impl pb::volume_server::Volume for Service {
         let (store, leases, started) = (self.store.clone(), self.leases.clone(), self.started);
         let (answer, expired) = blocking(move || {
             store.claim(&actor, &claimant, request.epoch, request.version, |h| {
-                live(&leases, started, h)
+                store.received(actor.hash()) || live(&leases, started, h)
             })
         })
         .await?
@@ -526,7 +528,10 @@ impl pb::volume_server::Volume for Service {
             leases.retain(|_, seen| now.duration_since(*seen) < LEASE);
             leases.insert((host.cell, host.host), now);
         }
-        Ok(Response::new(pb::HeartbeatReply { ended: recorded }))
+        Ok(Response::new(pb::HeartbeatReply {
+            ended: recorded,
+            seals: self.store.seals(),
+        }))
     }
 
     async fn read(
