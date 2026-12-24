@@ -673,6 +673,7 @@ fn a_restore_makes_a_failed_store_writable_again() {
     engine.restore(&*image.snapshot().unwrap()).unwrap();
     engine.health().unwrap();
     put(&engine, b"later").unwrap();
+    engine.verify().unwrap(); // the torn log is still there, but holds nothing current
     let (_files, engine) = after_a_crash(&engine);
     for (key, there) in [
         ("restored", true),
@@ -879,6 +880,132 @@ fn a_waiting_write_notices_that_rocksdb_stopped() {
         .expect("a write hangs")
         .expect("no write was refused");
     engine.health().unwrap_err();
+}
+
+/// Verifying flushes nothing, so it ends while table files cannot be written, and the rebuild goes on once they can.
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // concurrent writes, and bounds a real wait
+async fn verifying_does_not_wait_for_table_files() {
+    use crate::health::storage::{self, State, StorageHealth};
+    use crate::reconciliation::Reconcile;
+    use crate::reconciliation::rebuild::{Rebuild, Reinitialise, Restore};
+    use std::collections::BTreeMap;
+    let mut harness = Rocks::default();
+    let engine = Arc::new(harness.open());
+    put(engine.as_ref(), b"first").unwrap();
+    // Starts a new log, and leaves the record above in the old one.
+    engine.db.flush_cf(&engine.handle(REVISIONS)).unwrap();
+    std::thread::scope(|scope| {
+        let writes = scope.spawn(|| {
+            for n in 0..200u32 {
+                put(engine.as_ref(), &n.to_be_bytes()).unwrap();
+            }
+        });
+        while !writes.is_finished() {
+            engine.verify().unwrap();
+        }
+    });
+
+    let blocked = BlockedTables::new(engine.db.path());
+    let verified = engine.clone();
+    ends(move || verified.verify()).unwrap();
+    engine.health().unwrap();
+
+    storage::emptied(engine.as_ref()).unwrap();
+    let health = StorageHealth::new(&crate::admin::Admin::new());
+    let replica = health.wrap_replication("a", "engine", engine.clone());
+    let source = ("a".to_owned(), "engine");
+    let restore: Arc<dyn Restore> = Arc::new(Reinitialise::new(replica, None));
+    let rebuild = Rebuild::new(health.clone(), BTreeMap::from([(source.clone(), restore)]));
+    rebuild.repair(&source, &()).await.unwrap_err();
+    drop(blocked);
+    rebuild.repair(&source, &()).await.unwrap();
+    assert_eq!(health.state("a", "engine"), Some(State::Healthy));
+}
+
+/// Runs `call` on another thread, and fails if it does not end.
+#[allow(clippy::disallowed_methods)] // bounds a real wait
+fn ends<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(call()));
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("hangs")
+}
+
+/// RocksDB flushes what a compaction needs from the memtables, and would wait for that without end.
+#[test]
+fn a_compaction_that_cannot_write_table_files_fails() {
+    let mut harness = Rocks::default();
+    let engine = Arc::new(harness.open());
+    put(engine.as_ref(), b"a").unwrap();
+    let blocked = BlockedTables::new(engine.db.path());
+    let compacted = engine.clone();
+    let failed = ends(move || compacted.compact(&KeyRange::all()));
+    assert!(
+        matches!(failed, Err(StorageError::Unavailable(_))),
+        "{failed:?}"
+    );
+    drop(blocked);
+    engine
+        .flush(DATA, engine.background_errors().unwrap())
+        .unwrap();
+    assert_eq!(engine.get(b"a"), Ok(Some(b"1".to_vec())));
+}
+
+/// With many files in level 0, RocksDB starts a flush only after a compaction, which here fails each time.
+#[test]
+fn a_compaction_behind_failing_ones_fails() {
+    let mut harness = Rocks::default();
+    let engine = Arc::new(damaged(&mut harness));
+    let full = (0..200).any(|_| {
+        let files = engine
+            .db
+            .property_value_cf(&engine.data(), "rocksdb.num-files-at-level0")
+            .unwrap()
+            .unwrap();
+        if files.parse::<u32>().unwrap() >= 19 {
+            return true;
+        }
+        engine.put(FIRST, b"newer").unwrap();
+        engine.put(LAST, b"newer").unwrap();
+        engine.db.flush_cf(&engine.data()).unwrap();
+        false
+    });
+    assert!(full, "compactions keep level 0 small");
+    let compacted = engine.clone();
+    ends(move || compacted.compact(&KeyRange::all())).unwrap_err();
+}
+
+/// A compaction that waits for a slow flush lets a restore start, and ends when that restore drops the data.
+#[test]
+#[allow(clippy::disallowed_methods)] // a real wait
+fn a_waiting_compaction_does_not_hold_up_a_restore() {
+    let mut harness = Rocks::default();
+    let engine = Arc::new(harness.open());
+    put(engine.as_ref(), b"a").unwrap();
+    let slow = SlowFlushes::new();
+    let compacted = engine.clone();
+    let compaction = std::thread::spawn(move || compacted.compact(&KeyRange::all()));
+    let sleep = || std::thread::sleep(std::time::Duration::from_millis(10));
+    let waiting = (0..6000).any(|_| {
+        sleep();
+        engine.unflushed(&engine.data()).unwrap() == 1
+    });
+    let unlocked = (0..100).any(|_| {
+        sleep();
+        engine.generation.try_write().is_ok()
+    });
+    engine.db.drop_cf(DATA).unwrap();
+    let ended = (0..6000).any(|_| {
+        sleep();
+        compaction.is_finished()
+    });
+    drop(slow);
+    assert!(waiting, "the compaction did not wait");
+    assert!(unlocked, "a waiting compaction keeps a restore out");
+    assert!(ended, "a compaction waits for data that is gone");
+    compaction.join().unwrap().unwrap_err();
 }
 
 /// Opening writes what it read from the log to a table file. Failing at that must not look like damage, which would delete

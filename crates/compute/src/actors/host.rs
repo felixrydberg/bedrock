@@ -430,13 +430,13 @@ async fn watch(
                 host.expired(&awake).await;
             } else if stop || awake.idle() {
                 if stop {
-                    // The gate is first come, first served: the events already waiting run first.
-                    drop(awake.instance.lock().await);
+                    // The gate is first come, first served: the events already waiting run first. It opens again only
+                    // once the actor no longer serves, so that every later event is redirected.
+                    let _gate = awake.instance.lock().await;
+                    let _ = awake.moved.set(host.elsewhere());
+                    drop(awake.take());
                 }
                 *current = None;
-                if stop {
-                    let _ = awake.moved.set(host.elsewhere());
-                }
                 // Under the wake lock, so a new wake waits for the release and then needs no lease wait.
                 drop(awake.stop().await);
             } else {

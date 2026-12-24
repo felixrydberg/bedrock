@@ -223,7 +223,7 @@ impl Placement for Fixed {
 /// Fixed authoritative topology/membership HINTS; no actor or socket outcomes are fabricated.
 struct Control {
     computes: Mutex<Vec<rp::Member>>,
-    /// Whether the relay refuses to answer with the Compute hosts.
+    /// Whether the relay takes requests for the Compute hosts and never answers.
     offline: AtomicBool,
     revision: AtomicU64,
     quicksilver: Mutex<Option<rp::Member>>,
@@ -253,7 +253,7 @@ impl rp::relay_server::Relay for Control {
         let mut entries = Vec::new();
         if request.get_ref().service == "compute" {
             if self.offline.load(Ordering::SeqCst) {
-                return Err(Status::unavailable("the relay is offline"));
+                return std::future::pending().await;
             }
             for member in self.computes.lock().unwrap().iter() {
                 entries.push(rp::StateEntry {

@@ -690,6 +690,14 @@ impl Client {
         reply
     }
 
+    /// Fetches a table of `service` newer than `stale` in the background, for a caller that can go on with its old one.
+    pub fn refresh(self: &Arc<Self>, service: &'static str, stale: u64) {
+        let client = self.clone();
+        tokio::spawn(async move {
+            let _ = client.routes(service, Some(stale)).await;
+        });
+    }
+
     /// A call to a member of `service` that `table` named failed with `status`: fetches a newer table if the member may
     /// be gone, so that the next call does not go there again.
     pub async fn failed(&self, service: &str, table: &Table, status: &Status) {

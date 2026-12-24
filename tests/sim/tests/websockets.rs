@@ -695,7 +695,8 @@ async fn a_failed_actor_call_fetches_a_newer_host_table() {
     assert_eq!(fetched.members.len(), 2);
 }
 
-/// An event for a host that is gone was never sent, so the next host gets it, once (#288).
+/// An event for a host that is gone was never sent, so the next host gets it, once (#288). It does not wait for a relay
+/// that hangs.
 #[cfg(not(madsim))]
 #[tokio::test]
 async fn an_actor_call_goes_past_a_host_that_is_gone() {
@@ -709,12 +710,17 @@ async fn an_actor_call_goes_past_a_host_that_is_gone() {
     let gateway = &fixture.gateways[0];
     let table = gateway.client.routes("compute", None).await.unwrap();
     assert_eq!(table.members.len(), 2);
+    fixture.relay_offline(true);
     let request = pb::InvokeRequest {
         actor: Some(actor()),
         host: "compute-1".into(),
         ..Default::default()
     };
-    gateway.router.deliver(request).await.unwrap();
+    let delivered = gateway.router.deliver(request);
+    tokio::time::timeout(Duration::from_secs(3), delivered)
+        .await
+        .expect("it waited for the relay")
+        .unwrap();
 }
 
 /// An event whose actor is released before it reaches the gate never ran: it goes to another host (#288).
