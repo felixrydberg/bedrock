@@ -271,7 +271,7 @@ async fn cell_membership_uses_local_control_despite_central_history_and_unavaila
     );
     assert!(datasets.is_empty());
     let pumping = hub.clone();
-    let task = tokio::spawn(async move { pumping.pump(1, key, 1, Vec::new(), true).await });
+    let task = tokio::spawn(async move { pumping.pump(1, key, 1, false, true).await });
     let mut began = false;
     let mut ended = false;
     loop {
@@ -430,7 +430,7 @@ async fn a_cell_recovery_never_acknowledged_gives_up_its_slot() {
     let (hub, _frames, key) = cell_recovery(5, false);
     let permits = hub.0.recoveries.available_permits();
     let pumping = hub.clone();
-    let task = tokio::spawn(async move { pumping.pump(1, key, 1, Vec::new(), true).await });
+    let task = tokio::spawn(async move { pumping.pump(1, key, 1, false, true).await });
     // Bootstrapped through 5, but the subscriber never acknowledges: the slot is held, then released after IDLE.
     tokio::time::sleep(IDLE / 2).await;
     assert_eq!(hub.0.recoveries.available_permits(), permits - 1);
@@ -456,7 +456,7 @@ async fn bootstrap_ack_renews_recovery(boundary: u64) {
     let head = boundary + 1;
     let permits = hub.0.recoveries.available_permits();
     let pumping = hub.clone();
-    let task = tokio::spawn(async move { pumping.pump(1, key, 1, Vec::new(), true).await });
+    let task = tokio::spawn(async move { pumping.pump(1, key, 1, false, true).await });
     let mut next = async || {
         tokio::time::timeout(PROGRESS, tokio_stream::StreamExt::next(&mut frames))
             .await
@@ -510,7 +510,7 @@ async fn a_recovery_under_steady_writes_is_confirmed_at_its_target() {
     let (hub, mut frames, key, head) = cell_recovery_with_head(5, true);
     let permits = hub.0.recoveries.available_permits();
     let pumping = hub.clone();
-    let task = tokio::spawn(async move { pumping.pump(1, key, 1, Vec::new(), true).await });
+    let task = tokio::spawn(async move { pumping.pump(1, key, 1, false, true).await });
     let mut next = async || {
         tokio::time::timeout(PROGRESS, tokio_stream::StreamExt::next(&mut frames))
             .await
@@ -657,13 +657,7 @@ async fn unsubscribe_wakes_a_full_window_without_dropping_other_interests() {
     let pumping = hub.clone();
     let task = tokio::spawn(async move {
         pumping
-            .pump(
-                1,
-                (("auth".into(), "keys".into()), None),
-                1,
-                Vec::new(),
-                false,
-            )
+            .pump(1, (("auth".into(), "keys".into()), None), 1, false, false)
             .await
     });
     tokio::task::yield_now().await;
@@ -844,7 +838,7 @@ async fn bootstrap_waits_for_a_slow_reader_instead_of_disconnecting() {
     let pumping = hub.clone();
     let task = tokio::spawn(async move {
         let key = (("auth".into(), "keys".into()), None);
-        pumping.pump(1, key, 1, Vec::new(), true).await
+        pumping.pump(1, key, 1, false, true).await
     });
     // The reader stalls while the queue holds more than MAX_EVENTS worth of entries.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1306,7 +1300,7 @@ async fn a_relay_knows_the_head_only_while_its_upstream_does() {
         from: 2,
         ..Default::default()
     };
-    cell.follow(1, follow, Vec::new(), false).await;
+    cell.follow(1, follow, false, false).await;
     until("the next follow", || cell.knows_head(&key)).await;
 
     // An announcement still on its way from the first follow says nothing about the second (`follows.tla`, `unnumbered`).
