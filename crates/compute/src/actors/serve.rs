@@ -199,12 +199,17 @@ impl Actors {
         crate::builtin::verify_kv_actor(&directory.client, actor, &record).await
     }
 
-    async fn admit_d1_purge(&self, actor: &pb::Actor, revision: u64) -> Result<(), Status> {
+    async fn admit_d1_purge(
+        &self,
+        actor: &pb::Actor,
+        owner: &str,
+        revision: u64,
+    ) -> Result<(), Status> {
         let directory = self
             .kv
             .as_ref()
             .ok_or_else(|| Status::unimplemented("D1 purges are not configured"))?;
-        d1::admit_purge(&directory.client, &actor.id, revision).await
+        d1::admit_purge(&directory.client, &actor.id, owner, revision).await
     }
 
     /// Deletes `actor` once `admitted`, answering `payload`, or names the live holder that must do it.
@@ -272,9 +277,9 @@ impl pb::actors_server::Actors for Actors {
             .actor
             .ok_or_else(|| Status::invalid_argument("missing actor"))?;
         if actor == d1::actor(&actor.id)
-            && let Some(revision) = d1::purge_revision(&request.payload)
+            && let Some((owner, revision)) = d1::purge_of(&request.payload)
         {
-            let admitted = self.admit_d1_purge(&actor, revision).await;
+            let admitted = self.admit_d1_purge(&actor, &owner, revision).await;
             let done = pb::HttpResponse {
                 status: 200,
                 ..Default::default()
@@ -364,7 +369,7 @@ impl pb::actors_server::Actors for Actors {
                 redirect: true,
                 ..Default::default()
             },
-            // A purged database's tombstone. Its record may still be active in a replica that lags.
+            // A purged database's actor. Its record may remain, or still be in a replica that lags.
             Err(Error::Volume(volume::Error::Deleted)) if actor.kind == Kind::D1 as i32 => {
                 pb::InvokeReply {
                     holder: Some(self.holder.clone()),
