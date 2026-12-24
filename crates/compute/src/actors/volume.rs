@@ -20,6 +20,8 @@
 //!   an old epoch's tail before a slot takes its appends. The actor host keeps pending pages in its cache, returns no
 //!   storage call before its commit, and drops an instance whose commit failed (`super::storage`, #115 / S-07), so a
 //!   pending write that is later lost never leaves the host (user decision 2026-11-15).
+//!   The first slot asked has 2 s to answer, so a hung node is passed over quickly. A reply can be 200 MiB, so the slots
+//!   after it get the time an entry of that size needs (#215).
 //! - **Placement.** [`slot_nodes`] maps an actor to its slots' nodes through each slot cell's `volume` routing table.
 //!   The `bedrock-compute` binary uses the shared topology and sibling-cell route lookup (#148 / S-20b).
 //!
