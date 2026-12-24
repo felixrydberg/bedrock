@@ -452,6 +452,16 @@ Their bugs broke their invariants, and `reach` broke `NeverClosed` in both `volu
 confirmed after the actor committed something. `pass` is constant without `Closes`, so the other configs keep their state
 spaces.
 
+On 2026-12-24 (#268), on GitHub's runners with 4 workers and an 11 GB heap, `volume-replace` passed: 26,240,849 generated
+and 4,564,781 distinct states, depth 39, 6 minutes. Its bugs broke `NoLostAck` after 22 states, and `reach` broke
+`NeverReplaced`. A first version that also kept the maintainer, `owed` and `copied` where nothing reads them again passed
+too, with 378,692,650 generated and 54,280,872 distinct states, depth 40.
+
+The bugs of `volume-replace-epochs` broke `NoLostAck` too, and its `reach` broke `NeverReplaced`. After #245 joined the
+model, `volume-close-handoff` kept its count above. The full pass of `volume-replace-epochs`, that of
+`volume-close-replace` with its bugs, and `volume-replace` on the joined model had not finished when this was written:
+their results are in the text of [PR 283](https://github.com/felixrydberg/bedrock/pull/283).
+
 ## Cold tier: range databases (S-05, #113)
 
 `volume.tla` keeps one S3 sequence per actor, with SlateDB fencing between maintainers. `volume_cold.tla` checks that

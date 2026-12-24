@@ -151,6 +151,7 @@ async fn compute() {
                                     value: content_type,
                                 }],
                                 body: body.0.try_collect::<Vec<_>>().await?.concat(),
+                                ..Default::default()
                             }),
                             HostReply::Json(json) => panic!("an asset answered {json}"),
                         };

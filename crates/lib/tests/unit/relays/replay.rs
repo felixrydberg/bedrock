@@ -1,6 +1,5 @@
 use super::*;
 use crate::replication::Operation;
-use crate::storage::memory::MemoryEngine;
 
 fn event(dataset: &str, namespace: &str, sequence: u64) -> Event {
     Event {
@@ -240,9 +239,8 @@ fn idle_prune_and_oversized_event_keep_indexes_and_byte_count_consistent() {
 }
 
 #[test]
-fn rebuild_discards_corrupt_replay_preserves_other_data_and_accepts_new_history() {
+fn rebuild_discards_corrupt_replay_and_accepts_new_history() {
     let engine = Arc::new(MemoryEngine::new("replay"));
-    engine.put(b"other-dataset", b"preserved").unwrap();
     let replay = Replay::open(engine.clone(), ReplayConfig::default()).unwrap();
     let original = event("auth", "n", 1);
     replay.append(&original, 0).unwrap();
@@ -259,10 +257,6 @@ fn rebuild_discards_corrupt_replay_preserves_other_data_and_accepts_new_history(
     assert!(replay.healthy());
     assert_eq!(replay.bytes(), 0);
     assert!(replay.ranges("auth", "n").is_empty());
-    assert_eq!(
-        engine.get(b"other-dataset").unwrap(),
-        Some(b"preserved".to_vec())
-    );
     let next = event("auth", "n", 2);
     replay.append(&next, 1).unwrap();
     assert_eq!(replay.ranges("auth", "n"), [(2, 2)]);
@@ -304,6 +298,11 @@ impl StorageEngine for RebuildFault {
         self.inner.snapshot()
     }
     fn restore(&self, from: &dyn crate::storage::Snapshot) -> StorageResult<()> {
+        if self.fail_write.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(StorageError::Unavailable(context(
+                "injected rebuild write failure",
+            )));
+        }
         self.inner.restore(from)
     }
     fn disk_usage(&self) -> StorageResult<u64> {
@@ -346,7 +345,7 @@ fn failed_rebuild_write_or_health_keeps_cache_disabled_until_success() {
     assert!(!replay.healthy());
     assert_eq!(replay.bytes(), retained_bytes);
     engine.fail_health.store(false, Ordering::Relaxed);
-    // Successful prefix deletion and health clear the old failure together.
+    // A successful restore and health clear the old failure together.
     replay.rebuild().unwrap();
     assert!(replay.healthy());
     assert_eq!(replay.bytes(), 0);

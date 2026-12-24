@@ -18,7 +18,7 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 #[path = "support/websockets.rs"]
 #[allow(dead_code)] // Shared fixture controls are exercised by sibling contract tests.
 mod support;
-use support::{Fixture, actor};
+use support::{Fixture, actor, offered, switching};
 
 type Socket = WebSocketStream<tokio::net::TcpStream>;
 #[derive(Default)]
@@ -82,18 +82,6 @@ impl Instance for Object {
         if let Event::Socket(event) = &event {
             let connection = event.connection.as_ref().unwrap();
             match pb::socket_event::Kind::try_from(event.kind).unwrap() {
-                pb::socket_event::Kind::Open => {
-                    self.backend
-                        .opened
-                        .lock()
-                        .unwrap()
-                        .push(connection.id.clone());
-                    if self.backend.gate_open.swap(false, Ordering::SeqCst) {
-                        self.backend.entered.notify_one();
-                        self.backend.resume.notified().await;
-                    }
-                    return Ok(Vec::new());
-                }
                 pb::socket_event::Kind::Message => {
                     let data = &event.frame.as_ref().unwrap().data;
                     self.backend.messages.fetch_add(1, Ordering::SeqCst);
@@ -108,6 +96,18 @@ impl Instance for Object {
                 }
                 _ => return Ok(Vec::new()),
             }
+        }
+        if let Event::Request(request) = &event
+            && let Some(connection) = offered(&request.payload)
+        {
+            let id = connection.id.clone();
+            sockets.accept(connection).await?;
+            self.backend.opened.lock().unwrap().push(id);
+            if self.backend.gate_open.swap(false, Ordering::SeqCst) {
+                self.backend.entered.notify_one();
+                self.backend.resume.notified().await;
+            }
+            return Ok(switching());
         }
         let connections = sockets.connections().await?;
         self.backend.trace.lock().unwrap().push(format!(
@@ -283,16 +283,16 @@ async fn scenario() -> Vec<String> {
     tokio::time::timeout(Duration::from_secs(3), async {
         tokio::select! {
             biased;
-            _ = &mut opening => panic!("upgrade completed before the blocked Open handler entered"),
+            _ = &mut opening => panic!("upgrade completed before the blocked accepting event entered"),
             () = backend.entered.notified() => {},
         }
     })
     .await
-    .expect("neither Open handler entry nor upgrade completion occurred");
+    .expect("neither the accepting event nor the upgrade completed");
     backend.resume.notify_one();
     let mut a = tokio::time::timeout(Duration::from_secs(3), opening)
         .await
-        .expect("upgrade did not finish after the Open gate was released")
+        .expect("upgrade did not finish after the accepting event was released")
         .unwrap();
     let first_id = backend.opened.lock().unwrap()[0].clone();
     assert!(
@@ -731,17 +731,21 @@ mod handlers {
     use bedrock_compute::sandbox::test::TestSandbox;
     use bedrock_compute::sandbox::{
         Call, HostChannel, HostOp, HostReply, SandboxExecutor, Services, SocketEffect, Statement,
+        Target,
     };
     use bedrock_lib::actors::ActorNamespace;
     use bedrock_lib::cdn::Hash;
-    use bedrock_lib::deploy::Deployment;
+    use bedrock_lib::deploy::{self, Binding, Deployment, Settings, State};
     use prost::bytes::Bytes;
 
     const BUNDLES: [&[u8]; 3] = [b"v1", b"v2", b"v3"];
 
-    /// The active deployment, by its index in [`BUNDLES`].
+    /// The active deployment, by its index in [`BUNDLES`], and the Gateway of its objects' stubs.
     #[derive(Default)]
-    struct Platform(AtomicUsize);
+    struct Platform(
+        AtomicUsize,
+        std::sync::OnceLock<Arc<bedrock_gateway::actors::Router>>,
+    );
 
     #[async_trait]
     impl Services for Platform {
@@ -758,22 +762,68 @@ mod handlers {
             let at = self.0.load(Ordering::SeqCst);
             Ok((at.to_string(), at as u64 + 1))
         }
-        async fn deployment(&self, _: &str, id: &str, _: u64) -> Result<Deployment, Error> {
-            Ok(Deployment {
-                bundle: Hash::of(BUNDLES[id.parse::<usize>().unwrap()]).0.to_vec(),
-                owner: "tenant".into(),
-                ..Default::default()
-            })
+        async fn deployment(&self, worker: &str, id: &str, _: u64) -> Result<Deployment, Error> {
+            Ok(deployment(worker, id))
         }
         async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
             let bundle = BUNDLES.into_iter().find(|code| Hash::of(code) == *hash);
             Ok(Bytes::from_static(bundle.unwrap()))
         }
-        async fn call(&self, _: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
-            unreachable!("no stubs")
+        async fn call(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
+            let gateway = self.1.get().expect("a Gateway for stubs");
+            let sent = gateway.route(request).await;
+            sent.map_err(|status| Error::Handler(status.to_string()))
         }
         async fn kv(&self, _: &str, _: &str, _: KvOp, _: &[u8]) -> Result<Vec<u8>, Error> {
             unreachable!("no KV")
+        }
+    }
+
+    /// Worker `w` of `tenant` and Worker `intruder` of `other`, both bound to the one namespace.
+    fn deployment(worker: &str, id: &str) -> Deployment {
+        let settings = Settings {
+            bindings: vec![Binding {
+                name: "ROOM".into(),
+                durable_object: actor().namespace,
+                region: "eu".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        Deployment {
+            worker_id: worker.into(),
+            state: State::Live as i32,
+            worker_first: vec!["/*".into()],
+            bundle: Hash::of(BUNDLES[id.parse::<usize>().unwrap()]).0.to_vec(),
+            settings: settings.encode_to_vec(),
+            owner: if worker == "w" { "tenant" } else { "other" }.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Worker code: passes the client's request to the object, or forges an answer.
+    async fn worker(call: Call, host: Arc<dyn HostChannel>) -> Result<pb::HttpResponse, Error> {
+        let Call::Fetch(request) = call else {
+            panic!("{call:?}")
+        };
+        if request.url.ends_with("/forge") {
+            return Ok(pb::HttpResponse {
+                status: 101,
+                accepted: true,
+                ..Default::default()
+            });
+        }
+        let fetch = HostOp::Fetch {
+            binding: "ROOM".into(),
+            id: actor().id,
+            method: request.method,
+            url: request.url,
+            headers: vec![("upgrade".into(), "websocket".into())],
+            socket: None,
+        };
+        match host.handle(fetch, Bytes::new()).await? {
+            HostReply::Response(response) => Ok(response),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -793,9 +843,53 @@ mod handlers {
         host: &dyn HostChannel,
         effects: Vec<(String, SocketEffect)>,
     ) -> Result<(), Error> {
-        host.handle(HostOp::SocketEffects { effects }, Bytes::new())
-            .await
-            .map(drop)
+        let op = HostOp::SocketEffects {
+            effects,
+            accept: None,
+            socket: None,
+        };
+        host.handle(op, Bytes::new()).await.map(drop)
+    }
+
+    /// Accepts `request`'s WebSocket as the shim does: with what the event did to it, in one last op.
+    async fn accept(
+        host: &dyn HostChannel,
+        request: pb::HttpRequest,
+    ) -> Result<pb::HttpResponse, Error> {
+        let id = request.socket.unwrap().id;
+        let effects = match request.url.ends_with("/hello") {
+            true => vec![
+                (id.clone(), SocketEffect::Attachment("ann".into())),
+                (id, SocketEffect::Text("welcome".into())),
+            ],
+            false => vec![],
+        };
+        let op = HostOp::SocketEffects {
+            effects,
+            accept: Some(vec!["tag".into()]),
+            socket: None,
+        };
+        host.handle(op, Bytes::new()).await?;
+        if request.url.ends_with("/fail") {
+            return Err(Error::Handler("failed after it accepted".into()));
+        }
+        Ok(pb::HttpResponse {
+            status: 101,
+            headers: vec![
+                header("x-room", "1"),
+                // The Gateway's own, whatever a Worker says.
+                header("sec-websocket-accept", "forged"),
+                header("transfer-encoding", "chunked"),
+            ],
+            ..Default::default()
+        })
+    }
+
+    fn header(name: &str, value: &str) -> pb::Header {
+        pb::Header {
+            name: name.into(),
+            value: value.into(),
+        }
     }
 
     /// Tells every socket `from` and its attachment.
@@ -908,6 +1002,11 @@ mod handlers {
                 tell(&*host, "rpc").await?;
                 Ok(pb::HttpResponse::default())
             }
+            Call::Fetch(request) if request.url.ends_with("/plain") => Ok(pb::HttpResponse {
+                status: 200,
+                ..Default::default()
+            }),
+            Call::Fetch(request) if request.socket.is_some() => accept(&*host, request).await,
             // Answers the log; a POST also tells every socket its attachment and sets an alarm.
             Call::Fetch(request) => {
                 sql(&*host, CREATE).await?;
@@ -982,7 +1081,8 @@ mod handlers {
         }
     }
 
-    pub async fn scenario() {
+    /// The objects, whose `hang` and `mark` messages notify, and their Workers.
+    async fn start(limits: Limits) -> (Fixture, Arc<Platform>, Arc<Notify>) {
         let platform = Arc::new(Platform::default());
         let hung = Arc::new(Notify::new());
         let mut sandbox = TestSandbox::default();
@@ -990,11 +1090,129 @@ mod handlers {
             let hung = hung.clone();
             sandbox.code.insert(
                 bundle.to_vec(),
-                Arc::new(move |_, call, host| Box::pin(room(bundle, call, host, hung.clone()))),
+                Arc::new(move |target, call, host| match target {
+                    Target::Worker => Box::pin(worker(call, host)),
+                    _ => Box::pin(room(bundle, call, host, hung.clone())),
+                }),
             );
         }
         let executor = SandboxExecutor::new(Arc::new(sandbox), platform.clone());
-        let fixture = Fixture::new(Arc::new(executor), Limits::default()).await;
+        let fixture = Fixture::new(Arc::new(executor), limits).await;
+        let _ = platform.1.set(fixture.gateways[0].router.clone());
+        (fixture, platform, hung)
+    }
+
+    /// Opens a WebSocket to `worker` through the public listener, or answers the status it got instead.
+    async fn open(address: &str, worker: &str, path: &str) -> Result<Socket, u16> {
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let request = hyper::Request::builder()
+            .uri(format!("ws://{address}{path}"))
+            .header("Host", format!("{worker}.workers.test"))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(())
+            .unwrap();
+        match tokio_tungstenite::client_async(request, stream).await {
+            Ok((socket, response)) => {
+                assert_eq!(response.headers()["x-room"], "1");
+                assert!(!response.headers().contains_key("transfer-encoding"));
+                Ok(socket)
+            }
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                Err(response.status().as_u16())
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// #267's acceptance: a client reaches an object of a deployed Worker through the public listener, also after the
+    /// object slept, and no Worker opens a socket on another tenant's object or without one.
+    pub async fn public() {
+        let (fixture, _platform, _) = start(Limits::default()).await;
+        for (worker, id) in [("w", "0"), ("intruder", "1")] {
+            fixture.record(deploy::active_key(worker).unwrap(), id.into());
+            let record = deployment(worker, id).encode_to_vec();
+            fixture.record(deploy::deployment_key(id).unwrap(), record);
+        }
+        // Far shorter than the socket's life: only a connection that is still HTTP ends with it.
+        let lifetime = Duration::from_secs(5);
+        let address = fixture.gateways[0].public("workers.test", lifetime).await;
+
+        // What the accepting event sent and attached reaches the socket.
+        let mut client = open(&address, "w", "/hello").await.unwrap();
+        receive(&mut client, "welcome").await;
+        say(&mut client, "one").await;
+        receive(&mut client, "v1:1:ann").await;
+        wait_asleep(&fixture, 0).await;
+        say(&mut client, "two").await;
+        receive(&mut client, "v1:2:one").await;
+
+        // Another tenant's Worker, a forged 101 and an event that fails after it accepted open nothing. An object may
+        // also answer without accepting.
+        for (worker, path, status) in [
+            ("intruder", "/hello", 502),
+            ("w", "/forge", 502),
+            ("w", "/fail", 502),
+            ("w", "/plain", 200),
+        ] {
+            let refused = open(&address, worker, path).await.map(drop);
+            assert_eq!(refused, Err(status), "{worker} {path}");
+        }
+        assert_eq!(
+            fetch(&fixture, 0, "POST").await.unwrap(),
+            r#"[["one"],["two"]]"#
+        );
+        receive(&mut client, "all:two").await;
+    }
+
+    /// Between the commit and the client's 101 (#267): a broadcast already reaches the new socket, and a client that
+    /// leaves is one `webSocketError` for the object, which then no longer holds it.
+    pub async fn before_the_answer() {
+        let (fixture, _platform, _) = start(Limits::default()).await;
+        let gateway = &fixture.gateways[0];
+        let mut other = connect(&fixture.gateways[1].address).await;
+        gateway.endpoint.hold_answers.store(true, Ordering::SeqCst);
+
+        let address = gateway.address.clone();
+        let opening = tokio::spawn(async move { connect(&address).await });
+        gateway.endpoint.answer_held.notified().await;
+        fetch(&fixture, 0, "POST").await.unwrap();
+        gateway.endpoint.release_answer.notify_one();
+        let mut client = opening.await.unwrap();
+        receive(&mut client, "all:").await;
+        receive(&mut other, "all:").await;
+        receive(&mut client, "alarm:").await;
+        receive(&mut other, "alarm:").await;
+
+        let address = gateway.address.clone();
+        let leaving = tokio::spawn(async move { connect(&address).await });
+        gateway.endpoint.answer_held.notified().await;
+        leaving.abort();
+        let _ = leaving.await;
+        gateway.endpoint.release_answer.notify_one();
+        logged(&fixture, 0, "left:").await;
+
+        // Stopping tells the clients and their objects before it returns.
+        gateway.endpoint.hold_answers.store(false, Ordering::SeqCst);
+        let sockets = gateway.endpoint.current.lock().unwrap().clone();
+        let (_, closed) = tokio::join!(sockets.drain(), client.next());
+        match closed {
+            Some(Ok(Message::Close(Some(frame)))) => assert_eq!(u16::from(frame.code), 1001),
+            other => panic!("{other:?}"),
+        }
+        let log = log(&fixture, 0).await.unwrap();
+        assert_eq!(
+            log, r#"[["left:"],["left:"]]"#,
+            "the lost client, then the closed one"
+        );
+        fetch(&fixture, 0, "POST").await.unwrap();
+        receive(&mut other, "all:").await;
+    }
+
+    pub async fn scenario() {
+        let (fixture, platform, hung) = start(Limits::default()).await;
         let mut a = connect(&fixture.gateways[0].address).await;
         let mut b = connect(&fixture.gateways[1].address).await;
         say(&mut a, "one").await;
@@ -1105,10 +1323,39 @@ async fn customer_handlers_run_once_and_reply_after_their_writes() {
     handlers::scenario().await;
 }
 
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn a_client_reaches_an_object_through_the_public_listener() {
+    handlers::public().await;
+}
+
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn a_socket_belongs_to_its_object_before_the_client_has_its_answer() {
+    handlers::before_the_answer().await;
+}
+
 #[cfg(madsim)]
 #[test]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn customer_handlers_run_once_and_reply_after_their_writes() {
+    simulate(handlers::scenario);
+}
+
+#[cfg(madsim)]
+#[test]
+fn a_client_reaches_an_object_through_the_public_listener() {
+    simulate(handlers::public);
+}
+
+#[cfg(madsim)]
+#[test]
+fn a_socket_belongs_to_its_object_before_the_client_has_its_answer() {
+    simulate(handlers::before_the_answer);
+}
+
+#[cfg(madsim)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn simulate<F: Future<Output = ()> + Send + 'static>(scenario: fn() -> F) {
     for seed in 1..=3 {
         // Debug builds of the nested futures need more than a test thread's stack.
         std::thread::Builder::new()
@@ -1122,7 +1369,7 @@ fn customer_handlers_run_once_and_reply_after_their_writes() {
                         .create_node()
                         .ip("10.8.0.1".parse().unwrap())
                         .build()
-                        .spawn(handlers::scenario())
+                        .spawn(scenario())
                         .await
                         .unwrap();
                 });

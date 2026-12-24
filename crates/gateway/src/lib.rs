@@ -326,7 +326,7 @@ impl Gateway {
         self
     }
 
-    /// Live socket owner, mountable on the future public listener.
+    /// Holds the WebSockets of the public listener's clients.
     pub fn sockets(&self) -> Option<Arc<sockets::Sockets>> {
         self.sockets.clone()
     }
@@ -789,32 +789,37 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
     let mut public_app =
         axum::Router::new().fallback(|| async { axum::http::StatusCode::NOT_FOUND });
     if let Role::Cell(cell) = &gateway.role {
-        let deployments = Arc::new(deployments::Deployments::new(
-            &admin,
-            client.clone(),
-            peers.clone(),
-            config.deployments_domain.as_deref(),
-            config.asset_cache_mb,
-        ));
-        public_app = axum::Router::new().fallback(move |request: axum::extract::Request| {
-            let deployments = deployments.clone();
-            async move { deployments.serve(request).await }
-        });
         let home = Location {
             region: config.node.location.region.clone(),
             dc: config.node.location.dc.clone(),
             cell: cell.clone(),
         };
-        let router = actors::Router::new(&admin, client, peers.clone(), home, config.actor_cache);
+        let router = actors::Router::new(
+            &admin,
+            client.clone(),
+            peers.clone(),
+            home,
+            config.actor_cache,
+        );
         gateway = gateway.with_actors(router);
-        gateway.sockets = Some(Arc::new(
+        let sockets = Arc::new(
             sockets::Sockets::new(
                 member(&config.node),
                 gateway.router.as_ref().unwrap().clone(),
                 config.sockets.clone(),
             )
             .map_err(|e| ConfigError(e.to_string()))?,
+        );
+        gateway.sockets = Some(sockets.clone());
+        let deployments = Arc::new(deployments::Deployments::new(
+            &admin,
+            client,
+            peers.clone(),
+            sockets,
+            config.deployments_domain.as_deref(),
+            config.asset_cache_mb,
         ));
+        public_app = deployments.router();
     }
     if let (Some(session), Some(engine)) = (&session, keys_engine) {
         gateway = gateway.with_keys(session.proven(), engine);
@@ -867,7 +872,8 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         );
     let router = router.add_optional_service(gateway.sockets().map(|sockets| {
         bedrock_lib::volume::sockets_server::SocketsServer::from_arc(sockets)
-            .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
+            // One event's effects, and room for the framing or a lookup's IDs.
+            .max_decoding_message_size(config.sockets.effect_bytes + (256 << 10))
             .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
     }));
     let mut server = bedrock_lib::transport::serve(router, config.node.listen, tls);
@@ -898,9 +904,23 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         }
     };
     admin.set_ready(false);
-    if let Some(session) = session {
-        session.drain().await;
-    }
+    let sockets = gateway.sockets();
+    let drained = async {
+        tokio::join!(
+            async {
+                if let Some(sockets) = sockets {
+                    sockets.drain().await;
+                }
+            },
+            async {
+                if let Some(session) = session {
+                    session.drain().await;
+                }
+            },
+        );
+    };
+    // The objects' callbacks may still need a new connection.
+    server.serve_while(drained).await;
     server.close().await;
     public.abort();
     tracing::info!("shutting down");
