@@ -19,8 +19,8 @@
 //!
 //! Limits (S-26, Linux only): a watchdog kills the process when its anonymous and swapped memory passes the bundle's
 //! limit by [`RUNTIME_MB`], when its main thread burns the CPU stall limit without answering a ping, or when code an event
-//! left behind (workerd's own `waitUntil`) keeps burning CPU with no call in progress. An rlimit set once it listens
-//! catches a single allocation between two looks. workerd can enforce none of these itself.
+//! left behind (workerd's own `waitUntil`) keeps burning CPU with no call in progress. An rlimit set once it has
+//! loaded catches a single allocation between two looks. workerd can enforce none of these itself.
 // Adapter code: the bundle's files and the workerd child process are OS resources by design (B-23a); the module is not
 // built under madsim.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -30,7 +30,7 @@ use std::convert::Infallible;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -56,6 +56,8 @@ const SHIM: &str = include_str!("shim.js");
 const START: Duration = Duration::from_secs(10);
 /// How often the watchdog looks at a process that ran since its last look.
 const WATCH: Duration = Duration::from_millis(100);
+/// [`WATCH`] until it has loaded, with no rlimit yet: code can fill about 20 MiB in it, ten times that in [`WATCH`].
+const WATCH_LOAD: Duration = Duration::from_millis(10);
 /// The memory allowed above a bundle's limit for the runtime itself.
 const RUNTIME_MB: u64 = 64;
 /// The CPU a process burns after an answered ping before it is pinged again: more than a ping costs, so an idle process
@@ -168,6 +170,7 @@ impl Sandbox for Workerd {
             next: Arc::default(),
             server: None,
             watchdog: None,
+            reported: AtomicBool::new(false),
         };
         let dir = process.dir.clone();
         let settings = &bundle.settings;
@@ -241,23 +244,25 @@ impl Sandbox for Workerd {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        backstop(pid, memory);
         // It listens before it has run the bundle's top level: wait for that too, so a kill while loading fails the
         // launch. The stall limit runs out first, so code that spins there is stopped by it, not retried on another host.
         let deadline = deadline + limits.cpu_stall();
         let loaded = tokio::time::timeout_at(deadline, ping(&process.dir)).await;
-        if let Some(limit) = process.limit_hit().await {
-            return Err(Error::Limit(limit));
-        }
         if !matches!(loaded, Ok(Ok(()))) {
+            process.exiting().await;
+            if let Some(limit) = process.limit_hit().await {
+                return Err(Error::Limit(limit));
+            }
             let log = std::fs::read_to_string(process.dir.join("log")).unwrap_or_default();
             return Err(Error::Handler(format!("workerd did not start: {log}")));
         }
+        // Not before: a process may listen before V8 has mapped its half a GiB, which would then count against it.
+        backstop(pid, memory);
         Ok(Arc::new(process))
     }
 }
 
-/// Limits the process's data segment to what it has mapped once started plus twice its limit and 256 MiB, as a
+/// Limits the process's data segment to what it has mapped once loaded plus twice its limit and 256 MiB, as a
 /// backstop: it counts mapped bytes, well above the used ones the watchdog counts.
 #[cfg(target_os = "linux")]
 fn backstop(pid: u32, memory_mb: u64) {
@@ -343,10 +348,11 @@ async fn watchdog(
     let (mut seen, mut answered) = (Duration::ZERO, Duration::ZERO);
     // Dropped with the process, which aborts it.
     let mut pinged: Option<(tokio::task::JoinSet<()>, Duration)> = None;
-    // The calls started so far, and when and at what CPU time the last one was seen running.
+    // The calls started so far (`MAX` while any runs), and when and at what CPU time the last one ended at the latest.
     let (mut count, mut last) = (0, None);
     loop {
-        tokio::time::sleep(WATCH).await;
+        let loading = answered.is_zero();
+        tokio::time::sleep(if loading { WATCH_LOAD } else { WATCH }).await;
         let exited = child
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -364,17 +370,21 @@ async fn watchdog(
             pinged = None;
             answered = now;
         }
-        let begun = started.load(Ordering::Relaxed);
-        if std::mem::replace(&mut count, begun) != begun
-            || !calls
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty()
-        {
+        let idle = calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty();
+        let begun = if idle {
+            started.load(Ordering::Relaxed)
+        } else {
+            u64::MAX
+        };
+        if std::mem::replace(&mut count, begun) != begun || !idle {
             last = Some((bedrock_lib::monotonic_now(), now));
         }
         // Nothing ran, so nothing was allocated or stalled.
-        if std::mem::replace(&mut seen, now) == now {
+        let before = std::mem::replace(&mut seen, now);
+        if before == now {
             continue;
         }
         if status_kib(pid, &["RssAnon:", "VmSwap:"]).is_some_and(|used| used > memory_kib) {
@@ -385,9 +395,10 @@ async fn watchdog(
             return kill(Limit::Cpu);
         }
         match &pinged {
-            Some((_, sent)) if now.saturating_sub(*sent) > stall => return kill(Limit::Cpu),
+            // Over it at the last look too: a host that was held up itself has read an answer by now.
+            Some((_, sent)) if before.saturating_sub(*sent) > stall => return kill(Limit::Cpu),
             // Until it has its socket it runs no code of the bundle.
-            None if now.saturating_sub(answered) > PING_AFTER
+            None if (answered.is_zero() || now.saturating_sub(answered) > PING_AFTER)
                 && dir.join("worker.sock").exists() =>
             {
                 let dir = dir.clone();
@@ -478,16 +489,51 @@ struct Process {
     next: Arc<AtomicU64>,
     server: Option<tokio::task::JoinHandle<()>>,
     watchdog: Option<tokio::task::JoinHandle<()>>,
+    /// Whether [`Process::own_death`] has warned of it.
+    reported: AtomicBool,
 }
 
 impl Process {
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
         self.child.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// The limit a process that died on its own passed, read from its log: V8 at its heap cap, or an allocation the
+    /// backstop refused. A death with no such sign is warned of, once. `None` while it runs.
+    fn own_death(&self) -> Option<Limit> {
+        use std::io::{Read, Seek, SeekFrom};
+        let status = self.lock().as_mut()?.try_wait().ok()??;
+        let mut tail = Vec::new();
+        if let Ok(mut log) = std::fs::File::open(self.dir.join("log")) {
+            let end = log.seek(SeekFrom::End(0)).unwrap_or_default();
+            let _ = log.seek(SeekFrom::Start(end.saturating_sub(64 << 10)));
+            let _ = log.read_to_end(&mut tail);
+        }
+        let tail = String::from_utf8_lossy(&tail);
+        let limit = [
+            "JavaScript heap out of memory",
+            "Fatal process out of memory",
+            "Fatal JavaScript out of memory",
+            "Cannot allocate memory",
+        ]
+        .iter()
+        .any(|sign| tail.contains(sign))
+        .then_some(Limit::Memory);
+        if limit.is_none() && !self.reported.swap(true, Ordering::Relaxed) {
+            // The last few KiB are enough to tell why.
+            let end = &tail[tail.floor_char_boundary(tail.len().saturating_sub(4 << 10))..];
+            tracing::warn!(%status, log = %end, "workerd died without passing a limit");
+        }
+        limit
+    }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
+        // One that died since its last call is told of here, before it is killed below.
+        if self.stopped.get().is_none() {
+            self.own_death();
+        }
         if let Some(mut child) = self.lock().take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -536,26 +582,7 @@ impl Loaded for Process {
         if let Some(limit) = self.stopped.get() {
             return Some(*limit);
         }
-        if self.alive() {
-            return None;
-        }
-        // It died on its own: V8 at its heap cap, or an allocation the backstop refused, each saying so in the log.
-        use std::io::{Read, Seek, SeekFrom};
-        let mut log = std::fs::File::open(self.dir.join("log")).ok()?;
-        let end = log.seek(SeekFrom::End(0)).ok()?;
-        log.seek(SeekFrom::Start(end.saturating_sub(64 << 10)))
-            .ok()?;
-        let mut tail = Vec::new();
-        log.read_to_end(&mut tail).ok()?;
-        let tail = String::from_utf8_lossy(&tail);
-        [
-            "JavaScript heap out of memory",
-            "Fatal process out of memory",
-            "Cannot allocate memory",
-        ]
-        .iter()
-        .any(|sign| tail.contains(sign))
-        .then_some(Limit::Memory)
+        self.own_death()
     }
 
     async fn release(&self, target: &Target) {
@@ -632,6 +659,16 @@ impl Loaded for Process {
 }
 
 impl Process {
+    /// Gives a process that broke a connection the time to exit, if it is dying.
+    async fn exiting(&self) {
+        for _ in 0..20 {
+            if !self.alive() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// [`send`] to this process. A broken connection is answered once a dying process has exited, so that
     /// [`Loaded::alive`] and [`Loaded::limit_hit`] know.
     async fn send(
@@ -642,12 +679,7 @@ impl Process {
     ) -> Result<pb::HttpResponse, Error> {
         let sent = send(&self.dir, target, request, meta).await;
         if sent.is_err() {
-            for _ in 0..20 {
-                if !self.alive() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            self.exiting().await;
         }
         let (parts, body) = sent?;
         if parts.headers.contains_key("bedrock-error") {
