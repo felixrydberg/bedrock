@@ -916,12 +916,18 @@ mod handlers {
         const CREATE: &str = "CREATE TABLE IF NOT EXISTS log (text TEXT)";
         match call {
             Call::Socket(event) => {
-                let id = event.connection.unwrap().id;
+                let connection = event.connection.unwrap();
+                let (id, whole) = (connection.id.clone(), connection.encode_to_vec());
                 let before = String::from_utf8(event.attachment).unwrap();
                 let text = match event.frame {
                     Some(frame) => String::from_utf8(frame.data).unwrap(),
                     None => format!("left:{before}"),
                 };
+                if text == "who" {
+                    let staged = [SocketEffect::Blob(whole), SocketEffect::Text(before)];
+                    effects(&*host, staged.map(|e| (id.clone(), e)).into()).await?;
+                    return Ok(pb::HttpResponse::default());
+                }
                 if text == "unwritten" {
                     // The failed write is ignored: only the output gate holds it back.
                     let early = SocketEffect::Text("early".into());
@@ -1233,9 +1239,30 @@ mod handlers {
         };
         let awake = fixture.hosts[0].acquire(&actor()).await.unwrap();
         awake.request(call).await.unwrap();
-        drop(awake);
         receive(&mut a, "rpc:two").await;
         receive(&mut b, "rpc:").await;
+
+        // The method call read `b`'s attachment, so an event with an older one shows the handler what it read.
+        say(&mut b, "who").await;
+        let Some(Ok(Message::Binary(connection))) = b.next().await else {
+            panic!("no connection")
+        };
+        receive(&mut b, "").await;
+        let connection = pb::SocketConnection::decode(connection.as_ref()).unwrap();
+        let older = pb::SocketEvent {
+            connection: Some(connection),
+            kind: pb::socket_event::Kind::Message as i32,
+            frame: Some(pb::SocketFrame {
+                data: b"who".to_vec(),
+                text: true,
+            }),
+            attachment: b"older".to_vec(),
+            ..Default::default()
+        };
+        awake.socket(older).await.unwrap();
+        drop(awake);
+        assert!(matches!(b.next().await, Some(Ok(Message::Binary(_)))));
+        receive(&mut b, "").await;
 
         // A new deployment runs the next message; the sockets stay.
         platform.0.store(1, Ordering::SeqCst);

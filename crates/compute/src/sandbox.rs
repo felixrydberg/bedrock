@@ -806,12 +806,19 @@ impl SandboxExecutor {
         worker: &str,
         mut id: String,
         mut revision: u64,
+        owner: Option<&str>,
     ) -> Result<(Load, String, u64, Deployment), Error> {
         // A pinned ID comes with the revision its caller saw it active at.
         if id.is_empty() {
             (id, revision) = self.services.active(worker, revision).await?;
         }
         let deployment = self.services.deployment(worker, &id, revision).await?;
+        // Before anything of it is read or launched.
+        if owner.is_some_and(|owner| owner != deployment.owner) {
+            return Err(Error::Unsupported(format!(
+                "Worker {worker} is another owner's"
+            )));
+        }
         let hash = deployment
             .bundle()
             .ok_or_else(|| Error::Unsupported(format!("Worker {worker} deploys no bundle")))?;
@@ -849,12 +856,20 @@ impl SandboxExecutor {
         restart: Option<(String, u64)>,
     ) -> Result<Running, Error> {
         let mut object = None;
-        let (target, worker, deployment, min_revision, storage) = match spec {
+        let (target, worker, deployment, min_revision, owner, storage) = match spec {
             ExecutionSpec::Worker {
                 worker,
                 deployment,
                 min_revision,
-            } => (Target::Worker, worker, deployment, min_revision, None),
+                owner,
+            } => (
+                Target::Worker,
+                worker,
+                deployment,
+                min_revision,
+                owner,
+                None,
+            ),
             ExecutionSpec::Actor { actor, storage } => {
                 if ![Kind::Do as i32, Kind::Workflow as i32].contains(&actor.kind) {
                     return Err(Error::Unsupported(format!(
@@ -875,28 +890,26 @@ impl SandboxExecutor {
                     instance: self.instances.fetch_add(1, Ordering::Relaxed),
                     workflow: actor.kind == Kind::Workflow as i32,
                 };
-                object = Some((actor.namespace, namespace.owner));
+                // Another tenant's code must not run over the namespace's storage.
+                let owner = Some(namespace.owner);
+                object = Some(actor.namespace);
                 let (deployment, revision) = restart.unwrap_or_default();
                 (
                     target,
                     namespace.worker,
                     deployment,
                     revision,
+                    owner,
                     Some(storage),
                 )
             }
         };
-        let started = self.load(&worker, deployment, min_revision).await;
-        let started = started.and_then(|started| match &object {
-            // Another tenant's code must not run over the namespace's storage.
-            Some((_, owner)) if *owner != started.3.owner => Err(Error::Unsupported(
-                "the Worker is not of the namespace's owner".into(),
-            )),
-            _ => Ok(started),
-        });
+        let started = self
+            .load(&worker, deployment, min_revision, owner.as_deref())
+            .await;
         let ((loaded, settings), deployment_id, revision, record) =
             started.map_err(|error| match &object {
-                Some((id, _)) => not_started(id, &worker, &error),
+                Some(id) => not_started(id, &worker, &error),
                 None => error,
             })?;
         let id = match &target {
@@ -916,7 +929,7 @@ impl SandboxExecutor {
             attachments: BTreeMap::new(),
             target,
             host: Arc::new(Host {
-                object: object.map(|(namespace, _)| namespace).zip(id),
+                object: object.zip(id),
                 storage,
                 settings,
                 deployment_id,
@@ -962,8 +975,8 @@ struct Running {
     rpc: String,
     /// The running event's.
     sockets: Option<Arc<EventSockets>>,
-    /// The attachments set in this wake, also by an earlier deployment's code: an event that waited at the input gate may
-    /// bring an older one.
+    /// The attachments set or read in this wake, also by an earlier deployment's code: an event that waited at the input
+    /// gate may bring an older one.
     // ponytail: one for each socket that had one, until its terminal event or the wake's end; drop them with the roster
     // if a wake outlives many sockets whose Gateway was lost.
     attachments: BTreeMap<String, Vec<u8>>,
@@ -972,6 +985,8 @@ struct Running {
 /// An event's way to its [`Context`], which only the event's own future may use.
 struct EventSockets {
     asks: mpsc::UnboundedSender<Ask>,
+    /// The last lookup's answer.
+    read: Mutex<Arc<[Connection]>>,
     effects: Mutex<Vec<pb::SocketEffect>>,
     limits: Option<bedrock_lib::websockets::Limits>,
 }
@@ -999,6 +1014,7 @@ impl EventSockets {
 
     async fn list(&self) -> Result<Json, Error> {
         let connections = self.ask(Ask::List).await?;
+        *self.read.lock().unwrap_or_else(PoisonError::into_inner) = connections.clone();
         Ok(connections
             .iter()
             .filter(|c| c.outcome == pb::SocketOutcome::Accepted)
@@ -1203,6 +1219,7 @@ impl Instance for Running {
         let (asks, mut asked) = mpsc::unbounded_channel();
         let sockets = Arc::new(EventSockets {
             asks,
+            read: Mutex::default(),
             effects: Mutex::default(),
             limits: context.limits().cloned(),
         });
@@ -1259,7 +1276,19 @@ impl Instance for Running {
                 reply = run => reply,
                 () = answer => unreachable!("`sockets` holds a sender"),
             }
-        }?;
+        };
+        // Also what a failed event read. An older value, or one set in this wake, stays.
+        let read =
+            std::mem::take(&mut *sockets.read.lock().unwrap_or_else(PoisonError::into_inner));
+        for c in read
+            .iter()
+            .filter(|c| c.outcome == pb::SocketOutcome::Accepted)
+        {
+            self.attachments
+                .entry(c.reference.id.clone())
+                .or_insert_with(|| c.attachment.clone());
+        }
+        let reply = reply?;
         let effects = std::mem::take(
             &mut *sockets
                 .effects
@@ -1324,12 +1353,7 @@ impl Instance for Running {
             .collect();
     }
 
-    async fn queue(&mut self, owner: &str, batch: &Batch) -> Result<Vec<MessageOutcome>, Error> {
-        if self.host.record.owner != owner {
-            return Err(Error::Refused(
-                "the consumer is another owner's Worker".into(),
-            ));
-        }
+    async fn queue(&mut self, batch: &Batch) -> Result<Vec<MessageOutcome>, Error> {
         let batch = Arc::new(batch.clone());
         let count = batch.messages.len();
         let response = self.run(Call::Queue(batch), Vec::new()).await?;
@@ -2238,6 +2262,7 @@ impl pb::workers_server::Workers for Workers {
             worker: request.worker,
             deployment: request.deployment_id,
             min_revision: request.min_revision,
+            owner: None,
         };
         // Nothing ran before the instance started: `FAILED_PRECONDITION` tells a Gateway it may try another host, such as
         // one with a sandbox. `NOT_FOUND` says no host has this deployment.

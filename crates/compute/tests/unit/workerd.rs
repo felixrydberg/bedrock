@@ -2132,6 +2132,7 @@ export class Room extends DurableObject {
     if (typeof message !== "string") return ws.send(new Uint8Array(message).reverse());
     if (message === "tags") return ws.send(this.ctx.getTags(ws).join());
     if (message === "throw") { ws.close(); throw new Error("boom"); }
+    if (message === "undo") { ws.serializeAttachment("changed"); throw new Error("boom"); }
     if (message === "all") {
       for (const other of await this.ctx.getWebSockets()) other.send(JSON.stringify(other.deserializeAttachment()));
       return;
@@ -2343,6 +2344,16 @@ async fn socket_handlers_run_through_workerd() {
         message("bye").await,
         [r#"[("a", Close { code: 4000, reason: "done" })]"#]
     );
+    // A failed event's attachment is undone on a closed socket too.
+    let (ran, effects) = send("Room", "a", Kind::Message, b"undo", true).await;
+    assert!(
+        matches!(ran, Err(Error::Handler(ref e)) if e.contains("boom")),
+        "{ran:?}"
+    );
+    assert!(effects.is_empty(), "{effects:?}");
+    let (ran, effects) = send("Room", "a", Kind::Close, b"", false).await;
+    ran.unwrap();
+    assert_eq!(effects, [r#"[("b", Text("\"old\" 1001 gone true"))]"#]);
     let (ran, effects) = send("Room", "e", Kind::Message, b"x", true).await;
     ran.unwrap();
     assert!(effects[0].ends_with(r#"1 true"))]"#), "{effects:?}");

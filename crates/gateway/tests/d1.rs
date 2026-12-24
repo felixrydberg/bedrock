@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use bedrock_gateway::actors::Router;
-use bedrock_gateway::d1::{Api, BODY_LIMIT, READ, WRITE};
+use bedrock_gateway::api::{Api, BODY_LIMIT};
+use bedrock_gateway::d1::{READ, WRITE};
 use bedrock_gateway::{Gateway, KEYS, Role, SERVICE};
 use bedrock_lib::actors::{self, Dc, Topology};
 use bedrock_lib::admin::Admin;
@@ -18,6 +19,7 @@ use bedrock_lib::auth::{self, ApiKey};
 use bedrock_lib::cdn::WriteApi;
 use bedrock_lib::client::{Client, Location};
 use bedrock_lib::d1::{self, Database};
+use bedrock_lib::queue;
 use bedrock_lib::ratelimit::{Limiter, Metrics, Policy};
 use bedrock_lib::relays::client::Proven;
 use bedrock_lib::replication::pb;
@@ -184,7 +186,8 @@ impl vpb::actors_server::Actors for Fake {
         request: Request<vpb::InvokeRequest>,
     ) -> Result<Response<vpb::InvokeReply>, Status> {
         let request = request.into_inner();
-        let event = vpb::HttpRequest::decode(request.payload.as_slice()).unwrap();
+        // A queue's purge is no HTTP request.
+        let event = vpb::HttpRequest::decode(request.payload.as_slice()).unwrap_or_default();
         {
             let mut cluster = self.lock();
             cluster.events.push((request.actor.unwrap(), event));
@@ -201,7 +204,7 @@ impl vpb::actors_server::Actors for Fake {
             ..Default::default()
         };
         let mut status = 200;
-        if d1::purge_of(&request.payload).is_some() {
+        if d1::purge_of(&request.payload).is_some() || queue::purge_of(&request.payload).is_some() {
             match cluster.purges.pop() {
                 Some(Err(code)) => {
                     reply.code = code as i32;
@@ -402,6 +405,83 @@ fn names(listed: &Value) -> Vec<&str> {
         .collect();
     names.sort_unstable();
     names
+}
+
+#[tokio::test]
+async fn queues_are_managed_by_their_owner_alone() {
+    let h = harness(true).await;
+    let permissions = [
+        bedrock_gateway::queues::READ,
+        bedrock_gateway::queues::WRITE,
+    ];
+    let owner = h.key("t1", &permissions, auth::Status::Active);
+    let other = h.key("t2", &permissions, auth::Status::Active);
+    let queues = "/client/v4/accounts/t1/queues";
+    let theirs = "/client/v4/accounts/t2/queues";
+    let create = async |path: &str, key: &str, name: &str| {
+        h.call("POST", path, key, json!({ "queue_name": name }))
+            .await
+    };
+
+    let (status, jobs) = create(queues, &owner, "jobs").await;
+    assert_eq!(status, 200, "{jobs}");
+    let id = jobs["result"]["queue_id"].as_str().unwrap().to_owned();
+    let one = format!("{queues}/{id}");
+    assert_eq!(create(queues, &owner, "jobs").await.0, 400);
+    let (_, foreign) = create(theirs, &other, "jobs").await;
+    let foreign = foreign["result"]["queue_id"].as_str().unwrap().to_owned();
+    // A D1 key manages no queue, and another tenant sees none of this one's.
+    let d1_key = h.owner("t1");
+    assert_eq!(create(queues, &d1_key, "more").await.0, 403);
+    for (method, body) in [
+        ("GET", json!(null)),
+        ("PUT", json!({ "queue_name": "taken" })),
+        ("DELETE", json!(null)),
+    ] {
+        let path = format!("{theirs}/{id}");
+        assert_eq!(h.call(method, &path, &other, body).await.0, 404, "{method}");
+    }
+
+    let (_, dead) = create(queues, &owner, "dead").await;
+    let dead = dead["result"]["queue_id"].as_str().unwrap().to_owned();
+    let spec = |name: &str, dlq: &str| {
+        json!({
+            "queue_name": name,
+            "settings": { "message_retention_period": 120 },
+            "consumer": { "script_name": "worker", "dead_letter_queue": dlq,
+                          "settings": { "max_wait_time_ms": 1500 } },
+        })
+    };
+    for refused in [spec("jobs", &foreign), spec("jobs", &id), spec("dead", "")] {
+        let (status, answer) = h.call("PUT", &one, &owner, refused).await;
+        assert_eq!(status, 400, "{answer}");
+    }
+    let (status, updated) = h.call("PUT", &one, &owner, spec("work", &dead)).await;
+    assert_eq!(status, 200, "{updated}");
+    let (_, read) = h.call("GET", &one, &owner, json!(null)).await;
+    assert_eq!(read["result"], updated["result"]);
+    assert_eq!(read["result"]["created_on"], jobs["result"]["created_on"]);
+    assert_eq!(
+        read["result"]["consumer"]["settings"]["max_wait_time_ms"],
+        2000
+    );
+    let (_, listed) = h.call("GET", queues, &owner, json!(null)).await;
+    assert_eq!(listed["result_info"]["total_count"], 2);
+
+    // A delete that stops partway leaves the queue listed, and repeating it finishes it. Also for a queue's
+    // dead-letter queue.
+    let path = format!("{queues}/{dead}");
+    h.fake.lock().purges = vec![Err(tonic::Code::Unavailable)];
+    assert_eq!(h.call("DELETE", &path, &owner, json!(null)).await.0, 503);
+    assert_eq!(h.call("GET", &path, &owner, json!(null)).await.0, 200);
+    assert_eq!(h.call("DELETE", &path, &owner, json!(null)).await.0, 200);
+    assert_eq!(h.call("GET", &path, &owner, json!(null)).await.0, 404);
+    assert_eq!(h.call("DELETE", &path, &owner, json!(null)).await.0, 404);
+    // The deleted queue cannot be named again.
+    assert_eq!(
+        h.call("PUT", &one, &owner, spec("work", &dead)).await.0,
+        400
+    );
 }
 
 #[tokio::test]

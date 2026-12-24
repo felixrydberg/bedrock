@@ -13,7 +13,7 @@
 //! The public listener (`public_listen`, plain HTTP) has its own connection limit, so a public flood cannot starve the
 //! internal listener. Public deployment traffic needs no API key: a cell Gateway serves a deployment's assets and
 //! forwards to its Worker ([`deployments`], #98 / B-51, decision 17); an upper-tier Gateway answers 404. Requests for
-//! `api_host` do need one: they are Cloudflare's D1 API ([`d1`], #203 / S-11b).
+//! `api_host` do need one: they are Cloudflare's D1 API ([`d1`], #203 / S-11b; [`queues`], #264).
 //!
 //! **Freshness.** A cell Gateway follows `auth/keys` and asks its relays every 5 seconds how current the writer's head
 //! is ([`bedrock_lib::relays::fresh`], `docs/spec/freshness.tla`). Without a proof younger than 30 seconds whose head
@@ -27,7 +27,7 @@
 //!
 //! **Rate limits** (#102 / B-56). [`Gateway::admit`] checks a key and then limits its tenant under the `gateway`
 //! entries of `rate_limits`, answering `RESOURCE_EXHAUSTED` with `retry-after-ms`; the internal listener's own limit
-//! answers the same code without one. Only the D1 API takes keys, so without `api_host` a `gateway` policy would limit
+//! answers the same code without one. Only the APIs under `api_host` take keys, so without `api_host` a `gateway` policy would limit
 //! nothing and the config refuses one.
 //! Every public request, keyed or not, is first limited by source under the `gateway-public` entries: the TCP peer's
 //! address, or its /64 for IPv6, answering 429 with `Retry-After`. Behind a proxy that hides the client's address,
@@ -36,10 +36,15 @@
 //! Actor requests (`Actors.Invoke`, #116 / S-08) are routed by [`actors::Router`] at the cell Gateway they enter and
 //! forwarded through the upper tiers like reads.
 
+// Proving the API's handler futures `Send` under madsim passes the default of 128.
+#![recursion_limit = "256"]
+
 pub mod actors;
+pub mod api;
 pub mod cells;
 pub mod d1;
 pub mod deployments;
+pub mod queues;
 pub mod sockets;
 
 use std::net::{IpAddr, SocketAddr};
@@ -556,7 +561,7 @@ impl bedrock_lib::volume::actors_server::Actors for Gateway {
     }
 }
 
-/// The public listener's routes `app` (deployments and the D1 API at a cell Gateway, 404 above), every request first
+/// The public listener's routes `app` (deployments and the APIs at a cell Gateway, 404 above), every request first
 /// limited by its source.
 fn public_router(app: axum::Router, limits: Arc<bedrock_lib::ratelimit::Limiter>) -> axum::Router {
     app.layer(axum::middleware::from_fn_with_state(limits, limit_source))
@@ -827,7 +832,7 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         });
         let region = config.node.location.region.clone();
         let host = deployments::hostname(host);
-        public_app = d1::Api::new(gateway.clone(), host, region, writes).over(public_app);
+        public_app = api::Api::new(gateway.clone(), host, region, writes).over(public_app);
     }
     let fresh = Gauge::<i64>::default();
     admin.register(

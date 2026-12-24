@@ -226,7 +226,7 @@ function socket(o, id, attachment, tags, accepted) {
   const stage = (effect) => {
     const call = caller();
     if (call.ended) throw new Error("the event has finished");
-    call.effects.push([id, effect]);
+    if (effect) call.effects.push([id, effect]);
     const before = [ws.readyState, attachment];
     call.undo.push(() => ([ws.readyState, attachment] = before));
   };
@@ -255,7 +255,8 @@ function socket(o, id, attachment, tags, accepted) {
     serializeAttachment(value) {
       const text = encode(value);
       if (Buffer.byteLength(text) > MAX_ATTACHMENT) throw new Error(`an attachment holds at most ${MAX_ATTACHMENT} bytes`);
-      if (ws.readyState === WebSocket.OPEN) stage({ attachment: text });
+      // On a closed socket only this object sees it, and a failed event still takes it back.
+      stage(ws.readyState === WebSocket.OPEN && { attachment: text });
       attachment = text;
     },
     deserializeAttachment() {

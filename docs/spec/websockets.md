@@ -94,7 +94,7 @@ The invariants have deliberate negative controls registered in `scripts/tlc.sh`:
 | `slow-stalls` | `HealthyNotStalled` |
 
 Run `TLC_WORKERS=1 TLC_HEAP=2g scripts/tlc.sh websockets` for the model and all
-its deliberate bugs. Local validation on 2026-11-27 used one worker and a 2 GiB
+its deliberate bugs. #267 has its own numbers below. Validation on 2026-11-27 used one worker and a 2 GiB
 heap: the diagnostic config completed 69,546 distinct states at depth 27, and
 all 16 full-bounds deliberate bugs broke their intended invariants. The full
 baseline exploration was stopped after reporting 32,309,237 distinct states at

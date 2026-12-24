@@ -182,7 +182,10 @@ pub fn event(value: &pb::SocketEvent, limits: &Limits) -> Result<(), Status> {
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing socket connection"))?,
     )?;
-    if value.attachment.len() > limits.attachment_bytes {
+    // Not on Close or Error: the actor must hear of them also after the limit was lowered.
+    if value.kind == pb::socket_event::Kind::Message as i32
+        && value.attachment.len() > limits.attachment_bytes
+    {
         return Err(Status::resource_exhausted(
             "WebSocket attachment exceeds attachment_bytes",
         ));

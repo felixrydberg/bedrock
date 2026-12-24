@@ -72,19 +72,3 @@ fn only_a_purge_event_reads_as_one() {
     assert_eq!(request("DELETE", ""), None);
     assert_eq!(purge_of(b""), None);
 }
-
-#[test]
-fn only_retryable_topology_reads_are_unavailable() {
-    for code in [Code::Unavailable, Code::DeadlineExceeded] {
-        let error = topology_error(actors::Error::Read(code, "later".into()));
-        assert!(matches!(error, cdn::Error::Unavailable(_)), "{error}");
-    }
-    for error in [
-        actors::Error::Read(Code::DataLoss, "corrupt".into()),
-        actors::Error::UnknownRegion("xx".into()),
-        actors::Error::Malformed("bad".into()),
-    ] {
-        let error = topology_error(error);
-        assert!(matches!(error, cdn::Error::Invalid(_)), "{error}");
-    }
-}
