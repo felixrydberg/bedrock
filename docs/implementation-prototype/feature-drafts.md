@@ -1045,8 +1045,8 @@ issue, its body is written from those sections in the usual template. All are cr
    bootstrapping and recovering this control state must not require the central write API, upstream relays, Quicksilver,
    S3 or another service. Acknowledged control writes must survive relay process restarts and publisher failover through
    durable replication within the cell. A healthy cell-relay quorum can change membership and placement and accept or
-   cancel drains while every external service is unreachable; moving
-   product data still waits for the Writer (#224), so a drain accepted then finishes only after it is back. Without that quorum, new control writes fail; nodes keep
+   cancel drains while every external service is unreachable; moving product data still waits for the Writer (#224), so a
+   drain accepted then finishes only after it is back. Without that quorum, new control writes fail; nodes keep
    serving their last committed view. Already committed changes may still reach lagging nodes. Membership observations
    continue to come from existing subscriber streams, and there is no new membership or placement epoch. Handoffs
    still require verified range data and the existing readiness and revoke checks. The existing cell relays embed
