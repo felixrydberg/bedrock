@@ -186,7 +186,13 @@ impl RocksDbAdapter {
         if rocks.is_empty() {
             return Ok(());
         }
-        self.commit(rocks)
+        self.commit(rocks)?;
+        // A write that failed earlier, as on a full disk, tore the log, and opening stops reading there. Flushing puts the
+        // image into table files and starts a new log for later writes (#265).
+        for cf in [&data, &revisions] {
+            self.db.flush_cf(cf).map_err(|e| error(&self.instance, e))?;
+        }
+        Ok(())
     }
 
     fn commit(&self, batch: ::rocksdb::WriteBatch) -> StorageResult<()> {
