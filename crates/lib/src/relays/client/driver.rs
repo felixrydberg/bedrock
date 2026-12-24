@@ -9,9 +9,7 @@ use tonic::Status;
 use super::consumer::Consumer;
 use super::handoff::{holdings, join, settle};
 use super::intake::{Action, Intake};
-use super::{
-    Membership, Progress, Pushed, Rebuilds, Scope, Selection, Target, changed, range, span,
-};
+use super::{Membership, Progress, Pushed, Rebuilds, Scope, changed, range, span};
 use crate::replication::log::Watched;
 use crate::replication::pb;
 use crate::transport::{Class, Peers};
@@ -342,29 +340,6 @@ impl Driver {
                 ),
                 _ => return Err(Status::data_loss("unexpected relay frame")),
             };
-            // A range stream's first frame for a namespace creates that namespace's consumer.
-            if !consumers.contains_key(&scope)
-                && let (dataset, namespace, Some(range)) = &scope
-                && let Some(engine) = pushed.groups.get(&(dataset.clone(), *range))
-            {
-                let target = Target {
-                    selection: Selection {
-                        dataset: dataset.clone(),
-                        namespace: String::new(),
-                    },
-                    engine: engine.clone(),
-                    prefix: Vec::new(),
-                    span: Some(*range),
-                };
-                let consumer = Consumer::in_range(&target, namespace, *range)?;
-                changed(progress, changes, |state| {
-                    state.scopes.insert(
-                        scope.clone(),
-                        (consumer.applied, None, consumer.validated()),
-                    );
-                });
-                consumers.insert(scope.clone(), consumer);
-            }
             let Some(consumer) = consumers.get_mut(&scope) else {
                 if let (dataset, _, Some(range)) = &scope
                     && pushed.retired.contains(&(dataset.clone(), *range))

@@ -102,6 +102,28 @@ fn ranged(engine: Arc<dyn StorageEngine>, range: (u64, u64)) -> Consumer {
     Consumer::in_range(&group, "users", range).unwrap()
 }
 
+/// [`ranged`] once it recovered the namespace while nothing was written to it.
+fn recovered(engine: Arc<dyn StorageEngine>, range: (u64, u64)) -> Consumer {
+    let mut consumer = ranged(engine, range);
+    recover_empty(&mut consumer);
+    consumer
+}
+
+fn recover_empty(consumer: &mut Consumer) {
+    let (dataset, namespace, range) = consumer.scope();
+    let mut baseline = bootstrap(0, vec![]);
+    baseline.checksum = bootstrap_digest(&dataset, &namespace, 0, baseline.committed_at)
+        .finalize()
+        .to_vec();
+    let mut confirmed = self::range(0, true);
+    (baseline.span, confirmed.span) = (span(range), span(range));
+    (baseline.dataset, confirmed.dataset) = (dataset.clone(), dataset);
+    (baseline.namespace, confirmed.namespace) = (namespace.clone(), namespace);
+    assert!(consumer.bootstrap(baseline).unwrap());
+    consumer.range(&confirmed).unwrap();
+    assert!(consumer.validated());
+}
+
 /// Exactly the hash of `key` in `users`.
 fn only(key: &[u8]) -> (u64, u64) {
     let hash = hash_of("auth", "users", key);
@@ -180,7 +202,7 @@ fn range_coverage_commits_empty_intervals_and_resumes_only_its_scope() {
     let engine = Arc::new(MemoryEngine::new("auth"));
     let range = only(b"k");
     let set = |d: &mut pb::Delivery, s| d.span = s;
-    let mut consumer = ranged(engine.clone(), range);
+    let mut consumer = recovered(engine.clone(), range);
     assert!(
         consumer
             .delivery(in_range(
@@ -210,7 +232,7 @@ fn range_coverage_commits_empty_intervals_and_resumes_only_its_scope() {
 fn a_range_consumer_marks_its_namespace_so_a_restart_resumes_it() {
     let engine = Arc::new(MemoryEngine::new("auth"));
     let range = only(b"k");
-    let mut consumer = ranged(engine.clone(), range);
+    let mut consumer = recovered(engine.clone(), range);
     consumer
         .delivery(in_range(delivery(1, 2, vec![]), range, |d, s| d.span = s))
         .unwrap();
@@ -315,7 +337,7 @@ fn range_delivery_rejects_keys_outside_it_even_in_an_old_interval() {
     let engine = Arc::new(MemoryEngine::new("auth"));
     let range = only(b"k");
     let set = |d: &mut pb::Delivery, s| d.span = s;
-    let mut consumer = ranged(engine, range);
+    let mut consumer = recovered(engine, range);
     consumer
         .delivery(in_range(delivery(1, 1, vec![]), range, set))
         .unwrap();
@@ -422,7 +444,7 @@ fn range_change_bootstraps_before_reusing_progress_and_preserves_keys_outside_it
     let whole = (0, 0);
     let first = only(b"first");
     assert_ne!(first, only(b"second"));
-    let mut original = ranged(engine.clone(), whole);
+    let mut original = recovered(engine.clone(), whole);
     original
         .delivery(in_range(
             delivery(
@@ -556,7 +578,7 @@ fn splitting_unconfirmed_coverage_requires_the_kept_range_to_recover() {
         ] => {
             assert_eq!(
                 follow.from_namespaces,
-                BTreeMap::from([("users".into(), 0)])
+                BTreeMap::from([("keys".into(), 0), ("users".into(), 0)])
             );
         }
         other => panic!("expected unfollow and recovery follow, got {other:?}"),
@@ -884,6 +906,20 @@ fn a_quarantined_scope_asks_for_no_recovery_until_its_rebuild() {
     assert_eq!(intake.due(&consumers), BTreeSet::from([scope]));
 }
 
+/// A range revoked and assigned again at once still gets frames of its first stream. They must not end the session (#225).
+#[test]
+fn a_new_range_drains_the_frames_of_its_earlier_stream() {
+    let range = (0, 0);
+    let mut consumer = ranged(Arc::new(MemoryEngine::new("auth")), range);
+    let late = in_range(delivery(5, 5, vec![]), range, |d, s| d.span = s);
+    let effect = Intake::default()
+        .apply(&consumer.scope(), &mut consumer, Action::Delivery(late))
+        .unwrap();
+    assert!(!effect.acknowledge && !effect.refollow && effect.error.is_none());
+    assert_eq!((consumer.validated(), consumer.resume()), (false, 0));
+    recover_empty(&mut consumer);
+}
+
 /// #103 / B-62: once a quarantine is narrowed, a range scope outside it retries at once and one inside it waits.
 #[test]
 fn only_scopes_in_a_narrowed_quarantine_wait_to_retry() {
@@ -1209,6 +1245,7 @@ async fn pushed_revokes_wait_for_the_view_are_refused_unless_it_confirms_then_dr
         span: Some(whole),
     };
     let mut site = Consumer::in_range(&group, "site", whole).unwrap();
+    recover_empty(&mut site);
     let key = |high: bool| {
         (0u8..)
             .map(|i| vec![b'k', i])
@@ -1320,7 +1357,14 @@ async fn pushed_revokes_wait_for_the_view_are_refused_unless_it_confirms_then_dr
                     end: HALF
                 })
             );
-            assert_eq!(follow.from_namespaces, BTreeMap::from([("site".into(), 8)]));
+            assert_eq!(
+                follow.from_namespaces,
+                BTreeMap::from([
+                    ("deployments".into(), 0),
+                    ("infrastructure".into(), 0),
+                    ("site".into(), 8)
+                ])
+            );
             assert_eq!((ack.revision, ack.refused.len()), (7, 0));
         }
         other => panic!("expected the narrowing requests, got {other:?}"),
@@ -1336,7 +1380,7 @@ async fn pushed_revokes_wait_for_the_view_are_refused_unless_it_confirms_then_dr
         BTreeSet::from([(0, HALF)])
     );
 
-    // A new range is followed from scratch; a dataset this process does not carry is only acknowledged.
+    // A new range starts with a recovery (#225); a dataset this process does not carry is only acknowledged.
     consumers.insert(me.clone(), view(8, &[(0, &[("n1", Ready)])]));
     pushed.pending.insert(
         "quicksilver".into(),
@@ -1363,7 +1407,10 @@ async fn pushed_revokes_wait_for_the_view_are_refused_unless_it_confirms_then_dr
                     end: 0
                 })
             );
-            assert!(follow.from_namespaces.is_empty());
+            assert_eq!(
+                follow.from_namespaces,
+                BTreeMap::from([("deployments".into(), 0), ("infrastructure".into(), 0)])
+            );
             assert_eq!(qs.dataset, "quicksilver");
         }
         other => panic!("expected a follow and two acknowledgements, got {other:?}"),
@@ -1927,17 +1974,16 @@ async fn a_held_part_without_a_cursor_is_followed_from_a_fresh_baseline() {
     let Some(Kind::Follow(follow)) = rx.recv().await.unwrap().kind else {
         panic!("expected a follow");
     };
-    // The never held namespace starts from nothing, as a new range does.
+    // So does the never held namespace: nothing here proves that it is new (#225).
     assert_eq!(
         follow.from_namespaces,
-        BTreeMap::from([("deployments".into(), 0)])
+        BTreeMap::from([("deployments".into(), 0), ("infrastructure".into(), 0)])
     );
-    let validated = |namespace: &str| {
-        consumers[&("quicksilver".into(), namespace.into(), Some(range))].validated()
-    };
-    assert_eq!(
-        (validated("deployments"), validated("infrastructure")),
-        (false, true)
+    let of_range = |scope: &Scope| scope.2 == Some(range);
+    assert!(
+        consumers
+            .iter()
+            .all(|(scope, consumer)| !of_range(scope) || !consumer.validated())
     );
 }
 
@@ -1951,47 +1997,6 @@ fn splitting_a_range_without_a_consumer_follows_its_part_from_a_fresh_baseline()
     let mut mark = WriteBatch::default();
     mark.set_revision(marker_prefix("quicksilver", (0, 0)) + "deployments", 1);
     engine.write(mark).unwrap();
-    let mut pushed = revoke_state(&engine, (0, 0));
-    pushed.groups.clear();
-    let change = ranges::Change {
-        held: (0, 0),
-        kept: vec![kept],
-        dropped: vec![(0, kept.0), (kept.1, 0)],
-    };
-    let mut consumers = BTreeMap::new();
-    let requests = narrow(
-        "quicksilver",
-        &engine,
-        ranges::confirm(Some(&replaced()), "me", &change, &Default::default()).unwrap(),
-        &mut consumers,
-        &mut pushed,
-        &Mutex::new(Progress::default()),
-        &Watched::new(0),
-    )
-    .unwrap();
-    let Some(Kind::Follow(follow)) = requests.last() else {
-        panic!("expected a follow");
-    };
-    assert_eq!(
-        follow.from_namespaces,
-        BTreeMap::from([("deployments".into(), 0)])
-    );
-    let part = &consumers[&("quicksilver".into(), "deployments".into(), Some(kept))];
-    assert!(!part.validated());
-}
-
-/// #227: in an engine that was emptied, a namespace that had not recovered yet left no mark. Split without a consumer, the
-/// part follows it from a fresh baseline too: followed from revision 1, it never asked for the recovery it needs.
-#[test]
-fn splitting_a_range_of_an_emptied_engine_recovers_its_unmarked_namespaces() {
-    use pb::relay_request::Kind;
-    let kept = only(b"k");
-    let engine: Arc<dyn StorageEngine> = Arc::new(MemoryEngine::new("quicksilver"));
-    let mut stored = WriteBatch::default();
-    stored
-        .set_revision(marker_prefix("quicksilver", (0, 0)) + "deployments", 1)
-        .set_revision(crate::health::storage::EMPTIED, 1);
-    engine.write(stored).unwrap();
     let mut pushed = revoke_state(&engine, (0, 0));
     pushed.groups.clear();
     let change = ranges::Change {
@@ -2082,7 +2087,7 @@ fn splitting_a_range_without_a_consumer_keeps_its_confirmed_position() {
             };
             assert_eq!(
                 follow.from_namespaces,
-                BTreeMap::from([("deployments".into(), 8)])
+                BTreeMap::from([("deployments".into(), 8), ("infrastructure".into(), 0)])
             );
         }
         let part = Consumer::missing("quicksilver", kept, &engine, |(_, namespace, _)| {
@@ -2131,7 +2136,7 @@ async fn a_held_range_without_a_consumer_resumes_after_its_position() {
     };
     assert_eq!(
         follow.from_namespaces,
-        BTreeMap::from([("deployments".into(), 8)])
+        BTreeMap::from([("deployments".into(), 8), ("infrastructure".into(), 0)])
     );
 }
 
@@ -2343,13 +2348,14 @@ fn merged_ranges_join_only_at_one_revision() {
     );
 }
 
-/// Found by #56 / B-25's simulation: a range stream opens a namespace's consumer on its first frame, so a namespace
-/// nothing was written to never had stored progress, and its owners answered every read, even at revision 0, as behind.
+/// #225: a range without a stored position may be one the directory already lists this node as ready for, on a new disk,
+/// so it holds nothing until recovered. Recovered, a namespace nothing was written to is held at revision 0, or its owners
+/// would answer every read as behind (#56 / B-25).
 #[test]
 fn a_range_holds_a_never_written_namespace_at_revision_zero() {
     let engine: Arc<dyn StorageEngine> = Arc::new(MemoryEngine::new("quicksilver"));
     let range = (0, 1 << 63);
-    let opened = Consumer::missing("quicksilver", range, &engine, |_| false).unwrap();
+    let mut opened = Consumer::missing("quicksilver", range, &engine, |_| false).unwrap();
     let scopes: Vec<_> = opened.iter().map(Consumer::scope).collect();
     assert_eq!(
         scopes,
@@ -2358,7 +2364,16 @@ fn a_range_holds_a_never_written_namespace_at_revision_zero() {
             ("quicksilver".into(), "deployments".into(), Some(range)),
         ]
     );
-    assert!(opened.iter().all(Consumer::validated));
+    assert!(opened.iter().all(|c| !c.validated() && c.resume() == 0));
+    let snapshot = engine.snapshot().unwrap();
+    assert!(
+        applied_ranges(&*snapshot, "quicksilver")
+            .unwrap()
+            .is_empty()
+    );
+    for consumer in &mut opened {
+        recover_empty(consumer);
+    }
     let snapshot = engine.snapshot().unwrap();
     assert_eq!(
         applied_ranges(&*snapshot, "quicksilver").unwrap(),
@@ -2445,7 +2460,7 @@ fn a_range_takes_its_share_of_a_bulk_and_refuses_one_holding_other_keys() {
     let engine = Arc::new(MemoryEngine::new("auth"));
     let range = only(b"k");
     let set = |d: &mut pb::Delivery, s| d.span = s;
-    let mut consumer = ranged(engine.clone(), range);
+    let mut consumer = recovered(engine.clone(), range);
     consumer
         .delivery(in_range(
             delivery(1, 1, vec![bulk(1, &[(b"k", Some(b"v"))])]),
@@ -2470,8 +2485,8 @@ fn a_range_takes_its_share_of_a_bulk_and_refuses_one_holding_other_keys() {
 async fn a_range_rebuild_recovers_only_the_overlapping_scopes() {
     const HALF: u64 = 1 << 63;
     let engine: Arc<dyn StorageEngine> = Arc::new(MemoryEngine::new("auth"));
-    let mut low = ranged(engine.clone(), (0, HALF));
-    let mut high = ranged(engine, (HALF, 0));
+    let mut low = recovered(engine.clone(), (0, HALF));
+    let mut high = recovered(engine, (HALF, 0));
     let progress = Arc::new(Mutex::new(Progress {
         connected: true,
         scopes: BTreeMap::from([
@@ -2519,10 +2534,9 @@ async fn a_range_rebuild_recovers_only_the_overlapping_scopes() {
 
 /// Found by the simulation (#103 / B-62, seed 67): a node restarted with a narrowed quarantine, its rebuild discarded the
 /// range before the session had a consumer for it, and the consumer then resumed from a position whose data was gone.
-/// Forgetting the range's progress makes it bootstrap; other ranges keep theirs. Its marker stays: without it, the emptied
-/// range was opened as a new one, valid at revision 0 (#227).
+/// Forgetting the range's progress makes it bootstrap; other ranges keep theirs.
 #[tokio::test]
-async fn forgetting_a_range_keeps_only_the_mark_that_it_is_held() {
+async fn forgetting_a_range_leaves_nothing_of_it() {
     const HALF: u64 = 1 << 63;
     let engine = Arc::new(MemoryEngine::new("auth"));
     let mut batch = WriteBatch::default();
@@ -2555,7 +2569,12 @@ async fn forgetting_a_range_keeps_only_the_mark_that_it_is_held() {
     rebuilder.forget(engine.as_ref(), &[(10, 20)]).unwrap();
     let low = Names::of("auth", "users", &[], Some((0, HALF)));
     let high = Names::of("auth", "users", &[], Some((HALF, 0)));
-    for name in [&low.active, &low.revision, &low.pending] {
+    for name in [
+        &low.active,
+        &low.revision,
+        &low.pending,
+        low.marker.as_ref().unwrap(),
+    ] {
         assert_eq!(engine.revision(name).unwrap(), None, "{name}");
     }
     for name in [
@@ -2566,8 +2585,8 @@ async fn forgetting_a_range_keeps_only_the_mark_that_it_is_held() {
     ] {
         assert_eq!(engine.revision(name).unwrap(), Some(1), "{name}");
     }
-    let resumed = Consumer::resumed(&ranged(engine, (0, HALF)).target, (0, HALF)).unwrap();
-    assert_eq!((resumed[0].validated(), resumed[0].resume()), (false, 0));
+    let opened = ranged(engine, (0, HALF));
+    assert_eq!((opened.validated(), opened.resume()), (false, 0));
 }
 
 /// A session whose task does nothing, following `scopes` that are not validated yet.

@@ -7,7 +7,6 @@ use tonic::Status;
 
 use super::markers::{Names, marker_prefix, marker_range};
 use super::{Scope, Selection, Target, covers, range, span, storage};
-use crate::health::storage::EMPTIED;
 use crate::placement::{hash_of, in_span};
 use crate::relays::ranges::{self, Range};
 use crate::replication::{Event, pb};
@@ -93,14 +92,12 @@ impl Consumer {
             target.span,
         );
         let snapshot = target.engine.snapshot().map_err(storage)?;
-        let mut names = vec![
+        let names = [
             named(&active),
             named(&revision),
             named(&pending_confirmation),
             named(&selection.namespace),
-            named(EMPTIED),
         ];
-        names.extend(marker.as_deref().map(named));
         let revisions = snapshot.revisions_in(&names).map_err(storage)?;
         drop(snapshot);
         let matches = revisions.get(&active) == Some(&1);
@@ -113,18 +110,15 @@ impl Consumer {
             0
         };
         let awaiting_confirmation = matches && revisions.get(&pending_confirmation) == Some(&1);
-        // A range marked held without a cursor is the kept part of an untrusted copy, not a new range (#219). An engine that
-        // was emptied lost those marks, so nothing in it can prove that a range is new (#227). The stored data is read
-        // first all the same: a quarantined range must fail here, not take a recovery it cannot install.
+        // A range without a stored position always recovers: nothing here can prove that it is new. The directory may list
+        // this node as ready for it already, if the disk was replaced (#225), emptied (#227) or left by a split (#219). The
+        // stored data is read first: a quarantined range must fail here, not take a recovery it cannot install.
         let unexplained = !matches
-            && (revisions.contains_key(&selection.namespace)
-                || !stored(&target, true)?.is_empty()
-                || revisions.contains_key(EMPTIED)
-                || marker
-                    .as_ref()
-                    .is_some_and(|m| revisions.get(m) == Some(&1)));
+            && (!stored(&target, true)?.is_empty()
+                || target.span.is_some()
+                || revisions.contains_key(&selection.namespace));
         let recover = awaiting_confirmation || unexplained;
-        let consumer = Self {
+        Ok(Self {
             target,
             marker,
             revision,
@@ -135,25 +129,10 @@ impl Consumer {
             awaiting_confirmation,
             bootstrap: None,
             rebuild: 0,
-        };
-        // A range consumer starting from nothing holds its namespace at revision 0, the empty state every namespace
-        // starts from: what its first commit would store for its own scope. Without it, a namespace no event has
-        // reached yet has no stored progress, and an owner could never prove even revision 0 to a reader (#56 / B-25).
-        if consumer.target.span.is_some() && !matches && !consumer.recover {
-            let mut batch = WriteBatch::default();
-            if let Some(marker) = &consumer.marker {
-                batch.set_revision(marker, 1);
-            }
-            batch
-                .set_revision(&consumer.active, 1)
-                .set_revision(&consumer.revision, 0);
-            consumer.target.engine.write(batch).map_err(storage)?;
-        }
-        Ok(consumer)
+        })
     }
 
-    /// Consumers for the namespaces of `dataset` in `range` that `has` none yet. A namespace's first frame would open
-    /// its consumer, but a namespace nothing was written to sends none.
+    /// Consumers for the namespaces of `dataset` in `range` that `has` none yet.
     pub(super) fn missing(
         dataset: &str,
         range: Range,
