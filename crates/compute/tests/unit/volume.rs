@@ -5,6 +5,7 @@ use bedrock_lib::actors::{ActorId, Dc, Regions, Topology};
 use bedrock_lib::client::Table;
 use bedrock_lib::placement::{Owner, State as OwnerState};
 use bedrock_lib::replication::pb::Member;
+use bedrock_lib::transport::Peers;
 
 use super::*;
 
@@ -17,6 +18,15 @@ fn an_entry_commits_on_two_voting_slots_once_the_noop_does() {
     assert_eq!(quorum_point(&[5, 2, 2], &voting, 3), None);
     // A repaired slot's acknowledgement counts towards no quorum.
     assert_eq!(quorum_point(&[5, 5, 0], &[true, false, true], 3), None);
+}
+
+/// #245: two relays, one of them listed twice, are no majority of a cell's three.
+#[tokio::test]
+async fn closing_a_namespace_needs_three_different_relays() {
+    let peers = Arc::new(Peers::new(&bedrock_lib::admin::Admin::new()));
+    let relays = ["a:1", "a:1", "b:1"].map(str::to_owned);
+    let error = close(&peers, &relays, "cell", "ns").await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
 }
 
 /// #126 / S-18: a maximum entry moved at the floor rate still makes its deadline, so it is not resent forever on a slow
@@ -539,6 +549,26 @@ async fn a_seal_leaves_a_writer_the_lease_it_had() {
         !writer.serving(),
         "a heartbeat after the seal extended the lease"
     );
+}
+
+/// #245: a volume node that names the actor's namespace as closed stops its writer for good, although its heartbeats
+/// still hold the lease. An actor of another kind with the same namespace ID goes on.
+#[tokio::test(start_paused = true)]
+async fn a_closed_namespace_stops_its_writers() {
+    let writer = writer(state(1, 0));
+    let host = &writer.shared.joined.host;
+    let mut actor = writer.shared.actor.clone();
+    let close = |namespace: &str| host.closed.lock().unwrap().insert(namespace.into());
+    close("another");
+    assert!(writer.serving());
+    close(&actor.namespace);
+    assert!(!writer.serving());
+    host.closed.lock().unwrap().clear();
+    assert!(!writer.serving(), "a stopped writer serves again");
+    close(&actor.namespace);
+    assert!(host.closed(&actor));
+    actor.kind = bedrock_lib::actors::Kind::Kv as i32;
+    assert!(!host.closed(&actor));
 }
 
 /// #217: a slot that has not taken the claim would let another host claim, and so would one whose heartbeats paused since

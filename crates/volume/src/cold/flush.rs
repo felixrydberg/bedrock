@@ -14,8 +14,8 @@ use super::catalog::{Plan, maintainer, plan};
 use super::db::{Database, Generation, RETIRED, Writer, database};
 use super::meta::{Meta, data_key, meta_key, undecodable};
 use super::{
-    COPY_ATTEMPTS, Cold, FLUSH_BYTES, FLUSH_ROUNDS, KNOWN, Maintained, OPEN_ATTEMPTS, PURGE_PAGE,
-    SETTLE_ACTORS, SETTLE_CONCURRENCY, SETTLE_WAIT, close, status, storage,
+    COPY_ATTEMPTS, Cold, FLUSH_BYTES, FLUSH_ROUNDS, KNOWN, Maintained, OPEN_ATTEMPTS, PURGE_ACTORS,
+    PURGE_PAGE, SETTLE_ACTORS, SETTLE_CONCURRENCY, SETTLE_WAIT, close, status, storage,
 };
 use crate::store::{Actor, Pending};
 
@@ -281,7 +281,7 @@ impl Cold {
     /// Flushes one batch of range `[start, end)` into `name` and truncates what it holds. Returns whether more work
     /// waits than one batch took, and whether that includes slot logs left unflushed (#127 / S-19's flush lag), not only
     /// purges; `None` while the writer waits out a fence.
-    async fn flush(&self, start: u64, end: u64) -> Result<Option<(bool, bool)>, Status> {
+    pub(super) async fn flush(&self, start: u64, end: u64) -> Result<Option<(bool, bool)>, Status> {
         let span = (start, end);
         // Only the flush loop opens writers, so no other open of the span races this one.
         let maintained = match self.writer(span) {
@@ -309,9 +309,11 @@ impl Cold {
         // adds no commit of its own. Once they are durable the tombstone leaves the expiry index; it stays itself.
         let before = bedrock_lib::wall_ms().saturating_sub(self.grace.as_millis() as u64);
         let store = self.store.clone();
-        let expired = crate::serve::blocking(move || store.expired(start, end, before))
-            .await?
-            .map_err(status)?;
+        let expired =
+            crate::serve::blocking(move || store.expired(start, end, before, PURGE_ACTORS))
+                .await?
+                .map_err(status)?;
+        more |= expired.len() == PURGE_ACTORS;
         let mut purged = Vec::new();
         for (actor, deleted) in expired {
             if bytes >= FLUSH_BYTES {

@@ -28,8 +28,12 @@
 //!   failed storage op fails the event, whatever the code answered.
 //!
 //! Workers are not actors: [`ExecutionSpec::Worker`] reads the Worker's active (or Gateway-pinned, B-51) deployment (B-50) and its bundle from the
-//! CDN (B-35), and its calls have no storage. Customer WebSocket handlers are a follow-up (user decision
-//! 2026-12-13).
+//! CDN (B-35), and its calls have no storage.
+//!
+//! WebSockets (#190 / S-23, `docs/spec/websockets.md`): the Gateway holds the sockets, and a socket event is one more
+//! [`Call`] of the object. What the handler sends, closes or attaches leaves the sandbox once, in order, as
+//! [`HostOp::SocketEffects`], and joins the event's [`Context`] only if the event succeeded, so it is sent after the
+//! event's commits. `getWebSockets` is async and leaves out sockets of a Gateway that does not answer.
 //!
 //! Restarts (#189 / S-22, `docs/spec/restart.tla`): before each event of an awake object, under the input gate, the
 //! executor reads its Worker's active deployment. If that changed, a new instance starts from it over the same storage,
@@ -86,13 +90,14 @@ use rusqlite::types::{Value, ValueRef};
 use rusqlite::{OptionalExtension, Transaction};
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
-use tokio::sync::{OnceCell, RwLock, Semaphore};
+use tokio::sync::{OnceCell, RwLock, Semaphore, mpsc, oneshot};
 use tonic::{Request, Response, Status};
 
+use crate::actors::sockets::{Connection, Context};
 use crate::actors::storage::{self, Storage};
 use crate::actors::volume;
 use crate::bindings::{self, KvOp};
-use crate::runtime::{Batch, Error, ExecutionSpec, Executor, Instance, MessageOutcome};
+use crate::runtime::{Batch, Error, Event, ExecutionSpec, Executor, Instance, MessageOutcome};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test;
@@ -172,6 +177,8 @@ pub enum Call {
         args: Vec<u8>,
     },
     Alarm(u64),
+    /// A message, close or error of a socket the Gateway holds (S-23); its response is ignored.
+    Socket(Box<pb::SocketEvent>),
     /// A queue consumer's batch (S-12); the response body is a JSON [`MessageOutcome`] per message.
     Queue(Arc<Batch>),
     /// A Cron Trigger (S-13) and the time it was due; its response is ignored.
@@ -299,6 +306,25 @@ pub enum HostOp {
         path: String,
         #[serde(default)]
         head: bool,
+    },
+    /// The object's sockets (S-23). Answers `[id, attachment]` for each.
+    WebSockets,
+    /// All an event did to its sockets, by ID and in order.
+    SocketEffects {
+        effects: Vec<(String, SocketEffect)>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SocketEffect {
+    Text(String),
+    Blob(Vec<u8>),
+    /// In the shim's encoding.
+    Attachment(String),
+    Close {
+        code: u32,
+        reason: String,
     },
 }
 
@@ -890,6 +916,8 @@ impl SandboxExecutor {
             owner: String::new(),
             callers: Vec::new(),
             rpc: String::new(),
+            sockets: None,
+            attachments: BTreeMap::new(),
             target,
             host: Arc::new(Host {
                 object: object.zip(id),
@@ -936,6 +964,77 @@ struct Running {
     callers: Vec<ActorKey>,
     /// The method it calls, for a stub's method call.
     rpc: String,
+    /// The running event's.
+    sockets: Option<Arc<EventSockets>>,
+    /// The attachments set or read in this wake, also by an earlier deployment's code: an event that waited at the input
+    /// gate may bring an older one.
+    // ponytail: one for each socket that had one, until its terminal event or the wake's end; drop them with the roster
+    // if a wake outlives many sockets whose Gateway was lost.
+    attachments: BTreeMap<String, Vec<u8>>,
+}
+
+/// An event's way to its [`Context`], which only the event's own future may use.
+struct EventSockets {
+    lookups: mpsc::UnboundedSender<oneshot::Sender<Result<Arc<[Connection]>, Error>>>,
+    /// The last lookup's answer.
+    read: Mutex<Arc<[Connection]>>,
+    effects: Mutex<Vec<pb::SocketEffect>>,
+    limits: Option<bedrock_lib::websockets::Limits>,
+}
+
+impl EventSockets {
+    async fn list(&self) -> Result<Json, Error> {
+        let (answer, answered) = oneshot::channel();
+        let _ = self.lookups.send(answer);
+        let connections = answered
+            .await
+            .map_err(|_| Error::Handler("the event has finished".into()))??;
+        *self.read.lock().unwrap_or_else(PoisonError::into_inner) = connections.clone();
+        Ok(connections
+            .iter()
+            .filter(|c| c.outcome == pb::SocketOutcome::Accepted)
+            .map(|c| json!([c.reference.id, String::from_utf8_lossy(&c.attachment)]))
+            .collect())
+    }
+
+    /// Refuses effects over the event's limits while it still runs, so that it fails as if its code had thrown: an alarm
+    /// stays set, and the code forgets them.
+    fn stage(&self, effects: Vec<(String, SocketEffect)>) -> Result<(), Error> {
+        use pb::socket_effect::Action;
+        let effects = effects.into_iter().map(|(id, effect)| pb::SocketEffect {
+            id,
+            action: Some(match effect {
+                SocketEffect::Text(text) => Action::Send(pb::SocketFrame {
+                    data: text.into_bytes(),
+                    text: true,
+                }),
+                SocketEffect::Blob(data) => Action::Send(pb::SocketFrame { data, text: false }),
+                SocketEffect::Attachment(json) => Action::Attachment(json.into_bytes()),
+                SocketEffect::Close { code, reason } => {
+                    Action::Close(pb::SocketClose { code, reason })
+                }
+            }),
+        });
+        let limits = self
+            .limits
+            .as_ref()
+            .ok_or_else(|| Error::Unsupported("WebSocket host is not configured".into()))?;
+        let mut staged = self.effects.lock().unwrap_or_else(PoisonError::into_inner);
+        let effects: Vec<_> = effects.collect();
+        for effect in &effects {
+            limits
+                .effect(effect)
+                .map_err(|e| Error::Handler(e.message().into()))?;
+        }
+        let all = || staged.iter().chain(&effects);
+        if all().count() > limits.effects
+            || all().map(Message::encoded_len).sum::<usize>() > limits.effect_bytes
+        {
+            return Err(Error::Handler("socket event output limit".into()));
+        }
+        staged.extend(effects);
+        Ok(())
+    }
 }
 
 impl Drop for Running {
@@ -955,7 +1054,7 @@ impl Running {
             Call::Alarm(_) => ALARM_WALL,
             Call::Queue(_) => queue::RUN_LIMIT,
             Call::Scheduled { .. } => limits.wall().min(bedrock_lib::cron::RUN_LIMIT),
-            Call::Fetch(_) | Call::Rpc { .. } => limits.wall(),
+            Call::Fetch(_) | Call::Rpc { .. } | Call::Socket(_) => limits.wall(),
         };
         let now = bedrock_lib::monotonic_now();
         let deadline = self.arrived.unwrap_or(now) + wall;
@@ -972,6 +1071,7 @@ impl Running {
             bodies: Bodies::new(ASSET_BUDGET),
             deadline,
             callers,
+            sockets: self.sockets.clone(),
         });
         let (reply, drained) = {
             let mut running = std::pin::pin!(self.loaded.call(&self.target, call, gate.clone()));
@@ -1069,6 +1169,76 @@ impl Instance for Running {
         Ok(response.encode_to_vec())
     }
 
+    async fn event(&mut self, event: Event, context: &mut Context<'_>) -> Result<Vec<u8>, Error> {
+        let (lookups, mut asked) = mpsc::unbounded_channel();
+        let sockets = Arc::new(EventSockets {
+            lookups,
+            read: Mutex::default(),
+            effects: Mutex::default(),
+            limits: context.limits().cloned(),
+        });
+        self.sockets = Some(sockets.clone());
+        let reply = {
+            let run = async {
+                match event {
+                    Event::Request(request) => self.invoke(request.payload).await,
+                    Event::Alarm(at) => self.alarm(at).await.map(|()| Vec::new()),
+                    // The Gateway accepted it; no handler hears of it.
+                    Event::Socket(event) if event.kind == pb::socket_event::Kind::Open as i32 => {
+                        Ok(Vec::new())
+                    }
+                    Event::Socket(mut event) => {
+                        let id = event.connection.as_ref().map_or("", |c| &c.id);
+                        if let Some(own) = self.attachments.get(id) {
+                            event.attachment.clone_from(own);
+                        }
+                        if event.kind != pb::socket_event::Kind::Message as i32 {
+                            self.attachments.remove(id);
+                        }
+                        // Boxed, as the other two are: it would make every event's future larger.
+                        Box::pin(self.run(Call::Socket(event), Vec::new())).await?;
+                        Ok(Vec::new())
+                    }
+                }
+            };
+            let answer = async {
+                while let Some(asked) = asked.recv().await {
+                    let _ = asked.send(context.connections().await);
+                }
+            };
+            tokio::select! {
+                biased;
+                reply = run => reply,
+                () = answer => unreachable!("`sockets` holds a sender"),
+            }
+        };
+        // Also what a failed event read. An older value, or one set in this wake, stays.
+        let read =
+            std::mem::take(&mut *sockets.read.lock().unwrap_or_else(PoisonError::into_inner));
+        for c in read
+            .iter()
+            .filter(|c| c.outcome == pb::SocketOutcome::Accepted)
+        {
+            self.attachments
+                .entry(c.reference.id.clone())
+                .or_insert_with(|| c.attachment.clone());
+        }
+        let reply = reply?;
+        let effects = std::mem::take(
+            &mut *sockets
+                .effects
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        context.stage(effects).await?;
+        for effect in context.effects() {
+            if let Some(pb::socket_effect::Action::Attachment(value)) = &effect.action {
+                self.attachments.insert(effect.id.clone(), value.clone());
+            }
+        }
+        Ok(reply)
+    }
+
     /// Restarts an object on its Worker's active deployment if that is another one (module docs).
     async fn refresh(&mut self) -> Result<(), Error> {
         let (Some((executor, worker)), Some((namespace, id))) = (&self.restart, &self.host.object)
@@ -1101,7 +1271,9 @@ impl Instance for Running {
         let started = Box::pin(executor.running(spec, Some((deployment, revision)))).await?;
         // The old code's connection settings (its pragmas) end with it.
         storage.close().await;
+        let attachments = std::mem::take(&mut self.attachments);
         *self = started;
+        self.attachments = attachments;
         Ok(())
     }
 
@@ -1240,6 +1412,7 @@ struct Gate {
     /// When the event's wall time ends.
     deadline: tokio::time::Instant,
     callers: Vec<ActorKey>,
+    sockets: Option<Arc<EventSockets>>,
 }
 
 #[async_trait]
@@ -1274,6 +1447,7 @@ impl HostChannel for Gate {
                 | HostOp::Kv { .. }
                 | HostOp::Queue { .. }
                 | HostOp::Asset { .. }
+                | HostOp::WebSockets
         );
         let mut left = self
             .deadline
@@ -1282,11 +1456,14 @@ impl HostChannel for Gate {
             left -= STUB_MARGIN.min(left / 2);
         }
         // Boxed: a stub's call nests another event's future in this one.
-        let handled =
-            Box::pin(
-                self.host
-                    .handle(op, body, &self.bodies, self.deadline, &self.callers),
-            );
+        let handled = Box::pin(self.host.handle(
+            op,
+            body,
+            &self.bodies,
+            self.deadline,
+            &self.callers,
+            self.sockets.as_deref(),
+        ));
         let handled = if remote {
             tokio::time::timeout(left, handled)
                 .await
@@ -1427,8 +1604,15 @@ impl Host {
         bodies: &Bodies,
         until: tokio::time::Instant,
         callers: &[ActorKey],
+        sockets: Option<&EventSockets>,
     ) -> Result<HostReply, Error> {
+        let sockets = || sockets.ok_or_else(|| Error::Handler("a Worker has no sockets".into()));
         let reply = match op {
+            HostOp::WebSockets => sockets()?.list().await?,
+            HostOp::SocketEffects { effects } => {
+                sockets()?.stage(effects)?;
+                Json::Null
+            }
             HostOp::Fetch {
                 binding,
                 id,

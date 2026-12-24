@@ -2059,8 +2059,8 @@ async fn a_deleted_actor_is_purged_in_the_normal_flush_batch() {
     let answer = append(&store, 0, 1, vec![delete], 2).unwrap();
     assert_eq!(answer.refused, Refusal::Deleted as i32);
     // The grace period runs from the DELETE's committed_at (0 here).
-    assert!(store.expired(0, 0, 0).unwrap().is_empty());
-    assert_eq!(store.expired(0, 0, 1).unwrap().len(), 1);
+    assert!(store.expired(0, 0, 0, 1000).unwrap().is_empty());
+    assert_eq!(store.expired(0, 0, 1, 1000).unwrap().len(), 1);
     append(&store, 1, 1, vec![entry(2, &[("k", Some("x"))])], 2).unwrap();
 
     cold.tick(&directory).await;
@@ -2076,13 +2076,73 @@ async fn a_deleted_actor_is_purged_in_the_normal_flush_batch() {
     );
     assert_eq!(stored(&bucket, 1, "k"), Some(b"x".to_vec()));
     assert_eq!(stored(&bucket, 1, "j"), Some(b"w".to_vec()));
-    assert!(store.expired(0, 0, u64::MAX).unwrap().is_empty());
+    assert!(store.expired(0, 0, u64::MAX, 1000).unwrap().is_empty());
     assert_eq!(
         store.reserve(&gone, 5, 0).unwrap().refused,
         Refusal::Deleted as i32
     );
     cold.tick(&directory).await;
     assert_eq!(bucket.commits(), 2, "a purged actor costs nothing more");
+}
+
+/// #245: the objects of a deleted namespace all expire at once. One batch purges a few of them, so another tenant's
+/// changes are in S3 with the first batch, and every object is gone in the end.
+#[tokio::test]
+async fn a_deleted_namespace_does_not_hold_up_another_tenants_flush() {
+    let bucket = Memory::default();
+    let n = node(&bucket, "n1", u64::MAX);
+    let cold = n.cold.with_grace(Duration::ZERO);
+    let wire = |namespace: &str, i: usize| pb::Actor {
+        namespace: namespace.into(),
+        ..actor(i)
+    };
+    let write = |namespace: &str, i: usize| {
+        let actor = Actor::new(&wire(namespace, i)).unwrap();
+        n.store.claim(&actor, &holder(), 1, 0, |_| false).unwrap();
+        let request = pb::AppendRequest {
+            holder: Some(holder()),
+            epoch: 1,
+            entries: vec![entry(1, &[("k", Some("v"))])],
+            commit: 1,
+            ..Default::default()
+        };
+        n.store.append(&actor, &request).unwrap();
+        actor
+    };
+    let objects = PURGE_ACTORS * FLUSH_ROUNDS + 1;
+    for i in 0..objects {
+        write("deleted", i);
+    }
+    while !n.store.dirty(0, 0).is_empty() {
+        cold.tick(&n.directory).await;
+    }
+    n.store
+        .close(&[pb::Closed {
+            namespace: "deleted".into(),
+            at_ms: 1,
+        }])
+        .unwrap();
+    assert!(n.store.erase(&[], objects).failed.is_none());
+    assert_eq!(n.store.expired(0, 0, 2, 1000).unwrap().len(), objects);
+    let other = write("other", 0);
+    let left = || {
+        let keys = bucket.contents(&first_db()).into_keys();
+        keys.filter(|k| k[8..].starts_with(b"deleted")).count()
+    };
+    let flushed = || {
+        let contents = bucket.contents(&first_db());
+        contents.keys().any(|k| k.starts_with(other.name()))
+    };
+    let (before, commits) = (left(), bucket.commits());
+    cold.flush(0, 0).await.unwrap();
+    assert_eq!(bucket.commits(), commits + 1);
+    assert!(flushed(), "the other tenant waited for the purge");
+    assert_eq!(before - left(), before / objects * PURGE_ACTORS);
+    for _ in 0..2 {
+        cold.tick(&n.directory).await;
+    }
+    assert_eq!(left(), 0);
+    assert!(n.store.expired(0, 0, u64::MAX, 1000).unwrap().is_empty());
 }
 
 /// A deleted actor with more keys than [`PURGE_PAGE`] is purged one page per flush batch, and leaves the expiry index
@@ -2120,7 +2180,7 @@ async fn a_large_deleted_actor_is_purged_one_page_per_batch() {
             .keys()
             .any(|k| k.starts_with(gone.name()))
     );
-    assert!(store.expired(0, 0, u64::MAX).unwrap().is_empty());
+    assert!(store.expired(0, 0, u64::MAX, 1000).unwrap().is_empty());
 }
 
 /// A tombstone younger than the grace period keeps the actor's keys in the range database.
@@ -2147,7 +2207,7 @@ async fn a_deleted_actor_keeps_its_keys_during_the_grace_period() {
     assert_eq!(bucket.commits(), 1);
     assert_eq!(stored(&bucket, 0, "k"), Some(b"v".to_vec()));
     assert_eq!(
-        n.store.expired(0, 0, u64::MAX).unwrap().len(),
+        n.store.expired(0, 0, u64::MAX, 1000).unwrap().len(),
         1,
         "still waiting"
     );
@@ -2311,7 +2371,7 @@ async fn purge_work_left_over_is_not_flush_lag() {
     append(&store, 0, 1, vec![delete], 2).unwrap();
     cold.tick(&directory).await;
     assert!(
-        !store.expired(0, 0, u64::MAX).unwrap().is_empty(),
+        !store.expired(0, 0, u64::MAX, 1000).unwrap().is_empty(),
         "purge pages are left"
     );
     tokio::time::sleep(Duration::from_secs(5)).await;
