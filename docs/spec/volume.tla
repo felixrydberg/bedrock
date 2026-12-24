@@ -127,7 +127,8 @@ Init == /\ promise = [n \in Nodes |-> None] /\ log = [n \in Nodes |-> <<>>]
         /\ phase = [h \in Hosts |-> "idle"] /\ epoch = [h \in Hosts |-> 0] /\ hv = [h \in Hosts |-> 1]
         /\ granted = [h \in Hosts |-> {}] /\ hlog = [h \in Hosts |-> <<>>]
         /\ ackd = [h \in Hosts |-> [n \in Nodes |-> 0]]
-        /\ acked = {} /\ cp = [n \in Nodes |-> 0] /\ s3 = <<>> /\ maint \in Maintainers
+        /\ acked = {} /\ cp = [n \in Nodes |-> 0] /\ s3 = <<>>
+        /\ maint \in IF Change = "replace" THEN {NoHost} ELSE Maintainers
         /\ tv = 1 /\ jointDone = FALSE /\ owed = [n \in Nodes |-> {}]
 
 \* ---- Holder ----
@@ -263,8 +264,9 @@ Truncate(n) ==
        /\ UNCHANGED <<owed, promise, log, st, sv, copied, reserved, gone, holders, acked, cp, s3, maint, tv, jointDone>>
 
 \* ---- Maintainer ----
-\* SlateDB writer fencing: opening the database fences the other maintainer.
-OpenMaint(n) == /\ Voting(n) /\ maint # n /\ maint' = n
+\* SlateDB writer fencing: opening the database fences the other maintainer. "replace" leaves the maintainer out:
+\* nothing there reads S3, and either of a and b can always open and flush, so FlushCommitted says the same in fewer states.
+OpenMaint(n) == /\ Change # "replace" /\ Voting(n) /\ maint # n /\ maint' = n
                 /\ UNCHANGED <<owed, slots, holders, acked, cp, s3, tv, jointDone>>
 \* One atomic batch through S, at most the announced commit point.
 Flush(n) == /\ maint = n /\ Voting(n)
@@ -287,18 +289,16 @@ Seal == /\ st["c"] = "leave" /\ st' = [st EXCEPT !["c"] = "seal"]
 Attempts == {<<h, epoch[h]>> : h \in {x \in Hosts : phase[x] \in {"reserving", "claiming"}}}
 \* The relays replace the owner of c, which they cannot reach, with d. c does not hear of it: holders with the old
 \* routes still use it, and those with the new ones use d. A holder here may mix the two, which only adds behaviours,
-\* since both take one position in a quorum.
-Replace == /\ Change = "replace" /\ st["d"] = "off" /\ st' = [st EXCEPT !["d"] = "pop"]
-           /\ owed' = [owed EXCEPT !["d"] = Attempts]
+\* since both take one position in a quorum. c gets no more confirmations, so a bounded time later it takes no new
+\* reservation or claim ("stale"), and d copies later still: it sits out that time and then the attempts in flight
+\* (`repair.rs` HOLD). This is the step in which c stops. That loses nothing: d does nothing between the replacement
+\* and c's stop, and a c that stops early is one that no claim reaches. Bug "unconfirmed": c never stops, and d waits
+\* only for the attempts in flight at the replacement. Bug "early-copy": c stops, but d does not wait for it (Expire).
+Replace == /\ Change = "replace" /\ st["d"] = "off" /\ owed' = [owed EXCEPT !["d"] = Attempts]
+           /\ st' = [st EXCEPT !["d"] = "pop", !["c"] = IF Bug \in {"unconfirmed", "early-copy"} THEN @ ELSE "stale"]
            /\ UNCHANGED <<promise, log, sv, copied, reserved, fl, gone, holders, acked, cp, s3, maint, tv, jointDone>>
-\* c has had no confirmation from a majority of the relays for long enough that it takes no new reservation or claim.
-\* No confirmation asked for after Replace names c, so this comes a bounded time after it, and d copies later still:
-\* it sits out that time and then the attempts still in flight (`repair.rs` HOLD). It may also come without a Replace,
-\* in a relay outage. Bug "unconfirmed": c never stops, and d waits only for the attempts in flight at Replace. Bug
-\* "early-copy": c stops, but d does not wait for it.
-Expire == /\ Change = "replace" /\ Bug # "unconfirmed" /\ st["c"] = "vote" /\ st' = [st EXCEPT !["c"] = "stale"]
-          /\ owed' = IF st["d"] = "pop" THEN [owed EXCEPT !["d"] = Attempts] ELSE owed
-          /\ UNCHANGED <<promise, log, sv, copied, reserved, fl, gone, holders, acked, cp, s3, maint, tv, jointDone>>
+Expire == /\ Bug = "early-copy" /\ st["d"] # "off" /\ st["c"] = "vote" /\ st' = [st EXCEPT !["c"] = "stale"]
+          /\ UNCHANGED <<owed, promise, log, sv, copied, reserved, fl, gone, holders, acked, cp, s3, maint, tv, jointDone>>
 \* The slot loses its data (crash or wipe), reservations and tombstone included, and comes back
 \* populating. Each slot loses its data at most once, and one at a time. Relays replacing an owner
 \* that left membership is this step too: they replace one at a time, none while a range copies or
@@ -344,7 +344,6 @@ Skip(n) == /\ Change = "truncate" /\ Takes(n) /\ Len(log[n]) < Len(s3)
 Held(n) == \A o \in owed[n] : phase[o[1]] \notin {"reserving", "claiming"} \/ epoch[o[1]] # o[2]
 Copy(n, m) == /\ st[n] = "pop" /\ m \in Sources(n) \ copied[n]
               /\ Held(n) \/ Bug \in {"unheld", "self-epoch", "blank-reserved"}
-              /\ Change = "replace" => st["c"] = "stale" \/ Bug \in {"unconfirmed", "early-copy"}
               /\ CASE Change = "handoff" -> st[m] = "seal" \/ (Bug = "unsealed" /\ st[m] = "leave")
                    [] Change = "rewipe" -> Takes(m)
                    [] OTHER -> Voting(m)
@@ -356,7 +355,9 @@ Copy(n, m) == /\ st[n] = "pop" /\ m \in Sources(n) \ copied[n]
                  ELSE /\ reserved' = [reserved EXCEPT ![n] = Max(@, Max(reserved[m], promise[m].e))]
                       /\ UNCHANGED <<promise, gone, log>>
               /\ copied' = [copied EXCEPT ![n] = @ \cup {m}]
-              /\ UNCHANGED <<owed, st, sv, fl, holders, acked, cp, s3, maint, tv, jointDone>>
+              \* Held stays true from here on, so nothing reads this again ("replace" only, for a smaller state space).
+              /\ owed' = IF Change = "replace" THEN [owed EXCEPT ![n] = {}] ELSE owed
+              /\ UNCHANGED <<st, sv, fl, holders, acked, cp, s3, maint, tv, jointDone>>
 \* The node reports ready after copying from every source, and its relay checks the report
 \* (the B-21 change for volume ranges). In a handoff the leaving owner then drops the range and the
 \* new owner votes: the sealed source gave no promise or reservation after the copy. A repaired
@@ -370,7 +371,8 @@ Ready(n) == /\ st[n] = "pop" /\ copied[n] = Sources(n)
                      ELSE [st EXCEPT ![n] = IF Blank(n) THEN "vote" ELSE "repaired"]
             /\ log' = IF SlotLeases /\ Change = "handoff" THEN [log EXCEPT !["c"] = <<>>] ELSE log
             /\ reserved' = IF SlotLeases /\ Change = "handoff" THEN [reserved EXCEPT !["c"] = 0] ELSE reserved
-            /\ UNCHANGED <<owed, promise, sv, copied, fl, gone, holders, acked, cp, s3, maint, tv, jointDone>>
+            /\ copied' = IF Change = "replace" THEN [copied EXCEPT ![n] = {}] ELSE copied
+            /\ UNCHANGED <<owed, promise, sv, fl, gone, holders, acked, cp, s3, maint, tv, jointDone>>
 \* Topology: the version moves to the joint sets, then to the new set once an entry has committed
 \* under joint majorities. A slot learns a newer version from a claim or append and then refuses
 \* older ones. Reading it from the topology record sooner only adds refusals, which a lost message
@@ -443,6 +445,8 @@ NoStaleAppend == [][\A x \in acked' \ acked, h \in Hosts :
 UntouchedVotes == (\A h \in Hosts : phase[h] = "idle") => \A n \in {a, b, "c"} : st[n] # "repaired"
 \* S3 holds only committed entries, in order.
 S3Committed == \A i \in 1..Len(s3) : \E x \in acked : x[1] = i /\ x[2] = s3[i]
+\* Whatever a maintainer could flush now is committed: S3Committed without modelling the flush.
+FlushCommitted == \A n \in Maintainers : \A i \in 1..Min(cp[n], Len(log[n])) : \E x \in acked : x[1] = i /\ x[2] = log[n][i]
 \* What a slot truncated is what S3 holds: reads of it go to S3 instead.
 TruncatedInS3 == \A n \in Nodes : /\ fl[n] <= Len(s3) /\ fl[n] <= Len(log[n])
                                    /\ \A i \in 1..fl[n] : log[n][i] = s3[i]
