@@ -31,7 +31,7 @@ use bedrock_compute::sandbox::{
 use bedrock_lib::actors::{ActorNamespace, Kind};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::cdn::Hash;
-use bedrock_lib::deploy::{Binding, Deployment, Limit, Settings};
+use bedrock_lib::deploy::{Binding, Deployment, Limit, Limits, Settings};
 use bedrock_lib::placement::{Owner, State};
 use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::sim::{Access, Fault, Fingerprint, SimEngine};
@@ -114,7 +114,7 @@ struct Platform {
     host: OnceLock<ActorHost>,
     calls: AtomicUsize,
     /// The deployments activated after `d`, one revision each. `unreadable` fails the read, and `broken` has no bundle
-    /// that starts.
+    /// that starts. `brief` is `new` with a wall time of 2 s.
     activated: Mutex<Vec<&'static str>>,
     /// Quicksilver answers with the oldest revision the read allows.
     stale: AtomicBool,
@@ -173,9 +173,13 @@ impl Services for Platform {
             ..Default::default()
         };
         let record = Deployment {
-            bundle: Hash::of(if id == "d" { BUNDLE } else { id.as_bytes() })
-                .0
-                .to_vec(),
+            bundle: Hash::of(match id {
+                "d" => BUNDLE,
+                "brief" => NEW,
+                id => id.as_bytes(),
+            })
+            .0
+            .to_vec(),
             settings: Settings {
                 bindings: vec![
                     Binding {
@@ -188,6 +192,10 @@ impl Services for Platform {
                 .into_iter()
                 .chain(UNREACHABLE.map(object))
                 .collect(),
+                limits: (id == "brief").then(|| Limits {
+                    wall_ms: 2000,
+                    ..Default::default()
+                }),
                 ..Default::default()
             }
             .encode_to_vec(),
@@ -928,6 +936,15 @@ async fn restarts() {
             assert_eq!(count(&host).await.unwrap(), 6);
             // All of it in one wake, so under one claim.
             assert!(Arc::ptr_eq(&awake, &host.acquire(&object()).await.unwrap()));
+
+            // A request queued behind a long alarm waits as long as the new deployment allows, not the first one.
+            p.activate("brief");
+            request(&host, "https://object/nap").await.unwrap();
+            sleep(Duration::from_secs(1)).await;
+            let sent = bedrock_lib::monotonic_now();
+            assert!(count(&host).await.is_err());
+            assert!(sent.elapsed() < Duration::from_secs(3));
+            sleep(Duration::from_secs(41)).await;
 
             // Restart before every event until the host is killed.
             let acknowledged = Arc::new(AtomicUsize::new(6));
