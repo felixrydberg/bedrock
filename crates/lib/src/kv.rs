@@ -18,6 +18,15 @@ pub const MAX_VALUE: usize = 25 << 20;
 pub const MAX_METADATA: usize = 1024;
 pub const MAX_BULK: usize = 10_000;
 pub const MAX_REQUEST: usize = 100 << 20;
+/// A holder's refusal, as `RESOURCE_EXHAUSTED`, of a LIST or write over its namespace's limit (#223): nothing ran.
+pub const LISTS_BUSY: &str = "429 Too Many Requests: too many LISTs on this namespace; retry";
+pub const WRITES_BUSY: &str = "429 Too Many Requests: too many writes on this namespace; retry";
+
+/// Whether `status` is [`LISTS_BUSY`] or [`WRITES_BUSY`], not a quota or size refusal of the same code.
+pub fn busy(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::ResourceExhausted
+        && [LISTS_BUSY, WRITES_BUSY].contains(&status.message())
+}
 /// One volume entry: a [`MAX_REQUEST`] write with its envelopes, cleanup deletes, retry row and metadata.
 pub const MAX_ENTRY_BYTES: usize = MAX_REQUEST + (4 << 20);
 pub const MAX_MESSAGE_BYTES: usize = 256 << 20;
