@@ -27,6 +27,12 @@ after a disk wipe. S-03 (#111), S-04 (#112) and S-06 (#114) implement it.
   that claim ended (#124 / S-16). The host says so only once its writer stopped answering: it fenced, or its claim
   failed. Two leftovers still over-approximate it: an ended claim not yet acknowledged, and the claims of a host that
   restarted.
+- **Leases per slot** (#217; `SlotLeases` is `TRUE` only in `volume-lease`). The other configs use the coarser premise
+  above: no slot sees a live holder's lease end, so none promises another host while the holder runs. The code allows
+  more. A slot that hears no heartbeat for 5 s may promise another host while the holder serves on with the other two.
+  With `SlotLeases`, a live holder's `granted` is the set of slots it counts towards its lease. `Lapse` stops counting
+  a slot, which may then promise another host. `Prove` counts it again, but only while it still promises the holder: in
+  the code, it answers a claim sent since its heartbeats came back. Only `Change = "none"` is checked this way.
 - **Maintainer.** Two slots (`a`, `b`) can each believe they are the maintainer. `OpenMaint` is SlateDB writer fencing:
   the newest opener fences the other. `Flush` appends one atomic batch to S3, up to the announced commit point.
 - **Backpressure and truncation** (S-05, #113; config `volume-truncate` only, so the other configs keep their state
@@ -56,6 +62,17 @@ after a disk wipe. S-03 (#111), S-04 (#112) and S-06 (#114) implement it.
   grace period and the purge of the actor's keys from its range database after it are not modeled: tombstones stay,
   so no claim reads S3 again. Dropping tombstones so that an ID can be reused is not part of the protocol yet.
 
+- **Kinds** (#243; `Others` is empty except in `volume-kinds`). A host in `Others` calls the actor as another kind, as a
+  Durable Object binding naming a cron actor would. A slot whose log holds an entry refuses reservations and claims of
+  another kind than its writer's (`WrongKind`), so a refused call leaves the kind its alarm Wakes are sent with. An
+  entry needs a claim quorum, so once one is on a quorum no other kind wins a claim, even before the slots know that it
+  committed. The claim check alone keeps `KindKept`; the reservation check keeps a refused call from using up an epoch.
+  A claim that wrote no entry fixes nothing. The first kind to commit an entry keeps the actor: the slots
+  cannot tell which kind was meant (`NeverOther` shows it). A slot that alone took an entry of a kind that then lost
+  refuses the actor's kind until a repair replaces its log. So the holder takes `WrongKind` as final only from two
+  slots, and otherwise claims again above the epochs it saw. Meanwhile the actor needs both other slots, and wiping one
+  of them leaves it without a quorum for good. The model checks safety only, so no invariant covers this.
+
 Messages are abstract. A grant the holder has received stays counted after the slot that sent it is wiped or hands
 off, and a fenced holder's appends still arrive.
 
@@ -66,6 +83,7 @@ off, and a fenced holder's appends still arrive.
 | `NoLostAck` | No two entries commit at one sequence. Every acknowledged entry is in the recovered log of every holder that won a later claim, and of any other holder that won the same epoch. |
 | `OneWriter` | At most one holder serves the actor (is open). |
 | `DeletedNeverServes` | Once a `DELETE` has committed, no holder serves the actor (S-05b). |
+| `KindKept` | Once an entry has committed, no later claim of another kind wins and none of its entries commits (#243). |
 | `NoStaleAppend` | Once a newer holder serves, an older epoch commits nothing that holder lacks. A late fsync may still complete the quorum of an entry the newer holder recovered. |
 | `S3Committed` | Every entry in S3 is committed, at its sequence. |
 | `TruncatedInS3` | What a slot truncated is what S3 holds at those sequences, so reads of it from S3 are the slot's log. |
@@ -87,6 +105,11 @@ Each deliberate bug in `scripts/tlc.sh` breaks the invariant named beside it:
 | `volume-truncate` | `truncate` | `TruncatedInS3` | A slot truncates through what S3 holds, past the commit point it knows |
 | `volume-truncate` | `skip-keep` | `TruncatedInS3` | A slot behind S3 keeps its own prefix and only appends S3's tail |
 | `volume-truncate` | `skip-any` | `TruncatedInS3` | A slot skips to an S3 point newer than its promise, so its fenced holder's appends land on it |
+| `volume-kinds` | `any-kind` | `KindKept` | A slot never looks at the kind |
+| `volume-kinds` | `commit-kind` | `KindKept` | A slot refuses another kind only once it knows a commit |
+| `volume-kinds` | `reserve-only` | `KindKept` | Only the reservation checks the kind, not the claim |
+| `volume-lease` | `sticky-lease` | `OneWriter` | A slot counts towards a holder's lease because it promised the holder once, whatever it promised since |
+| `volume-lease` | `unpromised-lease` | `OneWriter` | A slot that never promised the holder counts towards its lease |
 | `volume-delete-wipe`, `volume-delete-handoff`, `volume-delete-truncate` | `undelete` | `DeletedNeverServes` | A tombstoned slot grants claims as a blank slot |
 
 ## Bounds
@@ -100,12 +123,14 @@ The third epoch multiplies the state space, so each config gets the bounds its c
 | `volume-wipe` | wipe | 2 | 2 | Two competing claims around the wipe |
 | `volume-topology` | topology | 2 | 1 | One claim per version is enough for the joint-majority checks |
 | `volume-truncate` | truncate | 2 | 2 | Two entries let a slot match the holder's log in part and truncate in part |
+| `volume-kinds` | wipe | 2 | 1 | One claim per kind and its first entry are enough for all three bugs; the wipe checks that a copied log keeps its kind |
+| `volume-lease` | none | 2 | 2 | A second claim while the first holder serves, and room for its no-op after the first holder's entry |
 | `volume-delete-wipe` | wipe | 2 | 2 | A `DELETE` around a wipe and the repair that copies its tombstone |
 | `volume-delete-handoff` | handoff | 2 | 2 | A `DELETE` around a range handoff |
 | `volume-delete-truncate` | truncate | 2 | 2 | A `DELETE` learned through a refused append, with truncation and skips |
 
-Two hosts, symmetric. `MaxEpoch 3` with `MaxLen 2` grew past 38 million distinct states for `handoff` without
-finishing.
+Two hosts, symmetric except in `volume-kinds`. `MaxEpoch 3` with `MaxLen 2` grew past 38 million distinct states for
+`handoff`, and past 61 million for `volume-kinds`, without finishing.
 
 ## Model choices to confirm in S-03
 
@@ -301,6 +326,16 @@ counts in the table, since `Skip` runs only in `volume-truncate`, and each of th
 On 2026-11-16, after S-05 (#113) added `Learn`, `Truncate` and `TruncatedInS3`, every volume config was checked again
 with 2 workers and a 4 GB heap. The four earlier configs found exactly the state counts above, since the new actions
 run only in `volume-truncate`; all 12 volume bugs broke their invariants, including the new `learn` and `truncate`.
+
+On 2026-12-23 (#243), with 4 workers and a 4 GB heap: `volume-kinds` passed 24,935,763 generated and 6,867,118 distinct
+states, depth 38 (131 s). `any-kind`, `commit-kind` and `reserve-only` broke `KindKept`, and `reach` broke `NeverOther`.
+With the check on claims only it passed too, with 7,461,118 distinct states. The other volume configs set `Others = {}`.
+Every host is then outside `Others`, so `WrongKind` is false in every state and both guards are the ones from before:
+their state spaces do not change.
+
+On 2026-12-24, on GitHub's runners: `volume-topology` passed with the count above, and `volume-truncate` passed with
+22,462,970 distinct states, depth 39, on `main` as well as with `Others` and `SlotLeases` (#217) added. Its bugs all broke
+their invariants.
 
 ## Cold tier: range databases (S-05, #113)
 

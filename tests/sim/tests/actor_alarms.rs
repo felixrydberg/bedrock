@@ -344,6 +344,16 @@ async fn scenario() -> Vec<&'static str> {
         0,
         "pending future alarm kept actor in memory"
     );
+    // #243: a call that names the sleeping actor as another kind is refused and leaves its alarm to fire.
+    let wrong = pb::Actor {
+        kind: Kind::Do as i32,
+        ..target.clone()
+    };
+    match host.acquire(&wrong).await {
+        Err(Error::Unsupported(detail)) => assert_eq!(detail, "no actor namespace ns"),
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("a cron actor woke as a Durable Object"),
+    }
     let until = bedrock_lib::monotonic_now()
         + Duration::from_millis(at.saturating_sub(now_ms()))
         + Duration::from_secs(3);
