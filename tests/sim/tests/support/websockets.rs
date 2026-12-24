@@ -437,7 +437,7 @@ pub struct Gateway {
     pub endpoint: Arc<OwnerEndpoint>,
     owner: rp::Member,
     pub router: Arc<Router>,
-    client: Arc<Client>,
+    pub client: Arc<Client>,
     peers: Arc<Peers>,
     limits: Limits,
 }

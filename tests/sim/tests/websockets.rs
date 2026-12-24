@@ -674,6 +674,27 @@ async fn in_flight_input_remains_charged_to_the_gateway_budget() {
         .unwrap();
 }
 
+/// A host that fails a call may be gone: the Gateway asks for a newer table, and does not send the event again (#288).
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn a_failed_actor_call_fetches_a_newer_host_table() {
+    let backend = Arc::new(Backend::default());
+    let fixture = Fixture::new(Arc::new(ExecutorAdapter(backend)), Limits::default()).await;
+    let gateway = &fixture.gateways[0];
+    let cached = gateway.client.routes("compute", None).await.unwrap();
+    assert_eq!(cached.members.len(), 1);
+    fixture.publish_second_holder();
+    fixture.compute_online.store(false, Ordering::SeqCst);
+    let request = pb::InvokeRequest {
+        actor: Some(actor()),
+        ..Default::default()
+    };
+    gateway.router.route(request).await.unwrap_err();
+    assert_eq!(fixture.compute_refused.load(Ordering::SeqCst), 1);
+    let fetched = gateway.client.routes("compute", None).await.unwrap();
+    assert_eq!(fetched.members.len(), 2);
+}
+
 #[cfg(not(madsim))]
 #[tokio::test]
 async fn sockets_survive_hibernation_move_and_owner_faults_without_replay() {
