@@ -227,11 +227,8 @@ async fn the_log_is_read_only_by_the_promised_holder_and_repair_only_by_a_volume
     // A range's raw records hold every actor in it, so a Compute host may not copy them.
     let repair = || {
         Request::new(pb::RepairRequest {
-            start: 0,
-            end: 0,
-            after: Vec::new(),
             limit: 10,
-            seal: false,
+            ..Default::default()
         })
     };
     let denied = owner.repair(from(caller("compute", "h"), repair())).await;
@@ -242,6 +239,31 @@ async fn the_log_is_read_only_by_the_promised_holder_and_repair_only_by_a_volume
             .await
             .is_ok()
     );
+}
+
+/// A copy gets the closed namespaces page by page, and `more` until the last one, also when no record is left (#245).
+#[tokio::test]
+async fn a_copy_is_told_of_every_closed_namespace() {
+    let owner = service(State::Ready);
+    let marks = ["a", "b", "c"].map(|namespace| pb::Closed {
+        namespace: namespace.into(),
+        at_ms: 1,
+    });
+    owner.store.close(&marks).unwrap();
+    for (after, expected, more) in [
+        (None, &marks[..0], false),
+        (Some(""), &marks[..2], true),
+        (Some("b"), &marks[2..], false),
+    ] {
+        let request = pb::RepairRequest {
+            limit: 2,
+            closed_after: after.map(str::to_owned),
+            ..Default::default()
+        };
+        let reply = owner.repair(Request::new(request)).await.unwrap();
+        let reply = reply.into_inner();
+        assert_eq!((&reply.closed[..], reply.more), (expected, more));
+    }
 }
 
 /// A handoff copy seals only the span it asks for. A view that applied half of a split still shows the leaving range
@@ -255,6 +277,7 @@ async fn a_handoff_seals_only_the_span_it_copies() {
         after: Vec::new(),
         limit: 10,
         seal: true,
+        closed_after: None,
     });
     request.extensions_mut().insert(Caller {
         service: "volume".into(),

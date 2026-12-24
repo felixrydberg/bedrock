@@ -312,6 +312,7 @@ async fn serve(
             pb::actors_server::ActorsServer::new(
                 actors::serve::Actors::new(host, holder)
                     .with_kv(directory)
+                    .with_volume(peers.clone(), config.relays.clone())
                     .with_metrics(&admin),
             )
             .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)

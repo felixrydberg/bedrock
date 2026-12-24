@@ -127,6 +127,8 @@ this result does not establish the full hardening gate.
 A model with several configs names each `model-variant.cfg`. `volume` has five, which all passed on 2026-11-18:
 `volume-base`, `volume-handoff`, `volume-wipe`, `volume-topology`, and `volume-truncate`, which also checks `Skip`
 ([volume.md](volume.md)).
+`volume-close-handoff` and `volume-close-wipe` check deleting an actor's whole namespace while a range moves or a disk is
+lost (#245, [volume.md](volume.md#what-is-modeled)).
 `handoff-ranges-restart` checks quarantine narrowed to damaged ranges (#103 / B-62) with two points and one node;
 `handoff-ranges`, with two nodes, has not finished and is left out of the default run.
 `handoff` has three more configs for readiness of `volume` ranges, which the node reports and its relay checks (#114 /

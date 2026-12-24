@@ -661,7 +661,7 @@ async fn deleted(fingerprint: &Fingerprint, next: &mut usize, engines: &[Arc<Sim
         .iter()
         .map(|engine| {
             let store = Store::new(engine.clone() as Arc<dyn StorageEngine>);
-            let at = |before| store.expired(0, 0, before).unwrap().len();
+            let at = |before| store.expired(0, 0, before, 1000).unwrap().len();
             (at(DELETED_AT), at(DELETED_AT + 1))
         })
         .filter(|counts| *counts == (0, 1))

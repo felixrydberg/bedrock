@@ -87,6 +87,9 @@ pub const SETTLE_WAIT: Duration =
 pub const DELETE_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Keys of a deleted actor one flush batch deletes at most; the rest wait for the next batch.
 pub const PURGE_PAGE: usize = 1000;
+/// Deleted actors one flush batch looks at, each a read of S3 the batch's other actors wait for: a deleted namespace may
+/// hold millions, which all expire at once (#245).
+pub const PURGE_ACTORS: usize = 16;
 /// How often one open tries again after a concurrent catalog change.
 const OPEN_ATTEMPTS: usize = 3;
 /// How often a first-slot move rereads a source whose actor changed during the copy.

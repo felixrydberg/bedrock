@@ -44,6 +44,7 @@ pub mod api;
 pub mod cells;
 pub mod d1;
 pub mod deployments;
+pub mod namespaces;
 pub mod queues;
 pub mod sockets;
 
