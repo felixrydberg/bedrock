@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use bedrock_lib::actors::SLOTS;
+use bedrock_lib::actors::{Kind, SLOTS};
 use bedrock_lib::transport::Peers;
 use bedrock_lib::volume as pb;
 use tokio::time::{Instant, sleep};
@@ -22,6 +22,9 @@ pub struct Host {
     /// loop until this host joins another actor on that node, preventing a later host heartbeat from resurrecting
     /// an abandoned claim's lease.
     dormant_ended: Mutex<BTreeMap<String, Vec<pb::Ended>>>,
+    /// Durable Object namespaces a volume node said it closed (#245). Their IDs are never used again.
+    // ponytail: kept until the process ends, one short string per namespace deleted meanwhile.
+    pub(super) closed: Mutex<BTreeSet<String>>,
 }
 
 pub(super) struct Node {
@@ -107,6 +110,7 @@ impl Host {
             holder,
             nodes: Mutex::default(),
             dormant_ended: Mutex::default(),
+            closed: Mutex::default(),
         });
         let weak = Arc::downgrade(&host);
         tokio::spawn(async move {
@@ -167,6 +171,9 @@ impl Host {
             c.heartbeat(request).await
         });
         if let Ok(reply) = beat.await {
+            (self.closed.lock())
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(reply.closed);
             let mut nodes = self.lock();
             if let Some(node) = nodes.get_mut(&slot.address) {
                 node.answered(sent, bedrock_lib::monotonic_now(), reply.seals);
@@ -177,6 +184,12 @@ impl Host {
                 }
             }
         }
+    }
+
+    /// Whether a volume node said that `actor`'s namespace is deleted.
+    pub(super) fn closed(&self, actor: &pb::Actor) -> bool {
+        let closed = self.closed.lock().unwrap_or_else(PoisonError::into_inner);
+        actor.kind == Kind::Do as i32 && closed.contains(&actor.namespace)
     }
 
     /// Adds `slots` to the heartbeat set. The guard leaves it on drop, also when the caller is cancelled.

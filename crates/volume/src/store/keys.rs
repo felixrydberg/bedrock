@@ -44,6 +44,12 @@ impl Actor {
         self.kind
     }
 
+    pub(super) fn namespace(&self) -> &str {
+        let name = &self.prefix[10..];
+        let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
+        std::str::from_utf8(&name[..end]).expect("built from a str")
+    }
+
     /// `{hash}{namespace}\0{id}\0`: the actor's key prefix without the slot store's `s/`, as the range database keys it.
     pub fn name(&self) -> &[u8] {
         &self.prefix[2..]

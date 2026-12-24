@@ -327,11 +327,15 @@ impl Writer {
         self.shared.lock().alarm_ms
     }
 
-    /// Whether this writer may still serve: it has not stopped, and two of the slots still taking its appends
+    /// Whether this writer may still serve: it has not stopped, its namespace is not deleted, and two of the slots still taking its appends
     /// acknowledged a heartbeat sent within [`FENCE`]. Once false it stays false; the actor host claims again.
     pub fn serving(&self) -> bool {
         let mut state = self.shared.lock();
-        if !state.fenced && self.shared.joined.host.live(&self.shared.usable(&state)) < 2 {
+        let host = &self.shared.joined.host;
+        if host.closed(&self.shared.actor) {
+            let why = "the actor's namespace is deleted";
+            self.shared.fence(&mut state, why);
+        } else if !state.fenced && host.live(&self.shared.usable(&state)) < 2 {
             self.shared.fence(&mut state, late_heartbeats());
         }
         !state.fenced

@@ -77,10 +77,15 @@ impl Peers for Leaving {
             .source
             .records(request.start, request.end, &request.after, 2)
             .unwrap();
+        // A read of one actor again asks for no marks.
+        let (closed, left) = (request.closed_after)
+            .map(|after| self.source.closed_after(&after, 2))
+            .unwrap_or_default();
         Ok(pb::RepairReply {
             records,
-            more,
+            more: more || left,
             repaired: Vec::new(),
+            closed,
         })
     }
 }
@@ -156,6 +161,30 @@ async fn an_actor_truncated_between_pages_is_read_again_whole() {
     let slot = answer.slot.unwrap();
     assert_eq!((slot.flushed, slot.flushed_epoch), (2, 1));
     assert_eq!(entries.iter().map(|e| e.seq).collect::<Vec<_>>(), [3]);
+}
+
+/// Marks come in pages of their own, which go on after the last record (#245).
+#[tokio::test]
+async fn a_copy_takes_every_page_of_closed_namespaces() {
+    let marks: Vec<_> = (0..15)
+        .map(|i| pb::Closed {
+            namespace: format!("closed-{i:02}"),
+            at_ms: 1,
+        })
+        .collect();
+    let source = source();
+    source.close(&marks).unwrap();
+    let target = Arc::new(Store::new(Arc::new(MemoryEngine::new("volume"))));
+    decide(&target, &Directory::new(), "d").unwrap();
+    let peers = Arc::new(Leaving {
+        source,
+        target: target.clone(),
+        pages: Mutex::new(0),
+        revoke: false,
+    });
+    let repair = Repair::new(target.clone(), peers, "d", "cell-c");
+    assert!(repair.tick(&handoff(), &BTreeMap::new()).await.unwrap());
+    assert_eq!(target.closed_after("", 99), (marks, false));
 }
 
 #[tokio::test]
@@ -407,6 +436,9 @@ impl Peers for Two {
             records,
             more,
             repaired,
+            closed: (request.closed_after)
+                .map(|after| store.closed_after(&after, store::MAX_LIMIT).0)
+                .unwrap_or_default(),
         })
     }
 }
@@ -492,11 +524,19 @@ async fn a_repair_from_two_unrepaired_slots_lets_unseen_actors_vote() {
         ..actor()
     };
 
+    // The copy after the hold also brings the marks of deleted namespaces, whichever slot has them (#245).
+    let marks = [pb::Closed {
+        namespace: "deleted".into(),
+        at_ms: 1,
+    }];
+    let marking = empty();
+    marking.close(&marks).unwrap();
     let clean = repaired_from(Two {
-        stores: [empty(), empty()],
+        stores: [empty(), marking],
         repaired: false,
     })
     .await;
+    assert_eq!(clean.closed_after("", 9).0, marks);
     assert!(!clean.repaired().overlaps(0, 0));
     assert!(voting(&clean, &unseen).voting);
 

@@ -23,7 +23,7 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use bedrock_lib::actors::{self, ActorId, KindLabel, Regions, Topology};
+use bedrock_lib::actors::{self, ActorId, Kind, KindLabel, Regions, Topology};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::{Client, Location, event_timeout, targeted};
 use bedrock_lib::datasets::capabilities::COMPUTE;
@@ -31,6 +31,7 @@ use bedrock_lib::transport::{Class, Peers};
 use bedrock_lib::volume as pb;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
+use prost::Message;
 use tonic::{Code, Status};
 
 /// Locations the cache keeps by default.
@@ -283,6 +284,45 @@ impl Router {
             "no healthy compute host in any cell of {}; retry",
             actor.id
         )))
+    }
+
+    /// Closes `owner`'s Durable Object namespace `namespace`, whose record was read at `revision`, once on every volume
+    /// node of `cell` (#245). Returns whether all of them had settled.
+    pub async fn close(
+        &self,
+        namespace: &str,
+        owner: &str,
+        revision: u64,
+        regions: &Regions,
+        cell: &Location,
+    ) -> Result<bool, Status> {
+        // Any object's ID will do: it only picks one of the cell's hosts, another in each pass.
+        let id = ActorId::unique(regions, &cell.region).map_err(placement)?;
+        let actor = pb::Actor {
+            namespace: namespace.to_owned(),
+            id: id.to_string(),
+            kind: Kind::Do as i32,
+        };
+        let request = pb::InvokeRequest {
+            actor: Some(actor.clone()),
+            owner: owner.to_owned(),
+            close: Some(revision),
+            ..Default::default()
+        };
+        let place = Place {
+            dc: cell.dc.clone(),
+            holder: pb::Holder {
+                cell: cell.cell.clone(),
+                host: String::new(),
+            },
+        };
+        let reply = self.send(&request, &actor, &place).await?;
+        if reply.code != 0 {
+            return Err(Status::new(reply.code.into(), reply.message));
+        }
+        pb::CloseReply::decode(reply.payload.as_slice())
+            .map(|reply| reply.settled)
+            .map_err(|e| Status::internal(format!("the host answered no close reply: {e}")))
     }
 
     /// Sends to `place`: delivered here in this cell, otherwise through the target DC's Gateways.

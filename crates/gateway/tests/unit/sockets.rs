@@ -529,3 +529,32 @@ async fn overflow_does_not_admit_a_replacement_until_the_physical_owner_cleans_u
     assert!(owner.state().connections.is_empty());
     assert_eq!(owner.state().bytes, 0);
 }
+
+/// A terminal event tells the actor who left (#190 / S-23): the attachment outlasts the transport until then, but no
+/// lookup sees it.
+#[tokio::test]
+async fn a_closing_connection_keeps_its_attachment_for_the_terminal_event() {
+    let owner = owner(Limits {
+        queue_messages: 1,
+        ..Limits::default()
+    });
+    let (id, _, _) = register(&owner, 'd');
+    let send = || {
+        effect(
+            &id,
+            pb::socket_effect::Action::Send(pb::SocketFrame {
+                data: b"x".to_vec(),
+                text: true,
+            }),
+        )
+    };
+    let attachment = effect(&id, pb::socket_effect::Action::Attachment(b"ann".to_vec()));
+    apply(&owner, 1, 1, vec![attachment]).await;
+    assert_eq!(owner.attachment(&id), b"ann");
+    // The overflow closes it.
+    apply(&owner, 1, 2, vec![send(), send()]).await;
+    let seen = lookup(&owner, &id).await;
+    assert_eq!(seen.outcome, pb::SocketOutcome::Missing as i32);
+    assert!(seen.attachment.is_empty());
+    assert_eq!(owner.remove(&id), b"ann");
+}

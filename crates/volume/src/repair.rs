@@ -292,6 +292,7 @@ impl Repair {
         let mut clean = repair && coverage(sources, start, end) >= 2;
         for source in sources {
             let mut after = Vec::new();
+            let mut closed_after = String::new();
             let mut actor: Vec<pb::Record> = Vec::new();
             loop {
                 let request = pb::RepairRequest {
@@ -300,6 +301,7 @@ impl Repair {
                     after: after.clone(),
                     limit: store::MAX_LIMIT,
                     seal: !repair,
+                    closed_after: Some(closed_after.clone()),
                 };
                 let reply = self.peers.page(source, request).await?;
                 if !repair {
@@ -311,6 +313,16 @@ impl Repair {
                     }
                 }
                 clean &= reply.repaired.is_empty();
+                // Before the range is held, so its objects of a deleted namespace are never served (`Copy` in
+                // `volume.tla`, #245). A mark set at the source meanwhile may be missed: this node is in the directory
+                // by then, so the delete marks it as well.
+                if let Some(last) = reply.closed.last() {
+                    closed_after = last.namespace.clone();
+                    let store = self.store.clone();
+                    blocking(move || store.close(&reply.closed))
+                        .await?
+                        .map_err(status)?;
+                }
                 if let Some(last) = reply.records.last() {
                     after = last.key.clone();
                 }
@@ -382,6 +394,7 @@ impl Repair {
                 after: after.clone(),
                 limit: store::MAX_LIMIT,
                 seal: !repair,
+                closed_after: None,
             };
             let reply = self.peers.page(source, request).await?;
             let more = reply.more;

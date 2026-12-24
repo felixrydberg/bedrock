@@ -85,6 +85,30 @@ after a disk wipe. S-03 (#111), S-04 (#112) and S-06 (#114) implement it.
   grace period and the purge of the actor's keys from its range database after it are not modeled: tombstones stay,
   so no claim reads S3 again. Dropping tombstones so that an ID can be reused is not part of the protocol yet.
 
+- **Closing a namespace** (#245; `Closes = TRUE` only in the `volume-close-*` configs). The actor's Durable Object
+  namespace is deleted at any point of its life. A pass (`StartPass`) reads the directory and sends the mark to every
+  node listed for the range, in any state, so also to a leaving, populating or wiped one. `Mark(n)` sets the same
+  tombstone (`gone`) without a `DELETE` in any log, and `Copy` carries it. A node can finish its copy before its source
+  has the mark, and join after the directory was read. So passes repeat until one finds every node already marked.
+  The code copies in pages, so a mark set at the source during a copy may be missed. That is a copy from before the mark:
+  its target was in the directory already, so the passes mark it directly.
+  - **`Waited` is a premise of the model, as `Live` is.** It says that one lease after a mark no holder still counts a
+    marked slot: its heartbeat reply named the namespace, or it heard nothing and let the lease lapse. The code keeps
+    it with `Store::settled`, which is true once this process has known the mark for a lease. The simulation
+    `a_deleted_namespace_runs_nothing_again_and_seeds_replay` (`tests/sim/tests/d1.rs`) checks it: it cuts the
+    heartbeat replies to the host of an awake object that writes nothing, so that nothing but its lease stops it.
+  - **The code confirms after a pass that finds every node settled.** A pass takes at most 4 s and a lease is 5 s, so
+    every mark is from before that pass began, which is what `pass.new = FALSE` says. A node that restarted counts its
+    lease from the restart. Two deletes at once both wait, as neither relies on having set the mark itself.
+  - **One pass covers every cell.** A range can be copied from another cell's owner, so cells are not confirmed one by
+    one.
+  - **A replaced owner (#268) need not hear of the delete.** `volume-close-replace` checks it: the owner left the
+    directory and has no mark, but a holder needs one more slot, and the other two refuse it. While it is still listed,
+    a pass that cannot reach it fails. A node takes a mark whether or not the relays confirmed its ranges.
+  - **Not modeled:** a node that joins a cell without copying the range from an owner, as all nodes of a new DC, or of
+    two new cells of one DC, do. They have no mark. Until its replica of the namespace's record shows the removal, a
+    host could create an object there. That is accepted: nothing reads or lists it once the record is gone everywhere.
+
 - **Kinds** (#243; `Others` is empty except in `volume-kinds`). A host in `Others` calls the actor as another kind, as a
   Durable Object binding naming a cron actor would. A slot whose log holds an entry refuses reservations and claims of
   another kind than its writer's (`WrongKind`), so a refused call leaves the kind its alarm Wakes are sent with. An
@@ -106,6 +130,8 @@ off, and a fenced holder's appends still arrive.
 | `NoLostAck` | No two entries commit at one sequence. Every acknowledged entry is in the recovered log of every holder that won a later claim, and of any other holder that won the same epoch. |
 | `OneWriter` | At most one holder serves the actor (is open). |
 | `DeletedNeverServes` | Once a `DELETE` has committed, no holder serves the actor (S-05b). |
+| `ClosedNeverServes` | Once the delete of its namespace is confirmed, no holder serves the actor (#245). |
+| `ClosedEverywhere` | From then on every node that has the range, unless it is still copying it, has the mark and erases what it holds. |
 | `KindKept` | Once an entry has committed, no later claim of another kind wins and none of its entries commits (#243). |
 | `NoStaleAppend` | Once a newer holder serves, an older epoch commits nothing that holder lacks. A late fsync may still complete the quorum of an entry the newer holder recovered. |
 | `S3Committed` | Every entry in S3 is committed, at its sequence. |
@@ -138,6 +164,9 @@ Each deliberate bug in `scripts/tlc.sh` breaks the invariant named beside it:
 | `volume-replace`, `-epochs` | `unconfirmed` | `NoLostAck` | A replaced owner goes on taking claims |
 | `volume-replace`, `-epochs` | `early-copy` | `NoLostAck` | The new owner copies before the replaced one stopped taking claims |
 | `volume-delete-wipe`, `volume-delete-handoff`, `volume-delete-truncate` | `undelete` | `DeletedNeverServes` | A tombstoned slot grants claims as a blank slot |
+| `volume-close-handoff`, `volume-close-wipe`, `volume-close-replace` | `close-copy` | `ClosedEverywhere` | The copy of a range does not carry the mark |
+| `volume-close-handoff`, `volume-close-replace` | `close-once` | `ClosedEverywhere` | The delete is confirmed after its first pass |
+| `volume-close-handoff`, `volume-close-wipe`, `volume-close-replace` | `close-early` | `ClosedNeverServes` | The next pass starts without waiting out a lease |
 
 ## Bounds
 
@@ -159,6 +188,9 @@ The third epoch multiplies the state space, so each config gets the bounds its c
 | `volume-delete-wipe` | wipe | 2 | 2 | A `DELETE` around a wipe and the repair that copies its tombstone |
 | `volume-delete-handoff` | handoff | 2 | 2 | A `DELETE` around a range handoff |
 | `volume-delete-truncate` | truncate | 2 | 2 | A `DELETE` learned through a refused append, with truncation and skips |
+| `volume-close-handoff` | handoff | 2 | 1 | A close at any point of two claims and a range handoff, with `SlotLeases` |
+| `volume-close-wipe` | wipe | 2 | 1 | The same with a wipe and its repair; `close-once` needs a node that joins, so only the handoff and the replacement have it |
+| `volume-close-replace` | replace | 2 | 1 | The same with an owner cut off from the relays (#268), which no pass reaches once it is replaced |
 
 Two hosts, symmetric except in `volume-kinds`. `MaxEpoch 3` with `MaxLen 2` grew past 38 million distinct states for
 `handoff`, and past 61 million for `volume-kinds`, without finishing.
@@ -394,6 +426,19 @@ finish in 5 h 50 min. Two changes made it about seven times smaller, with the sa
 `SlotLeases` with `Change = "wipe"`, which is no committed config, first broke `NoLostAck`: `Grant` counted a repaired
 slot towards the claim, which the code never does. With that corrected it passed with 158,111,180 distinct states, depth
 43, before the two changes above.
+
+On 2026-12-24 (#245), on GitHub's runners with 4 workers and a 10 GB heap, with the smaller lease states of #259.
+`Unflushed` keeps the `volume-close-*` configs from flushing, as what S3 holds does not matter to a close:
+
+| Config | Generated states | Distinct states | Depth | Time | Result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `volume-close-handoff` | 212,793,178 | 32,118,243 | 42 | 1,292 s | Passed |
+| `volume-close-wipe` | 92,158,401 | 16,709,711 | 42 | 755 s | Passed |
+| `volume-delete-handoff` | 464,306,343 | 112,611,258 | 43 | 4,083 s | Passed |
+
+Their bugs broke their invariants, and `reach` broke `NeverClosed` in both `volume-close-*` configs: a delete is
+confirmed after the actor committed something. `pass` is constant without `Closes`, so the other configs keep their state
+spaces.
 
 ## Cold tier: range databases (S-05, #113)
 

@@ -33,20 +33,23 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 \* holder's kind with the log.
 \* SlotLeases (#217) lets a lease end at one slot while its holder still serves on the others (Lapse,
 \* Prove); TRUE only in the volume-lease and volume-replace configs, so the other configs keep their state spaces and the coarser Live.
+\* Closes (#245) lets the actor's Durable Object namespace be deleted while the actor is used, only in volume-close-*.
+\* A mark at every owner of the range makes its slot refuse everything, as a tombstone does (gone).
 \* Messages are abstract. A grant the holder has received stays counted after the slot that sent
 \* it changes; a fenced holder's appends still arrive. A commit is acknowledged in the step whose
 \* fsync completes its quorum.
 \* Bug names a deliberate bug for the check that must catch it (scripts/tlc.sh); "none" is the protocol.
-CONSTANTS Hosts, NoHost, Others, SlotLeases, MaxEpoch, MaxLen, Change, Deletes, Bug
+CONSTANTS Hosts, NoHost, Others, SlotLeases, MaxEpoch, MaxLen, Change, Deletes, Closes, Bug
 VARIABLES promise, log, st, sv, copied, reserved, fl, gone, \* slots
           phase, epoch, hv, granted, hlog, ackd, \* holders
-          acked, cp, s3, maint, tv, jointDone, owed
+          acked, cp, s3, maint, tv, jointDone, owed,
+          pass \* the namespace's delete: constant without Closes
 \* fl: how far a slot truncated its log after a flush; cp: the commit point a slot knows (only the
 \* maintainers track it outside "truncate", which keeps the other configs' state spaces); owed: the
 \* claim attempts, <<holder, epoch>>, still reserving or claiming when a slot lost its data.
 slots == <<promise, log, st, sv, copied, reserved, fl, gone>>
 holders == <<phase, epoch, hv, granted, hlog, ackd>>
-vars == <<slots, holders, acked, cp, s3, maint, tv, jointDone, owed>>
+vars == <<slots, holders, acked, cp, s3, maint, tv, jointDone, owed, pass>>
 
 \* The slots at a and b, which no change but "rewipe" tells apart. A config may make them model values and add
 \* SlotPerms to its symmetry.
@@ -130,6 +133,7 @@ Init == /\ promise = [n \in Nodes |-> None] /\ log = [n \in Nodes |-> <<>>]
         /\ acked = {} /\ cp = [n \in Nodes |-> 0] /\ s3 = <<>>
         /\ maint \in IF Change = "replace" THEN {NoHost} ELSE Maintainers
         /\ tv = 1 /\ jointDone = FALSE /\ owed = [n \in Nodes |-> {}]
+        /\ pass = [at |-> "none", todo |-> {}, new |-> FALSE]
 
 \* ---- Holder ----
 \* Reserve(actor, host, epoch = highest seen + 1) at every slot, at the topology version the host
@@ -349,7 +353,7 @@ Copy(n, m) == /\ st[n] = "pop" /\ m \in Sources(n) \ copied[n]
                    [] OTHER -> Voting(m)
               /\ IF Voting(m) \/ Change = "handoff"
                  THEN /\ promise' = [promise EXCEPT ![n] = IF promise[m].e > @.e THEN promise[m] ELSE @]
-                      /\ gone' = [gone EXCEPT ![n] = @ \/ gone[m]]
+                      /\ gone' = [gone EXCEPT ![n] = @ \/ (gone[m] /\ Bug # "close-copy")]
                       /\ log' = [log EXCEPT ![n] = IF gone'[n] THEN <<>> ELSE IF Adv(log[m], @) THEN log[m] ELSE @]
                       /\ reserved' = [reserved EXCEPT ![n] = Max(@, reserved[m])]
                  ELSE /\ reserved' = [reserved EXCEPT ![n] = Max(@, Max(reserved[m], promise[m].e))]
@@ -382,7 +386,37 @@ Begin == /\ Change = "topology" /\ tv = 1 /\ tv' = 2 /\ st' = [st EXCEPT !["d"] 
 End == /\ tv = 2 /\ jointDone /\ tv' = 3
        /\ UNCHANGED <<owed, slots, holders, acked, cp, s3, maint, jointDone>>
 
-Next == \/ \E h \in Hosts : \/ Start(h) \/ Reserved(h)
+\* ---- Deleting the actor's namespace (#245) ----
+\* The delete runs in passes. A pass reads the directory and sends the mark to every node it lists for the
+\* range, whatever its state (the leaving, the populating and the wiped one too). A marked slot drops its log
+\* and takes nothing from then on, although no DELETE is in any log. The copy of a range carries the mark.
+\* A node may finish its copy before its source has the mark and appear after the directory was read, so
+\* passes repeat until one finds every node marked. Bug "close-once" confirms after the first pass.
+\* Between passes the delete waits out one lease. By then a holder has heard from a marked node, which
+\* stops it (Fence), or heard nothing for so long that it stopped counting the node (Lapse, Fence): lost and
+\* late heartbeat replies are the runs in which it still counts one. Bug "close-early" does not wait.
+Waited == \A h \in Hosts : Live(h) => \A n \in granted[h] : ~gone[n]
+\* A replaced owner ("stale") is not in the directory any more, so no pass reaches it. A pass that cannot reach an owner
+\* fails, and the next one waits out a lease too (GiveUp, "replace" only: elsewhere every listed owner answers in time).
+StartPass == /\ Closes /\ pass.at \in {"none", "wait"}
+             /\ pass.at = "wait" => Waited \/ Bug = "close-early"
+             /\ pass' = [at |-> "marking", todo |-> {n \in Nodes : st[n] \notin {"off", "stale"}}, new |-> FALSE]
+             /\ UNCHANGED <<owed, slots, holders, acked, cp, s3, maint, tv, jointDone>>
+Mark(n) == /\ n \in pass.todo
+           /\ gone' = [gone EXCEPT ![n] = TRUE]
+           /\ log' = [log EXCEPT ![n] = <<>>] /\ fl' = [fl EXCEPT ![n] = 0]
+           /\ pass' = [pass EXCEPT !.todo = @ \ {n}, !.new = @ \/ ~gone[n]]
+           /\ UNCHANGED <<owed, promise, st, sv, copied, reserved, holders, acked, cp, s3, maint, tv, jointDone>>
+EndPass == /\ pass.at = "marking" /\ pass.todo = {}
+           /\ IF Bug = "close-once" THEN Waited /\ pass' = [pass EXCEPT !.at = "done", !.new = FALSE]
+              ELSE pass' = [pass EXCEPT !.at = IF pass.new THEN "wait" ELSE "done", !.new = FALSE]
+           /\ UNCHANGED <<owed, slots, holders, acked, cp, s3, maint, tv, jointDone>>
+GiveUp == /\ Change = "replace" /\ pass.at = "marking" /\ pass.todo # {}
+          /\ pass' = [at |-> "wait", todo |-> {}, new |-> FALSE]
+          /\ UNCHANGED <<owed, slots, holders, acked, cp, s3, maint, tv, jointDone>>
+Close == StartPass \/ EndPass \/ GiveUp \/ \E n \in Nodes : Mark(n)
+
+Step == \/ \E h \in Hosts : \/ Start(h) \/ Reserved(h)
                             \/ Recover(h) \/ Release(h) \/ Fence(h)
                             \/ \E d \in BOOLEAN : Write(h, d)
         \/ \E n \in Nodes, h \in Hosts : Reserve(n, h) \/ Grant(n, h) \/ Replicate(n, h) \/ Learn(n, h)
@@ -391,6 +425,7 @@ Next == \/ \E h \in Hosts : \/ Start(h) \/ Reserved(h)
         \/ \E n \in Maintainers : OpenMaint(n) \/ Flush(n)
         \/ \E n \in Nodes : Ready(n) \/ \E m \in Nodes : Copy(n, m)
         \/ StartHandoff \/ Seal \/ Replace \/ Expire \/ (\E n \in Nodes : Wipe(n)) \/ Begin \/ End
+Next == (Step /\ UNCHANGED pass) \/ Close
 Spec == Init /\ [][Next]_vars
 HostPerms == Permutations(Hosts)
 SlotPerms == HostPerms \cup Permutations({a, b})
@@ -428,6 +463,14 @@ Serving == /\ s3 = <<>> /\ \A h \in Hosts : phase[h] \notin {"fenced", "released
            /\ st["c"] = "vote" \/ acked # {}
 \* No holder serves the actor once its DELETE has committed (S-05b, #137).
 DeletedNeverServes == (\E x \in acked : x[2].d) => \A h \in Hosts : phase[h] # "open"
+\* No holder serves the actor once the delete of its namespace is confirmed (#245).
+ClosedNeverServes == pass.at = "done" => \A h \in Hosts : phase[h] # "open"
+\* From then on every owner that is not copying has the mark, so each erases what it holds.
+ClosedEverywhere == pass.at = "done" => \A n \in Nodes : st[n] \in {"vote", "leave", "repaired"} => gone[n]
+\* Reachability: a delete is confirmed after the actor committed something.
+NeverClosed == pass.at = "done" => acked = {}
+\* State constraint of volume-close-*: what S3 holds does not matter to a delete.
+Unflushed == s3 = <<>> /\ maint = a
 \* Once an entry has committed, no later claim of another kind wins and none of its entries commits (#243).
 KindKept == \A x \in acked :
                /\ \A y \in acked : (x[2].h \in Others) = (y[2].h \in Others)

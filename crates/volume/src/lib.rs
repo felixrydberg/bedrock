@@ -21,7 +21,7 @@ use bedrock_lib::placement::{Directory, State, ranges};
 use bedrock_lib::replication::pb::RangeSize;
 use bedrock_lib::s3::S3Config;
 use bedrock_lib::storage::StorageEngine;
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use prometheus_client::metrics::gauge::Gauge;
 use serde::Deserialize;
 
 #[derive(Clone, Deserialize)]
@@ -86,8 +86,8 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
             "bedrock-volume takes ranges as role l2 and hosts no relay-fed datasets".into(),
         ));
     }
-    // A store's start is decided from a majority of these relays ([`newest_directory`]): fewer than a cell's three
-    // would let one relay that lost its state decide it.
+    // A store's start is decided from a majority of these relays ([`bedrock_lib::client::newest_table`]): fewer than a
+    // cell's three would let one relay that lost its state decide it.
     if config.relays.len() < 3 {
         return Err(ConfigError(
             "bedrock-volume needs at least its cell's three relays".into(),
@@ -107,6 +107,7 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
     )
     .map_err(|e| ConfigError(format!("reading the store: {e}")))?;
     let directory = service.directory.clone();
+    let overlay = service.object_overlay();
     let (members, target) = membership::View::new(VOLUME, &node.location.cell);
     // No claim before the first confirmation.
     store.confirm(bedrock_lib::monotonic_now(), Vec::new());
@@ -125,9 +126,12 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
     // Whether an empty store is a new node's or a lost disk is decided before joining, while no range can be given to
     // this node yet (S-06).
     while store.fresh().is_none() {
-        match newest_directory(&peers, &config.relays).await {
-            Some(current) => repair::decide(&store, &current, &node.node_id)
-                .map_err(|e| ConfigError(format!("recording the store's start: {e:?}")))?,
+        match bedrock_lib::client::newest_table(&peers, &config.relays, VOLUME).await {
+            Some(table) => {
+                let current = table.directories.get(VOLUME).cloned().unwrap_or_default();
+                repair::decide(&store, &current, &node.node_id)
+                    .map_err(|e| ConfigError(format!("recording the store's start: {e:?}")))?
+            }
             None => {
                 tracing::warn!(
                     "no current volume routes from a majority of relays; retrying before joining"
@@ -200,6 +204,7 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
     ));
     let mut alarming = std::pin::pin!(alarm_loop(alarms, assignments.clone()));
     let (held_tx, mut held_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut erasing = std::pin::pin!(erase(store.clone(), overlay));
     let mut repairing = std::pin::pin!(repairs(repair, assignments.clone(), held_tx));
     let mut published = Vec::new();
     let mut shutdown = std::pin::pin!(node::shutdown_signal());
@@ -210,6 +215,7 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
             ()=&mut repairing=>unreachable!("the repair loop runs until shutdown"),
             ()=&mut confirming=>unreachable!("the confirmation loop runs until shutdown"),
             ()=&mut alarming=>unreachable!("the alarm loop runs until shutdown"),
+            ()=&mut erasing=>unreachable!("the erase loop runs until shutdown"),
             Some(())=held_rx.recv()=>session.report(),
             served=&mut serving=>{
                 served.map_err(|e| ConfigError(format!("listen {}: {e}", node.listen)))?;
@@ -254,44 +260,6 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// The newest `volume` directory among the current answers of a majority of the cell's `relays`, or `None` without a
-/// majority. A directory write commits once a majority logged it, and an answer is current only once its relay applied
-/// its whole log, so one of them holds every write committed before this asks: lagging relays cannot pass for a cell
-/// where this node owns nothing (`docs/spec/cell.tla` CurrentStart, #107 / B-66).
-async fn newest_directory(
-    peers: &Arc<bedrock_lib::transport::Peers>,
-    relays: &[String],
-) -> Option<Directory> {
-    let mut answers = 0;
-    let mut newest: Option<Arc<bedrock_lib::client::Table>> = None;
-    // All at once, up to the first majority: a relay that hangs holds up nothing while the others answer.
-    let mut asked: FuturesUnordered<_> = relays
-        .iter()
-        .map(|relay| {
-            let client = bedrock_lib::client::Client::ephemeral(peers.clone(), vec![relay.clone()]);
-            async move { client.routes(VOLUME, None).await }
-        })
-        .collect();
-    while let Some(answer) = asked.next().await {
-        let Ok(table) = answer else { continue };
-        if !table.current {
-            continue;
-        }
-        answers += 1;
-        if newest.as_ref().is_none_or(|n| table.revision > n.revision) {
-            newest = Some(table);
-        }
-        if answers * 2 > relays.len() {
-            return Some(
-                newest
-                    .and_then(|t| t.directories.get(VOLUME).cloned())
-                    .unwrap_or_default(),
-            );
-        }
-    }
-    None
-}
-
 /// How often a node confirms its ranges with its relays: a few times per [`repair::CONFIRMED`].
 const CONFIRM: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -328,8 +296,10 @@ async fn confirmations(
             .is_none_or(|(asked, spans)| asked.elapsed() >= CONFIRM || *spans != view);
         if due {
             let asked = bedrock_lib::monotonic_now();
-            if let Some(current) = newest_directory(peers, relays).await {
-                let spans = served(&current, node);
+            if let Some(table) = bedrock_lib::client::newest_table(peers, relays, VOLUME).await {
+                let spans = (table.directories.get(VOLUME))
+                    .map(|current| served(current, node))
+                    .unwrap_or_default();
                 store.confirm(asked, spans.clone());
                 last = Some((asked, spans));
             }
@@ -356,6 +326,56 @@ async fn flush(cold: Arc<cold::Cold>, directory: Arc<std::sync::RwLock<Directory
             .clone();
         cold.tick(&current).await;
     }
+}
+
+/// Actors one page of [`erase`] looks at.
+const ERASE_PAGE: usize = 64;
+
+/// How long after a pass of [`erase`] that failed the next one starts.
+const ERASE_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Erases the objects of deleted Durable Object namespaces (#245). One pass covers every namespace closed before it, and
+/// it rests four times as long as each page took, so however often tenants delete, it uses a fifth of one thread. It
+/// starts over after a restart, which reads the whole store anyway.
+async fn erase(store: Arc<store::Store>, overlay: Gauge) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        if store.erase_due() && !erase_pass(&store, &overlay).await {
+            store.erase_again();
+            tokio::time::sleep(ERASE_RETRY).await;
+        }
+    }
+}
+
+/// One pass of [`erase`], which takes what it erased off `overlay`. An object that fails does not stop it. Returns
+/// whether none did.
+async fn erase_pass(store: &Arc<store::Store>, overlay: &Gauge) -> bool {
+    let started = bedrock_lib::monotonic_now();
+    let mut failed = None;
+    let mut from = Some(Vec::new());
+    while let Some(at) = from {
+        let (page, began) = (store.clone(), bedrock_lib::monotonic_now());
+        from = match serve::blocking(move || page.erase(&at, ERASE_PAGE)).await {
+            Ok(page) => {
+                overlay.inc_by(page.overlay);
+                failed = failed.or(page.failed.map(serve::status));
+                page.next
+            }
+            Err(error) => {
+                failed = Some(error);
+                None
+            }
+        };
+        let rest = (began.elapsed() * 4).max(std::time::Duration::from_millis(1));
+        tokio::time::sleep(rest).await;
+    }
+    match &failed {
+        Some(error) => tracing::warn!(%error, "erasing deleted namespaces failed; trying again"),
+        None => {
+            tracing::info!(elapsed = ?started.elapsed(), "a pass over deleted namespaces ended");
+        }
+    }
+    failed.is_none()
 }
 
 /// Scans alarms independently of listener/readiness polling, using only validated assignments from a ready session.
