@@ -47,7 +47,7 @@ pub fn event_timeout(kind: i32) -> Duration {
     } else if kind == Kind::Cron as i32 {
         // A request waits behind a running `scheduled()`.
         crate::cron::RUN_LIMIT + 3 * TIMEOUT
-    } else if kind == Kind::Do as i32 {
+    } else if kind == Kind::Do as i32 || kind == Kind::Workflow as i32 {
         Duration::from_millis(crate::deploy::MAX_WALL_MS.into()) + TIMEOUT
     } else {
         TIMEOUT
