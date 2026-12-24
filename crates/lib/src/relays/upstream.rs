@@ -94,6 +94,10 @@ impl Hub {
             }
             for peer in self.0.peers.health().route(&self.0.upstreams) {
                 let result = self.upstream_session(peer, &mut last).await;
+                let known = self.0.known.lock().unwrap().clone();
+                for key in known {
+                    self.set_known(&key, false);
+                }
                 if let Err(error) = result {
                     tracing::warn!(%peer, %error, "relay upstream failed");
                     self.0.peers.health().trip(peer);
@@ -195,6 +199,7 @@ impl Hub {
                     }));
                     sent.remove(&key);
                     follows.remove(&key);
+                    self.set_known(&key, false);
                 }
                 for dataset in sent_datasets
                     .difference(&datasets)
@@ -208,6 +213,9 @@ impl Hub {
                     }));
                     sent.retain(|key, _| key.0 != dataset);
                     follows.retain(|key, _| key.0 != dataset);
+                    for namespace in self.namespaces(&dataset) {
+                        self.set_known(&(dataset.clone(), namespace), false);
+                    }
                     sent_datasets.remove(&dataset);
                 }
                 for (key, from) in namespaces
@@ -283,6 +291,10 @@ impl Hub {
                 Some(pb::relay_frame::Kind::Range(range)) => {
                     let key = (range.dataset, range.namespace);
                     self.observe_head(&key, range.head);
+                    // A recovery's confirmation names an older target.
+                    if !range.recovered && follows.get(&key) == Some(&range.follow) {
+                        self.set_known(&key, !range.floor);
+                    }
                     self.arrived(&key);
                 }
                 Some(pb::relay_frame::Kind::Delivery(d)) => {

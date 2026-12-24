@@ -239,11 +239,9 @@ impl Hub {
             pb::relay_frame::Kind::Range(pb::ReplayRange {
                 dataset: key.0.0.clone(),
                 namespace: key.0.1.clone(),
-                first: 0,
-                last: 0,
                 head: target,
-                recovered: false,
                 span: span(key.1),
+                ..Default::default()
             }),
         )
         .await;

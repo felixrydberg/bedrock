@@ -14,7 +14,7 @@ intermediate topology. Switching paths preserves dataset/namespace revisions and
 times, and resumes through the existing replay or validated bootstrap protocol. Tier checks constrain live edges
 to prevent loops; they confer no authority over a cell's membership, placement or drain state. That authority is
 the cell's own durable relay quorum ([membership.md](membership.md)). An external outage can stall product-data
-catch-up, but cannot require a new cell identity, control bootstrap or placement directory.
+catch-up and the handoffs that wait for it (#224), but cannot require a new cell identity, control bootstrap or placement directory.
 
 Each follow selects a namespace or a dataset hash range ([range streams](#range-streams)).
 Delivery covers an inclusive consecutive revision interval per namespace, including
@@ -57,11 +57,21 @@ disconnection aborts recovery. No readiness follows a partial or corrupt transfe
   by range, and never also by namespace. It starts each subscriber's range in every namespace of the dataset. A range
   follow's `from_namespaces` entry of 0 asks for a fresh baseline; a namespace without an entry starts at 1.
 - **Follow ids.** A relay numbers each `Follow` it sends upstream, and the upstream stamps that number on the
-  follow's deliveries and bootstraps. Deliveries already sent for a follow the relay ended still arrive after its
-  next follow began, so the relay drops frames of follows it ended rather than taking them as a coverage gap
-  (follows.tla).
+  follow's deliveries, bootstraps and head announcements. Frames already sent for a follow the relay ended still arrive after its
+  next follow began, so the relay drops deliveries and bootstraps of follows it ended rather than taking them as a coverage
+  gap, and does not take the head they announced as known (follows.tla).
 - **Readiness.** The relay reports a subscriber ready for a range only after it processed every pushed set and
   then acknowledged through the head, so an acknowledgement from before a pending revoke never counts.
+- **Known heads.** That head must be the writer's (#224). A relay that restarted or lost its upstream has at most a
+  lower bound, such as the end of its replay log, and an owner that reached only that may lack writes the old owners
+  have. The writer announces each namespace's head at the start of a follow, 0 without writes, and each relay passes it on
+  in `ReplayRange`. `floor` marks a head that is only a lower bound; the relay announces again when that changes. A relay
+  forgets that it knows a head when the follow or the upstream session ends. Meanwhile it fixes no new target,
+  so a new owner without one waits; `leaving` owners keep serving and ready owners stay ready. A target already fixed stays:
+  it was the writer's head, so a handoff that reaches it may finish during the outage. A subscriber's own readiness
+  (`Session::ready`) still accepts a lower bound, so a node that restarts during an upstream outage returns to service if its
+  relay has one to announce. A relay that has none, such as one restarted with an empty replay cache, announces no head, and
+  the node stays unready until the writer is back.
 - **Relay side.** On every reconciliation pass each cell relay pushes its own leaf members their ranges per dataset
   from the published directory, only when a set changed. `Hub::ready` counts a member ready for a range once its
   `RangesAck` covers the latest pushed set and, in every namespace of the dataset, the range's stream finished any
@@ -102,7 +112,16 @@ coverage, queue bounds and protected bootstrap installation through disconnects.
 disconnect loses and a reconnect resends as the current set. `Receive` follows the
 range or deletes it, restarting coverage from nothing. `Report` is the relay's
 readiness, kept by the directory until a revoke: `ReportedHolds` checks that a
-reported subscriber still follows the range.
+reported subscriber still follows the range. `known` is whether the relay heard each namespace's head from the writer
+(`Hear`) since it last restarted or lost its upstream (`LoseSource`). `Fix` sets the subscriber's target for a namespace
+(`goal`) from a known head, and a new session, baseline or follow clears it; losing the upstream does not. `ReportedCaughtUp`
+checks that each target is the writer's head when it is fixed, and that a subscriber is reported only once it applied every
+namespace through its target (#224). Bug `unheard` takes an unknown head for 0, `floor` takes the end of the relay's cache for
+it, and `early` does not wait for the acknowledgements. That a known head comes from the current follow is checked in
+follows.tla (`KnownFromFollow`, bug `unnumbered`).
+A subscriber that loses its storage clears the target at once in the model, but in the code only when its recovery's follow
+reaches the relay: nothing is acknowledged in between, so an unreached target stays unreached, and a reached one is the same
+as a report just before the loss.
 `Split` keeps one part of a followed range, still reported ready, with its coverage only if that was validated.
 It does not prove payload routing, Rust correctness, disk checksums, fairness,
 resource limits, or the complete B-23 gate. Implementation tests must cover those.
@@ -422,6 +441,11 @@ every invariant above plus `ReadyNotLost`: 26,865,595 generated states, 2,705,82
 `relays.cfg` with unchanged bounds: 133,655,768 generated states, 12,370,838 distinct, depth 30, no violation (108 s,
 4 workers). Bug `launder` takes an untrusted part without data for a new range at revision 0 and violates
 `ConfirmedThroughTarget`. The model keeps one part: it does not check that the parts of a split fill the range.
+
+`LoseSource`, `Hear` and `Fix` (#224, 2026-12-24) let the relay forget and learn the writer's heads and fix a subscriber's
+targets from them. TLC 1.8.0 checked `relays.cfg` with unchanged bounds and `ReportedCaughtUp`: 887,882,633 generated
+states, 69,706,976 distinct, depth 35, no violation (1,216 s, 4 workers, GitHub runner). Bugs `unheard`, `floor` and
+`early` all violate `ReportedCaughtUp`, and every earlier bug still violates its own invariant.
 
 With the [official TLA+ release](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0)
 jar saved as `scripts/tla2tools.jar` (checked in), run from `docs/spec`:
