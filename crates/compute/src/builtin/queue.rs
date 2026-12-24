@@ -6,8 +6,7 @@
 //!   `queue()` in its own task, outside the actor's gate, so `send` never waits for a consumer. The task answers with a
 //!   [`Report`]. A lease nobody reports expires, and its messages have then failed.
 //! - **Dead letters.** A message out of attempts is deleted, or kept and sent to the dead-letter queue under its ID
-//!   until that queue has committed it.
-//! - **Deletion** is admitted and done by `actors/serve.rs`, not here.
+//!   until that queue has committed it. A failed move is tried again after [`RECHECK_MS`]; deliveries go on meanwhile.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,11 +26,16 @@ use crate::runtime::{self, Batch, Delivered, Error, ExecutionSpec, Executor, Ins
 const REPORT_MARGIN: Duration = Duration::from_secs(60);
 /// The lease of a dead-letter move, which runs no code.
 const MOVE_LEASE: Duration = Duration::from_secs(60);
+/// How long deliveries wait after one that ran nothing.
 const REFUSED_BACKOFF_MS: u64 = 10_000;
-/// How often a queue with a backlog and no consumer looks for one.
+/// How often a queue with a backlog and no consumer looks for one, and dead letters try a queue that failed them.
 const RECHECK_MS: u64 = 300_000;
 /// The bodies of one delivered batch.
 const BATCH_BYTES: u64 = 4 << 20;
+/// What a message adds to the backlog besides its body, about its row and indexes: empty messages are not free.
+const ROW_BYTES: u64 = 256;
+/// Messages one alarm deletes at most: reading 128 kB bodies' pages makes a larger transaction slow.
+const DELETES: u32 = 100;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS messages (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, type INTEGER NOT NULL,
@@ -39,10 +43,11 @@ CREATE TABLE IF NOT EXISTS messages (seq INTEGER PRIMARY KEY, id TEXT NOT NULL U
     leased INTEGER NOT NULL DEFAULT 0, dead INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS ready ON messages (dead, visible);
 CREATE INDEX IF NOT EXISTS age ON messages (sent);
+CREATE INDEX IF NOT EXISTS held ON messages (seq) WHERE leased = 1;
 CREATE TABLE IF NOT EXISTS bodies (seq INTEGER PRIMARY KEY, body BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS state (one INTEGER PRIMARY KEY, lease INTEGER NOT NULL, until INTEGER NOT NULL,
-    bytes INTEGER NOT NULL);
-INSERT OR IGNORE INTO state VALUES (0, 0, 0, 0);
+    bytes INTEGER NOT NULL, run_after INTEGER NOT NULL, move_after INTEGER NOT NULL);
+INSERT OR IGNORE INTO state VALUES (0, 0, 0, 0, 0, 0);
 ";
 
 /// The batch leased by [`pick`].
@@ -74,8 +79,37 @@ fn delete(tx: &Transaction<'_>, seq: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn seqs(tx: &Transaction<'_>, sql: &str, param: u64) -> rusqlite::Result<Vec<i64>> {
-    tx.prepare(sql)?.query_map([param], |r| r.get(0))?.collect()
+fn seqs(
+    tx: &Transaction<'_>,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<Vec<i64>> {
+    tx.prepare(sql)?.query_map(params, |r| r.get(0))?.collect()
+}
+
+/// When a delivery and a dead-letter move may next run, after one that failed.
+fn backoffs(tx: &Transaction<'_>) -> rusqlite::Result<(u64, u64)> {
+    tx.query_row("SELECT run_after, move_after FROM state", [], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })
+}
+
+fn any_dead(tx: &Transaction<'_>) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE dead = 1)",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// How many live messages are visible, counted up to `limit`, and since when the first is.
+fn ready(tx: &Transaction<'_>, now: u64, limit: u32) -> rusqlite::Result<(u32, Option<u64>)> {
+    tx.query_row(
+        "SELECT count(*), min(visible) FROM
+         (SELECT visible FROM messages WHERE dead = 0 AND visible <= ?1 ORDER BY visible LIMIT ?2)",
+        params![now, limit],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
 }
 
 /// Adds `messages`; `false` and nothing added when they would pass `limit` bytes of backlog.
@@ -87,13 +121,23 @@ fn send(
     limit: u64,
 ) -> rusqlite::Result<bool> {
     let held: u64 = tx.query_row("SELECT bytes FROM state", [], |r| r.get(0))?;
-    let adding: u64 = messages.iter().map(|m| m.body.len() as u64).sum();
+    let size = |m: &Message| m.body.len() as u64 + ROW_BYTES;
+    let adding: u64 = messages.iter().map(size).sum();
     if held + adding > limit {
         return Ok(false);
     }
     for m in messages {
         let delay = u64::from(m.delay_s.unwrap_or(delivery_delay_s)) * 1000;
-        let size = m.body.len() as u64;
+        let size = size(m);
+        // Two queues that are each other's dead-letter queue: this message came back before the report of its move here
+        // from this queue did. That report must no longer delete it.
+        let back = tx.execute(
+            "UPDATE messages SET sent = ?2, visible = ?3, attempts = 0, leased = 0, dead = 0 WHERE id = ?1 AND dead = 1",
+            params![m.id, now, now + delay],
+        )?;
+        if back > 0 {
+            continue;
+        }
         let added = tx.execute(
             "INSERT OR IGNORE INTO messages (id, type, sent, visible, size) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![m.id, m.content_type, now, now + delay, size],
@@ -181,17 +225,25 @@ fn report(tx: &Transaction<'_>, report: &Report, record: &Queue, now: u64) -> ru
         }
     }
     if report.refused {
-        tx.execute(
-            "UPDATE messages SET leased = 0, attempts = attempts - 1, visible = ?1 WHERE leased = 1 AND dead = 0",
-            [now + REFUSED_BACKOFF_MS],
+        let live = tx.execute(
+            "UPDATE messages SET leased = 0, attempts = attempts - 1 WHERE leased = 1 AND dead = 0",
+            [],
         )?;
+        if live > 0 {
+            tx.execute(
+                "UPDATE state SET run_after = ?1",
+                [now + REFUSED_BACKOFF_MS],
+            )?;
+        } else {
+            tx.execute("UPDATE state SET move_after = ?1", [now + RECHECK_MS])?;
+        }
     }
     release(tx, record, now)
 }
 
 /// Fails whatever is still leased and ends the lease.
 fn release(tx: &Transaction<'_>, record: &Queue, now: u64) -> rusqlite::Result<()> {
-    for seq in seqs(tx, "SELECT seq FROM messages WHERE leased >= ?1", 1)? {
+    for seq in seqs(tx, "SELECT seq FROM messages WHERE leased = 1", [])? {
         fail(tx, seq, retry_delay_ms(record), record, now)?;
     }
     tx.execute("UPDATE state SET until = 0", [])?;
@@ -205,8 +257,9 @@ fn expire(tx: &Transaction<'_>, record: &Queue, now: u64) -> rusqlite::Result<()
         release(tx, record, now)?;
     }
     if let Some(oldest) = now.checked_sub(u64::from(record.retention_s) * 1000) {
-        let expired = "SELECT seq FROM messages WHERE sent <= ?1 AND leased = 0";
-        for seq in seqs(tx, expired, oldest)? {
+        let expired =
+            "SELECT seq FROM messages WHERE sent <= ?1 AND leased = 0 ORDER BY sent LIMIT ?2";
+        for seq in seqs(tx, expired, params![oldest, DELETES])? {
             delete(tx, seq)?;
         }
     }
@@ -223,26 +276,24 @@ fn pick(tx: &Transaction<'_>, record: &Queue, now: u64) -> rusqlite::Result<Opti
         return Ok(None);
     }
     let dlq = !consumer.dead_letter_queue.is_empty();
-    let mut dead: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM messages WHERE dead = 1)",
-        [],
-        |r| r.get(0),
-    )?;
+    let (run_after, move_after) = backoffs(tx)?;
+    let mut dead = any_dead(tx)?;
     // The dead-letter queue was taken off the consumer: nowhere to move them.
     if dead && !dlq {
-        for seq in seqs(tx, "SELECT seq FROM messages WHERE dead = ?1", 1)? {
+        let spent = "SELECT seq FROM messages WHERE dead = 1 LIMIT ?1";
+        for seq in seqs(tx, spent, [DELETES])? {
             delete(tx, seq)?;
         }
         dead = false;
     }
+    dead &= move_after <= now;
+    if !dead && run_after > now {
+        return Ok(None);
+    }
     let (count, max_bytes) = if dead {
         (queue::MAX_SEND_MESSAGES, queue::MAX_SEND_BYTES as u64)
     } else {
-        let (ready, oldest): (u32, Option<u64>) = tx.query_row(
-            "SELECT count(*), min(visible) FROM messages WHERE dead = 0 AND visible <= ?1",
-            [now],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let (ready, oldest) = ready(tx, now, consumer.max_batch_size)?;
         let waited =
             oldest.is_some_and(|at| at + u64::from(consumer.max_batch_timeout_s) * 1000 <= now);
         if ready < consumer.max_batch_size && !waited {
@@ -301,39 +352,40 @@ fn pick(tx: &Transaction<'_>, record: &Queue, now: u64) -> rusqlite::Result<Opti
 /// When the queue next has something to do; `None` when it holds nothing.
 fn next_alarm(tx: &Transaction<'_>, record: &Queue, now: u64) -> rusqlite::Result<Option<u64>> {
     let (_, until) = lease(tx)?;
+    let oldest: Option<u64> =
+        tx.query_row("SELECT min(sent) FROM messages WHERE leased = 0", [], |r| {
+            r.get(0)
+        })?;
+    let expiry = oldest.map(|at| at + u64::from(record.retention_s) * 1000);
     if until != 0 {
-        return Ok(Some(until));
+        return Ok(Some(expiry.map_or(until, |at| at.min(until))));
     }
-    let Some(oldest) = tx.query_row("SELECT min(sent) FROM messages", [], |r| {
-        r.get::<_, Option<u64>>(0)
-    })?
-    else {
+    let Some(mut next) = expiry else {
         return Ok(None);
     };
-    let expiry = oldest + u64::from(record.retention_s) * 1000;
     let Some(consumer) = &record.consumer else {
-        return Ok(Some(expiry.min(now + RECHECK_MS)));
+        return Ok(Some(next.min(now + RECHECK_MS)));
     };
-    let dead: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM messages WHERE dead = 1)",
-        [],
-        |r| r.get(0),
-    )?;
-    let ready: u32 = tx.query_row(
-        "SELECT count(*) FROM (SELECT 1 FROM messages WHERE dead = 0 AND visible <= ?1 LIMIT ?2)",
-        params![now, consumer.max_batch_size],
-        |r| r.get(0),
-    )?;
-    if dead || ready >= consumer.max_batch_size {
-        return Ok(Some(now));
+    let (run_after, move_after) = backoffs(tx)?;
+    if any_dead(tx)? {
+        // Without a dead-letter queue they are deleted, which waits for nothing.
+        let wait = !consumer.dead_letter_queue.is_empty();
+        next = next.min(if wait { move_after.max(now) } else { now });
     }
-    let visible = tx.query_row(
-        "SELECT min(visible) FROM messages WHERE dead = 0",
-        [],
-        |r| r.get::<_, Option<u64>>(0),
-    )?;
-    let batch = visible.map(|at| at + u64::from(consumer.max_batch_timeout_s) * 1000);
-    Ok(Some(batch.map_or(expiry, |at| at.min(expiry))))
+    if ready(tx, now, consumer.max_batch_size)?.0 >= consumer.max_batch_size {
+        next = next.min(run_after.max(now));
+    } else {
+        let visible: Option<u64> = tx.query_row(
+            "SELECT min(visible) FROM messages WHERE dead = 0",
+            [],
+            |r| r.get(0),
+        )?;
+        if let Some(at) = visible {
+            let due = at + u64::from(consumer.max_batch_timeout_s) * 1000;
+            next = next.min(due.max(run_after));
+        }
+    }
+    Ok(Some(next))
 }
 
 /// Built-in handler for `Kind::Queue`, registered on [`runtime::RustExecutor`]. `workers` runs `queue()`.
@@ -481,10 +533,10 @@ impl Delivery {
             let request = Request { op: Some(send) }.encode_to_vec();
             match bindings::call(&self.client, target, request).await {
                 Ok(_) => report.acked = leased.messages.into_iter().map(|m| m.id).collect(),
-                // Held until the lease expires, then moved again.
+                // Kept, and moved again later.
                 Err(error) => {
                     tracing::warn!(%error, "a dead-letter move failed");
-                    return;
+                    report.refused = true;
                 }
             }
         } else {
@@ -539,7 +591,9 @@ impl Delivery {
                 deployment: String::new(),
                 min_revision: 0,
             })
-            .await?;
+            .await
+            // Nothing ran, whatever kept the Worker from starting: its messages keep their attempts, as a cron run does.
+            .map_err(|e| Error::Refused(e.to_string()))?;
         instance.queue(&self.record.owner, batch).await
     }
 }

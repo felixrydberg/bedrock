@@ -1183,8 +1183,6 @@ impl Services for Objects {
     }
 }
 
-/// Code under a real workerd neither sees the owner nor sets it (#206): the object gets the caller's other headers only,
-/// also from a Worker that sends `bedrock-owner` itself, and another tenant's Worker that claims the owner is refused.
 const QUEUE_BUNDLE: &str = r#"
 export default {
   async fetch(request, env) {
@@ -1197,6 +1195,7 @@ export default {
     first.ack();
     second.retry({ delaySeconds: 7 });
     if (third.body === "throw") throw new Error("asked to");
+    if (third.body === "odd") third.retry({ delaySeconds: -1.5 });
     batch.retryAll();
   },
 };
@@ -1323,12 +1322,16 @@ async fn a_queue_sends_and_consumes_in_workerd() {
     let retry = json!({ "ack": false, "delay_s": null });
     assert_eq!(consume("fine").await, json!([ack, later, retry]));
     assert_eq!(consume("throw").await, json!([ack, later, retry]));
+    let at_once = json!({ "ack": false, "delay_s": 0 });
+    assert_eq!(consume("odd").await, json!([ack, later, at_once]));
 
     drop(loaded);
     drop(sandbox);
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Code under a real workerd neither sees the owner nor sets it (#206): the object gets the caller's other headers only,
+/// also from a Worker that sends `bedrock-owner` itself, and another tenant's Worker that claims the owner is refused.
 #[tokio::test]
 async fn customer_code_neither_sees_nor_sets_the_owner() {
     let Some(binary) = binary() else {

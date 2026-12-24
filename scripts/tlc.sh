@@ -67,6 +67,7 @@ alarms early-drop DropOnlyExhausted
 queue delete-on-lease NoneLost
 queue no-expiry-alarm NeverForgotten
 queue dlq-delete-first NoneLost
+queue return-ignored NoneLost
 queue stale-report-accepted CurrentHoldsLease
 cell buffered DurableCommit
 cell uncommitted CommittedApply

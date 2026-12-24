@@ -3,6 +3,7 @@
 //!
 //! - Every message a queue acknowledged is acknowledged by its consumer or reaches the dead-letter queue, also when the
 //!   holder dies during a delivery.
+//! - A consumer that is deployed late, after more failed starts than its retries, still gets the message.
 //! - A message retried too often, and one whose handler always throws, ends in the dead-letter queue.
 //!
 //! Replay one seed with `BEDROCK_QUEUE_SEED=42` and the documented simulation flags.
@@ -50,6 +51,8 @@ const VOLUMES: [&str; 3] = ["10.0.9.31", "10.0.9.32", "10.0.9.33"];
 const GATEWAY: &str = "10.0.9.41";
 const COMPUTES: [&str; 2] = ["10.0.9.51", "10.0.9.52"];
 const WORKER: &str = "w";
+/// A consumer deployed after its queue holds a message.
+const LATE: &str = "late";
 const OWNER: &str = "tenant";
 const BUNDLE: &[u8] = b"queue";
 
@@ -427,11 +430,24 @@ async fn scenario() -> Vec<String> {
             .await;
 
             let client = client();
-            let dead = create(&client, "dead", String::new()).await;
-            let jobs = create(&client, "jobs", dead).await;
+            let dead = create(&client, "dead", WORKER, String::new()).await;
+            let late = create(&client, "late", LATE, dead.clone()).await;
+            let mut sent = BTreeSet::from(["ok-late".to_owned()]);
+            send(&client, &queue::actor(&late), "ok-late".into()).await;
+            let jobs = create(&client, "jobs", WORKER, dead).await;
             let jobs = queue::actor(&jobs);
 
-            let mut sent = BTreeSet::new();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let deployment = Deployment {
+                worker_id: LATE.into(),
+                ..deployment
+            };
+            let key = deploy::deployment_key("late").unwrap();
+            put(deploy::NAMESPACE, &key, deployment.encode_to_vec()).await;
+            until("the late activation", || async {
+                deployer().activate(LATE, "late").await.ok()
+            })
+            .await;
             for n in 0..12 {
                 // One throwing message per batch would fail the whole batch: it is sent alone, last.
                 let kind = ["ok", "twice", "poison", "ok"][n % 4];
@@ -469,8 +485,8 @@ async fn scenario() -> Vec<String> {
         .unwrap()
 }
 
-/// A queue of [`OWNER`] consumed by [`WORKER`].
-async fn create(client: &Client, name: &str, dead_letter_queue: String) -> String {
+/// A queue of [`OWNER`] consumed by `worker`.
+async fn create(client: &Client, name: &str, worker: &str, dead_letter_queue: String) -> String {
     let record = queue::Queue {
         version: queue::FORMAT_VERSION,
         owner: OWNER.into(),
@@ -482,7 +498,7 @@ async fn create(client: &Client, name: &str, dead_letter_queue: String) -> Strin
             max_batch_timeout_s: 1,
             max_retries: 2,
             dead_letter_queue,
-            ..queue::Consumer::new(WORKER)
+            ..queue::Consumer::new(worker)
         }),
     };
     until(name, || async {

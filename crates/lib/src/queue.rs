@@ -31,6 +31,7 @@ pub const MAX_RETRIES: u32 = 100;
 pub const MIN_RETENTION_S: u32 = 60;
 pub const MAX_RETENTION_S: u32 = 14 * 24 * 60 * 60;
 pub const DEFAULT_RETENTION_S: u32 = 4 * 24 * 60 * 60;
+/// Bodies, and a little for each message.
 pub const MAX_BACKLOG_BYTES: u64 = 25_000_000_000;
 /// How long one `queue()` call may run.
 pub const RUN_LIMIT: Duration = Duration::from_secs(15 * 60);
@@ -169,7 +170,7 @@ impl ContentType {
 pub struct Report {
     #[prost(uint64, tag = "1")]
     pub lease: u64,
-    /// Nothing ran: the attempt does not count.
+    /// Nothing ran, or the dead-letter move failed: the attempt does not count, and the next one waits.
     #[prost(bool, tag = "2")]
     pub refused: bool,
     #[prost(string, repeated, tag = "3")]

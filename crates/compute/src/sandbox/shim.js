@@ -123,7 +123,9 @@ async function consume(queue, request, env, ctx, call) {
   let at = 0;
   let all;
   const decided = queue.messages.map(() => undefined);
-  const delayOf = (options) => options?.delaySeconds ?? null;
+  // Always whole seconds in range: one bad delay must not cost the batch its outcomes.
+  const delayOf = (options) =>
+    options?.delaySeconds == null ? null : Math.min(Math.max(Math.trunc(options.delaySeconds) || 0, 0), 86400);
   const messages = queue.messages.map((m, i) => {
     const raw = bytes.slice(at, (at += m.len));
     const text = () => new TextDecoder().decode(raw);

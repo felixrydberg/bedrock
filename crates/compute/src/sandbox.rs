@@ -991,7 +991,7 @@ impl Instance for Running {
 
     async fn queue(&mut self, owner: &str, batch: &Batch) -> Result<Vec<MessageOutcome>, Error> {
         if self.host.record.owner != owner {
-            return Err(Error::Handler(
+            return Err(Error::Refused(
                 "the consumer is another owner's Worker".into(),
             ));
         }
