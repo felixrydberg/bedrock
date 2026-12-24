@@ -29,6 +29,8 @@ pub(super) struct Effect {
 pub(super) const RETRY: Duration = Duration::from_secs(10);
 
 /// 1, 2, 4, 8, then [`RETRY`] seconds, less up to half as seeded jitter so failed scopes do not return together.
+// madsim's `rand` re-exports the real crate in normal builds, seeded in simulation.
+#[allow(clippy::disallowed_methods)]
 fn delay(attempts: u32) -> Duration {
     let full = Duration::from_secs(1 << attempts.min(4)).min(RETRY);
     let half = full.as_millis() as u64 / 2;
