@@ -522,8 +522,8 @@ impl Store {
         at: u64,
     ) -> Result<Outcome, Error> {
         let (mut logged, mut overlay) = (0, 0);
-        // Key by key: deleting a namespace erases many small actors at once (#245), and a range delete for each would slow
-        // down every later scan of the store.
+        // Key by key, as this reads every key anyway: deleting a namespace erases many small actors at once (#245), and
+        // RocksDB's scans get slower with many range deletes.
         let mut batch = WriteBatch::default();
         for item in self.engine.scan(&KeyRange::prefix(actor.prefix.clone()))? {
             let (key, value) = item?;

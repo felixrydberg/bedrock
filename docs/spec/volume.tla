@@ -440,7 +440,7 @@ ClosedEverywhere == pass.at = "done" => \A n \in Nodes : st[n] \in {"vote", "lea
 \* Reachability: a delete is confirmed after the actor committed something.
 NeverClosed == pass.at = "done" => acked = {}
 \* State constraint of volume-close-*: what S3 holds does not matter to a delete.
-Unflushed == s3 = <<>> /\ maint = "a"
+Unflushed == s3 = <<>> /\ maint = a
 \* Once an entry has committed, no later claim of another kind wins and none of its entries commits (#243).
 KindKept == \A x \in acked :
                /\ \A y \in acked : (x[2].h \in Others) = (y[2].h \in Others)
