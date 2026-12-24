@@ -277,27 +277,31 @@ const ERASE_PAGE: usize = 64;
 async fn erase(store: Arc<store::Store>) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        if !store.erase_due() {
-            continue;
+        if store.erase_due() {
+            erase_pass(&store).await;
         }
-        let started = bedrock_lib::monotonic_now();
-        let mut from = Some(Vec::new());
-        while let Some(at) = from {
-            let (page, began) = (store.clone(), bedrock_lib::monotonic_now());
-            from = match serve::blocking(move || page.erase(&at, ERASE_PAGE)).await {
-                Ok(Ok(next)) => next,
-                failed => {
-                    let error = failed.and_then(|r| r.map_err(serve::status));
-                    tracing::warn!(?error, "erasing deleted namespaces failed; starting over");
-                    store.erase_again();
-                    break;
-                }
-            };
-            let rest = (began.elapsed() * 4).max(std::time::Duration::from_millis(1));
-            tokio::time::sleep(rest).await;
-        }
-        tracing::info!(elapsed = ?started.elapsed(), "a pass over deleted namespaces ended");
     }
+}
+
+/// One pass of [`erase`].
+async fn erase_pass(store: &Arc<store::Store>) {
+    let started = bedrock_lib::monotonic_now();
+    let mut from = Some(Vec::new());
+    while let Some(at) = from {
+        let (page, began) = (store.clone(), bedrock_lib::monotonic_now());
+        from = match serve::blocking(move || page.erase(&at, ERASE_PAGE)).await {
+            Ok(Ok(next)) => next,
+            failed => {
+                let error = failed.and_then(|r| r.map_err(serve::status));
+                tracing::warn!(?error, "erasing deleted namespaces failed; starting over");
+                store.erase_again();
+                return;
+            }
+        };
+        let rest = (began.elapsed() * 4).max(std::time::Duration::from_millis(1));
+        tokio::time::sleep(rest).await;
+    }
+    tracing::info!(elapsed = ?started.elapsed(), "a pass over deleted namespaces ended");
 }
 
 /// Scans alarms independently of listener/readiness polling, using only validated assignments from a ready session.

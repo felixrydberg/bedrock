@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use bedrock_lib::actors::{self, ActorNamespace, Kind, Topology};
 use bedrock_lib::client::Location;
+use futures_util::FutureExt;
 use futures_util::future::join_all;
 use tonic::{Code, Status};
 
@@ -65,7 +66,7 @@ async fn finish(api: &Api, owner: &str, id: &str, revision: u64) -> Result<(), S
     let writes = writes.ok_or_else(|| Status::unimplemented("management is off"))?;
     let deadline = bedrock_lib::monotonic_now() + DEADLINE;
     loop {
-        let last = match tokio::time::timeout(PASS, pass(api, owner, id, revision)).await {
+        let last = match tokio::time::timeout(PASS, pass(api, owner, id, revision).boxed()).await {
             Ok(Ok(true)) => break,
             Ok(Ok(false)) => Status::unavailable("the volume nodes have not settled"),
             // Another delete finished meanwhile.

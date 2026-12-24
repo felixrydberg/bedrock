@@ -2629,3 +2629,141 @@ fn a_range_finds_its_expired_objects_among_those_of_others() {
     assert_eq!(ids, [id('e'), id('f'), id('g')]);
     assert_eq!(store.expired(hash('e'), 0, 5001, 2).unwrap().len(), 2);
 }
+
+/// How long an erase pass takes on RocksDB, and what it does to other tenants' appends (#245). `SETTINGS` is
+/// `{objects of the deleted namespace} {of others} {others with a log of 5000 entries}`. Run with `--release --ignored
+/// --nocapture`.
+#[cfg(not(madsim))]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement, not a check"]
+async fn measure_an_erase_pass() {
+    const LONG: u64 = 5000;
+    let settings = std::env::var("SETTINGS").unwrap_or("100000 100000 100".into());
+    let settings: Vec<usize> = (settings.split(' ')).map(|n| n.parse().unwrap()).collect();
+    let [closed, open, long] = settings[..] else {
+        panic!("three numbers");
+    };
+    let nth = |namespace: &str, i: usize| {
+        let digits: String = (0..5)
+            .map(|d| b"abcdefghijklmnopqrstuvwxyz234567"[(i >> (5 * d)) & 31] as char)
+            .collect();
+        let wire = pb::Actor {
+            namespace: namespace.into(),
+            id: format!("eu_{digits}{}a", "c".repeat(20)),
+            kind: Kind::Do as i32,
+        };
+        Actor::new(&wire).unwrap()
+    };
+    let value = "v".repeat(100);
+    let append = |store: &Store, actor: &Actor, first: u64, last: u64| {
+        let request = pb::AppendRequest {
+            holder: Some(host("h1")),
+            epoch: 1,
+            prev_epoch: u64::from(first > 1),
+            entries: (first..=last)
+                .map(|seq| entry(seq, 1, &[("k", Some(&value))]))
+                .collect(),
+            commit: last,
+            ..Default::default()
+        };
+        let answer = store.append(actor, &request).unwrap().answer;
+        assert_eq!(refused(&answer), Refusal::None);
+    };
+    let dir = std::env::temp_dir().join(format!("bedrock-erase-{}", bedrock_lib::uuid()));
+    let engine = bedrock_lib::storage::open_local(&dir, "volume").unwrap();
+    let store = Arc::new(Store::new(engine));
+    // Built in memory and copied a thousand actors at a time, as each append would wait for the disk.
+    let actors: Vec<(Actor, u64)> = (0..closed)
+        .map(|i| (nth("closed", i), 1))
+        .chain((0..open).map(|i| (nth("open", i), if i < long { LONG } else { 1 })))
+        .collect();
+    for some in actors.chunks(1000) {
+        let memory = self::store();
+        for (actor, entries) in some {
+            memory.claim(actor, &host("h1"), 1, 0, |_| false).unwrap();
+            append(&memory, actor, 1, *entries);
+        }
+        let mut batch = WriteBatch::default();
+        for item in memory.engine.scan(&span(0, 0)).unwrap() {
+            let (key, value) = item.unwrap();
+            batch.put(key, value);
+        }
+        store.commit(batch).unwrap();
+    }
+    store.recover().unwrap();
+    println!("{closed} objects to erase, {open} others, {long} of them with {LONG} entries");
+
+    // Eight other actors append one entry after another.
+    let writers = |until: Arc<std::sync::atomic::AtomicBool>, first: usize| {
+        let tasks: Vec<_> = (first..first + 8)
+            .map(|i| {
+                let (store, actor, until) = (store.clone(), nth("open", long + i), until.clone());
+                let value = value.clone();
+                std::thread::spawn(move || {
+                    let mut took = Vec::new();
+                    for seq in 2.. {
+                        if until.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let request = pb::AppendRequest {
+                            holder: Some(host("h1")),
+                            epoch: 1,
+                            prev_epoch: 1,
+                            entries: vec![entry(seq, 1, &[("k", Some(&value))])],
+                            commit: seq,
+                            ..Default::default()
+                        };
+                        let began = std::time::Instant::now();
+                        let answer = store.append(&actor, &request).unwrap().answer;
+                        assert_eq!(refused(&answer), Refusal::None);
+                        took.push(began.elapsed());
+                    }
+                    took
+                })
+            })
+            .collect();
+        move |label: &str| {
+            until.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut took: Vec<_> = tasks.into_iter().flat_map(|t| t.join().unwrap()).collect();
+            took.sort();
+            let at = |share: f64| took[((took.len() - 1) as f64 * share) as usize];
+            println!(
+                "{label}: {} appends, p50 {:?}, p99 {:?}, p99.9 {:?}, max {:?}",
+                took.len(),
+                at(0.5),
+                at(0.99),
+                at(0.999),
+                at(1.0)
+            );
+        }
+    };
+    let finish = writers(Arc::default(), 0);
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    finish("without a pass");
+    let mut first = 8;
+    // The second pass finds nothing left to erase: what a delete costs a node that holds few of its objects.
+    for label in ["erasing", "finding nothing"] {
+        let finish = writers(Arc::default(), first);
+        first += 8;
+        let began = std::time::Instant::now();
+        close(
+            &store,
+            if label == "erasing" {
+                "closed"
+            } else {
+                "empty"
+            },
+        );
+        assert!(store.erase_due());
+        crate::erase_pass(&store).await;
+        let took = began.elapsed();
+        finish(label);
+        println!("{label}: the pass took {took:?}");
+    }
+    assert_eq!(
+        store.expired(0, 0, u64::MAX, closed + 1).unwrap().len(),
+        closed
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}

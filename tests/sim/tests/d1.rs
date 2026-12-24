@@ -23,18 +23,37 @@
 //! #218 acceptance: a delete stopped between its steps, by a Gateway cut off from the hosts or the write API or killed,
 //! never leaves a database without its record that the volume does not hold as deleted, and repeating it finishes it.
 //!
+//! #245 acceptance, on the same cluster: a Durable Object namespace is deleted through the Gateway. The hosts run its
+//! objects without looking at its record, as a host does whose replica of the record still lags from before the delete, so
+//! only the volume refuses them.
+//!
+//! - One object is awake and idle and answers from memory, so nothing but its lease can stop it. The slots' answers to
+//!   its host are cut just before the delete. Another object sleeps, and a third has an alarm. After the delete
+//!   answered success, no object runs or answers, one never used included, and no alarm fires.
+//! - Another tenant's key, a key without the permission and a D1 key cannot delete it. The objects of another namespace
+//!   and its alarm go on.
+//! - A delete whose record cannot be removed stays listed and is finished by repeating it. Its awake object keeps the
+//!   lease, and the heartbeat replies stop it.
+//! - A volume node joins during a delete, and another loses its disk after it. Both refuse the namespace, and every slot
+//!   ends with tombstones only.
+//!
 //! Replay one seed with `BEDROCK_D1_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use bedrock_compute::ComputeConfig;
-use bedrock_compute::runtime::RustExecutor;
+use bedrock_compute::actors::storage::Storage;
+use bedrock_compute::runtime::{Error, ExecutionSpec, Executor, Instance, RustExecutor};
 use bedrock_gateway::GatewayConfig;
 use bedrock_gateway::d1::{READ, WRITE};
-use bedrock_lib::actors::{self, ActorId, Dc, Regions, Topology, topology_key};
+use bedrock_gateway::namespaces;
+use bedrock_lib::actors::{
+    self, ActorId, ActorNamespace, Dc, Kind, Regions, Topology, actor_ns_key, topology_key,
+};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::auth;
 use bedrock_lib::cdn::WriteApi;
@@ -50,6 +69,7 @@ use bedrock_lib::transport::Peers;
 use bedrock_lib::volume as pb;
 use bedrock_sim::harness;
 use bedrock_volume::{VolumeConfig, store};
+use futures_util::FutureExt;
 use http_body_util::Full;
 use hyper::body::Bytes;
 use madsim::net::NetSim;
@@ -105,11 +125,77 @@ fn compute_name(ip: &str) -> String {
     format!("compute-{}", ip.rsplit('.').next().unwrap())
 }
 
-/// A `bedrock-compute` process with no built-in kinds of its own: `run` serves `d1`.
-fn compute(ip: &'static str) -> NodeHandle {
+/// The objects whose alarm ran, as `{namespace}/{id}`.
+type Alarms = Arc<Mutex<Vec<String>>>;
+
+/// Runs every Durable Object as an [`Object`], whatever its namespace's record says.
+struct Objects(Alarms);
+
+#[async_trait]
+impl Executor for Objects {
+    async fn start(&self, spec: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
+        let ExecutionSpec::Actor { actor, storage } = spec else {
+            unreachable!("only Durable Objects run here");
+        };
+        Ok(Box::new(Object {
+            name: format!("{}/{}", actor.namespace, actor.id),
+            storage,
+            value: None,
+            alarms: self.0.clone(),
+        }))
+    }
+}
+
+/// A counter: `incr` commits it plus one, `read` answers from memory once it is loaded, and eight bytes set an alarm.
+struct Object {
+    name: String,
+    storage: Storage,
+    value: Option<u64>,
+    alarms: Alarms,
+}
+
+#[async_trait]
+impl Instance for Object {
+    async fn invoke(&mut self, request: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let value = match self.value {
+            Some(value) => value,
+            None => self.storage.get(vec![b"n".to_vec()]).await?[0]
+                .value
+                .as_deref()
+                .map_or(0, |v| u64::from_be_bytes(v.try_into().unwrap())),
+        };
+        self.value = Some(value);
+        match request.as_slice() {
+            b"read" => {}
+            b"incr" => {
+                let next = value + 1;
+                let change = pb::Change {
+                    key: b"n".to_vec(),
+                    value: Some(next.to_be_bytes().to_vec().into()),
+                };
+                self.storage.commit(vec![change]).await?;
+                self.value = Some(next);
+            }
+            at => {
+                let at = u64::from_be_bytes(at.try_into().unwrap());
+                self.storage.commit_with_alarm(Vec::new(), Some(at)).await?;
+            }
+        }
+        Ok(self.value.unwrap().to_be_bytes().to_vec())
+    }
+
+    async fn alarm(&mut self, _at: u64) -> Result<(), Error> {
+        self.storage.commit_with_alarm(Vec::new(), None).await?;
+        self.alarms.lock().unwrap().push(self.name.clone());
+        Ok(())
+    }
+}
+
+/// A `bedrock-compute` process with no built-in kinds of its own: `run` serves `d1`. Durable Objects run as [`Objects`].
+fn compute(ip: &'static str, alarms: Alarms) -> NodeHandle {
     let name = compute_name(ip);
     spawn(&name.clone(), ip, move || {
-        bedrock_compute::run(
+        bedrock_compute::run_with_workers(
             ComputeConfig {
                 node: node(&compute_name(ip), ip),
                 relays: addresses(&RELAYS),
@@ -119,8 +205,22 @@ fn compute(ip: &'static str) -> NodeHandle {
                 compiled: None,
             },
             Arc::new(RustExecutor::new([])),
+            Arc::new(Objects(alarms.clone())),
         )
     })
+}
+
+fn volume(i: usize, ip: &'static str) -> NodeId {
+    let name = format!("volume-{i}");
+    spawn(&name.clone(), ip, move || {
+        bedrock_volume::run(VolumeConfig {
+            service: service(&name, ip, &[]),
+            s3: None,
+            sibling_relays: BTreeMap::new(),
+            cache_mb: 64,
+        })
+    })
+    .id()
 }
 
 /// Writes `value` at `key` of `quicksilver/infrastructure` under its own idempotency key, returning the revision.
@@ -172,7 +272,14 @@ async fn until<T, F: Future<Output = Option<T>>>(
     within: Duration,
     attempt: impl Fn() -> F,
 ) -> T {
-    harness::until_some(what, within, Duration::from_millis(500), attempt).await
+    // Boxed, or the scenarios' futures overflow the test thread's stack.
+    Box::pin(harness::until_some(
+        what,
+        within,
+        Duration::from_millis(500),
+        attempt,
+    ))
+    .await
 }
 
 fn topology() -> Topology {
@@ -309,7 +416,7 @@ struct Cluster {
     hosts: BTreeMap<String, NodeHandle>,
 }
 
-fn cluster() -> Cluster {
+fn cluster(alarms: Alarms) -> Cluster {
     let disks = Arc::new(Disks::new(
         Arc::new(|_| None),
         None,
@@ -344,19 +451,11 @@ fn cluster() -> Cluster {
             bedrock_quicksilver::run(service(&name, ip, &["quicksilver"]))
         });
     }
-    let mut volumes = Vec::new();
-    for (i, ip) in VOLUMES.into_iter().enumerate() {
-        let name = format!("volume-{i}");
-        let volume = spawn(&name.clone(), ip, move || {
-            bedrock_volume::run(VolumeConfig {
-                service: service(&name, ip, &[]),
-                s3: None,
-                sibling_relays: BTreeMap::new(),
-                cache_mb: 64,
-            })
-        });
-        volumes.push(volume.id());
-    }
+    let volumes = VOLUMES
+        .into_iter()
+        .enumerate()
+        .map(|(i, ip)| volume(i, ip))
+        .collect();
     let gateway = spawn("gw", GATEWAY, || {
         bedrock_gateway::run(GatewayConfig {
             node: node("gw", GATEWAY),
@@ -377,7 +476,7 @@ fn cluster() -> Cluster {
     .id();
     let hosts = COMPUTES
         .into_iter()
-        .map(|ip| (compute_name(ip), compute(ip)))
+        .map(|ip| (compute_name(ip), compute(ip, alarms.clone())))
         .collect();
     Cluster {
         disks: disk_view,
@@ -395,7 +494,7 @@ async fn atomicity() -> Vec<String> {
         volumes,
         hosts,
         ..
-    } = cluster();
+    } = cluster(Alarms::default());
     let topology = topology();
     let regions: Regions = BTreeMap::from([("eu".to_owned(), topology.clone())]);
     let id = ActorId::from_name(&regions, "eu", d1::NAMESPACE_ID, "orders")
@@ -572,7 +671,7 @@ async fn atomicity() -> Vec<String> {
 }
 
 async fn deletion() -> Vec<String> {
-    let Cluster { disks, hosts, .. } = cluster();
+    let Cluster { disks, hosts, .. } = cluster(Alarms::default());
     let held = thread_rng().gen_range(1..=VOLUMES.len());
     Handle::current()
         .create_node()
@@ -792,7 +891,7 @@ fn mend(a: NodeId, b: NodeId) {
 }
 
 async fn partway() -> Vec<String> {
-    let cluster = cluster();
+    let cluster = cluster(Alarms::default());
     Handle::current()
         .create_node()
         .name("worker")
@@ -913,6 +1012,260 @@ async fn stop_deletes(cluster: Cluster) -> Vec<String> {
     trace
 }
 
+const OBJECTS: [&str; 3] = ["awake", "asleep", "alarmed"];
+
+fn object(namespace: &str, name: &str) -> pb::Actor {
+    let regions: Regions = BTreeMap::from([("eu".to_owned(), topology())]);
+    let id = ActorId::from_name(&regions, "eu", namespace, name).unwrap();
+    pb::Actor {
+        namespace: namespace.into(),
+        id: id.to_string(),
+        kind: Kind::Do as i32,
+    }
+}
+
+/// The counter an object answered, or `None` if the event failed or took longer than 5 s.
+async fn event(client: &Client, actor: &pb::Actor, payload: &[u8]) -> Option<u64> {
+    let sent = bedrock_compute::bindings::call(client, actor.clone(), payload.to_vec()).boxed();
+    let answer = tokio::time::timeout(Duration::from_secs(5), sent).await;
+    let answer = answer.ok()?.ok()?;
+    Some(u64::from_be_bytes(answer.try_into().unwrap()))
+}
+
+async fn delete_namespace(key: &str, namespace: &str) -> Option<u16> {
+    let path = format!("{OWNER}/workers/durable_objects/namespaces/{namespace}");
+    call("DELETE", &path, key, Json::Null).await.map(|a| a.0)
+}
+
+/// Asserts for a while that no object of `namespace` answers, one never used included.
+async fn assert_erased(client: &Client, namespace: &str) {
+    for round in 0..5 {
+        for name in OBJECTS.into_iter().chain(["unseen"]) {
+            for payload in [&b"read"[..], b"incr"] {
+                let answer = event(client, &object(namespace, name), payload).await;
+                assert_eq!(answer, None, "{namespace}/{name} in round {round}");
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn namespace_deletion() -> Vec<String> {
+    let alarms = Alarms::default();
+    let cluster = cluster(alarms.clone());
+    Handle::current()
+        .create_node()
+        .name("worker")
+        .ip("10.0.9.90".parse().unwrap())
+        .build()
+        .spawn(Box::pin(delete_namespaces(cluster, alarms)))
+        .await
+        .unwrap()
+}
+
+async fn delete_namespaces(cluster: Cluster, alarms: Alarms) -> Vec<String> {
+    let Cluster {
+        disks,
+        mut volumes,
+        api,
+        gateway,
+        hosts,
+    } = cluster;
+    let minute = Duration::from_secs(60);
+    let mut trace = Vec::new();
+    let topology_at = topology_key("eu");
+    until("topology write", minute, || {
+        put(&topology_at, topology().encode_to_vec(), "1")
+    })
+    .await;
+    let client = Arc::new(client());
+    let owner = api_key(OWNER, &[namespaces::WRITE], auth::Status::Active).await;
+    let d1_only = api_key(OWNER, &[READ, WRITE], auth::Status::Active).await;
+    let other = api_key(OTHER, &[namespaces::WRITE], auth::Status::Active).await;
+    let namespaces = ["doomed", "kept", "unremoved", "moved"];
+    for namespace in namespaces {
+        let record = ActorNamespace {
+            format_version: actors::FORMAT_VERSION,
+            worker: "worker".into(),
+            class: "Object".into(),
+            kind: Kind::Do as i32,
+            owner: OWNER.into(),
+        };
+        let key = actor_ns_key(namespace);
+        until("a namespace record", minute, || {
+            put(&key, record.encode_to_vec(), "1")
+        })
+        .await;
+        for name in OBJECTS {
+            let actor = object(namespace, name);
+            until("an object", Duration::from_secs(240), || {
+                event(&client, &actor, b"incr")
+            })
+            .await;
+        }
+    }
+    let listed = |namespace: &'static str| {
+        let client = &client;
+        async move {
+            let read = || async { ActorNamespace::read(client, namespace, 0).await.ok() };
+            until("a namespace record", minute, read).await.0.is_some()
+        }
+    };
+
+    // Every key is refused until the Gateway has proven its copy current.
+    for (key, status) in [(&other, 404), (&d1_only, 403)] {
+        // `other` names its own account, where the namespace answers like one that does not exist.
+        let account = if status == 404 { OTHER } else { OWNER };
+        let path = format!("{account}/workers/durable_objects/namespaces/doomed");
+        until("a refusal", Duration::from_secs(240), || async {
+            let answer = call("DELETE", &path, key, Json::Null).await?;
+            assert_ne!(answer.0, 200);
+            (answer.0 == status).then_some(())
+        })
+        .await;
+    }
+    let status = until("an answer", minute, || delete_namespace(&owner, "absent")).await;
+    assert_eq!(status, 404);
+    trace.push("refused other keys".to_owned());
+
+    // One object of each namespace sleeps, one has an alarm after the delete, and one is awake and only read.
+    let at = bedrock_lib::wall_ms() + 120_000;
+    let at_bytes = at.to_be_bytes();
+    for namespace in ["doomed", "kept"] {
+        let actor = object(namespace, "alarmed");
+        until("an alarm", minute, || event(&client, &actor, &at_bytes)).await;
+    }
+    let awake = object("doomed", "awake");
+    let answered = Arc::new(Mutex::new(bedrock_lib::monotonic_now()));
+    let reads = {
+        let (client, awake, answered) = (client.clone(), awake.clone(), answered.clone());
+        tokio::spawn(async move {
+            loop {
+                let sent = bedrock_lib::monotonic_now();
+                if event(&client, &awake, b"read").await.is_some() {
+                    *answered.lock().unwrap() = sent;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let holder = claims(&disks, &awake).into_iter().max_by_key(|c| c.epoch);
+    let holder = holder.unwrap().holder.unwrap().host;
+    let reading = answered.lock().unwrap().elapsed();
+    assert!(reading < Duration::from_secs(1), "not awake: {reading:?}");
+    let holder = hosts[&holder].id();
+    for volume in &volumes {
+        NetSim::current().clog_link(*volume, holder);
+    }
+    tokio::time::sleep(Duration::from_millis(thread_rng().gen_range(0..1000))).await;
+    until("the delete", Duration::from_secs(100), || async {
+        (delete_namespace(&owner, "doomed").await? == 200).then_some(())
+    })
+    .await;
+    let confirmed = bedrock_lib::monotonic_now();
+    assert!(bedrock_lib::wall_ms() < at, "too late to check the alarm");
+    assert_erased(&client, "doomed").await;
+    for volume in &volumes {
+        NetSim::current().unclog_link(*volume, holder);
+    }
+    assert_erased(&client, "doomed").await;
+    reads.abort();
+    let last = *answered.lock().unwrap();
+    assert!(
+        last < confirmed,
+        "an awake object answered after the delete"
+    );
+    until("the record removed", minute, || async {
+        (!listed("doomed").await).then_some(())
+    })
+    .await;
+    until("a repeated delete's 404", minute, || async {
+        (delete_namespace(&owner, "doomed").await? == 404).then_some(())
+    })
+    .await;
+    let kept = object("kept", "alarmed");
+    let ran = format!("kept/{}", kept.id);
+    until("the kept alarm", Duration::from_secs(180), || async {
+        alarms.lock().unwrap().contains(&ran).then_some(())
+    })
+    .await;
+    tokio::time::sleep(minute).await;
+    let alarms = alarms.lock().unwrap().clone();
+    assert!(alarms.iter().all(|a| *a == ran), "{alarms:?}");
+    for name in OBJECTS {
+        let actor = object("kept", name);
+        let read = until("a kept object", minute, || event(&client, &actor, b"read")).await;
+        assert_eq!(read, 1, "kept/{name}");
+    }
+    trace.push("deleted".to_owned());
+
+    // The record cannot be removed: the delete is not confirmed, but no object answers, and repeating it finishes it. One
+    // object is awake and keeps its lease, so only the heartbeat replies stop it.
+    let awake = object("unremoved", "awake");
+    until("an awake object", minute, || {
+        event(&client, &awake, b"read")
+    })
+    .await;
+    cut(gateway, api);
+    let status = delete_namespace(&owner, "unremoved").await;
+    assert!(status.is_none_or(|s| s == 503), "{status:?}");
+    assert!(listed("unremoved").await);
+    assert_erased(&client, "unremoved").await;
+    mend(gateway, api);
+    until("the repeated delete", minute, || async {
+        (delete_namespace(&owner, "unremoved").await? == 200).then_some(())
+    })
+    .await;
+    trace.push("finished after the record could not be removed".to_owned());
+
+    // A node joins during the delete and takes ranges over, then another starts again with an empty disk.
+    let deleting = tokio::spawn(async move {
+        until("the delete", Duration::from_secs(120), || async {
+            (delete_namespace(&owner, "moved").await? == 200).then_some(())
+        })
+        .await;
+    });
+    tokio::time::sleep(Duration::from_millis(thread_rng().gen_range(0..6000))).await;
+    volumes.push(volume(VOLUMES.len(), "10.0.9.34"));
+    deleting.await.unwrap();
+    assert_erased(&client, "moved").await;
+    let wiped = VOLUMES.len() - 1;
+    Handle::current().kill(volumes[wiped]);
+    disks.wipe(format!("/data/volume-{wiped}").as_ref());
+    Handle::current().restart(volumes[wiped]);
+    for i in [wiped, VOLUMES.len()] {
+        until("the marks copied", Duration::from_secs(240), || async {
+            let disk = disks.get(format!("/data/volume-{i}").as_ref(), "volume")?;
+            ["doomed", "unremoved", "moved"]
+                .iter()
+                .all(|n| {
+                    disk.get(format!("m/closed/{n}").as_bytes())
+                        .unwrap()
+                        .is_some()
+                })
+                .then_some(())
+        })
+        .await;
+    }
+    assert_erased(&client, "moved").await;
+    let actor = object("kept", "awake");
+    let counted = until("a kept object", minute, || event(&client, &actor, b"incr")).await;
+    assert!(counted >= 2);
+    until("only tombstones", minute, || async {
+        let objects = ["doomed", "unremoved", "moved"]
+            .into_iter()
+            .flat_map(|namespace| OBJECTS.map(|name| object(namespace, name)));
+        objects
+            .flat_map(|actor| claims(&disks, &actor))
+            .all(|c| c.deleted.is_some())
+            .then_some(())
+    })
+    .await;
+    trace.push("moved ranges stay closed".to_owned());
+    trace
+}
+
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run<F: Future<Output = Vec<String>> + 'static>(seed: u64, scenario: fn() -> F) -> Vec<String> {
     std::thread::spawn(move || {
@@ -957,4 +1310,9 @@ fn a_deleted_database_runs_nothing_again_across_a_holder_kill_and_seeds_replay()
 #[test]
 fn a_delete_stopped_between_its_steps_is_finished_and_seeds_replay() {
     replay(partway);
+}
+
+#[test]
+fn a_deleted_namespace_runs_nothing_again_and_seeds_replay() {
+    replay(namespace_deletion);
 }
