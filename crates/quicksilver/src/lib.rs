@@ -112,7 +112,7 @@ pub async fn run(config: ServiceConfig) -> Result<(), ConfigError> {
     admin.set_ready(false);
     rebuilding.abort();
     scrubbing.abort();
-    session.drain().await;
+    serving.serve_while(session.drain()).await;
     serving.close().await;
     tracing::info!("shutting down");
     Ok(())

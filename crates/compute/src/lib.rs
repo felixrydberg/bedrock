@@ -227,8 +227,8 @@ fn sandbox_executor(
 
 /// Runs the host until Ctrl-C or SIGTERM. KV, D1, cron and queue actors run here. `main` and the simulation both start
 /// here.
-// ponytail: awake actors are not released on shutdown; their slots' 5 s lease lets another host claim them. Events
-// accepted before shutdown get [`bedrock_lib::transport::DRAIN`] to finish.
+/// Runs the host until it is told to stop. It then leaves the cell, releases its actors and closes its listener, in that
+/// order, so that callers find each actor on this host or on another at any time (#288).
 pub async fn run(config: ComputeConfig) -> Result<(), ConfigError> {
     serve(config, None).await
 }
@@ -307,6 +307,7 @@ async fn serve(
         BTreeMap::new(),
     )
     .map_err(|e| ConfigError(e.to_string()))?;
+    let actors = host.clone();
     let router = bedrock_lib::transport::server(tls.as_ref())
         .add_service(
             pb::actors_server::ActorsServer::new(
@@ -339,7 +340,11 @@ async fn serve(
         }
     };
     admin.set_ready(false);
-    session.drain().await;
+    let leave = async {
+        session.drain().await;
+        actors.stop().await;
+    };
+    server.serve_while(leave).await;
     server.close().await;
     tracing::info!("shutting down");
     result

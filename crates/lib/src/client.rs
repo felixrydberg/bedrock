@@ -178,10 +178,15 @@ pub struct Client {
     /// Where the caller is; reads of other cells go through Gateways. Unset, [`Client::get_in`] refuses them.
     home: Option<Location>,
     tables: Mutex<BTreeMap<String, (Arc<Table>, Instant)>>,
+    /// One fetch at a time per table; callers that find it running share its answer.
+    fetches: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<Option<Fetched>>>>>,
     sources: Sources,
     spread: Spread,
     refreshes: Family<RefreshLabels, Counter>,
 }
+
+/// The last fetch of a table: when it ended, the revision it had to be newer than, and its answer.
+type Fetched = (Instant, Option<u64>, Result<Arc<Table>, Status>);
 
 impl Client {
     pub fn new(admin: &Admin, peers: Arc<Peers>, relays: Vec<String>, domain: String) -> Self {
@@ -198,6 +203,7 @@ impl Client {
             domain,
             home: None,
             tables: Mutex::default(),
+            fetches: Mutex::default(),
             sources: Sources::default(),
             spread: Spread::new(admin),
             refreshes,
@@ -213,6 +219,7 @@ impl Client {
             domain: String::new(),
             home: None,
             tables: Mutex::default(),
+            fetches: Mutex::default(),
             sources: Sources::default(),
             spread: Spread::default(),
             refreshes: Family::default(),
@@ -316,21 +323,39 @@ impl Client {
                 None => "missing",
             }
         };
+        let fetch = self
+            .fetches
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        let mut last = fetch.lock().await;
+        if let Some((ended, asked, answer)) = &*last
+            && *ended > now
+            && *asked == stale
+        {
+            return answer.clone();
+        }
         self.refreshes
             .get_or_create(&RefreshLabels {
                 service: service.into(),
                 reason,
             })
             .inc();
-        let fetched = self.fetch(relays, service, cell, stale).await?;
-        let mut tables = self.tables.lock().unwrap();
-        let entry = tables.entry(key).or_insert_with(|| (fetched.clone(), now));
-        // A lagging relay must not replace a newer table another caller fetched meanwhile.
-        if fetched.revision >= entry.0.revision {
-            entry.0 = fetched;
-        }
-        entry.1 = now;
-        Ok(entry.0.clone())
+        let fetched = self.fetch(relays, service, cell, stale).await;
+        let answer = fetched.map(|fetched| {
+            let mut tables = self.tables.lock().unwrap();
+            let entry = tables.entry(key).or_insert_with(|| (fetched.clone(), now));
+            // A lagging relay must not replace a newer table another caller fetched meanwhile.
+            if fetched.revision >= entry.0.revision {
+                entry.0 = fetched;
+            }
+            entry.1 = now;
+            entry.0.clone()
+        });
+        *last = Some((crate::monotonic_now(), stale, answer.clone()));
+        answer
     }
 
     /// The first relay table newer than `stale`. Relays apply the cell's view separately, so one may lag another; when
@@ -649,20 +674,26 @@ impl Client {
                     .await
             })
             .await;
-        if let Err(status) = &reply
-            && matches!(
-                status.code(),
-                tonic::Code::Unavailable
-                    | tonic::Code::DeadlineExceeded
-                    | tonic::Code::FailedPrecondition
-                    | tonic::Code::Unknown
-                    | tonic::Code::Cancelled
-                    | tonic::Code::Unimplemented
-            )
-        {
-            let _ = self.routes(GATEWAY, Some(table.revision)).await;
+        if let Err(status) = &reply {
+            self.failed(GATEWAY, &table, status).await;
         }
         reply
+    }
+
+    /// A call to a member of `service` that `table` named failed with `status`: fetches a newer table if the member may
+    /// be gone, so that the next call does not go there again.
+    pub async fn failed(&self, service: &str, table: &Table, status: &Status) {
+        if matches!(
+            status.code(),
+            tonic::Code::Unavailable
+                | tonic::Code::DeadlineExceeded
+                | tonic::Code::FailedPrecondition
+                | tonic::Code::Unknown
+                | tonic::Code::Cancelled
+                | tonic::Code::Unimplemented
+        ) {
+            let _ = self.routes(service, Some(table.revision)).await;
+        }
     }
 
     /// [`Client::call_member`] on traffic `class`, bounded by `timeout`: bulk transfers such as CDN artifacts.

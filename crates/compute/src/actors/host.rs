@@ -12,6 +12,8 @@
 //!   instance and counts a lease expiry. A volume error drops the instance too, so pages of a commit that failed are
 //!   never read again.
 //! - **Sleep.** An actor with no event for [`IDLE`] appends `Release` and stops. Neither sleep nor wake touches S3.
+//! - **Stop.** A host that stops releases its awake actors ([`ActorHost::stop`]) and redirects to no host in particular,
+//!   so their next event wakes them elsewhere without a lease wait (#288).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -109,6 +111,8 @@ struct Inner {
     actors: Mutex<BTreeMap<Key, Cell>>,
     metrics: Metrics,
     sockets: Option<Arc<Settings>>,
+    cell: String,
+    stopping: tokio::sync::watch::Sender<bool>,
 }
 
 impl ActorHost {
@@ -130,6 +134,8 @@ impl ActorHost {
             actors: Mutex::default(),
             metrics: Metrics::new(admin, cell, dc),
             sockets: None,
+            cell: cell.to_owned(),
+            stopping: tokio::sync::watch::Sender::new(false),
         }))
     }
 
@@ -156,6 +162,7 @@ impl ActorHost {
         let result = {
             let mut awake = cell.clone().lock_owned().await;
             match awake.as_ref() {
+                _ if *self.0.stopping.borrow() => Err(self.0.elsewhere()),
                 // The key has no kind: a Durable Object binding that names a built-in actor must not reach it (#206).
                 // Answered as when it sleeps, so the caller does not learn that it is awake.
                 Some(running) if running.kind != actor.kind => {
@@ -216,6 +223,9 @@ impl ActorHost {
         let cell = self.0.lock().entry(key.clone()).or_default().clone();
         let result = {
             let mut current = cell.lock().await;
+            if *self.0.stopping.borrow() {
+                return Err(self.0.elsewhere());
+            }
             if let Some(awake) = current.as_ref() {
                 let storage = awake.stop().await;
                 *current = None;
@@ -244,6 +254,22 @@ impl ActorHost {
         result
     }
 
+    /// For shutdown: takes no more events, lets each actor finish those it has and releases it. An event that arrives
+    /// meanwhile waits for its actor's release and is then redirected. An actor still busy after
+    /// [`bedrock_lib::transport::DRAIN`] is left to its lease.
+    pub async fn stop(&self) {
+        self.0.stopping.send_replace(true);
+        let released = async {
+            while !self.0.lock().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let drain = bedrock_lib::transport::DRAIN;
+        if tokio::time::timeout(drain, released).await.is_err() {
+            tracing::warn!(?drain, "actors still running at shutdown keep their leases");
+        }
+    }
+
     /// How many actors are awake here.
     pub async fn awake(&self) -> usize {
         let cells: Vec<Cell> = self.0.lock().values().cloned().collect();
@@ -258,6 +284,14 @@ impl ActorHost {
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, BTreeMap<Key, Cell>> {
         self.actors.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The answer of a host that is stopping: any other host of the cell.
+    fn elsewhere(&self) -> Error {
+        Error::Redirect(pb::Holder {
+            cell: self.cell.clone(),
+            host: String::new(),
+        })
     }
 
     /// Drops `key`'s wake lock when nobody holds or waits for it and no actor is awake.
@@ -354,9 +388,16 @@ async fn watch(
     storage: Storage,
     timer: AlarmTimer,
 ) {
+    let Some(mut stopping) = host.upgrade().map(|host| host.stopping.subscribe()) else {
+        cleanup(&awake, storage, timer).await;
+        return;
+    };
     // Keep cleanup ownership even if a cancelled or panicked event removes Awake's storage.
     loop {
-        sleep(HEARTBEAT).await;
+        let stop = tokio::select! {biased;
+            stop = stopping.wait_for(|stop| *stop) => stop.is_ok(),
+            () = sleep(HEARTBEAT) => false,
+        };
         #[cfg(feature = "test-support")]
         let _watch = awake.watch_gate.lock().await;
         let Some(host) = host.upgrade() else {
@@ -364,7 +405,7 @@ async fn watch(
             return;
         };
         let serving = awake.serving();
-        if serving && !awake.idle() {
+        if serving && !awake.idle() && !stop {
             continue;
         }
         let cell = { host.lock().get(&key).cloned() };
@@ -383,7 +424,11 @@ async fn watch(
                 timer.0.abort();
                 *current = None;
                 host.expired(&awake).await;
-            } else if awake.idle() {
+            } else if stop || awake.idle() {
+                if stop {
+                    // The gate is first come, first served: the events already waiting run first.
+                    drop(awake.instance.lock().await);
+                }
                 *current = None;
                 // Under the wake lock, so a new wake waits for the release and then needs no lease wait.
                 drop(awake.stop().await);

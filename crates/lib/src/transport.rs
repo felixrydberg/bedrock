@@ -406,6 +406,27 @@ pub fn host_of(addr: &str) -> &str {
         .unwrap_or(host)
 }
 
+/// Whether `status` proves that no byte of its call was sent: connecting to the peer failed, its TLS handshake included.
+/// An established connection that broke proves nothing. The proof is lost once a peer passes the status on.
+pub fn unsent(status: &Status) -> bool {
+    #[cfg(not(madsim))]
+    {
+        let mut source = std::error::Error::source(status);
+        while let Some(error) = source {
+            if error.is::<tonic::ConnectError>() {
+                return true;
+            }
+            source = error.source();
+        }
+        false
+    }
+    // madsim's channel connects for each call, and this is the one error of that step.
+    #[cfg(madsim)]
+    {
+        status.code() == Code::Unavailable && status.message() == "connection refused"
+    }
+}
+
 /// Whether `status` means the peer failed, rather than answered the request with an error (`NOT_FOUND`, a rejected
 /// bucket, ...).
 fn peer_failed(status: &Status) -> bool {

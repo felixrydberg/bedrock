@@ -244,7 +244,7 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
         }
     }
     admin.set_ready(false);
-    session.drain().await;
+    serving.serve_while(session.drain()).await;
     serving.close().await;
     tracing::info!("shutting down");
     Ok(())
