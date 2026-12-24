@@ -783,3 +783,190 @@ fn alarms_sleep_wake_clear_and_retry_after_handler_failure_and_replay() {
         println!("actor alarms seed {seed}: {trace:?}");
     }
 }
+
+/// #122 / S-14: a workflow under a real workerd, on real volume services.
+#[cfg(all(unix, not(madsim)))]
+mod workflow {
+    use bedrock_compute::sandbox::workerd::Workerd;
+    use bedrock_compute::sandbox::{SandboxExecutor, Services, WorkerdConfig};
+    use bedrock_lib::actors::ActorNamespace;
+    use bedrock_lib::cdn::Hash;
+    use bedrock_lib::deploy::Deployment;
+    use prost::Message;
+    use prost::bytes::Bytes;
+
+    use super::*;
+
+    const BUNDLE: &str = r#"
+import { WorkflowEntrypoint } from "cloudflare:workers";
+export class Sleeper extends WorkflowEntrypoint {
+  async run(event, step) {
+    const token = await step.do("token", async () => crypto.randomUUID());
+    await step.sleep("nap", event.payload);
+    return { token, woke: Date.now() };
+  }
+}
+"#;
+
+    struct Platform;
+
+    #[async_trait]
+    impl Services for Platform {
+        async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
+            Ok(ActorNamespace {
+                format_version: 1,
+                worker: "w".into(),
+                class: "Sleeper".into(),
+                kind: Kind::Workflow as i32,
+                owner: "tenant".into(),
+            })
+        }
+        async fn deployment(
+            &self,
+            _: &str,
+            _: &str,
+            _: u64,
+        ) -> Result<(String, Deployment), Error> {
+            let record = Deployment {
+                bundle: Hash::of(BUNDLE.as_bytes()).0.to_vec(),
+                owner: "tenant".into(),
+                ..Default::default()
+            };
+            Ok(("d".into(), record))
+        }
+        async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
+            Ok(Bytes::from_static(BUNDLE.as_bytes()))
+        }
+        async fn call(&self, _: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
+            unreachable!()
+        }
+    }
+
+    fn compute(
+        binary: std::path::PathBuf,
+        name: &str,
+        slots: [Slot; 3],
+    ) -> (ActorHost, pb::Holder, std::path::PathBuf) {
+        let admin = Admin::new();
+        let holder = pb::Holder {
+            cell: "cell".into(),
+            host: name.into(),
+        };
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let sandbox = Workerd::new(WorkerdConfig {
+            binary,
+            dir: dir.clone(),
+            compatibility_date: "2025-09-01".into(),
+        });
+        let host = ActorHost::new(
+            &admin,
+            "cell",
+            "dc",
+            Host::start(Arc::new(Peers::new(&admin)), holder.clone()),
+            Arc::new(Fixed(slots)),
+            Arc::new(RustExecutor::new([])),
+            Arc::new(SandboxExecutor::new(Arc::new(sandbox), Arc::new(Platform))),
+        );
+        (host, holder, dir)
+    }
+
+    async fn method(host: &ActorHost, name: &str, args: &str) -> String {
+        let actor = pb::Actor {
+            kind: Kind::Workflow as i32,
+            ..actor('w')
+        };
+        let awake = host.acquire(&actor).await.unwrap();
+        let request = pb::InvokeRequest {
+            actor: Some(actor),
+            payload: args.into(),
+            owner: "tenant".into(),
+            rpc: name.into(),
+            ..Default::default()
+        };
+        let reply = awake.request(request).await.unwrap();
+        String::from_utf8(pb::HttpResponse::decode(reply.as_slice()).unwrap().body).unwrap()
+    }
+
+    /// `name`'s value in an encoded status.
+    fn field<'a>(status: &'a str, name: &str) -> &'a str {
+        let from = status.split_once(&format!("[\"{name}\",")).unwrap().1;
+        from.split_once(']').unwrap().0
+    }
+
+    #[test]
+    fn a_sleeping_workflow_wakes_on_time_after_its_host_died() {
+        let named = std::env::var_os("BEDROCK_WORKERD").map(std::path::PathBuf::from);
+        let Some(binary) = named.or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .map(|dir| dir.join("workerd"))
+                .find(|path| path.is_file())
+        }) else {
+            eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
+            return;
+        };
+        let runtime = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let (volumes, first) = (runtime(), runtime());
+        let ((a, store, directory, leases), b, c) =
+            volumes.block_on(async { (volume(0).await, volume(1).await.0, volume(2).await.0) });
+        let slots = [a, b, c];
+        let nap = 9_000;
+        let (dead, slept) = first.block_on(async {
+            let (host, _, dir) = compute(binary.clone(), "bwfa", slots.clone());
+            method(&host, "create", &format!(r#"["a",["one",{nap}]]"#)).await;
+            let until = bedrock_lib::monotonic_now() + Duration::from_secs(5);
+            loop {
+                if method(&host, "status", r#"["a",[]]"#)
+                    .await
+                    .contains("\"waiting\"")
+                {
+                    return (dir, now_ms());
+                }
+                assert!(bedrock_lib::monotonic_now() < until, "it never slept");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        // Its heartbeats end with it, and it releases nothing.
+        first.shutdown_background();
+        volumes.block_on(async {
+            let (host, holder, dir) = compute(binary, "bwfb", slots);
+            let address = serve(Actors::new(host.clone(), holder)).await;
+            let mut scanner = Scanner::new(
+                store,
+                Arc::new(First),
+                Arc::new(Direct(address)),
+                "volume-0",
+                leases,
+            );
+            // Nothing but the alarm wakes it.
+            while host.awake().await == 0 {
+                assert!(now_ms() < slept + nap + 5_000, "it never woke");
+                scanner.tick(&directory).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let status = loop {
+                let status = method(&host, "status", r#"["a",[]]"#).await;
+                if status.contains("\"complete\"") {
+                    break status;
+                }
+                assert!(now_ms() < slept + nap + 5_000, "it never ended: {status}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            let woke: u64 = field(&status, "woke").parse().unwrap();
+            // The sleep began at most a status poll and its wake before `slept`.
+            assert!(
+                (slept + nap - 2_000..slept + nap + 2_000).contains(&woke),
+                "slept from {slept} for {nap} ms and woke at {woke}"
+            );
+            drop(host);
+            for dir in [dead, dir] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        });
+    }
+}

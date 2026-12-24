@@ -427,6 +427,9 @@ impl HostChannel for Memory {
     }
 }
 
+#[path = "workflow.rs"]
+mod workflow;
+
 use serde_json::{Value as Json, json};
 
 /// `BEDROCK_WORKERD`, which must name a file, else `workerd` on `PATH`, else none.
