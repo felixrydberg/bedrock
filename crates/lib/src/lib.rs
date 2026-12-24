@@ -19,6 +19,7 @@ pub mod queue;
 pub mod ratelimit;
 pub mod reads;
 pub mod reconciliation;
+pub mod records;
 pub mod relays;
 pub mod replication;
 pub mod s3;

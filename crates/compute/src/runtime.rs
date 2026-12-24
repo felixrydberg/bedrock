@@ -90,6 +90,8 @@ pub enum ExecutionSpec {
         worker: String,
         deployment: String,
         min_revision: u64,
+        /// Whose Worker it must be: another tenant's is refused before its bundle is read or launched.
+        owner: Option<String>,
     },
     /// An awake actor of `actor.kind`, with its volume-backed storage.
     Actor { actor: pb::Actor, storage: Storage },
@@ -152,9 +154,8 @@ pub trait Instance: Send {
         ))
     }
 
-    /// A consumer Worker's `queue()` handler (S-12), only if `owner`, the queue's, is also the Worker's. Answers one
-    /// outcome per message, in their order.
-    async fn queue(&mut self, _owner: &str, _batch: &Batch) -> Result<Vec<MessageOutcome>, Error> {
+    /// A consumer Worker's `queue()` handler (S-12). Answers one outcome per message, in their order.
+    async fn queue(&mut self, _batch: &Batch) -> Result<Vec<MessageOutcome>, Error> {
         Err(Error::Unsupported(
             "this instance has no queue handler".into(),
         ))
