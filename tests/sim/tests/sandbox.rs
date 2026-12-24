@@ -239,6 +239,11 @@ fn sandbox() -> TestSandbox {
                     }
                     Call::Scheduled { .. } => unreachable!("no cron triggers"),
                     Call::Fetch(request) => request,
+                    // A method call runs as the fetch of its name and arguments, and calls on the same way.
+                    Call::Rpc { method, args } => pb::HttpRequest {
+                        url: format!("rpc://object/{method}/{}", String::from_utf8(args).unwrap()),
+                        ..Default::default()
+                    },
                 };
                 let url = request.url;
                 if url.ends_with("/doom") {
@@ -283,14 +288,27 @@ fn sandbox() -> TestSandbox {
                             ..Default::default()
                         });
                     }
-                    let fetch = HostOp::Fetch {
-                        binding: "ns".into(),
-                        id: next.into(),
-                        method: "GET".into(),
-                        url: format!("https://object/ring/{rest}"),
-                        headers: vec![],
+                    let (op, body) = if url.starts_with("rpc://") {
+                        let method = "ring".into();
+                        let binding = "ns".into();
+                        let id = next.into();
+                        let op = HostOp::Rpc {
+                            binding,
+                            id,
+                            method,
+                        };
+                        (op, Bytes::from(rest.to_owned()))
+                    } else {
+                        let op = HostOp::Fetch {
+                            binding: "ns".into(),
+                            id: next.into(),
+                            method: "GET".into(),
+                            url: format!("https://object/ring/{rest}"),
+                            headers: vec![],
+                        };
+                        (op, Bytes::new())
                     };
-                    return match host.handle(fetch, Bytes::new()).await? {
+                    return match host.handle(op, body).await? {
                         HostReply::Response(response) => Ok(response),
                         other => panic!("{other:?}"),
                     };
@@ -341,7 +359,7 @@ fn sandbox() -> TestSandbox {
                 )
                 .await?;
                 let count = results[2]["rows"][0][0].as_u64().unwrap();
-                if url.ends_with("/slow") {
+                if url.ends_with("/slow") || url.ends_with("/slow/") {
                     let late = host.clone();
                     tokio::spawn(async move {
                         sleep(Duration::from_secs(40)).await;
@@ -635,6 +653,29 @@ async fn limits() {
             assert!(a.is_err() || b.is_err(), "{a:?} {b:?}");
             assert!(started.elapsed() <= Duration::from_secs(31));
             sleep(Duration::from_secs(2)).await;
+            eventually(&host).await;
+
+            // A method call is refused and stopped as a fetch is.
+            let method = async |rpc: &str, args: String| {
+                let request = pb::InvokeRequest {
+                    payload: args.into_bytes(),
+                    owner: "tenant".into(),
+                    rpc: rpc.into(),
+                    ..Default::default()
+                };
+                host.acquire(&object()).await?.request(request).await
+            };
+            match method("ring", format!("{other},{me}")).await {
+                Err(Error::Handler(detail)) => {
+                    assert!(detail.contains("would deadlock"), "{detail}")
+                }
+                other => panic!("a ring of method calls answered {other:?}"),
+            }
+            match method("slow", String::new()).await {
+                Err(Error::Limit(Limit::Wall)) => {}
+                other => panic!("a slow method answered {other:?}"),
+            }
+            sleep(Duration::from_secs(15)).await;
             eventually(&host).await;
 
             request(&host, "https://object/doom").await.unwrap();

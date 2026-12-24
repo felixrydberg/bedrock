@@ -1224,6 +1224,7 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
         arrived: None,
         owner: String::new(),
         callers: Vec::new(),
+        rpc: String::new(),
         loaded: loaded.clone(),
         target,
         host: Arc::new(Host {
@@ -1280,6 +1281,198 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+const RPC_BUNDLE: &str = r#"
+import { DurableObject } from "cloudflare:workers";
+export default {
+  async fetch(request, env) {
+    const stub = env.OBJ.get(env.OBJ.idFromName("x"));
+    const sent = {
+      scalars: [undefined, null, NaN, -0, -Infinity, 10n, "s", true],
+      date: new Date(5),
+      map: new Map([[{ k: 1 }, new Set([2])]]),
+      bytes: [new Uint8Array([1, 2]), new Float64Array([1.5]), new Uint8Array([3]).buffer],
+      keys: JSON.parse('{"__proto__": {"own": 1}, "o": ["u"]}'),
+    };
+    const got = await stub.echo(sent);
+    const scalars = got.scalars.map((v) => (Object.is(v, -0) ? "-0" : `${typeof v}:${v}`));
+    const seen = {
+      awaited: (await stub) === stub,
+      scalars,
+      date: got.date instanceof Date && got.date.getTime(),
+      map: [...got.map].map(([k, v]) => [k, [...v]]),
+      bytes: got.bytes.map((b) => [b.constructor.name, [...new Uint8Array(b.buffer ?? b)].length]),
+      own: Object.keys(got.keys),
+      polluted: ({}).own === 1 || Object.getPrototypeOf(got.keys) !== Object.prototype,
+      two: await stub.add(1, 1),
+    };
+    const fails = async (name, call) => {
+      try { await call(); seen[name] = "answered"; } catch (e) { seen[name] = `${e.name}: ${e.message}`; }
+    };
+    const cycle = {};
+    cycle.cycle = cycle;
+    let deep = 1;
+    for (let i = 0; i < 100; i++) deep = [deep];
+    await fails("thrown", () => stub.boom());
+    await fails("missing", () => stub.nope());
+    await fails("field", () => stub.field());
+    await fails("handler", () => stub.alarm());
+    await fails("fn", () => stub.echo(() => 1));
+    await fails("stream", () => stub.echo(new ReadableStream()));
+    await fails("stubArg", () => stub.echo(stub));
+    await fails("instance", () => stub.echo(new (class Thing {})()));
+    await fails("cycle", () => stub.echo(cycle));
+    await fails("deep", () => stub.echo(deep));
+    await fails("returned", () => stub.gives());
+    return Response.json(seen);
+  },
+};
+export class Counter extends DurableObject {
+  field = () => 1;
+  echo(value) { return value; }
+  add(a, b) { return a + b; }
+  async boom() { throw new RangeError("kaboom"); }
+  gives() { return () => 1; }
+  alarm() {}
+}
+export class Plain { echo(value) { return value; } }
+"#;
+
+/// A stub's method calls under a real workerd (#192 / S-25): values arrive as sent, what cannot be sent is refused by
+/// name, a thrown error reaches the caller, and an object takes no malformed arguments.
+#[tokio::test]
+async fn stubs_call_an_objects_methods() {
+    let Some(binary) = binary() else {
+        eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("bwr-{}", std::process::id()));
+    let sandbox = Workerd::new(WorkerdConfig {
+        binary,
+        dir: dir.clone(),
+        compatibility_date: "2025-09-01".into(),
+    });
+    let settings = Settings {
+        bindings: vec![Binding {
+            name: "OBJ".into(),
+            durable_object: "ns".into(),
+            region: "eu".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let loaded = sandbox
+        .launch(Arc::new(Bundle {
+            hash: Hash::of(RPC_BUNDLE.as_bytes()),
+            code: Bytes::from_static(RPC_BUNDLE.as_bytes()),
+            settings: settings.clone(),
+            compiled: None,
+        }))
+        .await
+        .unwrap();
+    let running = |target, namespace: &str, services: Arc<dyn Services>| Running {
+        arrived: None,
+        owner: "tenant".into(),
+        callers: Vec::new(),
+        rpc: String::new(),
+        loaded: loaded.clone(),
+        target,
+        host: Arc::new(Host {
+            storage: None,
+            settings: Arc::new(settings.clone()),
+            deployment_id: "d".into(),
+            record: Deployment {
+                owner: "tenant".into(),
+                ..Default::default()
+            },
+            services,
+            worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
+            alarm_written: false.into(),
+            object: (!namespace.is_empty()).then(|| (namespace.into(), String::new())),
+        }),
+    };
+    let object = |class: &str| {
+        let target = Target::Object {
+            class: class.into(),
+            id: format!("eu_{}", "a".repeat(26)),
+            instance: 0,
+        };
+        running(target, "ns", Arc::new(Streamed::default()))
+    };
+    let services = Arc::new(Objects(tokio::sync::Mutex::new(object("Counter"))));
+    let worker = running(Target::Worker, "", services.clone());
+    let reply = worker
+        .run(request("GET", "https://example.com/", ""), Vec::new())
+        .await
+        .unwrap();
+    let seen: Json = serde_json::from_str(&text(&reply)).unwrap();
+    assert_eq!(
+        seen["scalars"],
+        json!([
+            "undefined:undefined",
+            "object:null",
+            "number:NaN",
+            "-0",
+            "number:-Infinity",
+            "bigint:10",
+            "string:s",
+            "boolean:true"
+        ]),
+        "{seen}"
+    );
+    assert_eq!(seen["awaited"], true, "{seen}");
+    assert_eq!(seen["date"], 5, "{seen}");
+    assert_eq!(seen["map"], json!([[{ "k": 1 }, [2]]]), "{seen}");
+    assert_eq!(
+        seen["bytes"],
+        json!([["Uint8Array", 2], ["Float64Array", 8], ["ArrayBuffer", 1]]),
+        "{seen}"
+    );
+    assert_eq!(seen["own"], json!(["__proto__", "o"]), "{seen}");
+    assert_eq!(seen["polluted"], false, "{seen}");
+    assert_eq!(seen["two"], 2, "{seen}");
+    assert_eq!(seen["thrown"], "RangeError: kaboom", "{seen}");
+    for (name, says) in [
+        ("missing", "no method \"nope\""),
+        ("field", "no method \"field\""),
+        ("handler", "no method \"alarm\""),
+        ("fn", "DataCloneError: a function"),
+        ("stream", "DataCloneError: an instance of ReadableStream"),
+        ("stubArg", "DataCloneError: an instance of Id"),
+        ("instance", "DataCloneError: an instance of Thing"),
+        ("cycle", "DataCloneError: a cycle"),
+        ("deep", "DataCloneError: a method call nests"),
+        ("returned", "DataCloneError: a function"),
+    ] {
+        assert!(
+            seen[name].as_str().unwrap().contains(says),
+            "{name}: {seen}"
+        );
+    }
+
+    // What another isolate's code could send in the shim's place.
+    let nested = "[\"a\",[".repeat(100) + &"]]".repeat(100);
+    for (class, payload, says) in [
+        ("Counter", r#"["z"]"#, "not a method call's encoding"),
+        ("Counter", r#"{"a":1}"#, "not a method call's encoding"),
+        ("Counter", &nested, "nests at most"),
+        ("Plain", r#"["a",[1]]"#, "does not extend DurableObject"),
+    ] {
+        let mut object = object(class);
+        let request = pb::InvokeRequest {
+            owner: "tenant".into(),
+            rpc: "echo".into(),
+            ..Default::default()
+        };
+        object.arrived(bedrock_lib::monotonic_now(), &request);
+        let reply = object.invoke(payload.as_bytes().to_vec()).await.unwrap();
+        let reply = text(&<pb::HttpResponse as prost::Message>::decode(reply.as_slice()).unwrap());
+        assert!(reply.contains(says), "{payload}: {reply}");
+    }
+
+    drop((worker, services, loaded, sandbox));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The host's `ASSETS` streaming under a real workerd: an asset over a call's budget arrives intact, unread bodies are
 /// bounded and go with their call, and a body whose read fails never looks complete.
 #[tokio::test]
@@ -1321,6 +1514,7 @@ async fn assets_stream_through_workerd() {
         arrived: None,
         owner: String::new(),
         callers: Vec::new(),
+        rpc: String::new(),
         loaded,
         target: Target::Worker,
         host: Arc::new(Host {

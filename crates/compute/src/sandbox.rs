@@ -28,7 +28,7 @@
 //!   failed storage op fails the event, whatever the code answered.
 //!
 //! Workers are not actors: [`ExecutionSpec::Worker`] reads the Worker's active (or Gateway-pinned, B-51) deployment (B-50) and its bundle from the
-//! CDN (B-35), and its calls have no storage. Customer WebSocket handlers, JS RPC on stubs, and
+//! CDN (B-35), and its calls have no storage. Customer WebSocket handlers and
 //! restarting an awake object on a newly active deployment are follow-ups (user decision 2026-12-13).
 //!
 //! Compiled bundles (#99 / B-48): an adapter with a compiled form ([`Sandbox::runtime`]) launches [`Sandbox::compile`]'s
@@ -153,6 +153,11 @@ pub enum Target {
 #[derive(Clone, Debug)]
 pub enum Call {
     Fetch(pb::HttpRequest),
+    /// A stub's method call (S-25). The arguments and the response body are the shim's encoding.
+    Rpc {
+        method: String,
+        args: Vec<u8>,
+    },
     Alarm(u64),
     /// A Cron Trigger (S-13) and the time it was due; its response is ignored.
     Scheduled {
@@ -240,6 +245,12 @@ pub enum HostOp {
     GetAlarm,
     SetAlarm {
         at: Option<u64>,
+    },
+    /// A Durable Object stub's method call (S-25); the encoded arguments are the op's body.
+    Rpc {
+        binding: String,
+        id: String,
+        method: String,
     },
     /// A Durable Object stub's `fetch`; the request body is the op's body.
     Fetch {
@@ -825,6 +836,7 @@ impl Executor for SandboxExecutor {
             arrived: None,
             owner: String::new(),
             callers: Vec::new(),
+            rpc: String::new(),
             target,
             host: Arc::new(Host {
                 object: object.map(|(namespace, _)| namespace).zip(id),
@@ -850,6 +862,8 @@ struct Running {
     /// The tenant that sent it, and the objects whose events wait for it.
     owner: String,
     callers: Vec<ActorKey>,
+    /// The method it calls, for a stub's method call.
+    rpc: String,
 }
 
 impl Drop for Running {
@@ -868,7 +882,7 @@ impl Running {
         let wall = match call {
             Call::Alarm(_) => ALARM_WALL,
             Call::Scheduled { .. } => limits.wall().min(bedrock_lib::cron::RUN_LIMIT),
-            Call::Fetch(_) => limits.wall(),
+            Call::Fetch(_) | Call::Rpc { .. } => limits.wall(),
         };
         let now = bedrock_lib::monotonic_now();
         let deadline = self.arrived.unwrap_or(now) + wall;
@@ -942,23 +956,31 @@ impl Running {
 #[async_trait]
 impl Instance for Running {
     async fn invoke(&mut self, request: Vec<u8>) -> Result<Vec<u8>, Error> {
-        let request = pb::HttpRequest::decode(request.as_slice())
-            .map_err(|e| Error::Handler(format!("not an HTTP request: {e}")))?;
         // An object answers only its owner's deployments, as a D1 database does (#206).
         if matches!(self.target, Target::Object { .. }) && self.owner != self.host.record.owner {
             let namespace = self.host.object.as_ref().map_or("", |(id, _)| id);
             return Err(no_namespace(namespace));
         }
+        let method = std::mem::take(&mut self.rpc);
+        let call = if method.is_empty() {
+            Call::Fetch(
+                pb::HttpRequest::decode(request.as_slice())
+                    .map_err(|e| Error::Handler(format!("not an HTTP request: {e}")))?,
+            )
+        } else {
+            Call::Rpc {
+                method,
+                args: request,
+            }
+        };
         let callers = std::mem::take(&mut self.callers);
-        Ok(self
-            .run(Call::Fetch(request), callers)
-            .await?
-            .encode_to_vec())
+        Ok(self.run(call, callers).await?.encode_to_vec())
     }
 
     fn arrived(&mut self, at: tokio::time::Instant, request: &pb::InvokeRequest) {
         self.arrived = Some(at);
         self.owner.clone_from(&request.owner);
+        self.rpc.clone_from(&request.rpc);
         self.callers = request
             .callers
             .iter()
@@ -1078,12 +1100,16 @@ impl HostChannel for Gate {
         // still answer its failure. Storage ops are not cancelled: a commit left half-way fences the storage.
         let remote = matches!(
             op,
-            HostOp::Fetch { .. } | HostOp::D1 { .. } | HostOp::Kv { .. } | HostOp::Asset { .. }
+            HostOp::Fetch { .. }
+                | HostOp::Rpc { .. }
+                | HostOp::D1 { .. }
+                | HostOp::Kv { .. }
+                | HostOp::Asset { .. }
         );
         let mut left = self
             .deadline
             .saturating_duration_since(bedrock_lib::monotonic_now());
-        if matches!(op, HostOp::Fetch { .. }) {
+        if matches!(op, HostOp::Fetch { .. } | HostOp::Rpc { .. }) {
             left -= STUB_MARGIN.min(left / 2);
         }
         // Boxed: a stub's call nests another event's future in this one.
@@ -1213,8 +1239,31 @@ impl Host {
                 url,
                 headers,
             } => {
+                let headers = headers.into_iter();
+                let request = pb::HttpRequest {
+                    method,
+                    url,
+                    headers: headers
+                        .map(|(name, value)| pb::Header { name, value })
+                        .collect(),
+                    body: body.to_vec(),
+                };
+                let payload = request.encode_to_vec();
                 return self
-                    .fetch(&binding, id, method, url, headers, body, callers)
+                    .stub(&binding, id, String::new(), payload, callers)
+                    .await;
+            }
+            HostOp::Rpc {
+                binding,
+                id,
+                method,
+            } => {
+                // An empty name would be taken for a `fetch`.
+                if method.is_empty() {
+                    return Err(Error::Handler("a method has a name".into()));
+                }
+                return self
+                    .stub(&binding, id, method, body.to_vec(), callers)
                     .await;
             }
             HostOp::D1 { binding, path } => return self.d1(&binding, path, body).await,
@@ -1390,15 +1439,13 @@ impl Host {
         })
     }
 
-    #[allow(clippy::too_many_arguments)] // The op's fields and the chain.
-    async fn fetch(
+    /// A stub's `fetch`, or with `rpc` its method call, to object `id`.
+    async fn stub(
         &self,
         binding: &str,
         id: String,
-        method: String,
-        url: String,
-        headers: Vec<(String, String)>,
-        body: Bytes,
+        rpc: String,
+        payload: Vec<u8>,
         callers: &[ActorKey],
     ) -> Result<HostReply, Error> {
         let binding = self
@@ -1431,15 +1478,6 @@ impl Host {
                 "too many objects are calling each other".into(),
             ));
         }
-        let request = pb::HttpRequest {
-            method,
-            url,
-            headers: headers
-                .into_iter()
-                .map(|(name, value)| pb::Header { name, value })
-                .collect(),
-            body: body.to_vec(),
-        };
         // The object's host checks the owner again.
         let callers = chain.into_iter().map(|(namespace, id)| pb::Actor {
             namespace,
@@ -1450,7 +1488,8 @@ impl Host {
             .services
             .call(pb::InvokeRequest {
                 actor: Some(actor),
-                payload: request.encode_to_vec(),
+                payload,
+                rpc,
                 owner: self.record.owner.clone(),
                 callers: callers.collect(),
                 ..Default::default()
