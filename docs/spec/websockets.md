@@ -157,6 +157,9 @@ A stopping Gateway refuses new upgrades, closes its sockets with 1001 and waits 
 of it. Pings and their answers never reach the object, so they do not wake it. An open socket outlives the public
 listener's limits on a connection's lifetime and count.
 
+Deleting a Durable Object namespace (#273) does not close its open sockets, because no Gateway is told. A client that
+sends a message then loses its socket, as the message fails. An idle one keeps it, and its place in the tenant's limit.
+
 Differences from Cloudflare: a WebSocket that a Worker or an object accepts itself with `accept()` is not supported,
 and neither is a WebSocket to another server. The Worker has to check `Origin`, as there: the Gateway passes it on
 unchecked.
@@ -405,7 +408,7 @@ nightly and opt-in real-binary S3 checks were not run.
 
 ## Opening from the public Gateway (#267, 2026-12-24)
 
-The model gained the accepting event, the abandoned connection and seven deliberate bugs. On GitHub, with 4 workers and
-a 10 GiB heap, `websockets-local` completed at its committed bounds: 671,374 distinct states at depth 32. All 18 of its
-deliberate bugs and all 23 of the full `websockets` bounds broke their intended invariants. The full baseline was not
-run: it has never completed, and its bounds are unchanged.
+The model gained the accepting event, the abandoned connection, the stopping Gateway and eight deliberate bugs. On
+GitHub, with 4 workers and a 10 GiB heap, `websockets-local` completed at its committed bounds: 2,775,696 distinct
+states at depth 34. All 19 of its deliberate bugs and all 24 of the full `websockets` bounds broke their intended
+invariants. The full baseline was not run: it has never completed, and its bounds are unchanged.

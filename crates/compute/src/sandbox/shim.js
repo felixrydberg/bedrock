@@ -93,6 +93,8 @@ export default {
       const accept = status === 101 ? call.accepted?.tags : undefined;
       if (accept || call.effects.length) await op(call, { op: "socket_effects", effects: call.effects, accept });
       const out = new Response(body, { status: status === 101 ? 200 : status, headers: response?.headers });
+      // Headers for one hop only. workerd drops `connection` itself, so the host cannot see what it names.
+      for (const name of out.headers.get("connection")?.match(/[\w!#$%&'*+.^`|~-]+/g) ?? []) out.headers.delete(name);
       out.headers.delete("bedrock-error");
       out.headers.delete(UPGRADED);
       if (status === 101) out.headers.set(UPGRADED, "1");

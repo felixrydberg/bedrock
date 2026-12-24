@@ -53,6 +53,7 @@ websockets silent-abandon EndedForgotten
 websockets early-terminal EndedForgotten
 websockets phantom-close ToldOnce
 websockets prune-abandoned ToldOnce
+websockets early-open ToldOnce
 websockets-local accept-before-commit AcceptedRecorded
 websockets-local forget-roster RecoveredRoster
 websockets-local keep-attachment AttachmentLifetime
@@ -71,6 +72,7 @@ websockets-local silent-abandon EndedForgotten
 websockets-local early-terminal EndedForgotten
 websockets-local phantom-close ToldOnce
 websockets-local prune-abandoned ToldOnce
+websockets-local early-open ToldOnce
 alarms consume CommitOnly
 alarms stale CurrentAlarmOnly
 alarms early-fallback LateFallbackOnly
