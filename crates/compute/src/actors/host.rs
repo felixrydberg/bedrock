@@ -700,7 +700,8 @@ impl Awake {
                             // A built-in actor has no limit of its own, e.g. on a write stuck in its quorum.
                             let limit = (!matches!(event, Event::Alarm(_)))
                                 .then(|| event_timeout(self.kind));
-                            let execute = async {
+                            // Boxed: it is large, and each layer below would copy it on the stack.
+                            let execute = Box::pin(async {
                                 let storage = self.storage().ok_or_else(|| {
                                     Error::Volume(volume::Error::Fenced(
                                         "the instance no longer serves".into(),
@@ -739,7 +740,7 @@ impl Awake {
                                 }
                                 .await;
                                 context.finish(result, socket_event).await
-                            };
+                            });
                             let execute = async {
                                 match limit {
                                     Some(limit) => tokio::time::timeout(limit, execute)
