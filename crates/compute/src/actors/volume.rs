@@ -19,6 +19,8 @@
 //!   writer's epoch (#217). The same holds after its node sealed a range for a handoff, which it says in its heartbeat
 //!   answers (#259). The writer keeps the slots it opened with, so it goes on with two after one of them moved and stops
 //!   after a second; the next event claims the actor where its slots are then.
+//! - **Deleted namespaces.** A heartbeat answer also names the Durable Object namespaces its node closed, which stops
+//!   their writers for good. [`close`] closes one on every volume node of this cell (#245).
 //! - **Reads** go to the nearest slot (the holder's cell first) with `min_seq` = the commit point, and to the next slot
 //!   when one is behind or not promised to this writer's epoch. A slot's overlay also holds this writer's own appended
 //!   but uncommitted entries, so a read may see this writer's pending writes, never another holder's: a claim truncates
@@ -33,12 +35,14 @@
 //! Topology transitions (joint majorities of two slot sets) are not here yet: a writer uses one slot set and carries its
 //! topology version (user decision 2026-11-15).
 
+mod close;
 mod handover;
 mod host;
 mod slot;
 mod state;
 mod writer;
 
+pub use close::close;
 pub use handover::{HANDOVER_FLUSH, handover, import, moved};
 pub use host::Host;
 pub use slot::{

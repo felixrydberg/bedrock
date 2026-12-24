@@ -85,7 +85,7 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
             "bedrock-volume takes ranges as role l2 and hosts no relay-fed datasets".into(),
         ));
     }
-    // A store's start is decided from a majority of these relays ([`newest_directory`]): fewer than a cell's three
+    // A store's start is decided from a majority of these relays ([`bedrock_lib::client::newest_table`]): fewer than a cell's three
     // would let one relay that lost its state decide it.
     if config.relays.len() < 3 {
         return Err(ConfigError(
@@ -122,9 +122,12 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
     // Whether an empty store is a new node's or a lost disk is decided before joining, while no range can be given to
     // this node yet (S-06).
     while store.fresh().is_none() {
-        match newest_directory(&peers, &config.relays).await {
-            Some(current) => repair::decide(&store, &current, &node.node_id)
-                .map_err(|e| ConfigError(format!("recording the store's start: {e:?}")))?,
+        match bedrock_lib::client::newest_table(&peers, &config.relays, VOLUME).await {
+            Some(table) => {
+                let current = table.directories.get(VOLUME).cloned().unwrap_or_default();
+                repair::decide(&store, &current, &node.node_id)
+                    .map_err(|e| ConfigError(format!("recording the store's start: {e:?}")))?
+            }
             None => {
                 tracing::warn!(
                     "no current volume routes from a majority of relays; retrying before joining"
@@ -243,34 +246,6 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
     serving.close().await;
     tracing::info!("shutting down");
     Ok(())
-}
-
-/// The newest `volume` directory among the current answers of a majority of the cell's `relays`, or `None` without a
-/// majority. A directory write commits once a majority logged it, and an answer is current only once its relay applied
-/// its whole log, so one of them holds every write committed before this asks: lagging relays cannot pass for a cell
-/// where this node owns nothing (`docs/spec/cell.tla` CurrentStart, #107 / B-66).
-async fn newest_directory(
-    peers: &Arc<bedrock_lib::transport::Peers>,
-    relays: &[String],
-) -> Option<Directory> {
-    let mut answers = 0;
-    let mut newest: Option<Arc<bedrock_lib::client::Table>> = None;
-    for relay in relays {
-        let client = bedrock_lib::client::Client::ephemeral(peers.clone(), vec![relay.clone()]);
-        if let Ok(table) = client.routes(VOLUME, None).await
-            && table.current
-        {
-            answers += 1;
-            if newest.as_ref().is_none_or(|n| table.revision > n.revision) {
-                newest = Some(table);
-            }
-        }
-    }
-    (answers * 2 > relays.len()).then(|| {
-        newest
-            .and_then(|t| t.directories.get(VOLUME).cloned())
-            .unwrap_or_default()
-    })
 }
 
 /// How often a node measures the ranges it holds for placement (#111 / S-03).

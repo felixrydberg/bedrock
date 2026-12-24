@@ -40,6 +40,7 @@ pub mod actors;
 pub mod cells;
 pub mod d1;
 pub mod deployments;
+pub mod namespaces;
 pub mod sockets;
 
 use std::net::{IpAddr, SocketAddr};

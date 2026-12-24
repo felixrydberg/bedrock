@@ -138,6 +138,31 @@ struct RefreshLabels {
     reason: &'static str,
 }
 
+/// `service`'s newest table among the current answers of a majority of a cell's `relays`, or `None` without a majority. A
+/// directory write commits once a majority logged it, and an answer is current only once its relay applied its whole
+/// log, so one of them holds every write committed before this asks: lagging relays cannot hide an owner
+/// (`docs/spec/cell.tla` CurrentStart, #107 / B-66).
+pub async fn newest_table(
+    peers: &Arc<Peers>,
+    relays: &[String],
+    service: &str,
+) -> Option<Arc<Table>> {
+    let mut answers = 0;
+    let mut newest: Option<Arc<Table>> = None;
+    for relay in relays {
+        let client = Client::ephemeral(peers.clone(), vec![relay.clone()]);
+        if let Ok(table) = client.routes(service, None).await
+            && table.current
+        {
+            answers += 1;
+            if newest.as_ref().is_none_or(|n| table.revision > n.revision) {
+                newest = Some(table);
+            }
+        }
+    }
+    newest.filter(|_| answers * 2 > relays.len())
+}
+
 pub struct Client {
     peers: Arc<Peers>,
     /// Cell relays, tried in order for table fetches.

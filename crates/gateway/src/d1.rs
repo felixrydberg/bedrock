@@ -7,6 +7,9 @@
 //! | `GET /`, `GET /{id}` | `d1:read` |
 //! | `POST /`, `DELETE /{id}` | `d1:write` |
 //!
+//! `DELETE /client/v4/accounts/{account}/workers/durable_objects/namespaces/{id}` is served here too, with permission
+//! `workers:write` ([`namespaces`], #245).
+//!
 //! - **Admission.** Every request carries an API key (`Authorization: Bearer`), which [`Gateway::admit`] checks before the
 //!   body is read. `{account}` must be the key's tenant. Another tenant's database answers 404, like one that does not
 //!   exist. The listener is plain HTTP, so keys are readable on the way unless TLS ends in front of it.
@@ -45,6 +48,7 @@ use tonic::{Code, Status};
 
 use crate::Gateway;
 use crate::deployments::{host_of, http_response};
+use crate::namespaces;
 
 /// The API-key permission to list and read databases.
 pub const READ: &str = "d1:read";
@@ -58,12 +62,12 @@ const MAX_PER_PAGE: usize = 10_000;
 
 /// The D1 API of a cell Gateway.
 pub struct Api {
-    gateway: Arc<Gateway>,
+    pub(crate) gateway: Arc<Gateway>,
     host: String,
     /// Where databases are created.
     region: String,
     /// `None` leaves management off.
-    writes: Option<WriteApi>,
+    pub(crate) writes: Option<WriteApi>,
 }
 
 /// Cloudflare's create request. A field this does not know, such as `jurisdiction`, is refused rather than ignored.
@@ -120,6 +124,25 @@ impl Api {
         let no_route = || Status::not_found("no route for the URI");
         let path = decode_path(parts.uri.path()).ok_or_else(no_route)?;
         let path: Vec<&str> = path.split('/').collect();
+        if let [
+            "",
+            "client",
+            "v4",
+            "accounts",
+            account,
+            "workers",
+            "durable_objects",
+            "namespaces",
+            id,
+        ] = &path[..]
+        {
+            if parts.method != "DELETE" || self.writes.is_none() {
+                return Err(no_route());
+            }
+            let owner = admit(account, namespaces::WRITE)?;
+            namespaces::delete(self, owner, id).await?;
+            return Ok(success(Value::Null, None));
+        }
         let [
             "",
             "client",
@@ -304,7 +327,7 @@ fn no_database() -> Status {
     Status::not_found("database not found")
 }
 
-fn failed(error: cdn::Error) -> Status {
+pub(crate) fn failed(error: cdn::Error) -> Status {
     match error {
         cdn::Error::Invalid(reason) => Status::invalid_argument(reason),
         error => Status::unavailable(error.to_string()),
@@ -367,11 +390,11 @@ fn refused(status: Status) -> Response {
         _ => (StatusCode::SERVICE_UNAVAILABLE, 7500),
     };
     let mut response = if http.is_server_error() {
-        tracing::warn!(%status, "D1 API request failed");
+        tracing::warn!(%status, "API request failed");
         error(
             http,
             code,
-            "D1 is unavailable; a request that was already sent may still have run",
+            "the service is unavailable; a request that was already sent may still have run",
         )
     } else {
         error(http, code, status.message())

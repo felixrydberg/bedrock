@@ -1,13 +1,14 @@
 //! The host's `Actors` service (#116 / S-08, `statefull/v2.md` §6 step 4): a cell Gateway delivers an event here, and
 //! [`ActorHost::acquire`] serves the running actor, claims and wakes it, or names the live holder in a redirect. A purge
-//! of a KV namespace or a D1 database deletes the actor instead, once its record admits that.
+//! of a KV namespace or a D1 database deletes the actor instead, once its record admits that. Deleting a Durable Object
+//! namespace is no event of one actor: this host closes it on its cell's volume nodes ([`volume::close`], #245).
 
-use bedrock_lib::actors::Kind;
+use bedrock_lib::actors::{ActorNamespace, Error as RecordError, Kind};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::d1;
 use bedrock_lib::datasets::capabilities::GATEWAY;
 use bedrock_lib::kv::{self, request::Operation};
-use bedrock_lib::transport::Caller;
+use bedrock_lib::transport::{Caller, Peers};
 use bedrock_lib::volume as pb;
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
@@ -21,6 +22,7 @@ use super::host::ActorHost;
 use super::volume;
 use crate::builtin::d1::{not_found, refused_response};
 use crate::runtime::Error;
+use crate::sandbox::no_namespace;
 
 /// How many LISTs one KV namespace may have at its holder, running or waiting for its event lock (#223); the next is
 /// refused at once. Low, since a LIST reads the values it passes. Gets and compaction are not limited.
@@ -95,6 +97,8 @@ pub struct Actors {
     holder: pb::Holder,
     /// Reads the records that admit a purge, a D1 database's included.
     kv: Option<Arc<bedrock_lib::kv::DirectoryView>>,
+    /// The connections and this cell's relays, to close a namespace on its volume nodes.
+    volume: Option<(Arc<Peers>, Vec<String>)>,
 }
 
 impl Actors {
@@ -103,6 +107,7 @@ impl Actors {
             host,
             holder,
             kv: None,
+            volume: None,
             admission: Admission::default(),
         }
     }
@@ -121,6 +126,35 @@ impl Actors {
     pub fn with_kv(mut self, directory: Arc<bedrock_lib::kv::DirectoryView>) -> Self {
         self.kv = Some(directory);
         self
+    }
+
+    /// Lets this host close Durable Object namespaces in its cell, whose relays are `relays`.
+    pub fn with_volume(mut self, peers: Arc<Peers>, relays: Vec<String>) -> Self {
+        self.volume = Some((peers, relays));
+        self
+    }
+
+    /// Closes `actor`'s namespace in this cell, only for its `owner` and only while its record at `revision` or later
+    /// exists. Returns whether every volume node had settled.
+    async fn close(&self, actor: &pb::Actor, owner: &str, revision: u64) -> Result<bool, Status> {
+        let (Some(directory), Some((peers, relays))) = (&self.kv, &self.volume) else {
+            return Err(Status::unimplemented(
+                "closing namespaces is not configured",
+            ));
+        };
+        let id = &actor.namespace;
+        let (record, _) = ActorNamespace::read(&directory.client, id, revision)
+            .await
+            .map_err(|e| match e {
+                RecordError::Read(code, detail) => Status::new(code, detail),
+                e => Status::data_loss(e.to_string()),
+            })?;
+        let kind = Kind::Do as i32;
+        // Another tenant's namespace, or one of another kind, answers like none.
+        if actor.kind != kind || record.is_none_or(|r| r.owner != owner || r.kind != kind) {
+            return Err(Status::not_found("namespace not found"));
+        }
+        volume::close(peers, relays, &self.holder.cell, id).await
     }
 
     /// A cron actor is destroyed only while its Worker's record says so (S-13): no schedule update can ask for it.
@@ -259,6 +293,17 @@ impl pb::actors_server::Actors for Actors {
             .actor
             .take()
             .ok_or_else(|| Status::invalid_argument("missing actor"))?;
+        if let Some(revision) = request.close {
+            let reply = match self.close(&actor, &request.owner, revision).await {
+                Ok(settled) => pb::InvokeReply {
+                    holder: Some(self.holder.clone()),
+                    payload: pb::CloseReply { settled }.encode_to_vec(),
+                    ..Default::default()
+                },
+                Err(error) => refused(&self.holder, error),
+            };
+            return Ok(Response::new(reply));
+        }
         if actor == d1::actor(&actor.id)
             && let Some(revision) = d1::purge_of(&request.payload)
         {
@@ -340,6 +385,10 @@ impl pb::actors_server::Actors for Actors {
                     payload: refused_response(not_found()).encode_to_vec(),
                     ..Default::default()
                 }
+            }
+            // A deleted namespace's object (#245), as when the record is gone.
+            Err(Error::Volume(volume::Error::Deleted)) if actor.kind == Kind::Do as i32 => {
+                failed(&self.holder, no_namespace(&actor.namespace))
             }
             Err(error) => failed(&self.holder, error),
         };

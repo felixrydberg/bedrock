@@ -236,6 +236,10 @@ message InvokeRequest {
   repeated Actor callers = 7;
   // The method a Durable Object stub calls (S-25); the payload is then its arguments, not an HTTP request.
   string rpc = 8;
+  // Deletes the Durable Object namespace `actor.namespace` in the receiving host's cell (#245), if its record at this
+  // revision or later is `owner`'s; `actor.id` only picks the host. Set by management alone. The payload answered is a
+  // `CloseReply`.
+  optional uint64 close = 9;
 }
 // `holder` served the event, or with `redirect` holds the actor live elsewhere and `payload` is empty. A nonzero `code`
 // (a gRPC code, with `message`) is the host's failure: the event ran or may have, so it is an answer, never re-sent. Only

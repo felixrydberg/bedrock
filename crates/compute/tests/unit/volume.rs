@@ -541,6 +541,26 @@ async fn a_seal_leaves_a_writer_the_lease_it_had() {
     );
 }
 
+/// #245: a volume node that names the actor's namespace as closed stops its writer for good, although its heartbeats
+/// still hold the lease. An actor of another kind with the same namespace ID goes on.
+#[tokio::test(start_paused = true)]
+async fn a_closed_namespace_stops_its_writers() {
+    let writer = writer(state(1, 0));
+    let host = &writer.shared.joined.host;
+    let mut actor = writer.shared.actor.clone();
+    let close = |namespace: &str| host.closed.lock().unwrap().insert(namespace.into());
+    close("another");
+    assert!(writer.serving());
+    close(&actor.namespace);
+    assert!(!writer.serving());
+    host.closed.lock().unwrap().clear();
+    assert!(!writer.serving(), "a stopped writer serves again");
+    close(&actor.namespace);
+    assert!(host.closed(&actor));
+    actor.kind = bedrock_lib::actors::Kind::Kv as i32;
+    assert!(!host.closed(&actor));
+}
+
 /// #217: a slot that has not taken the claim would let another host claim, and so would one whose heartbeats paused since
 /// it last showed its promise. Neither holds the lease.
 #[test]

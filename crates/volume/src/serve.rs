@@ -757,13 +757,14 @@ impl pb::volume_server::Volume for Service {
                 .map_err(status)?;
         }
         let store = self.store.clone();
+        let first = request.after.is_empty();
         let (records, more) = blocking(move || {
             store.records(request.start, request.end, &request.after, request.limit)
         })
         .await?
         .map_err(|e| status(e.into()))?;
         let repaired = Store::messages(&self.store.repaired().within(request.start, request.end));
-        let closed = if request.after.is_empty() {
+        let closed = if first {
             self.store.all_closed()
         } else {
             Vec::new()
