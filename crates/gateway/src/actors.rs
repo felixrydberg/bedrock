@@ -377,13 +377,14 @@ impl Router {
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing actor"))?;
         let hash = ActorId::hash_of(&actor.id).map_err(placement)?;
-        let timeout = event_timeout(actor.kind);
+        // One for all hosts tried: a host that stops may hold the event for seconds before it turns it away.
+        let deadline = bedrock_lib::monotonic_now() + event_timeout(actor.kind);
         // A cached table may predate a host that joined or name one that left: a miss fetches a newer one once, and so
         // does a host that did not take the event.
-        let mut stale = None;
+        let mut table = self.client.routes(COMPUTE, None).await?;
+        let mut fetched = false;
         let mut refused = Vec::new();
         loop {
-            let table = self.client.routes(COMPUTE, stale).await?;
             let members: Vec<_> = (table.members.values())
                 .filter(|m| !refused.contains(&m.node_id))
                 .cloned()
@@ -403,13 +404,14 @@ impl Router {
             });
             let found = match named {
                 Some(member) => Some(member),
-                None if stale.is_none() && !request.host.is_empty() => None,
+                None if !fetched && !request.host.is_empty() => None,
                 None => actors::host_in(hash, &self.home.cell, &members, healthy),
             };
             let member = match found {
                 Some(member) => member,
-                None if stale.is_none() => {
-                    stale = Some(table.revision);
+                None if !fetched => {
+                    table = self.client.routes(COMPUTE, Some(table.revision)).await?;
+                    fetched = true;
                     continue;
                 }
                 None => {
@@ -423,6 +425,7 @@ impl Router {
                 host: String::new(),
                 ..request.clone()
             };
+            let timeout = deadline.saturating_duration_since(bedrock_lib::monotonic_now());
             let reply = self
                 .client
                 .call_member_on(member, Class::Control, timeout, |channel| async move {
@@ -443,7 +446,11 @@ impl Router {
                 Ok(_) => return reply,
             }
             refused.push(member.node_id.clone());
-            stale = Some(table.revision);
+            // Without a newer table, this one may still name another host.
+            if let Ok(newer) = self.client.routes(COMPUTE, Some(table.revision)).await {
+                table = newer;
+            }
+            fetched = true;
         }
     }
 }

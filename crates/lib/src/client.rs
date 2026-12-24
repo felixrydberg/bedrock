@@ -310,19 +310,22 @@ impl Client {
         stale: Option<u64>,
     ) -> Result<Arc<Table>, Status> {
         let now = crate::monotonic_now();
-        let reason = {
+        let cached = || {
             let mut tables = self.tables.lock().unwrap();
             // ponytail: swept on use, no background task; a process calls a handful of services.
-            tables.retain(|_, (_, used)| now.duration_since(*used) < IDLE_TTL);
+            tables.retain(|_, (_, used)| now.saturating_duration_since(*used) < IDLE_TTL);
             match tables.get_mut(&key) {
                 Some((table, used)) if stale.is_none_or(|stale| table.revision > stale) => {
                     *used = now;
-                    return Ok(table.clone());
+                    Ok(table.clone())
                 }
-                Some(_) => "stale",
-                None => "missing",
+                Some(_) => Err("stale"),
+                None => Err("missing"),
             }
         };
+        if let Ok(table) = cached() {
+            return Ok(table);
+        }
         let fetch = self
             .fetches
             .lock()
@@ -331,6 +334,11 @@ impl Client {
             .or_default()
             .clone();
         let mut last = fetch.lock().await;
+        // Another caller may have fetched it meanwhile.
+        let reason = match cached() {
+            Ok(table) => return Ok(table),
+            Err(reason) => reason,
+        };
         if let Some((ended, asked, answer)) = &*last
             && *ended > now
             && *asked == stale
@@ -346,7 +354,9 @@ impl Client {
         let fetched = self.fetch(relays, service, cell, stale).await;
         let answer = fetched.map(|fetched| {
             let mut tables = self.tables.lock().unwrap();
-            let entry = tables.entry(key).or_insert_with(|| (fetched.clone(), now));
+            let entry = tables
+                .entry(key.clone())
+                .or_insert_with(|| (fetched.clone(), now));
             // A lagging relay must not replace a newer table another caller fetched meanwhile.
             if fetched.revision >= entry.0.revision {
                 entry.0 = fetched;

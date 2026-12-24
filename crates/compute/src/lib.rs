@@ -225,10 +225,13 @@ fn sandbox_executor(
     Ok(Arc::new(RustExecutor::new([])))
 }
 
+/// How long a stopping host still answers once it left the cell's tables, so that no Gateway still calls it when its
+/// listener closes: a call in flight then can fail without having run (#288).
+pub const LINGER: Duration = Duration::from_secs(1);
+
 /// Runs the host until Ctrl-C or SIGTERM. KV, D1, cron and queue actors run here. `main` and the simulation both start
-/// here.
-/// Runs the host until it is told to stop. It then leaves the cell, releases its actors and closes its listener, in that
-/// order, so that callers find each actor on this host or on another at any time (#288).
+/// here. A host that stops releases its actors, leaves the cell and closes its listener, in that order, so that callers
+/// find each actor on this host or on another at any time (#288).
 pub async fn run(config: ComputeConfig) -> Result<(), ConfigError> {
     serve(config, None).await
 }
@@ -343,8 +346,9 @@ async fn serve(
     };
     admin.set_ready(false);
     let leave = async {
-        session.drain().await;
         actors.stop().await;
+        session.drain().await;
+        tokio::time::sleep(LINGER).await;
     };
     server.serve_while(leave).await;
     server.close().await;

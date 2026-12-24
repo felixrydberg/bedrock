@@ -152,11 +152,7 @@ impl Instance for Object {
             Event::Request(request) => {
                 let command = request.payload;
                 for connection in connections.iter() {
-                    let data = if command == b"fail"
-                        || command == b"hang"
-                        || command == b"fence"
-                        || command == b"stop"
-                    {
+                    let data = if command == b"fail" || command == b"fence" || command == b"stop" {
                         b"poison".as_slice()
                     } else {
                         &command
@@ -176,7 +172,7 @@ impl Instance for Object {
                 if command == b"hang" {
                     self.backend.hangs.fetch_add(1, Ordering::SeqCst);
                     self.backend.entered.notify_one();
-                    std::future::pending::<()>().await;
+                    self.backend.resume.notified().await;
                 }
                 if command == b"fence" {
                     self.backend.entered.notify_one();
@@ -352,13 +348,17 @@ async fn scenario() -> Vec<String> {
     backend.entered.notified().await;
     hanging.abort();
     assert!(hanging.await.unwrap_err().is_cancelled());
+    // The event outlives its caller, and so does what it sends (#286).
+    backend.resume.notify_one();
+    receive(&mut a, "hang").await;
+    receive(&mut b, "hang").await;
     invoke(&fixture, 1, b"after-cancel").await.unwrap();
     receive(&mut a, "after-cancel").await;
     receive(&mut b, "after-cancel").await;
     assert_eq!(
         backend.hangs.load(Ordering::SeqCst),
         1,
-        "cancelled input was replayed"
+        "input whose caller left was replayed"
     );
     let awake = fixture.hosts[1].acquire(&actor()).await.unwrap();
     let fenced = tokio::spawn(async move { awake.invoke(b"fence".to_vec()).await });
@@ -717,6 +717,24 @@ async fn an_actor_call_goes_past_a_host_that_is_gone() {
     gateway.router.deliver(request).await.unwrap();
 }
 
+/// An event whose actor is released before it reaches the gate never ran: it goes to another host (#288).
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn a_stopping_host_redirects_what_it_did_not_run() {
+    let fixture = Fixture::new(Arc::new(Recorder::default()), Limits::default()).await;
+    let host = &fixture.hosts[0];
+    let awake = host.acquire(&actor()).await.unwrap();
+    host.stop().await;
+    let elsewhere = |error| matches!(error, Error::Redirect(holder) if holder.host.is_empty());
+    assert!(elsewhere(awake.invoke(Vec::new()).await.unwrap_err()));
+    assert!(elsewhere(host.acquire(&actor()).await.err().unwrap()));
+    assert!(elsewhere(host.delete(&actor()).await.unwrap_err()));
+    // None of these leaves something to wait for.
+    tokio::time::timeout(Duration::from_secs(1), host.stop())
+        .await
+        .unwrap();
+}
+
 /// Records the payload of each event it runs.
 #[cfg(not(madsim))]
 #[derive(Clone, Default)]
@@ -789,9 +807,17 @@ async fn a_stopping_host_fails_no_actor_call_over_real_connections() {
         let load = tokio::time::sleep(Duration::from_millis(500));
         server.serve_while(load).await;
         assert_eq!(fixture.hosts[0].awake().await, 8);
-        // As `bedrock_compute::run` stops, once its session has drained.
-        fixture.publish(&[("compute-1", fixture.computes[1].clone())]);
-        server.serve_while(fixture.hosts[0].stop()).await;
+        // As `bedrock_compute::run` stops.
+        let stop = async {
+            fixture.publish(&[
+                ("compute-0", address.to_string()),
+                ("compute-1", fixture.computes[1].clone()),
+            ]);
+            fixture.hosts[0].stop().await;
+            fixture.publish(&[("compute-1", fixture.computes[1].clone())]);
+            tokio::time::sleep(bedrock_compute::LINGER).await;
+        };
+        server.serve_while(stop).await;
         server.close().await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         done.store(true, Ordering::SeqCst);

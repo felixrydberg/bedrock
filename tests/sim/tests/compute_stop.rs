@@ -66,6 +66,8 @@ const AFTER: Duration = Duration::from_secs(15);
 const SLOW: Duration = Duration::from_secs(3);
 /// How long an actor's event runs before its commit, so that events queue.
 const WORK: Duration = Duration::from_millis(20);
+/// The same, long enough that calls meet an actor its stopping host has not released yet. Two still fit in its drain.
+const LONG_WORK: Duration = Duration::from_millis(1500);
 
 fn node(name: &str, ip: &str) -> NodeConfig {
     harness::node(name, ip, CELL)
@@ -112,6 +114,7 @@ type Ran = Arc<Mutex<BTreeMap<String, Vec<String>>>>;
 /// Every spec's code on one host.
 struct Code {
     host: String,
+    work: Duration,
     ran: Ran,
     client: Arc<Client>,
 }
@@ -125,6 +128,7 @@ impl Executor for Code {
         };
         Ok(Box::new(Running {
             host: self.host.clone(),
+            work: self.work,
             ran: self.ran.clone(),
             client: self.client.clone(),
             storage,
@@ -138,6 +142,7 @@ struct Running {
     client: Arc<Client>,
     /// `None` for a Worker.
     storage: Option<Storage>,
+    work: Duration,
 }
 
 impl Running {
@@ -149,7 +154,7 @@ impl Running {
             ran.entry(name).or_default().push(self.host.clone());
         }
         if let Some(storage) = &self.storage {
-            sleep(WORK).await;
+            sleep(self.work).await;
             storage
                 .commit(vec![pb::Change {
                     key: b"last".to_vec(),
@@ -238,12 +243,18 @@ fn compute_name(ip: &str) -> String {
 
 /// A `bedrock-compute` process. Its name joins `exited` once it would have exited: the simulation keeps its tasks running,
 /// so the caller must kill it then.
-fn compute(ip: &'static str, ran: Ran, exited: Arc<Mutex<BTreeSet<String>>>) -> NodeHandle {
+fn compute(
+    ip: &'static str,
+    work: Duration,
+    ran: Ran,
+    exited: Arc<Mutex<BTreeSet<String>>>,
+) -> NodeHandle {
     let name = compute_name(ip);
     harness::spawn(&name.clone(), ip, move || {
         let (name, exited) = (name.clone(), exited.clone());
         let code = Code {
             host: name.clone(),
+            work,
             ran: ran.clone(),
             client: Arc::new(client()),
         };
@@ -434,7 +445,7 @@ impl Caller {
     }
 }
 
-async fn scenario(slow: bool, workers_only: bool) -> Vec<String> {
+async fn scenario(slow: bool, workers_only: bool, work: Duration) -> Vec<String> {
     let handle = Handle::current();
     let disks = Arc::new(Disks::new(
         Arc::new(|_| None),
@@ -505,7 +516,7 @@ async fn scenario(slow: bool, workers_only: bool) -> Vec<String> {
         .map(|ip| {
             (
                 compute_name(ip),
-                compute(ip, ran.clone(), Arc::clone(&exited)),
+                compute(ip, work, ran.clone(), Arc::clone(&exited)),
             )
         })
         .collect();
@@ -650,13 +661,13 @@ async fn scenario(slow: bool, workers_only: bool) -> Vec<String> {
 }
 
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)] // A fresh test thread resets the simulator's seeded std map hashing.
-fn run(seed: u64, slow: bool, workers_only: bool) -> Vec<String> {
+fn run(seed: u64, slow: bool, workers_only: bool, work: Duration) -> Vec<String> {
     std::thread::Builder::new()
         .stack_size(64 << 20)
         .spawn(move || {
             let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
             runtime.set_time_limit(Duration::from_secs(7200));
-            runtime.block_on(Box::pin(scenario(slow, workers_only)))
+            runtime.block_on(Box::pin(scenario(slow, workers_only, work)))
         })
         .unwrap()
         .join()
@@ -668,14 +679,14 @@ fn run(seed: u64, slow: bool, workers_only: bool) -> Vec<String> {
         })
 }
 
-fn check(slow: bool, workers_only: bool) {
+fn check(slow: bool, workers_only: bool, work: Duration) {
     let seeds = std::env::var("BEDROCK_COMPUTE_STOP_SEED")
         .map(|value| vec![value.parse::<u64>().unwrap()])
         .unwrap_or_else(|_| vec![1, 2, 3, 11]);
     for seed in seeds {
         assert_eq!(
-            run(seed, slow, workers_only),
-            run(seed, slow, workers_only),
+            run(seed, slow, workers_only, work),
+            run(seed, slow, workers_only, work),
             "seed {seed} changed its trace"
         );
     }
@@ -683,16 +694,22 @@ fn check(slow: bool, workers_only: bool) {
 
 #[test]
 fn a_host_that_stops_normally_fails_no_request_that_never_ran() {
-    check(false, false);
+    check(false, false, WORK);
+}
+
+/// Other hosts redirect to the stopping one until it has released such an actor.
+#[test]
+fn a_host_with_long_events_fails_no_request_that_never_ran() {
+    check(false, false, LONG_WORK);
 }
 
 #[test]
 fn a_host_that_drains_slowly_fails_no_request_that_never_ran() {
-    check(true, false);
+    check(true, false, WORK);
 }
 
 /// Without actor requests, no redirect tells the Gateway of the stop: the host turns a Worker request away.
 #[test]
 fn worker_requests_leave_a_host_that_stops() {
-    check(false, true);
+    check(false, true, WORK);
 }
