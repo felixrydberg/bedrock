@@ -866,11 +866,7 @@ impl SandboxExecutor {
         });
         let ((loaded, settings), deployment_id, revision, record) =
             started.map_err(|error| match &object {
-                // The caller may be another tenant, unknown until an event: only this host's log tells it about the Worker.
-                Some((id, _)) => {
-                    tracing::warn!(namespace = %id, %worker, %error, "a Durable Object could not start");
-                    Error::Handler(format!("an object of actor namespace {id} could not start"))
-                }
+                Some((id, _)) => not_started(id, &worker, &error),
                 None => error,
             })?;
         let id = match &target {
@@ -907,6 +903,14 @@ impl Executor for SandboxExecutor {
     async fn start(&self, spec: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
         Ok(Box::new(self.running(spec, None).await?))
     }
+}
+
+/// The caller may be another tenant, unknown until its event runs: only this host's log tells it about the Worker.
+fn not_started(namespace: &str, worker: &str, error: &Error) -> Error {
+    tracing::warn!(%namespace, %worker, %error, "a Durable Object could not start");
+    Error::Handler(format!(
+        "an object of actor namespace {namespace} could not start"
+    ))
 }
 
 /// A started Worker or Durable Object.
@@ -982,37 +986,6 @@ impl Drop for Running {
 }
 
 impl Running {
-    /// Restarts an object on its Worker's active deployment if that is another one (module docs). Runs before each
-    /// event, under the input gate.
-    async fn refresh(&mut self) -> Result<(), Error> {
-        let (Some((executor, worker)), Some((namespace, id))) = (&self.restart, &self.host.object)
-        else {
-            return Ok(());
-        };
-        let (deployment, revision) = executor.services.active(worker, self.revision).await?;
-        self.revision = revision;
-        if deployment == self.host.deployment_id {
-            return Ok(());
-        }
-        let storage = self.host.storage()?.clone();
-        let spec = ExecutionSpec::Actor {
-            actor: pb::Actor {
-                namespace: namespace.clone(),
-                id: id.clone(),
-                kind: Kind::Do as i32,
-            },
-            storage: storage.clone(),
-        };
-        // Boxed: rare, and it would make every event's future larger.
-        let mut started = Box::pin(executor.running(spec, Some((deployment, revision)))).await?;
-        started.arrived = self.arrived;
-        started.sockets = self.sockets.take();
-        // The old code's connection settings (its pragmas) end with it.
-        storage.close().await;
-        *self = started;
-        Ok(())
-    }
-
     /// `callers` are the objects whose events wait for this one.
     async fn run(&self, call: Call, callers: Vec<ActorKey>) -> Result<pb::HttpResponse, Error> {
         let limits = self.host.settings.limits.unwrap_or_default();
@@ -1113,7 +1086,6 @@ impl Instance for Running {
             let namespace = self.host.object.as_ref().map_or("", |(id, _)| id);
             return Err(no_namespace(namespace));
         }
-        // All of the event is taken first: a restart replaces the instance.
         let callers = std::mem::take(&mut self.callers);
         let method = std::mem::take(&mut self.rpc);
         let rpc = !method.is_empty();
@@ -1128,7 +1100,6 @@ impl Instance for Running {
                 args: request,
             }
         };
-        self.refresh().await?;
         let mut response = self.run(call, callers).await?;
         if rpc && response.body.len() > MAX_RPC {
             response = rpc_too_large();
@@ -1153,7 +1124,6 @@ impl Instance for Running {
                         Ok(Vec::new())
                     }
                     Event::Socket(event) => {
-                        self.refresh().await?;
                         self.run(Call::Socket(event), Vec::new()).await?;
                         Ok(Vec::new())
                     }
@@ -1180,6 +1150,38 @@ impl Instance for Running {
         Ok(reply)
     }
 
+    /// Restarts an object on its Worker's active deployment if that is another one (module docs).
+    async fn refresh(&mut self) -> Result<(), Error> {
+        let (Some((executor, worker)), Some((namespace, id))) = (&self.restart, &self.host.object)
+        else {
+            return Ok(());
+        };
+        let (deployment, revision) = executor
+            .services
+            .active(worker, self.revision)
+            .await
+            .map_err(|error| not_started(namespace, worker, &error))?;
+        self.revision = revision;
+        if deployment == self.host.deployment_id {
+            return Ok(());
+        }
+        let storage = self.host.storage()?.clone();
+        let spec = ExecutionSpec::Actor {
+            actor: pb::Actor {
+                namespace: namespace.clone(),
+                id: id.clone(),
+                kind: Kind::Do as i32,
+            },
+            storage: storage.clone(),
+        };
+        // Boxed: rare, and it would make every event's future larger.
+        let started = Box::pin(executor.running(spec, Some((deployment, revision)))).await?;
+        // The old code's connection settings (its pragmas) end with it.
+        storage.close().await;
+        *self = started;
+        Ok(())
+    }
+
     fn arrived(&mut self, at: tokio::time::Instant, request: &pb::InvokeRequest) {
         self.arrived = Some(at);
         self.owner.clone_from(&request.owner);
@@ -1203,7 +1205,6 @@ impl Instance for Running {
     }
 
     async fn alarm(&mut self, at_ms: u64) -> Result<(), Error> {
-        self.refresh().await?;
         self.host.alarm_written.store(false, Ordering::Relaxed);
         let ran = self.run(Call::Alarm(at_ms), Vec::new()).await;
         if let Err(error) = ran {

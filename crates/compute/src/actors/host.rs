@@ -683,19 +683,21 @@ impl Awake {
                                         number,
                                         self,
                                     );
-                                    match &event {
-                                        Event::Request(request) => {
-                                            instance.arrived(arrived, request)
+                                    let result = async {
+                                        context.prepare(&event).await?;
+                                        instance.refresh().await?;
+                                        // Before the event, which others may queue behind.
+                                        *self.wall.lock().unwrap_or_else(PoisonError::into_inner) =
+                                            instance.wall();
+                                        match &event {
+                                            Event::Request(request) => {
+                                                instance.arrived(arrived, request)
+                                            }
+                                            _ => instance.arrived(arrived, &Default::default()),
                                         }
-                                        _ => instance.arrived(arrived, &Default::default()),
+                                        instance.event(event, &mut context).await
                                     }
-                                    let result = match context.prepare(&event).await {
-                                        Ok(()) => instance.event(event, &mut context).await,
-                                        Err(error) => Err(error),
-                                    };
-                                    // The event may have restarted the object on a deployment with another limit.
-                                    *self.wall.lock().unwrap_or_else(PoisonError::into_inner) =
-                                        instance.wall();
+                                    .await;
                                     context.finish(result, socket_event).await
                                 };
                                 if cancellable {
