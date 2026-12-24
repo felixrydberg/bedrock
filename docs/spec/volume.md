@@ -141,7 +141,7 @@ The third epoch multiplies the state space, so each config gets the bounds its c
 | `volume-kinds` | wipe | 2 | 1 | One claim per kind and its first entry are enough for all three bugs; the wipe checks that a copied log keeps its kind |
 | `volume-lease` | none | 2 | 2 | A second claim while the first holder serves, and room for its no-op after the first holder's entry |
 | `volume-lease-handoff` | handoff | 2 | 2 | As `volume-lease`, with the range moving at any point of either claim |
-| `volume-lease-handoff-small` | handoff | 2 | 2 | The same without flushes or a second maintainer (`Unflushed`), for a quicker run |
+| `volume-lease-handoff-small` | handoff | 2 | 2 | The same for a quicker run (`Serving`): the range moves only after a commit, no holder stops and nothing is flushed |
 | `volume-delete-wipe` | wipe | 2 | 2 | A `DELETE` around a wipe and the repair that copies its tombstone |
 | `volume-delete-handoff` | handoff | 2 | 2 | A `DELETE` around a range handoff |
 | `volume-delete-truncate` | truncate | 2 | 2 | A `DELETE` learned through a refused append, with truncation and skips |

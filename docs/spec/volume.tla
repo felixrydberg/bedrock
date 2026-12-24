@@ -385,8 +385,10 @@ OneWriter == Cardinality({h \in Hosts : phase[h] = "open"}) <= 1
 NeverLapsed == \A n \in Nodes, h \in Hosts : Live(h) /\ ackd[h][n] > 0 => promise[n] = Ballot(h)
 \* Reachability (SlotLeases): the new owner promises another host while the old owner's holder goes on.
 NeverMovedOn == \A h \in Hosts : Live(h) /\ promise["c"] = Ballot(h) /\ st["d"] = "vote" => promise["d"].h = h
-\* State constraint of volume-lease-handoff-small: no flush and one maintainer, which leases do not touch.
-Unflushed == s3 = <<>> /\ maint = "a"
+\* State constraint of volume-lease-handoff-small: the range moves only after a commit, no holder stops, and
+\* nothing is flushed.
+Serving == /\ s3 = <<>> /\ maint = "a" /\ \A h \in Hosts : phase[h] \notin {"fenced", "released"}
+           /\ st["c"] = "vote" \/ acked # {}
 \* No holder serves the actor once its DELETE has committed (S-05b, #137).
 DeletedNeverServes == (\E x \in acked : x[2].d) => \A h \in Hosts : phase[h] # "open"
 \* Once an entry has committed, no later claim of another kind wins and none of its entries commits (#243).
