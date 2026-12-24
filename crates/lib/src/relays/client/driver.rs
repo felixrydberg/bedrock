@@ -212,6 +212,7 @@ impl Driver {
                     if poll.is_none() && progress.lock().unwrap().fresh.proving() {
                         poll = Some(tokio::time::interval(super::super::fresh::POLL));
                     }
+                    let retry = intake.next_retry();
                     tokio::select! {
                         biased;
                         update = announce(member, sent.clone()) => {
@@ -235,7 +236,9 @@ impl Driver {
                             send(&requests, pb::RelayRequest {
                                 kind: Some(pb::relay_request::Kind::Progress(true)),
                             }).await?;
-                            for scope in intake.due(consumers) {
+                        },
+                        _ = async { tokio::time::sleep_until(retry.unwrap()).await }, if retry.is_some() => {
+                            for scope in intake.due(consumers, crate::monotonic_now()) {
                                 send(&requests, consumers.get(&scope).unwrap().request()).await?;
                             }
                         },

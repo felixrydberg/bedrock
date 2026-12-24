@@ -235,6 +235,9 @@ pub struct Binding {
     /// The namespace ID of a KV binding (#191 / S-24), whose record is at `kv/namespaces/{id}` in Quicksilver.
     #[prost(string, tag = "6")]
     pub kv: String,
+    /// The queue ID of a producer binding (S-12, #120), whose record is at `queue/{id}` in Quicksilver.
+    #[prost(string, tag = "7")]
+    pub queue: String,
 }
 
 impl Deployment {
@@ -267,17 +270,18 @@ impl Deployment {
             )));
         }
         if self.owner.is_empty()
-            && settings
-                .bindings
-                .iter()
-                .any(|b| !b.durable_object.is_empty() || !b.d1.is_empty() || !b.kv.is_empty())
+            && settings.bindings.iter().any(|b| {
+                [&b.durable_object, &b.d1, &b.kv, &b.queue]
+                    .iter()
+                    .any(|target| !target.is_empty())
+            })
         {
             return Err(Status::data_loss(
-                "a Durable Object, D1 or KV binding needs the deployment's owner",
+                "a Durable Object, D1, KV or queue binding needs the deployment's owner",
             ));
         }
         let targets = |b: &&Binding| {
-            [&b.durable_object, &b.d1, &b.kv]
+            [&b.durable_object, &b.d1, &b.kv, &b.queue]
                 .iter()
                 .filter(|target| !target.is_empty())
                 .count()
