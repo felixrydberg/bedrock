@@ -552,6 +552,11 @@ fn writes_after_a_failed_one_survive_a_crash() {
         }
         engine.write(old).unwrap();
         fail_a_write(&engine);
+        // A write alongside, which RocksDB acknowledged behind the tear.
+        let alongside = engine
+            .db
+            .put_cf(&engine.data(), data_key(b"alongside"), b"1");
+        alongside.unwrap();
 
         let mut later = WriteBatch::default();
         later.put(*b"later", *b"1").set_revision("later", 2);
@@ -560,6 +565,7 @@ fn writes_after_a_failed_one_survive_a_crash() {
         let (_files, engine) = after_a_crash(&engine);
         assert_eq!(engine.get(b"old").unwrap().is_some(), data);
         assert_eq!(engine.revision("old"), Ok(revisions.then_some(1)));
+        assert_eq!(engine.get(b"alongside"), Ok(Some(b"1".to_vec())));
         assert_eq!(engine.get(b"later"), Ok(Some(b"1".to_vec())));
         assert_eq!(engine.revision("later"), Ok(Some(2)));
         assert_eq!(engine.get(b"torn"), Ok(None));
@@ -593,7 +599,81 @@ fn writes_are_refused_until_a_torn_log_can_be_left() {
     assert_eq!(engine.get(b"later"), Ok(Some(b"1".to_vec())));
 }
 
-/// Writes that failed together need one move, and every write acknowledged after it survives.
+/// A full disk can have room for the log record but not for a table file, and RocksDB never retries a flush that failed.
+#[test]
+#[allow(clippy::disallowed_methods)] // one write must arrive during another, in real time
+fn a_move_that_cannot_write_a_table_file_fails_and_is_retried() {
+    let mut harness = Rocks::default();
+    let engine = harness.open();
+    let image = harness.open();
+    image.put(b"restored", b"1").unwrap();
+    engine.put(b"old", b"1").unwrap();
+    // RocksDB cannot create a table file where a directory is.
+    let blocked: Vec<_> = (1..200)
+        .map(|n| engine.db.path().join(format!("{n:06}.sst")))
+        .filter(|file| std::fs::create_dir(file).is_ok())
+        .collect();
+    let started = std::time::Instant::now();
+    assert!(engine.flush(&engine.data()).is_err());
+    engine.put(b"unflushed", b"1").unwrap();
+    fail_a_write(&engine);
+    let failed = |result| {
+        assert!(
+            matches!(result, Err(StorageError::Unavailable(_))),
+            "{result:?}"
+        )
+    };
+
+    failed(engine.restore(&*image.snapshot().unwrap()));
+    for _ in 0..3 {
+        failed(engine.put(b"refused", b"1"));
+    }
+    std::thread::scope(|scope| {
+        // It waits about a second, as RocksDB pauses after a failed flush.
+        let moving = scope.spawn(|| engine.put(b"refused", b"1"));
+        while engine.moving.try_lock().is_ok() {
+            assert!(!moving.is_finished());
+            std::thread::yield_now();
+        }
+        let alongside = engine.put(b"refused", b"1");
+        assert!(
+            matches!(alongside, Err(StorageError::Overloaded(_))),
+            "{alongside:?}"
+        );
+        assert_eq!(engine.get(b"old"), Ok(Some(b"1".to_vec())));
+        assert!(!moving.is_finished(), "the read waited for the move");
+        failed(moving.join().unwrap());
+    });
+    assert!(started.elapsed().as_secs() < 30, "a refusal took too long");
+    for dir in blocked {
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    engine.put(b"later", b"1").unwrap();
+
+    let (_files, crashed) = after_a_crash(&engine);
+    for key in ["old", "unflushed", "later"] {
+        assert_eq!(
+            crashed.get(key.as_bytes()),
+            Ok(Some(b"1".to_vec())),
+            "{key}"
+        );
+    }
+    assert_eq!(crashed.get(b"refused"), Ok(None));
+    engine.restore(&*image.snapshot().unwrap()).unwrap();
+    engine.put(b"last", b"1").unwrap();
+    let (_files, crashed) = after_a_crash(&engine);
+    for key in ["restored", "last"] {
+        assert_eq!(
+            crashed.get(key.as_bytes()),
+            Ok(Some(b"1".to_vec())),
+            "{key}"
+        );
+    }
+    assert_eq!(crashed.get(b"old"), Ok(None));
+}
+
+/// Writes that failed together need one move, which refuses the writes alongside it; every acknowledged one survives.
 #[test]
 #[allow(clippy::disallowed_methods)] // concurrent writers need real threads
 fn writes_failing_together_leave_a_torn_log_once() {
@@ -622,15 +702,19 @@ fn writes_failing_together_leave_a_torn_log_once() {
     assert!(write_all("refused").iter().all(Result::is_err));
     drop(full);
 
-    assert!(write_all("later").iter().all(Result::is_ok));
+    let later = write_all("later");
+    assert!(later.iter().any(Result::is_ok));
 
     let flushed = engine.db.live_files().unwrap();
     let moves = flushed.iter().filter(|f| f.column_family_name == REVISIONS);
     assert_eq!(moves.count(), 1);
     let (_files, engine) = after_a_crash(&engine);
-    for i in 0..8 {
+    for (i, result) in later.iter().enumerate() {
         let key = format!("later{i}");
-        assert_eq!(engine.get(key.as_bytes()), Ok(Some(b"1".to_vec())), "{key}");
+        match result {
+            Ok(()) => assert_eq!(engine.get(key.as_bytes()), Ok(Some(b"1".to_vec())), "{key}"),
+            Err(error) => assert!(matches!(error, StorageError::Overloaded(_)), "{error:?}"),
+        }
     }
 }
 

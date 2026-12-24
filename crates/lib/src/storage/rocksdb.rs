@@ -18,13 +18,13 @@ use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use ::rocksdb::checkpoint::Checkpoint;
 use ::rocksdb::{
     BlockBasedOptions, BoundColumnFamily, Cache, ColumnFamilyDescriptor, DBCompressionType,
-    DBRecoveryMode, DBWithThreadMode, Direction, ErrorKind, IteratorMode, MultiThreaded, Options,
-    ReadOptions, SnapshotWithThreadMode, WriteOptions, properties,
+    DBRecoveryMode, DBWithThreadMode, Direction, ErrorKind, FlushOptions, IteratorMode,
+    MultiThreaded, Options, ReadOptions, SnapshotWithThreadMode, WriteOptions, properties,
 };
 use serde::Deserialize;
 
@@ -62,6 +62,10 @@ pub struct RocksDbAdapter {
     instance: String,
     db: Db,
     cf_options: Options,
+    /// Held by the one write that leaves a torn log; the others are refused meanwhile, so they never pile up behind it.
+    moving: Mutex<()>,
+    /// Shared by writes and taken alone to start a new log, before `generation`: reads must not wait for the flush.
+    writers: RwLock<()>,
     generation: RwLock<u64>,
     /// The highest generation a restore tried since opening.
     tried: AtomicU64,
@@ -106,6 +110,8 @@ impl RocksDbAdapter {
         }
         let mut cf_options = Options::default();
         cf_options.set_compression_type(DBCompressionType::Lz4);
+        // One more than the default: with a failed flush pending, RocksDB would otherwise wait forever before the next one.
+        cf_options.set_max_write_buffer_number(3);
         cf_options.set_block_based_table_factory(&table);
         // Listing fails only for an instance that does not exist yet, or one that opening reports properly.
         let existing: BTreeSet<String> = Db::list_cf(&db_options, path)
@@ -135,6 +141,8 @@ impl RocksDbAdapter {
             instance,
             db,
             cf_options,
+            moving: Mutex::new(()),
+            writers: RwLock::new(()),
             generation: RwLock::new(generation),
             tried: AtomicU64::new(generation),
             needs_restart: AtomicBool::new(false),
@@ -199,22 +207,68 @@ impl RocksDbAdapter {
             self.handle(&name(DATA, generation)),
             self.handle(&name(REVISIONS, generation)),
         );
-        // Hides nothing, but flushing nothing would not start a new log.
+        // Left by an earlier try: adding to it each time would make RocksDB stop all flushes.
+        if self.unflushed(&revisions)? {
+            self.flush(&revisions)?;
+        }
+        // Hides nothing, but flushing nothing would not start a new log. It also shows first that the old log takes writes
+        // again: RocksDB syncs it before it writes a table file, and never forgets a failure at that.
         let mut rocks = ::rocksdb::WriteBatch::default();
         rocks.delete_cf(&revisions, "");
         self.commit(rocks)?;
-        for cf in [&data, &revisions] {
-            self.db.flush_cf(cf).map_err(|e| error(&self.instance, e))?;
-        }
+        self.flush(&data)?;
+        self.flush(&revisions)?;
         self.torn.store(false, Ordering::Release);
         Ok(())
+    }
+
+    /// Flushes `cf`, or fails once RocksDB could not write the table file, as on a full disk: with `paranoid_checks` off its
+    /// own wait never ends then, not even once there is space (#270). Flushing again retries.
+    #[allow(clippy::disallowed_methods)] // adapter code: RocksDB flushes on its own threads
+    fn flush(&self, cf: &Arc<BoundColumnFamily<'_>>) -> StorageResult<()> {
+        let errors = self.background_errors()?;
+        let mut options = FlushOptions::default();
+        options.set_wait(false);
+        self.db
+            .flush_cf_opt(cf, &options)
+            .map_err(|e| error(&self.instance, e))?;
+        while self.unflushed(cf)? {
+            if self.background_errors()? > errors {
+                return Err(StorageError::Unavailable(self.context("a flush failed")));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    /// Whether a flush of `cf` is running or failed.
+    fn unflushed(&self, cf: &Arc<BoundColumnFamily<'_>>) -> StorageResult<bool> {
+        self.db
+            .property_int_value_cf(cf, properties::NUM_IMMUTABLE_MEM_TABLE)
+            .map(|tables| tables != Some(0))
+            .map_err(|e| error(&self.instance, e))
+    }
+
+    fn context(&self, detail: &str) -> ErrorContext {
+        ErrorContext {
+            engine: ENGINE,
+            instance: self.instance.clone(),
+            file: Some(self.db.path().display().to_string()),
+            partition: None,
+            detail: detail.into(),
+        }
     }
 
     fn leave_torn_log(&self) -> StorageResult<()> {
         if !self.torn.load(Ordering::Acquire) {
             return Ok(());
         }
-        let generation = self.generation.write().unwrap();
+        let Ok(_moving) = self.moving.try_lock() else {
+            let detail = "another write is moving to a new log";
+            return Err(StorageError::Overloaded(self.context(detail)));
+        };
+        let _alone = self.writers.write().unwrap();
+        let generation = self.generation.read().unwrap();
         // Another write may have done it while this one waited.
         if self.torn.load(Ordering::Acquire) {
             self.start_log(*generation)?;
@@ -407,6 +461,7 @@ impl StorageEngine for RocksDbAdapter {
             return Ok(());
         }
         self.leave_torn_log()?;
+        let writing = self.writers.read().unwrap();
         let generation = self.generation.read().unwrap();
         let (data, revisions) = (
             self.handle(&name(DATA, *generation)),
@@ -443,7 +498,7 @@ impl StorageEngine for RocksDbAdapter {
             return Ok(());
         }
         self.commit(rocks)?;
-        drop(generation);
+        drop((generation, writing));
         // A write alongside may have failed first and torn the log before this one.
         self.leave_torn_log()
     }
@@ -462,16 +517,10 @@ impl StorageEngine for RocksDbAdapter {
     }
 
     fn restore(&self, from: &dyn Snapshot) -> StorageResult<()> {
-        let mut generation = self.generation.write().unwrap();
+        let _alone = self.writers.write().unwrap();
         if self.needs_restart.load(Ordering::Relaxed) {
-            return Err(StorageError::Unavailable(ErrorContext {
-                engine: ENGINE,
-                instance: self.instance.clone(),
-                file: Some(self.db.path().display().to_string()),
-                partition: None,
-                detail: "a failed restore left data that only a restart of this node removes"
-                    .into(),
-            }));
+            let detail = "a failed restore left data that only a restart of this node removes";
+            return Err(StorageError::Unavailable(self.context(detail)));
         }
         // Read first: an error during the restore may come from the new generation.
         let errors = self.background_errors()?;
@@ -486,6 +535,7 @@ impl StorageEngine for RocksDbAdapter {
             }
             return Err(failed);
         }
+        let mut generation = self.generation.write().unwrap();
         let old = std::mem::replace(&mut *generation, next);
         // Even a failed drop loses the handle, so the old generation is unreadable from here on.
         if let Err(e) = drop_cf(&self.db, &name(DATA, old)) {
@@ -593,13 +643,8 @@ impl StorageEngine for RocksDbAdapter {
         if n == 0 {
             return Ok(());
         }
-        Err(StorageError::Unavailable(ErrorContext {
-            engine: ENGINE,
-            instance: self.instance.clone(),
-            file: Some(self.db.path().display().to_string()),
-            partition: None,
-            detail: format!("{n} background errors since the last restore"),
-        }))
+        let detail = format!("{n} background errors since the last restore");
+        Err(StorageError::Unavailable(self.context(&detail)))
     }
 }
 
