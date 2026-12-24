@@ -41,7 +41,7 @@ trap 'cleanup; exit 143' TERM
 build() {
     cargo build --release -p bedrock-api -p bedrock-relay -p bedrock-quicksilver -p bedrock-kv -p bedrock-cdn -p bedrock-volume \
         -p bedrock-gateway -p bedrock-compute || return
-    cargo test --color never --release -p bedrock-crash --test crash --no-run 2>&1 | tee /dev/stderr | sed -n 's/.*Executable .*(\(.*\))$/\1/p'
+    cargo test --color never --release -p bedrock-crash --test crash --no-run 2>&1 | tee >(cat >&2) | sed -n 's/.*Executable .*(\(.*\))$/\1/p'
 }
 
 s3() {

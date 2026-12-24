@@ -93,6 +93,8 @@ jobs:
           key: madsim-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The crates' own tests, some of which only exist in this build.
+      - run: cargo test --workspace --exclude bedrock-sim --no-fail-fast
       # Every simulation but VOPR, which overflows its stack in a debug build and has its own job.
       - run: |
           cargo test -p bedrock-sim --no-fail-fast \

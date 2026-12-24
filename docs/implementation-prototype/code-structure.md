@@ -61,9 +61,10 @@ simulators, and only on Linux or macOS (on Windows, use WSL). A normal `cargo te
 The exception is `tests/transport.rs` (B-03), which runs in both builds: over real HTTP/2 normally, where it also proves
 bulk/control isolation, and simulated under madsim, where tonic has no flow control. Its `build.rs` compiles
 `proto/sim.proto` with the vendored `protoc` in every build.
-CI lints the madsim build and runs every simulation plus `scripts/vopr.sh quick` on each PR. Longer runs, such as a seed
-sweep, go through the `Run` workflow (`.github/workflows/run.yml`). To run one simulation locally:
-`RUSTFLAGS="--cfg madsim" cargo test -p bedrock-sim --test <name>`. madsim re-exports std's `Instant`, so simulation code
+CI lints the madsim build and runs its unit tests, every simulation and `scripts/vopr.sh quick` on each PR. Longer runs, such
+as a seed sweep, go through the `Run` workflow (`.github/workflows/run.yml`). To run one simulation locally:
+`RUSTFLAGS="--cfg madsim" cargo test -p bedrock-sim --test <name>` (VOPR only through `scripts/vopr.sh`: a debug build
+overflows its stack). madsim re-exports std's `Instant`, so simulation code
 reads time through `monotonic_now`.
 
 `tests/sim/tests/vopr.rs` (#25 / B-23) is the fault simulation, after TigerBeetle's VOPR: one seed drives all five real
