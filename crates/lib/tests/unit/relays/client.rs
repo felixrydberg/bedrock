@@ -875,8 +875,8 @@ async fn scoped_remote_error_keeps_other_dataset_delivering_and_minimum_reads_av
     );
 }
 
-#[test]
-fn a_quarantined_scope_asks_for_no_recovery_until_its_rebuild() {
+#[tokio::test]
+async fn a_quarantined_scope_asks_for_no_recovery_until_its_rebuild() {
     let health = crate::health::storage::StorageHealth::new(&crate::admin::Admin::new());
     let engine = health.wrap_replication("auth", "engine", Arc::new(MemoryEngine::new("auth")));
     let mut consumer = Consumer::new(Target {
@@ -930,8 +930,8 @@ fn a_new_range_drains_the_frames_of_its_earlier_stream() {
 }
 
 /// #103 / B-62: once a quarantine is narrowed, a range scope outside it retries at once and one inside it waits.
-#[test]
-fn only_scopes_in_a_narrowed_quarantine_wait_to_retry() {
+#[tokio::test]
+async fn only_scopes_in_a_narrowed_quarantine_wait_to_retry() {
     const HALF: u64 = 1 << 63;
     let health = crate::health::storage::StorageHealth::new(&crate::admin::Admin::new());
     let engine = health.wrap_replication("auth", "engine", Arc::new(MemoryEngine::new("auth")));
@@ -962,8 +962,8 @@ fn only_scopes_in_a_narrowed_quarantine_wait_to_retry() {
     );
 }
 
-#[test]
-fn local_storage_error_is_scoped_but_malformed_drain_coverage_is_still_fatal() {
+#[tokio::test]
+async fn local_storage_error_is_scoped_but_malformed_drain_coverage_is_still_fatal() {
     let engine = Arc::new(MemoryEngine::new("auth"));
     let whole = (0, 0);
     engine.put(&stored_at(b"broken"), b"old").unwrap();
@@ -2749,8 +2749,8 @@ fn later() -> tokio::time::Instant {
 }
 
 /// #228: a failed recovery is asked for again within a second, then ever later, up to the old 10 s.
-#[test]
-fn a_failing_recovery_is_retried_quickly_then_backs_off() {
+#[tokio::test]
+async fn a_failing_recovery_is_retried_quickly_then_backs_off() {
     let mut consumer = Consumer::new(target(Arc::new(MemoryEngine::new("auth")))).unwrap();
     let scope = consumer.scope();
     let mut intake = Intake::default();
