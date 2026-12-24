@@ -44,9 +44,8 @@ B-23 gate. That gate covers its real backend, atomic event/state/revision/retry 
 fencing and protected-view GC alongside the retained shared core and minimal reference workload. B-39 (#57) then added
 the read-only namespace `Reader`, the value cache and purge on that store. Track O's volume protocol (S-02) and B-09b are
 later work with the same protocol-first/revalidation requirement.
-Simulation execution follows the latest #26/B-23a discussion: run locally in WSL/Linux/macOS before merging; normal CI
-does not imply a simulation pass. Amend #25's older CI wording accordingly while retaining the required seed/replay and
-seven-night evidence. This document does not enable a simulation CI job or claim an unrun gate passed.
+CI runs the simulations and `scripts/vopr.sh quick` on every PR; longer sweeps go through the `Run` workflow. #25's
+required seed/replay and seven-night evidence stays separate, and this document does not claim an unrun gate passed.
 
 B-11 adds an asynchronous, SlateDB-based atomic S3 persistence contract in `lib/storage` for the generic API writer across datasets.
 Track O reuses it for one S3 database per `volume` range, shared by many actors (amended 2026-11-14): the range's
