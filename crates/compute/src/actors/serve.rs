@@ -183,7 +183,7 @@ impl Actors {
         crate::builtin::verify_kv_actor(&directory.client, actor, &record).await
     }
 
-    async fn admit_purge<R: Record>(
+    async fn admit_record_purge<R: Record>(
         &self,
         actor: &pb::Actor,
         owner: &str,
@@ -265,7 +265,7 @@ impl pb::actors_server::Actors for Actors {
             && let Some(revision) = d1::purge_of(&request.payload)
         {
             let admitted = self
-                .admit_purge::<d1::Database>(&actor, &request.owner, revision)
+                .admit_record_purge::<d1::Database>(&actor, &request.owner, revision)
                 .await;
             let done = pb::HttpResponse {
                 status: 200,
@@ -280,7 +280,7 @@ impl pb::actors_server::Actors for Actors {
             && let Some(revision) = queue::purge_of(&request.payload)
         {
             let admitted = self
-                .admit_purge::<Queue>(&actor, &request.owner, revision)
+                .admit_record_purge::<Queue>(&actor, &request.owner, revision)
                 .await;
             let reply = self.purge(&actor, admitted, Vec::new()).await;
             return Ok(Response::new(reply));
