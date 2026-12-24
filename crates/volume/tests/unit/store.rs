@@ -1,6 +1,7 @@
 use bedrock_lib::storage::memory::MemoryEngine;
 
 use super::*;
+use crate::serve::LEASE;
 
 /// A valid ID: 26 base32 characters whose last two padding bits are zero.
 fn id(c: char) -> String {
@@ -1837,6 +1838,34 @@ fn a_pushed_set_without_a_held_range_forgets_it_and_clearing_drops_its_records()
     assert!(records(&store).is_empty());
     assert_eq!(store.held(), Spans::default());
     assert_eq!(store.sealed(), Spans::default());
+}
+
+/// #259: a host must hear of a seal whatever happened to the node since, so the count outlives the seal and a restart.
+#[test]
+fn the_seal_count_outlives_the_range_and_a_restart() {
+    let engine = Arc::new(MemoryEngine::new("volume"));
+    let store = Store::new(engine.clone());
+    store.seal(0, 10).unwrap();
+    store.seal(0, 10).unwrap();
+    assert_eq!(store.seals(), 1, "one span was sealed");
+    store.clear(0, 10).unwrap();
+    let store = Store::new(engine);
+    store.recover().unwrap();
+    assert_eq!(store.seals(), 1);
+    store.seal(10, 20).unwrap();
+    assert_eq!(store.seals(), 2);
+}
+
+/// #259: the holder may still count the range's old owner, so its new one takes no other claim yet. Other ranges do.
+#[tokio::test(start_paused = true)]
+async fn a_received_range_counts_as_received_for_one_lease() {
+    let store = store();
+    let forgotten = store.start_copy(10, 20, 1);
+    assert!(store.finish_copy(10, 20, 1, forgotten, true).unwrap());
+    assert!(store.received(10) && store.received(19));
+    assert!(!store.received(9) && !store.received(20));
+    tokio::time::advance(LEASE).await;
+    assert!(!store.received(10));
 }
 
 #[test]

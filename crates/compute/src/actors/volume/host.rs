@@ -31,8 +31,12 @@ pub(super) struct Node {
     pub(super) acked: Option<Instant>,
     /// When the current run of heartbeats started: no lease of this host's can have ended on the node since. Each
     /// acknowledgement of a run arrived within [`FENCE`] of when the one before it was sent, and a slot's lease lasts
-    /// longer than that. After a longer gap the node may have promised an actor to another host.
+    /// longer than that. After a longer gap the node may have promised an actor to another host. A run also ends when the
+    /// node seals a range ([`Self::seals`]).
     pub(super) run: Option<Instant>,
+    /// How many ranges the node had sealed as of its last answer. It answers for a sealed range's actors no more, and the
+    /// range's new owner may promise them to another host (#259).
+    pub(super) seals: u64,
     /// When this node entry was added, used to bound eviction when it has never answered a heartbeat.
     since: Instant,
     /// Claims this host stopped running during the current active period, sent with each heartbeat until acknowledged.
@@ -144,8 +148,10 @@ impl Host {
                 if node
                     .acked
                     .is_none_or(|last| now.duration_since(last) >= FENCE)
+                    || reply.seals != node.seals
                 {
                     node.run = Some(now);
+                    node.seals = reply.seals;
                 }
                 node.acked = node.acked.max(Some(sent));
                 requeue(&mut node.ended, &ended, &reply.ended);
@@ -184,6 +190,7 @@ impl Host {
                 users: 0,
                 acked: None,
                 run: None,
+                seals: 0,
                 since: bedrock_lib::monotonic_now(),
                 ended: Vec::new(),
                 restored_ended,
