@@ -67,6 +67,8 @@ pub struct RocksDbAdapter {
     tried: AtomicU64,
     /// A failed restore left a complete generation below the next one, which opening would take for the current one.
     needs_restart: AtomicBool,
+    /// A write failed since the log was started and may have torn it.
+    torn: AtomicBool,
     /// Background errors counted before the last restore, which removed whatever caused them.
     restored_errors: AtomicU64,
 }
@@ -134,6 +136,7 @@ impl RocksDbAdapter {
             generation: RwLock::new(generation),
             tried: AtomicU64::new(generation),
             needs_restart: AtomicBool::new(false),
+            torn: AtomicBool::new(false),
             restored_errors: AtomicU64::new(0),
         })
     }
@@ -182,13 +185,37 @@ impl RocksDbAdapter {
         for (name, revision) in from.revisions()? {
             rocks.put_cf(&revisions, name, revision.to_be_bytes());
         }
-        // Hides nothing, but flushing an empty image would not start a new log.
+        self.commit(rocks)?;
+        self.start_log(next)
+    }
+
+    /// Moves `generation` into table files and starts a new log. RocksDB keeps using a log that a failed write tore, as on
+    /// a full disk, and opening stops reading at the tear (#265, #270). No other write may run meanwhile: opening reads on
+    /// past the tear only if the new log continues exactly where the flush ended.
+    fn start_log(&self, generation: u64) -> StorageResult<()> {
+        let (data, revisions) = (
+            self.handle(&name(DATA, generation)),
+            self.handle(&name(REVISIONS, generation)),
+        );
+        // Hides nothing, but flushing nothing would not start a new log.
+        let mut rocks = ::rocksdb::WriteBatch::default();
         rocks.delete_cf(&revisions, "");
         self.commit(rocks)?;
-        // A write that failed earlier, as on a full disk, tore the log, and opening stops reading there. Flushing puts the
-        // image into table files and starts a new log for later writes (#265).
         for cf in [&data, &revisions] {
             self.db.flush_cf(cf).map_err(|e| error(&self.instance, e))?;
+        }
+        self.torn.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn leave_torn_log(&self) -> StorageResult<()> {
+        if !self.torn.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let generation = self.generation.write().unwrap();
+        // Another write may have done it while this one waited.
+        if self.torn.load(Ordering::Acquire) {
+            self.start_log(*generation)?;
         }
         Ok(())
     }
@@ -197,9 +224,10 @@ impl RocksDbAdapter {
         // ponytail: one fsync per batch; group concurrent batches if write throughput matters.
         let mut options = WriteOptions::default();
         options.set_sync(true);
-        self.db
-            .write_opt(batch, &options)
-            .map_err(|e| error(&self.instance, e))
+        self.db.write_opt(batch, &options).map_err(|e| {
+            self.torn.store(true, Ordering::Release);
+            error(&self.instance, e)
+        })
     }
 
     /// Runs `VerifyChecksum` over a hard-linked checkpoint of the instance, opened read-only through the C API: the
@@ -376,6 +404,7 @@ impl StorageEngine for RocksDbAdapter {
         if batch.ops.is_empty() && batch.revisions.is_empty() {
             return Ok(());
         }
+        self.leave_torn_log()?;
         let generation = self.generation.read().unwrap();
         let (data, revisions) = (
             self.handle(&name(DATA, *generation)),
@@ -411,9 +440,11 @@ impl StorageEngine for RocksDbAdapter {
         if rocks.is_empty() {
             return Ok(());
         }
-        let result = self.commit(rocks);
+        self.commit(rocks)?;
         drop(generation);
-        result
+        // A write running alongside may have failed first and torn the log before this one. ponytail: misses one that has
+        // not recorded its failure yet; an instance that cannot be refilled should open strict, which stops all writes.
+        self.leave_torn_log()
     }
 
     fn revision(&self, name: &str) -> StorageResult<Option<u64>> {
