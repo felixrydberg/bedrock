@@ -105,6 +105,11 @@ after a disk wipe. S-03 (#111), S-04 (#112) and S-06 (#114) implement it.
   - **A replaced owner (#268) need not hear of the delete.** `volume-close-replace` checks it: the owner left the
     directory and has no mark, but a holder needs one more slot, and the other two refuse it. While it is still listed,
     a pass that cannot reach it fails. A node takes a mark whether or not the relays confirmed its ranges.
+  - **Known limit: two replaced owners.** Two owners of a range are cut off from the relays, a host still reaches both,
+    and a delete marks the other owner and the first replacement before the second owner is replaced. A closed object
+    does not count as healing, so that replacement goes ahead and the delete is confirmed, while the host keeps serving
+    the object with the two cut-off owners until it loses one of them. That is accepted: it needs all of this at once
+    and affects no open namespace. `volume-close-replace` has one replacement, so it does not model this.
   - **Not modeled:** a node that joins a cell without copying the range from an owner, as all nodes of a new DC, or of
     two new cells of one DC, do. They have no mark. Until its replica of the namespace's record shows the removal, a
     host could create an object there. That is accepted: nothing reads or lists it once the record is gone everywhere.
