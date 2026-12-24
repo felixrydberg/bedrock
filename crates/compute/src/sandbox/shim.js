@@ -34,6 +34,8 @@ function caller() {
 export default {
   async fetch(request, env) {
     const meta = JSON.parse(request.headers.get("bedrock-call"));
+    // The host's watchdog: answering says the isolate is not stalled.
+    if (meta.ping) return new Response();
     if (meta.release) {
       objects.delete(objectKey(meta.target.object));
       return new Response(null, { status: 204 });
