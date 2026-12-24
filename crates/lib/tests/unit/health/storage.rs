@@ -455,12 +455,14 @@ fn a_damaged_quarantine_listing_does_not_stop_its_rebuild() {
     assert!(health.recovered("a", ENGINE));
 }
 
+#[cfg(not(madsim))] // the test needs a second thread
 /// An engine where `on_release` runs just before a batch that removes the quarantine record commits.
 struct Releasing {
     inner: MemoryEngine,
     on_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
+#[cfg(not(madsim))]
 impl StorageEngine for Releasing {
     fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
         self.inner.get(key)
@@ -495,6 +497,7 @@ impl StorageEngine for Releasing {
 
 /// #227: damage found while a finished rebuild removed its record had its own record removed too, so a restart before the
 /// next rebuild trusted the engine.
+#[cfg(not(madsim))]
 #[test]
 #[allow(clippy::disallowed_methods)] // the race needs a second thread; nothing here is simulated
 fn releasing_a_quarantine_keeps_the_record_of_damage_found_meanwhile() {
