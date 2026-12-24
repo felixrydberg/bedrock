@@ -25,7 +25,8 @@ handler but still recovers the holder (`Recover`), whose timer then owns the ala
 A handler stopped by a resource limit (#193 / S-26) commits a durable strike and a later alarm (`Stop`); after
 `MaxRetries` retries the next stop clears it. The product retries six times, the model twice. A handler that finishes,
 or code that sets an alarm, starts the count again. `BoundedRetry` and `DropOnlyExhausted` have the bugs
-`volatile-strikes` (the count is lost with the holder) and `early-drop`. An exception keeps the alarm, as before.
+`volatile-strikes` (the count is lost with the holder), `early-drop` and `stale-strikes` (a set or finished alarm keeps the
+replaced one's count). An exception keeps the alarm, as before.
 
 `CommitOnly`, `CurrentAlarmOnly`, `LateFallbackOnly` and `CrashRecoverable` have
 deliberate bugs `consume`, `stale`, `early-fallback` and `released-only`, registered

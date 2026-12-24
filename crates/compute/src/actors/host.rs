@@ -317,6 +317,7 @@ impl Inner {
             kind: actor.kind,
             lateness: self.metrics.lateness.get_or_create(&kind).clone(),
             storage: Mutex::new(Some(storage)),
+            wall: instance.wall(),
             instance: tokio::sync::Mutex::new(Some(instance)),
             last: Mutex::new(bedrock_lib::monotonic_now()),
             busy: AtomicUsize::new(0),
@@ -510,6 +511,8 @@ pub struct Awake {
     lateness: Histogram,
     /// `None` once stopped.
     storage: Mutex<Option<Storage>>,
+    /// [`Instance::wall`], readable while an event holds the gate.
+    wall: Option<std::time::Duration>,
     /// The input gate: one event at a time. `None` once stopped.
     instance: tokio::sync::Mutex<Option<Box<dyn Instance>>>,
     last: Mutex<Instant>,
@@ -607,7 +610,17 @@ impl Awake {
             };
             let arrived = bedrock_lib::monotonic_now();
             let result = {
-                let mut instance = self.instance.lock().await;
+                let gate = self.instance.lock();
+                // A queued request is refused at its own deadline; the event ahead of it keeps the gate.
+                let mut instance = match self.wall {
+                    Some(wall) if matches!(event, Event::Request(_)) => tokio::time::timeout(
+                        (arrived + wall).saturating_duration_since(bedrock_lib::monotonic_now()),
+                        gate,
+                    )
+                    .await
+                    .map_err(|_| Error::Handler(crate::sandbox::WAITED.into()))?,
+                    _ => gate.await,
+                };
                 // Register before checking serving, so stop cannot miss an alarm entering its handler.
                 let stopped = self.stopped.notified();
                 tokio::pin!(stopped);
@@ -678,6 +691,15 @@ impl Awake {
                         "the instance no longer serves".into(),
                     ))),
                 };
+                // Before the gate opens: a queued event must not run on an instance a stopped handler may still change.
+                if matches!(result, Err(Error::Volume(_) | Error::Limit(_))) {
+                    drop(
+                        self.storage
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take(),
+                    );
+                }
                 match result {
                     Ok(_) if !self.serving() => Err(Error::Volume(volume::Error::Fenced(
                         "the writer stopped serving during the call".into(),
