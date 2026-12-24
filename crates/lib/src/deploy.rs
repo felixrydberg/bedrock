@@ -215,7 +215,7 @@ impl Limit {
     }
 }
 
-/// An `env` binding: a Durable Object namespace, a D1 database, a KV namespace or the deployment's assets.
+/// An `env` binding: a Durable Object namespace, a D1 database, a KV namespace, a workflow or the deployment's assets.
 #[derive(Clone, PartialEq, Message)]
 pub struct Binding {
     #[prost(string, tag = "1")]
@@ -223,7 +223,7 @@ pub struct Binding {
     /// The actor namespace (`actor_ns/{id}`) of a Durable Object binding.
     #[prost(string, tag = "2")]
     pub durable_object: String,
-    /// The region the binding's `idFromName` and `newUniqueId` IDs are in.
+    /// The region the binding's `idFromName` and `newUniqueId` IDs, or its workflow instances, are in.
     #[prost(string, tag = "3")]
     pub region: String,
     /// The bare database ID of a D1 binding (#119 / S-11), whose record is at `d1/{id}` in Quicksilver.
@@ -238,11 +238,29 @@ pub struct Binding {
     /// The queue ID of a producer binding (S-12, #120), whose record is at `queue/{id}` in Quicksilver.
     #[prost(string, tag = "7")]
     pub queue: String,
+    /// The actor namespace (`actor_ns/{id}`) of a workflow binding (#122 / S-14).
+    #[prost(string, tag = "8")]
+    pub workflow: String,
+}
+
+impl Binding {
+    /// What the binding names that belongs to a tenant: at most one is set.
+    fn targets(&self) -> impl Iterator<Item = &String> {
+        [
+            &self.durable_object,
+            &self.d1,
+            &self.kv,
+            &self.queue,
+            &self.workflow,
+        ]
+        .into_iter()
+        .filter(|target| !target.is_empty())
+    }
 }
 
 impl Deployment {
     /// The decoded [`Settings`]: a compatibility date that is empty or `YYYY-MM-DD`, binding names used once, and
-    /// every binding naming at most one target, with an owner for a Durable Object, D1 or KV one.
+    /// every binding naming at most one target, with an owner for any but the assets.
     pub fn settings(&self) -> Result<Settings, Status> {
         let settings = Settings::decode(self.settings.as_slice())
             .map_err(|e| Status::data_loss(e.to_string()))?;
@@ -270,23 +288,16 @@ impl Deployment {
             )));
         }
         if self.owner.is_empty()
-            && settings.bindings.iter().any(|b| {
-                [&b.durable_object, &b.d1, &b.kv, &b.queue]
-                    .iter()
-                    .any(|target| !target.is_empty())
-            })
+            && settings
+                .bindings
+                .iter()
+                .any(|b| b.targets().next().is_some())
         {
             return Err(Status::data_loss(
-                "a Durable Object, D1, KV or queue binding needs the deployment's owner",
+                "a Durable Object, D1, KV, queue or workflow binding needs the deployment's owner",
             ));
         }
-        let targets = |b: &&Binding| {
-            [&b.durable_object, &b.d1, &b.kv, &b.queue]
-                .iter()
-                .filter(|target| !target.is_empty())
-                .count()
-                + usize::from(b.assets)
-        };
+        let targets = |b: &Binding| b.targets().count() + usize::from(b.assets);
         match settings.bindings.iter().find(|b| targets(b) > 1) {
             Some(b) => Err(Status::data_loss(format!(
                 "binding {} names more than one target",

@@ -93,6 +93,15 @@ fn a_binding_names_one_target() {
     };
     assert!(kv("").settings().is_ok());
     assert!(kv("ns").settings().is_err());
+    let workflow = |durable_object: &str| {
+        let mut deployment = with(durable_object, "");
+        let mut settings = Settings::decode(deployment.settings.as_slice()).unwrap();
+        settings.bindings[0].workflow = "flow".into();
+        deployment.settings = settings.encode_to_vec();
+        deployment
+    };
+    assert!(workflow("").settings().is_ok());
+    assert!(workflow("ns").settings().is_err());
     // Assets and a KV namespace are two targets on one binding, and fine on two.
     let mixed = |names: [&str; 2]| {
         let mut deployment = kv("");
@@ -111,7 +120,7 @@ fn a_binding_names_one_target() {
     };
     assert!(mixed(["B", "ASSETS"]).settings().is_ok());
     assert!(mixed(["B", "B"]).settings().is_err());
-    // A Durable Object, D1 or KV binding reaches its owner's data, so it needs one.
+    // A Durable Object, D1, KV, queue or workflow binding reaches its owner's data, so it needs one.
     let unowned = |deployment| Deployment {
         owner: String::new(),
         ..deployment
@@ -119,6 +128,7 @@ fn a_binding_names_one_target() {
     assert!(unowned(with("ns", "")).settings().is_err());
     assert!(unowned(with("", "db")).settings().is_err());
     assert!(unowned(kv("")).settings().is_err());
+    assert!(unowned(workflow("")).settings().is_err());
     assert!(unowned(mixed(["B", "ASSETS"])).settings().is_err());
 }
 
