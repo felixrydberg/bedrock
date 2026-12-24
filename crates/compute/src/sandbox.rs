@@ -310,7 +310,7 @@ pub enum HostOp {
 pub enum SocketEffect {
     Text(String),
     Blob(Vec<u8>),
-    /// JSON text.
+    /// In the shim's encoding.
     Attachment(String),
     Close {
         code: u32,

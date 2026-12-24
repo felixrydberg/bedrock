@@ -798,6 +798,18 @@ mod handlers {
             .map(drop)
     }
 
+    /// Tells every socket `from` and its attachment.
+    async fn tell(host: &dyn HostChannel, from: &str) -> Result<(), Error> {
+        let HostReply::Json(sockets) = host.handle(HostOp::WebSockets, Bytes::new()).await? else {
+            panic!("no list")
+        };
+        let staged = sockets.as_array().unwrap().iter().map(|socket| {
+            let text = |at: usize| socket[at].as_str().unwrap().to_owned();
+            (text(0), SocketEffect::Text(format!("{from}:{}", text(1))))
+        });
+        effects(host, staged.collect()).await
+    }
+
     /// Stores each message, then answers with the bundle's version, the count and the socket's earlier attachment,
     /// which it replaces with the message.
     async fn room(
@@ -844,20 +856,21 @@ mod handlers {
                 }
                 Ok(pb::HttpResponse::default())
             }
-            // Answers the log; a POST also tells every socket its attachment.
+            Call::Alarm(_) => {
+                tell(&*host, "alarm").await?;
+                Ok(pb::HttpResponse::default())
+            }
+            Call::Rpc { .. } => {
+                tell(&*host, "rpc").await?;
+                Ok(pb::HttpResponse::default())
+            }
+            // Answers the log; a POST also tells every socket its attachment and sets an alarm.
             Call::Fetch(request) => {
                 sql(&*host, CREATE).await?;
                 if request.method == "POST" {
-                    let HostReply::Json(sockets) =
-                        host.handle(HostOp::WebSockets, Bytes::new()).await?
-                    else {
-                        panic!("no list")
-                    };
-                    let staged = sockets.as_array().unwrap().iter().map(|socket| {
-                        let text = |at: usize| socket[at].as_str().unwrap().to_owned();
-                        (text(0), SocketEffect::Text(format!("all:{}", text(1))))
-                    });
-                    effects(&*host, staged.collect()).await?;
+                    tell(&*host, "all").await?;
+                    let at = Some(bedrock_lib::wall_ms() + 500);
+                    host.handle(HostOp::SetAlarm { at }, Bytes::new()).await?;
                 }
                 Ok(pb::HttpResponse {
                     status: 200,
@@ -947,6 +960,19 @@ mod handlers {
         assert_eq!(fetch(&fixture, 0, "POST").await, r#"[["one"],["two"]]"#);
         receive(&mut a, "all:two").await;
         receive(&mut b, "all:").await;
+        // So can an alarm and a method call.
+        receive(&mut a, "alarm:two").await;
+        receive(&mut b, "alarm:").await;
+        let call = pb::InvokeRequest {
+            owner: "tenant".into(),
+            rpc: "tell".into(),
+            ..Default::default()
+        };
+        let awake = fixture.hosts[0].acquire(&actor()).await.unwrap();
+        awake.request(call).await.unwrap();
+        drop(awake);
+        receive(&mut a, "rpc:two").await;
+        receive(&mut b, "rpc:").await;
 
         // A new deployment runs the next message; the sockets stay.
         platform.0.store(1, Ordering::SeqCst);

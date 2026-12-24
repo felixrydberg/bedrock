@@ -1884,7 +1884,7 @@ struct SocketHost(Mutex<Vec<String>>);
 impl HostChannel for SocketHost {
     async fn handle(&self, op: HostOp, _: Bytes) -> Result<HostReply, Error> {
         Ok(HostReply::Json(match op {
-            HostOp::WebSockets => json!([["b", "{\"n\":7}"]]),
+            HostOp::WebSockets => json!([["b", "[\"o\",[[\"n\",7]]]"]]),
             HostOp::SocketEffects { effects } => {
                 self.0.lock().unwrap().push(format!("{effects:?}"));
                 Json::Null
@@ -1905,6 +1905,17 @@ export class Room extends DurableObject {
       for (const other of await this.ctx.getWebSockets()) other.send(JSON.stringify(other.deserializeAttachment()));
       return;
     }
+    if (message === "values") {
+      const value = { at: new Date(5), map: new Map([[1, undefined]]), nan: NaN, bytes: new Uint8Array([1, 2]) };
+      ws.serializeAttachment(value);
+      const back = ws.deserializeAttachment();
+      const same = back.at.getTime() === 5 && back.map.has(1) && Number.isNaN(back.nan) && back.bytes[1] === 2;
+      let refused = 0;
+      for (const bad of [() => {}, new (class Named {})(), "x".repeat(2048)]) {
+        try { ws.serializeAttachment(bad); } catch { refused++; }
+      }
+      return ws.send(`${same} ${refused}`);
+    }
     if (message === "bye") {
       ws.close(4000, "done");
       ws.close(4000, "twice");
@@ -1916,6 +1927,11 @@ export class Room extends DurableObject {
     ws.serializeAttachment({ name: message });
     ws.send(`${JSON.stringify(before)} ${this.seen.get(ws)} ${this.late}`);
   }
+  async tell(text) {
+    for (const ws of await this.ctx.getWebSockets()) ws.send(text);
+  }
+  async fetch() { await this.tell("fetch"); return new Response(); }
+  async alarm() { await this.tell("alarm"); }
   async webSocketClose(ws, code, reason, wasClean) {
     ws.close(code, reason);
     for (const other of await this.ctx.getWebSockets()) {
@@ -1993,13 +2009,15 @@ async fn socket_handlers_run_through_workerd() {
 
     assert_eq!(
         message("ann").await,
-        [r#"[("a", Attachment("{\"name\":\"ann\"}")), ("a", Text("\"old\" 1 undefined"))]"#]
+        [
+            r#"[("a", Attachment("[\"o\",[[\"name\",\"ann\"]]]")), ("a", Text("\"old\" 1 undefined"))]"#
+        ]
     );
     // The same socket object, whose own attachment is newer than the one the event brings.
     assert_eq!(
         message("bob").await,
         [
-            r#"[("a", Attachment("{\"name\":\"bob\"}")), ("a", Text("{\"name\":\"ann\"} 2 undefined"))]"#
+            r#"[("a", Attachment("[\"o\",[[\"name\",\"bob\"]]]")), ("a", Text("{\"name\":\"ann\"} 2 undefined"))]"#
         ]
     );
     let (ran, effects) = send("Room", "a", Kind::Message, &[1, 0, 255], false).await;
@@ -2015,7 +2033,9 @@ async fn socket_handlers_run_through_workerd() {
     // Its close was dropped too, so the socket is open again, with the attachment the Gateway has.
     assert_eq!(
         message("bob").await,
-        [r#"[("a", Attachment("{\"name\":\"bob\"}")), ("a", Text("\"old\" 1 undefined"))]"#]
+        [
+            r#"[("a", Attachment("[\"o\",[[\"name\",\"bob\"]]]")), ("a", Text("\"old\" 1 undefined"))]"#
+        ]
     );
 
     let (ran, effects) = send("Room", "a", Kind::Close, b"", false).await;
@@ -2040,6 +2060,32 @@ async fn socket_handlers_run_through_workerd() {
     let (ran, effects) = send("Room", "e", Kind::Message, b"x", true).await;
     ran.unwrap();
     assert!(effects[0].ends_with(r#"1 true"))]"#), "{effects:?}");
+
+    // Every other event reaches the sockets the same way.
+    let rpc = Call::Rpc {
+        method: "tell".into(),
+        args: br#"["a",["rpc"]]"#.to_vec(),
+    };
+    let calls = [
+        ("fetch", request("GET", "https://do/", "")),
+        ("alarm", Call::Alarm(1)),
+        ("rpc", rpc),
+    ];
+    for (name, call) in calls {
+        let target = Target::Object {
+            class: "Room".into(),
+            id: "o".into(),
+            instance: 0,
+        };
+        loaded.call(&target, call, host.clone()).await.unwrap();
+        let effects = std::mem::take(&mut *host.0.lock().unwrap());
+        assert_eq!(effects, [format!(r#"[("b", Text("{name}"))]"#)]);
+    }
+
+    // An attachment keeps what JSON would change, and refuses what it cannot hold.
+    let (ran, effects) = send("Room", "f", Kind::Message, b"values", true).await;
+    ran.unwrap();
+    assert!(effects[0].ends_with(r#"Text("true 3"))]"#), "{effects:?}");
 
     for kind in [Kind::Message, Kind::Close, Kind::Error] {
         let (ran, effects) = send("Silent", "a", kind, b"x", true).await;

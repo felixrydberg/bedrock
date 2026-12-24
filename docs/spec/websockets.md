@@ -127,7 +127,13 @@ the event succeeded. The model's states and steps do not change.
   a limit closes its socket too. So does a message that needs more than
   `recovery_ms` (15 s), waking and queueing included, even if the bundle's wall
   limit is longer.
-- **Attachments.** Message, Close and Error events carry the socket's attachment
+- **A failed event sends nothing.** Every event of the object, a request, method
+  call or alarm included, can send to its sockets, and all of it goes out when
+  the event ends. If the event fails, its sends, closes and attachment changes
+  are dropped. On Cloudflare, what a handler sent before it threw may already
+  have reached the client.
+- **Attachments** hold what a stub's method call can carry (#192), such as
+  dates, maps and bytes. Any other value throws. Message, Close and Error events carry the socket's attachment
   as it was when the Gateway sent the event. For Close and Error it is the last
   one, as the transport is gone. An awake object prefers the value it set or
   read itself in this wake, as an event that waited at the input gate may bring

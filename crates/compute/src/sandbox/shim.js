@@ -4,8 +4,8 @@
 // host's volume-backed SQLite.
 //
 // Differences from Cloudflare: `ctx.getWebSockets()` is async, takes no tag and leaves out sockets whose Gateway does not
-// answer; there is no `acceptWebSocket` yet; attachments are JSON; a handler that throws closes its socket, and what it
-// sent is dropped (#190 / S-23). `ctx.storage.sql.exec` is async; `sql.batch` runs statements in one transaction and
+// answer; there is no `acceptWebSocket` yet; an attachment holds what a method call can; an event sends when it ends, so
+// one that fails sends nothing, and a failed WebSocket handler closes its socket (#190 / S-23). `ctx.storage.sql.exec` is async; `sql.batch` runs statements in one transaction and
 // `transaction()` is refused; a Durable Object's KV values are JSON, not structured clones; stubs call methods
 // with plain data only: no functions, streams, stubs, class instances or cycles, and no property reads (#192 / S-25);
 // D1 bindings (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`; KV bindings
@@ -206,14 +206,13 @@ function socket(o, id, attachment) {
       ws.readyState = WebSocket.CLOSING;
     },
     serializeAttachment(value) {
-      const json = JSON.stringify(value);
-      if (json === undefined) throw new TypeError("the attachment has no JSON form");
-      if (Buffer.byteLength(json) > MAX_ATTACHMENT) throw new Error(`an attachment holds at most ${MAX_ATTACHMENT} bytes`);
-      if (ws.readyState === WebSocket.OPEN) stage({ attachment: json });
-      attachment = json;
+      const text = encode(value);
+      if (Buffer.byteLength(text) > MAX_ATTACHMENT) throw new Error(`an attachment holds at most ${MAX_ATTACHMENT} bytes`);
+      if (ws.readyState === WebSocket.OPEN) stage({ attachment: text });
+      attachment = text;
     },
     deserializeAttachment() {
-      return attachment ? JSON.parse(attachment) : null;
+      return attachment ? decode(attachment) : null;
     },
   };
   o.sockets.set(id, ws);
@@ -250,7 +249,7 @@ async function invoke(instance, name, args) {
   return new Response(out);
 }
 
-// Values between a stub and its object (S-25). Every value that is not a JSON scalar is `[tag, ...]`, objects included,
+// Values between a stub and its object (S-25), and socket attachments (S-23). Every value that is not a JSON scalar is `[tag, ...]`, objects included,
 // so no key or string of the caller's is ever taken for a tag. Both sides check the limits: the other isolate's code can
 // send what it likes.
 const MAX_RPC = 32 << 20;
@@ -294,9 +293,9 @@ function encode(value) {
     if (typeof v === "number") return Number.isFinite(v) && !Object.is(v, -0) ? v : ["n", Object.is(v, -0) ? "-0" : String(v)];
     if (v === undefined) return ["u"];
     if (typeof v === "bigint") return ["i", String(v)];
-    if (typeof v !== "object") throw refused(`a ${typeof v} cannot be sent in a method call`);
+    if (typeof v !== "object") throw refused(`a ${typeof v} cannot be cloned`);
     if (depth >= MAX_DEPTH) throw refused(`a method call nests at most ${MAX_DEPTH} values`);
-    if (open.has(v)) throw refused("a cycle cannot be sent in a method call");
+    if (open.has(v)) throw refused("a cycle cannot be cloned");
     open.add(v);
     const inner = (x) => walk(x, depth + 1);
     const proto = Object.getPrototypeOf(v);
@@ -312,7 +311,7 @@ function encode(value) {
       count((bytes.byteLength * 4) / 3);
       const kind = v instanceof ArrayBuffer ? "ArrayBuffer" : (v[Symbol.toStringTag] ?? "Uint8Array");
       out = ["b", kind, bytes.toString("base64")];
-    } else throw refused(`an instance of ${v.constructor?.name} cannot be sent in a method call`);
+    } else throw refused(`an instance of ${v.constructor?.name} cannot be cloned`);
     open.delete(v);
     return out;
   };
