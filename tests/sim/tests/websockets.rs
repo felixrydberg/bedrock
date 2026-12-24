@@ -779,6 +779,8 @@ async fn a_stopping_host_fails_no_actor_call_over_real_connections() {
                         if let Err(status) = router.route(request).await {
                             failed.push((payload, status));
                         }
+                        // Some are calling all the time, and others when the host is about to close.
+                        tokio::time::sleep(Duration::from_millis(2 * caller as u64)).await;
                     }
                     failed
                 })
