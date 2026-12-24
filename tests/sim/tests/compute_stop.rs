@@ -377,7 +377,7 @@ async fn echo(socket: &mut Socket, id: &str) -> Result<(), String> {
 
 /// One client's place in the load.
 enum Caller {
-    Worker(usize),
+    Worker(usize, usize),
     Actor(usize, &'static str, Arc<Client>),
     Socket(usize, Box<Socket>),
 }
@@ -392,7 +392,7 @@ struct Failure {
 impl Caller {
     fn name(&self) -> String {
         match self {
-            Self::Worker(n) => format!("worker-{n}"),
+            Self::Worker(n, caller) => format!("worker-{n}-{caller}"),
             Self::Actor(n, caller, _) => format!("actor-{n}{caller}"),
             Self::Socket(n, _) => format!("socket-{n}"),
         }
@@ -408,7 +408,7 @@ impl Caller {
             let id = format!("{}/{request}", self.name());
             let sent = bedrock_lib::monotonic_now();
             let result = match &mut self {
-                Self::Worker(n) => fetch(*n, &id).await,
+                Self::Worker(n, _) => fetch(*n, &id).await,
                 Self::Actor(n, _, client) => {
                     bindings::call(client, actor(&format!("actor-{n}")), id.clone().into())
                         .await
@@ -546,7 +546,9 @@ async fn scenario(slow: bool, workers_only: bool) -> Vec<String> {
                 fetch(n, &format!("warm-worker-{n}")).await.ok()
             })
             .await;
-            callers.push(Caller::Worker(n));
+            // Alone, enough of them that some call would be in flight whenever the host closes.
+            let count = if workers_only { 8 } else { 1 };
+            callers.extend((0..count).map(|caller| Caller::Worker(n, caller)));
         }
         for n in 0..ACTORS {
             let target = actor(&format!("actor-{n}"));
@@ -567,7 +569,7 @@ async fn scenario(slow: bool, workers_only: bool) -> Vec<String> {
             callers.push(Caller::Socket(n, Box::new(socket)));
         }
         if workers_only {
-            callers.retain(|caller| matches!(caller, Caller::Worker(_)));
+            callers.retain(|caller| matches!(caller, Caller::Worker(..)));
         }
         let stopping = compute_name(COMPUTES[0]);
         for kind in ["warm-worker", "warm-actor", "warm-socket"] {
@@ -689,8 +691,8 @@ fn a_host_that_drains_slowly_fails_no_request_that_never_ran() {
     check(true, false);
 }
 
-/// Without actor requests, no redirect tells the Gateway of the stop: it finds the host gone.
+/// Without actor requests, no redirect tells the Gateway of the stop: the host turns a Worker request away.
 #[test]
-fn worker_requests_go_past_a_host_that_is_gone() {
+fn worker_requests_leave_a_host_that_stops() {
     check(false, true);
 }
