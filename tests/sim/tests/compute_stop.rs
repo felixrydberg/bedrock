@@ -5,7 +5,7 @@
 //! - No request, socket message or Worker request fails that never ran, and none runs twice. A handler that was running
 //!   when the process ended may fail: the caller cannot know whether it committed.
 //! - A call sent in the last [`CLOSING`] before the host's listener closed may fail too, although it never ran: nothing
-//!   tells its caller so. The same happens over real connections (`a_call_a_closing_listener_leaves_out_never_ran`).
+//!   tells its caller so. The same happens over real connections.
 //! - The same when the host's relays answer its leave late, so that it drains for seconds.
 //!
 //! Replay one seed with `BEDROCK_COMPUTE_STOP_SEED=42` and the documented simulation flags.

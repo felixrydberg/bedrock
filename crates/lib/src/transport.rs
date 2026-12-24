@@ -406,20 +406,15 @@ pub fn host_of(addr: &str) -> &str {
         .unwrap_or(host)
 }
 
-/// Whether `status` proves that the peer did not take the call, so that it may be sent elsewhere: connecting failed, the
-/// TLS handshake included, or the peer closed the connection with a GOAWAY that leaves the call out (RFC 9113 §6.8; h2
-/// fails only calls it had not sent yet, or that came after the last one the peer took, with the peer's GOAWAY). A
-/// connection that broke proves nothing, nor does hyper's `Canceled`: from 1.13 on it also covers a call whose headers
-/// may just have gone out. The proof is lost once a peer passes the status on.
+/// Whether `status` proves that no byte of its call was sent: connecting to the peer failed, its TLS handshake included.
+/// An established connection that broke proves nothing, nor does hyper's `Canceled`: from 1.13 on it also covers a call
+/// whose headers may just have gone out. The proof is lost once a peer passes the status on.
 pub fn unsent(status: &Status) -> bool {
     #[cfg(not(madsim))]
     {
         let mut source = std::error::Error::source(status);
         while let Some(error) = source {
-            let left_out = |e: &h2::Error| e.is_go_away() && e.is_remote();
-            if error.is::<tonic::ConnectError>()
-                || error.downcast_ref::<h2::Error>().is_some_and(left_out)
-            {
+            if error.is::<tonic::ConnectError>() {
                 return true;
             }
             source = error.source();

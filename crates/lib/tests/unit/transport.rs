@@ -284,69 +284,6 @@ async fn only_a_failed_connect_proves_that_a_call_was_not_sent() {
     assert!(unsent(&status.clone()), "a copy proves it too");
 }
 
-/// A listener that closes under load leaves calls over open connections out with its GOAWAY. Those may be sent again, so
-/// none may have run (#288). Every call the listener took is answered. The others may fail without proof, when the
-/// connection ends before the caller read the GOAWAY.
-#[cfg(not(madsim))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_call_a_closing_listener_leaves_out_never_ran() {
-    use crate::replication::pb::{
-        GetRequest, reads_client::ReadsClient, reads_server::ReadsServer,
-    };
-    let (mut left_out, mut unproven) = (0, 0);
-    for _ in 0..20 {
-        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = probe.local_addr().unwrap();
-        drop(probe);
-        let (entered, ran) = tokio::sync::mpsc::unbounded_channel();
-        let slow = Slow {
-            entered,
-            finished: Arc::default(),
-        };
-        let router = server(None).add_service(ReadsServer::new(slow));
-        let mut listener = serve(router, addr, None);
-        let channel = Endpoint::from_shared(format!("http://{addr}")).unwrap();
-        let client = ReadsClient::new(channel.connect_lazy());
-        let warm = async {
-            while client.clone().get(GetRequest::default()).await.is_err() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        };
-        listener.serve_while(warm).await;
-        let callers: Vec<_> = (0..8)
-            .map(|_| {
-                let mut client = client.clone();
-                tokio::spawn(async move {
-                    let mut answered = 0;
-                    loop {
-                        match client.get(GetRequest::default()).await {
-                            Ok(_) => answered += 1,
-                            Err(status) => return (answered, status),
-                        }
-                    }
-                })
-            })
-            .collect();
-        let load = tokio::time::sleep(Duration::from_millis(20));
-        listener.serve_while(load).await;
-        listener.close().await;
-        let (mut answered, mut maybe) = (1, 0);
-        for caller in callers {
-            let (calls, status) = caller.await.unwrap();
-            answered += calls;
-            if unsent(&status) {
-                left_out += 1;
-            } else {
-                maybe += 1;
-            }
-        }
-        assert!(ran.len() <= answered + maybe, "a call reported unsent ran");
-        unproven += maybe;
-    }
-    println!("{left_out} calls left out, {unproven} without proof");
-    assert!(left_out > 0, "no call was in flight at a close");
-}
-
 #[cfg(not(madsim))]
 #[tokio::test]
 async fn close_cuts_off_rpcs_still_running_after_the_drain() {
