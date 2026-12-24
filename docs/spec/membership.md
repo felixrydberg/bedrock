@@ -287,10 +287,10 @@ after every selected dataset hook reports zero units, using the same quorum and 
 record continues to exclude its target from new assignments until it is deleted; a cell-scoped hook reports no cross-cell
 movement and the cell drain is written once per ranged service as above.
 
-While the writer is unreachable, the cell still accepts and cancels drains, but handoffs wait (#224), except
-one whose targets were already fixed. The waiting ranges moving off the node stay `leaving`, the others stay `ready`, and
-the node keeps serving all of them. So a drain with ranges left to move finishes only after the writer is back. Do not remove a node before its record says `Drained`: it may hold
-data that no new owner has yet.
+While the writer is unreachable, the cell still accepts and cancels drains, but handoffs wait (#224), except one whose
+targets were already fixed. The waiting ranges moving off the node stay `leaving`, the others stay `ready`, and the node
+keeps serving all of them. So a drain with such ranges finishes only after the writer is back. Do not remove a node
+before its record says `Drained`: it may hold data that no new owner has yet.
 
 ## Local control storage and recovery
 

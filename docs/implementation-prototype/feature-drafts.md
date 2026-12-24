@@ -1045,14 +1045,15 @@ issue, its body is written from those sections in the usual template. All are cr
    bootstrapping and recovering this control state must not require the central write API, upstream relays, Quicksilver,
    S3 or another service. Acknowledged control writes must survive relay process restarts and publisher failover through
    durable replication within the cell. A healthy cell-relay quorum can change membership and placement and accept or
-   cancel drains while every external service is unreachable; moving product data still waits for the Writer unless
-   its target revision was already fixed (#224), so a drain accepted then finishes only after it is back. Without that quorum, new control writes fail; nodes keep
-   serving their last committed view. Already committed changes may still reach lagging nodes. Membership observations
-   continue to come from existing subscriber streams, and there is no new membership or placement epoch. Handoffs
-   still require verified range data and the existing readiness and revoke checks. The existing cell relays embed
-   a Raft quorum, using a separate durable local control store; no separate service is deployed. Internal Raft terms
-   fence leadership and are not membership or placement epochs. The protocol and implementation are described in
-   `docs/spec/membership.md` and `cell.tla`. This supersedes decision 13's API-backed publication path and B-21b's allowance for API drain
+   cancel drains while every external service is unreachable; moving product data still waits for the Writer, except
+   a handoff whose target revisions were already fixed (#224), so a drain accepted then finishes only after it is back.
+   Without that quorum, new control writes fail; nodes keep serving their last committed view. Already committed changes
+   may still reach lagging nodes. Membership observations continue to come from existing subscriber streams, and there
+   is no new membership or placement epoch. Handoffs still require verified range data and the existing readiness and
+   revoke checks. The existing cell relays embed a Raft quorum, using a separate durable local control store; no
+   separate service is deployed. Internal Raft terms fence leadership and are not membership or placement epochs. The
+   protocol and implementation are described in `docs/spec/membership.md` and `cell.tla`. This supersedes decision 13's
+   API-backed publication path and B-21b's allowance for API drain
    writes without a cell-relay quorum.
    A cell behaves as an independent cluster. Its identity and local membership, placement, readiness and maintenance
    decisions do not depend on the identities, number or arrangement of external relays and gateways between it and
@@ -1062,10 +1063,10 @@ issue, its body is written from those sections in the usual template. All are cr
    not participate in its control quorum or decide its internal placement.
    Product-data writes and upstream replication retain their existing contracts. Loss of every external path can
    delay new product data and leave reads unable to meet a requested revision or freshness bound; it must not stop
-   local cluster management. It does pause range handoffs whose target revision was not
-   fixed yet; their old owners keep serving (#224). Recovery through another path resumes from validated revisions, preserving the
-   Writer's order and original commit times. Cell consensus cannot substitute for missing product data or proof
-   of Writer freshness.
+   local cluster management. It does pause range handoffs, except one whose target revisions were
+   already fixed; the old owners keep serving meanwhile (#224). Recovery through another path resumes from validated
+   revisions, preserving the Writer's order and original commit times. Cell consensus cannot substitute for missing
+   product data or proof of Writer freshness.
    Customer-KV cache misses go to the namespace's `kv` actor, which also answers minimum-revision reads (decision 16).
    There is no mandatory regional KV tier or origin cell. Moving client traffic between cells is out of scope for now.
    Amended 2026-11-14 (decision 16): an actor's three volume slots span the cells of one DC. Each cell still decides its

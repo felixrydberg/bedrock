@@ -388,9 +388,9 @@ Each range has R owners, in distinct failure domains when possible, for regional
   A member removed after the grace period has its ranges reassigned. Draining members get nothing new, and a bounded
   number of ranges move at once.
 - **Handoff.** Relays push each range to its new owners, bootstrap it, and mark an owner `ready` once it has acknowledged
-  the writer's head, so handoffs wait while the writer is unreachable, except one
-  whose target head was already fixed. A `leaving` owner keeps serving until every new owner is `ready`; then its relay revokes the range, and the
-  node confirms the revoke against its own directory view before deleting the range and compacting the span.
+  the writer's head, so handoffs wait while the writer is unreachable, except one whose targets were already fixed. A
+  `leaving` owner keeps serving until every new owner is `ready`; then its relay revokes the range, and the node
+  confirms the revoke against its own directory view before deleting the range and compacting the span.
 - **No majority.** Placement freezes: nothing moves or is revoked, and nodes keep serving what they hold.
 
 For `global`, L2 holds the regional working set.

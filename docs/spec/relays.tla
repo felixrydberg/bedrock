@@ -101,7 +101,7 @@ InstallValidated == /\ staging /\ pinned /\ \A n \in Namespaces : boundary[n] >=
                     /\ applied' = boundary /\ staging' = FALSE /\ pending' = TRUE /\ target' = head
                     /\ projected' = [n \in Namespaces |-> Expected(boundary[n])] /\ lost' = FALSE
                     /\ UNCHANGED <<head, queued, connected, cached, boundary, pinned, retained, ready,
-                                   assigned, frames, following, reported, known>>
+                                   assigned, frames, following, reported, known, goal>>
 \* The source's recovered Range: catch-up through the target was acknowledged under valid leases. Bug
 \* "untargeted" confirms the baseline alone.
 Confirm == /\ connected /\ pinned /\ pending /\ ~staging /\ ~lost
