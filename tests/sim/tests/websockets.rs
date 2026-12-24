@@ -741,6 +741,59 @@ async fn a_stopping_host_redirects_what_it_did_not_run() {
         .unwrap();
 }
 
+/// Holds its event until it is told to go on: started, go on, finished.
+#[cfg(not(madsim))]
+#[derive(Clone, Default)]
+struct Held(Arc<(Notify, Notify, AtomicUsize)>);
+
+#[cfg(not(madsim))]
+#[async_trait]
+impl Executor for Held {
+    async fn start(&self, _: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+#[cfg(not(madsim))]
+#[async_trait]
+impl Instance for Held {
+    async fn invoke(&mut self, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+        self.0.0.notify_one();
+        self.0.1.notified().await;
+        self.0.2.fetch_add(1, Ordering::SeqCst);
+        Ok(Vec::new())
+    }
+}
+
+/// An event goes on without its caller (#286), so a stopping host waits for it before it releases the actor (#288).
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn a_stopping_host_waits_for_an_event_whose_caller_left() {
+    let held = Held::default();
+    let fixture = Fixture::new(Arc::new(held.clone()), Limits::default()).await;
+    let host = fixture.hosts[0].clone();
+    let awake = host.acquire(&actor()).await.unwrap();
+    let caller = tokio::spawn(async move { awake.invoke(Vec::new()).await.map(drop) });
+    held.0.0.notified().await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+
+    let mut stop = tokio::spawn(async move { host.stop().await });
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut stop).await;
+    assert!(early.is_err(), "it did not wait");
+    assert!(
+        fixture.hosts[1].acquire(&actor()).await.is_err(),
+        "released"
+    );
+    held.0.1.notify_one();
+    tokio::time::timeout(Duration::from_secs(1), stop)
+        .await
+        .expect("it waited for more than the event")
+        .unwrap();
+    assert_eq!(held.0.2.load(Ordering::SeqCst), 1);
+    fixture.hosts[1].acquire(&actor()).await.unwrap();
+}
+
 /// Records the payload of each event it runs.
 #[cfg(not(madsim))]
 #[derive(Clone, Default)]
