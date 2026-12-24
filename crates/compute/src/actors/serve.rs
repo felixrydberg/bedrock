@@ -294,9 +294,7 @@ impl pb::actors_server::Actors for Actors {
             .take()
             .ok_or_else(|| Status::invalid_argument("missing actor"))?;
         if let Some(revision) = request.close {
-            // Boxed, or every event's future carries this one's size.
-            let close = Box::pin(self.close(&actor, &request.owner, revision));
-            let reply = match close.await {
+            let reply = match self.close(&actor, &request.owner, revision).await {
                 Ok(settled) => pb::InvokeReply {
                     holder: Some(self.holder.clone()),
                     payload: pb::CloseReply { settled }.encode_to_vec(),

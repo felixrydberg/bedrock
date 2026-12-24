@@ -545,13 +545,14 @@ async fn settled(log: &Mutex<Log>, sent: &BTreeSet<String>) {
     .await;
 }
 
-#[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // A fresh test thread, with room for the scenario's futures, resets the simulator's seeded std map hashing.
 fn run(seed: u64) -> Vec<String> {
-    std::thread::spawn(move || {
+    std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
         let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
         runtime.set_time_limit(Duration::from_secs(7200));
         runtime.block_on(Box::pin(scenario()))
     })
+    .unwrap()
     .join()
     .unwrap_or_else(|failure| {
         eprintln!(
