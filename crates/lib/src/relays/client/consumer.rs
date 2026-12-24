@@ -7,6 +7,7 @@ use tonic::Status;
 
 use super::markers::{Names, marker_prefix, marker_range};
 use super::{Scope, Selection, Target, covers, range, span, storage};
+use crate::health::storage::EMPTIED;
 use crate::placement::{hash_of, in_span};
 use crate::relays::ranges::{self, Range};
 use crate::replication::{Event, pb};
@@ -97,6 +98,7 @@ impl Consumer {
             named(&revision),
             named(&pending_confirmation),
             named(&selection.namespace),
+            named(EMPTIED),
         ];
         names.extend(marker.as_deref().map(named));
         let revisions = snapshot.revisions_in(&names).map_err(storage)?;
@@ -111,11 +113,13 @@ impl Consumer {
             0
         };
         let awaiting_confirmation = matches && revisions.get(&pending_confirmation) == Some(&1);
-        // A range marked held without a cursor is the kept part of an untrusted copy, not a new range (#219). The stored
-        // data is read first all the same: a quarantined range must fail here, not take a recovery it cannot install.
+        // A range marked held without a cursor is the kept part of an untrusted copy, not a new range (#219). An engine that
+        // was emptied lost those marks, so nothing in it can prove that a range is new (#227). The stored data is read
+        // first all the same: a quarantined range must fail here, not take a recovery it cannot install.
         let unexplained = !matches
             && (revisions.contains_key(&selection.namespace)
                 || !stored(&target, true)?.is_empty()
+                || revisions.contains_key(EMPTIED)
                 || marker
                     .as_ref()
                     .is_some_and(|m| revisions.get(m) == Some(&1)));
