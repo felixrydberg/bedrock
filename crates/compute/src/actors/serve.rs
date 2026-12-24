@@ -205,7 +205,9 @@ impl pb::actors_server::Actors for Actors {
             && cron.delete
         {
             let admitted = self.admit_cron_delete(&actor, &cron).await;
-            return Ok(Response::new(self.purge(&actor, admitted, Vec::new()).await));
+            return Ok(Response::new(
+                self.purge(&actor, admitted, Vec::new()).await,
+            ));
         }
         let reply = match self.host.acquire(&actor).await {
             Ok(awake) => match match request.alarm_ms {
