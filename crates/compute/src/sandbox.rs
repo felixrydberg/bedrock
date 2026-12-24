@@ -59,7 +59,7 @@
 //! then the object gives its storage up. A caller's hop allows 60 s from the send, cold start included, so a cold start
 //! before a long event can end the hop first, with a transport error. The adapter bounds CPU stalls and memory by killing the
 //! process, so every event running there fails with that limit. Ops already committed stay. An alarm a limit stopped is
-//! retried after 2 to 64 s and dropped after [`ALARM_RETRIES`] retries; a CPU or memory kill counts for every alarm it
+//! retried after 2 to 64 s and dropped after [`ALARM_RETRIES`] retries, a workflow's never; a CPU or memory kill counts for every alarm it
 //! stopped, also one another event caused, as the host cannot tell whose it was. Setting or clearing an alarm, or
 //! completing it, starts the count anew. A stub `fetch` to an object that waits for this
 //! event (itself, or one that called it) is refused, as it would wait on its own input gate; two events that call each
@@ -158,10 +158,12 @@ pub enum Target {
     Worker,
     /// Object `id` of the exported Durable Object class `class`, in this wake of it: a new `instance` per
     /// [`Executor::start`], so an object woken again never sees an earlier wake's in-memory state.
+    /// `workflow` says whether the class must be a workflow (#122 / S-14).
     Object {
         class: String,
         id: String,
         instance: u64,
+        workflow: bool,
     },
 }
 
@@ -854,16 +856,16 @@ impl SandboxExecutor {
                 min_revision,
             } => (Target::Worker, worker, deployment, min_revision, None),
             ExecutionSpec::Actor { actor, storage } => {
-                if actor.kind != Kind::Do as i32 {
+                if ![Kind::Do as i32, Kind::Workflow as i32].contains(&actor.kind) {
                     return Err(Error::Unsupported(format!(
                         "no handler for actor kind {}",
                         actor.kind
                     )));
                 }
                 let namespace = self.services.namespace(&actor.namespace).await?;
-                if namespace.kind != Kind::Do as i32 {
+                if namespace.kind != actor.kind {
                     return Err(Error::Unsupported(format!(
-                        "actor namespace {} is not a Durable Object namespace",
+                        "actor namespace {} is of another kind",
                         actor.namespace
                     )));
                 }
@@ -871,6 +873,7 @@ impl SandboxExecutor {
                     class: namespace.class,
                     id: actor.id,
                     instance: self.instances.fetch_add(1, Ordering::Relaxed),
+                    workflow: actor.kind == Kind::Workflow as i32,
                 };
                 object = Some((actor.namespace, namespace.owner));
                 let (deployment, revision) = restart.unwrap_or_default();
@@ -1292,7 +1295,11 @@ impl Instance for Running {
             actor: pb::Actor {
                 namespace: namespace.clone(),
                 id: id.clone(),
-                kind: Kind::Do as i32,
+                kind: if self.workflow() {
+                    Kind::Workflow
+                } else {
+                    Kind::Do
+                } as i32,
             },
             storage: storage.clone(),
         };
@@ -1354,7 +1361,7 @@ impl Instance for Running {
                 && self.pending(at_ms)?
                 && self.host.storage()?.serving()
             {
-                strike(self.host.storage()?, at_ms).await?;
+                strike(self.host.storage()?, at_ms, self.workflow()).await?;
             }
             return Err(error);
         }
@@ -1368,6 +1375,10 @@ impl Instance for Running {
 }
 
 impl Running {
+    fn workflow(&self) -> bool {
+        matches!(self.target, Target::Object { workflow: true, .. })
+    }
+
     /// Whether the alarm that fired is still set: the handler wrote none, not even at the same time.
     fn pending(&self, at_ms: u64) -> Result<bool, Error> {
         let storage = self.host.storage()?;
@@ -1395,8 +1406,9 @@ async fn set_alarm(storage: &Storage, at_ms: Option<u64>) -> Result<(), Error> {
 }
 
 /// Counts a limit stop of the alarm at `at_ms` and moves it, or drops it after the last retry, in one entry. The count
-/// is of this alarm: a row whose time is not the alarm's is left from an earlier one.
-async fn strike(storage: &Storage, at_ms: u64) -> Result<(), Error> {
+/// is of this alarm: a row whose time is not the alarm's is left from an earlier one. With `keep` it is never dropped: a
+/// workflow without its alarm would never go on, and its engine counts the stops of its own code.
+async fn strike(storage: &Storage, at_ms: u64, keep: bool) -> Result<(), Error> {
     let at = at_ms.cast_signed();
     let strikes: u32 = storage
         .sql(|tx| {
@@ -1409,7 +1421,8 @@ async fn strike(storage: &Storage, at_ms: u64) -> Result<(), Error> {
         .await?
         .map_err(sql)?
         .unwrap_or(0);
-    let next = (strikes < ALARM_RETRIES).then(|| bedrock_lib::wall_ms() + (2000 << strikes));
+    let next = (keep || strikes < ALARM_RETRIES)
+        .then(|| bedrock_lib::wall_ms() + (2000 << strikes.min(ALARM_RETRIES)));
     storage
         .sql_with_alarm(
             |tx| {
@@ -1595,7 +1608,13 @@ fn rpc_too_large() -> pb::HttpResponse {
 const STUB_MARGIN: Duration = Duration::from_secs(1);
 /// How long past its wall time an event waits for the ops in flight: a caller's hop allows 5 s past the longest.
 const DRAIN: Duration = Duration::from_secs(2);
-pub(crate) const WAITED: &str = "the event waited for the object past its wall-time limit";
+/// How long a workflow's `status()` waits for the event ahead of it: a refusal then means that it runs (#122 / S-14).
+pub(crate) const STATUS_WAIT: Duration = Duration::from_secs(1);
+/// The refusal of an event that waited behind another, for whose text the shim's `status()` looks.
+pub(crate) const BUSY: &str =
+    "the event waited for the object behind another event, past its time limit";
+/// The refusal of one whose time had passed for any other reason, such as a slow restart.
+const WAITED: &str = "the event waited for the object past its wall-time limit";
 /// Retries of an alarm handler a limit stopped, as Cloudflare's.
 pub const ALARM_RETRIES: u32 = 6;
 
@@ -1975,23 +1994,28 @@ impl Host {
         payload: Vec<u8>,
         callers: &[ActorKey],
     ) -> Result<HostReply, Error> {
-        let binding = self
+        let (target, kind) = self
             .settings
             .bindings
             .iter()
-            .find(|b| b.name == binding && !b.durable_object.is_empty())
+            .find(|b| b.name == binding)
+            .and_then(|b| {
+                [(&b.durable_object, Kind::Do), (&b.workflow, Kind::Workflow)]
+                    .into_iter()
+                    .find(|(target, _)| !target.is_empty())
+            })
             .ok_or_else(|| Error::Handler(format!("no Durable Object binding {binding}")))?;
         ActorId::hash_of(&id).map_err(|e| Error::Handler(format!("invalid object ID: {e}")))?;
         // As for a KV binding: another tenant's namespace, or a built-in actor's, is refused before a call wakes or
         // claims anything there, and an unreadable record fails the call unsent.
-        let namespace = self.services.namespace(&binding.durable_object).await?;
-        if namespace.owner != self.record.owner || namespace.kind != Kind::Do as i32 {
-            return Err(no_namespace(&binding.durable_object));
+        let namespace = self.services.namespace(target).await?;
+        if namespace.owner != self.record.owner || namespace.kind != kind as i32 {
+            return Err(no_namespace(target));
         }
         let actor = pb::Actor {
-            namespace: binding.durable_object.clone(),
+            namespace: target.clone(),
             id,
-            kind: Kind::Do as i32,
+            kind: kind as i32,
         };
         // Every object in the chain holds its input gate until this event ends.
         let chain: Vec<ActorKey> = callers.iter().chain(&self.object).cloned().collect();

@@ -127,8 +127,8 @@ impl Platform {
 }
 
 /// Namespaces a Durable Object binding must not reach, bound under their own names: two built-in actors' without a
-/// record, `tenant`'s own of another kind, and one whose record cannot be read.
-const UNREACHABLE: [&str; 4] = ["cron", "kv-ns", "queue", "unreadable"];
+/// record, `tenant`'s own of other kinds, and one whose record cannot be read.
+const UNREACHABLE: [&str; 5] = ["cron", "kv-ns", "queue", "flow", "unreadable"];
 
 #[async_trait]
 impl Services for Platform {
@@ -136,7 +136,7 @@ impl Services for Platform {
         let worker = match id {
             "ns" => "w",
             "lost" => "intruder",
-            "queue" => "w",
+            "queue" | "flow" => "w",
             "quick" => "peer",
             "unreadable" => return Err(Error::Handler("Quicksilver is down".into())),
             // As `ClientServices` answers without a record.
@@ -146,7 +146,11 @@ impl Services for Platform {
             format_version: 1,
             worker: worker.into(),
             class: "Counter".into(),
-            kind: if id == "queue" { Kind::Queue } else { Kind::Do } as i32,
+            kind: match id {
+                "queue" => Kind::Queue,
+                "flow" => Kind::Workflow,
+                _ => Kind::Do,
+            } as i32,
             owner: "tenant".into(),
         })
     }
@@ -170,6 +174,12 @@ impl Services for Platform {
         let object = |name: &str| Binding {
             name: name.into(),
             durable_object: name.into(),
+            region: "eu".into(),
+            ..Default::default()
+        };
+        let workflow = |name: &str, namespace: &str| Binding {
+            name: name.into(),
+            workflow: namespace.into(),
             region: "eu".into(),
             ..Default::default()
         };
@@ -201,6 +211,8 @@ impl Services for Platform {
                     },
                     object("ns"),
                     object("quick"),
+                    workflow("workflow", "flow"),
+                    workflow("objects", "ns"),
                 ]
                 .into_iter()
                 .chain(UNREACHABLE.map(object))
@@ -928,6 +940,31 @@ async fn limits() {
                 (10, 0),
                 "three runs, then six retries of the alarm set again"
             );
+
+            // A workflow's alarm outlives as many stops: without it the instance would never go on.
+            let flow = pb::Actor {
+                namespace: "flow".into(),
+                kind: Kind::Workflow as i32,
+                ..object()
+            };
+            let ask = async |url: &str| {
+                let request = pb::HttpRequest {
+                    url: url.into(),
+                    ..Default::default()
+                };
+                let awake = host.acquire(&flow).await.unwrap();
+                let reply = awake.request(sent("tenant", &request)).await.unwrap();
+                let body = pb::HttpResponse::decode(reply.as_slice()).unwrap().body;
+                String::from_utf8(body).unwrap().parse::<u64>().unwrap()
+            };
+            ask("https://object/doom").await;
+            // Seven runs take 126.5 s, and the next is 128 s later.
+            for _ in 0..150 {
+                let _ = host.acquire(&flow).await;
+                sleep(Duration::from_secs(1)).await;
+            }
+            assert_eq!(ask("https://object/alarms").await, 7);
+            assert_ne!(ask("https://object/alarm-at").await, 0);
         })
         .await
         .unwrap();
@@ -1136,13 +1173,22 @@ async fn ownership() {
     compute(0)
         .spawn(async move {
             let platform = Arc::new(Platform::default());
-            let executor = Arc::new(SandboxExecutor::new(Arc::new(sandbox()), platform.clone()));
+            let mut sandbox = sandbox();
+            let code = sandbox.code[BUNDLE].clone();
+            sandbox.code.insert(NEW.to_vec(), code);
+            let executor = Arc::new(SandboxExecutor::new(Arc::new(sandbox), platform.clone()));
             let host = host("first", executor.clone());
             assert!(platform.host.set(host.clone()).is_ok());
 
             // A refused call never leaves the caller's host, so it wakes and claims nothing.
             assert_unsupported(stub(&executor, "intruder", "ns").await, REFUSED);
-            for namespace in ["cron", "kv-ns", "queue"] {
+            assert_unsupported(
+                stub(&executor, "intruder", "workflow").await,
+                "no actor namespace flow",
+            );
+            // A workflow binding reaches no objects, and a Durable Object binding no workflow.
+            assert_unsupported(stub(&executor, "w", "objects").await, REFUSED);
+            for namespace in ["cron", "kv-ns", "queue", "flow"] {
                 assert_unsupported(
                     stub(&executor, "w", namespace).await,
                     &format!("no actor namespace {namespace}"),
@@ -1168,11 +1214,13 @@ async fn ownership() {
                 let request = sent(owner, &pb::HttpRequest::default());
                 assert_unsupported(awake.request(request).await, REFUSED);
             }
-            let kv = pb::Actor {
-                kind: Kind::Kv as i32,
-                ..object()
-            };
-            assert_unsupported(host.acquire(&kv).await, REFUSED);
+            for kind in [Kind::Kv, Kind::Workflow] {
+                let other = pb::Actor {
+                    kind: kind as i32,
+                    ..object()
+                };
+                assert_unsupported(host.acquire(&other).await, REFUSED);
+            }
             // `tenant`'s namespace, whose Worker is now another tenant's. The caller is not told about the Worker.
             let lost = pb::Actor {
                 namespace: "lost".into(),
@@ -1186,6 +1234,10 @@ async fn ownership() {
                 Ok(_) => panic!("another tenant's code started"),
             }
             assert_eq!(count(&host).await.unwrap(), 3);
+            assert_eq!(stub(&executor, "w", "workflow").await.unwrap(), "1");
+            // An awake workflow restarts on a new deployment as what it is.
+            platform.activate("new");
+            assert_eq!(stub(&executor, "w", "workflow").await.unwrap(), "2");
         })
         .await
         .unwrap();
