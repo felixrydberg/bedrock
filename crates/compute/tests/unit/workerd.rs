@@ -1395,6 +1395,8 @@ async fn stubs_call_an_objects_methods() {
         .unwrap();
     let running = |target, namespace: &str, services: Arc<dyn Services>| Running {
         arrived: None,
+        restart: None,
+        revision: 0,
         owner: "tenant".into(),
         callers: Vec::new(),
         rpc: String::new(),
