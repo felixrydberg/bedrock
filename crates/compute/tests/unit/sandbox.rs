@@ -281,6 +281,7 @@ async fn replies_wait_for_every_op_of_their_call_and_later_ops_are_refused() {
             worker: "w".into(),
             deployment: String::new(),
             min_revision: 0,
+            owner: None,
         };
         let mut instance = executor.start(spec).await.unwrap();
         let reply = instance
@@ -302,6 +303,24 @@ async fn replies_wait_for_every_op_of_their_call_and_later_ops_are_refused() {
         }
     }
     assert_eq!(sandbox.launches.load(Ordering::SeqCst), 1);
+}
+
+/// A start for one owner, such as a queue's consumer (#264), loads nothing of another's Worker.
+#[tokio::test]
+async fn another_owners_worker_is_never_launched() {
+    let sandbox = Arc::new(TestSandbox::default());
+    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(Slow::default()));
+    let spec = ExecutionSpec::Worker {
+        worker: "w".into(),
+        deployment: String::new(),
+        min_revision: 0,
+        owner: Some("other".into()),
+    };
+    assert!(matches!(
+        executor.start(spec).await,
+        Err(Error::Unsupported(_))
+    ));
+    assert_eq!(sandbox.launches.load(Ordering::SeqCst), 0);
 }
 
 /// Storage ops of a Worker fail as the code's exception; a stub of an unknown binding or a malformed ID never leaves.
@@ -375,6 +394,7 @@ async fn a_dead_process_fails_its_call_as_lost_and_is_launched_again() {
         worker: "w".into(),
         deployment: String::new(),
         min_revision: 0,
+        owner: None,
     };
     let request = pb::HttpRequest::default().encode_to_vec();
     let mut instance = executor.start(spec()).await.unwrap();
@@ -619,6 +639,7 @@ async fn a_workers_concurrent_calls_share_its_asset_budget() {
             worker: worker.into(),
             deployment: String::new(),
             min_revision: 0,
+            owner: None,
         };
         let mut instance = executor.start(spec).await.unwrap();
         let request = pb::HttpRequest::default().encode_to_vec();
@@ -975,6 +996,7 @@ async fn request(executor: &SandboxExecutor) {
         worker: "w".into(),
         deployment: String::new(),
         min_revision: 0,
+        owner: None,
     };
     let reply = executor
         .start(spec)
@@ -1170,6 +1192,7 @@ async fn refused_entries_unreadable_caches_and_failed_compiles_still_serve() {
         worker: "w".into(),
         deployment: String::new(),
         min_revision: 0,
+        owner: None,
     };
     assert!(executor.start(spec).await.is_err());
     tokio::time::sleep(Duration::from_secs(1)).await;

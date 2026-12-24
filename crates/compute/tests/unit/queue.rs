@@ -14,6 +14,7 @@ fn record(dlq: &str) -> Queue {
             dead_letter_queue: dlq.into(),
             ..queue::Consumer::new("worker")
         }),
+        created_at: 0,
     }
 }
 
