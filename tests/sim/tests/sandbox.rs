@@ -1188,14 +1188,18 @@ async fn ownership() {
         .unwrap();
 }
 
-#[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
+// A fresh test thread resets the simulator's seeded std map hashing, and debug-build futures need the stack.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn run(seed: u64) -> u64 {
-    std::thread::spawn(move || {
-        let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
-        runtime.set_time_limit(Duration::from_secs(300));
-        runtime.block_on(scenario())
-    })
-    .join()
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
+            runtime.set_time_limit(Duration::from_secs(300));
+            runtime.block_on(scenario())
+        })
+        .unwrap()
+        .join()
     .unwrap_or_else(|failure| {
         eprintln!(
             "Replay: BEDROCK_SANDBOX_SEED={seed} RUSTFLAGS=\"--cfg madsim\" cargo test -p bedrock-sim --test sandbox"

@@ -1954,7 +1954,7 @@ async fn socket_handlers_run_through_workerd() {
         eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("bws-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("bwh-{}", std::process::id()));
     let sandbox = Workerd::new(WorkerdConfig {
         binary,
         dir: dir.clone(),
