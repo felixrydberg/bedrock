@@ -1,11 +1,15 @@
 //! Reservations, claims, lease endings, DC imports and tombstone expiry.
 
+use std::sync::PoisonError;
+
 use bedrock_lib::storage::{KeyRange, WriteBatch};
 use bedrock_lib::volume as pb;
 use pb::Refusal;
+use tokio::time::Instant;
 
 use super::keys::gone_key;
 use super::{Actor, Error, Store, answer, buried};
+use crate::repair::CONFIRMED;
 
 /// Endings of claims above the promise a slot stores; `end_lease` refuses more, and the host resends them.
 const PENDING_ENDINGS: usize = 8;
@@ -38,6 +42,33 @@ fn wrong_kind(claim: &pb::ClaimRecord, actor: &Actor) -> bool {
 }
 
 impl Store {
+    /// Records that the relays, asked at `asked`, listed this node as serving exactly `spans`. From the first call on,
+    /// the store takes a new reservation, claim or import only in a span confirmed within [`CONFIRMED`].
+    pub fn confirm(&self, asked: Instant, spans: Vec<(u64, u64)>) {
+        *self
+            .confirmed
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some((asked, spans));
+    }
+
+    /// Fails once the relays may have given the actor's range to another node without this one hearing of it (`Replace`
+    /// in `volume.tla`, #268). Checked right before the write, so a request that waited for the actor counts too.
+    fn check_confirmed(&self, actor: &Actor) -> Result<(), Error> {
+        let confirmed = self
+            .confirmed
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some((asked, spans)) = &*confirmed else {
+            return Ok(());
+        };
+        let serves =
+            |&(start, end): &(u64, u64)| start <= actor.hash && (end == 0 || actor.hash < end);
+        if asked.elapsed() < CONFIRMED && spans.iter().any(serves) {
+            return Ok(());
+        }
+        Err(Error::Unconfirmed)
+    }
+
     /// The tombstones of `[start, end)` (`end` 0 meaning 2⁶⁴) whose `DELETE` committed before `before_ms`, oldest
     /// first, at most `limit`: each actor and its `DELETE` (S-05b).
     pub fn expired(
@@ -133,6 +164,7 @@ impl Store {
         if refused != Refusal::None {
             return Ok(answer(refused, &old, voting));
         }
+        self.check_confirmed(actor)?;
         let new = pb::ClaimRecord {
             reserved: epoch,
             version,
@@ -181,6 +213,8 @@ impl Store {
         if blank != pb::ClaimRecord::default() {
             return Ok(answer(Refusal::StaleEpoch, &old, voting));
         }
+        // An import only this node and one peer took would be missing at the range's new owner, which may have copied.
+        self.check_confirmed(actor)?;
         let new = pb::ClaimRecord {
             epoch,
             reserved: epoch,
@@ -245,6 +279,7 @@ impl Store {
         if refused != Refusal::None {
             return Ok((answer(refused, &old, voting), false));
         }
+        self.check_confirmed(actor)?;
         let new = pb::ClaimRecord {
             epoch,
             holder: Some(holder.clone()),
