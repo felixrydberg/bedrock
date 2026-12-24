@@ -579,7 +579,7 @@ async fn early(cluster: Cluster) -> u64 {
         biased;
         () = gate.reached.notified() => {}
         ended = &mut repairing => panic!("the repair ended before reaching a: {ended:?}"),
-        () = sleep(Duration::from_secs(60)) => panic!("the repair did not reach a"),
+        () = sleep(repair::HOLD + Duration::from_secs(20)) => panic!("the repair did not reach a"),
     }
     h2.claim(B).await;
     assert!(h1.recover().await);

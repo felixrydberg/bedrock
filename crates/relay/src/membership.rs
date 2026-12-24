@@ -243,9 +243,10 @@ pub fn completeness(
 /// Keeps the owners of a dataset no relay streams (`volume`) that left `members` listed, as unhealthy members that get
 /// nothing new, and releases at most one for replacement. A replacement repairs each range from its other owners and
 /// stays `repaired` until a claim heals it, so it needs two whole voters there: present `ready` owners whose size reports
-/// cover the range and show none of it healing. Nothing is released while a range copies. Replacing two owners of a
-/// range together, or one while another heals, would leave its actors one voter (#77 / B-58, Rivet Depot's one
-/// membership change at a time). A member that comes back keeps its ranges and copies nothing; two owners of a range
+/// cover the range and show none of it healing. Replacing two owners of a range together, or one while another copies or
+/// heals, would leave its actors one voter (#77 / B-58, Rivet Depot's one membership change at a time). That holds per
+/// range, since an actor lies in one: a copy elsewhere delays nothing here, and a lost owner that was handing its range
+/// over is replaced by the node it was handing it to, which then copies from the others (#282). A member that comes back keeps its ranges and copies nothing; two owners of a range
 /// that never come back need an operator, as in Depot. Returns the members it kept.
 fn keep_lost(
     directory: &Directory,
@@ -266,7 +267,6 @@ fn keep_lost(
                 && crate::placement::healed(&member.sizes, start.into(), span_end(end))
         })
     };
-    let copying = owners().any(|o| o.state != State::Ready && members.contains_key(&o.node));
     // Replacing `node` repairs each of its ranges from the others, which needs two whole voters there.
     let replaceable = |node: &String| {
         bedrock_lib::placement::ranges(directory).all(|((start, end), owners)| {
@@ -274,11 +274,7 @@ fn keep_lost(
                 || owners.iter().filter(|o| whole(o, start, end)).count() >= 2
         })
     };
-    let released = if copying {
-        None
-    } else {
-        lost.iter().find(|n| replaceable(n)).cloned()
-    };
+    let released = lost.iter().find(|n| replaceable(n)).cloned();
     let kept: BTreeSet<String> = lost
         .into_iter()
         .filter(|n| Some(n) != released.as_ref())

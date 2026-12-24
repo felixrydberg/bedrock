@@ -478,15 +478,17 @@ impl Store {
         })
     }
 
-    /// Whether `[start, end)` holds a repaired actor that still waits for a claim to vote here, or is still marked
-    /// repaired: an actor first written there later starts repaired, so the span heals only once a clean repair lifts
-    /// the mark (sweep seed 133, #77 / B-58). Every repaired actor is among the alarm hints until then (`heal`), so
-    /// only those are read.
+    /// Whether this node holds no complete copy of `[start, end)` (it lost its disk and has not repaired yet, #282), the
+    /// span holds a repaired actor that still waits for a claim to vote here, or it is still marked repaired: an actor
+    /// first written there later starts repaired, so the span heals only once a clean repair lifts the mark (sweep seed
+    /// 133, #77 / B-58). Every repaired actor is among the alarm hints until then (`heal`), so only those are read.
     // ponytail: one claim read per hinted actor in the span; an in-memory count per span if hints grow large.
     fn healing(&self, start: u64, end: u64) -> StorageResult<bool> {
-        if self.marks().repaired.overlaps(start, end) {
+        let marks = self.marks();
+        if !marks.held.covers(start, end) || marks.repaired.overlaps(start, end) {
             return Ok(true);
         }
+        drop(marks);
         let range = span(start, end);
         let prefixes: Vec<_> = self
             .alarms
