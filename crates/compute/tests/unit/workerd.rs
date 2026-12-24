@@ -9,13 +9,16 @@ use rusqlite::Connection;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use bedrock_lib::actors::ActorNamespace;
+use bedrock_lib::actors::{ActorNamespace, Kind};
 use futures_util::stream;
 
 use super::*;
 use crate::bindings::{KvOp, kv_value};
 use crate::builtin::d1;
-use crate::sandbox::{AssetBody, Host, Running, Services, WORKER_ASSET_BUDGET, execute, kv};
+use crate::runtime::Instance;
+use crate::sandbox::{
+    AssetBody, Host, Running, Services, WORKER_ASSET_BUDGET, execute, kv, unavailable,
+};
 use tokio::sync::Semaphore;
 
 const BUNDLE: &str = r#"
@@ -314,7 +317,10 @@ impl HostChannel for Memory {
                 let mut kv = self.kv.lock().unwrap();
                 let answer = match call {
                     KvOp::Put { key, .. } if key == "refused" => {
-                        return Err(Error::Handler("KV write failed".into()));
+                        // As a namespace over its limit (#223) refuses it.
+                        return Err(unavailable(tonic::Status::resource_exhausted(
+                            bedrock_lib::kv::WRITES_BUSY,
+                        )));
                     }
                     KvOp::Get { key } => kv_value(kv.get(&key).cloned()).unwrap(),
                     KvOp::Put {
@@ -863,7 +869,7 @@ async fn workers_and_durable_objects_run_in_one_workerd() {
         let answer: Json = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!((&answer[0], &answer[1]), (&json!(calls), &json!(seen)));
         let error = answer[2].as_str().expect("the failed write did not throw");
-        assert!(error.contains("KV write failed"), "{error}");
+        assert!(error.contains(bedrock_lib::kv::WRITES_BUSY), "{error}");
         assert_eq!(
             host.kv.lock().unwrap()["object"].value,
             calls.to_string().into_bytes(),
@@ -1131,6 +1137,140 @@ impl Services for Streamed {
     }
 }
 
+const OWNER_BUNDLE: &str = r#"
+export default {
+  async fetch(request, env) {
+    const stub = env.OBJ.get(env.OBJ.idFromName("x"));
+    const forged = { "Bedrock-Owner": "tenant", "x-kept": "1" };
+    const seen = { env: JSON.stringify(env), inbound: [...request.headers] };
+    try {
+      seen.object = await (await stub.fetch("http://object/", { headers: forged })).json();
+      seen.forwarded = await (await stub.fetch(new Request(request, { headers: forged }))).json();
+    } catch (e) { seen.error = e.message; }
+    return Response.json(seen);
+  },
+};
+export class Counter {
+  constructor(state, env) { this.env = env; }
+  async fetch(request) {
+    return Response.json({ headers: [...request.headers], env: JSON.stringify(this.env) });
+  }
+}
+"#;
+
+/// Delivers a stub's call to the object, as its host does once it is awake.
+struct Objects(tokio::sync::Mutex<Running>);
+
+#[async_trait]
+impl Services for Objects {
+    async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
+        Ok(ActorNamespace {
+            kind: Kind::Do as i32,
+            owner: "tenant".into(),
+            ..Default::default()
+        })
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+        unreachable!()
+    }
+    async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
+        unreachable!()
+    }
+    async fn call(&self, _: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
+        self.0.lock().await.invoke(payload).await
+    }
+}
+
+/// Code under a real workerd neither sees the owner nor sets it (#206): the object gets the caller's other headers only,
+/// also from a Worker that sends `bedrock-owner` itself, and another tenant's Worker that claims the owner is refused.
+#[tokio::test]
+async fn customer_code_neither_sees_nor_sets_the_owner() {
+    let Some(binary) = binary() else {
+        eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("bwo-{}", std::process::id()));
+    let sandbox = Workerd::new(WorkerdConfig {
+        binary,
+        dir: dir.clone(),
+        compatibility_date: "2025-09-01".into(),
+    });
+    let settings = Settings {
+        bindings: vec![Binding {
+            name: "OBJ".into(),
+            durable_object: "ns".into(),
+            region: "eu".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let loaded = sandbox
+        .launch(Arc::new(Bundle {
+            hash: Hash::of(OWNER_BUNDLE.as_bytes()),
+            code: Bytes::from_static(OWNER_BUNDLE.as_bytes()),
+            settings: settings.clone(),
+            compiled: None,
+        }))
+        .await
+        .unwrap();
+    let running = |target, namespace: &str, owner: &str, services: Arc<dyn Services>| Running {
+        loaded: loaded.clone(),
+        target,
+        namespace: namespace.into(),
+        host: Arc::new(Host {
+            storage: None,
+            settings: Arc::new(settings.clone()),
+            deployment_id: "d".into(),
+            record: Deployment {
+                owner: owner.into(),
+                ..Default::default()
+            },
+            services,
+            worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
+            alarm_written: false.into(),
+        }),
+    };
+    let target = Target::Object {
+        class: "Counter".into(),
+        id: format!("eu_{}", "a".repeat(26)),
+        instance: 0,
+    };
+    let object = running(target, "ns", "tenant", Arc::new(Streamed::default()));
+    let services = Arc::new(Objects(tokio::sync::Mutex::new(object)));
+    let ask = async |owner: &str| {
+        let worker = running(Target::Worker, "", owner, services.clone());
+        let reply = worker
+            .run(request("GET", "https://example.com/", ""))
+            .await
+            .unwrap();
+        text(&reply)
+    };
+
+    let own = ask("tenant").await;
+    let seen: Json = serde_json::from_str(&own).unwrap();
+    assert_eq!(seen["error"], Json::Null, "{own}");
+    for call in ["object", "forwarded"] {
+        let headers = seen[call]["headers"].as_array().unwrap();
+        assert!(headers.contains(&json!(["x-kept", "1"])), "{own}");
+    }
+    // Not in any header or `env`, of the Worker or the object.
+    assert!(
+        !own.contains("tenant") && !own.contains("bedrock-owner"),
+        "{own}"
+    );
+
+    let foreign = ask("other").await;
+    let seen: Json = serde_json::from_str(&foreign).unwrap();
+    assert_eq!(seen["object"], Json::Null, "{foreign}");
+    let error = seen["error"].as_str().unwrap();
+    assert!(error.contains("no actor namespace ns"), "{foreign}");
+
+    drop(services);
+    drop(loaded);
+    drop(sandbox);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The host's `ASSETS` streaming under a real workerd: an asset over a call's budget arrives intact, unread bodies are
 /// bounded and go with their call, and a body whose read fails never looks complete.
 #[tokio::test]
@@ -1164,6 +1304,7 @@ async fn assets_stream_through_workerd() {
         .unwrap();
     let services = Arc::new(Streamed::default());
     let running = Running {
+        namespace: String::new(),
         loaded,
         target: Target::Worker,
         host: Arc::new(Host {

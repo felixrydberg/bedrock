@@ -36,7 +36,7 @@ fn synced_pages_reopen_and_misses_name_their_page() {
         .filter_map(|c| {
             Some((
                 u32::from_be_bytes(c.key.as_slice().try_into().ok()?),
-                c.value.clone()?,
+                c.value.as_ref()?.to_vec(),
             ))
         })
         .collect();
@@ -189,7 +189,7 @@ fn truncation_emits_page_deletes_and_size_and_can_be_rolled_back() {
         );
     }
     assert!(changes.iter().any(|change| {
-        change.key == SIZE_KEY && change.value == Some((PAGE as u64).to_be_bytes().to_vec())
+        change.key == SIZE_KEY && change.value == Some((PAGE as u64).to_be_bytes().to_vec().into())
     }));
     assert_eq!(lock(&pages).cached.len(), 1);
     assert_eq!(PagesVfs.read(&mut file, PAGE, &mut bytes), Ok(0));
