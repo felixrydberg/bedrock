@@ -1012,13 +1012,29 @@ async fn customer_handlers_run_once_and_reply_after_their_writes() {
 }
 
 #[cfg(madsim)]
-#[madsim::test]
-async fn customer_handlers_run_once_and_reply_after_their_writes() {
-    madsim::runtime::Handle::current()
-        .create_node()
-        .ip("10.8.0.1".parse().unwrap())
-        .build()
-        .spawn(handlers::scenario())
-        .await
-        .unwrap();
+#[test]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn customer_handlers_run_once_and_reply_after_their_writes() {
+    for seed in 1..=3 {
+        // Debug builds of the nested futures need more than a test thread's stack.
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || {
+                let mut runtime =
+                    madsim::runtime::Runtime::with_seed_and_config(seed, madsim::Config::default());
+                runtime.set_time_limit(Duration::from_secs(120));
+                runtime.block_on(async {
+                    madsim::runtime::Handle::current()
+                        .create_node()
+                        .ip("10.8.0.1".parse().unwrap())
+                        .build()
+                        .spawn(handlers::scenario())
+                        .await
+                        .unwrap();
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }

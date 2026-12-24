@@ -1959,8 +1959,7 @@ async fn socket_handlers_run_through_workerd() {
         binary,
         dir: dir.clone(),
         compatibility_date: "2025-09-01".into(),
-    })
-    .unwrap();
+    });
     let loaded = sandbox
         .launch(Arc::new(Bundle {
             hash: Hash::of(SOCKET_BUNDLE.as_bytes()),
