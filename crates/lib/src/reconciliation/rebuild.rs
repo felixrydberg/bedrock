@@ -189,7 +189,9 @@ impl Restore for Reinitialise {
         let _busy = self.busy.lock().await;
 
         if ranges.is_empty() {
+            // The record goes in with the wipe: an attempt abandoned or stopped from here on leaves nothing to trust.
             let empty = MemoryEngine::new("empty");
+            storage::emptied(&empty)?;
             self.engine.restore(&*empty.snapshot()?)?;
         } else {
             // Again, for a quarantine narrowed before a restart: the discard may not have finished.
@@ -214,10 +216,7 @@ impl Restore for Reinitialise {
             }
         }
         self.engine.health()?;
-        if !ranges.is_empty() {
-            storage::release(self.engine.as_ref())?;
-        }
-        Ok(())
+        storage::release(self.engine.as_ref())
     }
 }
 

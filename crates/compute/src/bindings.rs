@@ -3,7 +3,7 @@
 //! binding's reads (#191 / S-24) go to the cell's value cache instead.
 
 use bedrock_lib::client::Client;
-use bedrock_lib::kv::{self, Lifecycle, Stored, Write, request::Operation};
+use bedrock_lib::kv::{self, Stored, Write, request::Operation};
 use bedrock_lib::volume as pb;
 use serde::Deserialize;
 use serde_json::json;
@@ -79,7 +79,7 @@ pub async fn kv(
         } => Operation::List(kv::list(prefix, cursor.as_deref(), limit, 0)?),
     };
     let record = directory.record(namespace, 0).await?;
-    if record.tenant != owner || record.state != Lifecycle::Active as i32 {
+    if record.tenant != owner {
         return Err(Status::not_found("namespace not found"));
     }
     let listing = matches!(operation, Operation::List(_));

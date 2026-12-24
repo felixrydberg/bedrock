@@ -147,10 +147,9 @@ fn retry_decodes_original_revision_and_commit_time_without_renewal() {
         revision: 2,
         committed_at: 100,
         expires_at: 100 + kv::RETRY_MS,
-        write: None,
         written_keys: 3,
     };
-    let recovered = decode_retained(&original.encode_to_vec(), &meta, kv::RETRY_MS, false).unwrap();
+    let recovered = decode_retained(&original.encode_to_vec(), &meta).unwrap();
     assert_eq!(recovered.revision, 2);
     assert_eq!(recovered.committed_at, 100);
     assert_eq!(recovered.expires_at, 100 + kv::RETRY_MS);
@@ -158,7 +157,7 @@ fn retry_decodes_original_revision_and_commit_time_without_renewal() {
     let mut renewed = original;
     renewed.expires_at += 1;
     assert_eq!(
-        decode_retained(&renewed.encode_to_vec(), &meta, kv::RETRY_MS, false)
+        decode_retained(&renewed.encode_to_vec(), &meta)
             .unwrap_err()
             .code(),
         tonic::Code::DataLoss
@@ -166,28 +165,29 @@ fn retry_decodes_original_revision_and_commit_time_without_renewal() {
 }
 
 #[test]
-fn retained_event_keeps_original_bulk_with_duplicates_and_deletes() {
-    let meta = Meta {
+fn the_largest_bulk_fits_one_volume_entry() {
+    let envelope = Some("{}".to_owned());
+    let size = kv::MAX_REQUEST / kv::MAX_BULK - kv::MAX_KEY - 2;
+    let row = Row {
         version: 1,
-        revision: 3,
+        revision: u64::MAX,
+        value: Some(Stored {
+            value: vec![7; size],
+            metadata: envelope,
+            expiration: u64::MAX,
+        }),
+    }
+    .encode_to_vec();
+    let longest = vec![b'k'; 2 + kv::MAX_KEY];
+    let mut changes = vec![change(longest.clone(), Some(row)); kv::MAX_BULK];
+    // Both cleanup pages, then the retry row and the metadata.
+    changes.extend(vec![change(longest.clone(), None); 2 * CLEAN_PAGE as usize]);
+    changes.extend(vec![change(longest, Some(vec![0; 64])); 2]);
+    let entry = pb::Entry {
+        changes,
         ..Default::default()
     };
-    let original = write(vec![
-        (b"one", Some(value(4, 0))),
-        (b"one", None),
-        (b"two", Some(value(7, 0))),
-    ]);
-    let row = Retained {
-        version: 1,
-        revision: 3,
-        committed_at: 55,
-        expires_at: 55 + kv::EVENT_MS,
-        write: Some(original.clone()),
-        written_keys: 3,
-    };
-    let recovered = decode_retained(&row.encode_to_vec(), &meta, kv::EVENT_MS, true).unwrap();
-    assert_eq!(recovered.write, Some(original));
-    assert!(decode_retained(&row.encode_to_vec(), &meta, kv::RETRY_MS, false).is_err());
+    assert!(entry.encoded_len() < kv::MAX_ENTRY_BYTES);
 }
 
 #[test]
@@ -206,10 +206,9 @@ fn absent_values_use_namespace_progress_and_key_prefixes_cannot_alias_metadata()
         minimum(&meta, 9).unwrap_err().code(),
         tonic::Code::Unavailable
     );
-    for customer in [META, DATA, RETRY, EVENT, b"\0m"] {
+    for customer in [META, DATA, RETRY, b"\0m"] {
         assert_ne!(prefixed(DATA, customer), META);
         assert!(!prefixed(DATA, customer).starts_with(RETRY));
-        assert!(!prefixed(DATA, customer).starts_with(EVENT));
     }
     let after = exclusive(prefixed(DATA, b"a"));
     assert!(prefixed(DATA, b"a") < after);

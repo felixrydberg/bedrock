@@ -99,6 +99,11 @@ pub trait Instance: Send {
     /// a request the message it came in, payload included.
     fn arrived(&mut self, _at: tokio::time::Instant, _request: &pb::InvokeRequest) {}
 
+    /// How long a request may wait at the input gate and run, counted from when it arrived.
+    fn wall(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Every actor event shares the host's input/output gate. Effects are borrowed for this event only.
     async fn event(&mut self, event: Event, _sockets: &mut Context<'_>) -> Result<Vec<u8>, Error> {
         match event {

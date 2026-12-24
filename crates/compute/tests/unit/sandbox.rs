@@ -702,7 +702,7 @@ async fn kv_bindings_carry_the_owner_and_a_call_has_at_most_1000() {
             alarm_written: AtomicBool::new(false),
             object: None,
         }),
-        open: RwLock::new(true),
+        ops: RwLock::new(()),
         failed: Mutex::new(None),
         d1_queries: Default::default(),
         kv_ops: Default::default(),
@@ -788,7 +788,7 @@ async fn d1_bindings_send_query_requests_and_a_call_has_at_most_1000() {
             alarm_written: AtomicBool::new(false),
             object: None,
         }),
-        open: RwLock::new(true),
+        ops: RwLock::new(()),
         bodies: Bodies::new(0),
         deadline: later(),
         callers: Vec::new(),
@@ -814,6 +814,8 @@ async fn d1_bindings_send_query_requests_and_a_call_has_at_most_1000() {
             ("POST", "/raw")
         );
         assert_eq!(request.body, body.to_vec());
+        // Nothing a Worker sends deletes a database.
+        assert_eq!(bedrock_lib::d1::purge_of(&request.encode_to_vec()), None);
     }
     for name in ["OTHER", "BAD"] {
         assert!(matches!(

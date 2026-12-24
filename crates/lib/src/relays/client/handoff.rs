@@ -522,16 +522,23 @@ pub(super) fn narrow(
         }
         // Every namespace marked above, also those of a held range that was unreadable and so had no consumers (#219).
         // Read before the group exists: if this fails, the next pushed set still adds the part and asks where it resumes.
-        let resumed = Consumer::resumed(&group, kept)?;
+        let mut resumed = Consumer::resumed(&group, kept)?;
+        // A namespace without a mark may need a recovery too, in an engine that was emptied (#227).
+        let held: BTreeSet<Scope> = resumed.iter().map(Consumer::scope).collect();
+        resumed.extend(Consumer::missing(dataset, kept, engine, |scope| {
+            held.contains(scope)
+        })?);
         pushed
             .groups
             .insert((dataset.to_owned(), kept), engine.clone());
         let mut from_namespaces = BTreeMap::new();
         for consumer in resumed {
-            from_namespaces.insert(
-                consumer.target.selection.namespace.clone(),
-                consumer.resume(),
-            );
+            if consumer.resume() != 1 {
+                from_namespaces.insert(
+                    consumer.target.selection.namespace.clone(),
+                    consumer.resume(),
+                );
+            }
             let scope = consumer.scope();
             changed(progress, changes, |state| {
                 state.scopes.insert(

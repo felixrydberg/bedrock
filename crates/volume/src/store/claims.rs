@@ -31,6 +31,12 @@ pub(super) fn endings(ended: impl IntoIterator<Item = pb::Ending>, epoch: u64) -
     kept
 }
 
+/// Whether `actor` names another kind than the one its log here was written as (`WrongKind` in `volume.tla`, #243). A
+/// claim without an entry fixes nothing, so a slot that took one the quorum refused still takes the actor's own.
+fn wrong_kind(claim: &pb::ClaimRecord, actor: &Actor) -> bool {
+    claim.end.is_some() && claim.kind != actor.kind
+}
+
 impl Store {
     /// The tombstones of `[start, end)` (`end` 0 meaning 2⁶⁴) whose `DELETE` committed before `before_ms`, oldest
     /// first, at most [`MAX_LIMIT`]: each actor and its `DELETE` (S-05b).
@@ -100,7 +106,9 @@ impl Store {
             return Ok(refused);
         }
         let voting = !old.repaired;
-        let refused = if !voting {
+        let refused = if wrong_kind(&old, actor) {
+            Refusal::WrongKind
+        } else if !voting {
             Refusal::NotVoting
         } else if version < old.version {
             Refusal::StaleVersion
@@ -210,7 +218,9 @@ impl Store {
             .holder
             .as_ref()
             .filter(|h| *h != holder && !old.released && !lease_ended(&old));
-        let refused = if version < old.version {
+        let refused = if wrong_kind(&old, actor) {
+            Refusal::WrongKind
+        } else if version < old.version {
             Refusal::StaleVersion
         } else if epoch <= old.epoch {
             Refusal::StaleEpoch

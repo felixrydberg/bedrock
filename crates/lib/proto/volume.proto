@@ -30,7 +30,8 @@ service Volume {
   rpc Import(ImportRequest) returns (Answer);
 }
 
-// `kind` is a `bedrock_lib::actors::Kind`, used only as a metrics label.
+// `kind` is a `bedrock_lib::actors::Kind`. An actor keeps the kind its first entry was written as: its slots send alarm
+// Wakes with it, and refuse claims of any other (#243).
 message Actor { string namespace = 1; string id = 2; int32 kind = 3; }
 message Holder { string cell = 1; string host = 2; }
 
@@ -98,6 +99,8 @@ enum Refusal {
   NOT_IMPORTED = 8;
   // The actor is deleted: the slot holds its tombstone, and nothing else of it (S-05b).
   DELETED = 9;
+  // The slot's log holds the actor as another kind (#243).
+  WRONG_KIND = 10;
 }
 
 // The slot's state after the request.

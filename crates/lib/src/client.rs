@@ -39,8 +39,8 @@ pub const IDLE_TTL: Duration = Duration::from_secs(10 * 60);
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long one hop of an event to an actor of `kind` may take. A D1 query runs for up to [`crate::d1::TIMEOUT`] and then
-/// commits; a Durable Object's host stops an event at its wall-time limit (S-26), which must reach the caller first;
-/// every other event keeps the control deadline.
+/// commits; a Durable Object's host stops an event at its wall-time limit (S-26), which should reach the caller
+/// first (a cold start before a long event can end the hop first, with a transport error); every other event keeps the control deadline.
 pub fn event_timeout(kind: i32) -> Duration {
     if kind == Kind::D1 as i32 {
         crate::d1::TIMEOUT + 3 * TIMEOUT
