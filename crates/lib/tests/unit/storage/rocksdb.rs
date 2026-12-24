@@ -343,6 +343,80 @@ fn a_restore_lasts_through_a_reopen() {
     assert_eq!(engine.get(b"new"), Ok(Some(b"1".to_vec())));
 }
 
+/// Makes RocksDB fail to write every `OPTIONS` file but the next `allowed`, as on a full disk (#265): it writes one after
+/// every change to the column families, which that failure does not undo. Dropping the directories frees the space.
+#[allow(clippy::disallowed_methods)] // test fault injection adds directories to the instance's files
+fn block_options(engine: &RocksDbAdapter, allowed: u64) -> Vec<TempDir> {
+    let path = engine.db.path();
+    let last = std::fs::read_dir(path)
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            let digits: String = name.chars().filter(char::is_ascii_digit).collect();
+            digits.parse::<u64>().ok()
+        })
+        .max()
+        .unwrap();
+    (last + 1 + allowed..last + 40)
+        .map(|n| {
+            tempfile::Builder::new()
+                .prefix(&format!("OPTIONS-{n:06}.dbtmp"))
+                .rand_bytes(0)
+                .tempdir_in(path)
+                .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn a_restore_that_fails_on_a_full_disk_can_be_retried() {
+    let mut harness = Rocks::default();
+    let source = harness.open();
+    source.put(b"new", b"1").unwrap();
+    let mut failures = 0;
+    for allowed in 0..6 {
+        let engine = harness.open();
+        engine.put(b"old", b"1").unwrap();
+
+        let blocked = block_options(&engine, allowed);
+        for _ in 0..3 {
+            let restored = engine.restore(&*source.snapshot().unwrap());
+            failures += u32::from(restored.is_err());
+            let holds = |key: &[u8]| engine.get(key).unwrap().is_some();
+            assert_ne!(holds(b"old"), holds(b"new"), "{allowed}: {restored:?}");
+            assert!(restored.is_err() || holds(b"new"));
+        }
+        drop(blocked);
+
+        engine.restore(&*source.snapshot().unwrap()).unwrap();
+        engine.put(b"later", b"1").unwrap();
+        let engine = reopened(engine);
+        assert_eq!(engine.get(b"old"), Ok(None));
+        assert_eq!(engine.get(b"new"), Ok(Some(b"1".to_vec())));
+        assert_eq!(engine.get(b"later"), Ok(Some(b"1".to_vec())));
+    }
+    assert!(failures > 0, "nothing failed");
+}
+
+/// A drop that fails outright still loses the handle, so the engine moves on and says that it needs a restart (#265).
+#[test]
+fn a_restore_that_cannot_drop_the_old_data_asks_for_a_restart() {
+    let mut harness = Rocks::default();
+    let source = harness.open();
+    source.put(b"new", b"1").unwrap();
+    let engine = harness.open();
+    engine.db.drop_cf(DATA).unwrap();
+
+    engine.restore(&*source.snapshot().unwrap()).unwrap_err();
+
+    assert_eq!(engine.get(b"new"), Ok(Some(b"1".to_vec())));
+    let again = engine.restore(&*source.snapshot().unwrap()).unwrap_err();
+    assert!(again.to_string().contains("restart"), "{again}");
+    let engine = reopened(engine);
+    engine.restore(&*source.snapshot().unwrap()).unwrap();
+    assert_eq!(engine.get(b"new"), Ok(Some(b"1".to_vec())));
+}
+
 #[test]
 fn a_restore_retries_with_leftover_column_families() {
     let mut harness = Rocks::default();
