@@ -694,6 +694,64 @@ async fn a_connection_is_bound_once_and_not_missing_before_its_answer() {
     );
 }
 
+/// A Gateway that stops while the 101 is on its way does not call the connection missing: the object would forget it, and
+/// never hear that its client left.
+#[tokio::test]
+async fn a_connection_is_not_missing_while_its_101_is_on_its_way() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let owner = owner(Limits::default());
+    // Too small for the 101, so that it waits for the client to read.
+    let (mut client, server) = tokio::io::duplex(16);
+    let gateway = owner.clone();
+    let service = hyper::service::service_fn(move |request| {
+        let gateway = gateway.clone();
+        async move {
+            let bound = gateway.clone();
+            let serve = move |_, connection: pb::SocketConnection| async move {
+                let bind = pb::SocketBind {
+                    actor: Some(actor()),
+                    id: connection.id,
+                };
+                bound.bind(Request::new(bind)).await?;
+                Ok((hyper::Response::default(), true))
+            };
+            gateway.upgrade("tenant", request, serve).await
+        }
+    });
+    tokio::spawn(
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(server), service)
+            .with_upgrades(),
+    );
+    client
+        .write_all(
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+              Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut answer = vec![client.read_u8().await.unwrap()];
+    let id = {
+        let mut state = owner.state();
+        let (id, entry) = state.connections.iter_mut().next().unwrap();
+        entry.closing = true;
+        id.clone()
+    };
+    let unavailable = pb::SocketOutcome::Unavailable as i32;
+    assert_eq!(lookup(&owner, &id).await.outcome, unavailable);
+    while !answer.ends_with(b"\r\n\r\n") {
+        answer.push(client.read_u8().await.unwrap());
+    }
+    assert!(answer.starts_with(b"HTTP/1.1 101"));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while lookup(&owner, &id).await.outcome == unavailable {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the client has its 101");
+}
+
 /// A client that is gone without a FIN is dropped after two silent periods; one that only answers pings stays.
 #[tokio::test]
 async fn silent_clients_are_dropped_and_idle_ones_kept() {

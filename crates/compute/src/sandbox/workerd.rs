@@ -807,8 +807,16 @@ async fn send(
 }
 
 fn headers(map: &hyper::HeaderMap) -> Vec<pb::Header> {
+    // Those that `Connection` names are hop-by-hop too.
+    let named: Vec<&str> = map
+        .get_all("connection")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(',').map(str::trim))
+        .collect();
     map.iter()
         .filter(|(name, _)| !hop(name.as_str()))
+        .filter(|(name, _)| !named.iter().any(|n| name.as_str().eq_ignore_ascii_case(n)))
         .filter_map(|(name, value)| {
             Some(pb::Header {
                 name: name.to_string(),

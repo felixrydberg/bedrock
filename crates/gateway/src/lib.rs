@@ -904,20 +904,23 @@ pub async fn run(config: GatewayConfig) -> Result<(), ConfigError> {
         }
     };
     admin.set_ready(false);
-    // While the internal listener still serves the objects' callbacks.
     let sockets = gateway.sockets();
-    tokio::join!(
-        async {
-            if let Some(sockets) = sockets {
-                sockets.drain().await;
-            }
-        },
-        async {
-            if let Some(session) = session {
-                session.drain().await;
-            }
-        },
-    );
+    let drained = async {
+        tokio::join!(
+            async {
+                if let Some(sockets) = sockets {
+                    sockets.drain().await;
+                }
+            },
+            async {
+                if let Some(session) = session {
+                    session.drain().await;
+                }
+            },
+        );
+    };
+    // The objects' callbacks may still need a new connection.
+    server.serve_while(drained).await;
     server.close().await;
     public.abort();
     tracing::info!("shutting down");

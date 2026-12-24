@@ -2184,7 +2184,7 @@ export class Room extends DurableObject {
     refused(() => this.ctx.acceptWebSocket(new WebSocketPair()[1]));
     for (const tag of ["red", "big", "none"]) server.send(`${tag} ${(await this.ctx.getWebSockets(tag)).length}`);
     server.send(`${tries} ${(await this.ctx.getWebSockets()).length} ${server.readyState}`);
-    return new Response(null, { status: 101, webSocket: client, headers: { "x-room": "1" } });
+    return new Response(null, { status: 101, webSocket: client, headers: { "x-room": "1", connection: "x-hop", "x-hop": "1" } });
   }
   async alarm() { await this.tell("alarm"); }
   async webSocketClose(ws, code, reason, wasClean) {
@@ -2203,6 +2203,7 @@ export default {
     const answer = await env.ROOM.get(env.ROOM.idFromName("r")).fetch(request);
     // A Worker may wrap the answer, as long as it keeps the socket.
     if (!answer.webSocket) return new Response(`${answer.status}`);
+    if (request.headers.get("x-own")) return new Response(null, { status: 101, webSocket: new WebSocketPair()[0] });
     return new Response(null, { status: 101, webSocket: answer.webSocket, headers: { ...Object.fromEntries(answer.headers), "x-worker": "1" } });
   },
 };
@@ -2408,7 +2409,7 @@ async fn socket_handlers_run_through_workerd() {
     assert_eq!(response.status, 101);
     let names: Vec<_> = response.headers.iter().map(|h| &h.name[..]).collect();
     assert!(
-        names.contains(&"x-room") && !names.contains(&UPGRADED),
+        names.contains(&"x-room") && !names.contains(&UPGRADED) && !names.contains(&"x-hop"),
         "{names:?}"
     );
     assert_eq!(
@@ -2442,6 +2443,25 @@ async fn socket_handlers_run_through_workerd() {
     assert!(
         names.contains(&"x-object") && names.contains(&"x-worker"),
         "{names:?}"
+    );
+    // Not with a socket of its own.
+    let Call::Fetch(mut own) = request("GET", "https://do/ws", "") else {
+        unreachable!()
+    };
+    own.headers.push(pb::Header {
+        name: "x-own".into(),
+        value: "1".into(),
+    });
+    own.socket = Some(Box::new(pb::SocketConnection {
+        id: "own".into(),
+        ..Default::default()
+    }));
+    let ran = loaded
+        .call(&Target::Worker, Call::Fetch(own), host.clone())
+        .await;
+    assert!(
+        matches!(ran, Err(Error::Handler(ref e)) if e.contains("a 101 answer needs")),
+        "{ran:?}"
     );
     for (path, id) in [("/ws", None), ("/plain", Some("stub"))] {
         let (ran, _) = upgrade(&Target::Worker, path, id).await;

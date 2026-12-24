@@ -45,7 +45,7 @@ struct Connection {
     /// The object that accepted it.
     actor: Option<pb::Actor>,
     tenant: String,
-    /// The client gets its 101, or has it.
+    /// The client has its 101.
     open: bool,
     attachment: Vec<u8>,
     last: (u64, u64),
@@ -281,18 +281,12 @@ impl Sockets {
         })
     }
 
-    /// Marks connection `id` as open and returns its object, if one accepted it. One that object has closed, or this
+    /// The object that accepted connection `id`, if its client is to get the 101. One that object has closed, or this
     /// Gateway's stop, still opens, so that the client gets the code; one whose queue overflowed does not.
-    fn answered(&self, id: &str) -> Option<pb::Actor> {
-        let mut state = self.state();
-        let entry = state.connections.get_mut(id)?;
-        if *entry.stop.borrow() {
-            return None;
-        }
-        let actor = entry.actor.clone()?;
-        entry.open = true;
-        entry.heard = bedrock_lib::monotonic_now();
-        Some(actor)
+    fn accepted(&self, id: &str) -> Option<pb::Actor> {
+        let state = self.state();
+        let entry = state.connections.get(id)?;
+        entry.actor.clone().filter(|_| !*entry.stop.borrow())
     }
 
     /// Serves a client's WebSocket upgrade: `serve` runs the request with the connection reserved for it, and says
@@ -327,7 +321,7 @@ impl Sockets {
             let response = match running.await {
                 Ok((response, true)) => match switching(handshake, response, head.headers()) {
                     Ok(response) => {
-                        opened = owner.answered(&id);
+                        opened = owner.accepted(&id);
                         if opened.is_some() {
                             Ok(response)
                         } else {
@@ -346,6 +340,11 @@ impl Sockets {
                 && sent
                 && let Ok(Ok(transport)) = tokio::time::timeout(wait, upgrade).await
             {
+                // Not before: until the client has its 101, a lookup must not call the connection missing.
+                if let Some(entry) = owner.state().connections.get_mut(&id) {
+                    entry.open = true;
+                    entry.heard = bedrock_lib::monotonic_now();
+                }
                 let terminal = owner
                     .run(
                         actor.clone(),
@@ -375,7 +374,6 @@ impl Sockets {
         let actor = {
             let mut state = self.state();
             state.connections.get_mut(&connection.id).and_then(|entry| {
-                entry.open = false;
                 entry.closing = true;
                 entry.actor.clone()
             })

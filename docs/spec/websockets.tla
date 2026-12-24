@@ -20,7 +20,7 @@ Effect == [event : Events, socket : Connections]
 Pair(e, c) == [event |-> e, socket |-> c]
 VARIABLE s
 vars == <<s>>
-Init == s = [boot |-> [g \in Gateways |-> 0], allocated |-> Connections \ {"c3"},
+Init == s = [boot |-> [g \in Gateways |-> 0], stopping |-> {}, allocated |-> Connections \ {"c3"},
     live |-> Connections \ {"c3"}, accepted |-> {}, attachments |-> Connections \ {"c3"},
     roster |-> {}, retired |-> {}, view |-> {}, actor |-> "serving", epoch |-> 1,
     scope |-> 0, serial |-> 0, phase |-> [e \in Events |-> "new"], at |-> [e \in Events |-> 0],
@@ -34,10 +34,14 @@ Init == s = [boot |-> [g \in Gateways |-> 0], allocated |-> Connections \ {"c3"}
     gated |-> TRUE, bound |-> TRUE, retained |-> TRUE, isolated |-> TRUE, validInput |-> TRUE, admitted |-> TRUE]
 
 Idle == s.scope = 0 /\ s.accepting = {}
+\* A stopping Gateway keeps its sockets until their objects were told, but takes no
+\* callback for them: it is closing them.
+Closing(c) == Owner(c) \in s.stopping
+Stop(g) == /\ g \notin s.stopping /\ s' = [s EXCEPT !.stopping = @ \cup {g}]
 \* The accepting event's last step before its commit. The first object to bind keeps the ID.
-Bind(c) == /\ s.actor = "serving" /\ Idle /\ c \in s.live /\ s.slot[c] = "free"
+Bind(c) == /\ s.actor = "serving" /\ Idle /\ c \in s.live /\ ~Closing(c) /\ s.slot[c] = "free"
            /\ s' = [s EXCEPT !.slot[c] = "target", !.accepting = {c}]
-BindOther(c) == /\ c \in s.live /\ s.slot[c] # "other"
+BindOther(c) == /\ c \in s.live /\ ~Closing(c) /\ s.slot[c] # "other"
                 /\ (s.slot[c] = "free" \/ Bug = "rebind")
                 /\ s' = [s EXCEPT !.slot[c] = "other"]
 \* A roster write abstracts one acknowledged, recovered actor-volume commit. The
@@ -45,7 +49,8 @@ BindOther(c) == /\ c \in s.live /\ s.slot[c] # "other"
 Register(c) == /\ s.actor = "serving" /\ c \in s.accepting
                /\ s' = [s EXCEPT !.roster = @ \cup {c}, !.view = @ \cup {c}, !.accepting = {}]
 AcceptFails == /\ s.accepting # {} /\ s' = [s EXCEPT !.accepting = {}]
-\* The client gets its 101, also to hear that the object has already closed it.
+\* The client has its 101, which a stopping Gateway and one whose object has already
+\* closed the socket send too, so that it hears the code.
 Accept(c) == /\ c \in s.live /\ c \notin s.accepted /\ (c \notin s.retired \/ c \in s.quit)
              /\ (c \in s.roster \/ c \in s.quit \/ Bug = "accept-before-commit")
              /\ s' = [s EXCEPT !.accepted = @ \cup {c}, !.opened = @ \cup {c}]
@@ -79,7 +84,7 @@ Wake == /\ s.actor \in {"sleeping", "fenced"} /\ s.scope = 0 /\ s.epoch < MaxEpo
 Fence == /\ s.actor = "serving"
          /\ s' = [s EXCEPT !.actor = "fenced", !.view = {}, !.accepting = {}]
 Restart(g) == /\ s.boot[g] = 0
-              /\ s' = [s EXCEPT !.boot[g] = 1,
+              /\ s' = [s EXCEPT !.boot[g] = 1, !.stopping = @ \ {g},
                    !.live = {c \in @ : Owner(c) # g},
                    !.accepted = {c \in @ : Owner(c) # g},
                    !.ending = {c \in @ : Owner(c) # g},
@@ -93,10 +98,12 @@ Timeout(c) == /\ c \in s.roster
               /\ s' = [s EXCEPT !.roster = IF Bug = "timeout-prune" THEN @ \ {c} ELSE @,
                    !.view = IF Bug = "timeout-prune" THEN @ \ {c} ELSE @,
                    !.retained = @ /\ Bug # "timeout-prune"]
-\* Only a certified owner's NotFound proves this exact ID absent. The Gateway keeps
-\* answering for an unanswered socket until its object was told.
-NotFound(c) == /\ c \in s.roster /\ c \notin s.live /\ Idle
-               /\ (c \notin s.ending \/ c \in s.opened \/ Bug = "prune-abandoned")
+\* Only a certified owner's NotFound proves this exact ID absent, or closing after its
+\* client had the 101. The Gateway keeps answering for an unanswered socket until its
+\* object was told, also while it stops.
+NotFound(c) == /\ c \in s.roster /\ Idle
+               /\ \/ c \notin s.live /\ (c \notin s.ending \/ c \in s.opened \/ Bug = "prune-abandoned")
+                  \/ c \in s.live /\ Closing(c) /\ (c \in s.opened \/ Bug = "early-open")
                /\ s.actor = "serving"
                /\ s' = [s EXCEPT !.roster = @ \ {c}, !.view = @ \ {c}, !.retired = @ \cup {c}]
 
@@ -137,7 +144,7 @@ Receive(p, g, claim) ==
     /\ LET c == p.socket
            correctOwner == g = Owner(c) /\ claim = "target" /\ Birth(c) = s.boot[g] /\ s.slot[c] = "target"
            newer == Stamp(p) > s.highest[c]
-           accepts == /\ c \in (IF Bug = "miss-pending" THEN s.accepted ELSE s.live)
+           accepts == /\ ~Closing(c) /\ c \in (IF Bug = "miss-pending" THEN s.accepted ELSE s.live)
                       /\ (Bug = "unchecked-owner" \/ correctOwner)
                       /\ (IF Bug = "event-only" THEN s.number[p.event] > LastNumber(c)
                           ELSE newer \/ Bug = "stale-callback")
@@ -149,9 +156,9 @@ Receive(p, g, claim) ==
             !.highest[c] = IF accepts THEN Stamp(p) ELSE @,
             !.live = @ \ close, !.accepted = @ \ close, !.attachments = @ \ close,
             !.ending = Ending(close \cap s.live),
-            !.reached = @ /\ (~(c \in s.live /\ correctOwner /\ newer) \/ accepts \/ c \in s.accepted),
+            !.reached = @ /\ (~(c \in s.live /\ ~Closing(c) /\ correctOwner /\ newer) \/ accepts \/ c \in s.accepted),
             !.bound = @ /\ (~accepts \/ (g = Owner(c) /\ claim = "target" /\ Birth(c) = s.boot[g])),
-            !.admitted = @ /\ (~(c \in s.accepted /\ correctOwner /\ newer) \/ accepts),
+            !.admitted = @ /\ (~(c \in s.accepted /\ ~Closing(c) /\ correctOwner /\ newer) \/ accepts),
             !.isolated = @ /\ close \subseteq {c}]
 Lost(p) == /\ p \in s.inflight /\ s' = [s EXCEPT !.inflight = @ \ {p}]
 UnknownInput == /\ s.inputs[1] = 1 /\ 1 \notin s.unknownInputs
@@ -169,14 +176,14 @@ Deliver(c) == /\ Len(s.queues[c]) > 0 /\ (c \in s.accepted \/ Bug = "output-befo
 Next == \/ \E c \in Connections : Bind(c) \/ BindOther(c) \/ Register(c) \/ Accept(c) \/ Timeout(c) \/ NotFound(c)
                                       \/ Retire(c) \/ Deliver(c) \/ Drop(c) \/ Tell(c) \/ TellLost(c)
         \/ AcceptFails \/ Sleep \/ Wake \/ Fence \/ Replacement \/ UnknownInput \/ ReplayInput
-        \/ \E g \in Gateways : Restart(g)
+        \/ \E g \in Gateways : Restart(g) \/ Stop(g)
         \/ \E e \in Events : Begin(e) \/ Commit(e) \/ End(e)
              \/ (\E result \in {"ok", "failed", "cancelled"} : Finish(e, result))
              \/ (\E c \in Connections : Stage(e, c) \/ Emit(e, c))
         \/ \E p \in Effect : Lost(p) \/ UnknownOutput(p) \/ ReplayOutput(p)
              \/ (\E g \in Gateways, claim \in {"target", "other"} : Receive(p, g, claim))
 Spec == Init /\ [][Next]_vars
-TypeOK == /\ s.boot \in [Gateways -> 0..1] /\ s.allocated \subseteq Connections
+TypeOK == /\ s.boot \in [Gateways -> 0..1] /\ s.stopping \subseteq Gateways /\ s.allocated \subseteq Connections
           /\ s.live \subseteq s.allocated /\ s.accepted \subseteq s.live /\ s.attachments \subseteq Connections
           /\ s.roster \subseteq Connections /\ s.retired \subseteq Connections /\ s.view \subseteq Connections
           /\ s.actor \in {"serving", "sleeping", "fenced"} /\ s.epoch \in 1..MaxEpoch

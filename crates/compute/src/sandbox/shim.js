@@ -79,6 +79,9 @@ export default {
     try {
       const response = await current.run(call, () => dispatch(meta, request, env.BEDROCK, call));
       const status = response?.status ?? 204;
+      if (status === 101 && !call.accepted && !passed.has(response.webSocket)) {
+        throw new TypeError("a 101 answer needs the WebSocket of an object's answer, or one accepted with ctx.acceptWebSocket()");
+      }
       const body = NULL_BODY.includes(status) || !response.body ? null : await bounded(response);
       // The output gate: the response leaves only after every op of this call has finished.
       await settle(call);
@@ -189,6 +192,9 @@ async function socketEvent(o, { id, kind, text, attachment, tags, code, reason }
   if (kind === CLOSE) await o.instance.webSocketClose?.(ws, code, reason, true);
   else await o.instance.webSocketError?.(ws, new Error("the WebSocket was lost"));
 }
+
+// The WebSockets of the objects' 101 answers: a Worker may wrap such an answer, but not replace its socket.
+const passed = new WeakSet();
 
 // The tags of each socket the object holds.
 const tagged = new WeakMap();
@@ -633,6 +639,7 @@ function stub(binding, id, call) {
         if (!response.headers.has(UPGRADED)) return response;
         // The object accepted the client's WebSocket. The pair only stands for it: returning this answer passes it on.
         const answer = new Response(null, { status: 101, webSocket: new WebSocketPair()[0], headers: response.headers });
+        passed.add(answer.webSocket);
         answer.headers.delete(UPGRADED);
         return answer;
       })();

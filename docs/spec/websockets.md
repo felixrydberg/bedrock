@@ -37,9 +37,12 @@ binds it at its Gateway (`Bind`, once: `BindOther` is refused), then commits it 
 the roster with its own writes (`Register`). Output can go to it from then on and
 waits at the Gateway, so a later event cannot miss a client that is still waiting
 for its 101. If that event fails (`AcceptFails`), the object never had the socket. A
-client that is gone before its 101 is reported once to the object that bound its
-socket (`Tell`), and the Gateway keeps the connection until then: a lookup before
-that answers unavailable, not missing.
+client that is gone before its 101 is reported at most once to the object that bound
+its socket (`Tell`), and the Gateway keeps the connection until then: a lookup before
+that answers unavailable, not missing, also while the Gateway stops (`Stop`). Like
+every end event, this one is best effort: if no holder can be reached within
+`recovery_ms`, it is lost (`TellLost`), and a later lookup removes the roster entry
+without a handler call.
 
 An explicit actor close retires its ID even while the owner is unreachable.
 The physical socket may remain open temporarily, but later input for that ID
@@ -78,7 +81,7 @@ The invariants have deliberate negative controls registered in `scripts/tlc.sh`:
 | `output-before-101` | `AnsweredFirst` |
 | `rebind` | `SlotKept` |
 | `silent-abandon`, `early-terminal` | `EndedForgotten` |
-| `phantom-close`, `prune-abandoned` | `ToldOnce` |
+| `phantom-close`, `prune-abandoned`, `early-open` | `ToldOnce` |
 | `forget-roster` | `RecoveredRoster` |
 | `keep-attachment` | `AttachmentLifetime` |
 | `reuse-id` | `IncarnationSafe` |
@@ -123,8 +126,8 @@ fields use `bedrock_lib::websockets::Limits` defaults:
 
 The Gateway holds the sockets of its public listener's clients (`Sockets::upgrade`) and serves the internal
 `Sockets.Bind`, `Sockets.Lookup` and `Sockets.Apply` RPCs. Only Compute may call them, and none of them waits, so the
-Gateway does not limit how many run at once. It reads at most `effect_bytes` and 256 KiB for one call. A call ends
-after `callback_ms`, so what arrives within that second is about the most they hold together.
+Gateway does not limit how many run at once. It reads at most `effect_bytes` and 256 KiB for one call. Compute gives
+an `Apply` up after `callback_ms`; the Gateway itself sets no time limit.
 `Instance::event` carries typed socket events, ordinary requests and alarms through
 the existing actor gate; its borrowed socket context stages outgoing effects.
 The initial multi-service contract uses a test executor over real actor/volume
@@ -145,10 +148,10 @@ services.
    must be of the Worker's tenant, as for every stub call (#206).
 4. **101.** The Gateway answers it only if the object's host says that the event accepted the connection
    (`HttpResponse.accepted`). A 101 that a Worker makes up is an error. The Worker's headers go along, except the ones
-   that belong to the connection. A subprotocol that the client did not offer is a 502.
+   that belong to the connection. It may wrap the object's answer, but not replace its socket. A subprotocol that the client did not offer is a 502.
 
 A client that is gone before its 101 is an `ABANDONED` event: the object hears one `webSocketError`, and the socket
-leaves the roster. If the accepting event failed, nothing is called.
+leaves the roster. That is best effort, as above. If the accepting event failed, nothing is called.
 
 A stopping Gateway refuses new upgrades, closes its sockets with 1001 and waits at most 5 s for their objects to hear
 of it. Pings and their answers never reach the object, so they do not wake it. An open socket outlives the public
