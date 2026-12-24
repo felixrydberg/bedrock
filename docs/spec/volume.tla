@@ -46,16 +46,20 @@ slots == <<promise, log, st, sv, copied, reserved, fl, gone>>
 holders == <<phase, epoch, hv, granted, hlog, ackd>>
 vars == <<slots, holders, acked, cp, s3, maint, tv, jointDone, owed>>
 
-Nodes == {"a", "b", "c", "d"}
+\* The slots at a and b, which no change but "rewipe" tells apart. A config may make them model values and add
+\* SlotPerms to its symmetry.
+a == "a"
+b == "b"
+Nodes == {a, b, "c", "d"}
 \* Two slots that can both believe they are the maintainer; they track the commit point.
-Maintainers == {"a", "b"}
+Maintainers == {a, b}
 None == [e |-> 0, h |-> NoHost]
 Ballot(h) == [e |-> epoch[h], h |-> h]
 \* A log entry: the holder's ballot, and whether it is a DELETE.
 Entry(h, d) == [e |-> epoch[h], h |-> h, d |-> d]
 HasDel(L) == \E i \in DOMAIN L : L[i].d
 \* Slot positions: in a handoff or a wipe, d (or the repaired c) takes c's place.
-Pos(n) == CASE n = "a" -> 1 [] n = "b" -> 2 [] n = "c" -> 3
+Pos(n) == CASE n = a -> 1 [] n = b -> 2 [] n = "c" -> 3
                 [] n = "d" -> IF Change = "topology" THEN 4 ELSE 3
 \* Version 1 is the old slot set, 2 the joint transition, 3 the new set.
 Configs(v) == CASE v = 1 -> {{1, 2, 3}}
@@ -91,8 +95,8 @@ Moved(n) == LET h == promise[n].h IN
             /\ "c" \in granted[h]
 \* What a populating node copies from before it is ready.
 Sources(n) == CASE Change = "handoff" -> {"c"}
-                [] Change = "rewipe" -> {"a", "b", "c"} \ {n}
-                [] OTHER -> {"a", "b"}
+                [] Change = "rewipe" -> {a, b, "c"} \ {n}
+                [] OTHER -> {a, b}
 Max(x, y) == IF x > y THEN x ELSE y
 Min(x, y) == IF x < y THEN x ELSE y
 \* The holder's commit point: its last entry of its own epoch acknowledged at a quorum. Earlier
@@ -116,7 +120,7 @@ Init == /\ promise = [n \in Nodes |-> None] /\ log = [n \in Nodes |-> <<>>]
         /\ phase = [h \in Hosts |-> "idle"] /\ epoch = [h \in Hosts |-> 0] /\ hv = [h \in Hosts |-> 1]
         /\ granted = [h \in Hosts |-> {}] /\ hlog = [h \in Hosts |-> <<>>]
         /\ ackd = [h \in Hosts |-> [n \in Nodes |-> 0]]
-        /\ acked = {} /\ cp = [n \in Nodes |-> 0] /\ s3 = <<>> /\ maint = "a"
+        /\ acked = {} /\ cp = [n \in Nodes |-> 0] /\ s3 = <<>> /\ maint \in Maintainers
         /\ tv = 1 /\ jointDone = FALSE /\ owed = [n \in Nodes |-> {}]
 
 \* ---- Holder ----
@@ -276,7 +280,7 @@ Seal == /\ st["c"] = "leave" /\ st' = [st EXCEPT !["c"] = "seal"]
 \* that left membership is this step too: they replace one at a time, none while a range copies or
 \* heals (#77 / B-58), which only removes behaviours; "rewipe" checks a disk lost meanwhile.
 Wipe(n) == /\ \/ Change = "wipe" /\ n = "c"
-              \/ Change = "rewipe" /\ n \in {"b", "c"} /\ \A m \in Nodes : st[m] # "pop"
+              \/ Change = "rewipe" /\ n \in {b, "c"} /\ \A m \in Nodes : st[m] # "pop"
            /\ st[n] = "vote" /\ copied[n] = {}
            /\ st' = [st EXCEPT ![n] = "pop"] /\ promise' = [promise EXCEPT ![n] = None]
            /\ log' = [log EXCEPT ![n] = <<>>] /\ reserved' = [reserved EXCEPT ![n] = 0]
@@ -360,6 +364,7 @@ Next == \/ \E h \in Hosts : \/ Start(h) \/ Reserved(h)
         \/ StartHandoff \/ Seal \/ (\E n \in Nodes : Wipe(n)) \/ Begin \/ End
 Spec == Init /\ [][Next]_vars
 HostPerms == Permutations(Hosts)
+SlotPerms == HostPerms \cup Permutations({a, b})
 
 Ballots == [e : 0..MaxEpoch, h : Hosts \cup {NoHost}]
 Entries == [e : 0..MaxEpoch, h : Hosts \cup {NoHost}, d : BOOLEAN]
@@ -387,7 +392,7 @@ NeverLapsed == \A n \in Nodes, h \in Hosts : Live(h) /\ ackd[h][n] > 0 => promis
 NeverMovedOn == \A h \in Hosts : Live(h) /\ promise["c"] = Ballot(h) /\ st["d"] = "vote" => promise["d"].h = h
 \* State constraint of volume-lease-handoff-small: the range moves only after a commit, no holder stops, and
 \* nothing is flushed.
-Serving == /\ s3 = <<>> /\ maint = "a" /\ \A h \in Hosts : phase[h] \notin {"fenced", "released"}
+Serving == /\ s3 = <<>> /\ maint = a /\ \A h \in Hosts : phase[h] \notin {"fenced", "released"}
            /\ st["c"] = "vote" \/ acked # {}
 \* No holder serves the actor once its DELETE has committed (S-05b, #137).
 DeletedNeverServes == (\E x \in acked : x[2].d) => \A h \in Hosts : phase[h] # "open"
@@ -405,7 +410,7 @@ NoStaleAppend == [][\A x \in acked' \ acked, h \in Hosts :
                            => Len(hlog[h]) >= x[1] /\ hlog[h][x[1]] = x[2]]_vars
 \* An actor no holder ever touched votes at every slot that is not copying, however many slots lost
 \* their data: repairs alone never leave it short of a quorum (#77 / B-58).
-UntouchedVotes == (\A h \in Hosts : phase[h] = "idle") => \A n \in {"a", "b", "c"} : st[n] # "repaired"
+UntouchedVotes == (\A h \in Hosts : phase[h] = "idle") => \A n \in {a, b, "c"} : st[n] # "repaired"
 \* S3 holds only committed entries, in order.
 S3Committed == \A i \in 1..Len(s3) : \E x \in acked : x[1] = i /\ x[2] = s3[i]
 \* What a slot truncated is what S3 holds: reads of it go to S3 instead.
