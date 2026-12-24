@@ -15,11 +15,13 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use bedrock_compute::actors::volume::{Error, Host, Slot, Writer};
 use bedrock_lib::actors::SLOTS;
 use bedrock_lib::admin::Admin;
 use bedrock_lib::placement::{Directory, Owner, State};
 use bedrock_lib::storage::memory::MemoryEngine;
 use bedrock_lib::storage::sim::Fingerprint;
+use bedrock_lib::transport::{Peers as Calls, tls};
 use bedrock_lib::volume::volume_client::VolumeClient;
 use bedrock_lib::volume::volume_server::VolumeServer;
 use bedrock_lib::volume::{self as pb, Refusal};
@@ -27,9 +29,10 @@ use bedrock_sim::harness;
 use bedrock_volume::repair::{self, Peers, Repair, Source};
 use bedrock_volume::serve::{LEASE, Service};
 use bedrock_volume::store::Store;
+use madsim::net::NetSim;
 use madsim::rand::{Rng, thread_rng};
 use madsim::runtime::{Handle, NodeHandle};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio::time::{sleep, timeout};
 use tonic::Status;
 
@@ -907,4 +910,95 @@ fn a_deleted_actor_never_opens_again_through_appends_wipe_and_handoff_and_seeds_
         traces.len() < 2 || traces.windows(2).any(|w| w[0] != w[1]),
         "seeds should differ"
     );
+}
+
+/// The writer's slots at `nodes`.
+fn at(nodes: [usize; SLOTS]) -> [Slot; SLOTS] {
+    nodes.map(|i| Slot {
+        cell: CELLS[i].into(),
+        address: format!("{}:7000", IPS[i]),
+        identity: tls::Identity {
+            service: "volume".into(),
+            cell: CELLS[i].into(),
+            node_id: NAMES[i].into(),
+            host: IPS[i].into(),
+        },
+    })
+}
+
+fn compute(name: &str, ip: &str) -> NodeHandle {
+    let node = Handle::current().create_node();
+    node.name(name).ip(ip.parse().unwrap()).build()
+}
+
+fn host(name: &str) -> Arc<Host> {
+    let holder = pb::Holder {
+        cell: "cell-a".into(),
+        host: name.into(),
+    };
+    Host::start(Arc::new(Calls::new(&Admin::new())), holder)
+}
+
+/// #259: c's range moves to d while its holder has nothing to write, then a loses touch with the holder. c still answers
+/// the holder's heartbeats, but another host can claim the actor at a and d: the holder must have stopped by then.
+async fn moved_while_idle(cluster: Cluster) -> u64 {
+    let (first, second) = (
+        compute("idle-1", "10.0.0.11"),
+        compute("idle-2", "10.0.0.12"),
+    );
+    let (ready, idle) = oneshot::channel();
+    let stopped = first.spawn(async move {
+        let writer = Writer::open(host("idle-1"), actor(), at([A, B, C]), 0)
+            .await
+            .unwrap();
+        // Long enough for every slot to learn the commit point: nothing is left to send.
+        sleep(Duration::from_secs(3)).await;
+        let _ = ready.send(());
+        while writer.serving() {
+            sleep(Duration::from_millis(50)).await;
+        }
+        bedrock_lib::monotonic_now()
+    });
+    idle.await.unwrap();
+    cluster.set(C, &[(C, State::Leaving), (D, State::Populating)]);
+    let d = cluster.repair(D, None);
+    assert!(d.tick(&cluster.view(D), &BTreeMap::new()).await.unwrap());
+    cluster.set(D, &[(D, State::Ready)]);
+    // One moved range leaves the holder two slots, so it goes on.
+    sleep(Duration::from_secs(10)).await;
+    assert!(!stopped.is_finished(), "one moved range stopped its holder");
+    let net = NetSim::current();
+    net.clog_link(first.id(), cluster.nodes[A].id());
+    net.clog_link(cluster.nodes[A].id(), first.id());
+    let opened = second
+        .spawn(async move {
+            let host = host("idle-2");
+            for _ in 0..60 {
+                match Writer::open(host.clone(), actor(), at([A, B, D]), 0).await {
+                    Ok(_writer) => return bedrock_lib::monotonic_now(),
+                    Err(Error::Held(_) | Error::Unavailable(_)) => {
+                        sleep(Duration::from_millis(500)).await;
+                    }
+                    Err(error) => panic!("open failed: {error}"),
+                }
+            }
+            panic!("no other host opened within the retries");
+        })
+        .await
+        .unwrap();
+    let stopped = timeout(Duration::from_secs(20), stopped)
+        .await
+        .expect("the idle holder never stopped serving")
+        .unwrap();
+    assert!(
+        stopped <= opened,
+        "the idle holder served {:?} after another host opened",
+        stopped.duration_since(opened)
+    );
+    0
+}
+
+#[test]
+fn a_holder_stops_before_another_host_opens_at_a_moved_range() {
+    run(1, moved_while_idle);
 }

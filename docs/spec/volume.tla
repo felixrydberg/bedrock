@@ -30,7 +30,7 @@ EXTENDS Naturals, Sequences, FiniteSets, TLC
 \* claims of another kind than its writer's. The kind needs no variable: each append stores its
 \* holder's kind with the log.
 \* SlotLeases (#217) lets a lease end at one slot while its holder still serves on the others (Lapse,
-\* Prove); TRUE only in volume-lease, so the other configs keep their state spaces and the coarser Live.
+\* Prove); TRUE only in volume-lease and volume-lease-handoff, so the other configs keep their state spaces and the coarser Live.
 \* Messages are abstract. A grant the holder has received stays counted after the slot that sent
 \* it changes; a fenced holder's appends still arrive. A commit is acknowledged in the step whose
 \* fsync completes its quorum.
@@ -83,6 +83,12 @@ Live(h) == h # NoHost /\ phase[h] \in {"recover", "claimed", "open", "deleting"}
 \* With SlotLeases, a live holder's granted set is the slots it counts: those whose heartbeats hold its
 \* lease. It stops counting a slot before the lease ends there, so slot n may then promise another.
 Lapsed(n) == SlotLeases /\ promise[n].h # NoHost /\ n \notin granted[promise[n].h]
+\* A moved range (#259): c answers its holder's heartbeats after its range moved to d, so the holder may
+\* count c a little longer. d takes no other claim until it cannot. Bug "moved-lease" does not wait.
+Moved(n) == LET h == promise[n].h IN
+            /\ SlotLeases /\ Change = "handoff" /\ Bug # "moved-lease" /\ n = "d" /\ h # NoHost
+            /\ Live(h) \/ phase[h] = "claiming"
+            /\ "c" \in granted[h]
 \* What a populating node copies from before it is ready.
 Sources(n) == CASE Change = "handoff" -> {"c"}
                 [] Change = "rewipe" -> {"a", "b", "c"} \ {n}
@@ -143,7 +149,7 @@ Reserved(h) == /\ phase[h] = "reserving" /\ Quorum(hv[h], granted[h])
 \* A late acceptance only moves the promise, so that slot can take the holder's appends.
 Grant(n, h) == /\ phase[h] \notin {"idle", "reserving", "fenced"} /\ TakesClaim(n)
                /\ epoch[h] > promise[n].e /\ hv[h] >= sv[n] /\ (Bug = "reserve-only" \/ ~WrongKind(n, h))
-               /\ promise[n].h = h \/ ~Live(promise[n].h) \/ Lapsed(n)
+               /\ promise[n].h = h \/ (~Moved(n) /\ (~Live(promise[n].h) \/ Lapsed(n)))
                /\ promise' = [promise EXCEPT ![n] = Ballot(h)] /\ sv' = [sv EXCEPT ![n] = hv[h]]
                /\ IF phase[h] = "claiming" /\ Voting(n)
                   THEN /\ granted' = [granted EXCEPT ![h] = @ \cup {n}]
@@ -164,8 +170,9 @@ Lapse(n, h) == /\ SlotLeases /\ Live(h) /\ n \in granted[h] /\ Quorum(hv[h], gra
                /\ UNCHANGED <<owed, slots, phase, epoch, hv, hlog, ackd, acked, cp, s3, maint, tv, jointDone>>
 \* Heartbeats reach n again, and n answers a claim sent since that it promises h's epoch: h counts it
 \* again. Bug "sticky-lease" counts a slot that promised it once, whatever it promised since; so does a
-\* proof sent before the heartbeats were back. Bug "unpromised-lease" counts one that never promised.
-Prove(n, h) == /\ SlotLeases /\ Live(h) /\ n \notin granted[h] /\ Takes(n)
+\* proof sent before the heartbeats were back. Bug "unpromised-lease" counts one that never promised. An
+\* owner that gave its range up proves nothing: bug "gone-proof" lets it answer from the promise it kept.
+Prove(n, h) == /\ SlotLeases /\ Live(h) /\ n \notin granted[h] /\ (Takes(n) \/ (Bug = "gone-proof" /\ n = "c"))
                /\ \/ promise[n] = Ballot(h)
                   \/ Bug = "sticky-lease" /\ ackd[h][n] > 0
                   \/ Bug = "unpromised-lease" /\ ackd[h][n] = 0
@@ -375,6 +382,8 @@ NoLostAck == /\ \A x, y \in acked : x[1] = y[1] => x[2] = y[2]
 OneWriter == Cardinality({h \in Hosts : phase[h] = "open"}) <= 1
 \* Reachability (SlotLeases): a slot promises another host while its live holder goes on without it.
 NeverLapsed == \A n \in Nodes, h \in Hosts : Live(h) /\ ackd[h][n] > 0 => promise[n] = Ballot(h)
+\* Reachability (SlotLeases): the new owner promises another host while the old owner's holder goes on.
+NeverMovedOn == \A h \in Hosts : Live(h) /\ promise["c"] = Ballot(h) /\ st["d"] = "vote" => promise["d"].h = h
 \* No holder serves the actor once its DELETE has committed (S-05b, #137).
 DeletedNeverServes == (\E x \in acked : x[2].d) => \A h \in Hosts : phase[h] # "open"
 \* Once an entry has committed, no later claim of another kind wins and none of its entries commits (#243).
