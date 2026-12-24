@@ -27,12 +27,25 @@ after a disk wipe. S-03 (#111), S-04 (#112) and S-06 (#114) implement it.
   that claim ended (#124 / S-16). The host says so only once its writer stopped answering: it fenced, or its claim
   failed. Two leftovers still over-approximate it: an ended claim not yet acknowledged, and the claims of a host that
   restarted.
-- **Leases per slot** (#217; `SlotLeases` is `TRUE` only in `volume-lease`). The other configs use the coarser premise
+- **Leases per slot** (#217; `SlotLeases` is `TRUE` only in `volume-lease` and
+  `volume-lease-handoff`). The other configs use the coarser premise
   above: no slot sees a live holder's lease end, so none promises another host while the holder runs. The code allows
   more. A slot that hears no heartbeat for 5 s may promise another host while the holder serves on with the other two.
   With `SlotLeases`, a live holder's `granted` is the set of slots it counts towards its lease. `Lapse` stops counting
   a slot, which may then promise another host. `Prove` counts it again, but only while it still promises the holder: in
-  the code, it answers a claim sent since its heartbeats came back. Only `Change = "none"` is checked this way.
+  the code, it answers a claim sent since its heartbeats came back.
+- **A range that moves under a lease** (#259, `volume-lease-handoff`). The old owner still answers the holder's
+  heartbeats, which name no range, and the new owner has never heard from the holder. So:
+  - The heartbeat answer counts the ranges the node ever sealed (`HeartbeatReply.seals`). The count changes in the same
+    durable step as the seal. When it changes, the host starts a new run of heartbeats, and its writers there repeat
+    their claims. A sealed range refuses the repeat, so the slot stops counting (`Prove` needs `Takes`).
+  - The new owner treats every holder in a range as live for 5 s after its copy ended (`Moved`). The holder counts the
+    old owner for at most 4 s after the seal, which came before the copy. The wait starts in the step that lets the
+    range answer, and a restarted node waits 5 s anyway.
+  - The wait is per range, so receiving many ranges in a row does not add up: an actor's slot refuses a takeover for at
+    most 5 s after each move of its own range, and its two other slots can take over meanwhile.
+  - The writer keeps the slots it opened with. One moved range leaves it two, and it goes on. After a second one it
+    stops, and the next event claims the actor where its slots are then.
 - **Maintainer.** Two slots (`a`, `b`) can each believe they are the maintainer. `OpenMaint` is SlateDB writer fencing:
   the newest opener fences the other. `Flush` appends one atomic batch to S3, up to the announced commit point.
 - **Backpressure and truncation** (S-05, #113; config `volume-truncate` only, so the other configs keep their state
@@ -110,6 +123,8 @@ Each deliberate bug in `scripts/tlc.sh` breaks the invariant named beside it:
 | `volume-kinds` | `reserve-only` | `KindKept` | Only the reservation checks the kind, not the claim |
 | `volume-lease` | `sticky-lease` | `OneWriter` | A slot counts towards a holder's lease because it promised the holder once, whatever it promised since |
 | `volume-lease` | `unpromised-lease` | `OneWriter` | A slot that never promised the holder counts towards its lease |
+| `volume-lease-handoff`, `-small` | `moved-lease` | `OneWriter` | The new owner of a range takes another claim while the holder still counts the old owner |
+| `volume-lease-handoff`, `-small` | `gone-proof` | `OneWriter` | An owner that gave its range up still proves the promise it kept |
 | `volume-delete-wipe`, `volume-delete-handoff`, `volume-delete-truncate` | `undelete` | `DeletedNeverServes` | A tombstoned slot grants claims as a blank slot |
 
 ## Bounds
@@ -125,6 +140,8 @@ The third epoch multiplies the state space, so each config gets the bounds its c
 | `volume-truncate` | truncate | 2 | 2 | Two entries let a slot match the holder's log in part and truncate in part |
 | `volume-kinds` | wipe | 2 | 1 | One claim per kind and its first entry are enough for all three bugs; the wipe checks that a copied log keeps its kind |
 | `volume-lease` | none | 2 | 2 | A second claim while the first holder serves, and room for its no-op after the first holder's entry |
+| `volume-lease-handoff` | handoff | 2 | 2 | As `volume-lease`, with the range moving at any point of either claim |
+| `volume-lease-handoff-small` | handoff | 2 | 2 | The same without flushes or a second maintainer (`Unflushed`), for a quicker run |
 | `volume-delete-wipe` | wipe | 2 | 2 | A `DELETE` around a wipe and the repair that copies its tombstone |
 | `volume-delete-handoff` | handoff | 2 | 2 | A `DELETE` around a range handoff |
 | `volume-delete-truncate` | truncate | 2 | 2 | A `DELETE` learned through a refused append, with truncation and skips |
