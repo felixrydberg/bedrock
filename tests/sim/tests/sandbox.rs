@@ -152,6 +152,7 @@ impl Services for Platform {
                 _ => Kind::Do,
             } as i32,
             owner: "tenant".into(),
+            region: String::new(),
         })
     }
     async fn active(&self, _: &str, min_revision: u64) -> Result<(String, u64), Error> {

@@ -75,6 +75,7 @@ use bedrock_lib::storage::namespace::NamespaceFactory;
 use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
 use bedrock_lib::transport::Peers;
 use bedrock_lib::volume as pb;
+use bedrock_lib::workflow;
 use bedrock_sim::harness;
 use bedrock_volume::{VolumeConfig, store};
 use futures_util::FutureExt;
@@ -868,6 +869,7 @@ async fn delete_databases(
     assert_eq!(overtaken.code(), tonic::Code::NotFound);
     trace.push("an interrupted delete finished".to_owned());
     delete_a_queue(&client).await;
+    list_instances(&client, &hosts).await;
     trace
 }
 
@@ -920,6 +922,95 @@ async fn delete_a_queue(client: &Client) {
         (status == 404).then_some(())
     })
     .await;
+}
+
+/// A workflow's instances are listed from its index actor (#294), which survives its hosts and answers only the owner.
+async fn list_instances(client: &Client, hosts: &BTreeMap<String, NodeHandle>) {
+    let minute = Duration::from_secs(60);
+    let record = ActorNamespace {
+        format_version: actors::FORMAT_VERSION,
+        worker: "worker".into(),
+        class: "Flow".into(),
+        kind: Kind::Workflow as i32,
+        owner: OWNER.into(),
+        region: "eu".into(),
+    };
+    let at = actor_ns_key("listed");
+    until("the workflow's record", minute, || {
+        put(&at, record.encode_to_vec(), "1")
+    })
+    .await;
+    let regions = BTreeMap::from([("eu".to_owned(), topology())]);
+    let index = workflow::index_actor(&regions, "eu", "listed").unwrap();
+    let request = |owner: &str, op| workflow::Request {
+        owner: owner.into(),
+        revision: 0,
+        op: Some(op),
+    };
+    let add = |owner: &str, id: &str, created_ms, age: Duration| {
+        let instance = Some(workflow::Entry {
+            id: id.into(),
+            created_ms,
+        });
+        let sent_ms = bedrock_lib::wall_ms() - age.as_millis() as u64;
+        let op = workflow::Op::Add(workflow::Add { instance, sent_ms });
+        request(owner, op).encode_to_vec()
+    };
+    for (id, created_ms) in [("first", 1), ("second", 2), ("third", 3), ("second", 2)] {
+        until("an add", minute, || async {
+            let add = add(OWNER, id, created_ms, Duration::ZERO);
+            bedrock_compute::bindings::call(client, index.clone(), add)
+                .await
+                .ok()
+        })
+        .await;
+    }
+    for refused in [
+        add(OTHER, "theirs", 4, Duration::ZERO),
+        add(OWNER, "late", 4, workflow::ADD_LIMIT * 2),
+    ] {
+        let answer = bedrock_compute::bindings::call(client, index.clone(), refused).await;
+        assert_eq!(answer.unwrap_err().code(), tonic::Code::FailedPrecondition);
+    }
+    let remove = request(OWNER, workflow::Op::Remove("third".into())).encode_to_vec();
+    until("a remove", minute, || async {
+        bedrock_compute::bindings::call(client, index.clone(), remove.clone())
+            .await
+            .ok()
+    })
+    .await;
+    for host in hosts.values() {
+        Handle::current().restart(host.id());
+    }
+
+    let all = [bedrock_gateway::workflows::READ];
+    let key = api_key(OWNER, &all, auth::Status::Active).await;
+    let other = api_key(OTHER, &all, auth::Status::Active).await;
+    let writer = api_key(
+        OWNER,
+        &[bedrock_gateway::workflows::WRITE],
+        auth::Status::Active,
+    )
+    .await;
+    let path = format!("{OWNER}/workflows/listed/instances?per_page=1");
+    let page = |path: String, key: String| async move {
+        until("a page of instances", minute, || async {
+            let (status, body) = call("GET", &path, &key, Json::Null).await?;
+            (status == 200).then_some(body)
+        })
+        .await
+    };
+    let first = page(path.clone(), key.clone()).await;
+    assert_eq!(first["result"][0]["id"], "first", "{first}");
+    let cursor = first["result_info"]["cursor"].as_str().unwrap();
+    let second = page(format!("{path}&cursor={cursor}"), key.clone()).await;
+    assert_eq!(second["result"][0]["id"], "second", "{second}");
+    assert_eq!(second["result_info"]["cursor"], Json::Null, "{second}");
+    let theirs = format!("{OTHER}/workflows/listed/instances");
+    let (status, _) = call("GET", &theirs, &other, Json::Null).await.unwrap();
+    assert_eq!(status, 404, "another tenant's workflow");
+    let (status, _) = call("GET", &path, &writer, Json::Null).await.unwrap();
+    assert_eq!(status, 403, "a key without workflows:read");
 }
 
 /// Creates `owner`'s database `name` through the public API, with one table and one row.
@@ -1281,10 +1372,12 @@ async fn delete_namespaces(
         class: "Object".into(),
         kind: Kind::Do as i32,
         owner: OWNER.into(),
+        region: String::new(),
     };
     // A Workflow's namespace. Written first, so that every replica has it by the time its delete is refused.
     let flows = ActorNamespace {
         kind: Kind::Workflow as i32,
+        region: "eu".into(),
         ..record.clone()
     };
     let key = actor_ns_key("flows");

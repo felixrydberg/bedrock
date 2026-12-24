@@ -13,7 +13,7 @@
 //! The public listener (`public_listen`, plain HTTP) has its own connection limit, so a public flood cannot starve the
 //! internal listener. Public deployment traffic needs no API key: a cell Gateway serves a deployment's assets and
 //! forwards to its Worker ([`deployments`], #98 / B-51, decision 17); an upper-tier Gateway answers 404. Requests for
-//! `api_host` do need one: they are Cloudflare's D1 API ([`d1`], #203 / S-11b; [`queues`], #264).
+//! `api_host` do need one: they are Cloudflare's D1 API ([`d1`], #203 / S-11b; [`queues`], #264; [`workflows`], #294).
 //!
 //! **Freshness.** A cell Gateway follows `auth/keys` and asks its relays every 5 seconds how current the writer's head
 //! is ([`bedrock_lib::relays::fresh`], `docs/spec/freshness.tla`). Without a proof younger than 30 seconds whose head
@@ -47,6 +47,7 @@ pub mod deployments;
 pub mod namespaces;
 pub mod queues;
 pub mod sockets;
+pub mod workflows;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;

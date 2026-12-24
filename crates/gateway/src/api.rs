@@ -1,5 +1,5 @@
 //! The management and data APIs of a cell Gateway, under the Cloudflare paths, on the public listener under the Host
-//! `api_host`: D1 ([`crate::d1`]), Queues ([`crate::queues`]) and `DELETE workers/durable_objects/namespaces/{id}` with
+//! `api_host`: D1 ([`crate::d1`]), Queues ([`crate::queues`]), Workflows ([`crate::workflows`]) and `DELETE workers/durable_objects/namespaces/{id}` with
 //! permission `workers:write` ([`crate::namespaces`], #245). Any other Host is deployment traffic
 //! ([`crate::deployments`]), whose paths these routes never shadow.
 //!
@@ -115,6 +115,10 @@ impl Api {
             ["queues", route @ ..] => (
                 "Queues",
                 self.queues(method, route, &parts.uri, body, &admit).await,
+            ),
+            ["workflows", route @ ..] => (
+                "Workflows",
+                self.workflows(method, route, &parts.uri, &admit).await,
             ),
             ["workers", "durable_objects", "namespaces", id]
                 if method == "DELETE" && self.writes.is_some() =>

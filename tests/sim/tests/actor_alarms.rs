@@ -824,6 +824,7 @@ export class Sleeper extends WorkflowEntrypoint {
                 class: "Sleeper".into(),
                 kind: Kind::Workflow as i32,
                 owner: "tenant".into(),
+                region: "eu".into(),
             })
         }
         async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
