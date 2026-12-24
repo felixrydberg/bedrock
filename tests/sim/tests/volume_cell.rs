@@ -836,6 +836,27 @@ async fn replaced_while_serving() -> Vec<String> {
         })
     };
     let old = find(&observer).await.unwrap();
+    // A slot reads the topology before it takes a claim. Another actor's claim gives v3 the route to Quicksilver, as a
+    // node that has served for a while has it; without one v3 refuses every claim once it is cut off.
+    let warm = old.clone();
+    observer
+        .spawn(async move {
+            let other = pb::Actor {
+                id: format!("eu_d{}a", "c".repeat(24)),
+                ..actor()
+            };
+            let holder = pb::Holder {
+                cell: CELL.into(),
+                host: "observer".into(),
+            };
+            let host = Host::start(Arc::new(Peers::new(&Admin::new())), holder);
+            let writer = Writer::open(host, other, warm, 0).await.unwrap();
+            // Long enough for the slot that was not needed to take the claim too.
+            sleep(Duration::from_secs(5)).await;
+            writer.release(0).await.unwrap();
+        })
+        .await
+        .unwrap();
     // Longer than a volume node takes to report the sizes that show its range whole.
     sleep(Duration::from_secs(40)).await;
     let net = NetSim::current();
