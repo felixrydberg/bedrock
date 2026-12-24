@@ -401,7 +401,8 @@ fn a_restore_that_fails_on_a_full_disk_can_be_retried() {
 /// A write that failed on a full disk leaves a torn record in the log. Opening reads the log only up to there, so a restore
 /// that kept using it lost its own records and every later write at the next restart (#265).
 #[test]
-#[allow(clippy::disallowed_methods)] // test fault injection damages the log and copies the files as a crash leaves them
+// Test fault injection damages the log and copies the files as a crash leaves them.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn a_restore_leaves_a_torn_log_behind() {
     let mut harness = Rocks::default();
     let engine = harness.open();
