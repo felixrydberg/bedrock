@@ -192,7 +192,6 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
     let (held_tx, mut held_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut repairing = std::pin::pin!(repairs(repair, assignments.clone(), held_tx));
     let mut published = Vec::new();
-    let mut reported = false;
     let mut shutdown = std::pin::pin!(node::shutdown_signal());
     loop {
         tokio::select! {biased;
@@ -207,12 +206,7 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
             },
             _=readiness.tick()=>{
                 // Nothing rebuilds this store: once it takes no more writes, only a restart helps (#270).
-                let health=store.health();
-                if let Err(error)=&health && !reported {
-                    tracing::error!(%error,"the volume store is unhealthy; restart this node");
-                    reported=true;
-                }
-                admin.set_ready(health.is_ok()&&session.ready());
+                admin.set_ready(store.health().is_ok()&&session.ready());
                 if let Err(error)=members.refresh(&session,&peers){
                     tracing::warn!(%error,"membership view unreadable");
                 }

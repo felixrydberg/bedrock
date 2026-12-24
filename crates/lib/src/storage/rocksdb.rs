@@ -259,8 +259,16 @@ impl RocksDbAdapter {
         let mut options = WriteOptions::default();
         options.set_sync(true);
         self.db.write_opt(batch, &options).map_err(|e| {
-            self.failed.store(true, Ordering::Release);
-            error(&self.instance, e)
+            let first = !self.failed.swap(true, Ordering::AcqRel);
+            let error = error(&self.instance, e);
+            if first {
+                tracing::error!(
+                    store = %self.instance,
+                    %error,
+                    "a write failed: this store refuses writes until its disk has space and it is rebuilt or the process restarts"
+                );
+            }
+            error
         })
     }
 
