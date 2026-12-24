@@ -20,7 +20,7 @@ pub const FENCE: Duration = Duration::from_secs(4);
 pub const WINDOW_ENTRIES: u64 = 128;
 /// Encoded bytes of uncommitted entries in flight.
 pub const WINDOW_BYTES: usize = bedrock_lib::kv::MAX_MESSAGE_BYTES;
-/// Current values plus the original retained event of a 100 MiB atomic KV bulk, including envelopes.
+/// A 100 MiB atomic KV bulk, including envelopes. It also bounds an actor's SQL transaction.
 pub const MAX_ENTRY_BYTES: usize = bedrock_lib::kv::MAX_ENTRY_BYTES;
 /// Pages one SQLite read miss fetches, aligned (user decision 2026-11-15).
 pub const CHUNK_PAGES: u32 = 64;
