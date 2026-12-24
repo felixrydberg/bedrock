@@ -18,7 +18,7 @@ use bedrock_gateway::GatewayConfig;
 use bedrock_lib::actors::{self, Dc, Kind, Topology, topology_key};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::Client;
-use bedrock_lib::kv::{self, Lifecycle, Record};
+use bedrock_lib::kv::{self, Record};
 use bedrock_lib::node::ServiceConfig;
 use bedrock_lib::placement::{Owner, State};
 use bedrock_lib::replication::pb as rpb;
@@ -256,7 +256,6 @@ fn record() -> Record {
         storage: format!("kv/{NS}"),
         storage_bytes: Some(1 << 20),
         cache_ttl_seconds: 60,
-        state: Lifecycle::Active as i32,
         created_at: 1,
         ..Default::default()
     }

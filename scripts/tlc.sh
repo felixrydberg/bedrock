@@ -189,6 +189,9 @@ kv_actor-spread minimum ReadMinimum
 kv_actor-spread expired ReadVisibility
 kv_actor-spread none SpreadAgree
 kv_admission admin-bypass PurgeAuthorized
+kv_admission tenant-bypass PurgeAuthorized
+kv_admission record-first RecordOutlivesData
+kv_admission revive TombstoneFinal
 kv_admission stale-floor KnownDeletionFences
 publisher unconditional NoLostUpdate
 deploy redeploy LiveHeld
