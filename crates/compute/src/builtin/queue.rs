@@ -466,7 +466,10 @@ impl Instance for Actor {
                 self.apply(&record, now, |tx| report(tx, &outcome, &record, now))
                     .await?;
             }
-            None => return Err(Error::Handler("an empty queue request".into())),
+            // Compute's admission takes it before the actor wakes.
+            Some(Op::Purge(_)) | None => {
+                return Err(Error::Handler("an empty queue request".into()));
+            }
         }
         Ok(Vec::new())
     }
@@ -597,6 +600,7 @@ async fn consume(
             worker: worker.into(),
             deployment: String::new(),
             min_revision: 0,
+            owner: Some(owner.into()),
         })
         .await;
     let mut instance = started.map_err(|error| match error {
@@ -606,7 +610,7 @@ async fn consume(
         // Whatever else kept it from starting: its messages keep their attempts.
         error => Error::Refused(error.to_string()),
     })?;
-    instance.queue(owner, batch).await
+    instance.queue(batch).await
 }
 
 #[cfg(test)]
