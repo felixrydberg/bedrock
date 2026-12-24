@@ -99,6 +99,8 @@ jobs:
           shared-key: madsim
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The next step's selection, whose crates are built without the features that only bedrock-sim turns on.
+      - run: cargo clippy --workspace --exclude bedrock-sim --exclude bedrock-compute --lib --tests -- -D warnings
       # The crates' own tests, some of which only exist in this build. Some of compute's block on a real runtime, which
       # madsim does not support; the check job runs them.
       - run: cargo test --workspace --exclude bedrock-sim --exclude bedrock-compute --lib --tests --no-fail-fast
