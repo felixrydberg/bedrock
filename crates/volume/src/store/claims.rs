@@ -51,7 +51,7 @@ impl Store {
             .unwrap_or_else(PoisonError::into_inner) = Some((asked, spans));
     }
 
-    /// Fails once the relays may have given the actor's range to another node without this one hearing of it (`Expire`
+    /// Fails once the relays may have given the actor's range to another node without this one hearing of it (`Replace`
     /// in `volume.tla`, #268). Checked right before the write, so a request that waited for the actor counts too.
     fn check_confirmed(&self, actor: &Actor) -> Result<(), Error> {
         let confirmed = self

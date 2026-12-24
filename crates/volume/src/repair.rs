@@ -47,7 +47,7 @@ pub const CONFIRMED: Duration = Duration::from_secs(20);
 /// range's owner. First that owner's [`CONFIRMED`] runs out: no confirmation asked for after the replacement names it.
 /// Then the longest claim attempt at the hosts does. A grant the lost copy gave an attempt still in flight is then at a
 /// peer too, or that attempt never completes a quorum. Without the wait, two losses let two holders claim one epoch
-/// (`volume.tla` `Held`, bug "unheld", #77 / B-58), and so does one replaced owner that still answers (`Expire`, bugs
+/// (`volume.tla` `Held`, bug "unheld", #77 / B-58), and so does one replaced owner that still answers (`Replace`, bugs
 /// "unconfirmed" and "early-copy", #268).
 pub const HOLD: Duration = Duration::from_secs(60);
 const _: () = assert!(HOLD.as_millis() >= CONFIRMED.as_millis() + pb::CLAIM_ATTEMPT.as_millis());
