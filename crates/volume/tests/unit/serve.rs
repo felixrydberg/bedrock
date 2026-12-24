@@ -108,6 +108,77 @@ async fn a_received_range_refuses_another_hosts_claim_for_one_lease() {
     assert_eq!(refused(2).await, pb::Refusal::None);
 }
 
+/// #268: without a recent confirmation from the relays, another node may have the range, so a slot promises nothing new.
+/// Its holder goes on: it appends, and a repeated claim still answers what the slot promised it.
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_range_takes_no_new_reservation_or_claim() {
+    use crate::repair::CONFIRMED;
+    let service = service(State::Ready);
+    let holder = pb::Holder {
+        cell: "cell-1".into(),
+        host: "h".into(),
+    };
+    let reserve = async |epoch| {
+        let request = pb::ReserveRequest {
+            actor: Some(actor()),
+            epoch,
+            version: 0,
+        };
+        let answer = service.reserve(Request::new(request)).await;
+        answer.map(|a| a.into_inner().refused).map_err(|e| e.code())
+    };
+    let claim = async |epoch| {
+        let request = pb::ClaimRequest {
+            actor: Some(actor()),
+            holder: Some(holder.clone()),
+            epoch,
+            version: 0,
+        };
+        let answer = service.claim(Request::new(request)).await;
+        answer.map(|a| a.into_inner().refused).map_err(|e| e.code())
+    };
+    let none = Ok(pb::Refusal::None as i32);
+    let now = bedrock_lib::monotonic_now;
+    let hash = Actor::new(&actor()).unwrap().hash();
+
+    service.store.confirm(now(), Vec::new());
+    assert_eq!(reserve(1).await, Err(Code::Unavailable), "never confirmed");
+    // The time counts from the question, not from its answer.
+    let asked = now();
+    tokio::time::sleep(CONFIRMED - Duration::from_millis(1)).await;
+    service.store.confirm(asked, vec![(0, 0)]);
+    assert_eq!(reserve(1).await, none);
+    assert_eq!(claim(1).await, none);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(reserve(2).await, Err(Code::Unavailable));
+    assert_eq!(claim(2).await, Err(Code::Unavailable));
+    let stale = Ok(pb::Refusal::StaleEpoch as i32);
+    assert_eq!(
+        claim(1).await,
+        stale,
+        "a repeated claim promises nothing new"
+    );
+    let append = pb::AppendRequest {
+        actor: Some(actor()),
+        holder: Some(holder.clone()),
+        epoch: 1,
+        entries: vec![pb::Entry {
+            seq: 1,
+            epoch: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let answer = service.append(Request::new(append)).await.unwrap();
+    assert_eq!(answer.into_inner().refused, pb::Refusal::None as i32);
+    // Another range of this node is confirmed, this one is not.
+    service.store.confirm(now(), vec![(hash + 1, 0), (0, hash)]);
+    assert_eq!(reserve(2).await, Err(Code::Unavailable));
+    service.store.confirm(now(), vec![(hash, hash + 1)]);
+    assert_eq!(reserve(2).await, none);
+    assert_eq!(claim(2).await, none);
+}
+
 /// #124 / S-16: a heartbeat acknowledges the endings it recorded or has no use for, and leaves one it could not write
 /// with the host, which resends it.
 #[tokio::test]

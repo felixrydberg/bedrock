@@ -3,6 +3,9 @@
 //! - **Owner check.** A node serves an actor only while its cell's `volume` directory lists it as a `ready` or
 //!   `leaving` owner of the range holding the actor's hash, and, once [`Service::with_repair`] gates it, while it holds a
 //!   complete copy of that range (#114 / S-06): a `populating` owner, or one that lost its disk, may lack the data.
+//! - **Confirmation.** A node cut off from its relays goes on serving from its last directory, although another node may
+//!   have its ranges by now. So it takes a new reservation or claim only while a majority of the relays confirmed the
+//!   range within [`crate::repair::CONFIRMED`] (#268). Appends, reads and heartbeats need no confirmation.
 //! - **Repair.** `Repair` serves a copy only of a range this node holds. With `seal` it must be the range's `leaving`
 //!   owner, and it seals the span before the first record goes out.
 //! - **Leases.** Each Compute host heartbeats once per second; an actor's lease is live while its holder's host was seen
@@ -169,6 +172,10 @@ pub(crate) fn status(error: store::Error) -> Status {
         store::Error::Sealed => Status::unavailable(
             "a range handoff sealed this slot; its new owner serves it once ready",
         ),
+        // The host counts it as a slot that did not answer: it needs the other two, and tries again.
+        store::Error::Unconfirmed => {
+            Status::unavailable("the relays have not confirmed this slot's range lately")
+        }
         store::Error::Storage(error) => match error {
             bedrock_lib::storage::StorageError::Corruption(_) => {
                 Status::data_loss(error.to_string())

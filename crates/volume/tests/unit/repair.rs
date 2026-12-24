@@ -222,7 +222,7 @@ impl Peers for Nobody {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_fresh_store_given_a_range_again_repairs_its_old_copy() {
     // A cell's first owner holds its range at generation 1, with an actor in it.
     let target = source();
@@ -236,11 +236,8 @@ async fn a_fresh_store_given_a_range_again_repairs_its_old_copy() {
         }],
     )]);
     let generations = BTreeMap::from([(0, BTreeMap::from([("d".to_owned(), 2)]))]);
-    let held = Repair::new(target.clone(), Arc::new(Nobody), "d", "cell-c")
-        .tick(&ready, &generations)
-        .await
-        .unwrap();
-    assert!(held);
+    let repair = Repair::new(target.clone(), Arc::new(Nobody), "d", "cell-c");
+    assert!(held_after_hold(&repair, &ready, &generations).await);
     assert_eq!(target.held().generation(0, 0), Some(2));
     assert!(
         target.repaired().overlaps(0, 0),
@@ -250,7 +247,7 @@ async fn a_fresh_store_given_a_range_again_repairs_its_old_copy() {
     assert!(records.is_empty(), "the stale copy is gone");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_revoked_copy_leaves_the_range_untrusted_and_a_later_ready_range_repairs() {
     // A fresh store's handoff copy is revoked partway: part of the leaving owner's actor is left behind, unheld.
     let (target, held) = copied(true).await;
@@ -264,11 +261,8 @@ async fn a_revoked_copy_leaves_the_range_untrusted_and_a_later_ready_range_repai
         }],
     )]);
     let generations = BTreeMap::from([(0, BTreeMap::from([("d".to_owned(), 2)]))]);
-    let held = Repair::new(target.clone(), Arc::new(Nobody), "d", "cell-c")
-        .tick(&ready, &generations)
-        .await
-        .unwrap();
-    assert!(held);
+    let repair = Repair::new(target.clone(), Arc::new(Nobody), "d", "cell-c");
+    assert!(held_after_hold(&repair, &ready, &generations).await);
     assert!(
         target.repaired().overlaps(0, 0),
         "the range is repaired, not trusted"
@@ -301,7 +295,7 @@ async fn a_cell_s_first_owner_holds_its_range_without_a_repair() {
 /// Seed 16 (#85 / B-59): a bootstrap owner that forgot one range still holds a range it never held without a repair,
 /// while the forgotten range repairs. Before, the forget made the whole store untrusted, and two such owners of one
 /// range each waited on the other as a repair source.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_forgotten_range_leaves_a_never_held_range_trusted() {
     let target = Arc::new(Store::new(Arc::new(MemoryEngine::new("volume"))));
     decide(&target, &Directory::new(), "d").unwrap();
@@ -319,16 +313,15 @@ async fn a_forgotten_range_leaves_a_never_held_range_trusted() {
         (0, BTreeMap::from([("d".to_owned(), 2)])),
         (half, BTreeMap::from([("d".to_owned(), 2)])),
     ]);
-    let held = Repair::new(target.clone(), Arc::new(Nobody), "d", "cell-c")
-        .tick(&ready, &generations)
-        .await
-        .unwrap();
-    assert!(held);
+    let repair = Repair::new(target.clone(), Arc::new(Nobody), "d", "cell-c");
+    assert!(repair.tick(&ready, &generations).await.unwrap());
     assert_eq!(target.held().generation(half, 0), Some(2));
     assert!(
         !target.repaired().overlaps(half, 0),
         "the never-held range is trusted"
     );
+    tokio::time::sleep(HOLD).await;
+    assert!(repair.tick(&ready, &generations).await.unwrap());
     assert_eq!(target.held().generation(0, half), Some(2));
     assert!(
         target.repaired().overlaps(0, half),
@@ -441,7 +434,7 @@ async fn repaired_from(peers: Two) -> Arc<Store> {
     target
 }
 
-/// A repair that could lift the range mark copies only [`HOLD`] after its first try, so a claim attempt in flight at the
+/// A repair copies only [`HOLD`] after its first try, so a claim attempt in flight at the
 /// loss has finished or given up and any grant the lost copy gave it is at a peer too (`volume.tla` `Held`, bug
 /// "unheld", #77 / B-58). Needs a paused clock.
 async fn held_after_hold(
