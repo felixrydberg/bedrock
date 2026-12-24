@@ -681,9 +681,9 @@ impl Rebuilder {
         Ok(widened)
     }
 
-    /// Removes every revision of the range subscriptions overlapping `ranges` from `engine`, whose records there were
+    /// Removes the stored progress of the range subscriptions overlapping `ranges` from `engine`, whose records there were
     /// discarded (#103 / B-62): a subscription started later, after a restart say, then bootstraps instead of resuming
-    /// from a position whose data is gone.
+    /// from a position whose data is gone. The marks that the ranges are held stay, which tell them from new ones (#227).
     pub fn forget(&self, engine: &dyn StorageEngine, ranges: &[Range]) -> StorageResult<()> {
         let prefix = format!("relay:range:{}:", self.dataset);
         let markers = engine.snapshot()?.revisions_in(&[prefixed(&prefix)])?;
@@ -700,7 +700,6 @@ impl Rebuilder {
             for name in [names.active, names.revision, names.pending] {
                 batch.delete_revision(name);
             }
-            batch.delete_revision(name);
         }
         engine.write(batch)
     }
@@ -708,8 +707,8 @@ impl Rebuilder {
     /// Abandons each subscription's current coverage, recovers it from a new bootstrap, and returns once every one is
     /// validated again: bootstrap checksum verified, then confirmed through the relay's head. With `ranges`, only the
     /// range subscriptions overlapping them. The caller bounds the wait. A range no subscription covers waits for
-    /// nothing: its data was discarded and [`Rebuilder::forget`] removed its markers, so this node no longer holds it
-    /// and a later subscription bootstraps it (#103 / B-62).
+    /// nothing: its data was discarded and its progress with it, so a later subscription bootstraps it (#103 / B-62): the
+    /// range's marker says so after [`Rebuilder::forget`], and [`crate::health::storage::EMPTIED`] after a wipe (#227).
     pub async fn rebuild(&self, ranges: &[Range]) {
         let mut generation = 0;
         self.rebuilds.update(|requested| {
