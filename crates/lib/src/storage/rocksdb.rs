@@ -7,6 +7,7 @@
 //! [`StorageEngine::restore`] moves to a new generation of both column families, because a damaged table file can only leave
 //! with its column family: range deletes hide its records, and every later compaction would read the bad block and fail.
 //! Dropping the old `data` column family is the commit, so the lowest generation with both column families is current.
+//! A failed restore can leave column families that only opening can drop, so each attempt takes a new generation (#265).
 //!
 //! A rebuild of part of the instance (#103 / B-62) finds damage with RocksDB's `VerifyChecksum`, which reads every table
 //! file directly: scans are served from the block cache and skip range-deleted blocks, so they miss damage that the next
@@ -16,7 +17,7 @@
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use ::rocksdb::checkpoint::Checkpoint;
@@ -62,6 +63,10 @@ pub struct RocksDbAdapter {
     db: Db,
     cf_options: Options,
     generation: RwLock<u64>,
+    /// The highest generation a restore tried since opening.
+    tried: AtomicU64,
+    /// A failed restore left a complete generation below the next one, which opening would take for the current one.
+    needs_restart: AtomicBool,
     /// Background errors counted before the last restore, which removed whatever caused them.
     restored_errors: AtomicU64,
 }
@@ -120,13 +125,15 @@ impl RocksDbAdapter {
             .iter()
             .filter(|cf| *cf != "default" && !current.contains(cf))
         {
-            db.drop_cf(cf).map_err(|e| error(&instance, e))?;
+            drop_cf(&db, cf).map_err(|e| error(&instance, e))?;
         }
         Ok(RocksDbAdapter {
             instance,
             db,
             cf_options,
             generation: RwLock::new(generation),
+            tried: AtomicU64::new(generation),
+            needs_restart: AtomicBool::new(false),
             restored_errors: AtomicU64::new(0),
         })
     }
@@ -162,9 +169,6 @@ impl RocksDbAdapter {
     fn fill(&self, next: u64, from: &dyn Snapshot) -> StorageResult<()> {
         let (data, revisions) = (name(DATA, next), name(REVISIONS, next));
         for cf in [&data, &revisions] {
-            if self.db.cf_handle(cf).is_some() {
-                self.db.drop_cf(cf).map_err(|e| error(&self.instance, e))?;
-            }
             self.db
                 .create_cf(cf, &self.cf_options)
                 .map_err(|e| error(&self.instance, e))?;
@@ -423,23 +427,37 @@ impl StorageEngine for RocksDbAdapter {
 
     fn restore(&self, from: &dyn Snapshot) -> StorageResult<()> {
         let mut generation = self.generation.write().unwrap();
+        if self.needs_restart.load(Ordering::Relaxed) {
+            return Err(StorageError::Unavailable(ErrorContext {
+                engine: ENGINE,
+                instance: self.instance.clone(),
+                file: Some(self.db.path().display().to_string()),
+                partition: None,
+                detail: "a failed restore left data that only a restart of this node removes"
+                    .into(),
+            }));
+        }
         // Read first: an error during the restore may come from the new generation.
         let errors = self.background_errors()?;
-        let (old, next) = (*generation, *generation + 1);
-        let committed = self.fill(next, from).and_then(|()| {
-            self.db
-                .drop_cf(&name(DATA, old))
-                .map_err(|e| error(&self.instance, e))
-        });
-        if let Err(failed) = committed {
-            // Opening drops these too, so only the first error matters.
-            let _ = self.db.drop_cf(&name(DATA, next));
-            let _ = self.db.drop_cf(&name(REVISIONS, next));
+        // ponytail: each attempt on a full disk can leave an empty column family until the next open; retries back off.
+        let next = self.tried.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Err(failed) = self.fill(next, from) {
+            let (data, revisions) = (name(DATA, next), name(REVISIONS, next));
+            let created = self.db.cf_handle(&data).is_some();
+            let kept = [data, revisions].map(|cf| drop_cf(&self.db, &cf).is_err());
+            if created && kept == [true, true] {
+                self.needs_restart.store(true, Ordering::Relaxed);
+            }
             return Err(failed);
         }
-        *generation = next;
+        let old = std::mem::replace(&mut *generation, next);
+        // Even a failed drop loses the handle, so the old generation is unreadable from here on.
+        if let Err(e) = drop_cf(&self.db, &name(DATA, old)) {
+            self.needs_restart.store(true, Ordering::Relaxed);
+            return Err(error(&self.instance, e));
+        }
         self.restored_errors.store(errors, Ordering::Relaxed);
-        if let Err(error) = self.db.drop_cf(&name(REVISIONS, old)) {
+        if let Err(error) = drop_cf(&self.db, &name(REVISIONS, old)) {
             tracing::warn!(%error, "old revisions stay until the next open");
         }
         Ok(())
@@ -546,6 +564,17 @@ impl StorageEngine for RocksDbAdapter {
             partition: None,
             detail: format!("{n} background errors since the last restore"),
         }))
+    }
+}
+
+/// Drops `cf`. RocksDB writes its `OPTIONS` file after the drop took effect, so failing at that is no failure to drop.
+fn drop_cf(db: &Db, cf: &str) -> Result<(), ::rocksdb::Error> {
+    match db.drop_cf(cf) {
+        Err(e) if e.as_ref().contains("Unable to persist options") => {
+            tracing::warn!(%cf, error = %e, "dropped a column family without saving the options");
+            Ok(())
+        }
+        result => result,
     }
 }
 
