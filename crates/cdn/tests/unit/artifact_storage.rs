@@ -22,17 +22,29 @@ struct Damaged {
     /// Every read fails while set.
     broken: std::sync::atomic::AtomicBool,
     reads: AtomicUsize,
+    /// Listings, one for each time a rebuild empties the cache.
+    listings: AtomicUsize,
+    /// A put stores its bytes only once it gets a permit, while this is set.
+    gate: Option<tokio::sync::Semaphore>,
+    /// The same for a read, before it returns.
+    read_gate: Option<tokio::sync::Semaphore>,
 }
 
 #[async_trait]
 impl CacheStorage for Damaged {
     async fn put(&self, hash: &Hash, body: Body) -> StorageResult<()> {
         let bytes = collect(body).await?;
+        if let Some(gate) = &self.gate {
+            gate.acquire().await.unwrap().forget();
+        }
         self.artifacts.lock().unwrap().insert(*hash, bytes);
         Ok(())
     }
     async fn get(&self, hash: &Hash) -> StorageResult<Option<Body>> {
         self.reads.fetch_add(1, Ordering::Relaxed);
+        if let Some(gate) = &self.read_gate {
+            gate.acquire().await.unwrap().forget();
+        }
         if self.broken.load(Ordering::Relaxed) {
             return Err(StorageError::IoError(error_context(
                 "cache",
@@ -62,7 +74,12 @@ impl CacheStorage for Damaged {
         Ok(())
     }
     fn inventory(&self) -> StorageResult<Vec<(Hash, u64)>> {
-        unreachable!()
+        self.listings.fetch_add(1, Ordering::Relaxed);
+        let artifacts = self.artifacts.lock().unwrap();
+        Ok(artifacts
+            .iter()
+            .map(|(h, b)| (*h, b.len() as u64))
+            .collect())
     }
     fn usage(&self) -> StorageResult<u64> {
         unreachable!()
@@ -220,6 +237,206 @@ async fn repeated_corruption_quarantines_the_cache_and_reads_bypass_it() {
         artifacts.inventory(),
         Err(StorageError::Unavailable(_))
     ));
+}
+
+/// `cache` in front of an S3 holding `pages`, rebuilt in the background.
+async fn rebuilt(
+    cache: &Arc<Damaged>,
+    pages: &[&'static [u8]],
+) -> (Arc<Artifacts>, Arc<StorageHealth>) {
+    let admin = Admin::new();
+    let health = StorageHealth::new(&admin);
+    let artifacts = Arc::new(Artifacts::new(
+        Arc::new(S3::new(Arc::new(InMemory::new()), None)),
+        cache.clone(),
+        health.clone(),
+    ));
+    for page in pages {
+        artifacts
+            .upload(body(Bytes::from_static(page)))
+            .await
+            .unwrap();
+    }
+    artifacts
+        .clone()
+        .rebuild(&bedrock_lib::reconciliation::Metrics::new(&admin), 7);
+    (artifacts, health)
+}
+
+fn quarantine(health: &StorageHealth, hash: &Hash) {
+    let error = StorageError::IoError(error_context("cache", hash, "read failed"));
+    for _ in 0..CONSECUTIVE_FAILURES {
+        health.report_contained(DATASET, LAYER, &error);
+    }
+    assert_eq!(health.state(DATASET, LAYER), Some(State::Unhealthy));
+}
+
+/// #222: a quarantined cache is emptied and serves again without a restart, and every read on the way is verified.
+#[tokio::test(start_paused = true)]
+async fn a_quarantined_cache_is_emptied_and_serves_again() {
+    let cache = Arc::new(Damaged::default());
+    let (artifacts, health) = rebuilt(&cache, &[b"page", b"other"]).await;
+    let (page, other) = (Hash::of(b"page"), Hash::of(b"other"));
+    read(&artifacts, &other).await;
+    read(&artifacts, &page).await;
+    cache.damaged.store(true, Ordering::Relaxed);
+    for _ in 0..CONSECUTIVE_FAILURES {
+        assert_eq!(read(&artifacts, &page).await.as_deref(), Some(&b"page"[..]));
+    }
+    assert!(health.unhealthy().contains(DATASET));
+    cache.damaged.store(false, Ordering::Relaxed);
+
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    assert!(health.unhealthy().is_empty(), "healthy without a restart");
+    assert!(
+        artifacts.inventory().unwrap().is_empty(),
+        "nothing from before the quarantine is kept"
+    );
+    // S3 fills it again, and then it serves.
+    assert_eq!(read(&artifacts, &page).await.as_deref(), Some(&b"page"[..]));
+    let served = artifacts.lookup(&page).await.unwrap();
+    assert_eq!(served.as_deref(), Some(&b"page"[..]));
+}
+
+/// Reads `page` once a second for `seconds`. Returns when each rebuild ran, in seconds from the first, and for how many
+/// seconds the node was healthy.
+async fn rebuilds(
+    cache: &Damaged,
+    artifacts: &Artifacts,
+    health: &StorageHealth,
+    seconds: u64,
+) -> (Vec<u64>, u64) {
+    let page = Hash::of(b"page");
+    let (mut at, mut healthy) = (Vec::new(), 0);
+    let mut seen = cache.listings.load(Ordering::Relaxed);
+    for second in 0..seconds {
+        assert_eq!(read(artifacts, &page).await.as_deref(), Some(&b"page"[..]));
+        healthy += u64::from(health.unhealthy().is_empty());
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let now = cache.listings.load(Ordering::Relaxed);
+        if now != seen {
+            at.push(second);
+            seen = now;
+        }
+    }
+    let first = at.first().copied().unwrap_or(0);
+    (at.iter().map(|second| second - first).collect(), healthy)
+}
+
+/// The waits between rebuilds, each at most a few seconds over what is `expected`.
+fn assert_waits(at: &[u64], expected: &[u64]) {
+    let waits: Vec<u64> = at.windows(2).map(|w| w[1] - w[0]).collect();
+    assert_eq!(waits.len(), expected.len(), "{waits:?}");
+    for (wait, expected) in waits.iter().zip(expected) {
+        assert!((*expected..=expected + 3).contains(wait), "{waits:?}");
+    }
+}
+
+/// A cache that always fails is rebuilt after waits that double up to [`REBUILD_AT_MOST`], so its node is healthy only
+/// rarely, and nothing it damaged is served.
+#[tokio::test(start_paused = true)]
+async fn a_cache_that_keeps_failing_is_rebuilt_ever_more_rarely() {
+    let cache = Arc::new(Damaged::default());
+    cache.damaged.store(true, Ordering::Relaxed);
+    let (artifacts, health) = rebuilt(&cache, &[b"page"]).await;
+    let (at, healthy) = rebuilds(&cache, &artifacts, &health, 12_000).await;
+    assert_waits(&at, &[60, 120, 240, 480, 960, 1920, 3600, 3600]);
+    assert!(healthy < 120, "healthy for {healthy} of 12000 s");
+}
+
+/// Only [`HEALTHY_FOR`] in service makes the next failure a first one again, rebuilt at once and then a minute later.
+#[tokio::test(start_paused = true)]
+async fn a_long_healthy_period_resets_the_wait() {
+    let cache = Arc::new(Damaged::default());
+    let (artifacts, health) = rebuilt(&cache, &[b"page"]).await;
+    let set_damaged = |damaged| cache.damaged.store(damaged, Ordering::Relaxed);
+    let run = |seconds| rebuilds(&cache, &artifacts, &health, seconds);
+    set_damaged(true);
+    assert_waits(&run(500).await.0, &[60, 120, 240]);
+
+    // One more rebuild, then half an hour of health: too short, so the next wait doubles again.
+    set_damaged(false);
+    assert_eq!(run(480 + 1800).await.0.len(), 1);
+    set_damaged(true);
+    assert_waits(&run(2000).await.0, &[1920]);
+
+    set_damaged(false);
+    assert_eq!(run(3600 + 3700).await.0.len(), 1);
+    set_damaged(true);
+    assert_waits(&run(300).await.0, &[60, 120]);
+}
+
+/// A fill under way when the cache was quarantined ends before the cache is emptied, and none starts until it is back
+/// in service.
+#[tokio::test(start_paused = true)]
+async fn no_fill_lands_in_a_cache_being_rebuilt() {
+    let cache = Arc::new(Damaged {
+        gate: Some(tokio::sync::Semaphore::new(0)),
+        ..Damaged::default()
+    });
+    let (artifacts, health) = rebuilt(&cache, &[]).await;
+    let (early, late) = (Hash::of(b"early"), Hash::of(b"late"));
+    let filling = tokio::spawn({
+        let artifacts = artifacts.clone();
+        async move { artifacts.fill(&early, Bytes::from_static(b"early")).await }
+    });
+    tokio::task::yield_now().await;
+    quarantine(&health, &early);
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    assert_eq!(
+        health.state(DATASET, LAYER),
+        Some(State::Rebuilding),
+        "waits for the fill"
+    );
+    // Neither waits for the gate: a cache out of service takes no fill.
+    artifacts.fill(&late, Bytes::from_static(b"late")).await;
+    let streamed = artifacts
+        .fill_stream(&late, body(Bytes::from_static(b"late")))
+        .await;
+    assert!(matches!(streamed, Err(StorageError::Unavailable(_))));
+
+    cache.gate.as_ref().unwrap().add_permits(1);
+    filling.await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(health.state(DATASET, LAYER), Some(State::Healthy));
+    assert!(artifacts.inventory().unwrap().is_empty());
+}
+
+/// Reads under way when the cache was quarantined end before it is emptied, and their failures, however many, do not
+/// quarantine it again: they say nothing about the emptied cache.
+#[tokio::test(start_paused = true)]
+async fn late_read_failures_do_not_quarantine_a_rebuilt_cache() {
+    let cache = Arc::new(Damaged {
+        read_gate: Some(tokio::sync::Semaphore::new(0)),
+        broken: true.into(),
+        ..Damaged::default()
+    });
+    let (artifacts, health) = rebuilt(&cache, &[]).await;
+    let page = Hash::of(b"page");
+    let late = CONSECUTIVE_FAILURES as usize;
+    let reads: Vec<_> = (0..=late)
+        .map(|_| {
+            let artifacts = artifacts.clone();
+            tokio::spawn(async move { artifacts.lookup(&page).await })
+        })
+        .collect();
+    tokio::task::yield_now().await;
+    quarantine(&health, &page);
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    let gate = cache.read_gate.as_ref().unwrap();
+    gate.add_permits(late);
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    assert_eq!(
+        health.state(DATASET, LAYER),
+        Some(State::Rebuilding),
+        "waits for the last read"
+    );
+    gate.add_permits(1);
+    for read in reads {
+        assert!(read.await.unwrap().is_err());
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(health.state(DATASET, LAYER), Some(State::Healthy));
 }
 
 #[tokio::test]
@@ -637,6 +854,31 @@ async fn failed_filesystem_writes_account_for_the_surviving_destination() {
     }
 }
 
+/// A replacement that cannot make room leaves the old file listed, so a rebuild that empties the cache finds it (#222).
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // the test makes an artifact file undeletable
+async fn a_replacement_that_cannot_make_room_keeps_the_old_file_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Filesystem::open(dir.path(), 1).unwrap();
+    let (stuck, hash) = (Hash::of(b"stuck"), Hash::of(b"artifact"));
+    let large = body(Bytes::from(vec![0; 700 << 10]));
+    cache.put(&stuck, large).await.unwrap();
+    cache
+        .put(&hash, body(Bytes::from_static(b"old")))
+        .await
+        .unwrap();
+    let file = dir.path().join("files").join(stuck.to_string());
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+
+    let larger = body(Bytes::from(vec![0; 600 << 10]));
+    let failed = cache.put(&hash, larger).await;
+    assert!(matches!(failed, Err(StorageError::IoError(_))));
+    assert!(cache.get(&hash).await.unwrap().is_some(), "still readable");
+    assert_eq!(cache.size(&hash).await.unwrap(), Some(3));
+    assert_eq!(cache.usage().unwrap(), (700 << 10) + 3);
+}
+
 /// A file removed outside the cache reads as a miss and is no longer listed.
 #[tokio::test]
 #[allow(clippy::disallowed_methods)] // the test removes an artifact file
@@ -832,7 +1074,9 @@ async fn origins_keep_each_upload_and_delete_one_version_alone() {
     let hash = Hash::of(&bytes);
     let memory = Memory::default();
     for _ in 0..2 {
-        Origin::put(&memory, &hash, bytes.clone()).await.unwrap();
+        Origin::put_bytes(&memory, &hash, bytes.clone())
+            .await
+            .unwrap();
     }
     assert_eq!(memory.versions(&hash), [2; 2]);
     for object in Object::of(hash) {
@@ -857,7 +1101,7 @@ async fn origins_keep_each_upload_and_delete_one_version_alone() {
 
     let s3 = S3::new(Arc::new(InMemory::new()), None);
     for _ in 0..2 {
-        s3.put(&hash, bytes.clone()).await.unwrap();
+        s3.put_bytes(&hash, bytes.clone()).await.unwrap();
     }
     assert_eq!(listed(&s3).await, [artifact, manifest]);
     for object in [artifact, manifest] {
@@ -879,7 +1123,7 @@ async fn a_racing_publish_writes_its_own_version_of_both_objects() {
     let hash = Hash::of(&bytes);
     let mut tags = Vec::new();
     for _ in 0..2 {
-        s3.put(&hash, bytes.clone()).await.unwrap();
+        s3.put_bytes(&hash, bytes.clone()).await.unwrap();
         for object in Object::of(hash) {
             let meta = store.head(&object.path().into()).await.unwrap();
             tags.push(meta.e_tag.unwrap());

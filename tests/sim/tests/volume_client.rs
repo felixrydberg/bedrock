@@ -6,6 +6,8 @@
 //! - A claim at an epoch not reserved at a quorum never opens: with one slot repaired and one down, no slot is claimed.
 //! - Reads never return state older than the commit point, while the nearest slot falls behind.
 //! - Deleting an actor whose holder crashed mid-commit waits out its lease, and no later claim opens it (#137 / S-05b).
+//! - Two slots that hold an actor as another kind refuse a claim at once; one with an entry that never committed does not
+//!   keep the actor from opening (#243).
 //! - A seed replays its trace.
 //!
 //! The simulated network has no TLS, so calls carry no `Caller`; `crates/volume/tests/unit/serve.rs` checks callers.
@@ -123,7 +125,7 @@ async fn open(host: &Arc<Host>, actor: pb::Actor) -> Writer {
 fn change(key: &str, n: u64) -> Vec<pb::Change> {
     vec![pb::Change {
         key: key.as_bytes().to_vec(),
-        value: Some(n.to_be_bytes().to_vec()),
+        value: Some(n.to_be_bytes().to_vec().into()),
     }]
 }
 
@@ -234,10 +236,25 @@ async fn cut_off(fingerprint: &Fingerprint, next: &mut usize) {
         let writer = open(&host, actor(case)).await;
         writer.commit(change("k", 1), None, 1).await.unwrap();
         let _ = ready.send(());
-        while writer.serving() {
-            sleep(Duration::from_millis(50)).await;
-        }
-        let fenced = bedrock_lib::monotonic_now();
+        let serving = async {
+            while writer.serving() {
+                sleep(Duration::from_millis(50)).await;
+            }
+            bedrock_lib::monotonic_now()
+        };
+        // A read in flight must not outlast the writer: the actor's next wake waits for it (#215).
+        let reading = async {
+            while writer.read(vec![b"k".to_vec()]).await.is_ok() {
+                sleep(Duration::from_millis(50)).await;
+            }
+            bedrock_lib::monotonic_now()
+        };
+        let (fenced, read_ended) = tokio::join!(serving, reading);
+        assert!(
+            read_ended <= fenced + Duration::from_millis(100),
+            "a read ended {:?} after its writer stopped",
+            read_ended.duration_since(fenced)
+        );
         let late = writer.commit(change("k", 2), None, 2).await;
         assert!(
             matches!(late, Err(Error::Fenced(_))),
@@ -280,6 +297,72 @@ async fn cut_off(fingerprint: &Fingerprint, next: &mut usize) {
         opened.duration_since(cut_at),
     ));
     NetSim::current().unclog_node(first.id());
+    Handle::current().kill(first.id());
+    Handle::current().kill(second.id());
+}
+
+/// Two slots lose touch with an idle holder in turn, each for longer than a lease, and promise another host meanwhile.
+/// Heartbeats the first one answers again must not keep the holder serving once the other host opens.
+async fn moved_on(fingerprint: &Fingerprint, next: &mut usize, nodes: &[NodeHandle]) {
+    let case = *next;
+    *next += 1;
+    let (first, second) = (compute(2 * case), compute(2 * case + 1));
+    let (ready, idle) = oneshot::channel();
+    let stopped = first.spawn(async move {
+        let host = host("idle-1");
+        let writer = open(&host, actor(case)).await;
+        writer.commit(change("k", 1), None, 1).await.unwrap();
+        // Long enough for every slot to learn the commit point: nothing is left to send.
+        sleep(Duration::from_secs(3)).await;
+        let _ = ready.send(());
+        while writer.serving() {
+            sleep(Duration::from_millis(50)).await;
+        }
+        bedrock_lib::monotonic_now()
+    });
+    idle.await.unwrap();
+    let net = NetSim::current();
+    let cut = |slot: usize| {
+        net.clog_link(first.id(), nodes[slot].id());
+        net.clog_link(nodes[slot].id(), first.id());
+    };
+    let heal = |slot: usize| {
+        net.unclog_link(first.id(), nodes[slot].id());
+        net.unclog_link(nodes[slot].id(), first.id());
+    };
+    cut(0);
+    sleep(Duration::from_secs(7)).await;
+    let refused = second
+        .spawn(async move {
+            Writer::open(host("idle-2"), actor(case), slots(), 0)
+                .await
+                .err()
+        })
+        .await
+        .unwrap();
+    assert!(matches!(refused, Some(Error::Held(_))), "{refused:?}");
+    heal(0);
+    sleep(Duration::from_secs(3)).await;
+    cut(2);
+    let opened = second
+        .spawn(async move {
+            let host = host("idle-2");
+            let _writer = open(&host, actor(case)).await;
+            bedrock_lib::monotonic_now()
+        })
+        .await
+        .unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(20), stopped)
+        .await
+        .expect("the idle holder never stopped serving")
+        .unwrap();
+    assert!(
+        stopped <= opened,
+        "the idle holder served {:?} after another host opened",
+        stopped.duration_since(opened)
+    );
+    heal(2);
+    fingerprint.mix(("moved on", opened.duration_since(stopped)));
     Handle::current().kill(first.id());
     Handle::current().kill(second.id());
 }
@@ -500,7 +583,7 @@ async fn reads(fingerprint: &Fingerprint, next: &mut usize, nodes: &[NodeHandle]
             let pages: Vec<pb::Change> = (64u32..70)
                 .map(|p| pb::Change {
                     key: p.to_be_bytes().to_vec(),
-                    value: Some(vec![p as u8]),
+                    value: Some(vec![p as u8].into()),
                 })
                 .collect();
             writer.commit(pages, None, 13).await.unwrap();
@@ -578,7 +661,7 @@ async fn deleted(fingerprint: &Fingerprint, next: &mut usize, engines: &[Arc<Sim
         .iter()
         .map(|engine| {
             let store = Store::new(engine.clone() as Arc<dyn StorageEngine>);
-            let at = |before| store.expired(0, 0, before).unwrap().len();
+            let at = |before| store.expired(0, 0, before, 1000).unwrap().len();
             (at(DELETED_AT), at(DELETED_AT + 1))
         })
         .filter(|counts| *counts == (0, 1))
@@ -589,6 +672,87 @@ async fn deleted(fingerprint: &Fingerprint, next: &mut usize, engines: &[Arc<Sim
     );
     fingerprint.mix(("deleted", opened));
     Handle::current().kill(second.id());
+}
+
+/// #243: a call that names the actor as another kind is refused, also with a slot down. Then slot 0 alone holds an entry
+/// of the other kind that never committed: the actor still opens, whether the other two slots refuse its first epoch at
+/// the reservation or, as when another claim came in between, at the claim.
+async fn other_kind(
+    fingerprint: &Fingerprint,
+    next: &mut usize,
+    engines: &[Arc<SimEngine>],
+    nodes: &[NodeHandle],
+) {
+    let case = *next;
+    *next += 1;
+    let other = pb::Actor {
+        kind: 1,
+        ..actor(case)
+    };
+    let key = store::claim_key(&store::Actor::new(&other).unwrap());
+    let edit = |i: usize, edit: &dyn Fn(&mut pb::ClaimRecord)| {
+        let bytes = engines[i].get(&key).unwrap().unwrap();
+        let mut claim = pb::ClaimRecord::decode(bytes.as_slice()).unwrap();
+        edit(&mut claim);
+        engines[i].put(&key, &claim.encode_to_vec()).unwrap();
+    };
+    let node = compute(2 * case);
+    // Opens, checks that `n` commits are there, commits one more, and lets every slot take it.
+    let serve = |n: u64| {
+        node.spawn(async move {
+            let host = host("kinds");
+            let writer = match Writer::open(host.clone(), actor(case), slots(), 0).await {
+                Ok(writer) => writer,
+                Err(error) => panic!("the actor did not open after {n} commits: {error}"),
+            };
+            let read = writer.read(vec![b"k".to_vec()]).await.unwrap();
+            assert_eq!(number(&read[0]).unwrap_or(0), n);
+            writer
+                .commit(change("k", n + 1), None, n + 1)
+                .await
+                .unwrap();
+            sleep(Duration::from_secs(1)).await;
+            let epoch = writer.epoch();
+            writer.release(n + 1).await.unwrap();
+            sleep(Duration::from_secs(1)).await;
+            epoch
+        })
+    };
+    let mut epochs = vec![serve(0).await.unwrap()];
+    for down in [false, true] {
+        if down {
+            Handle::current().kill(nodes[0].id());
+        }
+        let other = other.clone();
+        let refused = node
+            .spawn(async move { Writer::open(host("kinds"), other, slots(), 0).await.err() })
+            .await
+            .unwrap();
+        assert!(
+            matches!(refused, Some(Error::WrongKind)),
+            "slot down {down}: {refused:?}"
+        );
+    }
+    Handle::current().restart(nodes[0].id());
+    sleep(Duration::from_secs(6)).await;
+
+    edit(0, &|claim| {
+        *claim = pb::ClaimRecord {
+            epoch: 1,
+            reserved: 1,
+            end: Some(pb::LogEnd { seq: 1, epoch: 1 }),
+            kind: other.kind,
+            ..Default::default()
+        }
+    });
+    epochs.push(serve(1).await.unwrap());
+    for i in [1, 2] {
+        edit(i, &|claim| claim.reserved = 0);
+    }
+    epochs.push(serve(2).await.unwrap());
+    assert!(epochs.is_sorted_by(|a, b| a < b), "{epochs:?}");
+    fingerprint.mix(("other kind", epochs));
+    Handle::current().kill(node.id());
 }
 
 async fn scenario() -> u64 {
@@ -607,11 +771,13 @@ async fn scenario() -> u64 {
     let mut next = 0;
     holder_crashes(&fingerprint, &mut next).await;
     cut_off(&fingerprint, &mut next).await;
+    moved_on(&fingerprint, &mut next, &nodes).await;
     reads(&fingerprint, &mut next, &nodes).await;
     stale_epoch(&fingerprint, &mut next, &engines, &nodes).await;
     flushed_point(&fingerprint, &mut next, &engines, &nodes).await;
     unreserved(&fingerprint, &mut next, &engines, &nodes).await;
     deleted(&fingerprint, &mut next, &engines).await;
+    other_kind(&fingerprint, &mut next, &engines, &nodes).await;
     for node in &nodes {
         Handle::current().kill(node.id());
     }

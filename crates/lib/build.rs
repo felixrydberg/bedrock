@@ -9,7 +9,13 @@ fn main() {
     tonic_build::configure()
         // Keep ordinary actor requests small when the optional socket event carries an owner route.
         .boxed(".bedrock.volume.InvokeRequest.socket")
-        .bytes([".bedrock.replication.Delivery.events", ".bedrock.artifact"])
+        .boxed(".bedrock.volume.HttpRequest.socket")
+        // A volume entry may carry 200 MiB, and its writer sends it to three slots: they share its values (#208).
+        .bytes([
+            ".bedrock.replication.Delivery.events",
+            ".bedrock.volume.Change.value",
+            ".bedrock.artifact",
+        ])
         // Ordered maps encode the same bytes on every run, which a replayed seed needs.
         .btree_map(["."])
         .compile_protos(

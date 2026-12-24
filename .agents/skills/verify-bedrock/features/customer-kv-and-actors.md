@@ -4,14 +4,14 @@ Customer KV exposes Cloudflare-compatible namespace and key/value HTTP endpoints
 
 ## Sub-features
 
-- `kv-namespaces` creates, lists, reads, renames, deletes, and purges tenant KV namespaces with quotas.
+- `kv-namespaces` creates, lists, reads, renames, and deletes tenant KV namespaces with quotas.
 - `kv-values-and-bulk` reads, writes, deletes, lists keys, fetches metadata, and executes bulk put/get/delete with `min_revision` enforcement and load-based hot-key cache spreading (`#186`).
 - `actor-quorum-and-leases` acquires single-writer actor claims on `bedrock-volume`, appends across quorum slots, tolerates stale discovery (`#185`), handles alarms, and recovers cleanly after slot wipes or host restarts.
 - `d1-and-sandbox` runs built-in D1 SQLite actors and customer Workers/Durable Objects through `bedrock-compute`'s `Sandbox` contract (`#187`).
 
 ## How to get to it (user POV)
 
-- Manage namespaces at `/client/v4/accounts/{tenant}/storage/kv/namespaces`, `.../{id}`, and `.../{id}/purge`.
+- Manage namespaces at `/client/v4/accounts/{tenant}/storage/kv/namespaces` and `.../{id}`. `DELETE` destroys the namespace's actor, then removes its record; repeat it after an error.
 - Read/write values at `/client/v4/accounts/{tenant}/storage/kv/namespaces/{id}/values/{*key}`, `.../metadata/{*key}`, `.../keys`, `.../bulk`, `.../bulk/get`, and `.../bulk/delete` (optionally passing `?min_revision=<n>&directory_min_revision=<m>`).
 - Invoke durable actors through `bedrock-gateway` (`Actors.Invoke`) routed to `bedrock-compute` hosts backed by `bedrock-volume`.
 

@@ -8,8 +8,10 @@ use bedrock_lib::replication::pb::{RangeSize, Span};
 use bedrock_lib::storage::{ErrorContext, StorageError, StorageResult, WriteBatch};
 use bedrock_lib::volume as pb;
 use prost::Message as _;
+use tokio::time::Instant;
 
 use super::{Actor, Error, Store, span};
+use crate::serve::LEASE;
 
 /// Hash spans `[start, end)`, each with a generation (0 where it has none): start → (end, generation), with 2⁶⁴ as the
 /// end of the hash space. Touching spans of one generation coalesce.
@@ -168,7 +170,7 @@ fn kept_of(held: &Spans, inside: &Spans) -> Spans {
 }
 
 /// The range marks, as stored under `m/`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Marks {
     pub(super) held: Spans,
     pub(super) sealed: Spans,
@@ -183,10 +185,17 @@ pub(super) struct Marks {
     pub(super) forgotten: u64,
     /// Spans a copy is filling (in memory only: a copy cut short starts over).
     pub(super) copying: Spans,
+    /// How many spans this store ever sealed. Durable with the seal, so no restart brings back a number that a host
+    /// heard before it.
+    pub(super) seals: u64,
+    /// Spans `[start, end)` whose copy ended less than [`LEASE`] ago, and when (in memory only: a restarted node treats
+    /// every holder as live).
+    pub(super) received: Vec<(u64, u64, Instant)>,
 }
 
 pub(super) const HELD: &[u8] = b"m/held";
 pub(super) const SEALED: &[u8] = b"m/sealed";
+pub(super) const SEALS: &[u8] = b"m/seals";
 pub(super) const REPAIRED: &[u8] = b"m/repaired";
 pub(super) const STALE: &[u8] = b"m/stale";
 /// Present once the node has decided whether its store started fresh; holds 1 while it is fresh.
@@ -213,6 +222,19 @@ impl Store {
 
     pub fn sealed(&self) -> Spans {
         self.marks().sealed.clone()
+    }
+
+    pub fn seals(&self) -> u64 {
+        self.marks().seals
+    }
+
+    /// Whether this node received the range of `hash` less than [`LEASE`] ago. A holder may still count the owner it came
+    /// from for up to 4 s after the seal, which came before the copy (`Moved` in `volume.tla`, #259).
+    pub fn received(&self, hash: u64) -> bool {
+        let now = bedrock_lib::monotonic_now();
+        self.marks().received.iter().any(|(start, end, at)| {
+            span_end(*end) > u128::from(hash) && *start <= hash && now.duration_since(*at) < LEASE
+        })
     }
 
     /// Spans where an actor with no claim record here starts `repaired`.
@@ -242,14 +264,7 @@ impl Store {
     /// Changes the marks durably, then in memory: `change` edits a copy, which is written in one batch.
     fn remark(&self, change: impl FnOnce(&mut Marks)) -> Result<(), Error> {
         let mut marks = self.marks_mut();
-        let mut next = Marks {
-            held: marks.held.clone(),
-            sealed: marks.sealed.clone(),
-            repaired: marks.repaired.clone(),
-            stale: marks.stale.clone(),
-            copying: marks.copying.clone(),
-            ..*marks
-        };
+        let mut next = marks.clone();
         change(&mut next);
         let mut batch = WriteBatch::default();
         let mut written = false;
@@ -266,6 +281,10 @@ impl Store {
         }
         if (marks.initialized, marks.fresh) != (next.initialized, next.fresh) {
             batch.put(FRESH.to_vec(), vec![u8::from(next.fresh)]);
+            written = true;
+        }
+        if marks.seals != next.seals {
+            batch.put(SEALS.to_vec(), next.seals.encode_to_vec());
             written = true;
         }
         if written {
@@ -305,9 +324,15 @@ impl Store {
             m.copying.remove(start, end);
             if copied && m.forgotten == forgotten {
                 m.held.add_generation(start, end, generation);
+                let now = bedrock_lib::monotonic_now();
+                m.received
+                    .retain(|(.., at)| now.duration_since(*at) < LEASE);
+                m.received.push((start, end, now));
                 held = true;
             }
         })?;
+        // The copy may hold objects of namespaces closed here before.
+        self.erase_again();
         Ok(held)
     }
 
@@ -377,17 +402,26 @@ impl Store {
     }
 
     /// Seals `[start, end)` for a range handoff: once this returns, no reservation, claim or append there is in flight or
-    /// accepted later, so a copy made after it holds every promise this slot gave.
+    /// accepted later, so a copy made after it holds every promise this slot gave. [`Store::seals`] changes in the same
+    /// step: a host that heard the new number finds the seal, whatever it asks for afterwards.
     pub fn seal(&self, start: u64, end: u64) -> Result<(), Error> {
         if !self.marks().sealed.covers(start, end) {
-            self.remark(|m| m.sealed.add(start, end))?;
+            self.remark(|m| {
+                m.sealed.add(start, end);
+                m.seals += 1;
+            })?;
         }
-        // Writes check the seal under their actor's stripe lock: taking each lock once waits out those already past it.
         // Every call waits, even one that finds the span sealed: a concurrent first seal may still be waiting.
+        self.drain();
+        Ok(())
+    }
+
+    /// Waits out the writes in flight. They check the marks under their actor's stripe lock, so taking each lock once
+    /// waits for those already past the check.
+    pub(super) fn drain(&self) {
         for lock in &self.locks {
             drop(lock.lock().unwrap_or_else(PoisonError::into_inner));
         }
-        Ok(())
     }
 
     pub fn mark_repaired(&self, start: u64, end: u64) -> Result<(), Error> {
@@ -469,7 +503,10 @@ impl Store {
             let Ok(claim) = pb::ClaimRecord::decode(bytes.as_slice()) else {
                 return Ok(true);
             };
-            if claim.repaired && claim.deleted.is_none() && claim.moved.is_none() {
+            // No claim heals an object of a closed namespace, and none needs to.
+            let closed = Actor::parse(&prefix, claim.kind)
+                .is_some_and(|a| self.closed_at(&a.namespace, a.kind).is_some());
+            if claim.repaired && claim.deleted.is_none() && claim.moved.is_none() && !closed {
                 return Ok(true);
             }
         }

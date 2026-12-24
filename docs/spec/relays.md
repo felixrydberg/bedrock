@@ -3,8 +3,8 @@
 The Relay.Session protocol multiplexes pushed datasets over one persistent
 subscription. Hello negotiates version 1 and the downstream tier (leaf, cell, DC,
 region); Welcome identifies the source (writer, region, DC, cell). Live edges must
-strictly increase tier. Recovery requests may visit siblings, carry a visited path,
-and never create a live edge. This is the sole subscription transport; the
+strictly increase tier. A recovery request may take one hop to a sibling, from the relay it entered, and otherwise
+only goes up. It never creates a live edge. This is the sole subscription transport; the
 superseded B-10 Replication.Subscribe client, service and relay bridge were removed.
 The writer's ordered log and change notifications remain shared primitives.
 
@@ -14,7 +14,7 @@ intermediate topology. Switching paths preserves dataset/namespace revisions and
 times, and resumes through the existing replay or validated bootstrap protocol. Tier checks constrain live edges
 to prevent loops; they confer no authority over a cell's membership, placement or drain state. That authority is
 the cell's own durable relay quorum ([membership.md](membership.md)). An external outage can stall product-data
-catch-up, but cannot require a new cell identity, control bootstrap or placement directory.
+catch-up and the handoffs that wait for it (#224), but cannot require a new cell identity, control bootstrap or placement directory.
 
 Each follow selects a namespace or a dataset hash range ([range streams](#range-streams)).
 Delivery covers an inclusive consecutive revision interval per namespace, including
@@ -48,20 +48,34 @@ disconnection aborts recovery. No readiness follows a partial or corrupt transfe
   directory revision it was derived from. The ranges and revision come from the same atomic applied snapshot. The subscriber follows the ranges added. A range dropped from the set is
   the revoke: the subscriber confirms it against its own directory view, then unfollows and deletes the range, or
   refuses and reports a mismatch. Narrowing a held range after a split keeps its coverage if that was validated.
-  Otherwise the kept part recovers from a fresh baseline before it serves, whether or not it has data (#219); the
-  marker that it is held tells it from a new range. A new range starts from nothing and bootstraps where retained
-  history does not reach.
+  Otherwise the kept part recovers from a fresh baseline before it serves, whether or not it has data (#219).
+- **New ranges.** A range without a stored position always starts with a recovery, in every namespace, and holds nothing
+  until that is confirmed (#225). The subscriber cannot tell a range that is new to it from one the directory already lists
+  it as ready for: its disk may have been replaced, wiped for a rebuild (#227) or left without a position by a split. In a
+  new cluster the recovery installs an empty baseline at revision 0. Relays keep no baselines of these datasets and forward
+  the recovery to the writer, so a new range waits while the writer is unreachable. The marker that a range is held only says which ranges
+  have local data, so that a restart resumes them and a revoke deletes them.
 - **Bootstrap.** Each namespace of the range bootstraps at its own boundary under its own lease and installs
   atomically. Readiness requires every namespace confirmed and caught up.
 - **Relays.** A relay follows a dataset whole (`[0, 2⁶⁴)`) from its upstream as soon as one subscriber follows it
   by range, and never also by namespace. It starts each subscriber's range in every namespace of the dataset. A range
   follow's `from_namespaces` entry of 0 asks for a fresh baseline; a namespace without an entry starts at 1.
 - **Follow ids.** A relay numbers each `Follow` it sends upstream, and the upstream stamps that number on the
-  follow's deliveries and bootstraps. Deliveries already sent for a follow the relay ended still arrive after its
-  next follow began, so the relay drops frames of follows it ended rather than taking them as a coverage gap
-  (follows.tla).
+  follow's deliveries, bootstraps and head announcements. Frames already sent for a follow the relay ended still arrive after its
+  next follow began, so the relay drops deliveries and bootstraps of follows it ended rather than taking them as a coverage
+  gap, and does not take the head they announced as known (follows.tla).
 - **Readiness.** The relay reports a subscriber ready for a range only after it processed every pushed set and
   then acknowledged through the head, so an acknowledgement from before a pending revoke never counts.
+- **Known heads.** That head must be the writer's (#224). A relay that restarted or lost its upstream has at most a
+  lower bound, such as the end of its replay log, and an owner that reached only that may lack writes the old owners
+  have. The writer announces each namespace's head at the start of a follow, 0 without writes, and each relay passes it on
+  in `ReplayRange`. `floor` marks a head that is only a lower bound; the relay announces again when that changes. A relay
+  forgets that it knows a head when the follow or the upstream session ends. Meanwhile it fixes no new target,
+  so a new owner without one waits; `leaving` owners keep serving and ready owners stay ready. A target already fixed stays:
+  it was the writer's head, so a handoff that reaches it may finish during the outage. A subscriber's own readiness
+  (`Session::ready`) still accepts a lower bound, so a node that restarts during an upstream outage returns to service if its
+  relay has one to announce. A relay that has none, such as one restarted with an empty replay cache, announces no head, and
+  the node stays unready until the writer is back.
 - **Relay side.** On every reconciliation pass each cell relay pushes its own leaf members their ranges per dataset
   from the published directory, only when a set changed. `Hub::ready` counts a member ready for a range once its
   `RangesAck` covers the latest pushed set and, in every namespace of the dataset, the range's stream finished any
@@ -102,7 +116,16 @@ coverage, queue bounds and protected bootstrap installation through disconnects.
 disconnect loses and a reconnect resends as the current set. `Receive` follows the
 range or deletes it, restarting coverage from nothing. `Report` is the relay's
 readiness, kept by the directory until a revoke: `ReportedHolds` checks that a
-reported subscriber still follows the range.
+reported subscriber still follows the range. `known` is whether the relay heard each namespace's head from the writer
+(`Hear`) since it last restarted or lost its upstream (`LoseSource`). `Fix` sets the subscriber's target for a namespace
+(`goal`) from a known head, and a new session, baseline or follow clears it; losing the upstream does not. `ReportedCaughtUp`
+checks that each target is the writer's head when it is fixed, and that a subscriber is reported only once it applied every
+namespace through its target (#224). Bug `unheard` takes an unknown head for 0, `floor` takes the end of the relay's cache for
+it, and `early` does not wait for the acknowledgements. That a known head comes from the current follow is checked in
+follows.tla (`KnownFromFollow`, bug `unnumbered`).
+A subscriber that loses its storage clears the target at once in the model, but in the code only when its recovery's follow
+reaches the relay: nothing is acknowledged in between, so an unreached target stays unreached, and a reached one is the same
+as a report just before the loss.
 `Split` keeps one part of a followed range, still reported ready, with its coverage only if that was validated.
 It does not prove payload routing, Rust correctness, disk checksums, fairness,
 resource limits, or the complete B-23 gate. Implementation tests must cover those.
@@ -117,7 +140,10 @@ non-empty `cached`.
 
 `bedrock-relay` serves Relay.Session on `listen`. `upstreams` retains preference order;
 the peer's negotiated tier must be higher. `replay_peers` names same-tier siblings:
-recovery sources and the [sibling stream](membership.md), not live parents. Recovery carries a visited path capped at eight relays.
+recovery sources and the [sibling stream](membership.md), not live parents. Only the relay a recovery entered asks its
+siblings; a relay that got the request forwarded asks only its `upstreams`. Either refuses an upstream that is not in a
+higher tier (#278). `upstreams` should therefore list every relay of the tier above: an upper relay that lost the writer does not ask
+its siblings for a relay below it, which then needs another entry in the list.
 There is one persistent subscription per process; temporary recovery sessions are
 bounded and may use other peers. Control traffic remains separate from artifact
 bulk connections.
@@ -162,7 +188,10 @@ on the existing progress interval rather than restarting healthy streams.
 A storage rebuild (#23 / B-22) recreates a quarantined dataset's engine empty and asks
 the session to recover that dataset's scopes at once (`Rebuilder`). Like a local failure,
 the scope drains its old subscription; it is ready again only after a fresh validated
-bootstrap and its recovered confirmation (`LoseLocal`, `ReadyNotLost`).
+bootstrap and its recovered confirmation (`LoseLocal`, `ReadyNotLost`). The model's `lost` is stored: the wipe
+commits the quarantine record with the empty state, and only a validated rebuild removes it, so an abandoned rebuild
+or a restart cannot forget it (#227). The engine no longer
+knows which ranges it held, but each one it opens again recovers, as every range without a stored position does.
 
 ### Sibling interests
 
@@ -419,6 +448,16 @@ every invariant above plus `ReadyNotLost`: 26,865,595 generated states, 2,705,82
 `relays.cfg` with unchanged bounds: 133,655,768 generated states, 12,370,838 distinct, depth 30, no violation (108 s,
 4 workers). Bug `launder` takes an untrusted part without data for a new range at revision 0 and violates
 `ConfirmedThroughTarget`. The model keeps one part: it does not check that the parts of a split fill the range.
+
+`LoseSource`, `Hear` and `Fix` (#224, 2026-12-24) let the relay forget and learn the writer's heads and fix a subscriber's
+targets from them. TLC 1.8.0 checked `relays.cfg` with unchanged bounds and `ReportedCaughtUp`: 887,882,633 generated
+states, 69,706,976 distinct, depth 35, no violation (1,216 s, 4 workers, GitHub runner). Bugs `unheard`, `floor` and
+`early` all violate `ReportedCaughtUp`, and every earlier bug still violates its own invariant.
+
+`ReplaceDisk` (#225, 2026-12-24) restarts the subscriber on an empty disk while the directory still lists it, and `Receive`
+starts every new range with a recovery. Bug `fresh` opens a range without a stored position as valid at revision 0 and
+violates `ConfirmedThroughTarget`. The committed bounds are unchanged and give 973,164,337 generated and 70,887,904 distinct
+states at depth 37, in 1,071 s on a GitHub runner; all 15 bugs are caught.
 
 With the [official TLA+ release](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0)
 jar saved as `scripts/tla2tools.jar` (checked in), run from `docs/spec`:

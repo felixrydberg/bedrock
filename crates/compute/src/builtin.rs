@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bedrock_lib::actors::Topology;
-use bedrock_lib::kv::{self, Item, Lifecycle, Reply, Request, Stored, Write, request::Operation};
+use bedrock_lib::kv::{self, Item, Reply, Request, Stored, Write, request::Operation};
 use bedrock_lib::volume as pb;
 use prometheus_client::metrics::counter::Counter;
 use prost::Message;
@@ -18,13 +18,16 @@ use crate::actors::storage::Storage;
 use crate::actors::volume;
 use crate::runtime::{self, Instance};
 
+mod cron;
+pub use cron::cron_handler;
 pub(crate) mod d1;
 pub use d1::d1_handler;
+mod queue;
+pub use queue::queue_handler;
 
 const META: &[u8] = b"m";
 const DATA: &[u8] = b"d/";
 const RETRY: &[u8] = b"r/";
-const EVENT: &[u8] = b"e/";
 const CLEAN_PAGE: u32 = 32;
 
 /// Built-in handler for `Kind::Kv`, registered on [`runtime::RustExecutor`].
@@ -44,7 +47,7 @@ pub fn kv_handler(
             actor,
             storage,
             quota_rejections: quota_rejections.clone(),
-            cleanup: [DATA.to_vec(), EVENT.to_vec(), RETRY.to_vec()],
+            cleanup: [DATA.to_vec(), RETRY.to_vec()],
             verified_region: None,
         })
     })
@@ -55,7 +58,7 @@ struct Kv {
     actor: pb::Actor,
     storage: Storage,
     quota_rejections: Counter,
-    cleanup: [Vec<u8>; 3],
+    cleanup: [Vec<u8>; 2],
     /// Home region for which `self.actor` was already verified canonical against topology.
     verified_region: Option<String>,
 }
@@ -92,8 +95,6 @@ struct Retained {
     committed_at: u64,
     #[prost(uint64, tag = "4")]
     expires_at: u64,
-    #[prost(message, optional, tag = "5")]
-    write: Option<Write>,
     #[prost(uint32, tag = "6")]
     written_keys: u32,
 }
@@ -166,9 +167,6 @@ impl Kv {
             .await?;
         if request.tenant != record.tenant {
             return Err(Status::permission_denied("namespace belongs to another tenant").into());
-        }
-        if record.state != Lifecycle::Active as i32 {
-            return Err(Status::failed_precondition("namespace is deleting").into());
         }
         if self.verified_region.as_deref() != Some(record.home_region.as_str()) {
             verify_kv_actor(&self.directory.client, &self.actor, &record).await?;
@@ -251,15 +249,6 @@ impl Kv {
             .map_err(|err| self.crypto_failure(err))
     }
 
-    async fn encode_event(&self, revision: u64, retained: &Retained) -> Result<Vec<u8>> {
-        let plain = Zeroizing::new(retained.encode_to_vec());
-        self.storage
-            .actor_keys()
-            .encrypt_kv_event(&self.actor.namespace, revision, &plain)
-            .await
-            .map_err(|err| self.crypto_failure(err))
-    }
-
     async fn encode_retry(&self, retry_key: &[u8], retained: &Retained) -> Result<Vec<u8>> {
         let plain = Zeroizing::new(retained.encode_to_vec());
         self.storage
@@ -281,17 +270,6 @@ impl Kv {
         self.storage
             .actor_keys()
             .decrypt_kv_value(&self.actor.namespace, key, bytes)
-            .await
-            .map_err(|err| self.crypto_failure(err))
-    }
-
-    async fn decrypt_event(&self, rev_bytes: &[u8], bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-        let rev: [u8; 8] = rev_bytes
-            .try_into()
-            .map_err(|_| Status::data_loss("invalid event key length"))?;
-        self.storage
-            .actor_keys()
-            .decrypt_kv_event(&self.actor.namespace, u64::from_be_bytes(rev), bytes)
             .await
             .map_err(|err| self.crypto_failure(err))
     }
@@ -323,7 +301,7 @@ impl Kv {
             let retry_key = prefixed(RETRY, id.as_bytes());
             if let Some(bytes) = self.bytes(retry_key.clone()).await? {
                 let raw = self.decrypt_meta(&retry_key, &bytes).await?;
-                let retained = decode_retained(raw.as_slice(), &meta, kv::RETRY_MS, false)?;
+                let retained = decode_retained(raw.as_slice(), &meta)?;
                 if retained.expires_at > now {
                     return Ok(Reply {
                         revision: retained.revision,
@@ -397,27 +375,11 @@ impl Kv {
                 expires_at: now
                     .checked_add(kv::RETRY_MS)
                     .ok_or_else(|| Status::out_of_range("retry expiry"))?,
-                write: None,
                 written_keys,
             };
             let encoded = self.encode_retry(&retry_key, &retained).await?;
             changes.push(change(retry_key, Some(encoded)));
         }
-        let event = Retained {
-            version: 1,
-            revision: meta.revision,
-            committed_at: now,
-            expires_at: now
-                .checked_add(kv::EVENT_MS)
-                .ok_or_else(|| Status::out_of_range("event expiry"))?,
-            write: Some(write),
-            written_keys,
-        };
-        let encoded_event = self.encode_event(meta.revision, &event).await?;
-        changes.push(change(
-            prefixed(EVENT, &meta.revision.to_be_bytes()),
-            Some(encoded_event),
-        ));
         changes.push(change(META.to_vec(), Some(self.encode_meta(&meta).await?)));
         self.storage.commit_at(changes, now).await?;
         Ok(Reply {
@@ -495,7 +457,7 @@ impl Kv {
         replacing: &BTreeMap<Vec<u8>, Option<Stored>>,
     ) -> Result<Vec<pb::Change>> {
         let mut changes = Vec::new();
-        for (index, prefix) in [DATA, EVENT, RETRY].into_iter().enumerate() {
+        for (index, prefix) in [DATA, RETRY].into_iter().enumerate() {
             let start = self.cleanup[index].clone();
             let (page, more) = match self.storage.scan(start.clone(), CLEAN_PAGE).await {
                 Ok(page) => page,
@@ -532,21 +494,8 @@ impl Kv {
                         false
                     }
                 } else {
-                    let window = if prefix == EVENT {
-                        kv::EVENT_MS
-                    } else {
-                        kv::RETRY_MS
-                    };
-                    let raw = if prefix == EVENT {
-                        self.decrypt_event(key, bytes).await?
-                    } else {
-                        self.decrypt_meta(&entry.key, bytes).await?
-                    };
-                    let retained = decode_retained(raw.as_slice(), meta, window, prefix == EVENT)?;
-                    if prefix == EVENT && key != retained.revision.to_be_bytes() {
-                        return Err(Status::data_loss("event revision does not match key").into());
-                    }
-                    retained.expires_at <= now
+                    let raw = self.decrypt_meta(&entry.key, bytes).await?;
+                    decode_retained(raw.as_slice(), meta)?.expires_at <= now
                 };
                 if expired {
                     changes.push(change(entry.key.clone(), None));
@@ -591,7 +540,10 @@ fn exclusive(mut key: Vec<u8>) -> Vec<u8> {
     key
 }
 fn change(key: Vec<u8>, value: Option<Vec<u8>>) -> pb::Change {
-    pb::Change { key, value }
+    pb::Change {
+        key,
+        value: value.map(Into::into),
+    }
 }
 fn corrupt(error: prost::DecodeError) -> Status {
     Status::data_loss(error.to_string())
@@ -749,24 +701,14 @@ fn previous_rows(
     Ok(rows)
 }
 
-fn decode_retained(
-    bytes: &[u8],
-    meta: &Meta,
-    window: u64,
-    event: bool,
-) -> std::result::Result<Retained, Status> {
+fn decode_retained(bytes: &[u8], meta: &Meta) -> std::result::Result<Retained, Status> {
     let row = Retained::decode(bytes).map_err(corrupt)?;
     if row.version != 1
         || row.revision == 0
         || row.revision > meta.revision
-        || row.committed_at.checked_add(window) != Some(row.expires_at)
-        || row.write.is_some() != event
+        || row.committed_at.checked_add(kv::RETRY_MS) != Some(row.expires_at)
         || row.written_keys == 0
         || row.written_keys as usize > kv::MAX_BULK
-        || row
-            .write
-            .as_ref()
-            .is_some_and(|write| write.changes.len() != row.written_keys as usize)
     {
         return Err(Status::data_loss("invalid KV retained record"));
     }

@@ -7,7 +7,11 @@
 //!   owner, and it seals the span before the first record goes out.
 //! - **Leases.** Each Compute host heartbeats once per second; an actor's lease is live while its holder's host was seen
 //!   within [`LEASE`]. A restarted node has seen no one yet, so for its first [`LEASE`] it treats every holder as live.
+//!   It does the same for a range it just received, whose holders heartbeat the old owner (#259). The reply counts the
+//!   ranges this node sealed, so a host learns that its older proofs may be void.
 //!   A heartbeat also names claims its host stopped running without a `RELEASE`; their leases end at once (#124 / S-16).
+//! - **Deleted namespaces.** `Close` marks a Durable Object namespace as deleted on this node, whatever its ranges (#245).
+//!   Heartbeat replies name it for a while, which stops the holders of its objects, and copies of ranges carry the mark.
 //! - **Callers.** Over mutual TLS, holder calls must come from that holder's Compute host, and `Truncate` and `Repair`
 //!   from a volume node. A claimant recovers its log through `Log`, which only the holder the slot promised may read.
 //! - **Blocking.** Store calls wait on fsyncs and actor locks, so they run off the async workers.
@@ -215,6 +219,13 @@ impl Service {
         })
     }
 
+    /// `volume_overlay_bytes` of Durable Objects, for what the erase pass removes (#245).
+    pub(crate) fn object_overlay(&self) -> Gauge {
+        (self.metrics.overlay)
+            .get_or_create(&label(Kind::Do as i32))
+            .clone()
+    }
+
     /// Serves reads of what S3 holds through `cold`.
     pub fn with_cold(mut self, cold: Arc<Cold>) -> Self {
         self.cold = Some(cold);
@@ -371,7 +382,7 @@ impl pb::volume_server::Volume for Service {
         let (store, leases, started) = (self.store.clone(), self.leases.clone(), self.started);
         let (answer, expired) = blocking(move || {
             store.claim(&actor, &claimant, request.epoch, request.version, |h| {
-                live(&leases, started, h)
+                store.received(actor.hash()) || live(&leases, started, h)
             })
         })
         .await?
@@ -526,7 +537,11 @@ impl pb::volume_server::Volume for Service {
             leases.retain(|_, seen| now.duration_since(*seen) < LEASE);
             leases.insert((host.cell, host.host), now);
         }
-        Ok(Response::new(pb::HeartbeatReply { ended: recorded }))
+        Ok(Response::new(pb::HeartbeatReply {
+            ended: recorded,
+            seals: self.store.seals(),
+            closed: self.store.recently_closed(),
+        }))
     }
 
     async fn read(
@@ -755,11 +770,38 @@ impl pb::volume_server::Volume for Service {
         .await?
         .map_err(|e| status(e.into()))?;
         let repaired = Store::messages(&self.store.repaired().within(request.start, request.end));
+        let (closed, left) = (request.closed_after)
+            .map(|after| self.store.closed_after(&after, request.limit))
+            .unwrap_or_default();
         Ok(Response::new(pb::RepairReply {
             records,
-            more,
+            more: more || left,
             repaired,
+            closed,
         }))
+    }
+
+    async fn close(
+        &self,
+        request: Request<pb::CloseRequest>,
+    ) -> Result<Response<pb::CloseReply>, Status> {
+        if let Some(caller) = Caller::of(&request) {
+            caller.require(&[COMPUTE], Some(&self.cell))?;
+        }
+        let namespace = request.into_inner().namespace;
+        let store = self.store.clone();
+        let settled = blocking(move || {
+            // Asked before the wait for writes in flight, so it speaks of the time the call arrived.
+            let settled = store.settled(&namespace);
+            store.close(&[pb::Closed {
+                namespace,
+                at_ms: bedrock_lib::wall_ms(),
+            }])?;
+            Ok::<_, store::Error>(settled)
+        })
+        .await?
+        .map_err(status)?;
+        Ok(Response::new(pb::CloseReply { settled }))
     }
 }
 

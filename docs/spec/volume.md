@@ -27,6 +27,28 @@ after a disk wipe. S-03 (#111), S-04 (#112) and S-06 (#114) implement it.
   that claim ended (#124 / S-16). The host says so only once its writer stopped answering: it fenced, or its claim
   failed. Two leftovers still over-approximate it: an ended claim not yet acknowledged, and the claims of a host that
   restarted.
+- **Leases per slot** (#217; `SlotLeases` is `TRUE` only in `volume-lease` and
+  `volume-lease-handoff`). The other configs use the coarser premise
+  above: no slot sees a live holder's lease end, so none promises another host while the holder runs. The code allows
+  more. A slot that hears no heartbeat for 5 s may promise another host while the holder serves on with the other two.
+  With `SlotLeases`, a live holder's `granted` is the set of slots it counts towards its lease. `Lapse` stops counting
+  a slot, which may then promise another host. `Prove` counts it again, but only while it still promises the holder: in
+  the code, it answers a claim sent since its heartbeats came back.
+- **A range that moves under a lease** (#259, `volume-lease-handoff`). The old owner still answers the holder's
+  heartbeats, which name no range, and the new owner has never heard from the holder. So:
+  - The heartbeat answer counts the ranges the node ever sealed (`HeartbeatReply.seals`). The count changes in the same
+    durable step as the seal. When it changes, the host starts a new run of heartbeats, and its writers there repeat
+    their claims. A sealed range refuses the repeat, so the slot stops counting (`Prove` needs `Takes`).
+  - The seal voids the proofs of every actor on that node, also in ranges that stay. The last heartbeat before it still
+    holds their leases for its 4 s, but no later one does (`Lapse` after `Seal`). Writers prove their slots again within
+    about a second, so an actor that has only two slots left goes on too.
+  - The new owner treats every holder in a range as live for 5 s after its copy ended (`Moved`). The holder counts the
+    old owner for at most 4 s after the seal, which came before the copy. The wait starts in the step that lets the
+    range answer, and a restarted node waits 5 s anyway.
+  - The wait is per range, so receiving many ranges in a row does not add up: an actor's slot refuses a takeover for at
+    most 5 s after each move of its own range, and its two other slots can take over meanwhile.
+  - The writer keeps the slots it opened with. One moved range leaves it two, and it goes on. After a second one it
+    stops, and the next event claims the actor where its slots are then.
 - **Maintainer.** Two slots (`a`, `b`) can each believe they are the maintainer. `OpenMaint` is SlateDB writer fencing:
   the newest opener fences the other. `Flush` appends one atomic batch to S3, up to the announced commit point.
 - **Backpressure and truncation** (S-05, #113; config `volume-truncate` only, so the other configs keep their state
@@ -56,6 +78,38 @@ after a disk wipe. S-03 (#111), S-04 (#112) and S-06 (#114) implement it.
   grace period and the purge of the actor's keys from its range database after it are not modeled: tombstones stay,
   so no claim reads S3 again. Dropping tombstones so that an ID can be reused is not part of the protocol yet.
 
+- **Closing a namespace** (#245; `Closes = TRUE` only in the `volume-close-*` configs). The actor's Durable Object
+  namespace is deleted at any point of its life. A pass (`StartPass`) reads the directory and sends the mark to every
+  node listed for the range, in any state, so also to a leaving, populating or wiped one. `Mark(n)` sets the same
+  tombstone (`gone`) without a `DELETE` in any log, and `Copy` carries it. A node can finish its copy before its source
+  has the mark, and join after the directory was read. So passes repeat until one finds every node already marked.
+  The code copies in pages, so a mark set at the source during a copy may be missed. That is a copy from before the mark:
+  its target was in the directory already, so the passes mark it directly.
+  - **`Waited` is a premise of the model, as `Live` is.** It says that one lease after a mark no holder still counts a
+    marked slot: its heartbeat reply named the namespace, or it heard nothing and let the lease lapse. The code keeps
+    it with `Store::settled`, which is true once this process has known the mark for a lease. The simulation
+    `a_deleted_namespace_runs_nothing_again_and_seeds_replay` (`tests/sim/tests/d1.rs`) checks it: it cuts the
+    heartbeat replies to the host of an awake object that writes nothing, so that nothing but its lease stops it.
+  - **The code confirms after a pass that finds every node settled.** A pass takes at most 4 s and a lease is 5 s, so
+    every mark is from before that pass began, which is what `pass.new = FALSE` says. A node that restarted counts its
+    lease from the restart. Two deletes at once both wait, as neither relies on having set the mark itself.
+  - **One pass covers every cell.** A range can be copied from another cell's owner, so cells are not confirmed one by
+    one.
+  - **Not modeled:** a node that joins a cell without copying the range from an owner, as all nodes of a new DC, or of
+    two new cells of one DC, do. They have no mark. Until its replica of the namespace's record shows the removal, a
+    host could create an object there. That is accepted: nothing reads or lists it once the record is gone everywhere.
+
+- **Kinds** (#243; `Others` is empty except in `volume-kinds`). A host in `Others` calls the actor as another kind, as a
+  Durable Object binding naming a cron actor would. A slot whose log holds an entry refuses reservations and claims of
+  another kind than its writer's (`WrongKind`), so a refused call leaves the kind its alarm Wakes are sent with. An
+  entry needs a claim quorum, so once one is on a quorum no other kind wins a claim, even before the slots know that it
+  committed. The claim check alone keeps `KindKept`; the reservation check keeps a refused call from using up an epoch.
+  A claim that wrote no entry fixes nothing. The first kind to commit an entry keeps the actor: the slots
+  cannot tell which kind was meant (`NeverOther` shows it). A slot that alone took an entry of a kind that then lost
+  refuses the actor's kind until a repair replaces its log. So the holder takes `WrongKind` as final only from two
+  slots, and otherwise claims again above the epochs it saw. Meanwhile the actor needs both other slots, and wiping one
+  of them leaves it without a quorum for good. The model checks safety only, so no invariant covers this.
+
 Messages are abstract. A grant the holder has received stays counted after the slot that sent it is wiped or hands
 off, and a fenced holder's appends still arrive.
 
@@ -66,6 +120,9 @@ off, and a fenced holder's appends still arrive.
 | `NoLostAck` | No two entries commit at one sequence. Every acknowledged entry is in the recovered log of every holder that won a later claim, and of any other holder that won the same epoch. |
 | `OneWriter` | At most one holder serves the actor (is open). |
 | `DeletedNeverServes` | Once a `DELETE` has committed, no holder serves the actor (S-05b). |
+| `ClosedNeverServes` | Once the delete of its namespace is confirmed, no holder serves the actor (#245). |
+| `ClosedEverywhere` | From then on every node that has the range, unless it is still copying it, has the mark and erases what it holds. |
+| `KindKept` | Once an entry has committed, no later claim of another kind wins and none of its entries commits (#243). |
 | `NoStaleAppend` | Once a newer holder serves, an older epoch commits nothing that holder lacks. A late fsync may still complete the quorum of an entry the newer holder recovered. |
 | `S3Committed` | Every entry in S3 is committed, at its sequence. |
 | `TruncatedInS3` | What a slot truncated is what S3 holds at those sequences, so reads of it from S3 are the slot's log. |
@@ -87,7 +144,17 @@ Each deliberate bug in `scripts/tlc.sh` breaks the invariant named beside it:
 | `volume-truncate` | `truncate` | `TruncatedInS3` | A slot truncates through what S3 holds, past the commit point it knows |
 | `volume-truncate` | `skip-keep` | `TruncatedInS3` | A slot behind S3 keeps its own prefix and only appends S3's tail |
 | `volume-truncate` | `skip-any` | `TruncatedInS3` | A slot skips to an S3 point newer than its promise, so its fenced holder's appends land on it |
+| `volume-kinds` | `any-kind` | `KindKept` | A slot never looks at the kind |
+| `volume-kinds` | `commit-kind` | `KindKept` | A slot refuses another kind only once it knows a commit |
+| `volume-kinds` | `reserve-only` | `KindKept` | Only the reservation checks the kind, not the claim |
+| `volume-lease` | `sticky-lease` | `OneWriter` | A slot counts towards a holder's lease because it promised the holder once, whatever it promised since |
+| `volume-lease` | `unpromised-lease` | `OneWriter` | A slot that never promised the holder counts towards its lease |
+| `volume-lease-handoff`, `-small` | `moved-lease` | `OneWriter` | The new owner of a range takes another claim while the holder still counts the old owner |
+| `volume-lease-handoff`, `-small` | `gone-proof` | `OneWriter` | An owner that gave its range up still proves the promise it kept |
 | `volume-delete-wipe`, `volume-delete-handoff`, `volume-delete-truncate` | `undelete` | `DeletedNeverServes` | A tombstoned slot grants claims as a blank slot |
+| `volume-close-handoff`, `volume-close-wipe` | `close-copy` | `ClosedEverywhere` | The copy of a range does not carry the mark |
+| `volume-close-handoff` | `close-once` | `ClosedEverywhere` | The delete is confirmed after its first pass |
+| `volume-close-handoff`, `volume-close-wipe` | `close-early` | `ClosedNeverServes` | The next pass starts without waiting out a lease |
 
 ## Bounds
 
@@ -100,12 +167,18 @@ The third epoch multiplies the state space, so each config gets the bounds its c
 | `volume-wipe` | wipe | 2 | 2 | Two competing claims around the wipe |
 | `volume-topology` | topology | 2 | 1 | One claim per version is enough for the joint-majority checks |
 | `volume-truncate` | truncate | 2 | 2 | Two entries let a slot match the holder's log in part and truncate in part |
+| `volume-kinds` | wipe | 2 | 1 | One claim per kind and its first entry are enough for all three bugs; the wipe checks that a copied log keeps its kind |
+| `volume-lease` | none | 2 | 2 | A second claim while the first holder serves, and room for its no-op after the first holder's entry |
+| `volume-lease-handoff` | handoff | 2 | 2 | As `volume-lease`, with the range moving at any point of either claim |
+| `volume-lease-handoff-small` | handoff | 2 | 2 | The same for a quicker run (`Serving`): the range moves only after a commit, no holder stops and nothing is flushed |
 | `volume-delete-wipe` | wipe | 2 | 2 | A `DELETE` around a wipe and the repair that copies its tombstone |
 | `volume-delete-handoff` | handoff | 2 | 2 | A `DELETE` around a range handoff |
 | `volume-delete-truncate` | truncate | 2 | 2 | A `DELETE` learned through a refused append, with truncation and skips |
+| `volume-close-handoff` | handoff | 2 | 1 | A close at any point of two claims and a range handoff, with `SlotLeases` |
+| `volume-close-wipe` | wipe | 2 | 1 | The same with a wipe and its repair; `close-once` needs a node that joins, so only the handoff has it |
 
-Two hosts, symmetric. `MaxEpoch 3` with `MaxLen 2` grew past 38 million distinct states for `handoff` without
-finishing.
+Two hosts, symmetric except in `volume-kinds`. `MaxEpoch 3` with `MaxLen 2` grew past 38 million distinct states for
+`handoff`, and past 61 million for `volume-kinds`, without finishing.
 
 ## Model choices to confirm in S-03
 
@@ -301,6 +374,44 @@ counts in the table, since `Skip` runs only in `volume-truncate`, and each of th
 On 2026-11-16, after S-05 (#113) added `Learn`, `Truncate` and `TruncatedInS3`, every volume config was checked again
 with 2 workers and a 4 GB heap. The four earlier configs found exactly the state counts above, since the new actions
 run only in `volume-truncate`; all 12 volume bugs broke their invariants, including the new `learn` and `truncate`.
+
+On 2026-12-23 (#243), with 4 workers and a 4 GB heap: `volume-kinds` passed 24,935,763 generated and 6,867,118 distinct
+states, depth 38 (131 s). `any-kind`, `commit-kind` and `reserve-only` broke `KindKept`, and `reach` broke `NeverOther`.
+With the check on claims only it passed too, with 7,461,118 distinct states. The other volume configs set `Others = {}`.
+Every host is then outside `Others`, so `WrongKind` is false in every state and both guards are the ones from before:
+their state spaces do not change.
+
+On 2026-12-24, on GitHub's runners: `volume-topology` passed with the count above, and `volume-truncate` passed with
+22,462,970 distinct states, depth 39, on `main` as well as with `Others` and `SlotLeases` (#217) added. Its bugs all broke
+their invariants.
+
+On 2026-12-24 (#259), on GitHub's runners: `volume-lease-handoff` passed with 14,609,944 distinct states, depth 42
+(1251 s), and `volume-lease-handoff-small` with 409,809, depth 33. The bugs of both broke what they must. No holder stops
+in the small one, so it checks no ordinary takeover and does not replace the full config. The full config first did not
+finish in 5 h 50 min. Two changes made it about seven times smaller, with the same bounds, invariants and bugs:
+
+- `a` and `b` are model values in its symmetry set. Only the first maintainer told them apart, so `Init` now allows
+  either. That adds no reachable state, since either can open the maintainer at once. `volume-handoff` (54,367,452) and
+  `volume-topology` (32,069,792) kept their distinct states; the depth of `volume-handoff` is now 41 instead of 42.
+- With `SlotLeases`, values nothing reads again go back to their first value (`Stopped`, `Fence`, `Ready`). A new action
+  that reads one of them must drop its reset. This also shrinks `volume-lease`, which had 16,370,092 before.
+
+`SlotLeases` with `Change = "wipe"`, which is no committed config, first broke `NoLostAck`: `Grant` counted a repaired
+slot towards the claim, which the code never does. With that corrected it passed with 158,111,180 distinct states, depth
+43, before the two changes above.
+
+On 2026-12-24 (#245), on GitHub's runners with 4 workers and a 10 GB heap, with the smaller lease states of #259.
+`Unflushed` keeps the `volume-close-*` configs from flushing, as what S3 holds does not matter to a close:
+
+| Config | Generated states | Distinct states | Depth | Time | Result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `volume-close-handoff` | 212,793,178 | 32,118,243 | 42 | 1,292 s | Passed |
+| `volume-close-wipe` | 92,158,401 | 16,709,711 | 42 | 755 s | Passed |
+| `volume-delete-handoff` | 464,306,343 | 112,611,258 | 43 | 4,083 s | Passed |
+
+Their bugs broke their invariants, and `reach` broke `NeverClosed` in both `volume-close-*` configs: a delete is
+confirmed after the actor committed something. `pass` is constant without `Closes`, so the other configs keep their state
+spaces.
 
 ## Cold tier: range databases (S-05, #113)
 

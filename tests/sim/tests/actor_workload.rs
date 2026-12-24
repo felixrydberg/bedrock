@@ -29,7 +29,7 @@ use bedrock_compute::ComputeConfig;
 use bedrock_compute::actors::host::IDLE;
 use bedrock_compute::actors::storage::Storage;
 use bedrock_compute::actors::volume::{self, Host, Writer, slot_nodes};
-use bedrock_compute::runtime::{Error, Handler, Instance, RustExecutor};
+use bedrock_compute::runtime::{Error, ExecutionSpec, Executor, Handler, Instance};
 use bedrock_gateway::GatewayConfig;
 use bedrock_lib::actors::{self, ActorId, Dc, Kind, Regions, Topology, topology_key};
 use bedrock_lib::admin::Admin;
@@ -234,7 +234,7 @@ impl Counter {
     fn change(value: u64) -> Vec<pb::Change> {
         vec![pb::Change {
             key: b"n".to_vec(),
-            value: Some(value.to_be_bytes().to_vec()),
+            value: Some(value.to_be_bytes().to_vec().into()),
         }]
     }
 
@@ -310,6 +310,19 @@ impl Instance for Counter {
     }
 }
 
+/// Runs the counter as a Durable Object's code, the one kind with no built-in handler.
+struct Counters(Handler);
+
+#[async_trait]
+impl Executor for Counters {
+    async fn start(&self, spec: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
+        match spec {
+            ExecutionSpec::Actor { actor, storage } => Ok((self.0)(actor, storage)),
+            ExecutionSpec::Worker { .. } => Err(Error::Unsupported("no Workers".into())),
+        }
+    }
+}
+
 fn compute_name(ip: &str) -> String {
     format!("compute-{}", ip.rsplit('.').next().unwrap())
 }
@@ -330,7 +343,7 @@ impl bedrock_compute::actors::crypto::ActorTenantResolver for StaticTenant {
     }
 }
 
-/// A `bedrock-compute` process running [`Counter`] as the built-in `queue` kind.
+/// A `bedrock-compute` process running [`Counter`] as a Durable Object.
 fn compute(
     ip: &'static str,
     shared: Arc<Shared>,
@@ -359,7 +372,7 @@ fn compute(
                 bug,
             })
         });
-        bedrock_compute::run(
+        bedrock_compute::run_with_workers(
             ComputeConfig {
                 node: node(
                     &compute_name(ip),
@@ -374,7 +387,7 @@ fn compute(
                 crypto: bedrock_lib::crypto::CryptoConfig::from_providers(providers.clone()),
                 tenant_resolver: Some(Arc::new(StaticTenant)),
             },
-            Arc::new(RustExecutor::new([(Kind::Queue, counter)])),
+            Arc::new(Counters(counter)),
         )
     })
 }
@@ -510,7 +523,7 @@ fn actor(name: &str) -> pb::Actor {
         id: ActorId::from_name(&regions, "eu", "ns", name)
             .unwrap()
             .to_string(),
-        kind: Kind::Queue as i32,
+        kind: Kind::Do as i32,
     }
 }
 
@@ -545,6 +558,7 @@ impl Recorder {
                 host: String::new(),
                 alarm_ms: None,
                 socket: None,
+                ..Default::default()
             });
             let reply = tokio::time::timeout(Duration::from_secs(10), invoke)
                 .await

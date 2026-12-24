@@ -44,9 +44,8 @@ B-23 gate. That gate covers its real backend, atomic event/state/revision/retry 
 fencing and protected-view GC alongside the retained shared core and minimal reference workload. B-39 (#57) then added
 the read-only namespace `Reader`, the value cache and purge on that store. Track O's volume protocol (S-02) and B-09b are
 later work with the same protocol-first/revalidation requirement.
-Simulation execution follows the latest #26/B-23a discussion: run locally in WSL/Linux/macOS before merging; normal CI
-does not imply a simulation pass. Amend #25's older CI wording accordingly while retaining the required seed/replay and
-seven-night evidence. This document does not enable a simulation CI job or claim an unrun gate passed.
+CI runs the simulations and `scripts/vopr.sh quick` on every PR; longer sweeps go through the `Run` workflow. #25's
+required seed/replay and seven-night evidence stays separate, and this document does not claim an unrun gate passed.
 
 B-11 adds an asynchronous, SlateDB-based atomic S3 persistence contract in `lib/storage` for the generic API writer across datasets.
 Track O reuses it for one S3 database per `volume` range, shared by many actors (amended 2026-11-14): the range's
@@ -622,7 +621,7 @@ Created: [#56](https://github.com/felixrydberg/bedrock/issues/56) — Feature �
 Amended 2026-11-11 (user decision): B-25 also builds Quicksilver reads (`Reads` on range owners) and the shared client's
 routing-table slice (§4 decision 15 amendment). Records live at `kv/namespaces/{id}` in `quicksilver/infrastructure`; IDs
 are random version 4 UUIDs as 32 hex characters (`bedrock_lib::uuid`, seeded under madsim), so storage is `kv/{id}/`.
-Deletion marks the record `Deleting`; removing S3 objects waits for B-39. Records name their `tenant` (Cloudflare's
+Deletion destroys the actor and then removes the record (#248). Records name their `tenant` (Cloudflare's
 account). `bedrock-kv` serves Cloudflare's namespace API at `/client/v4/accounts/{tenant}/storage/kv/namespaces` (create,
 get, rename, delete, paged list, response envelope, per-tenant unique titles); `jurisdiction` is the home region.
 The home stays a region; a region-tier router picks the DC (decision 15). DCs are named by the IATA code of the nearest
@@ -642,8 +641,8 @@ Created: [#57](https://github.com/felixrydberg/bedrock/issues/57) — Feature �
 
 Created: [#58](https://github.com/felixrydberg/bedrock/issues/58) — Feature 🚀: Customer KV write path with home-region forwarding
 
-Replaced by S-18 (decision 16, user decision 2026-11-14). PR #74 is closed unmerged; its retry results, event retention,
-limit checks and quota accounting are reused in S-18. Amendment:
+Replaced by S-18 (decision 16, user decision 2026-11-14). PR #74 is closed unmerged; its retry results, limit
+checks and quota accounting are reused in S-18; its event retention was removed again (#247). Amendment:
 [#58 comment](https://github.com/felixrydberg/bedrock/issues/58#issuecomment-6867978192).
 
 ---
@@ -1046,13 +1045,15 @@ issue, its body is written from those sections in the usual template. All are cr
    bootstrapping and recovering this control state must not require the central write API, upstream relays, Quicksilver,
    S3 or another service. Acknowledged control writes must survive relay process restarts and publisher failover through
    durable replication within the cell. A healthy cell-relay quorum can change membership and placement and accept or
-   cancel drains while every external service is unreachable. Without that quorum, new control writes fail; nodes keep
-   serving their last committed view. Already committed changes may still reach lagging nodes. Membership observations
-   continue to come from existing subscriber streams, and there is no new membership or placement epoch. Handoffs
-   still require verified range data and the existing readiness and revoke checks. The existing cell relays embed
-   a Raft quorum, using a separate durable local control store; no separate service is deployed. Internal Raft terms
-   fence leadership and are not membership or placement epochs. The protocol and implementation are described in
-   `docs/spec/membership.md` and `cell.tla`. This supersedes decision 13's API-backed publication path and B-21b's allowance for API drain
+   cancel drains while every external service is unreachable; moving product data still waits for the Writer, except
+   a handoff whose target revisions were already fixed (#224), so a drain accepted then finishes only after it is back.
+   Without that quorum, new control writes fail; nodes keep serving their last committed view. Already committed changes
+   may still reach lagging nodes. Membership observations continue to come from existing subscriber streams, and there
+   is no new membership or placement epoch. Handoffs still require verified range data and the existing readiness and
+   revoke checks. The existing cell relays embed a Raft quorum, using a separate durable local control store; no
+   separate service is deployed. Internal Raft terms fence leadership and are not membership or placement epochs. The
+   protocol and implementation are described in `docs/spec/membership.md` and `cell.tla`. This supersedes decision 13's
+   API-backed publication path and B-21b's allowance for API drain
    writes without a cell-relay quorum.
    A cell behaves as an independent cluster. Its identity and local membership, placement, readiness and maintenance
    decisions do not depend on the identities, number or arrangement of external relays and gateways between it and
@@ -1062,9 +1063,10 @@ issue, its body is written from those sections in the usual template. All are cr
    not participate in its control quorum or decide its internal placement.
    Product-data writes and upstream replication retain their existing contracts. Loss of every external path can
    delay new product data and leave reads unable to meet a requested revision or freshness bound; it must not stop
-   local cluster management. Recovery through another path resumes from validated revisions, preserving the
-   Writer's order and original commit times. Cell consensus cannot substitute for missing product data or proof
-   of Writer freshness.
+   local cluster management. It does pause range handoffs, except one whose target revisions were
+   already fixed; the old owners keep serving meanwhile (#224). Recovery through another path resumes from validated
+   revisions, preserving the Writer's order and original commit times. Cell consensus cannot substitute for missing
+   product data or proof of Writer freshness.
    Customer-KV cache misses go to the namespace's `kv` actor, which also answers minimum-revision reads (decision 16).
    There is no mandatory regional KV tier or origin cell. Moving client traffic between cells is out of scope for now.
    Amended 2026-11-14 (decision 16): an actor's three volume slots span the cells of one DC. Each cell still decides its
@@ -1093,8 +1095,8 @@ issue, its body is written from those sections in the usual template. All are cr
     - **Persistent layout:** each namespace has its own S3 database `kv/{id}` (SlateDB through B-11's namespace contract).
       Empty namespaces need only Quicksilver directory metadata. No LSM per virtual bucket and no whole-namespace local
       disk requirement.
-    - **One writer per namespace,** which orders mutations with per-namespace revisions and keeps retry results and
-      events. One logical writer remains a write-throughput limit even when caches scale out.
+    - **One writer per namespace,** which orders mutations with per-namespace revisions and keeps retry results, but
+      no events (#247). One logical writer remains a write-throughput limit even when caches scale out.
     - **Reads:** optional local L1 → the cell value cache, chosen by HRW over `(namespace, key)` with no ranges or buckets
       (decisions 12, 13) → on a miss, the writer. The cache keeps a value for at most 60 seconds; the TTL bounds cache
       residence, not freshness. A minimum-revision read, including one for an absence, needs a source that can prove that
@@ -1103,7 +1105,7 @@ issue, its body is written from those sections in the usual template. All are cr
     - **Local residency:** KV nodes bound value-cache bytes and in-flight fetches, with a per-namespace share. Closing a
       cache or handle never deletes S3 data or expires keys. No global dormant state or eviction broadcasts.
     - **Lifecycle:** TTL and namespace deletion are explicit data semantics. Expiration is enforced on read; compaction
-      and GC reclaim obsolete data. Deleting a namespace purges its S3 database after a grace period (B-39).
+      and GC reclaim obsolete data. Deleting a namespace deletes its actor, whose data the volume then erases (#248).
     - **Push remains separate:** customer KV has no relay delivery and no `global`, `full_replica` or `on_demand` push
       override. B-37 stays dropped. Quicksilver, Auth and CDN keep their relay policies.
 12. **Customer KV is its own binary and uses no virtual buckets.** Decided 2026-10-31.

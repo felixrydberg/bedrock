@@ -1,5 +1,5 @@
 //! #123 / S-15: real sockets, Gateway routing/callbacks and quorum-backed actor recovery.
-//! The test executor exercises the production Instance seam while S-10 supplies customer code.
+//! A test executor exercises the production Instance seam; `handlers` runs customer handlers through the sandbox (#190).
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,7 +18,7 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 #[path = "support/websockets.rs"]
 #[allow(dead_code)] // Shared fixture controls are exercised by sibling contract tests.
 mod support;
-use support::{Fixture, actor};
+use support::{Fixture, actor, offered, switching};
 
 type Socket = WebSocketStream<tokio::net::TcpStream>;
 #[derive(Default)]
@@ -73,27 +73,15 @@ impl Instance for Object {
                 event.frame.as_ref().map(|frame| &frame.data)
             ),
             Event::Alarm(_) => "alarm".to_owned(),
-            Event::Request(command) if command.starts_with(b"alarm:") => {
+            Event::Request(request) if request.payload.starts_with(b"alarm:") => {
                 "schedule-alarm".to_owned()
             }
-            Event::Request(command) => format!("request:{command:?}"),
+            Event::Request(request) => format!("request:{:?}", request.payload),
         };
         self.backend.trace.lock().unwrap().push(observed);
         if let Event::Socket(event) = &event {
             let connection = event.connection.as_ref().unwrap();
             match pb::socket_event::Kind::try_from(event.kind).unwrap() {
-                pb::socket_event::Kind::Open => {
-                    self.backend
-                        .opened
-                        .lock()
-                        .unwrap()
-                        .push(connection.id.clone());
-                    if self.backend.gate_open.swap(false, Ordering::SeqCst) {
-                        self.backend.entered.notify_one();
-                        self.backend.resume.notified().await;
-                    }
-                    return Ok(Vec::new());
-                }
                 pb::socket_event::Kind::Message => {
                     let data = &event.frame.as_ref().unwrap().data;
                     self.backend.messages.fetch_add(1, Ordering::SeqCst);
@@ -108,6 +96,18 @@ impl Instance for Object {
                 }
                 _ => return Ok(Vec::new()),
             }
+        }
+        if let Event::Request(request) = &event
+            && let Some(connection) = offered(&request.payload)
+        {
+            let id = connection.id.clone();
+            sockets.accept(connection).await?;
+            self.backend.opened.lock().unwrap().push(id);
+            if self.backend.gate_open.swap(false, Ordering::SeqCst) {
+                self.backend.entered.notify_one();
+                self.backend.resume.notified().await;
+            }
+            return Ok(switching());
         }
         let connections = sockets.connections().await?;
         self.backend.trace.lock().unwrap().push(format!(
@@ -132,7 +132,7 @@ impl Instance for Object {
                     )?;
                 }
             }
-            Event::Request(command) if command == b"snapshot" => {
+            Event::Request(request) if request.payload == b"snapshot" => {
                 return Ok(pb::SocketSnapshots {
                     sockets: connections
                         .iter()
@@ -145,11 +145,12 @@ impl Instance for Object {
                 }
                 .encode_to_vec());
             }
-            Event::Request(command) if command.starts_with(b"alarm:") => {
-                let at = u64::from_be_bytes(command[6..].try_into().unwrap());
+            Event::Request(request) if request.payload.starts_with(b"alarm:") => {
+                let at = u64::from_be_bytes(request.payload[6..].try_into().unwrap());
                 self.storage.commit_with_alarm(Vec::new(), Some(at)).await?;
             }
-            Event::Request(command) => {
+            Event::Request(request) => {
+                let command = request.payload;
                 for connection in connections.iter() {
                     let data = if command == b"fail"
                         || command == b"hang"
@@ -183,7 +184,7 @@ impl Instance for Object {
                     self.storage
                         .commit(vec![pb::Change {
                             key: b"fenced-commit".to_vec(),
-                            value: Some(vec![1]),
+                            value: Some(vec![1].into()),
                         }])
                         .await?;
                 }
@@ -282,16 +283,16 @@ async fn scenario() -> Vec<String> {
     tokio::time::timeout(Duration::from_secs(3), async {
         tokio::select! {
             biased;
-            _ = &mut opening => panic!("upgrade completed before the blocked Open handler entered"),
+            _ = &mut opening => panic!("upgrade completed before the blocked accepting event entered"),
             () = backend.entered.notified() => {},
         }
     })
     .await
-    .expect("neither Open handler entry nor upgrade completion occurred");
+    .expect("neither the accepting event nor the upgrade completed");
     backend.resume.notify_one();
     let mut a = tokio::time::timeout(Duration::from_secs(3), opening)
         .await
-        .expect("upgrade did not finish after the Open gate was released")
+        .expect("upgrade did not finish after the accepting event was released")
         .unwrap();
     let first_id = backend.opened.lock().unwrap()[0].clone();
     assert!(
@@ -719,5 +720,681 @@ fn sockets_survive_hibernation_move_and_owner_faults_and_replay() {
             trace.len(),
             fingerprint.finish()
         );
+    }
+}
+
+/// Customer handlers (#190 / S-23) over the same real sockets, Gateways and volume slots: the sandbox executor with a
+/// Rust closure as the object's code.
+mod handlers {
+    use super::*;
+    use bedrock_compute::bindings::KvOp;
+    use bedrock_compute::sandbox::test::TestSandbox;
+    use bedrock_compute::sandbox::{
+        Call, HostChannel, HostOp, HostReply, SandboxExecutor, Services, SocketEffect, Statement,
+        Target,
+    };
+    use bedrock_lib::actors::ActorNamespace;
+    use bedrock_lib::cdn::Hash;
+    use bedrock_lib::deploy::{self, Binding, Deployment, Settings, State};
+    use prost::bytes::Bytes;
+
+    const BUNDLES: [&[u8]; 3] = [b"v1", b"v2", b"v3"];
+
+    /// The active deployment, by its index in [`BUNDLES`], and the Gateway of its objects' stubs.
+    #[derive(Default)]
+    struct Platform(
+        AtomicUsize,
+        std::sync::OnceLock<Arc<bedrock_gateway::actors::Router>>,
+    );
+
+    #[async_trait]
+    impl Services for Platform {
+        async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
+            Ok(ActorNamespace {
+                format_version: 1,
+                worker: "w".into(),
+                class: "Room".into(),
+                kind: actor().kind,
+                owner: "tenant".into(),
+            })
+        }
+        async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
+            let at = self.0.load(Ordering::SeqCst);
+            Ok((at.to_string(), at as u64 + 1))
+        }
+        async fn deployment(&self, worker: &str, id: &str, _: u64) -> Result<Deployment, Error> {
+            Ok(deployment(worker, id))
+        }
+        async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
+            let bundle = BUNDLES.into_iter().find(|code| Hash::of(code) == *hash);
+            Ok(Bytes::from_static(bundle.unwrap()))
+        }
+        async fn call(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
+            let gateway = self.1.get().expect("a Gateway for stubs");
+            let sent = gateway.route(request).await;
+            sent.map_err(|status| Error::Handler(status.to_string()))
+        }
+        async fn kv(&self, _: &str, _: &str, _: KvOp, _: &[u8]) -> Result<Vec<u8>, Error> {
+            unreachable!("no KV")
+        }
+    }
+
+    /// Worker `w` of `tenant` and Worker `intruder` of `other`, both bound to the one namespace.
+    fn deployment(worker: &str, id: &str) -> Deployment {
+        let settings = Settings {
+            bindings: vec![Binding {
+                name: "ROOM".into(),
+                durable_object: actor().namespace,
+                region: "eu".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        Deployment {
+            worker_id: worker.into(),
+            state: State::Live as i32,
+            worker_first: vec!["/*".into()],
+            bundle: Hash::of(BUNDLES[id.parse::<usize>().unwrap()]).0.to_vec(),
+            settings: settings.encode_to_vec(),
+            owner: if worker == "w" { "tenant" } else { "other" }.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Worker code: passes the client's request to the object, or forges an answer.
+    async fn worker(call: Call, host: Arc<dyn HostChannel>) -> Result<pb::HttpResponse, Error> {
+        let Call::Fetch(request) = call else {
+            panic!("{call:?}")
+        };
+        if request.url.ends_with("/forge") {
+            return Ok(pb::HttpResponse {
+                status: 101,
+                accepted: true,
+                ..Default::default()
+            });
+        }
+        let fetch = HostOp::Fetch {
+            binding: "ROOM".into(),
+            id: actor().id,
+            method: request.method,
+            url: request.url,
+            headers: vec![("upgrade".into(), "websocket".into())],
+            socket: None,
+        };
+        match host.handle(fetch, Bytes::new()).await? {
+            HostReply::Response(response) => Ok(response),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn sql(host: &dyn HostChannel, sql: &str) -> Result<serde_json::Value, Error> {
+        let statements = vec![Statement {
+            sql: sql.into(),
+            params: vec![],
+        }];
+        let op = HostOp::Sql { statements };
+        match host.handle(op, Bytes::new()).await? {
+            HostReply::Json(results) => Ok(results[0]["rows"].clone()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn effects(
+        host: &dyn HostChannel,
+        effects: Vec<(String, SocketEffect)>,
+    ) -> Result<(), Error> {
+        let op = HostOp::SocketEffects {
+            effects,
+            accept: None,
+            socket: None,
+        };
+        host.handle(op, Bytes::new()).await.map(drop)
+    }
+
+    /// Accepts `request`'s WebSocket as the shim does: with what the event did to it, in one last op.
+    async fn accept(
+        host: &dyn HostChannel,
+        request: pb::HttpRequest,
+    ) -> Result<pb::HttpResponse, Error> {
+        let id = request.socket.unwrap().id;
+        let effects = match request.url.ends_with("/hello") {
+            true => vec![
+                (id.clone(), SocketEffect::Attachment("ann".into())),
+                (id, SocketEffect::Text("welcome".into())),
+            ],
+            false => vec![],
+        };
+        let op = HostOp::SocketEffects {
+            effects,
+            accept: Some(vec!["tag".into()]),
+            socket: None,
+        };
+        host.handle(op, Bytes::new()).await?;
+        if request.url.ends_with("/fail") {
+            return Err(Error::Handler("failed after it accepted".into()));
+        }
+        Ok(pb::HttpResponse {
+            status: 101,
+            headers: vec![
+                header("x-room", "1"),
+                // The Gateway's own, whatever a Worker says.
+                header("sec-websocket-accept", "forged"),
+                header("transfer-encoding", "chunked"),
+            ],
+            ..Default::default()
+        })
+    }
+
+    fn header(name: &str, value: &str) -> pb::Header {
+        pb::Header {
+            name: name.into(),
+            value: value.into(),
+        }
+    }
+
+    /// Tells every socket `from` and its attachment.
+    async fn tell(host: &dyn HostChannel, from: &str) -> Result<(), Error> {
+        let HostReply::Json(sockets) = host.handle(HostOp::WebSockets, Bytes::new()).await? else {
+            panic!("no list")
+        };
+        let staged = sockets.as_array().unwrap().iter().map(|socket| {
+            let text = |at: usize| socket[at].as_str().unwrap().to_owned();
+            (text(0), SocketEffect::Text(format!("{from}:{}", text(1))))
+        });
+        effects(host, staged.collect()).await
+    }
+
+    /// Stores each message, then answers with the bundle's version, the count and the socket's earlier attachment,
+    /// which it replaces with the message.
+    async fn room(
+        version: &'static [u8],
+        call: Call,
+        host: Arc<dyn HostChannel>,
+        hung: Arc<Notify>,
+    ) -> Result<pb::HttpResponse, Error> {
+        let version = String::from_utf8_lossy(version);
+        const CREATE: &str = "CREATE TABLE IF NOT EXISTS log (text TEXT)";
+        match call {
+            Call::Socket(event) => {
+                let connection = event.connection.unwrap();
+                let (id, whole) = (connection.id.clone(), connection.encode_to_vec());
+                let before = String::from_utf8(event.attachment).unwrap();
+                let text = match event.frame {
+                    Some(frame) => String::from_utf8(frame.data).unwrap(),
+                    None => format!("left:{before}"),
+                };
+                if text == "who" {
+                    let staged = [SocketEffect::Blob(whole), SocketEffect::Text(before)];
+                    effects(&*host, staged.map(|e| (id.clone(), e)).into()).await?;
+                    return Ok(pb::HttpResponse::default());
+                }
+                if text == "unwritten" {
+                    // The failed write is ignored: only the output gate holds it back.
+                    let early = SocketEffect::Text("early".into());
+                    effects(&*host, vec![(id.clone(), early)]).await?;
+                    let _ = sql(&*host, "INSERT INTO log VALUES ('unwritten')").await;
+                    return Ok(pb::HttpResponse::default());
+                }
+                sql(&*host, CREATE).await?;
+                sql(&*host, &format!("INSERT INTO log VALUES ('{text}')")).await?;
+                if text.starts_with("left:") {
+                    return Ok(pb::HttpResponse::default());
+                }
+                if text == "flood" {
+                    // Refused while the handler runs, which then answers all the same.
+                    let flood = vec![(id.clone(), SocketEffect::Text("x".into())); 1025];
+                    assert!(effects(&*host, flood).await.is_err());
+                    let large = SocketEffect::Blob(vec![0; 64 * 1024 + 1]);
+                    assert!(effects(&*host, vec![(id, large)]).await.is_err());
+                    // The alarm floods too, the first time.
+                    let at = Some(bedrock_lib::wall_ms());
+                    host.handle(HostOp::SetAlarm { at }, Bytes::new()).await?;
+                    return Ok(pb::HttpResponse::default());
+                }
+                if text == "mark" {
+                    let HostReply::Json(sockets) =
+                        host.handle(HostOp::WebSockets, Bytes::new()).await?
+                    else {
+                        panic!("no list")
+                    };
+                    hung.notify_one();
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let marks = sockets.as_array().unwrap().iter().map(|socket| {
+                        let id = socket[0].as_str().unwrap().to_owned();
+                        (id, SocketEffect::Attachment("marked".into()))
+                    });
+                    effects(&*host, marks.collect()).await?;
+                    return Ok(pb::HttpResponse::default());
+                }
+                if text == "hang" {
+                    hung.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                let count = &sql(&*host, "SELECT count(*) FROM log").await?[0][0];
+                let reply = SocketEffect::Text(format!("{version}:{count}:{before}"));
+                let staged = vec![
+                    (id.clone(), SocketEffect::Attachment(text.clone())),
+                    (id, reply),
+                ];
+                effects(&*host, staged).await?;
+                if text == "throw" {
+                    return Err(Error::Handler("boom".into()));
+                }
+                Ok(pb::HttpResponse::default())
+            }
+            Call::Alarm(_) => {
+                let log = sql(&*host, "SELECT text FROM log").await?.to_string();
+                if log.contains("flood") && !log.contains("again") {
+                    sql(&*host, "INSERT INTO log VALUES ('again')").await?;
+                    let HostReply::Json(sockets) =
+                        host.handle(HostOp::WebSockets, Bytes::new()).await?
+                    else {
+                        panic!("no list")
+                    };
+                    let id = sockets[0][0].as_str().unwrap().to_owned();
+                    effects(&*host, vec![(id, SocketEffect::Text("x".into())); 1025]).await?;
+                    return Ok(pb::HttpResponse::default());
+                }
+                tell(&*host, "alarm").await?;
+                Ok(pb::HttpResponse::default())
+            }
+            Call::Rpc { .. } => {
+                tell(&*host, "rpc").await?;
+                Ok(pb::HttpResponse::default())
+            }
+            Call::Fetch(request) if request.url.ends_with("/plain") => Ok(pb::HttpResponse {
+                status: 200,
+                ..Default::default()
+            }),
+            Call::Fetch(request) if request.socket.is_some() => accept(&*host, request).await,
+            // Answers the log; a POST also tells every socket its attachment and sets an alarm.
+            Call::Fetch(request) => {
+                sql(&*host, CREATE).await?;
+                if request.method == "POST" {
+                    tell(&*host, "all").await?;
+                    let at = Some(bedrock_lib::wall_ms() + 500);
+                    host.handle(HostOp::SetAlarm { at }, Bytes::new()).await?;
+                }
+                Ok(pb::HttpResponse {
+                    status: 200,
+                    body: sql(&*host, "SELECT text FROM log")
+                        .await?
+                        .to_string()
+                        .into(),
+                    ..Default::default()
+                })
+            }
+            call => panic!("{call:?}"),
+        }
+    }
+
+    async fn say(socket: &mut Socket, text: &str) {
+        socket.send(Message::Text(text.into())).await.unwrap();
+    }
+
+    /// The log, read through `holder`.
+    async fn log(fixture: &Fixture, holder: usize) -> Result<String, Error> {
+        fetch(fixture, holder, "GET").await
+    }
+
+    async fn fetch(fixture: &Fixture, holder: usize, method: &str) -> Result<String, Error> {
+        let request = pb::InvokeRequest {
+            owner: "tenant".into(),
+            payload: pb::HttpRequest {
+                method: method.into(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            ..Default::default()
+        };
+        let awake = fixture.hosts[holder].acquire(&actor()).await?;
+        let reply = awake.request(request).await?;
+        let reply = pb::HttpResponse::decode(reply.as_slice()).unwrap();
+        Ok(String::from_utf8(reply.body).unwrap())
+    }
+
+    /// The socket ends without another frame.
+    async fn ends(socket: &mut Socket) {
+        let ended = tokio::time::timeout(Duration::from_secs(20), socket.next())
+            .await
+            .expect("the socket stayed open");
+        assert!(
+            matches!(ended, None | Some(Err(_)) | Some(Ok(Message::Close(_)))),
+            "{ended:?}"
+        );
+    }
+
+    /// Waits for `text` in the log: a terminal event is not answered to the client, and a new holder may have to wait
+    /// for the old one's lease.
+    async fn logged(fixture: &Fixture, holder: usize, text: &str) -> String {
+        let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(15);
+        loop {
+            let log = log(fixture, holder).await;
+            match log {
+                Ok(log) if log.contains(text) => return log,
+                log => assert!(
+                    bedrock_lib::monotonic_now() < deadline,
+                    "no {text}: {log:?}"
+                ),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The objects, whose `hang` and `mark` messages notify, and their Workers.
+    async fn start(limits: Limits) -> (Fixture, Arc<Platform>, Arc<Notify>) {
+        let platform = Arc::new(Platform::default());
+        let hung = Arc::new(Notify::new());
+        let mut sandbox = TestSandbox::default();
+        for bundle in BUNDLES {
+            let hung = hung.clone();
+            sandbox.code.insert(
+                bundle.to_vec(),
+                Arc::new(move |target, call, host| match target {
+                    Target::Worker => Box::pin(worker(call, host)),
+                    _ => Box::pin(room(bundle, call, host, hung.clone())),
+                }),
+            );
+        }
+        let executor = SandboxExecutor::new(Arc::new(sandbox), platform.clone(), {
+            let admin = bedrock_lib::admin::Admin::new();
+            let client = Arc::new(bedrock_lib::client::Client::new(
+                &admin,
+                Arc::new(bedrock_lib::transport::Peers::new(&admin)),
+                Vec::new(),
+                String::new(),
+            ));
+            let provider =
+                Arc::new(bedrock_lib::crypto::sim::SimKeyProvider::new("sim").with_region("eu"));
+            let providers = Arc::new(
+                bedrock_lib::crypto::RegionKeyProviders::new().with_region("eu", provider),
+            );
+            let cache = Arc::new(bedrock_lib::crypto::cache::DekCache::new(
+                bedrock_lib::crypto::cache::DekCacheConfig::default(),
+            ));
+            Arc::new(bedrock_lib::crypto::secrets::WorkerSecretResolver::new(
+                client, cache, providers, "eu",
+            ))
+        });
+        let fixture = Fixture::new(Arc::new(executor), limits).await;
+        let _ = platform.1.set(fixture.gateways[0].router.clone());
+        (fixture, platform, hung)
+    }
+
+    /// Opens a WebSocket to `worker` through the public listener, or answers the status it got instead.
+    async fn open(address: &str, worker: &str, path: &str) -> Result<Socket, u16> {
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let request = hyper::Request::builder()
+            .uri(format!("ws://{address}{path}"))
+            .header("Host", format!("{worker}.workers.test"))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(())
+            .unwrap();
+        match tokio_tungstenite::client_async(request, stream).await {
+            Ok((socket, response)) => {
+                assert_eq!(response.headers()["x-room"], "1");
+                assert!(!response.headers().contains_key("transfer-encoding"));
+                Ok(socket)
+            }
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                Err(response.status().as_u16())
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// #267's acceptance: a client reaches an object of a deployed Worker through the public listener, also after the
+    /// object slept, and no Worker opens a socket on another tenant's object or without one.
+    pub async fn public() {
+        let (fixture, _platform, _) = start(Limits::default()).await;
+        for (worker, id) in [("w", "0"), ("intruder", "1")] {
+            fixture.record(deploy::active_key(worker).unwrap(), id.into());
+            let record = deployment(worker, id).encode_to_vec();
+            fixture.record(deploy::deployment_key(id).unwrap(), record);
+        }
+        // Far shorter than the socket's life: only a connection that is still HTTP ends with it.
+        let lifetime = Duration::from_secs(5);
+        let address = fixture.gateways[0].public("workers.test", lifetime).await;
+
+        // What the accepting event sent and attached reaches the socket.
+        let mut client = open(&address, "w", "/hello").await.unwrap();
+        receive(&mut client, "welcome").await;
+        say(&mut client, "one").await;
+        receive(&mut client, "v1:1:ann").await;
+        wait_asleep(&fixture, 0).await;
+        say(&mut client, "two").await;
+        receive(&mut client, "v1:2:one").await;
+
+        // Another tenant's Worker, a forged 101 and an event that fails after it accepted open nothing. An object may
+        // also answer without accepting.
+        for (worker, path, status) in [
+            ("intruder", "/hello", 502),
+            ("w", "/forge", 502),
+            ("w", "/fail", 502),
+            ("w", "/plain", 200),
+        ] {
+            let refused = open(&address, worker, path).await.map(drop);
+            assert_eq!(refused, Err(status), "{worker} {path}");
+        }
+        assert_eq!(
+            fetch(&fixture, 0, "POST").await.unwrap(),
+            r#"[["one"],["two"]]"#
+        );
+        receive(&mut client, "all:two").await;
+    }
+
+    /// Between the commit and the client's 101 (#267): a broadcast already reaches the new socket, and a client that
+    /// leaves is one `webSocketError` for the object, which then no longer holds it.
+    pub async fn before_the_answer() {
+        let (fixture, _platform, _) = start(Limits::default()).await;
+        let gateway = &fixture.gateways[0];
+        let mut other = connect(&fixture.gateways[1].address).await;
+        gateway.endpoint.hold_answers.store(true, Ordering::SeqCst);
+
+        let address = gateway.address.clone();
+        let opening = tokio::spawn(async move { connect(&address).await });
+        gateway.endpoint.answer_held.notified().await;
+        fetch(&fixture, 0, "POST").await.unwrap();
+        gateway.endpoint.release_answer.notify_one();
+        let mut client = opening.await.unwrap();
+        receive(&mut client, "all:").await;
+        receive(&mut other, "all:").await;
+        receive(&mut client, "alarm:").await;
+        receive(&mut other, "alarm:").await;
+
+        let address = gateway.address.clone();
+        let leaving = tokio::spawn(async move { connect(&address).await });
+        gateway.endpoint.answer_held.notified().await;
+        leaving.abort();
+        let _ = leaving.await;
+        gateway.endpoint.release_answer.notify_one();
+        logged(&fixture, 0, "left:").await;
+
+        // Stopping tells the clients and their objects before it returns.
+        gateway.endpoint.hold_answers.store(false, Ordering::SeqCst);
+        let sockets = gateway.endpoint.current.lock().unwrap().clone();
+        let (_, closed) = tokio::join!(sockets.drain(), client.next());
+        match closed {
+            Some(Ok(Message::Close(Some(frame)))) => assert_eq!(u16::from(frame.code), 1001),
+            other => panic!("{other:?}"),
+        }
+        let log = log(&fixture, 0).await.unwrap();
+        assert_eq!(
+            log, r#"[["left:"],["left:"]]"#,
+            "the lost client, then the closed one"
+        );
+        fetch(&fixture, 0, "POST").await.unwrap();
+        receive(&mut other, "all:").await;
+    }
+
+    pub async fn scenario() {
+        let (fixture, platform, hung) = start(Limits::default()).await;
+        let mut a = connect(&fixture.gateways[0].address).await;
+        let mut b = connect(&fixture.gateways[1].address).await;
+        say(&mut a, "one").await;
+        receive(&mut a, "v1:1:").await;
+
+        // A message wakes the hibernated object: its handler runs once, and its write and the socket's attachment
+        // are there.
+        wait_asleep(&fixture, 0).await;
+        say(&mut a, "two").await;
+        receive(&mut a, "v1:2:one").await;
+        assert_eq!(
+            fetch(&fixture, 0, "POST").await.unwrap(),
+            r#"[["one"],["two"]]"#
+        );
+        receive(&mut a, "all:two").await;
+        receive(&mut b, "all:").await;
+        // So can an alarm and a method call.
+        receive(&mut a, "alarm:two").await;
+        receive(&mut b, "alarm:").await;
+        let call = pb::InvokeRequest {
+            owner: "tenant".into(),
+            rpc: "tell".into(),
+            ..Default::default()
+        };
+        let awake = fixture.hosts[0].acquire(&actor()).await.unwrap();
+        awake.request(call).await.unwrap();
+        receive(&mut a, "rpc:two").await;
+        receive(&mut b, "rpc:").await;
+
+        // The method call read `b`'s attachment, so an event with an older one shows the handler what it read.
+        say(&mut b, "who").await;
+        let Some(Ok(Message::Binary(connection))) = b.next().await else {
+            panic!("no connection")
+        };
+        receive(&mut b, "").await;
+        let connection = pb::SocketConnection::decode(connection.as_ref()).unwrap();
+        let older = pb::SocketEvent {
+            connection: Some(connection),
+            kind: pb::socket_event::Kind::Message as i32,
+            frame: Some(pb::SocketFrame {
+                data: b"who".to_vec(),
+                text: true,
+            }),
+            attachment: b"older".to_vec(),
+            ..Default::default()
+        };
+        awake.socket(older).await.unwrap();
+        drop(awake);
+        assert!(matches!(b.next().await, Some(Ok(Message::Binary(_)))));
+        receive(&mut b, "").await;
+
+        // A new deployment runs the next message; the sockets stay.
+        platform.0.store(1, Ordering::SeqCst);
+        say(&mut b, "three").await;
+        receive(&mut b, "v2:3:").await;
+
+        // A message that waits behind an event that changes its socket's attachment sees the change, also if the object
+        // restarts on a new deployment in between.
+        say(&mut b, "mark").await;
+        hung.notified().await;
+        say(&mut a, "four").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        platform.0.store(2, Ordering::SeqCst);
+        receive(&mut a, "v3:5:marked").await;
+
+        // Effects over the event's limits fail while the handler still runs, so an alarm that has them stays set and
+        // fires again.
+        say(&mut a, "flood").await;
+        receive(&mut a, "alarm:four").await;
+        receive(&mut b, "alarm:marked").await;
+        say(&mut a, "five").await;
+        receive(&mut a, "v3:8:four").await;
+
+        // A handler that throws sends nothing, and its socket closes. Its write stays.
+        let mut c = connect(&fixture.gateways[0].address).await;
+        say(&mut c, "throw").await;
+        ends(&mut c).await;
+        logged(&fixture, 0, "left:").await;
+
+        // The holder loses its lease in the middle of a handler: the message is not replayed, and the write it had
+        // acknowledged is in the volume, where another holder finds it once.
+        say(&mut b, "hang").await;
+        hung.notified().await;
+        for slot in &fixture.volumes_online[..2] {
+            slot.store(false, Ordering::SeqCst);
+        }
+        ends(&mut b).await;
+        for slot in &fixture.volumes_online[..2] {
+            slot.store(true, Ordering::SeqCst);
+        }
+        fixture.publish_second_holder();
+        let found = logged(&fixture, 1, "hang").await;
+        assert_eq!(found.matches("hang").count(), 1, "{found}");
+
+        // A reply whose event's write finds no quorum never leaves, though the handler ignores the failure.
+        let mut d = connect(&fixture.gateways[1].address).await;
+        for slot in &fixture.volumes_online[..2] {
+            slot.store(false, Ordering::SeqCst);
+        }
+        say(&mut d, "unwritten").await;
+        ends(&mut d).await;
+    }
+}
+
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn customer_handlers_run_once_and_reply_after_their_writes() {
+    handlers::scenario().await;
+}
+
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn a_client_reaches_an_object_through_the_public_listener() {
+    handlers::public().await;
+}
+
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn a_socket_belongs_to_its_object_before_the_client_has_its_answer() {
+    handlers::before_the_answer().await;
+}
+
+#[cfg(madsim)]
+#[test]
+fn customer_handlers_run_once_and_reply_after_their_writes() {
+    simulate(handlers::scenario);
+}
+
+#[cfg(madsim)]
+#[test]
+fn a_client_reaches_an_object_through_the_public_listener() {
+    simulate(handlers::public);
+}
+
+#[cfg(madsim)]
+#[test]
+fn a_socket_belongs_to_its_object_before_the_client_has_its_answer() {
+    simulate(handlers::before_the_answer);
+}
+
+#[cfg(madsim)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn simulate<F: Future<Output = ()> + Send + 'static>(scenario: fn() -> F) {
+    for seed in 1..=3 {
+        // Debug builds of the nested futures need more than a test thread's stack.
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || {
+                let mut runtime =
+                    madsim::runtime::Runtime::with_seed_and_config(seed, madsim::Config::default());
+                runtime.set_time_limit(Duration::from_secs(120));
+                runtime.block_on(async {
+                    madsim::runtime::Handle::current()
+                        .create_node()
+                        .ip("10.8.0.1".parse().unwrap())
+                        .build()
+                        .spawn(scenario())
+                        .await
+                        .unwrap();
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

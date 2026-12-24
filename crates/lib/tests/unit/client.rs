@@ -241,6 +241,41 @@ async fn a_stale_table_is_refetched_after_its_owner_turns_the_read_away() {
     assert_eq!(relay.fetches.load(Ordering::Relaxed), 2);
 }
 
+/// The newest table of a majority, although one relay takes connections and never answers. Below a majority of current
+/// answers there is none.
+#[tokio::test]
+async fn a_silent_relay_does_not_hold_up_the_newest_table() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relays = vec![silent.local_addr().unwrap().to_string()];
+    for (revision, current) in [(1, true), (2, true), (3, false)] {
+        let relay = Relay::default();
+        *relay.table.lock().unwrap() = pb::RoutesReply {
+            current,
+            ..table(revision, &[])
+        };
+        relays.push(
+            serve(
+                tonic::transport::Server::builder()
+                    .add_service(pb::relay_server::RelayServer::new(relay)),
+            )
+            .await,
+        );
+    }
+    let peers = Arc::new(Peers::new(&Admin::new()));
+    let found = newest_table(&peers, &relays[..3], "volume");
+    let found = tokio::time::timeout(TIMEOUT / 2, found).await;
+    assert_eq!(
+        found
+            .expect("waited for the silent relay")
+            .unwrap()
+            .revision,
+        2
+    );
+    assert!(newest_table(&peers, &relays[2..], "volume").await.is_none());
+    let twice = [relays[1].clone(), relays[1].clone(), relays[3].clone()];
+    assert!(newest_table(&peers, &twice, "volume").await.is_none());
+}
+
 /// Cell relays apply the view separately; a caller that needs a newer table asks past one that lags.
 #[tokio::test]
 async fn a_stale_caller_skips_a_relay_that_lags() {
@@ -715,5 +750,8 @@ async fn get_artifact_refetches_a_stale_table_a_bounded_number_of_times() {
 #[test]
 fn only_d1_events_outlast_the_control_deadline() {
     assert!(event_timeout(Kind::D1 as i32) > crate::d1::TIMEOUT + TIMEOUT);
-    assert_eq!(event_timeout(Kind::Do as i32), TIMEOUT);
+    // A host stops an object's event at its wall-time limit, which must reach the caller first.
+    assert!(
+        event_timeout(Kind::Do as i32) > Duration::from_millis(crate::deploy::MAX_WALL_MS.into())
+    );
 }

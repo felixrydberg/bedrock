@@ -78,6 +78,36 @@ async fn only_ready_or_leaving_owners_serve_slot_requests() {
     }
 }
 
+/// #259: the holder may still count the node its range came from, so the new owner takes no other host's claim for one
+/// lease, although the holder never heartbeats it.
+#[tokio::test(start_paused = true)]
+async fn a_received_range_refuses_another_hosts_claim_for_one_lease() {
+    let service = service(State::Ready);
+    let claim = |host: &str, epoch| {
+        Request::new(pb::ClaimRequest {
+            actor: Some(actor()),
+            holder: Some(pb::Holder {
+                cell: "cell-1".into(),
+                host: host.into(),
+            }),
+            epoch,
+            version: 0,
+        })
+    };
+    let refused = async |epoch| {
+        let answer = service.claim(claim("other", epoch)).await.unwrap();
+        pb::Refusal::try_from(answer.into_inner().refused).unwrap()
+    };
+    service.claim(claim("holder", 1)).await.unwrap();
+    // Past the wait after a start.
+    tokio::time::sleep(LEASE).await;
+    let forgotten = service.store.start_copy(0, 0, 1);
+    assert!(service.store.finish_copy(0, 0, 1, forgotten, true).unwrap());
+    assert_eq!(refused(2).await, pb::Refusal::LeaseLive);
+    tokio::time::sleep(LEASE).await;
+    assert_eq!(refused(2).await, pb::Refusal::None);
+}
+
 /// #124 / S-16: a heartbeat acknowledges the endings it recorded or has no use for, and leaves one it could not write
 /// with the host, which resends it.
 #[tokio::test]
@@ -197,11 +227,8 @@ async fn the_log_is_read_only_by_the_promised_holder_and_repair_only_by_a_volume
     // A range's raw records hold every actor in it, so a Compute host may not copy them.
     let repair = || {
         Request::new(pb::RepairRequest {
-            start: 0,
-            end: 0,
-            after: Vec::new(),
             limit: 10,
-            seal: false,
+            ..Default::default()
         })
     };
     let denied = owner.repair(from(caller("compute", "h"), repair())).await;
@@ -212,6 +239,31 @@ async fn the_log_is_read_only_by_the_promised_holder_and_repair_only_by_a_volume
             .await
             .is_ok()
     );
+}
+
+/// A copy gets the closed namespaces page by page, and `more` until the last one, also when no record is left (#245).
+#[tokio::test]
+async fn a_copy_is_told_of_every_closed_namespace() {
+    let owner = service(State::Ready);
+    let marks = ["a", "b", "c"].map(|namespace| pb::Closed {
+        namespace: namespace.into(),
+        at_ms: 1,
+    });
+    owner.store.close(&marks).unwrap();
+    for (after, expected, more) in [
+        (None, &marks[..0], false),
+        (Some(""), &marks[..2], true),
+        (Some("b"), &marks[2..], false),
+    ] {
+        let request = pb::RepairRequest {
+            limit: 2,
+            closed_after: after.map(str::to_owned),
+            ..Default::default()
+        };
+        let reply = owner.repair(Request::new(request)).await.unwrap();
+        let reply = reply.into_inner();
+        assert_eq!((&reply.closed[..], reply.more), (expected, more));
+    }
 }
 
 /// A handoff copy seals only the span it asks for. A view that applied half of a split still shows the leaving range
@@ -225,6 +277,7 @@ async fn a_handoff_seals_only_the_span_it_copies() {
         after: Vec::new(),
         limit: 10,
         seal: true,
+        closed_after: None,
     });
     request.extensions_mut().insert(Caller {
         service: "volume".into(),

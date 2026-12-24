@@ -5,6 +5,7 @@ use bedrock_lib::actors::{ActorId, Dc, Regions, Topology};
 use bedrock_lib::client::Table;
 use bedrock_lib::placement::{Owner, State as OwnerState};
 use bedrock_lib::replication::pb::Member;
+use bedrock_lib::transport::Peers;
 
 use super::*;
 
@@ -17,6 +18,15 @@ fn an_entry_commits_on_two_voting_slots_once_the_noop_does() {
     assert_eq!(quorum_point(&[5, 2, 2], &voting, 3), None);
     // A repaired slot's acknowledgement counts towards no quorum.
     assert_eq!(quorum_point(&[5, 5, 0], &[true, false, true], 3), None);
+}
+
+/// #245: two relays, one of them listed twice, are no majority of a cell's three.
+#[tokio::test]
+async fn closing_a_namespace_needs_three_different_relays() {
+    let peers = Arc::new(Peers::new(&bedrock_lib::admin::Admin::new()));
+    let relays = ["a:1", "a:1", "b:1"].map(str::to_owned);
+    let error = close(&peers, &relays, "cell", "ns").await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
 }
 
 /// #126 / S-18: a maximum entry moved at the floor rate still makes its deadline, so it is not resent forever on a slow
@@ -138,7 +148,7 @@ fn state(n: u64, bytes: usize) -> State {
             epoch: 1,
             changes: vec![pb::Change {
                 key: Vec::new(),
-                value: Some(vec![0; bytes]),
+                value: Some(vec![0; bytes].into()),
             }],
             ..Default::default()
         };
@@ -218,6 +228,40 @@ fn committed_entries_kept_for_a_lagging_slot_stay_within_the_byte_budget() {
         state.base > 0,
         "slot 2 holds nothing, but the budget drops entries"
     );
+}
+
+/// A 200 MiB entry goes to three slots. Copying it for each held the state lock, or the memory of three copies, for so
+/// long that the host sent no heartbeat and fenced a healthy writer (#208).
+#[tokio::test]
+async fn appends_share_the_logs_values_instead_of_copying_them() {
+    let shared = writer(state(1, 1 << 20)).shared.clone();
+    let state = shared.lock();
+    let value = |entry: &pb::Entry| entry.changes[0].value.as_ref().unwrap().as_ptr();
+    let logged = value(state.entry(1).unwrap());
+    for i in 0..SLOTS {
+        let Next::Send(request) = state.request(&shared, i, false) else {
+            panic!("slot {i} lacks entry 1");
+        };
+        assert_eq!(value(&request.entries[0]), logged);
+    }
+}
+
+/// A decoded value is a slice of the whole page: one small entry kept for a lagging slot must not keep the page (#208).
+#[test]
+fn a_recovered_entry_does_not_keep_its_page_in_memory() {
+    let entries = state(1, 1 << 20).log.into();
+    let page = prost::bytes::Bytes::from(
+        pb::LogReply {
+            entries,
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    );
+    let reply = pb::LogReply::decode(page.clone()).unwrap();
+    let mut log = Vec::new();
+    extend(&mut log, reply.entries).unwrap();
+    assert_eq!(log[0].changes[0].value.as_ref().unwrap().len(), 1 << 20);
+    assert!(page.is_unique());
 }
 
 #[test]
@@ -368,15 +412,18 @@ fn the_lease_deadline_follows_the_second_newest_acknowledged_heartbeat() {
         };
         let slots = [slot(0), slot(1), slot(2)];
         let _joined = host.join(&slots, &pb::Actor::default());
-        assert_eq!(host.deadline(&slots), None, "no acknowledgement yet");
         let now = bedrock_lib::monotonic_now();
+        let slots = slots.map(|slot| (slot, now));
+        assert_eq!(host.deadline(&slots), None, "no acknowledgement yet");
         let sent = [
             now,
             now + Duration::from_secs(1),
             now + Duration::from_secs(2),
         ];
-        for (slot, sent) in slots.iter().zip(sent) {
-            host.lock().get_mut(&slot.address).unwrap().acked = Some(sent);
+        for ((slot, _), sent) in slots.iter().zip(sent) {
+            let mut nodes = host.lock();
+            let node = nodes.get_mut(&slot.address).unwrap();
+            node.runs = vec![(now, sent)];
         }
         // Two slots must have acknowledged within FENCE: the lease ends FENCE after the second newest.
         assert_eq!(host.deadline(&slots), Some(sent[1] + FENCE));
@@ -384,7 +431,7 @@ fn the_lease_deadline_follows_the_second_newest_acknowledged_heartbeat() {
 }
 
 /// A writer over unreachable slots whose heartbeats all count as just acknowledged, with no slot tasks.
-fn writer(state: State) -> Writer {
+fn writer(mut state: State) -> Writer {
     let peers = Arc::new(bedrock_lib::transport::Peers::new(
         &bedrock_lib::admin::Admin::new(),
     ));
@@ -400,9 +447,11 @@ fn writer(state: State) -> Writer {
         },
     });
     let joined = host.join(&slots, &pb::Actor::default());
+    let now = bedrock_lib::monotonic_now();
     for node in host.lock().values_mut() {
-        node.acked = Some(bedrock_lib::monotonic_now());
+        node.runs = vec![(now, now)];
     }
+    state.proof = [Some(now); SLOTS];
     Writer {
         shared: Arc::new(Shared {
             joined,
@@ -463,6 +512,83 @@ fn a_writer_with_fewer_than_two_slots_taking_appends_stops_serving() {
                 "the writer stopped serving: slot 2 dropped: corrupt; fewer than two voting slots"
             ),
             "{error}"
+        );
+    });
+}
+
+/// #259: a node that seals any range voids the proofs of every actor on it. A writer with only two slots left keeps the
+/// lease its last heartbeats gave it while it proves them again, but no later heartbeat extends it.
+#[tokio::test(start_paused = true)]
+async fn a_seal_leaves_a_writer_the_lease_it_had() {
+    let writer = writer(state(1, 0));
+    let host = &writer.shared.joined.host;
+    let slots = &writer.shared.joined.slots;
+    writer.shared.lock().proof[2] = None;
+    let proof = bedrock_lib::monotonic_now();
+    let answered = |i: usize, sent, seals| {
+        let mut nodes = host.lock();
+        let node = nodes.get_mut(&slots[i].address).unwrap();
+        node.answered(sent, bedrock_lib::monotonic_now(), seals);
+    };
+    // The node seals one range after another, faster than the writer proves its slots.
+    for seals in 1..=3 {
+        tokio::time::sleep(HEARTBEAT).await;
+        let now = bedrock_lib::monotonic_now();
+        answered(0, now, 0);
+        answered(1, now, seals);
+        assert!(host.unproven(&slots[1], Some(proof)));
+        assert!(writer.serving(), "the lease outlives the seal");
+    }
+    // An answer that a later one overtook starts no run.
+    let runs = host.lock()[&slots[1].address].runs.clone();
+    answered(1, proof, 0);
+    assert_eq!(host.lock()[&slots[1].address].runs, runs);
+    tokio::time::sleep(FENCE - 3 * HEARTBEAT).await;
+    answered(0, bedrock_lib::monotonic_now(), 0);
+    assert!(
+        !writer.serving(),
+        "a heartbeat after the seal extended the lease"
+    );
+}
+
+/// #245: a volume node that names the actor's namespace as closed stops its writer for good, although its heartbeats
+/// still hold the lease. An actor of another kind with the same namespace ID goes on.
+#[tokio::test(start_paused = true)]
+async fn a_closed_namespace_stops_its_writers() {
+    let writer = writer(state(1, 0));
+    let host = &writer.shared.joined.host;
+    let mut actor = writer.shared.actor.clone();
+    let close = |namespace: &str| host.closed.lock().unwrap().insert(namespace.into());
+    close("another");
+    assert!(writer.serving());
+    close(&actor.namespace);
+    assert!(!writer.serving());
+    host.closed.lock().unwrap().clear();
+    assert!(!writer.serving(), "a stopped writer serves again");
+    close(&actor.namespace);
+    assert!(host.closed(&actor));
+    actor.kind = bedrock_lib::actors::Kind::Kv as i32;
+    assert!(!host.closed(&actor));
+}
+
+/// #217: a slot that has not taken the claim would let another host claim, and so would one whose heartbeats paused since
+/// it last showed its promise. Neither holds the lease.
+#[test]
+fn a_slot_without_a_proof_from_this_run_of_heartbeats_holds_no_lease() {
+    runtime().block_on(async {
+        let writer = writer(state(1, 0));
+        let host = &writer.shared.joined.host;
+        let slots = &writer.shared.joined.slots;
+        let sent = writer.shared.lock().proof[2].take();
+        assert!(host.unproven(&slots[2], None));
+        assert!(!host.unproven(&slots[1], sent));
+        assert!(writer.serving(), "slots 0 and 1 hold the lease");
+        let later = sent.unwrap() + Duration::from_millis(1);
+        host.lock().get_mut(&slots[1].address).unwrap().runs = vec![(later, later)];
+        assert!(host.unproven(&slots[1], sent));
+        assert!(
+            !writer.serving(),
+            "only slot 0 refuses another host's claim"
         );
     });
 }

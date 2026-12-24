@@ -7,7 +7,10 @@ The cell is an independent cluster for membership, placement and maintenance. Ex
 transport paths to the Writer, outside its control quorum. Changing those paths does not change the cell's identity,
 directory or drain intent. An upstream outage may delay product data and prevent a read from meeting its revision
 or freshness requirement, while local control continues with a healthy cell quorum. Product-data handoffs still
-require verified data and readiness; local consensus cannot make an incomplete copy ready.
+require verified data and readiness; local consensus cannot make an incomplete copy ready. So a relay-fed dataset's handoffs
+wait while the writer is unreachable (#224, [relays.md](relays.md)): the cell assigns new owners, but its relays fix no new
+target for them to reach, and the owners that serve keep serving. They finish once the relays hear the writer again. Only a
+handoff whose targets were all fixed before may still finish meanwhile.
 
 ## Protocol
 
@@ -111,7 +114,7 @@ all membership changes until it returns.
 1. Assignment writes new owners as `populating`.
 2. Every relay pushes each of its leaf members the full set of ranges it owns per dataset, in any state, tagged
    with the directory revision it read. The member follows each new range as one stream that carries every
-   namespace of the dataset ([relays.md](relays.md#range-streams)), bootstrapping where needed.
+   namespace of the dataset ([relays.md](relays.md#range-streams)), starting with a recovery (#225).
 3. The holding relay counts the member ready for a range once its bootstrap is confirmed and it has acknowledged
    through the head the relay saw then. It counts only acknowledgements sent after the member processed every
    pushed set. It shares that ready bit with its siblings, never the acknowledgements; the publisher writes the
@@ -283,6 +286,11 @@ the Raft append. A node target must already be a member of that service and cell
 after every selected dataset hook reports zero units, using the same quorum and namespace CAS as placement. The completed
 record continues to exclude its target from new assignments until it is deleted; a cell-scoped hook reports no cross-cell
 movement and the cell drain is written once per ranged service as above.
+
+While the writer is unreachable, the cell still accepts and cancels drains, but handoffs wait (#224), except one whose
+targets were already fixed. The waiting ranges moving off the node stay `leaving`, the others stay `ready`, and the node
+keeps serving all of them. So a drain with such ranges finishes only after the writer is back. Do not remove a node
+before its record says `Drained`: it may hold data that no new owner has yet.
 
 ## Local control storage and recovery
 
@@ -533,8 +541,9 @@ frames recorded only whether the node's view had reached it.
 Implementation evidence is separate. Unit tests cover `membership::plan`, the relay member list and
 configuration validation. `tests/sim/tests/membership.rs` runs the real `bedrock-relay` entry points, using `bedrock-api`
 only for product-data scenarios. Its cell-authority scenario cuts off the API, drains and cancels a node, restarts every
-relay and checks a fresh subscriber, rejects minority writes and wrong peer locations, and permits differing racks. Each
-scenario runs
+relay and checks a fresh subscriber, rejects minority writes and wrong peer locations, and permits differing racks. Until the
+API is back, every range keeps exactly its serving owners, each with all its data, and nobody new becomes `ready`; then the
+move finishes (#224). Each scenario runs
 for seeds 1, 2 and 42, twice each, comparing traces. It also covers join, relay failover, restart within grace,
 drain, a cut-off node, a killed node, all relays down, and service and cell isolation. Its placement scenario
 starts four CDN members in one cell and one in another. Every node sees two ready owners per range in its own

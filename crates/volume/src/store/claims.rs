@@ -5,7 +5,7 @@ use bedrock_lib::volume as pb;
 use pb::Refusal;
 
 use super::keys::gone_key;
-use super::{Actor, Error, MAX_LIMIT, Store, answer, buried};
+use super::{Actor, Error, Store, answer, buried};
 
 /// Endings of claims above the promise a slot stores; `end_lease` refuses more, and the host resends them.
 const PENDING_ENDINGS: usize = 8;
@@ -31,35 +31,57 @@ pub(super) fn endings(ended: impl IntoIterator<Item = pb::Ending>, epoch: u64) -
     kept
 }
 
+/// Whether `actor` names another kind than the one its log here was written as (`WrongKind` in `volume.tla`, #243). A
+/// claim without an entry fixes nothing, so a slot that took one the quorum refused still takes the actor's own.
+fn wrong_kind(claim: &pb::ClaimRecord, actor: &Actor) -> bool {
+    claim.end.is_some() && claim.kind != actor.kind
+}
+
 impl Store {
     /// The tombstones of `[start, end)` (`end` 0 meaning 2⁶⁴) whose `DELETE` committed before `before_ms`, oldest
-    /// first, at most [`MAX_LIMIT`]: each actor and its `DELETE` (S-05b).
+    /// first, at most `limit`: each actor and its `DELETE` (S-05b).
     pub fn expired(
         &self,
         start: u64,
         end: u64,
         before_ms: u64,
+        limit: usize,
     ) -> Result<Vec<(pb::Actor, pb::LogEnd)>, Error> {
-        let range = KeyRange::new(
-            b"gone/".to_vec(),
-            [b"gone/".as_slice(), &before_ms.to_be_bytes()].concat(),
-        );
+        let at = |ms: u64, hash: u64| {
+            [b"gone/".as_slice(), &ms.to_be_bytes(), &hash.to_be_bytes()].concat()
+        };
+        let mut from = at(0, start);
         let mut expired = Vec::new();
-        // ponytail: one index for every range; key it by hash first if many tombstones wait at once.
-        for item in self.engine.scan(&range)? {
-            let (key, _) = item?;
-            let prefix = [b"s/".as_slice(), &key[13..]].concat();
-            let Some(hash) = prefix.get(2..10) else {
-                continue;
+        let until = at(before_ms, 0);
+        while expired.len() < limit && from < until {
+            let range = KeyRange::new(from, until.clone());
+            let Some(item) = self.engine.scan(&range)?.next() else {
+                break;
             };
-            let hash = u64::from_be_bytes(hash.try_into().unwrap());
-            if hash < start || (end != 0 && hash >= end) {
+            let (key, _) = item?;
+            let word = |i: usize| {
+                let bytes = key.get(i..i + 8).and_then(|b| <[u8; 8]>::try_from(b).ok());
+                bytes.map(u64::from_be_bytes)
+            };
+            let (Some(ms), Some(hash)) = (word(5), word(13)) else {
+                return Err(super::damaged("a tombstone's index entry is malformed"));
+            };
+            // The objects of one namespace expire at one time (#245), so jump over the hashes of other ranges.
+            // ponytail: a seek per entry and per other time; key the index by hash first if many times wait at once.
+            if hash < start {
+                from = at(ms, start);
                 continue;
             }
+            if end != 0 && hash >= end {
+                from = at(ms + 1, start);
+                continue;
+            }
+            from = [key.as_slice(), &[0]].concat();
+            let prefix = [b"s/".as_slice(), &key[13..]].concat();
             let Some(parsed) = Actor::parse(&prefix, 0) else {
                 continue;
             };
-            let claim = self.load(&Actor::new(&parsed)?)?;
+            let claim = self.stored(&Actor::new(&parsed)?)?;
             if let Some(deleted) = claim.deleted {
                 expired.push((
                     pb::Actor {
@@ -68,9 +90,6 @@ impl Store {
                     },
                     deleted,
                 ));
-                if expired.len() == MAX_LIMIT as usize {
-                    break;
-                }
             }
         }
         Ok(expired)
@@ -81,7 +100,7 @@ impl Store {
     /// claimed again.
     pub fn unindex(&self, actor: &Actor, deleted: pb::LogEnd) -> Result<(), Error> {
         let _lock = self.lock(actor);
-        let old = self.load(actor)?;
+        let old = self.stored(actor)?;
         if old.deleted == Some(deleted) {
             let mut batch = WriteBatch::default();
             Self::index(&mut batch, gone_key(actor, &old), None);
@@ -100,7 +119,9 @@ impl Store {
             return Ok(refused);
         }
         let voting = !old.repaired;
-        let refused = if !voting {
+        let refused = if wrong_kind(&old, actor) {
+            Refusal::WrongKind
+        } else if !voting {
             Refusal::NotVoting
         } else if version < old.version {
             Refusal::StaleVersion
@@ -210,7 +231,9 @@ impl Store {
             .holder
             .as_ref()
             .filter(|h| *h != holder && !old.released && !lease_ended(&old));
-        let refused = if version < old.version {
+        let refused = if wrong_kind(&old, actor) {
+            Refusal::WrongKind
+        } else if version < old.version {
             Refusal::StaleVersion
         } else if epoch <= old.epoch {
             Refusal::StaleEpoch
@@ -262,8 +285,12 @@ impl Store {
         {
             return Err(Error::Backpressure);
         }
+        // An ending can be all a slot knows of the actor: it then names the actor's kind, which tells the alarm scanner and
+        // a namespace's deletion whose it is.
+        let known = old.end.is_some() || old.epoch > 0 || old.reserved > 0;
         let new = pb::ClaimRecord {
             ended,
+            kind: if known { old.kind } else { actor.kind },
             ..old.clone()
         };
         let batch = WriteBatch::default();

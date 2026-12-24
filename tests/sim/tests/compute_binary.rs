@@ -26,7 +26,7 @@ use bedrock_compute::ComputeConfig;
 use bedrock_compute::actors::host::IDLE;
 use bedrock_compute::actors::storage::Storage;
 use bedrock_compute::actors::volume::HEARTBEAT;
-use bedrock_compute::runtime::{Error, Handler, Instance, RustExecutor};
+use bedrock_compute::runtime::{Error, ExecutionSpec, Executor, Handler, Instance};
 use bedrock_gateway::GatewayConfig;
 use bedrock_lib::actors::{self, ActorId, Dc, Kind, Regions, Topology, topology_key};
 use bedrock_lib::admin::Admin;
@@ -92,8 +92,7 @@ where
     harness::spawn(name, ip, start)
 }
 
-/// A test built-in handler of kind `queue`, which has no handler of its own yet (`run` serves `d1`): each event
-/// commits the counter plus one and answers "{host}#{instance} {counter}", where `instance`
+/// A test actor: each event commits the counter plus one and answers "{host}#{instance} {counter}", where `instance`
 /// counts the instances this process started.
 struct Counter {
     instance: String,
@@ -115,11 +114,24 @@ impl Instance for Counter {
         self.storage
             .commit(vec![pb::Change {
                 key: b"n".to_vec(),
-                value: Some(next.to_be_bytes().to_vec()),
+                value: Some(next.to_be_bytes().to_vec().into()),
             }])
             .await?;
         self.value = Some(next);
         Ok(format!("{} {next}", self.instance).into_bytes())
+    }
+}
+
+/// Runs the counter as a Durable Object's code, the one kind with no built-in handler.
+struct Counters(Handler);
+
+#[async_trait]
+impl Executor for Counters {
+    async fn start(&self, spec: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
+        match spec {
+            ExecutionSpec::Actor { actor, storage } => Ok((self.0)(actor, storage)),
+            ExecutionSpec::Worker { .. } => Err(Error::Unsupported("no Workers".into())),
+        }
     }
 }
 
@@ -160,7 +172,7 @@ fn compute(
                 value: None,
             })
         });
-        bedrock_compute::run(
+        bedrock_compute::run_with_workers(
             ComputeConfig {
                 node: node(&compute_name(ip), ip),
                 relays: addresses(&RELAYS),
@@ -171,7 +183,7 @@ fn compute(
                 crypto: bedrock_lib::crypto::CryptoConfig::from_providers(providers.clone()),
                 tenant_resolver: Some(Arc::new(StaticTenant)),
             },
-            Arc::new(RustExecutor::new([(Kind::Queue, counter)])),
+            Arc::new(Counters(counter)),
         )
     })
 }
@@ -422,7 +434,7 @@ async fn scenario(multicell: bool) -> Vec<String> {
     let actor = pb::Actor {
         namespace: "ns".into(),
         id: id.to_string(),
-        kind: Kind::Queue as i32,
+        kind: Kind::Do as i32,
     };
     // A KV namespace whose actor also keeps its first slot in cell A, so the lost cell holds one of its slots, and
     // wakes on the same host as the counter, so killing that host kills the KV holder too.
@@ -445,7 +457,6 @@ async fn scenario(multicell: bool) -> Vec<String> {
         home_region: "eu".into(),
         storage: format!("kv/{kv_namespace}"),
         cache_ttl_seconds: 60,
-        state: kv::Lifecycle::Active as i32,
         created_at: 1,
         ..Default::default()
     };
@@ -744,6 +755,7 @@ async fn scenario(multicell: bool) -> Vec<String> {
                             host: String::new(),
                             alarm_ms: None,
                             socket: None,
+                            ..Default::default()
                         })
                         .await
                         .ok()

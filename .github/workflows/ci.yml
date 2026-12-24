@@ -5,13 +5,19 @@ on:
     branches: [main]
   pull_request:
 
+# A new push to a pull request makes the running checks of the old one useless. Every commit on main is checked.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+# The clippy steps deny warnings. RUSTFLAGS stays as scripts and people set it, so that run.yml can use these caches.
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
 
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -61,19 +67,26 @@ jobs:
             sleep 1
           done
       # Restore compiled native artifacts after SeaweedFS is in place so its image has room on the runner disk.
+      # Only main saves caches: one per PR would push the others out of the repository's 10 GB.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The sandbox tests skip themselves without a real workerd, unless BEDROCK_WORKERD names one.
+      - run: npm install --global workerd@1.20261210.1
       - run: python3 -m unittest discover -s scripts/tests
-      - run: cargo test --workspace
+      - run: BEDROCK_WORKERD="$(command -v workerd)" cargo test --workspace
         env:
           BEDROCK_TEST_S3_ENDPOINT: http://127.0.0.1:8333
           BEDROCK_TEST_S3_BUCKET: bedrock-test
 
   madsim:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
-      RUSTFLAGS: --cfg madsim -D warnings
+      RUSTFLAGS: --cfg madsim
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -83,5 +96,31 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libclang-dev
       - uses: Swatinem/rust-cache@v2
         with:
-          key: madsim
+          shared-key: madsim
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The next step's selection, whose crates are built without the features that only bedrock-sim turns on.
+      - run: cargo clippy --workspace --exclude bedrock-sim --exclude bedrock-compute --lib --tests -- -D warnings
+      # The crates' own tests, some of which only exist in this build. Some of compute's block on a real runtime, which
+      # madsim does not support; the check job runs them.
+      - run: cargo test --workspace --exclude bedrock-sim --exclude bedrock-compute --lib --tests --no-fail-fast
+      # Every simulation but VOPR, which overflows its stack in a debug build and has its own job.
+      - run: |
+          cargo test -p bedrock-sim --no-fail-fast \
+            $(basename -s .rs tests/sim/tests/*.rs | grep -vx vopr | sed 's/^/--test /')
+
+  vopr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install libclang for sqlite-plugin bindgen
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: vopr
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: scripts/vopr.sh quick

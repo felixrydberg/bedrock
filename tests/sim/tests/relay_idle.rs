@@ -71,7 +71,6 @@ async fn scenario() {
         node.spawn(async move {
             tonic::transport::Server::builder()
                 .add_service(RelayServer::new(Hub::writer(
-                    name.into(),
                     log,
                     Arc::new(Peers::new(&Admin::new())),
                 )))

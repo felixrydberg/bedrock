@@ -11,8 +11,13 @@ Actor storage on `bedrock-volume` (claims, quorum appends, lease, release, slot 
 changes): [S-02 / #110](volume.md).
 Built-in customer-KV namespace semantics on that quorum protocol: [S-18 / #126](kv_actor.md), `kv_actor.tla`.
 The full `kv_actor.cfg` and separate `kv_actor-local.cfg` check atomic bulk/revision/retry/quota and cached reads.
-Namespace-management grants and observed directory revision floors: [S-18 admission](kv_admission.md).
+Namespace deletion, its authorization and observed directory revision floors: [S-18 admission](kv_admission.md).
 Alarm timers, released and expired-holder scans, and stale wake validation: [S-09 / #117](alarms.md).
+Restarting an awake Durable Object on a newly active deployment: S-22 / #189, `restart.tla`. The host reads the active
+deployment before each event, at the highest revision this wake has seen or later, and swaps the instance under the
+same claim, so the lease, the alarm, the output gate and held WebSockets stay as they are. `NoOldBundle` holds from the
+moment the answering replica has the activation. A new wake may start behind the one before it, until its replica
+catches up; `NeverBack` therefore covers one wake.
 Which volume-range moves `assign` starts from published load and flush lag (move cap, failure-domain spread, no
 range moved back while reports are steady): S-19 / #127, `placement.tla`.
 Its cold tier (range databases split and merged by clone, first-slot moves): [S-05 / #113](volume.md#cold-tier-range-databases-s-05-113), `volume_cold.tla`.
@@ -122,6 +127,8 @@ this result does not establish the full hardening gate.
 A model with several configs names each `model-variant.cfg`. `volume` has five, which all passed on 2026-11-18:
 `volume-base`, `volume-handoff`, `volume-wipe`, `volume-topology`, and `volume-truncate`, which also checks `Skip`
 ([volume.md](volume.md)).
+`volume-close-handoff` and `volume-close-wipe` check deleting an actor's whole namespace while a range moves or a disk is
+lost (#245, [volume.md](volume.md#what-is-modeled)).
 `handoff-ranges-restart` checks quarantine narrowed to damaged ranges (#103 / B-62) with two points and one node;
 `handoff-ranges`, with two nodes, has not finished and is left out of the default run.
 `handoff` has three more configs for readiness of `volume` ranges, which the node reports and its relay checks (#114 /
@@ -165,12 +172,14 @@ record, including `handoff-volume-faulty`, which did not finish locally:
 
 | Model | Generated states | Distinct states | Time |
 |---|---:|---:|---:|
-| `relays` (2026-12-22) | 133,655,768 | 12,370,838 | 108 s |
-| `follows` | 2,399 | 713 | 1 s |
+| `relays` (2026-12-24, GitHub runner) | 973,164,337 | 70,887,904 | 1,071 s |
+| `follows` | 11,894 | 3,294 | 1 s |
 | `merge` | 262 | 112 | 1 s |
 | `materialized` | 2,207 | 888 | 1 s |
 | `publisher` | 2,965 | 436 | 1 s |
 | `deploy` (2026-12-11) | 48,327 | 11,005 | 1 s |
+| `cron` (2026-12-22) | 75,553 | 19,198 | 2 s |
+| `restart` (2026-12-23) | 34,509,260 | 13,650,378 | 66 s |
 | `membership` | 17,874,929 | 1,437,600 | 37 s |
 | `handoff` | 396,310,318 | 34,143,510 | 8 min |
 

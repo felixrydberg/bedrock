@@ -15,6 +15,11 @@
 //!   Only a refusal that proves nothing ran moves on to the next host.
 //! - **Errors.** Only a missing record or row is a 404. Anything unavailable is a 503 and is never cached.
 //!
+//! - **WebSockets** (#267, `docs/spec/websockets.md`). An upgrade is a request to the Worker like any other: a GET reaches
+//!   it by the rules above. The client's connection goes with it, the Worker passes the request to an object, and that
+//!   object's 101 opens the socket. Any other answer is an ordinary response. The Worker checks `Origin`, as on
+//!   Cloudflare.
+//!
 //! Public traffic needs no API key (decision 15), so nothing here waits on `auth/keys` being fresh.
 
 use std::num::NonZeroUsize;
@@ -29,7 +34,7 @@ use axum::response::{IntoResponse, Response};
 use bedrock_lib::cdn::{self, Hash, PathRow};
 use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::COMPUTE;
-use bedrock_lib::deploy::{self, ASSETS, Deployment, Missing, asset_path, decode_path};
+use bedrock_lib::deploy::{self, ASSETS, Deployment, Limit, Missing, asset_path, decode_path};
 use bedrock_lib::transport::{Class, Peers};
 use bedrock_lib::volume as pb;
 use futures_util::future::BoxFuture;
@@ -38,6 +43,8 @@ use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use tonic::{Code, Status};
+
+use crate::sockets::Sockets;
 
 /// Megabytes of artifact bytes a Gateway caches by default.
 pub const ASSET_CACHE_MB: usize = 256;
@@ -54,11 +61,15 @@ const INVOKE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct Labels {
-    /// `asset`, `not_modified`, `worker`, `not_found`, `rejected`, `unavailable` or `failed`.
+    /// `asset`, `not_modified`, `worker`, `socket`, `not_found`, `rejected`, `limit`, `unavailable` or `failed`.
     outcome: &'static str,
 }
 
 type Answer = (&'static str, Response);
+
+/// An answer's outcome, kept with the response while [`Sockets::upgrade`] has it.
+#[derive(Clone, Copy)]
+struct Outcome(&'static str);
 
 /// Artifact bytes by SHA-256, bounded in bytes.
 struct Artifacts {
@@ -99,6 +110,8 @@ pub struct Deployments {
     artifacts: Mutex<Artifacts>,
     /// A compute table revision whose hosts all failed a request, so the next request fetches a newer one; 0 is none.
     stale: AtomicU64,
+    /// Holds the clients' WebSockets.
+    sockets: Arc<Sockets>,
     requests: Family<Labels, Counter>,
 }
 
@@ -107,6 +120,7 @@ impl Deployments {
         admin: &bedrock_lib::admin::Admin,
         client: Arc<Client>,
         peers: Arc<Peers>,
+        sockets: Arc<Sockets>,
         domain: Option<&str>,
         cache_mb: usize,
     ) -> Self {
@@ -129,12 +143,21 @@ impl Deployments {
                 capacity: cache_mb << 20,
             }),
             stale: AtomicU64::new(0),
+            sockets,
             requests,
         }
     }
 
+    /// The public listener's routes.
+    pub fn router(self: Arc<Self>) -> axum::Router {
+        axum::Router::new().fallback(move |request: Request| {
+            let this = self.clone();
+            async move { this.serve(request).await }
+        })
+    }
+
     /// Answers one public request.
-    pub async fn serve(&self, request: Request) -> Response {
+    async fn serve(self: &Arc<Self>, request: Request) -> Response {
         let (outcome, response) = match self.answer(request).await {
             Ok(answer) => answer,
             Err(status) => {
@@ -149,7 +172,7 @@ impl Deployments {
         response
     }
 
-    async fn answer(&self, request: Request) -> Result<Answer, Status> {
+    async fn answer(self: &Arc<Self>, request: Request) -> Result<Answer, Status> {
         // Owned before any await: a borrowed request would make this future not `Send`, as its body is not `Sync`.
         let hostname = host_of(&request);
         // Decoded once, for routes and rows alike, so an encoded alias of a route reaches the Worker too.
@@ -189,7 +212,9 @@ impl Deployments {
         let has_worker = record.bundle().is_some();
         let first = record.worker_first.iter().any(|p| route_matches(p, &path));
         if has_worker && (first || !readable) {
-            return self.invoke(&worker, &id, revision, request).await;
+            return self
+                .run(&worker, &id, revision, &record.owner, request)
+                .await;
         }
         if !readable {
             return Ok((
@@ -208,7 +233,9 @@ impl Deployments {
                 return self.asset(&row, if_none_match.as_deref(), head).await;
             }
         } else if record.missing == Missing::Worker as i32 && has_worker {
-            return self.invoke(&worker, &id, revision, request).await;
+            return self
+                .run(&worker, &id, revision, &record.owner, request)
+                .await;
         }
         Ok(not_found())
     }
@@ -337,20 +364,64 @@ impl Deployments {
         Ok(stream.await?.map(Body::from_stream))
     }
 
-    /// Runs deployment `id` of `worker` on a compute host of this cell.
+    /// Runs `owner`'s deployment `id` of `worker`, whose object may open a WebSocket if `request` asks for one.
+    async fn run(
+        self: &Arc<Self>,
+        worker: &str,
+        id: &str,
+        revision: u64,
+        owner: &str,
+        request: Request,
+    ) -> Result<Answer, Status> {
+        if !upgrades(&request) {
+            return Ok(self.invoke(worker, id, revision, request, None).await?.0);
+        }
+        // A deployment without an owner reaches no object, but still has a share of its own.
+        let tenant = if owner.is_empty() { worker } else { owner };
+        let (this, worker, id) = (self.clone(), worker.to_owned(), id.to_owned());
+        let served = self.sockets.upgrade(tenant, request, |request, socket| {
+            // Boxed as `dyn`, as for `read`.
+            let served: BoxFuture<'static, Result<(Response, bool), Status>> =
+                Box::pin(async move {
+                    let served = this.invoke(&worker, &id, revision, request, Some(socket));
+                    let ((outcome, mut response), accepted) = served.await?;
+                    response.extensions_mut().insert(Outcome(outcome));
+                    Ok((response, accepted))
+                });
+            served
+        });
+        Ok(match served.await {
+            Ok(response) => {
+                let outcome = response.extensions().get::<Outcome>();
+                (outcome.map_or("socket", |o| o.0), response)
+            }
+            Err(status) => {
+                let (outcome, code) = match status.code() {
+                    Code::InvalidArgument => ("rejected", StatusCode::BAD_REQUEST),
+                    Code::ResourceExhausted => ("limit", StatusCode::TOO_MANY_REQUESTS),
+                    Code::Internal => ("failed", StatusCode::BAD_GATEWAY),
+                    _ => ("unavailable", StatusCode::SERVICE_UNAVAILABLE),
+                };
+                tracing::warn!(%status, "WebSocket upgrade refused");
+                (outcome, plain(code, status.message().to_owned()))
+            }
+        })
+    }
+
+    /// Runs deployment `id` of `worker` on a compute host of this cell. Also answers whether an object accepted `socket`
+    /// and the client is to get its 101.
     async fn invoke(
         &self,
         worker: &str,
         id: &str,
         revision: u64,
         request: Request,
-    ) -> Result<Answer, Status> {
+        socket: Option<pb::SocketConnection>,
+    ) -> Result<(Answer, bool), Status> {
         let (parts, body) = request.into_parts();
         let Ok(body) = axum::body::to_bytes(body, BODY_LIMIT).await else {
-            return Ok((
-                "rejected",
-                plain(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
-            ));
+            let refused = plain(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+            return Ok((("rejected", refused), false));
         };
         let host = parts
             .headers
@@ -376,6 +447,7 @@ impl Deployments {
                     })
                     .collect(),
                 body: body.to_vec(),
+                socket: socket.map(Box::new),
             }),
         };
         let hash = bedrock_lib::placement::hash_of(COMPUTE, "workers", worker.as_bytes());
@@ -448,29 +520,58 @@ impl Deployments {
         }
         let status = dispatch.finish::<()>(Err(last)).unwrap_err();
         tracing::warn!(%status, "worker request failed");
-        Ok(match status.code() {
+        let answer = match status.code() {
             Code::FailedPrecondition | Code::ResourceExhausted | Code::Unavailable => (
                 "unavailable",
                 plain(StatusCode::SERVICE_UNAVAILABLE, "no compute host available"),
             ),
             _ => ("failed", plain(StatusCode::BAD_GATEWAY, "worker failed")),
-        })
+        };
+        Ok((answer, false))
     }
 }
 
-/// A host's answer: the Worker's response, or the host's failure after the request may have run.
-fn worker_reply(reply: pb::WorkerReply) -> Answer {
+/// Whether `request` asks for a WebSocket.
+fn upgrades(request: &Request) -> bool {
+    let upgrade = request.headers().get_all(header::UPGRADE).iter();
+    request.method() == axum::http::Method::GET
+        && upgrade
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .any(|value| value.trim().eq_ignore_ascii_case("websocket"))
+}
+
+/// A host's answer: the Worker's response, or the host's failure after the request may have run. Also answers whether it
+/// is an object's 101.
+fn worker_reply(reply: pb::WorkerReply) -> (Answer, bool) {
     if reply.code != 0 {
         tracing::warn!(code = reply.code, message = %reply.message, "worker failed");
-        return ("failed", plain(StatusCode::BAD_GATEWAY, "worker failed"));
+        if let Some(limit) = Limit::of(reply.code, &reply.message) {
+            let status = match limit {
+                Limit::Cpu | Limit::Memory => StatusCode::SERVICE_UNAVAILABLE,
+                Limit::Wall => StatusCode::GATEWAY_TIMEOUT,
+            };
+            let refused = plain(status, format!("worker {}", limit.message()));
+            return (("limit", refused), false);
+        }
+        let failed = plain(StatusCode::BAD_GATEWAY, "worker failed");
+        return (("failed", failed), false);
     }
-    ("worker", http_response(reply.response.unwrap_or_default()))
+    let mut response = reply.response.unwrap_or_default();
+    let accepted = response.accepted;
+    if accepted {
+        // [`Sockets::upgrade`] writes the 101 itself.
+        response.status = 200;
+    }
+    (("worker", http_response(response)), accepted)
 }
 
-/// What a Worker or an actor answered, as this Gateway's response.
+/// What a Worker or an actor answered, as this Gateway's response. An informational status would leave the client waiting.
 pub(crate) fn http_response(answer: pb::HttpResponse) -> Response {
     let mut response = Response::new(Body::from(answer.body));
     *response.status_mut() = StatusCode::from_u16(u16::try_from(answer.status).unwrap_or(0))
+        .ok()
+        .filter(|status| !status.is_informational())
         .unwrap_or(StatusCode::BAD_GATEWAY);
     for h in answer.headers {
         if let (Ok(name), Ok(value)) = (
@@ -490,7 +591,7 @@ pub fn etag(row: &PathRow) -> String {
     format!("\"{}\"", Hash::of(&validated))
 }
 
-fn plain(status: StatusCode, body: &'static str) -> Response {
+fn plain(status: StatusCode, body: impl IntoResponse) -> Response {
     (status, body).into_response()
 }
 

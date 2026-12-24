@@ -16,12 +16,17 @@
 //!
 //! Range marks (#114 / S-06, `crate::repair`) sit outside the actor keys, each one record of hash spans: `m/held` (spans
 //! this node holds a complete copy of), `m/sealed` (spans a range handoff sealed: no reservation, claim or append),
+//! `m/seals` (how many spans it ever sealed),
 //! `m/repaired` (spans where an actor with no claim record here starts `repaired`, with floor 0, until a clean repair
 //! lifts it) and `m/fresh` (the store started empty while this node owned no range, so a range it is first given
 //! `ready` has nothing to copy).
+//!
+//! `m/closed/{namespace}` is the permanent mark of a deleted Durable Object namespace (#245, [`closed`]). It covers the
+//! whole node, outlives every range, and makes each of the namespace's objects read as deleted.
 
 mod alarms;
 mod claims;
+mod closed;
 mod keys;
 mod log;
 mod reads;
@@ -52,6 +57,7 @@ use pb::entry::Kind as EntryKind;
 use prost::Message;
 
 use alarms::AlarmSummary;
+use closed::Closed;
 use keys::gone_key;
 #[cfg(test)]
 use keys::{data_key, log_key};
@@ -116,14 +122,18 @@ fn missing(seq: u64) -> Error {
     }))
 }
 
-fn bad_alarm_key() -> Error {
+fn damaged(detail: &str) -> Error {
     Error::Storage(StorageError::Corruption(ErrorContext {
         engine: "volume",
         instance: "volume".into(),
         file: None,
         partition: None,
-        detail: "an alarm candidate has an invalid actor key".into(),
+        detail: detail.into(),
     }))
+}
+
+fn bad_alarm_key() -> Error {
+    damaged("an alarm candidate has an invalid actor key")
 }
 
 /// What an append or truncation did besides its answer, for metrics.
@@ -161,6 +171,7 @@ pub struct Store {
     /// Truncations the actors' other slots owe after a flush, by slot-store prefix; stored as `owed` records too.
     owed: Mutex<BTreeMap<Vec<u8>, (pb::Actor, u64)>>,
     marks: RwLock<Marks>,
+    closed: RwLock<Closed>,
 }
 
 fn answer(refused: Refusal, claim: &pb::ClaimRecord, voting: bool) -> pb::Answer {
@@ -214,6 +225,7 @@ impl Store {
             max_unflushed: MAX_UNFLUSHED_BYTES,
             owed: Mutex::default(),
             marks: RwLock::default(),
+            closed: RwLock::default(),
         }
     }
 
@@ -234,8 +246,21 @@ impl Store {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The actor's claim; without one, an empty claim, `repaired` where a repair left the range marked so (S-06).
+    /// The actor's claim, a tombstone while its namespace is closed (#245). Never write what this returns while it is
+    /// [`buried`]: only [`Store::stored`] is on disk.
     fn load(&self, actor: &Actor) -> Result<pb::ClaimRecord, Error> {
+        let claim = self.stored(actor)?;
+        // A claim without an entry fixes no kind (`wrong_kind`), so the request's decides.
+        let kind = if claim.end.is_some() {
+            claim.kind
+        } else {
+            actor.kind
+        };
+        Ok(self.close_claim(actor, kind, claim))
+    }
+
+    /// The actor's claim; without one, an empty claim, `repaired` where a repair left the range marked so (S-06).
+    fn stored(&self, actor: &Actor) -> Result<pb::ClaimRecord, Error> {
         match self.engine.get(&claim_key(actor))? {
             Some(bytes) => {
                 pb::ClaimRecord::decode(bytes.as_slice()).map_err(|e| corrupt("a claim", e))
@@ -255,6 +280,11 @@ impl Store {
                     .map_err(|e| corrupt("an overlay record", e))
             })
             .transpose()
+    }
+
+    /// Fails once the engine takes no more writes until a restart (#270).
+    pub fn health(&self) -> bedrock_lib::storage::StorageResult<()> {
+        self.engine.health()
     }
 
     fn commit(&self, batch: WriteBatch) -> Result<Duration, Error> {

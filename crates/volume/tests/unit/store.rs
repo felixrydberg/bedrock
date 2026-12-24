@@ -1,6 +1,8 @@
 use bedrock_lib::storage::memory::MemoryEngine;
 
 use super::*;
+use crate::serve::LEASE;
+use bedrock_lib::actors::Kind;
 
 /// A valid ID: 26 base32 characters whose last two padding bits are zero.
 fn id(c: char) -> String {
@@ -45,7 +47,7 @@ fn entry(seq: u64, epoch: u64, changes: &[(&str, Option<&str>)]) -> pb::Entry {
             .iter()
             .map(|(k, v)| pb::Change {
                 key: k.as_bytes().to_vec(),
-                value: v.map(|v| v.as_bytes().to_vec()),
+                value: v.map(|v| v.as_bytes().to_vec().into()),
             })
             .collect(),
         alarm: None,
@@ -113,6 +115,92 @@ fn a_reservation_must_rise_and_a_refusal_names_the_highest() {
     let (answer, _) = store.claim(&actor, &host("a"), 3, 0, |_| false).unwrap();
     assert_eq!(refused(&answer), Refusal::StaleVersion);
     assert_eq!(slot(&answer).reserved, 3);
+}
+
+/// #243: the first entry fixes the actor's kind.
+#[test]
+fn a_reservation_or_claim_of_another_kind_changes_nothing_stored() {
+    let store = store();
+    let own = actor();
+    let other = Actor {
+        kind: bedrock_lib::actors::Kind::Cron as i32,
+        ..actor()
+    };
+    let claim = |actor: &Actor, epoch| {
+        let (answer, _) = store.claim(actor, &host("a"), epoch, 0, |_| false).unwrap();
+        refused(&answer)
+    };
+    // A claim that wrote nothing leaves the slot to the actor's own kind.
+    assert_eq!(
+        refused(&store.reserve(&other, 1, 0).unwrap()),
+        Refusal::None
+    );
+    assert_eq!(claim(&other, 1), Refusal::None);
+    assert_eq!(refused(&store.reserve(&own, 2, 0).unwrap()), Refusal::None);
+    assert_eq!(claim(&own, 2), Refusal::None);
+    let mut first = entry(1, 2, &[]);
+    first.alarm = Some(pb::Alarm { at_ms: Some(42) });
+    // Refused before the slot knows that the entry committed.
+    append(&store, &host("a"), 2, 0, vec![first], 0);
+    let before = store.load(&own).unwrap();
+    assert_eq!((before.kind, before.alarm_ms), (own.kind, Some(42)));
+    let answer = store.reserve(&other, 3, 0).unwrap();
+    assert_eq!(refused(&answer), Refusal::WrongKind);
+    assert_eq!(claim(&other, 3), Refusal::WrongKind);
+    assert_eq!(store.load(&own).unwrap(), before);
+    assert_eq!(refused(&store.reserve(&own, 3, 0).unwrap()), Refusal::None);
+    assert_eq!(claim(&own, 3), Refusal::None);
+}
+
+fn cron() -> Actor {
+    Actor {
+        kind: bedrock_lib::actors::Kind::Cron as i32,
+        ..actor()
+    }
+}
+
+/// #243: the Wake that heals a repaired slot can write the actor's first entry, which fixes its kind.
+#[test]
+fn a_repaired_slot_wakes_an_actor_it_only_reserved_as_its_own_kind() {
+    let reserved = store();
+    reserved.reserve(&cron(), 1, 0).unwrap();
+    let target = store();
+    target.install(&records(&reserved), true).unwrap();
+    assert_eq!(target.due_alarms(0).unwrap()[0].actor.kind, cron().kind);
+}
+
+/// #243: a repair keeps an uncommitted log of one kind and takes the promise of another.
+#[test]
+fn an_append_after_a_repair_stores_its_writers_kind() {
+    let (a, b) = (host("a"), host("b"));
+    let logged = store();
+    logged.claim(&cron(), &a, 1, 0, |_| false).unwrap();
+    let first = pb::AppendRequest {
+        holder: Some(a),
+        epoch: 1,
+        entries: vec![entry(1, 1, &[])],
+        ..Default::default()
+    };
+    logged.append(&cron(), &first).unwrap();
+    let promised = store();
+    claimed(&promised, &b, 2);
+    let target = store();
+    target.install(&records(&logged), true).unwrap();
+    target.install(&records(&promised), true).unwrap();
+    let answer = append(&target, &b, 2, 0, vec![entry(1, 2, &[])], 0);
+    assert_eq!(refused(&answer), Refusal::None);
+    assert_eq!(target.load(&actor()).unwrap().kind, actor().kind);
+}
+
+/// #243: another kind may reserve on a slot without a log before its promised holder's append skips it to S3's state.
+#[test]
+fn a_skip_stores_its_holders_kind() {
+    let (store, b) = (store(), host("b"));
+    claimed(&store, &b, 2);
+    store.reserve(&cron(), 3, 0).unwrap();
+    let skipped = store.skip(&actor(), &b, 2, 5, 2, None, None).unwrap();
+    assert!(skipped.is_some());
+    assert_eq!(store.load(&actor()).unwrap().kind, actor().kind);
 }
 
 #[test]
@@ -1753,6 +1841,34 @@ fn a_pushed_set_without_a_held_range_forgets_it_and_clearing_drops_its_records()
     assert_eq!(store.sealed(), Spans::default());
 }
 
+/// #259: a host must hear of a seal whatever happened to the node since, so the count outlives the seal and a restart.
+#[test]
+fn the_seal_count_outlives_the_range_and_a_restart() {
+    let engine = Arc::new(MemoryEngine::new("volume"));
+    let store = Store::new(engine.clone());
+    store.seal(0, 10).unwrap();
+    store.seal(0, 10).unwrap();
+    assert_eq!(store.seals(), 1, "one span was sealed");
+    store.clear(0, 10).unwrap();
+    let store = Store::new(engine);
+    store.recover().unwrap();
+    assert_eq!(store.seals(), 1);
+    store.seal(10, 20).unwrap();
+    assert_eq!(store.seals(), 2);
+}
+
+/// #259: the holder may still count the range's old owner, so its new one takes no other claim yet. Other ranges do.
+#[tokio::test(start_paused = true)]
+async fn a_received_range_counts_as_received_for_one_lease() {
+    let store = store();
+    let forgotten = store.start_copy(10, 20, 1);
+    assert!(store.finish_copy(10, 20, 1, forgotten, true).unwrap());
+    assert!(store.received(10) && store.received(19));
+    assert!(!store.received(9) && !store.received(20));
+    tokio::time::sleep(LEASE).await;
+    assert!(!store.received(10));
+}
+
 #[test]
 fn spans_coalesce_and_cut() {
     let mut spans = Spans::default();
@@ -2295,4 +2411,416 @@ fn a_repair_copies_a_tombstone_and_a_copied_commit_point_can_bury() {
         Some(pb::LogEnd { seq: 2, epoch: 1 })
     );
     assert_buried(&target, &a);
+}
+
+fn close(store: &Store, namespace: &str) {
+    let namespace = namespace.to_owned();
+    store
+        .close(&[pb::Closed {
+            namespace,
+            at_ms: 5000,
+        }])
+        .unwrap();
+}
+
+/// Every page of a pass, two actors at a time. Returns the change in overlay bytes.
+fn erase_all(store: &Store) -> i64 {
+    let (overlay, failed) = erase_most(store);
+    assert!(!failed);
+    overlay
+}
+
+/// [`erase_all`], and whether an object failed.
+fn erase_most(store: &Store) -> (i64, bool) {
+    let (mut overlay, mut failed) = (0, false);
+    let mut from = Some(Vec::new());
+    while let Some(at) = from {
+        let page = store.erase(&at, 2);
+        overlay += page.overlay;
+        failed |= page.failed.is_some();
+        from = page.next;
+    }
+    (overlay, failed)
+}
+
+fn of(namespace: &str, c: char, kind: Kind) -> Actor {
+    let wire = pb::Actor {
+        namespace: namespace.into(),
+        id: id(c),
+        kind: kind as i32,
+    };
+    Actor::new(&wire).unwrap()
+}
+
+/// Claims `actor` at epoch 1 and commits one entry with an alarm.
+fn written(store: &Store, actor: &Actor) {
+    let (answer, _) = store.claim(actor, &host("h1"), 1, 0, |_| false).unwrap();
+    assert_eq!(refused(&answer), Refusal::None);
+    let entry = pb::Entry {
+        alarm: Some(pb::Alarm { at_ms: Some(1) }),
+        ..entry(1, 1, &[("k", Some("v"))])
+    };
+    let request = pb::AppendRequest {
+        holder: Some(host("h1")),
+        epoch: 1,
+        entries: vec![entry],
+        commit: 1,
+        ..Default::default()
+    };
+    let answer = store.append(actor, &request).unwrap().answer;
+    assert_eq!(refused(&answer), Refusal::None);
+}
+
+/// #245: from its mark on, every object of a closed namespace is refused everywhere, one never seen included, also after
+/// a restart. The erase pass leaves an ordinary tombstone of each, and touches no other namespace.
+#[test]
+fn a_closed_namespace_refuses_and_erases_only_its_objects() {
+    let engine = Arc::new(MemoryEngine::new("volume"));
+    let store = Store::new(engine.clone());
+    let other = of("other", 'd', Kind::Do);
+    written(&store, &actor());
+    written(&store, &other);
+    store
+        .import(&of("ns", 'e', Kind::Do), 1, 3, Some(1), 0)
+        .unwrap();
+    assert!(!store.erase_due());
+    assert_eq!(store.due_alarms(10).unwrap().len(), 3);
+    close(&store, "ns");
+
+    for store in [&store, &{
+        let restarted = Store::new(engine.clone());
+        restarted.recover().unwrap();
+        restarted
+    }] {
+        assert_buried(store, &host("h1"));
+        let unseen = of("ns", 'f', Kind::Do);
+        assert_eq!(
+            refused(&store.reserve(&unseen, 9, 0).unwrap()),
+            Refusal::Deleted
+        );
+        let imported = store.import(&unseen, 1, 1, None, 0).unwrap();
+        assert_eq!(refused(&imported), Refusal::Deleted);
+        let due = store.due_alarms(10).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].actor.namespace, "other");
+        assert!(store.erase_due(), "a pass is due");
+        assert!(!store.erase_due());
+    }
+
+    erase_all(&store);
+    // A tombstone alone is left of each, and it expires from when the namespace was closed.
+    let left = store
+        .engine
+        .scan(&KeyRange::prefix(actor().prefix))
+        .unwrap();
+    assert_eq!(left.count(), 1);
+    assert!(store.expired(0, 0, 5000, 9).unwrap().is_empty());
+    assert_eq!(store.expired(0, 0, 5001, 9).unwrap().len(), 2);
+    assert_eq!(store.expired(0, 0, 5001, 1).unwrap().len(), 1);
+    assert_eq!(
+        refused(&store.reserve(&other, 2, 0).unwrap()),
+        Refusal::None
+    );
+    let (_, values, _) = store.read(&other, &[b"k".to_vec()], 1).unwrap();
+    assert_eq!(values[0].value.as_deref(), Some(b"v".as_slice()));
+}
+
+/// Slot keys carry no kind, so a D1 database, KV namespace, queue or cron actor may have a closed namespace's ID. It keeps
+/// its data, and a slot that only took a refused call to it as a Durable Object keeps serving it.
+#[test]
+fn closing_a_namespace_spares_actors_of_other_kinds_with_its_id() {
+    let store = store();
+    let kinds = [Kind::D1, Kind::Queue, Kind::Cron, Kind::Workflow, Kind::Kv];
+    for (kind, c) in kinds.into_iter().zip('g'..) {
+        written(&store, &of("ns", c, kind));
+    }
+    let misnamed = of("ns", 'c', Kind::Do);
+    store.reserve(&misnamed, 1, 0).unwrap();
+    store
+        .end_lease(&of("ns", 'f', Kind::Kv), &host("h1"), 3)
+        .unwrap();
+    close(&store, "ns");
+    erase_all(&store);
+    assert!(store.expired(0, 0, u64::MAX, 99).unwrap().is_empty());
+    assert_eq!(store.due_alarms(10).unwrap().len(), kinds.len());
+    for (kind, c) in kinds.into_iter().zip('g'..) {
+        let actor = of("ns", c, kind);
+        assert_eq!(
+            refused(&store.reserve(&actor, 2, 0).unwrap()),
+            Refusal::None
+        );
+    }
+    assert_eq!(
+        refused(&store.reserve(&misnamed, 2, 0).unwrap()),
+        Refusal::Deleted
+    );
+    let kv = of("ns", 'c', Kind::Kv);
+    assert_eq!(refused(&store.reserve(&kv, 2, 0).unwrap()), Refusal::None);
+}
+
+/// A flush that was under way when the namespace closed truncates the object's log without writing the mark into its
+/// claim: the erase pass still finds the object, and S3's copy of it is purged.
+#[test]
+fn a_flush_across_a_close_hides_no_object_from_the_erase_pass() {
+    let store = store();
+    written(&store, &actor());
+    close(&store, "ns");
+    assert_eq!(
+        store.pending(&actor(), 1 << 20).unwrap().unwrap().through,
+        1
+    );
+    store.truncate_owing(&actor(), 1).unwrap();
+    assert!(store.expired(0, 0, u64::MAX, 9).unwrap().is_empty());
+    erase_all(&store);
+    // The flush can also end after the pass: the tombstone then owes the other slots nothing.
+    store.truncate_owing(&actor(), 1).unwrap();
+    assert_eq!(records(&store).len(), 1);
+    assert_eq!(store.expired(0, 0, u64::MAX, 9).unwrap().len(), 1);
+    assert_eq!(store.unflushed(), 0);
+    assert!(store.dirty(0, 0).is_empty() && store.owed().is_empty());
+}
+
+/// A claim that does not decode stops neither the erasure of the objects after it nor, in an open namespace, the pass.
+/// What was erased is off the overlay.
+#[test]
+fn an_object_that_fails_does_not_hold_up_the_others() {
+    let engine = Arc::new(MemoryEngine::new("volume"));
+    let store = Store::new(engine.clone());
+    let damage = |actor: &Actor| {
+        let mut batch = WriteBatch::default();
+        batch.put(claim_key(actor), vec![0xff]);
+        engine.write(batch).unwrap();
+    };
+    damage(&of("open", 'b', Kind::Do));
+    for c in ['c', 'd', 'e'] {
+        written(&store, &of("ns", c, Kind::Do));
+    }
+    assert_eq!(erase_all(&store), 0);
+    close(&store, "ns");
+    let size = |c| {
+        let data = [of("ns", c, Kind::Do).prefix, b"data/".to_vec()].concat();
+        let records = engine.scan(&KeyRange::prefix(data)).unwrap();
+        let sizes = records.map(|r| r.map(|(key, value)| (key.len() + value.len()) as i64));
+        sizes.sum::<Result<i64, _>>().unwrap()
+    };
+    assert!(size('d') > 0);
+    damage(&of("ns", 'c', Kind::Do));
+    // A record the engine cannot read ends the pass, but what the page erased before it still counts.
+    let first = size('d');
+    engine.corrupt(&claim_key(&of("ns", 'e', Kind::Do)));
+    let page = store.erase(&[], 9);
+    assert_eq!((page.overlay, page.next), (-first, None));
+    assert!(page.failed.is_some());
+    damage(&of("ns", 'e', Kind::Do));
+    assert_eq!(erase_most(&store), (0, true));
+    assert_eq!(store.expired(0, 0, u64::MAX, 9).unwrap().len(), 1);
+}
+
+/// Marks outlive the clearing of a range, and a range copied later has its objects erased too.
+#[test]
+fn a_range_copied_after_a_close_is_erased_too() {
+    let source = store();
+    written(&source, &actor());
+    let store = store();
+    close(&store, "ns");
+    assert!(store.erase_due());
+    erase_all(&store);
+    store.clear(0, 0).unwrap();
+    let forgotten = store.start_copy(0, 0, 1);
+    store.install(&records(&source), false).unwrap();
+    store.adopt(0, 0).unwrap();
+    assert!(store.finish_copy(0, 0, 1, forgotten, true).unwrap());
+    assert_buried(&store, &host("h1"));
+    assert!(store.erase_due());
+    erase_all(&store);
+    assert_eq!(store.expired(0, 0, u64::MAX, 9).unwrap().len(), 1);
+    assert_eq!(
+        store.closed_after("", 9),
+        (
+            vec![pb::Closed {
+                namespace: "ns".into(),
+                at_ms: 5000
+            }],
+            false
+        )
+    );
+}
+
+/// A node has settled one lease after its mark, and names it to hosts for two. A second close changes neither, so two
+/// deletes at once both wait; a restart starts both over, as the node cannot know what it told whom.
+#[tokio::test(start_paused = true)]
+async fn a_closed_namespace_settles_after_a_lease() {
+    let engine = Arc::new(MemoryEngine::new("volume"));
+    let store = Store::new(engine.clone());
+    assert!(!store.settled("ns"));
+    close(&store, "ns");
+    tokio::time::sleep(LEASE / 2).await;
+    close(&store, "ns");
+    assert!(!store.settled("ns"));
+    tokio::time::sleep(LEASE / 2).await;
+    assert!(store.settled("ns"));
+    assert_eq!(store.recently_closed(), ["ns"]);
+    tokio::time::sleep(LEASE).await;
+    assert!(store.settled("ns") && store.recently_closed().is_empty());
+    let restarted = Store::new(engine);
+    restarted.recover().unwrap();
+    assert!(!restarted.settled("ns"));
+    assert_eq!(restarted.recently_closed(), ["ns"]);
+}
+
+/// Objects of one namespace expire at one time: a range finds its own among them, in order, a page at a time.
+#[test]
+fn a_range_finds_its_expired_objects_among_those_of_others() {
+    let store = store();
+    for c in 'b'..='m' {
+        written(&store, &of("ns", c, Kind::Do));
+    }
+    close(&store, "ns");
+    erase_all(&store);
+    let hash = |c| of("ns", c, Kind::Do).hash;
+    let found: Vec<_> = store.expired(hash('e'), hash('h'), 5001, 9).unwrap();
+    let ids: Vec<_> = found.into_iter().map(|(actor, _)| actor.id).collect();
+    assert_eq!(ids, [id('e'), id('f'), id('g')]);
+    assert_eq!(store.expired(hash('e'), 0, 5001, 2).unwrap().len(), 2);
+}
+
+/// How long an erase pass takes on RocksDB, and what it does to other tenants' appends (#245). `SETTINGS` is
+/// `{objects of the deleted namespace} {of others} {others with a log of 5000 entries}`. Run with `--release --ignored
+/// --nocapture`.
+#[cfg(not(madsim))]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement, not a check"]
+#[allow(clippy::disallowed_methods)] // Real threads, time and files are what it measures.
+async fn measure_an_erase_pass() {
+    const LONG: u64 = 5000;
+    let settings = std::env::var("SETTINGS").unwrap_or("100000 100000 100".into());
+    let settings: Vec<usize> = (settings.split(' ')).map(|n| n.parse().unwrap()).collect();
+    let [closed, open, long] = settings[..] else {
+        panic!("three numbers");
+    };
+    let nth = |namespace: &str, i: usize| {
+        let digits: String = (0..5)
+            .map(|d| b"abcdefghijklmnopqrstuvwxyz234567"[(i >> (5 * d)) & 31] as char)
+            .collect();
+        let wire = pb::Actor {
+            namespace: namespace.into(),
+            id: format!("eu_{digits}{}a", "c".repeat(20)),
+            kind: Kind::Do as i32,
+        };
+        Actor::new(&wire).unwrap()
+    };
+    let value = "v".repeat(100);
+    let append = |store: &Store, actor: &Actor, first: u64, last: u64| {
+        let request = pb::AppendRequest {
+            holder: Some(host("h1")),
+            epoch: 1,
+            prev_epoch: u64::from(first > 1),
+            entries: (first..=last)
+                .map(|seq| entry(seq, 1, &[("k", Some(&value))]))
+                .collect(),
+            commit: last,
+            ..Default::default()
+        };
+        let answer = store.append(actor, &request).unwrap().answer;
+        assert_eq!(refused(&answer), Refusal::None);
+    };
+    let dir = std::env::temp_dir().join(format!("bedrock-erase-{}", bedrock_lib::uuid()));
+    let engine = bedrock_lib::storage::open_local(&dir, "volume").unwrap();
+    let store = Arc::new(Store::new(engine).with_max_unflushed(u64::MAX));
+    // Built in memory and copied a thousand actors at a time, as each append would wait for the disk.
+    let actors: Vec<(Actor, u64)> = (0..closed)
+        .map(|i| (nth("closed", i), 1))
+        .chain((0..open).map(|i| (nth("open", i), if i < long { LONG } else { 1 })))
+        .collect();
+    for some in actors.chunks(1000) {
+        let memory = self::store();
+        for (actor, entries) in some {
+            memory.claim(actor, &host("h1"), 1, 0, |_| false).unwrap();
+            append(&memory, actor, 1, *entries);
+        }
+        let mut batch = WriteBatch::default();
+        for item in memory.engine.scan(&span(0, 0)).unwrap() {
+            let (key, value) = item.unwrap();
+            batch.put(key, value);
+        }
+        store.commit(batch).unwrap();
+    }
+    store.recover().unwrap();
+    println!("{closed} objects to erase, {open} others, {long} of them with {LONG} entries");
+
+    // Eight other actors append an entry every 10 ms.
+    let writers = |until: Arc<std::sync::atomic::AtomicBool>, first: usize| {
+        let tasks: Vec<_> = (first..first + 8)
+            .map(|i| {
+                let (store, actor, until) = (store.clone(), nth("open", long + i), until.clone());
+                let value = value.clone();
+                std::thread::spawn(move || {
+                    let mut took = Vec::new();
+                    for seq in 2.. {
+                        if until.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let request = pb::AppendRequest {
+                            holder: Some(host("h1")),
+                            epoch: 1,
+                            prev_epoch: 1,
+                            entries: vec![entry(seq, 1, &[("k", Some(&value))])],
+                            commit: seq,
+                            ..Default::default()
+                        };
+                        let began = std::time::Instant::now();
+                        let answer = store.append(&actor, &request).unwrap().answer;
+                        assert_eq!(refused(&answer), Refusal::None);
+                        took.push(began.elapsed());
+                        // Or a long pass outlasts the entries an actor may have unflushed.
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    took
+                })
+            })
+            .collect();
+        move |label: &str| {
+            until.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut took: Vec<_> = tasks.into_iter().flat_map(|t| t.join().unwrap()).collect();
+            took.sort();
+            let at = |share: f64| took[((took.len() - 1) as f64 * share) as usize];
+            println!(
+                "{label}: {} appends, p50 {:?}, p99 {:?}, p99.9 {:?}, max {:?}",
+                took.len(),
+                at(0.5),
+                at(0.99),
+                at(0.999),
+                at(1.0)
+            );
+        }
+    };
+    let finish = writers(Arc::default(), 0);
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    finish("without a pass");
+    let mut first = 8;
+    // The second pass finds nothing left to erase: what a delete costs a node that holds few of its objects.
+    for label in ["erasing", "finding nothing"] {
+        let finish = writers(Arc::default(), first);
+        first += 8;
+        let began = std::time::Instant::now();
+        close(
+            &store,
+            if label == "erasing" {
+                "closed"
+            } else {
+                "empty"
+            },
+        );
+        assert!(store.erase_due());
+        assert!(crate::erase_pass(&store, &Default::default()).await);
+        let took = began.elapsed();
+        finish(label);
+        println!("{label}: the pass took {took:?}");
+    }
+    assert_eq!(
+        store.expired(0, 0, u64::MAX, closed + 1).unwrap().len(),
+        closed
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
 }

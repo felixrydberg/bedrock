@@ -73,7 +73,8 @@ impl Memory {
 
 #[async_trait]
 impl Origin for Memory {
-    async fn put(&self, hash: &Hash, bytes: Bytes) -> StorageResult<()> {
+    async fn put(&self, hash: &Hash, _: u64, body: Body) -> StorageResult<()> {
+        let bytes = bedrock_lib::cdn::collect(body).await?;
         self.0.lock().unwrap().insert(*hash, bytes);
         self.1.lock().unwrap().add(&Object::of(*hash));
         Ok(())

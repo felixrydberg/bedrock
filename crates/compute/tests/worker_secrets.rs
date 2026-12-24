@@ -241,24 +241,22 @@ impl Services for TestServices {
         unreachable!()
     }
 
-    async fn deployment(
-        &self,
-        _: &str,
-        _: &str,
-        _: u64,
-    ) -> Result<(String, Deployment, u64), Error> {
+    async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
         Ok((
             "dep-1".into(),
-            self.deployment.lock().unwrap().clone(),
             self.deployment_revision.load(Ordering::SeqCst),
         ))
+    }
+
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+        Ok(self.deployment.lock().unwrap().clone())
     }
 
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(WORKER_CODE))
     }
 
-    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+    async fn call(&self, _: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
         unreachable!()
     }
 }
@@ -287,6 +285,7 @@ fn worker_spec() -> ExecutionSpec {
         worker: "w1".into(),
         deployment: String::new(),
         min_revision: 0,
+        owner: None,
     }
 }
 

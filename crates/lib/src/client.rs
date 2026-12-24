@@ -11,11 +11,13 @@
 //! Gateways, then the target region's, listed in Quicksilver at [`gateways_key`]. The caller holds no table of the
 //! target cell; a read in its own cell goes to the holder directly, as before.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -39,10 +41,16 @@ pub const IDLE_TTL: Duration = Duration::from_secs(10 * 60);
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long one hop of an event to an actor of `kind` may take. A D1 query runs for up to [`crate::d1::TIMEOUT`] and then
-/// commits; every other event keeps the control deadline.
+/// commits; a Durable Object's host stops an event at its wall-time limit (S-26), which should reach the caller
+/// first (a cold start before a long event can end the hop first, with a transport error); every other event keeps the control deadline.
 pub fn event_timeout(kind: i32) -> Duration {
     if kind == Kind::D1 as i32 {
         crate::d1::TIMEOUT + 3 * TIMEOUT
+    } else if kind == Kind::Cron as i32 {
+        // A request waits behind a running `scheduled()`.
+        crate::cron::RUN_LIMIT + 3 * TIMEOUT
+    } else if kind == Kind::Do as i32 || kind == Kind::Workflow as i32 {
+        Duration::from_millis(crate::deploy::MAX_WALL_MS.into()) + TIMEOUT
     } else {
         TIMEOUT
     }
@@ -130,6 +138,33 @@ pub struct Table {
 struct RefreshLabels {
     service: String,
     reason: &'static str,
+}
+
+/// `service`'s newest table among the current answers of a majority of a cell's `relays`, or `None` without a majority. A
+/// directory write commits once a majority logged it, and an answer is current only once its relay applied its whole
+/// log, so one of them holds every write committed before this asks: lagging relays cannot hide an owner
+/// (`docs/spec/cell.tla` CurrentStart, #107 / B-66). All are asked at once, and the first majority is enough: a relay that
+/// does not answer costs no time. A relay listed twice counts once.
+pub async fn newest_table(
+    peers: &Arc<Peers>,
+    relays: &[String],
+    service: &str,
+) -> Option<Arc<Table>> {
+    let relays: BTreeSet<&String> = relays.iter().collect();
+    let mut asked: FuturesUnordered<_> = (relays.iter())
+        .map(|relay| {
+            let client = Client::ephemeral(peers.clone(), vec![(*relay).clone()]);
+            async move { client.routes(service, None).await }
+        })
+        .collect();
+    let mut answers = Vec::new();
+    while let Some(answer) = asked.next().await {
+        answers.extend(answer.ok().filter(|table| table.current));
+        if answers.len() * 2 > relays.len() {
+            return answers.into_iter().max_by_key(|table| table.revision);
+        }
+    }
+    None
 }
 
 pub struct Client {

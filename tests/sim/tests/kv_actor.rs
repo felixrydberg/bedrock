@@ -1,6 +1,8 @@
 //! #126 / S-18: the real built-in KV holder, Gateway and three durable volume slots.
 //! Replay with BEDROCK_KV_ACTOR_SEED=42 and RUSTFLAGS="--cfg madsim".
 #![cfg(madsim)]
+// The scenario's future is one deep type; proving it `Send` needs more than the default.
+#![recursion_limit = "256"]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -19,7 +21,7 @@ use bedrock_lib::actors::{self, ActorId, Dc, Kind, Topology, topology_key};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::Client;
 use bedrock_lib::kv::{
-    self, Get, Lifecycle, List, Mutation, Record, Reply, Request, Stored, Write, request::Operation,
+    self, Get, List, Mutation, Record, Reply, Request, Stored, Write, request::Operation,
 };
 use bedrock_lib::node::{ApiConfig, NodeConfig, RelayConfig, ServiceConfig};
 use bedrock_lib::placement::{Owner, State};
@@ -34,9 +36,12 @@ use bedrock_lib::transport::{Peers, tls};
 use bedrock_lib::volume as pb;
 use bedrock_sim::harness;
 use bedrock_volume::{serve::Service, store::Store};
+use futures_util::future::join_all;
 use http_body_util::Full;
 use hyper::body::Bytes;
+use madsim::net::NetSim;
 use madsim::runtime::{Handle, NodeHandle, Runtime};
+use madsim::task::NodeId;
 use prost::Message;
 use tokio::time::sleep;
 use tonic::Status;
@@ -53,7 +58,6 @@ const COMPUTES: [&str; 2] = ["10.0.18.51", "10.0.18.52"];
 const NS: &str = "11111111111111111111111111111111";
 const OTHER: &str = "22222222222222222222222222222222";
 const REST_NS: &str = "33333333333333333333333333333333";
-const PURGE_NS: &str = "44444444444444444444444444444444";
 const QUOTA_NS: &str = "55555555555555555555555555555555";
 const CACHES: [&str; 2] = ["10.0.18.61", "10.0.18.62"];
 
@@ -466,10 +470,7 @@ fn record(id: &str) -> Record {
         storage_bytes: Some(512),
         permissions: Vec::new(),
         cache_ttl_seconds: 60,
-        state: Lifecycle::Active as i32,
         created_at: 1,
-        deleting_at: 0,
-        ..Default::default()
     }
 }
 
@@ -669,6 +670,247 @@ async fn binding_matches_rest(client: &kv::DirectoryView, root: &str, gateway: N
     );
 }
 
+/// The nodes a delete passes: the `bedrock-kv` node that runs it, the Gateway, the actor's hosts and the write API.
+struct Nodes {
+    kv: NodeId,
+    gateway: NodeId,
+    computes: Vec<NodeId>,
+    api: NodeId,
+}
+
+fn cut(a: NodeId, b: NodeId) {
+    NetSim::current().clog_link(a, b);
+    NetSim::current().clog_link(b, a);
+}
+
+fn mend(a: NodeId, b: NodeId) {
+    NetSim::current().unclog_link(a, b);
+    NetSim::current().unclog_link(b, a);
+}
+
+/// One management request to the first `bedrock-kv` node; status 0 without an answer.
+async fn manage(method: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
+    harness::http_json(
+        &format!("{}:7003", CACHES[0]),
+        method,
+        path,
+        Some(TOKEN),
+        body,
+    )
+    .await
+}
+
+/// How many slots hold the tombstone of namespace `id`'s actor.
+fn tombstones(slots: &[Arc<Store>], regions: &BTreeMap<String, Topology>, id: &str) -> usize {
+    let actor = kv::actor(regions, "eu", id).unwrap();
+    let actor = bedrock_volume::store::Actor::new(&actor).unwrap();
+    let deleted = |slot: &&Arc<Store>| {
+        slot.read(&actor, &[], 0).unwrap().0.refused == pb::Refusal::Deleted as i32
+    };
+    slots.iter().filter(deleted).count()
+}
+
+/// #248: a delete stopped after each of its steps leaves a namespace that is still listed, and repeating it finishes it.
+async fn deletes(
+    client: &kv::DirectoryView,
+    regions: &BTreeMap<String, Topology>,
+    slots: &[Arc<Store>],
+    nodes: &Nodes,
+) {
+    let all = "/client/v4/accounts/tenant/storage/kv/namespaces";
+    let path = |id: &str| format!("{all}/{id}");
+    let create = |title: &'static str| async move {
+        let body = serde_json::json!({ "title": title }).to_string();
+        let id = until("create", || async {
+            let (status, created) = manage("POST", all, &body).await;
+            (status == 200).then(|| created["result"]["id"].as_str().unwrap().to_owned())
+        })
+        .await;
+        let value = format!("{}/values/k", path(&id));
+        until("the first write", || async {
+            (manage("PUT", &value, "v").await.0 == 200).then_some(())
+        })
+        .await;
+        id
+    };
+    // The record stays until two slots hold the tombstone, so its tenant can always name what is not yet deleted.
+    let listed = |id: String| async move {
+        let found = until("the namespace read", || async {
+            let (status, _) = manage("GET", &path(&id), "").await;
+            matches!(status, 200 | 404).then_some(status == 200)
+        })
+        .await;
+        assert!(found || tombstones(slots, regions, &id) >= 2);
+        found
+    };
+    let finish = |id: String| async move {
+        until("the repeated delete", || async {
+            (manage("DELETE", &path(&id), "").await.0 == 200).then_some(())
+        })
+        .await;
+        assert!(!listed(id).await);
+    };
+
+    // Another tenant deletes nothing, through management or by naming the actor itself.
+    let id = create("unreached").await;
+    let theirs = path(&id).replace("/tenant/", "/intruder/");
+    assert_eq!(manage("DELETE", &theirs, "").await.0, 404);
+    let mut foreign = record(&id);
+    foreign.tenant = "intruder".into();
+    let refused = kv::purge(client, &foreign).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+    // Nor is there a public route or a binding call for the actor's delete alone.
+    let purge = format!("{}/purge", path(&id));
+    assert_eq!(manage("POST", &purge, "").await.0, 404);
+    assert!(serde_json::from_str::<KvOp>(r#"{"kv":"purge"}"#).is_err());
+
+    // Stopped before the actor is deleted: no host is reached.
+    for &compute in &nodes.computes {
+        cut(nodes.gateway, compute);
+    }
+    let (status, body) = manage("DELETE", &path(&id), "").await;
+    assert_eq!(status, 503, "{body}");
+    assert!(listed(id.clone()).await);
+    assert_eq!(tombstones(slots, regions, &id), 0);
+    for &compute in &nodes.computes {
+        mend(nodes.gateway, compute);
+    }
+    finish(id).await;
+
+    // Stopped after: the record cannot be removed, so the namespace stays listed, though its data is gone.
+    let id = create("unremoved").await;
+    cut(nodes.kv, nodes.api);
+    let (status, body) = manage("DELETE", &path(&id), "").await;
+    assert_eq!(status, 503, "{body}");
+    assert!(tombstones(slots, regions, &id) >= 2);
+    assert!(listed(id.clone()).await);
+    let gone = |id: String| async move {
+        for operation in [write(vec![set("k", "revive", 0)], None), get(&["k"], 0)] {
+            let refused = kv::call(client, &record(&id), request(operation)).await;
+            assert_eq!(refused.unwrap_err().code(), tonic::Code::NotFound);
+        }
+    };
+    gone(id.clone()).await;
+    mend(nodes.kv, nodes.api);
+    finish(id.clone()).await;
+
+    // A host whose directory still has the record cannot bring the namespace back: only the tombstone refuses.
+    let mut stale = record(&id);
+    stale.title = "stale".into();
+    let at = until("the stale record", || async {
+        put(&kv::namespace_key(&id), stale.encode_to_vec()).await
+    })
+    .await;
+    client.observe(at);
+    gone(id).await;
+
+    // The node dies between the two.
+    let id = create("killed").await;
+    cut(nodes.kv, nodes.api);
+    let in_flight = {
+        let path = path(&id);
+        tokio::spawn(async move { manage("DELETE", &path, "").await })
+    };
+    harness::until_some(
+        "the tombstones",
+        Duration::from_secs(60),
+        Duration::from_micros(100),
+        || async { (tombstones(slots, regions, &id) >= 2).then_some(()) },
+    )
+    .await;
+    Handle::current().kill(nodes.kv);
+    assert_ne!(in_flight.await.unwrap().0, 200);
+    mend(nodes.kv, nodes.api);
+    Handle::current().restart(nodes.kv);
+    assert!(listed(id.clone()).await);
+    finish(id).await;
+}
+
+/// #223: with a Worker flooding a namespace with LISTs, REST reads and writes on it still answer within a caller's
+/// timeout and another namespace admits its own; over the limit, both paths are refused alike.
+async fn limits_hold(client: &kv::DirectoryView, root: &str) {
+    let done = AtomicBool::new(false);
+    let refused = AtomicU64::new(0);
+    let flood = join_all((0..8).map(|_| async {
+        while !done.load(Ordering::Relaxed) {
+            if let Err(error) = bound(client, bound_list(None), "").await {
+                assert_eq!(error.message(), kv::LISTS_BUSY, "{error}");
+                refused.fetch_add(1, Ordering::Relaxed);
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }));
+    let probe = async {
+        until("the flood reaches the limit", || async {
+            (refused.load(Ordering::Relaxed) > 0).then_some(())
+        })
+        .await;
+        for i in 0..5 {
+            let path = format!("{root}/values/flood-{i}");
+            for (method, body) in [("PUT", "v"), ("GET", ""), ("DELETE", "")] {
+                let started = bedrock_lib::monotonic_now();
+                assert_eq!(rest(CACHES[0], method, &path, body).await.0, 200);
+                assert!(started.elapsed() < bedrock_lib::client::TIMEOUT);
+            }
+        }
+        let other = bindings::kv(client, "tenant", OTHER, bound_list(None), b"").await;
+        other.unwrap();
+        // The binding refuses another tenant before it calls the holder, so it learns nothing about the flood.
+        for op in [bound_list(None), bound_put("k", None, None)] {
+            let error = bindings::kv(client, "stranger", REST_NS, op, b"").await;
+            assert_eq!(error.unwrap_err().message(), "namespace not found");
+        }
+        done.store(true, Ordering::Relaxed);
+    };
+    tokio::join!(flood, probe);
+
+    // Ten writes at once are all admitted.
+    let puts = (0..10).map(|_| bound(client, bound_put("burst", None, None), "v"));
+    for put in join_all(puts).await {
+        put.unwrap();
+    }
+
+    // A flood over either path is refused past the limit, and the rest hear why.
+    let refusal = |body: &[u8], message: &str| String::from_utf8_lossy(body).contains(message);
+    let paths: Vec<String> = (0..24)
+        .map(|i| format!("{root}/values/burst-{i}"))
+        .collect();
+    let keys = format!("{root}/keys?prefix=b-");
+    for (answers, message) in [
+        (
+            join_all((0..6).map(|i| rest(CACHES[i % 2], "GET", &keys, ""))).await,
+            kv::LISTS_BUSY,
+        ),
+        (
+            join_all(paths.iter().map(|path| rest(CACHES[0], "PUT", path, "v"))).await,
+            kv::WRITES_BUSY,
+        ),
+    ] {
+        assert!(
+            answers.iter().any(|(status, _)| *status == 200),
+            "{answers:?}"
+        );
+        assert!(
+            answers.iter().any(|(status, _)| *status == 429),
+            "{answers:?}"
+        );
+        for (status, body) in &answers {
+            assert!(
+                *status == 200 || *status == 429 && refusal(body, message),
+                "{status}"
+            );
+        }
+    }
+    let writes =
+        join_all((0..24).map(|_| bound(client, bound_put("burst", None, None), "v"))).await;
+    assert!(writes.iter().any(Result::is_ok));
+    let refused: Vec<_> = writes.into_iter().filter_map(Result::err).collect();
+    assert!(!refused.is_empty());
+    for error in refused {
+        assert_eq!(error.message(), kv::WRITES_BUSY, "{error}");
+    }
+}
+
 #[allow(clippy::disallowed_methods)] // madsim's simulated system clock supplies API expiry timestamps.
 fn now_seconds() -> u64 {
     std::time::SystemTime::now()
@@ -749,6 +991,15 @@ async fn reduced_quota(
     );
     let actor =
         bedrock_volume::store::Actor::new(&kv::actor(regions, "eu", QUOTA_NS).unwrap()).unwrap();
+    // #247: a write stores no second copy of itself (it used to, under `e/{revision}`).
+    let copies: Vec<_> = (1..=deletion.revision)
+        .map(|revision| [b"e/".as_slice(), &revision.to_be_bytes()].concat())
+        .collect();
+    for slot in slots {
+        let (answer, values, _) = slot.read(&actor, &copies, 0).unwrap();
+        assert_eq!(answer.refused, pb::Refusal::None as i32);
+        assert!(values.iter().all(|value| value.value.is_none()));
+    }
     let physical_expired = |present| {
         slots
             .iter()
@@ -830,7 +1081,7 @@ async fn scenario() -> Vec<String> {
         slot_nodes.push(slot(i, store.clone()));
         slot_stores.push(store);
     }
-    spawn("api", API, || bedrock_api::run(api()));
+    let api_node = spawn("api", API, || bedrock_api::run(api()));
     for ip in RELAYS {
         spawn(&format!("relay-{ip}"), ip, move || {
             bedrock_relay::run(relay(ip))
@@ -864,6 +1115,7 @@ async fn scenario() -> Vec<String> {
         .into_iter()
         .map(|ip| compute(ip, providers.clone()))
         .collect();
+    let mut cache_nodes = Vec::new();
     for ip in CACHES {
         let name = format!("kv-{ip}");
         let mut cache_service = service(&name, ip);
@@ -873,8 +1125,14 @@ async fn scenario() -> Vec<String> {
             write_token: Some(TOKEN.into()),
             ..bedrock_kv::KvConfig::from(cache_service)
         };
-        spawn(&name, ip, move || bedrock_kv::run(config.clone()));
+        cache_nodes.push(spawn(&name, ip, move || bedrock_kv::run(config.clone())).id());
     }
+    let nodes = Nodes {
+        api: api_node.id(),
+        gateway: gateway.id(),
+        computes: compute_nodes.iter().map(NodeHandle::id).collect(),
+        kv: cache_nodes[0],
+    };
 
     let topology = Topology {
         format_version: actors::FORMAT_VERSION,
@@ -890,8 +1148,6 @@ async fn scenario() -> Vec<String> {
     let namespace = record(NS);
     let other_namespace = record(OTHER);
     let rest_namespace = record(REST_NS);
-    let purge_namespace = record(PURGE_NS);
-    let purge_actor = kv::actor(&regions, "eu", PURGE_NS).unwrap();
     let actor = kv::actor(&regions, "eu", NS).unwrap();
     let id = ActorId::parse(&regions, &actor.id).unwrap();
     let members: Vec<_> = COMPUTES
@@ -930,7 +1186,7 @@ async fn scenario() -> Vec<String> {
                 &sim_provider,
             )
             .await;
-            for namespace in [&namespace, &other_namespace, &rest_namespace, &purge_namespace] {
+            for namespace in [&namespace, &other_namespace, &rest_namespace] {
                 until("namespace bootstrap", || async {
                     put(
                         format!("kv/namespaces/{}", namespace.id).as_bytes(),
@@ -1124,38 +1380,36 @@ async fn scenario() -> Vec<String> {
             );
             binding_matches_rest(&client, &root, gateway).await;
             trace.push("Worker binding matches REST".into());
+            limits_hold(&client, &root).await;
+            trace.push("a flooded namespace keeps serving".into());
             sleep(Duration::from_secs(61)).await;
             assert_eq!(rest(CACHES[0], "GET", &format!("{root}/values/ttl?min_revision=5"), "").await.0, 404);
             let warm_started = bedrock_lib::monotonic_now();
             assert_eq!(rest(CACHES[1], "GET", &format!("{root}/values/cached?min_revision=5"), "").await,
                 (200, b"new-value".to_vec()), "warm the cache again after the expiry check");
             let warm_deadline = warm_started + Duration::from_secs(60);
-            let mut rest_retired = rest_namespace.clone();
-            rest_retired.state = Lifecycle::Deleting as i32;
-            rest_retired.deleting_at = now_seconds() * 1000;
-            let retired_revision = until("retire warm REST cache", || async {
-                assert!(bedrock_lib::monotonic_now() < warm_deadline, "warm cache expired before retirement");
-                put(
-                    format!("kv/namespaces/{REST_NS}").as_bytes(),
-                    rest_retired.encode_to_vec(),
-                )
-                .await
+            let deleted = until("delete the warm namespace", || async {
+                let (status, body) = manage("DELETE", &root, "").await;
+                assert!(status == 200 || status == 503, "{status} {body}");
+                (status == 200).then(|| body["result"]["revision"].as_u64().unwrap())
             })
             .await;
-            until("warm retirement directory revision visible", || async {
-                assert!(bedrock_lib::monotonic_now() < warm_deadline, "warm cache expired before directory visibility");
-                let found = client.client.get("quicksilver", "quicksilver", "infrastructure", format!("kv/namespaces/{REST_NS}").as_bytes(), retired_revision).await.ok()?;
-                let record = Record::decode(found.value.as_deref()?).ok()?;
-                (record.state == Lifecycle::Deleting as i32 && record.deleting_at > 0).then_some(())
-            })
-            .await;
-            client.observe(retired_revision);
-            assert!(bedrock_lib::monotonic_now() < warm_deadline, "warm cache expired before deletion check");
-            let deleted_warm = rest(CACHES[1], "GET", &format!("{root}/values/cached?directory_min_revision={retired_revision}"), "").await;
+            assert!(tombstones(&slot_stores, &regions, REST_NS) >= 2);
+            let deleted_warm = rest(CACHES[1], "GET", &format!("{root}/values/cached?directory_min_revision={deleted}"), "").await;
             assert!(bedrock_lib::monotonic_now() < warm_deadline, "cache response arrived after expiry; deletion was not proved");
-            assert_eq!(deleted_warm.0, 404, "a still-warm value is rejected at the retiring directory revision");
+            assert_eq!(deleted_warm.0, 404, "a still-warm value is not found at the deletion's revision");
             assert_eq!(rest(CACHES[1], "GET", &format!("{root}/values/cached"), "").await.0, 404, "the cache retains its observed deletion floor without a caller minimum");
             assert!(bedrock_lib::monotonic_now() < warm_deadline, "cache expired before the observed-floor check");
+            // The node that deleted it needs no floor.
+            for (method, path, body) in [
+                ("GET", "values/cached", ""),
+                ("PUT", "values/cached", "revive"),
+                ("DELETE", "values/cached", ""),
+                ("GET", "keys", ""),
+            ] {
+                assert_eq!(rest(CACHES[0], method, &format!("{root}/{path}"), body).await.0, 404, "{method} {path}");
+            }
+            assert_eq!(manage("DELETE", &root, "").await.0, 404, "nothing is left to delete");
             trace.push("REST bulk HRW cache minimum absence deletion".into());
 
             let empty = until("empty namespace holder ready", || async {
@@ -1398,78 +1652,7 @@ async fn scenario() -> Vec<String> {
             );
             trace.push("expiry and compaction revision2".into());
 
-            // The authoritative directory retires the second namespace before its actor tombstone is installed.
-            call(&client, &purge_namespace, write(vec![set("live", "directory-purge", 0)], None)).await;
-            let mut retired = other_namespace.clone();
-            retired.state = Lifecycle::Deleting as i32;
-            retired.deleting_at = now_seconds() * 1000;
-            let grant = bedrock_lib::uuid();
-            retired.purge_grant_hash = kv::purge_grant_hash(&grant);
-            let retired_revision = until("retired directory record", || async {
-                put(
-                    format!("kv/namespaces/{OTHER}").as_bytes(),
-                    retired.encode_to_vec(),
-                )
-                .await
-            })
-            .await;
-            client.observe(retired_revision);
-            let mut directory_retired = purge_namespace.clone();
-            directory_retired.state = Lifecycle::Deleting as i32;
-            directory_retired.deleting_at = retired.deleting_at;
-            let directory_retired_revision = until("separate namespace retired for directory purge", || async {
-                put(format!("kv/namespaces/{PURGE_NS}").as_bytes(), directory_retired.encode_to_vec()).await
-            }).await;
-            client.observe(directory_retired_revision);
-            until("retirement visible to holders", || async {
-                let error = kv::call(
-                    &client,
-                    &retired,
-                    request(write(vec![set("a", "revive", 0)], None)),
-                )
-                .await
-                .err()?;
-                (error.code() == tonic::Code::FailedPrecondition).then_some(())
-            })
-            .await;
-            assert_eq!(
-                kv::purge(&client, &retired, &grant).await.unwrap_err().code(),
-                tonic::Code::FailedPrecondition,
-                "actor deletion respects the same directory grace"
-            );
-            sleep(bedrock_kv::namespaces::PURGE_GRACE + Duration::from_secs(1)).await;
-            assert_eq!(kv::purge(&client, &retired, "").await.unwrap_err().code(), tonic::Code::PermissionDenied, "retirement alone does not authorize actor deletion");
-            let mut foreign = retired.clone();
-            foreign.tenant = "another-tenant".into();
-            assert_eq!(kv::purge(&client, &foreign, &grant).await.unwrap_err().code(), tonic::Code::PermissionDenied, "a purge grant is scoped to the directory tenant");
-            kv::purge(&client, &retired, &grant).await.unwrap();
-            kv::purge(&client, &retired, &grant).await.unwrap();
-            let other_actor = kv::actor(&regions, "eu", OTHER).unwrap();
-            let tombstones = |actor: &pb::Actor| {
-                let actor = bedrock_volume::store::Actor::new(actor).unwrap();
-                slot_stores.iter().filter(|store| store.read(&actor, &[], 0).unwrap().0.refused == pb::Refusal::Deleted as i32).count()
-            };
-            assert!(tombstones(&other_actor) >= 2, "direct purge is durably acknowledged by a quorum");
-            assert_eq!(tombstones(&purge_actor), 0, "Directory::purge starts with an existing unpurged actor");
-
-            let admin = Admin::new();
-            let directory = bedrock_kv::namespaces::Directory::new(
-                &admin,
-                client.clone(),
-                bedrock_kv::namespaces::Api {
-                    addresses: vec![format!("{API}:7002")],
-                    token: TOKEN.into(),
-                    tls: None,
-                },
-                "eu".into(),
-            );
-            let purged_revision = directory.purge("tenant", PURGE_NS).await.unwrap();
-            until("purged directory record removed", || async {
-                (client.record(PURGE_NS, purged_revision).await.err()?.code() == tonic::Code::NotFound)
-                    .then_some(())
-            })
-            .await;
-            assert!(tombstones(&purge_actor) >= 2, "Directory::purge durably deleted the actor before removing its record");
+            Box::pin(deletes(&client, &regions, &slot_stores, &nodes)).await;
             assert_eq!(
                 call(&client, &namespace, get(&["a"], 2)).await.items[0]
                     .value
@@ -1477,9 +1660,9 @@ async fn scenario() -> Vec<String> {
                     .unwrap()
                     .value,
                 b"last wins",
-                "purge is isolated to the retired namespace"
+                "a delete touches no other namespace"
             );
-            trace.push("retire grace purge idempotent and isolated".into());
+            trace.push("deletes finish after each step, isolated".into());
 
             // A single surviving slot cannot acknowledge a new data entry. Restarts retain each slot's fsynced state.
             for slot in &slot_nodes[..2] {

@@ -249,11 +249,27 @@ fn sandbox_executor(
     Ok(Arc::new(RustExecutor::new([])))
 }
 
-/// Runs the host until Ctrl-C or SIGTERM. KV and D1 actors run here; other built-in kinds run in `builtin`. `main` and
-/// the simulation both start here. Per-tenant envelope encryption is mandatory for every actor and Worker secret (#231).
+/// Runs the host until Ctrl-C or SIGTERM. KV, D1, cron and queue actors run here. `main` and the simulation both start
+/// here. Per-tenant envelope encryption is mandatory for every actor and Worker secret (#231).
 // ponytail: awake actors are not released on shutdown; their slots' 5 s lease lets another host claim them. Events
 // accepted before shutdown get [`bedrock_lib::transport::DRAIN`] to finish.
-pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<(), ConfigError> {
+pub async fn run(config: ComputeConfig) -> Result<(), ConfigError> {
+    serve(config, None).await
+}
+
+/// [`run`] with `workers` running customer code, for simulation, which has no sandbox.
+#[cfg(feature = "test-support")]
+pub async fn run_with_workers(
+    config: ComputeConfig,
+    workers: Arc<dyn Executor>,
+) -> Result<(), ConfigError> {
+    serve(config, Some(workers)).await
+}
+
+async fn serve(
+    config: ComputeConfig,
+    workers: Option<Arc<dyn Executor>>,
+) -> Result<(), ConfigError> {
     if config.relays.is_empty() {
         return Err(ConfigError("relays must not be empty".into()));
     }
@@ -324,20 +340,28 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
         host: node.node_id.clone(),
     };
     let placement = Cells::new(client.clone(), &node.location, siblings);
-    let customer = sandbox_executor(&config, &directory, tls.clone(), &admin, worker_secrets)?;
+    let customer = match workers {
+        Some(workers) => workers,
+        None => sandbox_executor(&config, &directory, tls.clone(), &admin, worker_secrets)?,
+    };
     let host = ActorHost::new(
         &admin,
         cell,
         dc,
         volume::Host::start(peers.clone(), holder.clone()),
         Arc::new(placement),
-        Arc::new(
-            RustExecutor::new([
-                (Kind::Kv, builtin::kv_handler(&admin, directory.clone())),
-                (Kind::D1, builtin::d1_handler(client.clone())),
-            ])
-            .with_fallback(builtin),
-        ),
+        Arc::new(RustExecutor::new([
+            (Kind::Kv, builtin::kv_handler(&admin, directory.clone())),
+            (Kind::D1, builtin::d1_handler(client.clone())),
+            (
+                Kind::Cron,
+                builtin::cron_handler(client.clone(), customer.clone()),
+            ),
+            (
+                Kind::Queue,
+                builtin::queue_handler(client.clone(), customer.clone()),
+            ),
+        ])),
         customer.clone(),
         actor_crypto,
     )
@@ -356,7 +380,10 @@ pub async fn run(config: ComputeConfig, builtin: Arc<dyn Executor>) -> Result<()
     let router = bedrock_lib::transport::server(tls.as_ref())
         .add_service(
             pb::actors_server::ActorsServer::new(
-                actors::serve::Actors::new(host, holder).with_kv(directory),
+                actors::serve::Actors::new(host, holder)
+                    .with_kv(directory)
+                    .with_volume(peers.clone(), config.relays.clone())
+                    .with_metrics(&admin),
             )
             .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
             .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),

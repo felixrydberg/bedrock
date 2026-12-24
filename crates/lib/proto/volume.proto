@@ -28,9 +28,12 @@ service Volume {
   // A DC change or restore (S-17, `docs/spec/volume_dc.tla`): starts the actor on this slot of its new DC at the
   // flushed `MOVE` entry, or the restored point. Accepted only on a slot holding nothing of the actor, or the same import.
   rpc Import(ImportRequest) returns (Answer);
+  // Deletes a whole Durable Object namespace on this node, for good (#245): from a Compute host of its cell.
+  rpc Close(CloseRequest) returns (CloseReply);
 }
 
-// `kind` is a `bedrock_lib::actors::Kind`, used only as a metrics label.
+// `kind` is a `bedrock_lib::actors::Kind`. An actor keeps the kind its first entry was written as: its slots send alarm
+// Wakes with it, and refuse claims of any other (#243).
 message Actor { string namespace = 1; string id = 2; int32 kind = 3; }
 message Holder { string cell = 1; string host = 2; }
 
@@ -98,6 +101,8 @@ enum Refusal {
   NOT_IMPORTED = 8;
   // The actor is deleted: the slot holds its tombstone, and nothing else of it (S-05b).
   DELETED = 9;
+  // The slot's log holds the actor as another kind (#243).
+  WRONG_KIND = 10;
 }
 
 // The slot's state after the request.
@@ -136,7 +141,10 @@ message HeartbeatRequest { Holder holder = 1; repeated Ended ended = 2; }
 message Ended { Actor actor = 1; uint64 epoch = 2; }
 // `ended`: the endings this slot recorded, or has no use for (not its range, buried, or an older epoch); the host
 // resends the others.
-message HeartbeatReply { repeated Ended ended = 1; }
+// `seals` changes with every range this node seals for a handoff: a holder's older proofs of its promises then no longer
+// count towards its leases (#259).
+// `closed`: the Durable Object namespaces this node closed within the last 10 s; the host stops their writers (#245).
+message HeartbeatReply { repeated Ended ended = 1; uint64 seals = 2; repeated string closed = 3; }
 
 message ReadRequest { Actor actor = 1; repeated bytes keys = 2; uint64 min_seq = 3; }
 // `value` is absent when the key is deleted or was never written.
@@ -158,10 +166,21 @@ message Import { uint64 epoch = 1; uint64 seq = 2; optional uint64 alarm_ms = 3;
 // Records whose hash lies in `[start, end)`, `end` 0 meaning 2⁶⁴, after the raw key `after`. With `seal` (a range
 // handoff) the answering node must be the range's `leaving` owner, and it first seals the span: from then on it refuses
 // reservations, claims and appends there, so the copy holds every promise it gave.
-message RepairRequest { uint64 start = 1; uint64 end = 2; bytes after = 3; uint32 limit = 4; bool seal = 5; }
+// `closed_after`: also answer the closed namespaces after this one, in name order; empty for the first (#245).
+message RepairRequest {
+  uint64 start = 1; uint64 end = 2; bytes after = 3; uint32 limit = 4; bool seal = 5; optional string closed_after = 6;
+}
 message Record { bytes key = 1; bytes value = 2; }
 // `repaired`: the parts of the span where an actor the node has no record of starts repaired (S-06).
-message RepairReply { repeated Record records = 1; bool more = 2; repeated HashSpan repaired = 3; }
+// `closed`: a page of the Durable Object namespaces the answering node closed (#245). `more`: records or marks are left.
+message RepairReply {
+  repeated Record records = 1; bool more = 2; repeated HashSpan repaired = 3; repeated Closed closed = 4;
+}
+// A deleted Durable Object namespace and when it was closed, which starts the grace period of its objects' data.
+message Closed { string namespace = 1; uint64 at_ms = 2; }
+message CloseRequest { string namespace = 1; }
+// `settled`: the node closed the namespace at least one lease ago, so no holder still counts on this node for it.
+message CloseReply { bool settled = 1; }
 // `[start, end)` of the hash space, `end` 0 meaning 2⁶⁴.
 message HashSpan { uint64 start = 1; uint64 end = 2; }
 
@@ -214,6 +233,16 @@ message InvokeRequest {
   optional uint64 alarm_ms = 4;
   // Exactly one of a socket event, an alarm, or an opaque payload. The holder's normal event gate runs all three.
   optional SocketEvent socket = 5;
+  // Set by the calling host, never by customer code: the tenant whose deployment or API key sent the request, and the
+  // Durable Objects whose events wait for this one, each holding its input gate.
+  string owner = 6;
+  repeated Actor callers = 7;
+  // The method a Durable Object stub calls (S-25); the payload is then its arguments, not an HTTP request.
+  string rpc = 8;
+  // Deletes the Durable Object namespace `actor.namespace` in the receiving host's cell (#245), if its record at this
+  // revision or later is `owner`'s; `actor.id` only picks the host. Set by management alone. The payload answered is a
+  // `CloseReply`.
+  optional uint64 close = 9;
 }
 // `holder` served the event, or with `redirect` holds the actor live elsewhere and `payload` is empty. A nonzero `code`
 // (a gRPC code, with `message`) is the host's failure: the event ran or may have, so it is an answer, never re-sent. Only
@@ -221,15 +250,19 @@ message InvokeRequest {
 message InvokeReply { Holder holder = 1; bool redirect = 2; bytes payload = 3; int32 code = 4; string message = 5; }
 
 // S-15: the actor persists this reference; live transport and attachments stay at this Gateway.
-message SocketConnection { string id = 1; bedrock.replication.Member gateway = 2; }
+// `tags` are the object's, and only in its roster.
+message SocketConnection { string id = 1; bedrock.replication.Member gateway = 2; repeated string tags = 3; }
 message SocketFrame { bytes data = 1; bool text = 2; }
 message SocketClose { uint32 code = 1; string reason = 2; }
 message SocketEvent {
-  enum Kind { OPEN = 0; MESSAGE = 1; CLOSE = 2; ERROR = 3; }
+  // ABANDONED (#267): the client never got its 101. The object hears of it only if it recorded the connection.
+  enum Kind { ABANDONED = 0; MESSAGE = 1; CLOSE = 2; ERROR = 3; }
   SocketConnection connection = 1;
   Kind kind = 2;
   SocketFrame frame = 3;
   SocketClose close = 4;
+  // The attachment when the Gateway sent the event (#190 / S-23).
+  bytes attachment = 5;
 }
 message SocketEffect {
   string id = 1;
@@ -254,7 +287,11 @@ message SocketApply {
   uint64 event = 3;
   repeated SocketEffect effects = 4;
 }
+// Binds a reserved connection to the first object that accepts it, before that object commits its roster entry (#267).
+message SocketBind { Actor actor = 1; string id = 2; }
+message SocketBound {}
 service Sockets {
+  rpc Bind(SocketBind) returns (SocketBound);
   rpc Lookup(SocketLookup) returns (SocketSnapshots);
   rpc Apply(SocketApply) returns (SocketReport);
 }

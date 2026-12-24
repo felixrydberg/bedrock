@@ -94,7 +94,6 @@ pub async fn run(config: RelayConfig) -> Result<(), ConfigError> {
         None
     };
     let mut hub = bedrock_lib::relays::Hub::relay(
-        config.node.node_id.clone(),
         bedrock_lib::relays::tier_rank(config.tier),
         peers.clone(),
         config.upstreams.clone(),

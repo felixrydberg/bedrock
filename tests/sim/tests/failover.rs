@@ -61,7 +61,6 @@ impl Relay {
         let others: Vec<String> = siblings.iter().filter(|s| *s != address).cloned().collect();
         let peers = peers();
         let hub = Hub::relay(
-            name.into(),
             tier,
             peers.clone(),
             vec![upstream.into()],
@@ -161,7 +160,7 @@ async fn scenario(tier: u32) -> Vec<String> {
     )
     .await
     .unwrap();
-    let source = Hub::writer("writer".into(), writer.clone(), peers());
+    let source = Hub::writer(writer.clone(), peers());
     let serving = source.clone();
     let writer_node = node("writer", WRITER);
     writer_node.spawn(async move {
@@ -216,21 +215,25 @@ async fn scenario(tier: u32) -> Vec<String> {
         )
         .unwrap();
 
-        // Subscribers sit on one relay, and its idle siblings follow the same streams.
+        // Subscribers sit on one relay, and its idle siblings follow the same streams. The leaf's new range starts with a
+        // recovery (#225), which its relay forwards through the siblings, so they serve it too until it is done.
+        let serving = |relay: &&Relay| !relay.hub.interests().is_empty();
         harness::until_ok(
-            "every sibling to follow",
+            "one relay to serve the ready leaf and every sibling to follow",
             DEADLINE,
             Duration::from_millis(50),
-            || requests(&parent).iter().all(|(follows, _)| *follows >= 3),
+            || {
+                session.ready()
+                    && relays.iter().filter(serving).count() == 1
+                    && requests(&parent).iter().all(|(follows, _)| *follows >= 3)
+            },
         )
         .await;
-        let serving = |relay: &&Relay| !relay.hub.interests().is_empty();
         let first = relays
             .iter()
             .find(serving)
             .expect("a relay has the leaf")
             .clone();
-        assert_eq!(relays.iter().filter(serving).count(), 1);
         commit(&writer, 1, 10).await;
         caught_up(&session, &engine, 10).await;
         harness::until_ok(
@@ -243,6 +246,8 @@ async fn scenario(tier: u32) -> Vec<String> {
 
         // Its subscribers move with no new upstream follow and no recovery request.
         let before = requests(&parent);
+        let recoveries = |relay: &Relay| requests(&relay.hub).map(|(_, recoveries)| recoveries);
+        let recovered: Vec<_> = relays.iter().map(recoveries).collect();
         let killed = bedrock_lib::monotonic_now();
         Handle::current().kill(first.id);
         commit(&writer, 11, 20).await;
@@ -251,13 +256,12 @@ async fn scenario(tier: u32) -> Vec<String> {
         assert_eq!(requests(&parent), before, "failover reached the upper tier");
         let alive = |relay: &&Relay| relay.id != first.id;
         let next = relays.iter().filter(alive).find(serving).unwrap().clone();
-        assert!(
-            requests(&next.hub)
-                .iter()
-                .all(|(_, recoveries)| *recoveries == 0),
+        let index = |relay: &Relay| relays.iter().position(|r| r.id == relay.id).unwrap();
+        assert_eq!(
+            recoveries(&next),
+            recovered[index(&next)],
             "the sibling's replay window covers the leaf's cursors",
         );
-        let index = |relay: &Relay| relays.iter().position(|r| r.id == relay.id).unwrap();
         trace.push(format!(
             "relay {} to {} in {took:?}: {:?}",
             index(&first),

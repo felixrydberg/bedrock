@@ -97,7 +97,6 @@ async fn serve(hub: Hub, port: u16) -> Server {
 
 fn relay(id: &str, tier: u32, upstream: &str) -> Hub {
     Hub::relay(
-        id.into(),
         tier,
         peers(),
         vec![upstream.into()],
@@ -142,7 +141,7 @@ async fn caught_up(session: &Session, revision: u64) {
 #[tokio::test]
 async fn two_scopes_cross_writer_top_cell_and_resume_durable_local_state() {
     let writer = writer().await;
-    let source = serve(Hub::writer("writer".into(), writer.clone(), peers()), 17101).await;
+    let source = serve(Hub::writer(writer.clone(), peers()), 17101).await;
     let top = relay("top", 3, &source.address);
     let top_task = top.start();
     let top_server = serve(top, 17102).await;
@@ -208,13 +207,19 @@ async fn raw(
     mpsc::Sender<pb::RelayRequest>,
     tonic::Streaming<pb::RelayFrame>,
 ) {
-    hello(address, tier, false).await
+    hello(
+        address,
+        pb::Hello {
+            tier,
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 async fn hello(
     address: &str,
-    tier: u32,
-    moved: bool,
+    hello: pb::Hello,
 ) -> (
     mpsc::Sender<pb::RelayRequest>,
     tonic::Streaming<pb::RelayFrame>,
@@ -222,10 +227,7 @@ async fn hello(
     let (tx, rx) = mpsc::channel(16);
     tx.send(request(pb::relay_request::Kind::Hello(pb::Hello {
         version: 1,
-        tier,
-        member: None,
-        moved,
-        ..Default::default()
+        ..hello
     })))
     .await
     .unwrap();
@@ -268,7 +270,7 @@ async fn unfollowing_one_stream_preserves_the_other_on_the_same_session() {
     const UNFOLLOWED: (&str, &str) = ("auth", "keys");
     const KEPT: (&str, &str) = ("cdn", "deployments");
     let writer = writer().await;
-    let server = serve(Hub::writer("writer".into(), writer.clone(), peers()), 17201).await;
+    let server = serve(Hub::writer(writer.clone(), peers()), 17201).await;
     for (dataset, namespace) in [UNFOLLOWED, KEPT] {
         commit(
             &writer,
@@ -343,7 +345,7 @@ async fn unfollowing_one_stream_preserves_the_other_on_the_same_session() {
 #[tokio::test]
 async fn invalid_tier_and_customer_kv_subscriptions_are_rejected() {
     let writer = writer().await;
-    let hub = Hub::writer("writer".into(), writer.clone(), peers());
+    let hub = Hub::writer(writer.clone(), peers());
     let server = serve(hub.clone(), 17301).await;
     for tier in [4, 5] {
         let (tx, rx) = mpsc::channel(1);
@@ -375,7 +377,7 @@ async fn invalid_tier_and_customer_kv_subscriptions_are_rejected() {
         pb::relay_request::Kind::Follow(customer.clone()),
         pb::relay_request::Kind::Recover(pb::Recover {
             follow: Some(customer),
-            visited: Vec::new(),
+            forwarded: false,
         }),
     ] {
         tx.send(request(kind)).await.unwrap();
@@ -471,7 +473,7 @@ async fn pruned_authoritative_cursor_bootstraps_through_two_tiers_then_applies_d
     commit(&writer, "auth", "keys", Operation::Set(b"state".to_vec())).await;
     CLOCK.store(2000, Ordering::SeqCst);
     writer.cleanup("auth", "keys").await.unwrap();
-    let source = serve(Hub::writer("writer".into(), writer.clone(), peers()), 17401).await;
+    let source = serve(Hub::writer(writer.clone(), peers()), 17401).await;
     let top = relay("top", 3, &source.address);
     let top_task = top.start();
     let top = serve(top, 17402).await;
@@ -558,7 +560,7 @@ async fn gc_protects_the_bootstrap_tail_until_lease_is_released() {
 #[tokio::test]
 async fn empty_authoritative_bootstrap_is_confirmed_through_relays_before_readiness() {
     let writer = writer().await;
-    let source = serve(Hub::writer("writer".into(), writer.clone(), peers()), 17501).await;
+    let source = serve(Hub::writer(writer.clone(), peers()), 17501).await;
     let cell = relay("cell", 1, &source.address);
     let upstream = cell.start();
     let cell = serve(cell, 17502).await;
@@ -635,7 +637,7 @@ async fn failed_auth_recovery_does_not_starve_quicksilver_on_the_same_connection
         Operation::Set(b"healthy".to_vec()),
     )
     .await;
-    let source = serve(Hub::writer("writer".into(), writer.clone(), peers()), 17601).await;
+    let source = serve(Hub::writer(writer.clone(), peers()), 17601).await;
     let local = Arc::new(MemoryEngine::new("local"));
     local.put(b"a/key", b"requires recovery").unwrap();
     let session = Session::start(peers(), vec![source.address.clone()], targets(&local)).unwrap();
@@ -713,14 +715,7 @@ async fn restarted_relay_serves_validated_persisted_replay_while_parent_is_unava
     #[cfg(madsim)]
     let parent = "127.0.0.1:17999".to_owned();
 
-    let relay = Hub::relay(
-        "restarted-cell".into(),
-        1,
-        peers(),
-        vec![parent],
-        Vec::new(),
-        Some(reopened),
-    );
+    let relay = Hub::relay(1, peers(), vec![parent], Vec::new(), Some(reopened));
     let upstream = relay.start();
     let server = serve(relay, 17701).await;
     let local = Arc::new(MemoryEngine::new("local"));
@@ -763,16 +758,8 @@ async fn stale_recovery_candidate_falls_back_to_the_writer_with_required_history
             1
         );
     }
-    let writer_server = serve(
-        Hub::writer("writer".into(), authoritative.clone(), peers()),
-        17801,
-    )
-    .await;
-    let stale_server = serve(
-        Hub::writer("stale-writer".into(), stale.clone(), peers()),
-        17802,
-    )
-    .await;
+    let writer_server = serve(Hub::writer(authoritative.clone(), peers()), 17801).await;
+    let stale_server = serve(Hub::writer(stale.clone(), peers()), 17802).await;
     let local = Arc::new(MemoryEngine::new("consumer"));
     let target = || Target {
         selection: Selection {
@@ -822,7 +809,6 @@ async fn stale_recovery_candidate_falls_back_to_the_writer_with_required_history
     cache.append(&third, third.committed_at).unwrap();
     assert_eq!(cache.ranges("auth", "keys"), vec![(3, 3)]);
     let relay = Hub::relay(
-        "cell".into(),
         1,
         peers(),
         vec![writer_server.address.clone()],
@@ -878,7 +864,7 @@ async fn range_follow_streams_only_its_hashes_through_two_tiers_and_resumes() {
     const HALF: u64 = 1 << 63;
     let writer = writer().await;
     let keys: Vec<Vec<u8>> = (0u8..16).map(|i| vec![b'k', i]).collect();
-    let source = serve(Hub::writer("writer".into(), writer.clone(), peers()), 17501).await;
+    let source = serve(Hub::writer(writer.clone(), peers()), 17501).await;
     let top = relay("top", 3, &source.address);
     let top_task = top.start();
     let top = serve(top, 17502).await;
@@ -956,7 +942,7 @@ async fn a_bulk_across_two_ranges_reaches_each_range_with_exactly_its_own_keys()
     use bedrock_lib::storage::{KeyRange, l2_key};
     const HALF: u64 = 1 << 63;
     let writer = writer().await;
-    let source = serve(Hub::writer("writer".into(), writer.clone(), peers()), 17511).await;
+    let source = serve(Hub::writer(writer.clone(), peers()), 17511).await;
     let top = relay("top", 3, &source.address);
     let top_task = top.start();
     let top = serve(top, 17512).await;
@@ -1090,7 +1076,7 @@ async fn siblings_stay_warm_until_the_last_subscriber_leaves() {
     use bedrock_lib::relays::{metrics, siblings::Siblings};
     let grace = Duration::from_secs(20);
     let writer = writer().await;
-    let source_hub = Hub::writer("writer".into(), writer.clone(), peers());
+    let source_hub = Hub::writer(writer.clone(), peers());
     let source = serve(source_hub.clone(), 18001).await;
     let (a, b) = (
         relay("a", 1, &source.address),
@@ -1128,7 +1114,15 @@ async fn siblings_stay_warm_until_the_last_subscriber_leaves() {
     // A subscriber arriving from another relay finds the sibling warm.
     let upstream = source_hub.requests("auth");
     commit(&writer, "auth", "keys", Operation::Set(b"two".to_vec())).await;
-    let (tx, mut stream) = hello(&b_server.address, 0, true).await;
+    let (tx, mut stream) = hello(
+        &b_server.address,
+        pb::Hello {
+            tier: 0,
+            moved: true,
+            ..Default::default()
+        },
+    )
+    .await;
     tx.send(request(pb::relay_request::Kind::Follow(pb::Follow {
         dataset: "auth".into(),
         namespace: "keys".into(),
@@ -1186,7 +1180,7 @@ async fn siblings_stay_warm_until_the_last_subscriber_leaves() {
 async fn lag_and_event_metrics_are_reported_at_every_tier() {
     use bedrock_lib::relays::metrics;
     let writer = writer().await;
-    let source = serve(Hub::writer("writer".into(), writer.clone(), peers()), 17901).await;
+    let source = serve(Hub::writer(writer.clone(), peers()), 17901).await;
     let clock = || 1_700_000_000_250;
     let top = relay("top", 3, &source.address).with_clock(clock);
     let top_admin = Admin::new();
@@ -1280,7 +1274,7 @@ async fn quarantined_dataset_rebuilds_from_a_verified_bootstrap_while_the_other_
         Operation::Set(b"credential".to_vec()),
     )
     .await;
-    let source = serve(Hub::writer("writer".into(), writer.clone(), peers()), 18001).await;
+    let source = serve(Hub::writer(writer.clone(), peers()), 18001).await;
     let cell = relay("cell", 1, &source.address);
     let cell_task = cell.start();
     let cell = serve(cell, 18002).await;
@@ -1373,4 +1367,195 @@ async fn quarantined_dataset_rebuilds_from_a_verified_bootstrap_while_the_other_
     drop(session);
     cell_task.abort();
     writer.close().await.unwrap();
+}
+
+/// #224: a relay that has only its replay log says so, and the cell relay below it reports no member ready until the
+/// writer's head came through.
+#[tokio::test]
+async fn a_cell_relay_reports_ready_only_against_the_writers_head_through_two_tiers() {
+    let writer = writer().await;
+    let source = serve(Hub::writer(writer.clone(), peers()), 17801).await;
+    let log = Replay::open(Arc::new(MemoryEngine::new("top")), ReplayConfig::default()).unwrap();
+    for sequence in 1..=5 {
+        let operation = Operation::Set(vec![sequence as u8]);
+        assert_eq!(commit(&writer, "auth", "keys", operation).await, sequence);
+    }
+    for event in writer.log().read("auth", "keys", 1, 3).await.unwrap() {
+        log.append(&event, 1_700_000_000_000).unwrap();
+    }
+    let top = Hub::relay(
+        3,
+        peers(),
+        vec![source.address.clone()],
+        Vec::new(),
+        Some(Arc::new(log)),
+    );
+    // Its upstream loop is not started yet: it serves its log, which ends at 3, and has not heard the writer.
+    let top_server = serve(top.clone(), 17802).await;
+    let cell = relay("cell", 1, &top_server.address);
+    let cell_task = cell.start();
+    let cell_server = serve(cell.clone(), 17803).await;
+    let node = pb::Member {
+        node_id: "n1".into(),
+        service: "quicksilver".into(),
+        cell: "eu-1a".into(),
+        ..Default::default()
+    };
+    let hello_member = pb::Hello {
+        member: Some(node),
+        ..Default::default()
+    };
+    let (tx, mut stream) = hello(&cell_server.address, hello_member).await;
+    let member = ("quicksilver".to_string(), "n1".to_string());
+    // `cdn` is not followed here; `quicksilver` has a namespace nobody ever wrote.
+    for dataset in ["auth", "quicksilver"] {
+        let whole = pb::Span { start: 0, end: 0 };
+        cell.push_ranges(
+            &member,
+            pb::Ranges {
+                dataset: dataset.into(),
+                revision: 1,
+                spans: vec![whole],
+                ..Default::default()
+            },
+        );
+        tx.send(request(pb::relay_request::Kind::Follow(pb::Follow {
+            dataset: dataset.into(),
+            span: Some(whole),
+            ..Default::default()
+        })))
+        .await
+        .unwrap();
+        tx.send(request(pb::relay_request::Kind::Ranges(pb::RangesAck {
+            dataset: dataset.into(),
+            revision: 1,
+            ..Default::default()
+        })))
+        .await
+        .unwrap();
+    }
+    let applied = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let reader = tokio::spawn({
+        let applied = applied.clone();
+        async move {
+            while let Ok(Some(frame)) = stream.message().await {
+                if let Some(pb::relay_frame::Kind::Delivery(d)) = frame.kind {
+                    applied.store(d.through, std::sync::atomic::Ordering::SeqCst);
+                    let ack = pb::relay_request::Kind::Ack(pb::Ack {
+                        dataset: d.dataset,
+                        namespace: d.namespace,
+                        applied: d.through,
+                        span: d.span,
+                    });
+                    tx.send(request(ack)).await.unwrap();
+                }
+            }
+        }
+    });
+    let at = |revision| applied.load(std::sync::atomic::Ordering::SeqCst) == revision;
+    until("the top's log", || at(3)).await;
+    for _ in 0..30 {
+        assert!(cell.ready().is_empty(), "nobody heard the writer's head");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let top_task = top.start();
+    until("both datasets ready", || {
+        let ready = cell.ready();
+        assert!(at(5) || !ready.contains_key(&(member.clone(), "auth".to_string())));
+        ready.len() == 2
+    })
+    .await;
+    reader.abort();
+    top_task.abort();
+    cell_task.abort();
+    writer.close().await.unwrap();
+}
+
+/// Asks the relay at `address` for a baseline and returns the first recovery frame: a bootstrap chunk or an error.
+async fn recover(address: &str) -> pb::relay_frame::Kind {
+    let (tx, mut stream) = raw(address, 0).await;
+    let recover = pb::relay_request::Kind::Recover(pb::Recover {
+        follow: Some(pb::Follow {
+            dataset: "auth".into(),
+            namespace: "keys".into(),
+            ..Default::default()
+        }),
+        forwarded: false,
+    });
+    tx.send(request(recover)).await.unwrap();
+    loop {
+        let kind = frame(&mut stream).await;
+        if matches!(
+            kind,
+            pb::relay_frame::Kind::Bootstrap(_) | pb::relay_frame::Kind::Error(_)
+        ) {
+            return kind;
+        }
+    }
+}
+
+fn bare(tier: u32, upstreams: &[&str], siblings: &[&str]) -> Hub {
+    let owned = |addresses: &[&str]| addresses.iter().map(|a| a.to_string()).collect();
+    Hub::relay(tier, peers(), owned(upstreams), owned(siblings), None)
+}
+
+/// #278: only the relay a recovery entered asks its siblings. Every relay asked its own, so with the writer gone a recovery
+/// walked every path through them.
+#[cfg(madsim)]
+#[tokio::test]
+async fn a_failing_recovery_takes_each_path_up_once() {
+    const CELL: [&str; 3] = ["127.0.0.1:18301", "127.0.0.1:18302", "127.0.0.1:18303"];
+    const REGION: [&str; 2] = ["127.0.0.1:18304", "127.0.0.1:18305"];
+    let mut hubs = Vec::new();
+    let mut servers = Vec::new();
+    for (port, address) in (18301..).zip(CELL.iter().chain(&REGION)) {
+        let siblings = |all: &[&'static str]| -> Vec<_> {
+            all.iter().filter(|a| *a != address).copied().collect()
+        };
+        let hub = if CELL.contains(address) {
+            bare(1, &REGION, &siblings(&CELL))
+        } else {
+            bare(3, &["127.0.0.1:18399"], &siblings(&REGION))
+        };
+        hubs.push(hub.clone());
+        servers.push(serve(hub, port).await);
+    }
+    let pb::relay_frame::Kind::Error(error) = recover(CELL[0]).await else {
+        panic!("recovered without a writer");
+    };
+    assert_eq!(error.code, tonic::Code::Unavailable as u32, "{error:?}");
+    // The client asks the first. It asks both siblings, and all three ask both region relays.
+    let asked: Vec<_> = hubs.iter().map(|hub| hub.requests("auth").1).collect();
+    assert_eq!(asked, [1, 1, 1, 3, 3]);
+}
+
+#[tokio::test]
+async fn a_recovery_succeeds_through_the_one_sibling_that_reaches_the_tier_above() {
+    let writer = writer().await;
+    commit(&writer, "auth", "keys", Operation::Set(b"one".to_vec())).await;
+    let source = serve(Hub::writer(writer.clone(), peers()), 18311).await;
+    let top = serve(bare(3, &[&source.address], &[]), 18312).await;
+    let sibling = serve(bare(1, &[&top.address], &[]), 18313).await;
+    let cell = serve(bare(1, &[], &[&sibling.address]), 18314).await;
+    let kind = recover(&cell.address).await;
+    assert!(
+        matches!(kind, pb::relay_frame::Kind::Bootstrap(_)),
+        "{kind:?}"
+    );
+    writer.close().await.unwrap();
+}
+
+/// #278: nothing else stops a recovery from going around relays configured as each other's upstreams.
+#[tokio::test]
+async fn a_recovery_refuses_an_upstream_that_is_not_in_a_higher_tier() {
+    for (port, tier) in [(18321, 1), (18323, 3)] {
+        let lower = bare(tier, &[], &[]);
+        let upstream = serve(lower.clone(), port).await;
+        let relay = serve(bare(3, &[&upstream.address], &[]), port + 1).await;
+        let pb::relay_frame::Kind::Error(error) = recover(&relay.address).await else {
+            panic!("recovered from tier {tier}");
+        };
+        assert_eq!(error.code, tonic::Code::FailedPrecondition as u32);
+        assert_eq!(lower.requests("auth").1, 0, "it must not be asked");
+    }
 }

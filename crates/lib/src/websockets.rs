@@ -21,12 +21,30 @@ pub struct Limits {
     pub queue_bytes: usize,
     pub total_queue_bytes: usize,
     pub connections: usize,
+    /// What one tenant may hold of a Gateway's `connections` and `total_queue_bytes` (#267).
+    pub tenant_connections: usize,
+    pub tenant_queue_bytes: usize,
     pub roster: usize,
     pub effects: usize,
     pub effect_bytes: usize,
     pub callback_concurrency: usize,
     pub callback_ms: u64,
     pub recovery_ms: u64,
+    /// The Gateway pings a client it has not heard for this long, and drops it after twice that.
+    pub ping_ms: u64,
+}
+
+/// Cloudflare's limits for the tags of one socket, in UTF-16 units each.
+pub const MAX_TAGS: usize = 10;
+pub const MAX_TAG: usize = 256;
+
+pub fn tags(tags: &[String]) -> Result<(), Status> {
+    if tags.len() > MAX_TAGS || tags.iter().any(|t| t.encode_utf16().count() > MAX_TAG) {
+        return Err(Status::invalid_argument(
+            "a WebSocket has at most 10 tags of at most 256 characters",
+        ));
+    }
+    Ok(())
 }
 
 impl Default for Limits {
@@ -38,12 +56,15 @@ impl Default for Limits {
             queue_bytes: 1024 * 1024,
             total_queue_bytes: 64 * 1024 * 1024,
             connections: 4096,
+            tenant_connections: 1024,
+            tenant_queue_bytes: 16 * 1024 * 1024,
             roster: 1024,
-            effects: 128,
+            effects: 1024,
             effect_bytes: 1024 * 1024,
             callback_concurrency: 4,
             callback_ms: 1000,
             recovery_ms: 15_000,
+            ping_ms: 30_000,
         }
     }
 }
@@ -57,6 +78,8 @@ impl Limits {
             self.queue_bytes,
             self.total_queue_bytes,
             self.connections,
+            self.tenant_connections,
+            self.tenant_queue_bytes,
             self.roster,
             self.effects,
             self.effect_bytes,
@@ -65,6 +88,7 @@ impl Limits {
         .contains(&0)
             || self.callback_ms == 0
             || self.recovery_ms == 0
+            || self.ping_ms == 0
             || self.callback_ms > 60_000
             || self.recovery_ms > 300_000
             || self.queue_messages > tokio::sync::Semaphore::MAX_PERMITS
@@ -73,6 +97,7 @@ impl Limits {
             || self.attachment_bytes > SNAPSHOT_BYTES - SNAPSHOT_OVERHEAD
             || self.effect_bytes > crate::kv::MAX_MESSAGE_BYTES / 2
             || self.queue_bytes > self.total_queue_bytes
+            || self.queue_bytes > self.tenant_queue_bytes
             || self.total_queue_bytes > u32::MAX as usize
             || self.roster > MAX_ROSTER
             || self.effects > 4096
@@ -157,6 +182,14 @@ pub fn event(value: &pb::SocketEvent, limits: &Limits) -> Result<(), Status> {
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing socket connection"))?,
     )?;
+    // Not on Close or Error: the actor must hear of them also after the limit was lowered.
+    if value.kind == pb::socket_event::Kind::Message as i32
+        && value.attachment.len() > limits.attachment_bytes
+    {
+        return Err(Status::resource_exhausted(
+            "WebSocket attachment exceeds attachment_bytes",
+        ));
+    }
     match pb::socket_event::Kind::try_from(value.kind) {
         Ok(pb::socket_event::Kind::Message) if value.close.is_none() => limits.frame(
             value
@@ -164,7 +197,7 @@ pub fn event(value: &pb::SocketEvent, limits: &Limits) -> Result<(), Status> {
                 .as_ref()
                 .ok_or_else(|| Status::invalid_argument("missing socket message"))?,
         ),
-        Ok(pb::socket_event::Kind::Open) if value.frame.is_none() && value.close.is_none() => {
+        Ok(pb::socket_event::Kind::Abandoned) if value.frame.is_none() && value.close.is_none() => {
             Ok(())
         }
         Ok(pb::socket_event::Kind::Close | pb::socket_event::Kind::Error)

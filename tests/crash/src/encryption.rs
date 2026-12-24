@@ -548,7 +548,6 @@ fn seed_kv_namespace(qs: &MockQs) -> pb::Actor {
         home_region: REGION.into(),
         storage: kv::storage_id(KV_NS_ID),
         cache_ttl_seconds: kv::CACHE_TTL_SECONDS,
-        state: kv::Lifecycle::Active as i32,
         ..Default::default()
     };
     state.put(kv::namespace_key(KV_NS_ID), record.encode_to_vec());

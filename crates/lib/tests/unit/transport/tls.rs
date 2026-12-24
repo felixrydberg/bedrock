@@ -239,7 +239,7 @@ async fn renewals_follow_a_symlink_swap() {
 }
 
 fn hub(cell: &str, peers: Arc<Peers>) -> Hub {
-    Hub::relay("r1".into(), 1, peers, Vec::new(), Vec::new(), None).with_cell(cell.into())
+    Hub::relay(1, peers, Vec::new(), Vec::new(), None).with_cell(cell.into())
 }
 
 /// Serves `hub`'s relay and sibling services over `tls` on a free local port.
@@ -352,7 +352,6 @@ async fn upper_tier_siblings_may_sit_in_different_cells() {
     let ca = Ca::new();
     let relay = tls(&ca, "relay", "c1", "r1").await;
     let dc = Hub::relay(
-        "r1".into(),
         2,
         Arc::new(peers(Some(relay.clone()))),
         Vec::new(),
@@ -471,6 +470,23 @@ async fn a_leaf_may_announce_only_itself() {
     ));
 }
 
+/// #249: without it a small reply waits about 40 ms for the peer's delayed acknowledgement.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_connection_sends_small_replies_at_once() {
+    let ca = Ca::new();
+    let api = tls(&ca, "api", "core", "a1").await;
+    let relay = tls(&ca, "relay", "c1", "r1").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let accepted = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        api.accept(tcp, true).await.unwrap().0
+    };
+    let (dialed, served) = tokio::join!(relay.dial(&addr), accepted);
+    dialed.unwrap();
+    assert!(served.get_ref().0.nodelay().unwrap());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_write_listener_accepts_callers_without_a_certificate() {
     let ca = Ca::new();
@@ -516,7 +532,6 @@ async fn an_upper_tier_gateway_reaches_relays_and_is_reached_as_its_record_names
     let ca = Ca::new();
     let relay = tls(&ca, "relay", "c1", "r1").await;
     let dc = Hub::relay(
-        "r1".into(),
         2,
         Arc::new(peers(Some(relay.clone()))),
         Vec::new(),
@@ -602,7 +617,6 @@ async fn quiet_relays_stay_listed_up_to_the_region() {
     async fn relay(ca: &Ca, tier: u32, node: &str, upstream: Option<&str>) -> String {
         let tls = tls(ca, "relay", "c1", node).await;
         let mut hub = Hub::relay(
-            node.into(),
             tier,
             Arc::new(peers(Some(tls.clone()))),
             upstream.into_iter().map(str::to_owned).collect(),

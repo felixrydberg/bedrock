@@ -131,8 +131,8 @@ fn faults(chaos: &Arc<Chaos>, cache: bool, bug: Option<Deliberate>) -> ArtifactF
     })
 }
 
-/// Commits the publisher's bulks through the write API with an idempotency key each, retried until acknowledged as the
-/// writers do, so the history knows every revision.
+/// Commits a publisher's bulks and a deployer's transactions through the write API with an idempotency key each, retried
+/// until answered as the writers do, so the history knows every revision.
 struct Api {
     run: Arc<Run>,
     deployment: String,
@@ -148,11 +148,9 @@ impl Bulks for Api {
         changes: Changes,
         expected: Option<u64>,
     ) -> Result<u64, Error> {
-        assert_eq!(dataset, CDN);
-        assert!(expected.is_none());
         let n = self.next.fetch_add(1, Ordering::SeqCst);
         let operation = format!("{}-{n}", self.deployment);
-        let stream = (CDN.to_owned(), namespace.to_owned());
+        let stream = (dataset.to_owned(), namespace.to_owned());
         let body = pb::Bulk {
             changes: changes
                 .iter()
@@ -166,16 +164,21 @@ impl Bulks for Api {
             if self.run.failed() {
                 return Err(Error::Unavailable("the run failed".into()));
             }
-            let answer = harness::http_send(
-                &format!("{API}:7002"),
-                "POST",
-                &format!("/v1/{CDN}/{namespace}"),
-                Some(TOKEN),
-                Some(&operation),
-                body.clone(),
-                Duration::from_secs(5),
-            )
-            .await;
+            let address = format!("{API}:7002");
+            let mut request = hyper::Request::builder()
+                .method("POST")
+                .uri(format!("/v1/{dataset}/{namespace}"))
+                .header("host", &address)
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("idempotency-key", &operation);
+            if let Some(expected) = expected {
+                request = request.header("if-match", expected.to_string());
+            }
+            let request = request.body(http_body_util::Full::new(body.clone().into()));
+            let answer =
+                bedrock_lib::http::send(&address, None, request.unwrap(), Duration::from_secs(5))
+                    .await
+                    .map(|(status, body)| (status.as_u16(), body));
             match answer {
                 Ok((200, body)) => {
                     let sequence = std::str::from_utf8(&body).unwrap().parse().unwrap();
@@ -186,8 +189,15 @@ impl Bulks for Api {
                     self.run.check(acknowledged);
                     self.run
                         .record(format!("ack {operation} {stream:?} {sequence}"));
-                    answered(&self.run, "bulk");
+                    if dataset == CDN {
+                        answered(&self.run, "bulk");
+                    }
                     return Ok(sequence);
+                }
+                // The body is the head.
+                Ok((412, body)) => {
+                    let head = std::str::from_utf8(&body).unwrap().trim().parse().unwrap();
+                    return Err(Error::Conflict(head));
                 }
                 Ok((status @ (400 | 413), body)) => panic!(
                     "the CDN load sent an invalid bulk: {status} {}",
@@ -196,6 +206,23 @@ impl Bulks for Api {
                 _ => pause().await,
             }
         }
+    }
+}
+
+/// The write API as one load's deployer and publisher see it; `name` keeps its idempotency keys apart.
+pub fn api(run: &Arc<Run>, name: String) -> Arc<dyn Bulks> {
+    Arc::new(Api {
+        run: run.clone(),
+        deployment: name,
+        next: AtomicU64::new(0),
+    })
+}
+
+/// Records artifacts about to be published, which [`converge`] then requires while referenced.
+pub fn publishing(run: &Run, files: &[File]) {
+    let mut published = run.cdn.published.lock().unwrap();
+    for file in files {
+        published.insert(file.sha256, bytes_of(file));
     }
 }
 
@@ -255,11 +282,7 @@ fn files(run: &Run, id: &str) -> Vec<File> {
         let first = if rng.gen_bool(hot) { 2 } else { POOL };
         pool[rng.gen_range(0..first)].clone()
     };
-    let file = |path: Option<String>, bytes| File {
-        path,
-        content_type: "text/plain".into(),
-        bytes,
-    };
+    let file = |path: Option<String>, bytes| File::new(path, "text/plain", bytes);
     let mut files: Vec<File> = (0..ASSETS)
         .map(|k| file(Some(format!("a{k}.txt")), pick()))
         .collect();
@@ -277,9 +300,9 @@ fn files(run: &Run, id: &str) -> Vec<File> {
 
 fn row(file: &File) -> Vec<u8> {
     let row = PathRow {
-        sha256: Hash::of(&file.bytes),
+        sha256: file.sha256,
         content_type: file.content_type.clone(),
-        size: file.bytes.len() as u64,
+        size: file.size,
     };
     row.encode().unwrap()
 }
@@ -314,7 +337,7 @@ async fn lifecycle_of(run: Arc<Run>, n: usize) {
             if file.path.is_some() {
                 read(&run, &client, &id, file, published, Some(row(file))).await;
             }
-            if file.bytes.len() as u64 <= BUDGET {
+            if file.size <= BUDGET {
                 retrieve(&run, &client, file, "artifact").await;
             }
             range(&run, &client, file).await;
@@ -334,14 +357,10 @@ async fn lifecycle_of(run: Arc<Run>, n: usize) {
 async fn publish(run: &Run, publisher: &Publisher, id: &str, files: &[File]) -> Option<u64> {
     let mut sent = files.to_vec();
     if run.garbles(Garble::Publish) {
-        sent.remove(0);
+        // Its artifact is still published, so only the check of its row can see it.
+        sent[0].path = None;
     }
-    {
-        let mut published = run.cdn.published.lock().unwrap();
-        for file in files {
-            published.insert(Hash::of(&file.bytes), file.bytes.clone());
-        }
-    }
+    publishing(run, files);
     loop {
         if run.failed() {
             return None;
@@ -369,7 +388,7 @@ async fn release(
     files: &[File],
 ) -> Option<u64> {
     let mut paths: Vec<String> = files.iter().filter_map(|f| f.path.clone()).collect();
-    let mut artifacts: Vec<Hash> = files.iter().map(|f| Hash::of(&f.bytes)).collect();
+    let mut artifacts: Vec<Hash> = files.iter().map(|f| f.sha256).collect();
     if run.garbles(Garble::Release) {
         // The row stays, with its ref key, so only the release's own check can see it.
         paths.remove(0);
@@ -424,7 +443,7 @@ async fn read(
     if run.garbles(Garble::Path) {
         observed = Some(b"garbled".to_vec());
     }
-    let (revision, reference) = (found.revision, ref_key(&Hash::of(&file.bytes), id).unwrap());
+    let (revision, reference) = (found.revision, ref_key(&file.sha256, id).unwrap());
     // After the history check, so a store that served the wrong revision is reported as such.
     run.pend(
         &stream(),
@@ -439,7 +458,7 @@ async fn read(
 
 /// Retrieves `file`'s artifact by SHA-256 while its deployment references it: the published bytes.
 async fn retrieve(run: &Run, client: &Client, file: &File, request: &'static str) {
-    let sha256 = Hash::of(&file.bytes);
+    let sha256 = file.sha256;
     let Ok(found) = get_artifact(client, &sha256).await else {
         return;
     };
@@ -452,15 +471,15 @@ async fn retrieve(run: &Run, client: &Client, file: &File, request: &'static str
     }
     run.check(check_artifact(
         &sha256.to_string(),
-        &file.bytes,
+        &bytes_of(file),
         observed.as_deref(),
     ));
 }
 
 /// Retrieves a range of `file`'s artifact, which may pass its end: those published bytes.
 async fn range(run: &Run, client: &Client, file: &File) {
-    let sha256 = Hash::of(&file.bytes);
-    let size = file.bytes.len() as u64;
+    let sha256 = file.sha256;
+    let size = file.size;
     let (start, length) = {
         let mut rng = thread_rng();
         (rng.gen_range(0..size), rng.gen_range(1..=RANGE))
@@ -476,7 +495,7 @@ async fn range(run: &Run, client: &Client, file: &File) {
     {
         observed.push(b'!');
     }
-    let expected = &file.bytes[start as usize..(start + length).min(size) as usize];
+    let expected = &bytes_of(file)[start as usize..(start + length).min(size) as usize];
     run.check(check_artifact(
         &format!("{sha256} from byte {start}"),
         expected,
@@ -597,4 +616,11 @@ pub async fn converge(run: &Arc<Run>) -> Result<(), Violation> {
         }
     }
     run.failure.lock().unwrap().clone().map_or(Ok(()), Err)
+}
+
+/// The bytes of a file made from bytes, whose source answers at once.
+fn bytes_of(file: &File) -> Bytes {
+    futures_util::FutureExt::now_or_never(bedrock_lib::cdn::collect((file.source)()))
+        .expect("an in-memory source")
+        .unwrap()
 }

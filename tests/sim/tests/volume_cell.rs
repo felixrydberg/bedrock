@@ -216,7 +216,7 @@ impl Holder {
 fn change(n: u64) -> Vec<pb::Change> {
     vec![pb::Change {
         key: format!("k{n:04}").into_bytes(),
-        value: Some(n.to_be_bytes().to_vec()),
+        value: Some(n.to_be_bytes().to_vec().into()),
     }]
 }
 

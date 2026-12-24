@@ -3,13 +3,18 @@ use crate::admin::Admin;
 
 fn hub() -> Hub {
     Hub::relay(
-        "cell".into(),
         1,
         Arc::new(Peers::new(&Admin::new())),
         Vec::new(),
         Vec::new(),
         None,
     )
+}
+
+/// The upstream announces the writer's head.
+fn hear(hub: &Hub, key: &Key, head: u64) {
+    hub.observe_head(key, head);
+    hub.set_known(key, true);
 }
 
 fn replay_event(sequence: u64) -> Event {
@@ -38,7 +43,6 @@ async fn reconnect_resumes_after_only_the_contiguous_cached_prefix() {
         replay.append(&replay_event(sequence), 6).unwrap();
     }
     let hub = Hub::relay(
-        "cell".into(),
         1,
         Arc::new(Peers::new(&Admin::new())),
         Vec::new(),
@@ -210,7 +214,6 @@ async fn cell_membership_uses_local_control_despite_central_history_and_unavaila
     central.namespace = "kv.cell".into();
     replay.append(&central, 1).unwrap();
     let hub = Hub::relay(
-        "one".into(),
         1,
         peers,
         vec!["unavailable:7000".into()],
@@ -265,7 +268,7 @@ async fn cell_membership_uses_local_control_despite_central_history_and_unavaila
     );
     assert!(datasets.is_empty());
     let pumping = hub.clone();
-    let task = tokio::spawn(async move { pumping.pump(1, key, 1, Vec::new(), true).await });
+    let task = tokio::spawn(async move { pumping.pump(1, key, 1, false, true).await });
     let mut began = false;
     let mut ended = false;
     loop {
@@ -424,7 +427,7 @@ async fn a_cell_recovery_never_acknowledged_gives_up_its_slot() {
     let (hub, _frames, key) = cell_recovery(5, false);
     let permits = hub.0.recoveries.available_permits();
     let pumping = hub.clone();
-    let task = tokio::spawn(async move { pumping.pump(1, key, 1, Vec::new(), true).await });
+    let task = tokio::spawn(async move { pumping.pump(1, key, 1, false, true).await });
     // Bootstrapped through 5, but the subscriber never acknowledges: the slot is held, then released after IDLE.
     tokio::time::sleep(IDLE / 2).await;
     assert_eq!(hub.0.recoveries.available_permits(), permits - 1);
@@ -450,7 +453,7 @@ async fn bootstrap_ack_renews_recovery(boundary: u64) {
     let head = boundary + 1;
     let permits = hub.0.recoveries.available_permits();
     let pumping = hub.clone();
-    let task = tokio::spawn(async move { pumping.pump(1, key, 1, Vec::new(), true).await });
+    let task = tokio::spawn(async move { pumping.pump(1, key, 1, false, true).await });
     let mut next = async || {
         tokio::time::timeout(PROGRESS, tokio_stream::StreamExt::next(&mut frames))
             .await
@@ -504,7 +507,7 @@ async fn a_recovery_under_steady_writes_is_confirmed_at_its_target() {
     let (hub, mut frames, key, head) = cell_recovery_with_head(5, true);
     let permits = hub.0.recoveries.available_permits();
     let pumping = hub.clone();
-    let task = tokio::spawn(async move { pumping.pump(1, key, 1, Vec::new(), true).await });
+    let task = tokio::spawn(async move { pumping.pump(1, key, 1, false, true).await });
     let mut next = async || {
         tokio::time::timeout(PROGRESS, tokio_stream::StreamExt::next(&mut frames))
             .await
@@ -548,19 +551,12 @@ async fn a_recovery_under_steady_writes_is_confirmed_at_its_target() {
 async fn a_closed_recovery_does_not_trip_its_sources() {
     let peers = Arc::new(Peers::new(&Admin::new()));
     let sources = vec!["first:7000".to_owned(), "second:7000".to_owned()];
-    let hub = Hub::relay(
-        "cell".into(),
-        1,
-        peers.clone(),
-        sources.clone(),
-        Vec::new(),
-        None,
-    );
+    let hub = Hub::relay(1, peers.clone(), sources.clone(), Vec::new(), None);
     let (frames, _) = subscriber(&hub, 1, 1);
     drop(frames);
     let stream = (("auth".into(), "keys".into()), None);
 
-    hub.proxy(1, &stream, 1, &[], false).await.unwrap();
+    hub.proxy(1, &stream, 1, false, false).await.unwrap();
     for source in &sources {
         assert_eq!(peers.health().state(source), crate::health::State::Closed);
     }
@@ -651,13 +647,7 @@ async fn unsubscribe_wakes_a_full_window_without_dropping_other_interests() {
     let pumping = hub.clone();
     let task = tokio::spawn(async move {
         pumping
-            .pump(
-                1,
-                (("auth".into(), "keys".into()), None),
-                1,
-                Vec::new(),
-                false,
-            )
+            .pump(1, (("auth".into(), "keys".into()), None), 1, false, false)
             .await
     });
     tokio::task::yield_now().await;
@@ -775,7 +765,6 @@ async fn a_full_replay_persistence_queue_never_blocks_live_history() {
         .unwrap(),
     );
     let hub = Hub::relay(
-        "cell".into(),
         1,
         Arc::new(Peers::new(&Admin::new())),
         Vec::new(),
@@ -829,16 +818,12 @@ async fn bootstrap_waits_for_a_slow_reader_instead_of_disconnecting() {
             .await
             .unwrap();
     }
-    let hub = Hub::writer(
-        "writer".into(),
-        writer.clone(),
-        Arc::new(Peers::new(&Admin::new())),
-    );
+    let hub = Hub::writer(writer.clone(), Arc::new(Peers::new(&Admin::new())));
     let (mut frames, closed) = subscriber(&hub, 1, MAX_EVENTS);
     let pumping = hub.clone();
     let task = tokio::spawn(async move {
         let key = (("auth".into(), "keys".into()), None);
-        pumping.pump(1, key, 1, Vec::new(), true).await
+        pumping.pump(1, key, 1, false, true).await
     });
     // The reader stalls while the queue holds more than MAX_EVENTS worth of entries.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -980,7 +965,7 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
         ("quicksilver".to_string(), "infrastructure".to_string()),
         Some(whole),
     );
-    hub.observe_head(&site.0, 5);
+    hear(&hub, &site.0, 5);
     let ranges = |dataset: &str, revision| pb::Ranges {
         generations: Vec::new(),
         dataset: dataset.into(),
@@ -1065,6 +1050,12 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
         (me.clone(), "quicksilver".to_string()),
         vec![(whole.0, whole.1, 0)],
     )]);
+    assert!(
+        hub.ready().is_empty(),
+        "no head for `deployments` yet (#224)"
+    );
+    let empty = ("quicksilver".to_string(), "deployments".to_string());
+    hear(&hub, &empty, 0);
     assert_eq!(hub.ready(), expected);
     set(&|i| i.confirming = true);
     assert!(
@@ -1099,10 +1090,14 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
     hub.ranges_acked(1, held(3));
     assert_eq!(hub.ready(), expected, "`deployments` is not followed yet");
     follow("deployments");
+    hub.ranges_acked(1, held(3));
+    assert_eq!(hub.ready(), expected, "the head was never heard (#224)");
+    let deployments = (("cdn".to_string(), "deployments".to_string()), Some(whole));
+    hear(&hub, &deployments.0, 0);
     assert_eq!(
         hub.ready(),
         expected,
-        "streams done, and no report sent since"
+        "the report was read while the head was unknown"
     );
     hub.ranges_acked(1, held(2));
     assert_eq!(hub.ready(), expected, "a report of an older set");
@@ -1115,10 +1110,6 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
     assert_eq!(hub.ready(), expected, "the latest report holds nothing");
     hub.ranges_acked(1, held(3));
     assert_eq!(hub.ready(), both);
-    // An unknown head fixed no target: a head learned later must still be reached.
-    let deployments = (("cdn".to_string(), "deployments".to_string()), Some(whole));
-    hub.observe_head(&deployments.0, 4);
-    assert_eq!(hub.ready(), expected, "behind the head learned later");
     let at = |acked| {
         hub.0
             .subscribers
@@ -1131,14 +1122,6 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
             .unwrap()
             .acked = acked
     };
-    at(4);
-    assert_eq!(
-        hub.ready(),
-        expected,
-        "the report was read while the head was unknown"
-    );
-    hub.ranges_acked(1, held(3));
-    assert_eq!(hub.ready(), both);
     // A bootstrap discards the report read before it: the span waits for one read after it caught up.
     let begin = pb::RelayFrame {
         kind: Some(pb::relay_frame::Kind::Bootstrap(pb::Bootstrap {
@@ -1169,6 +1152,175 @@ async fn a_member_is_ready_for_a_range_only_after_acknowledging_its_push_and_cat
     assert_eq!(hub.ready(), expected, "the report was read behind the head");
     hub.ranges_acked(1, held(3));
     assert_eq!(hub.ready(), both);
+}
+
+/// #224: a head the relay did not hear from the writer, such as the end of its replay log, makes no member ready.
+#[tokio::test]
+async fn a_member_becomes_ready_only_against_the_writers_head() {
+    let replay = Replay::open(
+        Arc::new(crate::storage::memory::MemoryEngine::new("replay")),
+        Default::default(),
+    )
+    .unwrap();
+    for sequence in 1..=20 {
+        replay.append(&replay_event(sequence), 20).unwrap();
+    }
+    let hub = Hub::relay(
+        1,
+        Arc::new(Peers::new(&Admin::new())),
+        Vec::new(),
+        Vec::new(),
+        Some(Arc::new(replay)),
+    );
+    let key: Key = ("auth".into(), "keys".into());
+    let stream = (key.clone(), Some((0, 0)));
+    let join = |id, acked| {
+        let (frames, _) = subscriber(&hub, id, MAX_EVENTS);
+        let node = format!("n{id}");
+        {
+            let mut subscribers = hub.0.subscribers.lock().unwrap();
+            let sub = subscribers.get_mut(&id).unwrap();
+            sub.member = Some(member(&node, pb::member::Status::Ready));
+            let mut interest = sub.follows.remove(&(key.clone(), None)).unwrap();
+            interest.acked = acked;
+            sub.follows.insert(stream.clone(), interest);
+        }
+        let member = ("kv".to_string(), node);
+        let set = pb::Ranges {
+            dataset: "auth".into(),
+            revision: 1,
+            spans: vec![pb::Span { start: 0, end: 0 }],
+            ..Default::default()
+        };
+        hub.push_ranges(&member, set);
+        let ack = pb::RangesAck {
+            dataset: "auth".into(),
+            revision: 1,
+            ..Default::default()
+        };
+        hub.ranges_acked(id, ack);
+        frames
+    };
+    let ack = |id, acked| {
+        let mut subscribers = hub.0.subscribers.lock().unwrap();
+        let follows = &mut subscribers.get_mut(&id).unwrap().follows;
+        follows.get_mut(&stream).unwrap().acked = acked;
+    };
+    let ready = || -> Vec<String> { hub.ready().into_keys().map(|((_, node), _)| node).collect() };
+
+    let _first = join(1, 20);
+    assert_eq!(hub.source_head(&key), Some(20), "the end of the replay log");
+    assert!(ready().is_empty(), "the writer may be past the replay log");
+    hear(&hub, &key, 26);
+    assert!(ready().is_empty(), "behind the writer");
+    ack(1, 26);
+    assert_eq!(ready(), ["n1"]);
+    // Losing the upstream keeps who is ready and holds back who is not.
+    hub.set_known(&key, false);
+    let _second = join(2, 26);
+    assert_eq!(ready(), ["n1"]);
+    // Deliveries move a known head on: a new stream has to reach the latest.
+    hear(&hub, &key, 26);
+    hub.observe_head(&key, 30);
+    assert_eq!(ready(), ["n1"]);
+    ack(2, 30);
+    assert_eq!(ready(), ["n1", "n2"]);
+}
+
+/// #224: a relay's head counts as the writer's only while its current upstream follow says so.
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn a_relay_knows_the_head_only_while_its_upstream_does() {
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+    let peers = || Arc::new(Peers::new(&Admin::new()));
+    let top = Hub::relay(3, peers(), Vec::new(), Vec::new(), None);
+    let key: Key = ("auth".into(), "keys".into());
+    top.publish(replay_event(1));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(pb::relay_server::RelayServer::new(top.clone()))
+            .serve_with_incoming_shutdown(
+                tokio_stream::wrappers::TcpListenerStream::new(listener),
+                async { drop(stopped.await) },
+            ),
+    );
+    let cell = Hub::relay(1, peers(), vec![address], Vec::new(), None);
+    let (_frames, _) = subscriber(&cell, 1, MAX_EVENTS);
+    let upstream = cell.start();
+
+    until("the lower bound", || cell.source_head(&key) == Some(1)).await;
+    assert!(!cell.knows_head(&key), "the top never heard the writer");
+    top.set_known(&key, true);
+    until("the writer's head", || cell.knows_head(&key)).await;
+    top.set_known(&key, false);
+    until("the top's loss", || !cell.knows_head(&key)).await;
+    top.set_known(&key, true);
+    until("the writer's head again", || cell.knows_head(&key)).await;
+
+    // The end of the follow forgets it, and the next follow asks anew.
+    cell.unfollow(
+        1,
+        pb::Unfollow {
+            dataset: key.0.clone(),
+            namespace: key.1.clone(),
+            span: None,
+        },
+    );
+    until("the unfollow", || !cell.knows_head(&key)).await;
+    let follow = pb::Follow {
+        dataset: key.0.clone(),
+        namespace: key.1.clone(),
+        from: 2,
+        ..Default::default()
+    };
+    cell.follow(1, follow, false, false).await;
+    until("the next follow", || cell.knows_head(&key)).await;
+
+    // An announcement still on its way from the first follow says nothing about the second (`follows.tla`, `unnumbered`).
+    top.set_known(&key, false);
+    until("the top's second loss", || !cell.knows_head(&key)).await;
+    let session = *top.0.subscribers.lock().unwrap().keys().next().unwrap();
+    // The second frame, of a namespace nobody follows, shows that the first was processed.
+    let behind: Key = ("auth".into(), "behind".into());
+    for (dataset, namespace) in [&key, &behind] {
+        let late = pb::ReplayRange {
+            dataset: dataset.clone(),
+            namespace: namespace.clone(),
+            head: 1,
+            follow: 1,
+            ..Default::default()
+        };
+        assert!(top.send(session, pb::relay_frame::Kind::Range(late)));
+    }
+    until("the late announcement", || {
+        cell.source_head(&behind) == Some(1)
+    })
+    .await;
+    assert!(!cell.knows_head(&key), "the first follow has ended");
+    top.set_known(&key, true);
+    until("the second follow's own head", || cell.knows_head(&key)).await;
+
+    // So does the end of the session.
+    stop.send(()).unwrap();
+    let sessions: Vec<u64> = top.0.subscribers.lock().unwrap().keys().copied().collect();
+    for id in sessions {
+        top.remove(id);
+    }
+    until("the lost upstream", || !cell.knows_head(&key)).await;
+    assert_eq!(cell.source_head(&key), Some(1), "still a lower bound");
+    upstream.abort();
+    served.abort();
 }
 
 fn caller(service: &str, cell: &str, node_id: &str) -> Caller {
@@ -1656,4 +1808,99 @@ fn a_range_stream_carries_exactly_its_own_changes_of_a_bulk() {
     }
     // A range with none of the keys gets no event, so its delivery carries coverage of the revision alone.
     assert_eq!(carried(only(b"c")), None);
+}
+
+/// A recovery source that knows no head: it welcomes, then only ticks.
+#[cfg(madsim)]
+struct Mute(Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(madsim)]
+#[tonic::async_trait]
+impl pb::relay_server::Relay for Mute {
+    type SessionStream = tokio_stream::wrappers::ReceiverStream<Result<pb::RelayFrame, Status>>;
+
+    async fn session(
+        &self,
+        request: tonic::Request<tonic::Streaming<pb::RelayRequest>>,
+    ) -> Result<tonic::Response<Self::SessionStream>, Status> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            let _requests = request;
+            let mut kind = pb::relay_frame::Kind::Welcome(pb::Welcome {
+                version: 1,
+                tier: 1,
+            });
+            while tx
+                .send(Ok(pb::RelayFrame { kind: Some(kind) }))
+                .await
+                .is_ok()
+            {
+                tokio::time::sleep(PROGRESS).await;
+                kind = pb::relay_frame::Kind::Tick(true);
+            }
+        });
+        Ok(tonic::Response::new(rx.into()))
+    }
+
+    async fn routes(
+        &self,
+        _: tonic::Request<pb::RoutesRequest>,
+    ) -> Result<tonic::Response<pb::RoutesReply>, Status> {
+        Err(Status::unimplemented("mute"))
+    }
+
+    async fn cells(
+        &self,
+        _: tonic::Request<pb::CellsRequest>,
+    ) -> Result<tonic::Response<pb::CellsReply>, Status> {
+        Err(Status::unimplemented("mute"))
+    }
+}
+
+/// #228: ticks do not keep a recovery on a source that knows no head, so it moves on within the idle limit. A source asked
+/// for a baseline gets longer: it may tick while it captures the snapshot.
+#[cfg(madsim)]
+#[tokio::test]
+async fn a_recovery_leaves_a_source_that_only_ticks() {
+    let mut sources = Vec::new();
+    let mut sessions = Vec::new();
+    for port in [7101, 7102] {
+        let address = format!("127.0.0.1:{port}");
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let service = pb::relay_server::RelayServer::new(Mute(count.clone()));
+        let socket = address.parse().unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve(socket)
+                .await
+        });
+        sources.push(address);
+        sessions.push(count);
+    }
+    tokio::task::yield_now().await;
+    let stream = (("auth".into(), "keys".into()), None);
+    for (force, least, most) in [(false, IDLE, IDLE), (true, IDLE * 2 + PROGRESS, IDLE * 3)] {
+        // A new hub: the first pass trips the breakers of its peers.
+        let hub = Hub::relay(
+            1,
+            Arc::new(Peers::new(&Admin::new())),
+            Vec::new(),
+            sources.clone(),
+            None,
+        );
+        let (_frames, _) = subscriber(&hub, 1, MAX_EVENTS);
+        let started = crate::monotonic_now();
+        let error =
+            tokio::time::timeout(most * 2 + PROGRESS, hub.proxy(1, &stream, 1, false, force))
+                .await
+                .expect("ticks kept the recovery on one source")
+                .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+        assert!(started.elapsed() >= least * 2, "left a source too early");
+        for count in &sessions {
+            assert_eq!(count.swap(0, std::sync::atomic::Ordering::Relaxed), 1);
+        }
+    }
 }

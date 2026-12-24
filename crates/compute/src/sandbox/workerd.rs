@@ -16,6 +16,11 @@
 //! itself keeps it while the event's `waitUntil` lasts.
 //!
 //! The process, its files and its sockets go when the [`Loaded`] is dropped. File and process access stays here.
+//!
+//! Limits (S-26, Linux only): a watchdog kills the process when its anonymous and swapped memory passes the bundle's
+//! limit by [`RUNTIME_MB`], when its main thread burns the CPU stall limit without answering a ping, or when code an event
+//! left behind (workerd's own `waitUntil`) keeps burning CPU with no call in progress. An rlimit set once it has
+//! loaded catches a single allocation between two looks. workerd can enforce none of these itself.
 // Adapter code: the bundle's files and the workerd child process are OS resources by design (B-23a); the module is not
 // built under madsim.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -26,11 +31,12 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bedrock_lib::deploy::Limit;
 use bedrock_lib::volume as pb;
 use futures_util::TryStreamExt;
 use http_body_util::combinators::UnsyncBoxBody;
@@ -50,6 +56,17 @@ use crate::runtime::Error;
 const SHIM: &str = include_str!("shim.js");
 /// How long a new process may take to listen.
 const START: Duration = Duration::from_secs(10);
+/// How often the watchdog looks at a process that ran since its last look.
+const WATCH: Duration = Duration::from_millis(100);
+/// [`WATCH`] until it has loaded, with no rlimit yet: code can fill about 20 MiB in it, ten times that in [`WATCH`].
+const WATCH_LOAD: Duration = Duration::from_millis(10);
+/// The memory allowed above a bundle's limit for the runtime itself.
+const RUNTIME_MB: u64 = 64;
+/// The CPU a process burns after an answered ping before it is pinged again: more than a ping costs, so an idle process
+/// is left alone.
+const PING_AFTER: Duration = Duration::from_millis(20);
+/// The CPU a process may burn after its last call ended, plus a tenth of the time since: garbage collection, not work.
+const LEFT_BEHIND: Duration = Duration::from_secs(1);
 
 pub struct Workerd {
     config: WorkerdConfig,
@@ -149,6 +166,13 @@ impl Sandbox for Workerd {
                 "workerd.dir {root:?} must be a directory of this user that no one else can write"
             )));
         }
+        // Without it the watchdog would see nothing and enforce nothing.
+        if cfg!(target_os = "linux") && cpu(std::process::id()).is_none() {
+            return Err(Error::Handler(
+                "cannot enforce limits: /proc/<pid>/task/<pid>/schedstat is unreadable (CONFIG_SCHED_INFO)"
+                    .into(),
+            ));
+        }
         self.reclaim.call_once(|| reclaim(Path::new(root)));
         // Short names: the socket paths must fit in 107 bytes. Created anew and private, so never another launch's or
         // another host's.
@@ -173,10 +197,13 @@ impl Sandbox for Workerd {
         // Owns the directory, server and child from here: a failed launch drops it, which cleans up.
         let mut process = Process {
             dir,
-            child: Mutex::new(None),
+            child: Arc::default(),
+            stopped: Arc::default(),
             calls: Calls::default(),
-            next: AtomicU64::new(0),
+            next: Arc::default(),
             server: None,
+            watchdog: None,
+            reported: AtomicBool::new(false),
         };
         let dir = process.dir.clone();
         let settings = &bundle.settings;
@@ -191,13 +218,15 @@ impl Sandbox for Workerd {
                 "invalid compatibility date {date:?}"
             )));
         }
+        let limits = settings.limits.unwrap_or_default();
+        let memory = u64::from(limits.memory_mb());
         // Secrets are merged solely into this ephemeral isolate config; never persisted or logged.
         let merged_vars = bundle.secrets.merge_vars(&settings.vars);
         let mut env = json!({
             "vars": merged_vars.as_map(),
             "bindings": settings.bindings.iter().map(|b| json!({
                 "name": b.name, "durable_object": b.durable_object, "region": b.region, "d1": b.d1,
-                "kv": b.kv,
+                "kv": b.kv, "queue": b.queue, "workflow": b.workflow,
                 "assets": b.assets,
             })).collect::<Vec<_>>(),
         });
@@ -228,7 +257,7 @@ impl Sandbox for Workerd {
         for (name, contents) in [
             ("shim.js", SHIM.as_bytes()),
             ("user.js", bundle.code.as_ref()),
-            ("config.capnp", config(&dir, date).as_bytes()),
+            ("config.capnp", config(&dir, date, memory).as_bytes()),
         ] {
             std::fs::write(dir.join(name), contents).map_err(io("files"))?;
         }
@@ -245,11 +274,28 @@ impl Sandbox for Workerd {
             .stderr(log);
         die_with_host(&mut command);
         let child = command.spawn().map_err(io("spawn"))?;
+        let pid = child.id();
         *process.lock() = Some(child);
+        if cfg!(target_os = "linux") {
+            process.watchdog = Some(tokio::spawn(watchdog(
+                pid,
+                process.child.clone(),
+                process.stopped.clone(),
+                process.dir.clone(),
+                process.next.clone(),
+                process.calls.clone(),
+                (memory + RUNTIME_MB) << 10,
+                limits.cpu_stall(),
+            )));
+        }
         let deadline = bedrock_lib::monotonic_now() + START;
         let sock = process.dir.join("worker.sock");
         while UnixStream::connect(&sock).await.is_err() {
             if !process.alive() || bedrock_lib::monotonic_now() > deadline {
+                scrub_and_remove(&settings_path);
+                if let Some(limit) = process.limit_hit().await {
+                    return Err(Error::Limit(limit));
+                }
                 let log = std::fs::read_to_string(process.dir.join("log")).unwrap_or_default();
                 return Err(Error::Handler(format!("workerd did not start: {log}")));
             }
@@ -257,7 +303,175 @@ impl Sandbox for Workerd {
         }
         // workerd has embedded `settings.json` into isolate memory; scrub and unlink it from disk now.
         scrub_and_remove(&settings_path);
+        // It listens before it has run the bundle's top level: wait for that too, so a kill while loading fails the
+        // launch. The stall limit runs out first, so code that spins there is stopped by it, not retried on another host.
+        let deadline = deadline + limits.cpu_stall();
+        let loaded = tokio::time::timeout_at(deadline, ping(&process.dir)).await;
+        if !matches!(loaded, Ok(Ok(()))) {
+            process.exiting().await;
+            if let Some(limit) = process.limit_hit().await {
+                return Err(Error::Limit(limit));
+            }
+            let log = std::fs::read_to_string(process.dir.join("log")).unwrap_or_default();
+            return Err(Error::Handler(format!("workerd did not start: {log}")));
+        }
+        // Not before: a process may listen before V8 has mapped its half a GiB, which would then count against it.
+        backstop(pid, memory);
         Ok(Arc::new(process))
+    }
+}
+
+/// Limits the process's data segment to what it has mapped once loaded plus twice its limit and 256 MiB, as a
+/// backstop: it counts mapped bytes, well above the used ones the watchdog counts.
+#[cfg(target_os = "linux")]
+fn backstop(pid: u32, memory_mb: u64) {
+    let Some(mapped) = status_kib(pid, &["VmData:"]) else {
+        return;
+    };
+    let bytes = (mapped + ((2 * memory_mb + 256) << 10)) << 10;
+    let limit = libc::rlimit {
+        rlim_cur: bytes,
+        rlim_max: bytes,
+    };
+    // SAFETY: prlimit reads `limit` and writes nothing; the pid is this host's unreaped child.
+    if unsafe {
+        libc::prlimit(
+            pid.cast_signed(),
+            libc::RLIMIT_DATA,
+            &limit,
+            std::ptr::null_mut(),
+        )
+    } != 0
+    {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "limiting workerd's memory failed");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn backstop(_: u32, _: u64) {}
+
+/// The sum of the fields of `/proc/{pid}/status` named in `fields`, in KiB.
+fn status_kib(pid: u32, fields: &[&str]) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let values = status.lines().filter_map(|line| {
+        let mut words = line.split_whitespace();
+        fields
+            .contains(&words.next()?)
+            .then(|| words.next()?.parse::<u64>().ok())?
+    });
+    Some(values.sum())
+}
+
+/// The CPU time of the main thread, which runs the code.
+fn cpu(pid: u32) -> Option<Duration> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/schedstat")).ok()?;
+    Some(Duration::from_nanos(
+        stat.split_whitespace().next()?.parse().ok()?,
+    ))
+}
+
+/// An empty request, answered once the isolate has run the bundle's top level and is not stalled.
+async fn ping(dir: &Path) -> Result<(), Error> {
+    let request = pb::HttpRequest {
+        method: "POST".into(),
+        url: "http://ping/".into(),
+        ..Default::default()
+    };
+    send(dir, &Target::Worker, request, json!({ "ping": true })).await?;
+    Ok(())
+}
+
+/// Kills the process once it passes a limit, noting which; ends with the process.
+#[allow(clippy::too_many_arguments)] // What it watches, and the limits.
+async fn watchdog(
+    pid: u32,
+    child: Arc<Mutex<Option<Child>>>,
+    stopped: Arc<OnceLock<Limit>>,
+    dir: PathBuf,
+    started: Arc<AtomicU64>,
+    calls: Calls,
+    memory_kib: u64,
+    stall: Duration,
+) {
+    let kill = |limit: Limit| {
+        let _ = stopped.set(limit);
+        // A no-op once the child is reaped, so never another process.
+        if let Some(child) = child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            let _ = child.kill();
+        }
+    };
+    let (mut seen, mut answered) = (Duration::ZERO, Duration::ZERO);
+    // Dropped with the process, which aborts it.
+    let mut pinged: Option<(tokio::task::JoinSet<()>, Duration)> = None;
+    // The calls started so far (`MAX` while any runs), and when and at what CPU time the last one ended at the latest.
+    let (mut count, mut last) = (0, None);
+    loop {
+        let loading = answered.is_zero();
+        tokio::time::sleep(if loading { WATCH_LOAD } else { WATCH }).await;
+        let exited = child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .is_none_or(|child| !matches!(child.try_wait(), Ok(None)));
+        if exited {
+            return;
+        }
+        // A host out of file descriptors cannot look, and looks again.
+        let Some(now) = cpu(pid) else { continue };
+        if pinged
+            .as_mut()
+            .is_some_and(|(ping, _)| ping.try_join_next().is_some())
+        {
+            pinged = None;
+            answered = now;
+        }
+        let idle = calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty();
+        let begun = if idle {
+            started.load(Ordering::Relaxed)
+        } else {
+            u64::MAX
+        };
+        if std::mem::replace(&mut count, begun) != begun || !idle {
+            last = Some((bedrock_lib::monotonic_now(), now));
+        }
+        // Nothing ran, so nothing was allocated or stalled.
+        let before = std::mem::replace(&mut seen, now);
+        if before == now {
+            continue;
+        }
+        if status_kib(pid, &["RssAnon:", "VmSwap:"]).is_some_and(|used| used > memory_kib) {
+            return kill(Limit::Memory);
+        }
+        if last.is_some_and(|(at, then)| now.saturating_sub(then) > LEFT_BEHIND + at.elapsed() / 10)
+        {
+            return kill(Limit::Cpu);
+        }
+        match &pinged {
+            // Over it at the last look too: a host that was held up itself has read an answer by now.
+            Some((_, sent)) if before.saturating_sub(*sent) > stall => return kill(Limit::Cpu),
+            // Until it has its socket it runs no code of the bundle.
+            None if (answered.is_zero() || now.saturating_sub(answered) > PING_AFTER)
+                && dir.join("worker.sock").exists() =>
+            {
+                let dir = dir.clone();
+                let mut task = tokio::task::JoinSet::new();
+                // Only an answer ends it: a stalled process refuses connections once its queue is full.
+                task.spawn(async move {
+                    while ping(&dir).await.is_err() {
+                        tokio::time::sleep(WATCH).await;
+                    }
+                });
+                pinged = Some((task, now));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -271,7 +485,14 @@ fn die_with_host(command: &mut Command) {
     // SAFETY: between fork and exec the closure makes only async-signal-safe calls and does not allocate.
     unsafe {
         command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+            // No core dump of a process the backstop aborts: it holds a tenant's memory.
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::setrlimit(libc::RLIMIT_CORE, &none) != 0
+                || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
+            {
                 return Err(std::io::Error::last_os_error());
             }
             // The host may have died before the prctl took effect.
@@ -288,8 +509,11 @@ fn die_with_host(command: &mut Command) {
 fn die_with_host(_: &mut Command) {}
 
 /// The workerd config: the shim as the main module, the bundle beside it, and the host as the `HOST` service.
-fn config(dir: &Path, date: &str) -> String {
+fn config(dir: &Path, date: &str, memory_mb: u64) -> String {
     let dir = dir.display();
+    // Below the limit, so V8 collects before the watchdog's line. Every collection is a full one: a young one leaves the
+    // buffers of dropped bodies unfreed, gigabytes of them.
+    let old_space = memory_mb * 3 / 4;
     format!(
         r#"using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (
@@ -309,6 +533,7 @@ const config :Workerd.Config = (
     (name = "host", external = (address = "unix:{dir}/host.sock", http = ())),
   ],
   sockets = [(name = "http", address = "unix:{dir}/worker.sock", http = (), service = "main")],
+  v8Flags = ["--max-old-space-size={old_space}", "--gc-global"],
 );
 "#
     )
@@ -316,26 +541,64 @@ const config :Workerd.Config = (
 
 struct Process {
     dir: PathBuf,
-    child: Mutex<Option<Child>>,
+    child: Arc<Mutex<Option<Child>>>,
+    /// The limit the watchdog killed it for.
+    stopped: Arc<OnceLock<Limit>>,
     calls: Calls,
-    next: AtomicU64,
+    next: Arc<AtomicU64>,
     server: Option<tokio::task::JoinHandle<()>>,
+    watchdog: Option<tokio::task::JoinHandle<()>>,
+    /// Whether [`Process::own_death`] has warned of it.
+    reported: AtomicBool,
 }
 
 impl Process {
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
         self.child.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// The limit a process that died on its own passed, read from its log: V8 at its heap cap, or an allocation the
+    /// backstop refused. A death with no such sign is warned of, once. `None` while it runs.
+    fn own_death(&self) -> Option<Limit> {
+        use std::io::{Read, Seek, SeekFrom};
+        let status = self.lock().as_mut()?.try_wait().ok()??;
+        let mut tail = Vec::new();
+        if let Ok(mut log) = std::fs::File::open(self.dir.join("log")) {
+            let end = log.seek(SeekFrom::End(0)).unwrap_or_default();
+            let _ = log.seek(SeekFrom::Start(end.saturating_sub(64 << 10)));
+            let _ = log.read_to_end(&mut tail);
+        }
+        let tail = String::from_utf8_lossy(&tail);
+        let limit = [
+            "JavaScript heap out of memory",
+            "Fatal process out of memory",
+            "Fatal JavaScript out of memory",
+            "Cannot allocate memory",
+        ]
+        .iter()
+        .any(|sign| tail.contains(sign))
+        .then_some(Limit::Memory);
+        if limit.is_none() && !self.reported.swap(true, Ordering::Relaxed) {
+            // The last few KiB are enough to tell why.
+            let end = &tail[tail.floor_char_boundary(tail.len().saturating_sub(4 << 10))..];
+            tracing::warn!(%status, log = %end, "workerd died without passing a limit");
+        }
+        limit
+    }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
+        // One that died since its last call is told of here, before it is killed below.
+        if self.stopped.get().is_none() {
+            self.own_death();
+        }
         if let Some(mut child) = self.lock().take() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        if let Some(server) = &self.server {
-            server.abort();
+        for task in [&self.server, &self.watchdog].into_iter().flatten() {
+            task.abort();
         }
         // Scrub `settings.json` (which holds merged plaintext secrets) before removing the directory.
         scrub_and_remove(&self.dir.join("settings.json"));
@@ -354,6 +617,10 @@ impl Drop for Registered<'_> {
             .remove(&self.1);
     }
 }
+
+/// Marks a 101 between the shim and this host, both ways (#267). Forging it opens nothing: the host knows whether an
+/// object accepted the client's WebSocket.
+const UPGRADED: &str = "bedrock-upgraded";
 
 /// Hop-by-hop and framing headers, which each HTTP hop sets for itself.
 fn hop(name: &str) -> bool {
@@ -374,6 +641,13 @@ fn hop(name: &str) -> bool {
 impl Loaded for Process {
     fn alive(&self) -> bool {
         matches!(self.lock().as_mut().map(Child::try_wait), Some(Ok(None)))
+    }
+
+    async fn limit_hit(&self) -> Option<Limit> {
+        if let Some(limit) = self.stopped.get() {
+            return Some(*limit);
+        }
+        self.own_death()
     }
 
     async fn release(&self, target: &Target) {
@@ -403,15 +677,73 @@ impl Loaded for Process {
         call: Call,
         host: Arc<dyn HostChannel>,
     ) -> Result<pb::HttpResponse, Error> {
-        let (request, alarm) = match call {
-            Call::Fetch(request) => (request, None),
-            Call::Alarm(at) => (
+        let event = |url: &str| pb::HttpRequest {
+            method: "POST".into(),
+            url: url.into(),
+            ..Default::default()
+        };
+        let (request, mut meta) = match call {
+            Call::Fetch(request) => {
+                let upgrade = request.socket.as_ref().map(|socket| &socket.id);
+                let meta = json!({ "upgrade": upgrade });
+                (request, meta)
+            }
+            Call::Rpc { method, args } => (
                 pb::HttpRequest {
-                    method: "POST".into(),
-                    url: "http://alarm/".into(),
-                    ..Default::default()
+                    body: args,
+                    ..event("http://rpc/")
                 },
-                Some(at),
+                json!({ "rpc": method }),
+            ),
+            Call::Alarm(at) => (event("http://alarm/"), json!({ "alarm": at })),
+            Call::Socket(socket) => {
+                let close = socket.close.unwrap_or(pb::SocketClose {
+                    // As in browsers: the peer named none.
+                    code: 1005,
+                    reason: String::new(),
+                });
+                let frame = socket.frame.unwrap_or_default();
+                let connection = socket.connection.unwrap_or_default();
+                let meta = json!({ "socket": {
+                    "id": connection.id,
+                    "tags": connection.tags,
+                    "kind": socket.kind,
+                    "text": frame.text,
+                    "attachment": String::from_utf8_lossy(&socket.attachment),
+                    "code": close.code,
+                    "reason": close.reason,
+                } });
+                let request = pb::HttpRequest {
+                    body: frame.data,
+                    ..event("http://socket/")
+                };
+                (request, meta)
+            }
+            Call::Queue(batch) => {
+                // The bodies travel in the request body, as they may be larger than a header holds.
+                let messages: Vec<_> = batch
+                    .messages
+                    .iter()
+                    .map(|m| {
+                        let content_type = m.content_type.name();
+                        json!({ "id": m.id, "type": content_type, "time": m.sent_ms, "attempts": m.attempts,
+                            "len": m.body.len() })
+                    })
+                    .collect();
+                let mut request = event("http://queue/");
+                request.body = batch
+                    .messages
+                    .iter()
+                    .flat_map(|m| m.body.iter().copied())
+                    .collect();
+                (
+                    request,
+                    json!({ "queue": { "name": batch.queue, "messages": messages } }),
+                )
+            }
+            Call::Scheduled { cron, at } => (
+                event("http://scheduled/"),
+                json!({ "scheduled": { "cron": cron, "time": at } }),
             ),
         };
         let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -420,76 +752,112 @@ impl Loaded for Process {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(id, (host, watch::channel(()).0));
         let _registered = Registered(&self.calls, id);
-        self.send(target, request, json!({ "id": id, "alarm": alarm }))
-            .await
+        meta["id"] = json!(id);
+        self.send(target, request, meta).await
     }
 }
 
 impl Process {
-    /// One request to the shim; `meta` gains the target and the customer's URL.
+    /// Gives a process that broke a connection the time to exit, if it is dying.
+    async fn exiting(&self) {
+        for _ in 0..20 {
+            if !self.alive() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// [`send`] to this process. A broken connection is answered once a dying process has exited, so that
+    /// [`Loaded::alive`] and [`Loaded::limit_hit`] know.
     async fn send(
         &self,
         target: &Target,
         request: pb::HttpRequest,
-        mut meta: serde_json::Value,
+        meta: serde_json::Value,
     ) -> Result<pb::HttpResponse, Error> {
-        let target = match target {
-            Target::Worker => json!({ "worker": true }),
-            Target::Object {
-                class,
-                id,
-                instance,
-            } => json!({ "object": { "class": class, "id": id, "instance": instance } }),
-        };
-        meta["url"] = json!(request.url);
-        meta["target"] = target;
-        let mut builder = hyper::Request::builder()
-            .method(request.method.as_str())
-            .uri("/")
-            .header("host", "worker")
-            .header("bedrock-call", ascii_json(&meta));
-        for header in &request.headers {
-            // The customer's URL travels in `bedrock-call`; HTTP/1 needs exactly one Host.
-            if !header.name.eq_ignore_ascii_case("bedrock-call")
-                && !header.name.eq_ignore_ascii_case("host")
-                && !hop(&header.name)
-            {
-                builder = builder.header(&header.name, &header.value);
-            }
+        let sent = send(&self.dir, target, request, meta).await;
+        if sent.is_err() {
+            self.exiting().await;
         }
-        let request = builder
-            .body(Full::new(Bytes::from(request.body)))
-            .map_err(|e| Error::Handler(format!("invalid request: {e}")))?;
-        let stream = UnixStream::connect(self.dir.join("worker.sock"))
-            .await
-            .map_err(io("connect"))?;
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|e| Error::Handler(format!("workerd: {e}")))?;
-        // Aborted when dropped, also when this call is cancelled.
-        let mut connection_task = tokio::task::JoinSet::new();
-        connection_task.spawn(connection);
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|e| Error::Handler(format!("workerd: {e}")))?;
-        let (parts, body) = response.into_parts();
-        // Bounded while it arrives, not only once held: the code chooses its size.
-        let body = http_body_util::Limited::new(body, bedrock_lib::kv::MAX_MESSAGE_BYTES)
-            .collect()
-            .await
-            .map_err(|e| Error::Handler(format!("workerd response: {e}")))?
-            .to_bytes();
-        drop(connection_task);
+        let (mut parts, body) = sent?;
         if parts.headers.contains_key("bedrock-error") {
             return Err(Error::Handler(String::from_utf8_lossy(&body).into_owned()));
         }
+        // workerd cannot answer a plain request with a 101.
+        let upgraded = parts.headers.remove(UPGRADED).is_some();
         Ok(pb::HttpResponse {
-            status: parts.status.as_u16().into(),
+            status: if upgraded {
+                101
+            } else {
+                parts.status.as_u16().into()
+            },
             headers: headers(&parts.headers),
             body: body.to_vec(),
+            ..Default::default()
         })
     }
+}
+
+/// One request to the shim of the process in `dir`; `meta` gains the target and the customer's URL.
+async fn send(
+    dir: &Path,
+    target: &Target,
+    request: pb::HttpRequest,
+    mut meta: serde_json::Value,
+) -> Result<(hyper::http::response::Parts, Bytes), Error> {
+    let target = match target {
+        Target::Worker => json!({ "worker": true }),
+        Target::Object {
+            class,
+            id,
+            instance,
+            workflow,
+        } => {
+            json!({ "object": { "class": class, "id": id, "instance": instance, "workflow": workflow } })
+        }
+    };
+    meta["url"] = json!(request.url);
+    meta["target"] = target;
+    let mut builder = hyper::Request::builder()
+        .method(request.method.as_str())
+        .uri("/")
+        .header("host", "worker")
+        .header("bedrock-call", ascii_json(&meta));
+    for header in &request.headers {
+        // The customer's URL travels in `bedrock-call`; HTTP/1 needs exactly one Host.
+        if !header.name.eq_ignore_ascii_case("bedrock-call")
+            && !header.name.eq_ignore_ascii_case("host")
+            && !hop(&header.name)
+        {
+            builder = builder.header(&header.name, &header.value);
+        }
+    }
+    let request = builder
+        .body(Full::new(Bytes::from(request.body)))
+        .map_err(|e| Error::Handler(format!("invalid request: {e}")))?;
+    let stream = UnixStream::connect(dir.join("worker.sock"))
+        .await
+        .map_err(|e| Error::Refused(format!("workerd connect: {e}")))?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| Error::Handler(format!("workerd: {e}")))?;
+    // Aborted when dropped, also when this call is cancelled.
+    let mut connection_task = tokio::task::JoinSet::new();
+    connection_task.spawn(connection);
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|e| Error::Handler(format!("workerd: {e}")))?;
+    let (parts, body) = response.into_parts();
+    // Bounded while it arrives, not only once held: the code chooses its size.
+    let body = http_body_util::Limited::new(body, bedrock_lib::kv::MAX_MESSAGE_BYTES)
+        .collect()
+        .await
+        .map_err(|e| Error::Handler(format!("workerd response: {e}")))?
+        .to_bytes();
+    drop(connection_task);
+    Ok((parts, body))
 }
 
 fn headers(map: &hyper::HeaderMap) -> Vec<pb::Header> {
@@ -602,9 +970,18 @@ async fn op(
             .header("content-type", "application/json")
             .body(full(value.to_string())),
         Ok(HostReply::Response(response)) => {
-            let mut builder = hyper::Response::builder().status(response.status as u16);
+            let mut builder = if response.status == 101 {
+                hyper::Response::builder().header(UPGRADED, "1")
+            } else {
+                hyper::Response::builder().status(response.status as u16)
+            };
             for header in response.headers {
-                if !header.name.eq_ignore_ascii_case("bedrock-error") && !hop(&header.name) {
+                let ours = ["bedrock-error", UPGRADED];
+                if !ours
+                    .iter()
+                    .any(|name| header.name.eq_ignore_ascii_case(name))
+                    && !hop(&header.name)
+                {
                     builder = builder.header(header.name, header.value);
                 }
             }

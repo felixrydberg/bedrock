@@ -15,7 +15,7 @@ futures-util.workspace = true
 prometheus-client.workspace = true
 prost.workspace = true
 # `hooks`: the authorizer that keeps customer SQL off the hidden tables (#118 / S-10).
-rusqlite = { workspace = true, features = ["hooks", "limits"] }
+rusqlite = { workspace = true, features = ["fallible_uint", "hooks", "limits"] }
 serde.workspace = true
 serde_json.workspace = true
 sqlite-plugin.workspace = true
@@ -36,6 +36,7 @@ bedrock-compute = { path = ".", features = ["test-support"] }
 bedrock-lib = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { version = "0.1", features = ["net"] }
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

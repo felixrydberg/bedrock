@@ -2,6 +2,7 @@
 #![cfg(madsim)]
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,11 +19,12 @@ use bedrock_lib::replication::writer::{Persistence, PersistenceMetrics, Write, W
 use bedrock_lib::storage::memory::MemoryEngine;
 use bedrock_lib::storage::sim::MemoryFactory;
 use bedrock_lib::storage::{KeyRange, Scan, Snapshot, StorageEngine, StorageResult, WriteBatch};
-use bedrock_lib::transport::Peers;
+use bedrock_lib::transport::{Class, Peers};
 use bedrock_sim::harness;
 use madsim::rand::{Rng, thread_rng};
 use madsim::runtime::{Handle, NodeHandle};
 use tokio::time::{sleep, timeout};
+use tokio_stream::wrappers::ReceiverStream;
 
 const WRITER: &str = "10.0.0.1:7000";
 const TOP: &str = "10.0.0.2:7000";
@@ -92,6 +94,11 @@ fn serve(name: &str, address: &str, hub: Hub, upstream: bool) -> NodeHandle {
         .name(name)
         .ip(socket.ip())
         .build();
+    run_relay(&node, socket, hub, upstream);
+    node
+}
+
+fn run_relay(node: &NodeHandle, socket: std::net::SocketAddr, hub: Hub, upstream: bool) {
     node.spawn(async move {
         let task = upstream.then(|| hub.start());
         tonic::transport::Server::builder()
@@ -103,18 +110,21 @@ fn serve(name: &str, address: &str, hub: Hub, upstream: bool) -> NodeHandle {
             task.abort();
         }
     });
-    node
 }
 
 fn relay(name: &str, tier: u32, sources: &[&str], peers: Arc<Peers>) -> Hub {
+    let log = Arc::new(MemoryEngine::new(name));
+    relay_with(tier, sources, peers, log)
+}
+
+fn relay_with(tier: u32, sources: &[&str], peers: Arc<Peers>, log: Arc<MemoryEngine>) -> Hub {
     Hub::relay(
-        name.into(),
         tier,
         peers,
         sources.iter().map(|s| (*s).into()).collect(),
         Vec::new(),
         Some(Arc::new(
-            Replay::open(Arc::new(MemoryEngine::new(name)), ReplayConfig::default()).unwrap(),
+            Replay::open(log, ReplayConfig::default()).unwrap(),
         )),
     )
 }
@@ -123,6 +133,20 @@ async fn caught_up(session: &Session, revision: u64) {
     timeout(DEADLINE, session.wait_for("auth", "keys", revision))
         .await
         .unwrap_or_else(|_| panic!("revision {revision} stalled: {:?}", session.error()));
+}
+
+async fn commit(writer: &Arc<Writer>, operation: Operation) -> u64 {
+    writer
+        .commit(Write {
+            dataset: "auth".into(),
+            namespace: "keys".into(),
+            key: b"key".to_vec(),
+            operation,
+            idempotency_key: None,
+            expected: None,
+        })
+        .await
+        .unwrap()
 }
 
 async fn phase(writer: &Arc<Writer>, session: &Session, first: u64, last: u64) -> Option<Vec<u8>> {
@@ -143,20 +167,7 @@ async fn phase(writer: &Arc<Writer>, session: &Session, first: u64, last: u64) -
         } else {
             Some(value)
         };
-        assert_eq!(
-            writer
-                .commit(Write {
-                    dataset: "auth".into(),
-                    namespace: "keys".into(),
-                    key: b"key".to_vec(),
-                    operation,
-                    idempotency_key: None,
-                    expected: None,
-                })
-                .await
-                .unwrap(),
-            revision
-        );
+        assert_eq!(commit(writer, operation).await, revision);
         sleep(Duration::from_millis(thread_rng().gen_range(1..8))).await;
     }
     caught_up(session, last).await;
@@ -178,7 +189,7 @@ async fn scenario() -> u64 {
     let source = serve(
         "writer",
         WRITER,
-        Hub::writer("writer".into(), writer.clone(), peers()),
+        Hub::writer(writer.clone(), peers()),
         false,
     );
     let top = serve("top", TOP, relay("top", 3, &[WRITER], peers()), true);
@@ -336,23 +347,179 @@ async fn scenario() -> u64 {
     result
 }
 
+/// A member of the cell that follows all of `auth` from `applied` and acknowledges what it is sent.
+async fn follow(applied: Arc<AtomicU64>) {
+    let request = |kind| pb::RelayRequest { kind: Some(kind) };
+    let whole = Some(pb::Span { start: 0, end: 0 });
+    let from = applied.load(Ordering::SeqCst) + 1;
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    for kind in [
+        pb::relay_request::Kind::Hello(pb::Hello {
+            version: 1,
+            member: Some(pb::Member {
+                node_id: "n1".into(),
+                service: "quicksilver".into(),
+                cell: "eu-1a".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        pb::relay_request::Kind::Follow(pb::Follow {
+            dataset: "auth".into(),
+            span: whole,
+            from_namespaces: [("keys".to_owned(), from)].into(),
+            ..Default::default()
+        }),
+        pb::relay_request::Kind::Ranges(pb::RangesAck {
+            dataset: "auth".into(),
+            revision: 1,
+            ..Default::default()
+        }),
+    ] {
+        tx.send(request(kind)).await.unwrap();
+    }
+    let channel = peers().channel(CELL, Class::Control).unwrap();
+    let mut stream = pb::relay_client::RelayClient::new(channel)
+        .session(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    while let Ok(Some(frame)) = stream.message().await {
+        if let Some(pb::relay_frame::Kind::Delivery(d)) = frame.kind {
+            applied.store(d.through, Ordering::SeqCst);
+            let ack = pb::relay_request::Kind::Ack(pb::Ack {
+                dataset: d.dataset,
+                namespace: d.namespace,
+                applied: d.through,
+                span: d.span,
+            });
+            if tx.send(request(ack)).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// #224: a cell relay restarts with a replay log behind the writer and cannot reach its upstream. The member that lags
+/// with it is not reported ready before it applied through the writer's head.
+async fn restarted_behind() -> u64 {
+    let writer = Writer::open(
+        || 1_700_000_000_000,
+        Persistence {
+            factory: Arc::new(MemoryFactory::default()),
+            retention: Retention::default(),
+            metrics: PersistenceMetrics::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let hub = Hub::writer(writer.clone(), peers());
+    serve("writer", WRITER, hub, false);
+    let top = serve("top", TOP, relay("top", 3, &[WRITER], peers()), true);
+    let leaf = Handle::current()
+        .create_node()
+        .name("leaf")
+        .ip("10.0.0.10".parse().unwrap())
+        .build();
+    let log = Arc::new(MemoryEngine::new("cell"));
+    let applied = Arc::new(AtomicU64::new(0));
+    let key = ("quicksilver".to_owned(), "n1".to_owned());
+    let mut waited = 0;
+    let socket: std::net::SocketAddr = CELL.parse().unwrap();
+    let mut cell = Handle::current()
+        .create_node()
+        .name("cell")
+        .ip(socket.ip())
+        .build();
+    let links = [(cell.id(), top.id()), (top.id(), cell.id())];
+    let network = madsim::net::NetSim::current();
+    // Two lives of the cell relay, over one replay log. The second starts cut off from the top.
+    for cut in [false, true] {
+        if cut {
+            Handle::current().kill(cell.id());
+        }
+        for _ in 0..3 {
+            commit(&writer, Operation::Set(vec![1])).await;
+        }
+        let head = applied.load(Ordering::SeqCst) + 3;
+        let hub = relay_with(1, &[TOP], peers(), log.clone());
+        if cut {
+            for (from, to) in links {
+                network.clog_link(from, to);
+            }
+            Handle::current().restart(cell.id());
+            cell = Handle::current().get_node(cell.id()).unwrap();
+        }
+        run_relay(&cell, socket, hub.clone(), true);
+        sleep(Duration::from_millis(thread_rng().gen_range(10..50))).await;
+        leaf.spawn(follow(applied.clone()));
+        let healed =
+            bedrock_lib::monotonic_now() + Duration::from_secs(thread_rng().gen_range(2..8));
+        timeout(DEADLINE, async {
+            loop {
+                let set = pb::Ranges {
+                    dataset: "auth".into(),
+                    revision: 1,
+                    spans: vec![pb::Span { start: 0, end: 0 }],
+                    ..Default::default()
+                };
+                hub.push_ranges(&key, set);
+                if cut && bedrock_lib::monotonic_now() >= healed {
+                    for (from, to) in links {
+                        network.unclog_link(from, to);
+                    }
+                }
+                if !hub.ready().is_empty() {
+                    break;
+                }
+                waited += 1;
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the member never became ready");
+        assert_eq!(
+            applied.load(Ordering::SeqCst),
+            head,
+            "ready behind the writer's head"
+        );
+        // Let the relay persist its log.
+        sleep(Duration::from_millis(100)).await;
+    }
+    writer.close().await.unwrap();
+    waited
+}
+
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
-fn run(seed: u64) -> u64 {
-    std::thread::spawn(move || harness::run(seed, scenario()))
+fn run(seed: u64, scenario: impl Future<Output = u64> + Send + 'static) -> u64 {
+    std::thread::spawn(move || harness::run(seed, scenario))
         .join().unwrap_or_else(|failure| {
             eprintln!("Replay: BEDROCK_RELAY_SEED={seed} RUSTFLAGS=\"--cfg madsim\" cargo test -p bedrock-sim --test relays -- --nocapture");
             std::panic::resume_unwind(failure)
         })
 }
 
-#[test]
-fn relay_faults_replay_the_same_committed_application_trace() {
+fn replayed<F: Future<Output = u64> + Send + 'static>(scenario: impl Fn() -> F) {
     let seeds = std::env::var("BEDROCK_RELAY_SEED")
         .map(|value| vec![value.parse::<u64>().unwrap()])
         .unwrap_or_else(|_| vec![1, 2, 42]);
     for seed in seeds {
-        let first = run(seed);
-        assert_eq!(first, run(seed), "seed {seed} changed its committed trace");
+        let first = run(seed, scenario());
+        assert_eq!(
+            first,
+            run(seed, scenario()),
+            "seed {seed} changed its committed trace"
+        );
         println!("relay seed {seed}: {first:016x}");
     }
+}
+
+#[test]
+fn relay_faults_replay_the_same_committed_application_trace() {
+    replayed(scenario);
+}
+
+#[test]
+fn a_restarted_relay_reports_ready_only_through_the_writers_head() {
+    replayed(restarted_behind);
 }

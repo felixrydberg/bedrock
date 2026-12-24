@@ -29,7 +29,7 @@ use bedrock_lib::crypto::sim::SimKeyProvider;
 use bedrock_lib::crypto::{CryptoError, Dek, KekRef, KeyProvider, WrappedDek};
 use bedrock_lib::d1;
 use bedrock_lib::datasets::capabilities::QUICKSILVER;
-use bedrock_lib::deploy::{self, Deployment, State as DeployState};
+use bedrock_lib::deploy;
 use bedrock_lib::kv;
 use bedrock_lib::replication::pb as rep_pb;
 use bedrock_lib::transport::{Peers, tls};
@@ -379,7 +379,7 @@ impl pb::volume_server::Volume for MockVolume {
             for change in &entry.changes {
                 match &change.value {
                     Some(v) => {
-                        slot.kv.insert(change.key.clone(), v.clone());
+                        slot.kv.insert(change.key.clone(), v.to_vec());
                     }
                     None => {
                         slot.kv.remove(&change.key);
@@ -432,7 +432,16 @@ impl pb::volume_server::Volume for MockVolume {
     ) -> Result<Response<pb::HeartbeatReply>, Status> {
         Ok(Response::new(pb::HeartbeatReply {
             ended: request.into_inner().ended,
+            closed: Vec::new(),
+            seals: 0,
         }))
+    }
+
+    async fn close(
+        &self,
+        _request: Request<pb::CloseRequest>,
+    ) -> Result<Response<pb::CloseReply>, Status> {
+        Ok(Response::new(pb::CloseReply::default()))
     }
 
     async fn read(
@@ -686,7 +695,6 @@ fn seed_kv_namespace(qs: &MockQs, ns_id: &str, tenant: &str, region: &str) -> pb
         home_region: region.into(),
         storage: kv::storage_id(ns_id),
         cache_ttl_seconds: kv::CACHE_TTL_SECONDS,
-        state: kv::Lifecycle::Active as i32,
         ..Default::default()
     };
     qs.state
@@ -990,7 +998,10 @@ async fn kv_actor_encrypts_values_and_events_while_keeping_keys_plaintext() {
     assert!(slot_kv.contains_key(b"d/alpha/2".as_slice()));
     assert!(slot_kv.contains_key(b"d/beta/1".as_slice()));
     assert!(slot_kv.contains_key(b"r/retry-1".as_slice()));
-    assert!(slot_kv.keys().any(|k| k.starts_with(b"e/")));
+    assert!(
+        !slot_kv.keys().any(|k| k.starts_with(b"e/")),
+        "duplicate e/ event log keys were removed in #252"
+    );
     for (k, v) in &slot_kv {
         assert!(v.starts_with(MAGIC), "raw key {k:?} must be encrypted");
         assert!(!contains_bytes(v, b"SECRET_VAL_ONE"));
@@ -1455,7 +1466,6 @@ async fn quicksilver_tenant_resolver_resolves_kv_d1_and_do() {
         version: d1::FORMAT_VERSION,
         owner: "tenant-d1".into(),
         name: "db1".into(),
-        state: d1::State::Active as i32,
         created_at: 1,
     };
     qs.state
@@ -1481,19 +1491,14 @@ async fn quicksilver_tenant_resolver_resolves_kv_d1_and_do() {
         Err(CryptoError::InvalidInput(_))
     ));
 
-    // DO
+    // DO (resolves owner directly from ActorNamespace.owner, #241)
     let ns_id = "do-ns";
     let ns = ActorNamespace {
         format_version: actors::FORMAT_VERSION,
         worker: "worker-1".into(),
         class: "Room".into(),
         kind: Kind::Do as i32,
-    };
-    let deployment = Deployment {
-        worker_id: "worker-1".into(),
-        state: DeployState::Live as i32,
         owner: "tenant-do".into(),
-        ..Default::default()
     };
     qs.state
         .lock()
@@ -1503,14 +1508,6 @@ async fn quicksilver_tenant_resolver_resolves_kv_d1_and_do() {
         .lock()
         .unwrap()
         .put(actors::actor_ns_key(ns_id), ns.encode_to_vec());
-    qs.state.lock().unwrap().put(
-        deploy::deployment_key("dep-1").unwrap(),
-        deployment.encode_to_vec(),
-    );
-    qs.state
-        .lock()
-        .unwrap()
-        .put(deploy::active_key("worker-1").unwrap(), b"dep-1".to_vec());
     let do_actor = pb::Actor {
         namespace: ns_id.into(),
         id: ActorId::from_name(&regions, "eu", ns_id, "room-1")
@@ -1525,12 +1522,40 @@ async fn quicksilver_tenant_resolver_resolves_kv_d1_and_do() {
             region: "eu".into(),
         }
     );
+    // Workflow resolves from ActorNamespace.owner as well.
+    let wf_ns_id = "wf-ns";
+    let wf_ns = ActorNamespace {
+        format_version: actors::FORMAT_VERSION,
+        worker: "worker-1".into(),
+        class: "Flow".into(),
+        kind: Kind::Workflow as i32,
+        owner: "tenant-wf".into(),
+    };
+    qs.state
+        .lock()
+        .unwrap()
+        .put(actors::actor_ns_key(wf_ns_id), wf_ns.encode_to_vec());
+    let wf_actor = pb::Actor {
+        namespace: wf_ns_id.into(),
+        id: ActorId::from_name(&regions, "eu", wf_ns_id, "run-1")
+            .unwrap()
+            .to_string(),
+        kind: Kind::Workflow as i32,
+    };
+    assert_eq!(
+        resolver.resolve(&wf_actor).await.unwrap(),
+        ActorTenant {
+            tenant_id: "tenant-wf".into(),
+            region: "eu".into(),
+        }
+    );
     // DO namespace with wrong kind fails closed.
     let wrong_kind_ns = ActorNamespace {
         format_version: actors::FORMAT_VERSION,
         worker: "worker-1".into(),
         class: "Queue".into(),
         kind: Kind::Queue as i32,
+        owner: "tenant-do".into(),
     };
     qs.state.lock().unwrap().put(
         actors::actor_ns_key("do-wrong-kind"),
@@ -1545,39 +1570,94 @@ async fn quicksilver_tenant_resolver_resolves_kv_d1_and_do() {
         resolver.resolve(&wrong_kind_do).await,
         Err(CryptoError::InvalidInput(_))
     ));
-    // DO active deployment belonging to a different worker fails closed.
-    let wrong_worker_ns = ActorNamespace {
+    // DO namespace with empty owner fails closed.
+    let empty_owner_ns = ActorNamespace {
         format_version: actors::FORMAT_VERSION,
         worker: "worker-2".into(),
         class: "Room".into(),
         kind: Kind::Do as i32,
+        owner: String::new(),
     };
     qs.state.lock().unwrap().put(
-        actors::actor_ns_key("do-wrong-worker"),
-        wrong_worker_ns.encode_to_vec(),
+        actors::actor_ns_key("do-empty-owner"),
+        empty_owner_ns.encode_to_vec(),
     );
-    qs.state
-        .lock()
-        .unwrap()
-        .put(deploy::active_key("worker-2").unwrap(), b"dep-1".to_vec());
-    let wrong_worker_do = pb::Actor {
-        namespace: "do-wrong-worker".into(),
+    let empty_owner_do = pb::Actor {
+        namespace: "do-empty-owner".into(),
         id: do_actor.id.clone(),
         kind: Kind::Do as i32,
     };
     assert!(matches!(
-        resolver.resolve(&wrong_worker_do).await,
+        resolver.resolve(&empty_owner_do).await,
+        Err(CryptoError::Corruption(_))
+    ));
+
+    // Queue resolves from queue/{id}.
+    let q_id = ActorId::from_name(&regions, "eu", bedrock_lib::queue::NAMESPACE_ID, "jobs")
+        .unwrap()
+        .to_string();
+    let q_record = bedrock_lib::queue::Queue {
+        version: bedrock_lib::queue::FORMAT_VERSION,
+        owner: "tenant-q".into(),
+        name: "jobs".into(),
+        delivery_delay_s: 0,
+        retention_s: bedrock_lib::queue::DEFAULT_RETENTION_S,
+        consumer: None,
+        created_at: 1,
+    };
+    qs.state.lock().unwrap().put(
+        bedrock_lib::records::key::<bedrock_lib::queue::Queue>(&q_id).unwrap(),
+        q_record.encode_to_vec(),
+    );
+    assert_eq!(
+        resolver
+            .resolve(&bedrock_lib::queue::actor(&q_id))
+            .await
+            .unwrap(),
+        ActorTenant {
+            tenant_id: "tenant-q".into(),
+            region: "eu".into(),
+        }
+    );
+    // Queue with unexpected namespace fails closed.
+    assert!(matches!(
+        resolver
+            .resolve(&pb::Actor {
+                namespace: "q".into(),
+                id: q_id,
+                kind: Kind::Queue as i32,
+            })
+            .await,
         Err(CryptoError::InvalidInput(_))
     ));
 
-    // Unsupported kind fails closed.
-    let queue_actor = pb::Actor {
-        namespace: "q".into(),
-        id: d1_id,
-        kind: Kind::Queue as i32,
-    };
+    // Cron resolves from cron/{id} in deployments namespace.
+    let cron_id = ActorId::from_name(&regions, "eu", bedrock_lib::cron::NAMESPACE_ID, "w1")
+        .unwrap()
+        .to_string();
+    qs.state.lock().unwrap().put(
+        deploy::cron_owner_key(&cron_id).unwrap(),
+        b"tenant-cron".to_vec(),
+    );
+    assert_eq!(
+        resolver
+            .resolve(&bedrock_lib::cron::actor(&cron_id))
+            .await
+            .unwrap(),
+        ActorTenant {
+            tenant_id: "tenant-cron".into(),
+            region: "eu".into(),
+        }
+    );
+    // Cron with unexpected namespace fails closed.
     assert!(matches!(
-        resolver.resolve(&queue_actor).await,
+        resolver
+            .resolve(&pb::Actor {
+                namespace: "wrong".into(),
+                id: cron_id,
+                kind: Kind::Cron as i32,
+            })
+            .await,
         Err(CryptoError::InvalidInput(_))
     ));
 }
@@ -2399,7 +2479,6 @@ async fn kv_quota_retry_and_cleanup_under_encryption() {
         home_region: "eu".into(),
         storage: kv::storage_id(ns_id),
         cache_ttl_seconds: kv::CACHE_TTL_SECONDS,
-        state: kv::Lifecycle::Active as i32,
         storage_bytes: Some(80),
         ..Default::default()
     };
@@ -2503,15 +2582,13 @@ async fn kv_quota_retry_and_cleanup_under_encryption() {
     assert_eq!(rep2.code, 0, "{}", rep2.message);
     assert_eq!(rep2.revision, 2);
 
-    // 4. Backdate encrypted d/k_exp, r/idem-1, and e/1 so Compact cleans all three and reclaims quota.
+    // 4. Backdate encrypted d/k_exp and r/idem-1 so Compact cleans both and reclaims quota.
     let ring = crypto.unwrap_for_actor(&actor).await.unwrap();
-    let e1_key = [b"e/".as_slice(), &1u64.to_be_bytes()].concat();
-    let (raw_row, raw_retry, raw_event) = {
+    let (raw_row, raw_retry) = {
         let slot_kv = &states[0].lock().unwrap().actors[&key].kv;
         (
             slot_kv[b"d/k_exp".as_slice()].clone(),
             slot_kv[b"r/idem-1".as_slice()].clone(),
-            slot_kv[e1_key.as_slice()].clone(),
         )
     };
     let plain_row = ring
@@ -2535,21 +2612,11 @@ async fn kv_quota_retry_and_cleanup_under_encryption() {
         .await
         .unwrap();
 
-    let plain_event = ring.decrypt_kv_event(ns_id, 1, &raw_event).await.unwrap();
-    let mut event_ret = TestKvRetained::decode(plain_event.as_slice()).unwrap();
-    event_ret.committed_at = 1_000;
-    event_ret.expires_at = 1_000 + kv::EVENT_MS;
-    let enc_event = ring
-        .encrypt_kv_event(ns_id, 1, &event_ret.encode_to_vec())
-        .await
-        .unwrap();
-
     for state in &states {
         let mut guard = state.lock().unwrap();
         let slot = guard.actors.get_mut(&key).unwrap();
         slot.kv.insert(b"d/k_exp".to_vec(), enc_row.clone());
         slot.kv.insert(b"r/idem-1".to_vec(), enc_retry.clone());
-        slot.kv.insert(e1_key.clone(), enc_event.clone());
     }
 
     let compact = kv::Request {
@@ -2571,7 +2638,6 @@ async fn kv_quota_retry_and_cleanup_under_encryption() {
         let slot_kv = &states[0].lock().unwrap().actors[&key].kv;
         assert!(!slot_kv.contains_key(b"d/k_exp".as_slice()));
         assert!(!slot_kv.contains_key(b"r/idem-1".as_slice()));
-        assert!(!slot_kv.contains_key(e1_key.as_slice()));
         assert!(slot_kv[b"m".as_slice()].starts_with(MAGIC));
     }
 

@@ -7,7 +7,6 @@ use crate::volume;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use prost::Message;
-use sha2::{Digest, Sha256};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -18,13 +17,19 @@ pub const MAX_VALUE: usize = 25 << 20;
 pub const MAX_METADATA: usize = 1024;
 pub const MAX_BULK: usize = 10_000;
 pub const MAX_REQUEST: usize = 100 << 20;
-/// Room for protobuf envelopes, keys, metadata, quota/revision, retry and retention records.
-// Each atomic entry includes both current values and the original retained event payload.
-pub const MAX_ENTRY_BYTES: usize = 224 << 20;
+/// A holder's refusal, as `RESOURCE_EXHAUSTED`, of a LIST or write over its namespace's limit (#223): nothing ran.
+pub const LISTS_BUSY: &str = "429 Too Many Requests: too many LISTs on this namespace; retry";
+pub const WRITES_BUSY: &str = "429 Too Many Requests: too many writes on this namespace; retry";
+
+/// Whether `status` is [`LISTS_BUSY`] or [`WRITES_BUSY`], not a quota or size refusal of the same code.
+pub fn busy(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::ResourceExhausted
+        && [LISTS_BUSY, WRITES_BUSY].contains(&status.message())
+}
+/// One volume entry: a [`MAX_REQUEST`] write with its envelopes, cleanup deletes, retry row and metadata.
+pub const MAX_ENTRY_BYTES: usize = MAX_REQUEST + (4 << 20);
 pub const MAX_MESSAGE_BYTES: usize = 256 << 20;
 pub const RETRY_MS: u64 = 24 * 60 * 60 * 1000;
-pub const EVENT_MS: u64 = 60 * 1000;
-pub const PURGE_GRACE: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 pub const DIRECTORY_REVISION: &str = "bedrock-kv-directory-revision";
 pub const NAMESPACE_PREFIX: &str = "kv/namespaces/";
 /// Namespace directory record version written by this code; any other version is refused rather than misread.
@@ -295,10 +300,6 @@ pub fn directory_revision(metadata: &tonic::metadata::MetadataMap) -> Result<u64
         .map(|v| v.unwrap_or(0))
 }
 
-pub fn purge_grant_hash(grant: &str) -> String {
-    format!("{:x}", Sha256::digest(grant.as_bytes()))
-}
-
 /// Worker binding read contract: select this cell's KV value cache by HRW; misses reach the actor through that cache.
 /// A namespace of another tenant is not found: this is the binding's ownership check, as the cache checks only the
 /// caller's service. The KV service rechecks directory deletion on every read.
@@ -310,7 +311,7 @@ pub async fn get(
     min_revision: u64,
 ) -> Result<(Option<Stored>, u64), tonic::Status> {
     let record = directory.record(id, 0).await?;
-    if record.tenant != tenant || record.state != Lifecycle::Active as i32 {
+    if record.tenant != tenant {
         return Err(tonic::Status::not_found("namespace not found"));
     }
     let client = &directory.client;
@@ -382,19 +383,15 @@ pub fn terminal_read_error(error: &tonic::Status) -> bool {
     )
 }
 
-/// Delete a retired namespace actor through its normal Gateway route.
-pub async fn purge(
-    directory: &DirectoryView,
-    record: &Record,
-    grant: &str,
-) -> Result<(), tonic::Status> {
+/// Deletes `record`'s actor, and so its data, through the actor's normal Gateway route. Safe to repeat. Only namespace
+/// management calls this: a KV binding builds no purge, and a Durable Object's calls carry another actor kind.
+pub async fn purge(directory: &DirectoryView, record: &Record) -> Result<(), tonic::Status> {
     call(
         directory,
         record,
         Request {
             tenant: record.tenant.clone(),
             operation: Some(request::Operation::Purge(true)),
-            purge_grant: grant.into(),
             ..Default::default()
         },
     )
@@ -446,8 +443,6 @@ pub fn decode_record_checked(id: &str, bytes: &[u8]) -> Result<Record, String> {
         Some("storage identity is not derived from the ID")
     } else if record.cache_ttl_seconds != CACHE_TTL_SECONDS {
         Some("unsupported cache policy")
-    } else if Lifecycle::try_from(record.state).is_err() {
-        Some("unknown lifecycle state")
     } else {
         None
     };
@@ -538,9 +533,6 @@ pub struct Request {
     pub operation: Option<request::Operation>,
     #[prost(uint64, tag = "7")]
     pub directory_min_revision: u64,
-    /// Secret preimage of the management workflow's published grant hash.
-    #[prost(string, tag = "8")]
-    pub purge_grant: String,
 }
 
 pub mod request {
@@ -552,10 +544,10 @@ pub mod request {
         Get(super::Get),
         #[prost(message, tag = "4")]
         List(super::List),
-        /// Event-triggered expiry/retry/event reclamation, without changing the namespace revision.
+        /// Event-triggered expiry and retry reclamation, without changing the namespace revision.
         #[prost(bool, tag = "5")]
         Compact(bool),
-        /// Administrative lifecycle operation; Compute authorizes it before acquiring an instance.
+        /// Deletes the actor; Compute authorizes it before acquiring an instance.
         #[prost(bool, tag = "6")]
         Purge(bool),
     }
@@ -591,14 +583,6 @@ pub struct Reply {
     pub directory_revision: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
-#[repr(i32)]
-pub enum Lifecycle {
-    Active = 0,
-    /// Closed to new reads and writes; namespace purge later tombstones its actor.
-    Deleting = 1,
-}
-
 #[derive(Clone, PartialEq, Message)]
 pub struct Record {
     #[prost(uint32, tag = "1")]
@@ -624,18 +608,9 @@ pub struct Record {
     pub permissions: Vec<String>,
     #[prost(uint32, tag = "10")]
     pub cache_ttl_seconds: u32,
-    #[prost(enumeration = "Lifecycle", tag = "11")]
-    pub state: i32,
     /// Wall-clock milliseconds since the Unix epoch.
     #[prost(uint64, tag = "12")]
     pub created_at: u64,
-    /// When the namespace became `Deleting`, in wall-clock milliseconds; 0 while active, and for namespaces deleted
-    /// before this was recorded.
-    #[prost(uint64, tag = "13")]
-    pub deleting_at: u64,
-    /// Only the authorized namespace-management CAS publishes this hash; the secret is never stored here.
-    #[prost(string, tag = "14")]
-    pub purge_grant_hash: String,
 }
 
 #[cfg(test)]

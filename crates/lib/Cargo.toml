@@ -35,6 +35,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 subtle.workspace = true
 zeroize.workspace = true
+croner = "5.1"
+chrono = { version = "0.4", default-features = false }
 
 # RocksDB runs real threads and files, so simulation builds use the in-memory engine (B-23a).
 # Native object I/O stays outside simulation; namespace I/O uses its deterministic adapter model.

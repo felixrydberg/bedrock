@@ -33,7 +33,7 @@ use sqlite_plugin::vars;
 use sqlite_plugin::vfs::{RegisterOpts, Vfs, VfsHandle, VfsResult};
 use tokio::sync::Notify;
 use tonic::Status;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use super::crypto::{ActorKeyRing, crypto_error_to_volume};
 use super::volume::{Error, Writer};
@@ -104,6 +104,11 @@ impl Storage {
     /// Whether this storage may still be read and written: not fenced, and its writer serving.
     pub(crate) fn serving(&self) -> bool {
         !self.0.fenced.load(Ordering::Relaxed) && self.0.writer.serving()
+    }
+
+    /// Gives this storage up: an op still in its quorum has outlived its event.
+    pub(crate) fn fence(&self) {
+        drop(Barrier(&self.0));
     }
 
     pub(crate) async fn wait_stopped(&self) {
@@ -212,7 +217,7 @@ impl Storage {
         &self,
         f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
     ) -> Result<rusqlite::Result<R>, Error> {
-        let committed = self.transaction(f, None, None).await?;
+        let committed = self.transaction(f, |_| None, None).await?;
         Ok(committed.map(|(result, _)| result))
     }
 
@@ -223,7 +228,7 @@ impl Storage {
         at: tokio::time::Instant,
         f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
     ) -> Result<rusqlite::Result<(R, u64)>, Error> {
-        self.transaction(f, None, Some(at)).await
+        self.transaction(f, |_| None, Some(at)).await
     }
 
     /// Commits SQLite pages and the alarm atomically; a failed transaction changes neither.
@@ -233,14 +238,32 @@ impl Storage {
         at_ms: Option<u64>,
     ) -> Result<rusqlite::Result<R>, Error> {
         let alarm = Some(pb::Alarm { at_ms });
-        let committed = self.transaction(f, alarm, None).await?;
+        let committed = self.transaction(f, |_| alarm, None).await?;
         Ok(committed.map(|(result, _)| result))
+    }
+
+    /// [`Storage::sql_with_alarm`] with the alarm `f` answers, read from what it wrote.
+    pub async fn sql_then_alarm<R>(
+        &self,
+        f: impl Fn(&Transaction<'_>) -> rusqlite::Result<(R, Option<u64>)>,
+    ) -> Result<rusqlite::Result<R>, Error> {
+        let alarm = |(_, at_ms): &(R, Option<u64>)| Some(pb::Alarm { at_ms: *at_ms });
+        let committed = self.transaction(f, alarm, None).await?;
+        Ok(committed.map(|((result, _), _)| result))
+    }
+
+    /// Closes the SQLite connection between two transactions, and its settings with it. The committed pages stay cached.
+    pub(crate) async fn close(&self) {
+        let _serial = self.0.sql.lock().await;
+        if let Some(db) = self.lock().as_mut() {
+            db.connection = None;
+        }
     }
 
     async fn transaction<R>(
         &self,
         f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
-        alarm: Option<pb::Alarm>,
+        alarm: impl Fn(&R) -> Option<pb::Alarm>,
         at: Option<tokio::time::Instant>,
     ) -> Result<rusqlite::Result<(R, u64)>, Error> {
         self.check()?;
@@ -334,22 +357,18 @@ impl Storage {
                     }
                 }
                 Ok((result, changes)) => {
+                    let alarm = result.as_ref().ok().and_then(|(out, _)| alarm(out));
                     if result.is_ok() && (!changes.is_empty() || alarm.is_some()) {
-                        let min_bytes: usize = changes.iter().fold(0usize, |acc, change| {
-                            let value_len = change.value.as_ref().map_or(0, |plain| {
+                        let min_bytes: usize = changes.iter().fold(0usize, |acc, (key, value)| {
+                            let value_len = value.as_ref().map_or(0, |plain| {
                                 plain
                                     .len()
                                     .saturating_add(bedrock_lib::crypto::aead::MIN_CIPHERTEXT_LEN)
                             });
-                            acc.saturating_add(change.key.len())
-                                .saturating_add(value_len)
+                            acc.saturating_add(key.len()).saturating_add(value_len)
                         });
                         if min_bytes > super::volume::MAX_ENTRY_BYTES {
-                            for mut change in changes {
-                                if let Some(mut plain) = change.value.take() {
-                                    plain.zeroize();
-                                }
-                            }
+                            drop(changes);
                             *self.lock() = None;
                             return Err(Error::TooLarge(min_bytes));
                         }
@@ -383,47 +402,29 @@ impl Storage {
 /// Encrypts SQLite page and `SIZE_KEY` payloads before they reach `Writer::commit`.
 async fn encrypt_sql_changes(
     keys: &ActorKeyRing,
-    changes: Vec<pb::Change>,
+    changes: Vec<SqlChange>,
 ) -> Result<Vec<pb::Change>, CryptoError> {
-    struct PlaintextChanges {
-        changes: Vec<pb::Change>,
-        encrypted: usize,
-    }
-    impl Drop for PlaintextChanges {
-        fn drop(&mut self) {
-            if let Some(remaining) = self.changes.get_mut(self.encrypted..) {
-                for change in remaining {
-                    if let Some(mut plain) = change.value.take() {
-                        plain.zeroize();
-                    }
-                }
+    let mut encrypted = Vec::with_capacity(changes.len());
+    for (key, plain) in changes {
+        let value = match plain {
+            Some(plain) => {
+                let sealed = if key == SIZE_KEY {
+                    keys.encrypt_meta(SIZE_KEY, &plain).await?
+                } else if let Ok(page_bytes) = <[u8; 4]>::try_from(key.as_slice()) {
+                    let page_no = u32::from_be_bytes(page_bytes);
+                    keys.encrypt_page(page_no, &plain).await?
+                } else {
+                    return Err(CryptoError::InvalidInput(
+                        "unexpected non-SQLite key in SQLite transaction".into(),
+                    ));
+                };
+                drop(plain);
+                Some(sealed.into())
             }
-        }
+            None => None,
+        };
+        encrypted.push(pb::Change { key, value });
     }
-    let mut state = PlaintextChanges {
-        changes,
-        encrypted: 0,
-    };
-    for idx in 0..state.changes.len() {
-        let plain = state.changes[idx].value.take().map(Zeroizing::new);
-        state.encrypted = idx + 1;
-        if let Some(plain) = plain {
-            let encrypted = if state.changes[idx].key == SIZE_KEY {
-                keys.encrypt_meta(SIZE_KEY, &plain).await
-            } else if let Ok(page_bytes) = <[u8; 4]>::try_from(state.changes[idx].key.as_slice()) {
-                let page_no = u32::from_be_bytes(page_bytes);
-                keys.encrypt_page(page_no, &plain).await
-            } else {
-                return Err(CryptoError::InvalidInput(
-                    "unexpected non-SQLite key in SQLite transaction".into(),
-                ));
-            };
-            drop(plain);
-            state.changes[idx].value = Some(encrypted?);
-        }
-    }
-    let encrypted = std::mem::take(&mut state.changes);
-    state.encrypted = 0;
     Ok(encrypted)
 }
 
@@ -821,8 +822,11 @@ impl Db {
     }
 }
 
-/// A finished transaction: its result and the database's size, and the changes to append.
-type Attempt<R> = (rusqlite::Result<(R, u64)>, Vec<pb::Change>);
+/// A plaintext SQLite page or `SIZE_KEY` mutation, zeroized automatically on drop.
+type SqlChange = (Vec<u8>, Option<Zeroizing<Vec<u8>>>);
+
+/// A finished transaction: its result and the database's size, and the plaintext changes to encrypt and append.
+type Attempt<R> = (rusqlite::Result<(R, u64)>, Vec<SqlChange>);
 
 impl Drop for Db {
     fn drop(&mut self) {
@@ -916,13 +920,13 @@ impl Pages {
         self.size = self.synced_size;
     }
 
-    /// Moves the writes since the last sync into the cache and returns them as changes, with the size if it changed.
-    fn sync(&mut self) -> Vec<pb::Change> {
+    /// Moves the writes since the last sync into the cache and returns them as plaintext changes, with the size if it changed.
+    fn sync(&mut self) -> Vec<SqlChange> {
         let mut changes = Vec::with_capacity(self.dirty.len() + 1);
         for (page, bytes) in std::mem::take(&mut self.dirty) {
             let value = match bytes {
                 Some(bytes) => {
-                    let raw = bytes.to_vec();
+                    let raw = Zeroizing::new(bytes.to_vec());
                     self.cached.insert(page, bytes);
                     self.touch(page);
                     Some(raw)
@@ -933,16 +937,13 @@ impl Pages {
                     None
                 }
             };
-            changes.push(pb::Change {
-                key: page.to_be_bytes().to_vec(),
-                value,
-            });
+            changes.push((page.to_be_bytes().to_vec(), value));
         }
         if !changes.is_empty() || self.size != self.synced_size {
-            changes.push(pb::Change {
-                key: SIZE_KEY.to_vec(),
-                value: Some(self.size.to_be_bytes().to_vec()),
-            });
+            changes.push((
+                SIZE_KEY.to_vec(),
+                Some(Zeroizing::new(self.size.to_be_bytes().to_vec())),
+            ));
             self.synced_size = self.size;
         }
         changes

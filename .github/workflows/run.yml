@@ -1,0 +1,62 @@
+# Runs one long check on a GitHub runner instead of a developer's PC (AGENTS.md "Run heavy checks on GitHub"):
+#   gh workflow run run.yml --ref <branch> -f command='scripts/vopr.sh sweep 100'
+#   gh workflow run run.yml --ref <branch> -f command='scripts/tlc.sh volume-base'
+name: Run
+run-name: "${{ github.ref_name }}: ${{ inputs.command }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: Shell command, run from the repository root
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      CARGO_TERM_COLOR: always
+      TLC_WORKERS: 4
+      TLC_HEAP: 10g
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install libclang
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+      # CI's dependency caches from main. The environment is part of their keys, so it must match the CI job's.
+      - if: ${{ contains(inputs.command, 'cargo ') && !contains(inputs.command, 'madsim') }}
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check
+          save-if: false
+      - if: ${{ contains(inputs.command, 'madsim') }}
+        uses: Swatinem/rust-cache@v2
+        env:
+          RUSTFLAGS: --cfg madsim
+        with:
+          shared-key: madsim
+          save-if: false
+      - if: ${{ contains(inputs.command, 'vopr.sh') }}
+        uses: Swatinem/rust-cache@v2
+        env:
+          CARGO_TARGET_DIR: target
+        with:
+          shared-key: vopr
+          save-if: false
+      - run: npm install --global workerd@1.20261210.1
+      - run: bash -euo pipefail -c "$COMMAND"
+        env:
+          CARGO_TARGET_DIR: target
+          COMMAND: ${{ inputs.command }}
+      # The runner is thrown away, so print what the scripts keep about a failure.
+      - if: failure()
+        run: |
+          shopt -s nullglob
+          for file in ~/bedrock-vopr/reports/*.md; do echo "== $file"; cat "$file"; done
+          for file in target/tlc/*.log /tmp/bedrock-crash-*/{,logs/}*.log; do echo "== $file"; tail -n 60 "$file"; done

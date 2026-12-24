@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bedrock_lib::actors::Kind;
+use bedrock_lib::deploy::Limit;
 use bedrock_lib::volume as pb;
 
 use crate::actors::sockets::Context;
@@ -27,6 +28,8 @@ pub enum Error {
     Refused(String),
     /// The handler failed; nothing it did is lost or sent.
     Handler(String),
+    /// A resource limit stopped the event (S-26). Ops it committed stay; it is not retried.
+    Limit(Limit),
 }
 
 impl std::fmt::Display for Error {
@@ -37,6 +40,7 @@ impl std::fmt::Display for Error {
             Self::Unsupported(detail) => write!(f, "unsupported: {detail}"),
             Self::Refused(detail) => write!(f, "refused: {detail}"),
             Self::Handler(detail) => write!(f, "handler failed: {detail}"),
+            Self::Limit(limit) => f.write_str(limit.message()),
         }
     }
 }
@@ -52,6 +56,31 @@ impl From<volume::Error> for Error {
     }
 }
 
+/// One batch for a consumer's `queue()` (S-12).
+#[derive(Clone, Debug)]
+pub struct Batch {
+    /// The queue's name.
+    pub queue: String,
+    pub messages: Vec<Delivered>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Delivered {
+    pub id: String,
+    pub content_type: bedrock_lib::queue::ContentType,
+    pub sent_ms: u64,
+    /// This delivery's, from 1.
+    pub attempts: u32,
+    pub body: Vec<u8>,
+}
+
+/// What `queue()` did with one message: acknowledged it, or asked for it again, after `delay_s` if it named one.
+#[derive(Debug, serde::Deserialize)]
+pub struct MessageOutcome {
+    pub ack: bool,
+    pub delay_s: Option<u32>,
+}
+
 /// What to run.
 pub enum ExecutionSpec {
     /// A stateless Worker: one execution of its active deployment's bundle (B-50, B-35) on any host, with no claim,
@@ -61,6 +90,8 @@ pub enum ExecutionSpec {
         worker: String,
         deployment: String,
         min_revision: u64,
+        /// Whose Worker it must be: another tenant's is refused before its bundle is read or launched.
+        owner: Option<String>,
     },
     /// An awake actor of `actor.kind`, with its volume-backed storage.
     Actor { actor: pb::Actor, storage: Storage },
@@ -91,15 +122,43 @@ pub trait Executor: Send + Sync {
 pub trait Instance: Send {
     async fn invoke(&mut self, request: Vec<u8>) -> Result<Vec<u8>, Error>;
 
+    /// First for each event, under the input gate: moves to the code that must run it. A failure fails the event.
+    async fn refresh(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Before each event: when it reached this host, as its wall-time limit counts its wait at the input gate, and for
+    /// a request the message it came in, payload included.
+    fn arrived(&mut self, _at: tokio::time::Instant, _request: &pb::InvokeRequest) {}
+
+    /// How long a request may wait at the input gate and run, counted from when it arrived.
+    fn wall(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Every actor event shares the host's input/output gate. Effects are borrowed for this event only.
     async fn event(&mut self, event: Event, _sockets: &mut Context<'_>) -> Result<Vec<u8>, Error> {
         match event {
-            Event::Request(request) => self.invoke(request).await,
+            Event::Request(request) => self.invoke(request.payload).await,
             Event::Alarm(at) => self.alarm(at).await.map(|()| Vec::new()),
             Event::Socket(_) => Err(Error::Unsupported(
                 "this instance has no WebSocket handler".into(),
             )),
         }
+    }
+
+    /// A Worker's `scheduled()` handler for the Cron Trigger `cron`, due at `at_ms` (S-13).
+    async fn scheduled(&mut self, _cron: &str, _at_ms: u64) -> Result<(), Error> {
+        Err(Error::Unsupported(
+            "this instance has no scheduled handler".into(),
+        ))
+    }
+
+    /// A consumer Worker's `queue()` handler (S-12). Answers one outcome per message, in their order.
+    async fn queue(&mut self, _batch: &Batch) -> Result<Vec<MessageOutcome>, Error> {
+        Err(Error::Unsupported(
+            "this instance has no queue handler".into(),
+        ))
     }
 
     /// A due alarm, dispatched by the actor host through the same input and output gates.
@@ -114,7 +173,7 @@ pub trait Instance: Send {
 /// Typed actor events; opaque application requests are never decoded as socket events.
 #[derive(Clone)]
 pub enum Event {
-    Request(Vec<u8>),
+    Request(Box<pb::InvokeRequest>),
     Alarm(u64),
     Socket(Box<pb::SocketEvent>),
 }

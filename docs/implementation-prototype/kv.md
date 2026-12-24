@@ -388,8 +388,9 @@ Each range has R owners, in distinct failure domains when possible, for regional
   A member removed after the grace period has its ranges reassigned. Draining members get nothing new, and a bounded
   number of ranges move at once.
 - **Handoff.** Relays push each range to its new owners, bootstrap it, and mark an owner `ready` once it has acknowledged
-  the head. A `leaving` owner keeps serving until every new owner is `ready`; then its relay revokes the range, and the
-  node confirms the revoke against its own directory view before deleting the range and compacting the span.
+  the writer's head, so handoffs wait while the writer is unreachable, except one whose targets were already fixed. A
+  `leaving` owner keeps serving until every new owner is `ready`; then its relay revokes the range, and the node
+  confirms the revoke against its own directory view before deleting the range and compacting the span.
 - **No majority.** Placement freezes: nothing moves or is revoked, and nodes keep serving what they hold.
 
 For `global`, L2 holds the regional working set.
@@ -889,6 +890,10 @@ Metrics, none naming a namespace or key:
 
 Per-cache hit distribution is `kv_value_cache_lookups` per node, actor load is `read_limit_running` and `read_coalesced`
 for source `kv_holder`, and latency is `kv_read_seconds`.
+
+That `kv_holder` permit is per cell and covers holder GETs only. LISTs and writes are limited per namespace at the holder
+(#223, `statefull/v2.md`), so one namespace's scans take no other tenant's places. A LIST or write over its limit is refused
+at once, and `compute_kv_limit_refusals{op}` counts both.
 
 The L1 recent-update window (`l1_recent_window_seconds`) is for pushed datasets and belongs in `quicksilver/storage`.
 Nothing evicts pushed data yet (Quicksilver is `full_replica`), so the window takes effect when pushed-data eviction

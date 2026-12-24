@@ -10,7 +10,7 @@ use prost::Message;
 
 use super::claims::endings;
 use super::keys::alarm_actor;
-use super::spans::{FRESH, HELD, Marks, REPAIRED, SEALED, STALE};
+use super::spans::{FRESH, HELD, REPAIRED, SEALED, SEALS, STALE};
 use super::{
     Actor, Error, Spans, Store, bad_alarm_key, claim_key, corrupt, deletes, end, invalid,
     prefix_len, span,
@@ -42,14 +42,7 @@ impl Store {
             }
         }
         let mut marks = self.marks_mut();
-        let mut next = Marks {
-            held: marks.held.clone(),
-            sealed: marks.sealed.clone(),
-            repaired: marks.repaired.clone(),
-            stale: marks.stale.clone(),
-            copying: marks.copying.clone(),
-            ..*marks
-        };
+        let mut next = marks.clone();
         next.held.remove(start, end);
         next.sealed.remove(start, end);
         next.repaired.remove(start, end);
@@ -323,11 +316,16 @@ impl Store {
                     *spans = Spans::decode(&bytes)?;
                 }
             }
+            if let Some(seals) = self.engine.get(SEALS)? {
+                marks.seals =
+                    u64::decode(seals.as_slice()).map_err(|e| corrupt("the seal count", e))?;
+            }
             if let Some(fresh) = self.engine.get(FRESH)? {
                 marks.initialized = true;
                 marks.fresh = fresh == [1];
             }
         }
+        self.recover_closed()?;
         let mut bytes = BTreeMap::new();
         let mut kind = 0;
         let mut logged = 0;

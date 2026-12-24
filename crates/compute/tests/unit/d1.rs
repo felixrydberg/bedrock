@@ -533,21 +533,3 @@ fn envelopes_carry_the_result_or_the_error() {
         json!({"result": null, "success": false, "errors": [{"code": 7404, "message": "gone"}], "messages": []})
     );
 }
-
-#[test]
-fn the_owner_header_is_required_single_and_non_empty() {
-    let with = |headers: &[(&str, &str)]| pb::HttpRequest {
-        headers: headers
-            .iter()
-            .map(|(n, v)| pb::Header {
-                name: (*n).into(),
-                value: (*v).into(),
-            })
-            .collect(),
-        ..Default::default()
-    };
-    assert!(owner(&with(&[])).is_err());
-    assert_eq!(owner(&with(&[("Bedrock-Owner", "t1")])), Ok("t1".into()));
-    assert!(owner(&with(&[(OWNER, "")])).is_err());
-    assert!(owner(&with(&[(OWNER, "t1"), (OWNER, "t1")])).is_err());
-}

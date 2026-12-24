@@ -23,7 +23,7 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use bedrock_lib::actors::{self, ActorId, KindLabel, Regions, Topology};
+use bedrock_lib::actors::{self, ActorId, Kind, KindLabel, Regions, Topology};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::{Client, Location, event_timeout, targeted};
 use bedrock_lib::datasets::capabilities::COMPUTE;
@@ -31,6 +31,7 @@ use bedrock_lib::transport::{Class, Peers};
 use bedrock_lib::volume as pb;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
+use prost::Message;
 use tonic::{Code, Status};
 
 /// Locations the cache keeps by default.
@@ -161,15 +162,19 @@ impl Router {
     }
 
     /// Routes an entering request to the actor's holder and returns its answer.
-    pub async fn route(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Status> {
-        self.event(actor, payload, None, None).await
+    pub async fn route(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Status> {
+        self.event(request).await
     }
 
     /// Routes an alarm Wake through the same location cache, redirects and Gateway tiers.
     pub async fn alarm(&self, actor: pb::Actor, at_ms: u64) -> Result<(), Status> {
-        self.event(actor, Vec::new(), Some(at_ms), None)
-            .await
-            .map(|_| ())
+        self.event(pb::InvokeRequest {
+            actor: Some(actor),
+            alarm_ms: Some(at_ms),
+            ..Default::default()
+        })
+        .await
+        .map(|_| ())
     }
 
     /// Routes socket inputs through the normal actor path, without replay after a handler outcome.
@@ -178,26 +183,28 @@ impl Router {
         actor: pb::Actor,
         socket: pb::SocketEvent,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, Status>> + Send + '_>> {
-        Box::pin(self.event(actor, Vec::new(), None, Some(Box::new(socket))))
+        Box::pin(self.event(pb::InvokeRequest {
+            actor: Some(actor),
+            socket: Some(Box::new(socket)),
+            ..Default::default()
+        }))
     }
 
-    async fn event(
-        &self,
-        actor: pb::Actor,
-        payload: Vec<u8>,
-        alarm_ms: Option<u64>,
-        socket: Option<Box<pb::SocketEvent>>,
-    ) -> Result<Vec<u8>, Status> {
+    async fn event(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Status> {
+        let actor = request
+            .actor
+            .clone()
+            .ok_or_else(|| Status::invalid_argument("missing actor"))?;
         let key = (actor.namespace.clone(), actor.id.clone());
         let mut place = self.cache().as_mut().and_then(|c| c.get(&key).cloned());
         let mut redirects = 0;
         loop {
             let result = match &place {
                 Some(place) => self
-                    .send(&actor, &payload, alarm_ms, socket.clone(), place)
+                    .send(&request, &actor, place)
                     .await
                     .map(|reply| (place.dc.clone(), reply)),
-                None => self.wake(&actor, &payload, alarm_ms, socket.clone()).await,
+                None => self.wake(&request, &actor).await,
             };
             let (dc, reply) = match result {
                 Ok(answer) => answer,
@@ -217,7 +224,7 @@ impl Router {
             }
             if reply.code != 0 {
                 // A handler refusal is an outcome, even when its code resembles a pre-dispatch refusal.
-                let code = if socket.is_some() {
+                let code = if request.socket.is_some() {
                     Code::Unknown
                 } else {
                     reply.code.into()
@@ -243,10 +250,8 @@ impl Router {
     /// A miss: the wake host in the first of `cells_of(id)` that has a healthy host.
     async fn wake(
         &self,
+        request: &pb::InvokeRequest,
         actor: &pb::Actor,
-        payload: &[u8],
-        alarm_ms: Option<u64>,
-        socket: Option<Box<pb::SocketEvent>>,
     ) -> Result<(String, pb::InvokeReply), Status> {
         // ponytail: one Quicksilver read in this cell per miss; cache the topology by revision if misses get hot.
         let code = region(&actor.id)?;
@@ -268,10 +273,7 @@ impl Router {
                     host: String::new(),
                 },
             };
-            match self
-                .send(actor, payload, alarm_ms, socket.clone(), &place)
-                .await
-            {
+            match self.send(request, actor, &place).await {
                 Ok(reply) => return Ok((dc, reply)),
                 Err(status) if status.code() == Code::FailedPrecondition => {}
                 Err(status) => return Err(status),
@@ -284,13 +286,50 @@ impl Router {
         )))
     }
 
+    /// Closes `owner`'s Durable Object namespace `namespace`, whose record was read at `revision`, once on every volume
+    /// node of `cell` (#245). Returns whether all of them had settled.
+    pub async fn close(
+        &self,
+        namespace: &str,
+        owner: &str,
+        revision: u64,
+        regions: &Regions,
+        cell: &Location,
+    ) -> Result<bool, Status> {
+        // Any object's ID will do: it only picks one of the cell's hosts, another in each pass.
+        let id = ActorId::unique(regions, &cell.region).map_err(placement)?;
+        let actor = pb::Actor {
+            namespace: namespace.to_owned(),
+            id: id.to_string(),
+            kind: Kind::Do as i32,
+        };
+        let request = pb::InvokeRequest {
+            actor: Some(actor.clone()),
+            owner: owner.to_owned(),
+            close: Some(revision),
+            ..Default::default()
+        };
+        let place = Place {
+            dc: cell.dc.clone(),
+            holder: pb::Holder {
+                cell: cell.cell.clone(),
+                host: String::new(),
+            },
+        };
+        let reply = self.send(&request, &actor, &place).await?;
+        if reply.code != 0 {
+            return Err(Status::new(reply.code.into(), reply.message));
+        }
+        pb::CloseReply::decode(reply.payload.as_slice())
+            .map(|reply| reply.settled)
+            .map_err(|e| Status::internal(format!("the host answered no close reply: {e}")))
+    }
+
     /// Sends to `place`: delivered here in this cell, otherwise through the target DC's Gateways.
     async fn send(
         &self,
+        request: &pb::InvokeRequest,
         actor: &pb::Actor,
-        payload: &[u8],
-        alarm_ms: Option<u64>,
-        socket: Option<Box<pb::SocketEvent>>,
         place: &Place,
     ) -> Result<pb::InvokeReply, Status> {
         let target = Location {
@@ -299,11 +338,8 @@ impl Router {
             cell: place.holder.cell.clone(),
         };
         let request = pb::InvokeRequest {
-            actor: Some(actor.clone()),
-            payload: payload.to_vec(),
             host: place.holder.host.clone(),
-            alarm_ms,
-            socket,
+            ..request.clone()
         };
         if target == self.home {
             return self.deliver(request).await;

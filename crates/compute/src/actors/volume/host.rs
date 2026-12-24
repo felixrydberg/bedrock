@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use bedrock_lib::actors::SLOTS;
+use bedrock_lib::actors::{Kind, SLOTS};
 use bedrock_lib::transport::Peers;
 use bedrock_lib::volume as pb;
 use tokio::time::{Instant, sleep};
@@ -22,13 +22,23 @@ pub struct Host {
     /// loop until this host joins another actor on that node, preventing a later host heartbeat from resurrecting
     /// an abandoned claim's lease.
     dormant_ended: Mutex<BTreeMap<String, Vec<pb::Ended>>>,
+    /// Durable Object namespaces a volume node said it closed (#245). Their IDs are never used again.
+    // ponytail: kept until the process ends, one short string per namespace deleted meanwhile.
+    pub(super) closed: Mutex<BTreeSet<String>>,
 }
 
 pub(super) struct Node {
     slot: Slot,
     pub(super) users: usize,
-    /// When the newest acknowledged heartbeat was sent.
-    pub(super) acked: Option<Instant>,
+    /// The runs of heartbeats, newest last: when each started, and when its newest acknowledged heartbeat was sent. No
+    /// lease of this host's can have ended on the node during a run: each acknowledgement arrived within [`FENCE`] of when
+    /// the one before it was sent, and a slot's lease lasts longer than that. After a longer gap the node may have promised
+    /// an actor to another host. A run also ends when the node seals a range ([`Self::seals`]); its last heartbeat still
+    /// holds the leases proven in it for [`FENCE`], so writers have time to prove them again.
+    pub(super) runs: Vec<(Instant, Instant)>,
+    /// How many ranges the node had sealed as of its last answer. It answers for a sealed range's actors no more, and the
+    /// range's new owner may promise them to another host (#259).
+    pub(super) seals: u64,
     /// When this node entry was added, used to bound eviction when it has never answered a heartbeat.
     since: Instant,
     /// Claims this host stopped running during the current active period, sent with each heartbeat until acknowledged.
@@ -36,6 +46,31 @@ pub(super) struct Node {
     /// Unacknowledged endings restored from [`Host::dormant_ended`] when this node was rejoined; shared fairly with
     /// [`Self::ended`] in each heartbeat so a restored backlog cannot starve freshly abandoned claims.
     pub(super) restored_ended: Vec<pb::Ended>,
+}
+
+impl Node {
+    /// Records the answer to a heartbeat sent at `sent`, which arrived at `now` and counted `seals`.
+    pub(super) fn answered(&mut self, sent: Instant, now: Instant, seals: u64) {
+        match self.runs.last_mut() {
+            // An answer that a later heartbeat's overtook says nothing new.
+            Some((_, acked)) if sent <= *acked => {}
+            Some((_, acked)) if now.duration_since(*acked) < FENCE && seals == self.seals => {
+                *acked = sent;
+            }
+            _ => {
+                self.runs
+                    .retain(|(_, acked)| now.duration_since(*acked) < FENCE);
+                self.runs.push((now, sent));
+                self.seals = seals;
+            }
+        }
+    }
+
+    /// When the newest heartbeat was sent that holds a lease proven at `proof`: the newest of the run it was proven in.
+    fn held(&self, proof: Instant) -> Option<Instant> {
+        let run = self.runs.iter().rev().find(|(run, _)| proof >= *run);
+        run.map(|(_, acked)| *acked)
+    }
 }
 
 /// Picks up to `limit` endings for one heartbeat, guaranteeing freshly abandoned claims up to half
@@ -75,6 +110,7 @@ impl Host {
             holder,
             nodes: Mutex::default(),
             dormant_ended: Mutex::default(),
+            closed: Mutex::default(),
         });
         let weak = Arc::downgrade(&host);
         tokio::spawn(async move {
@@ -95,7 +131,8 @@ impl Host {
         let mut nodes = self.lock();
         let mut retired = Vec::new();
         nodes.retain(|addr, n| {
-            let keep = n.users > 0 || now.duration_since(n.acked.unwrap_or(n.since)) < DEAD_NODE;
+            let keep = n.users > 0
+                || now.duration_since(n.runs.last().map_or(n.since, |r| r.1)) < DEAD_NODE;
             if !keep && (!n.ended.is_empty() || !n.restored_ended.is_empty()) {
                 let mut stashed = std::mem::take(&mut n.restored_ended);
                 stashed.extend(std::mem::take(&mut n.ended));
@@ -134,9 +171,12 @@ impl Host {
             c.heartbeat(request).await
         });
         if let Ok(reply) = beat.await {
+            (self.closed.lock())
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(reply.closed);
             let mut nodes = self.lock();
             if let Some(node) = nodes.get_mut(&slot.address) {
-                node.acked = node.acked.max(Some(sent));
+                node.answered(sent, bedrock_lib::monotonic_now(), reply.seals);
                 requeue(&mut node.ended, &ended, &reply.ended);
                 requeue(&mut node.restored_ended, &ended, &reply.ended);
                 if node.users == 0 && node.ended.is_empty() && node.restored_ended.is_empty() {
@@ -144,6 +184,12 @@ impl Host {
                 }
             }
         }
+    }
+
+    /// Whether a volume node said that `actor`'s namespace is deleted.
+    pub(super) fn closed(&self, actor: &pb::Actor) -> bool {
+        let closed = self.closed.lock().unwrap_or_else(PoisonError::into_inner);
+        actor.kind == Kind::Do as i32 && closed.contains(&actor.namespace)
     }
 
     /// Adds `slots` to the heartbeat set. The guard leaves it on drop, also when the caller is cancelled.
@@ -171,7 +217,8 @@ impl Host {
             Node {
                 slot: slot.clone(),
                 users: 0,
-                acked: None,
+                runs: Vec::new(),
+                seals: 0,
                 since: bedrock_lib::monotonic_now(),
                 ended: Vec::new(),
                 restored_ended,
@@ -202,29 +249,35 @@ impl Host {
 
     /// When fewer than two of `slots` will have acknowledged a heartbeat sent within [`FENCE`], unless another is
     /// acknowledged first; `None` when fewer than two ever have.
-    pub(super) fn deadline(&self, slots: &[Slot]) -> Option<Instant> {
-        let nodes = self.lock();
-        let mut acked: Vec<Instant> = slots
-            .iter()
-            .filter_map(|s| nodes.get(&s.address).and_then(|n| n.acked))
-            .collect();
+    pub(super) fn deadline(&self, slots: &[(Slot, Instant)]) -> Option<Instant> {
+        let mut acked = self.held(slots);
         acked.sort_unstable_by(|a, b| b.cmp(a));
         acked.get(1).map(|sent| *sent + FENCE)
     }
 
     /// How many of `slots` acknowledged a heartbeat sent within [`FENCE`].
-    pub(super) fn live(&self, slots: &[Slot]) -> usize {
+    pub(super) fn live(&self, slots: &[(Slot, Instant)]) -> usize {
         let now = bedrock_lib::monotonic_now();
+        self.held(slots)
+            .into_iter()
+            .filter(|sent| now.duration_since(*sent) < FENCE)
+            .count()
+    }
+
+    /// When the newest heartbeat was sent that holds the lease at each of `slots` ([`Node::held`]).
+    fn held(&self, slots: &[(Slot, Instant)]) -> Vec<Instant> {
         let nodes = self.lock();
         slots
             .iter()
-            .filter(|s| {
-                nodes
-                    .get(&s.address)
-                    .and_then(|n| n.acked)
-                    .is_some_and(|sent| now.duration_since(sent) < FENCE)
-            })
-            .count()
+            .filter_map(|(slot, proof)| nodes.get(&slot.address)?.held(*proof))
+            .collect()
+    }
+
+    /// Whether `slot` has given no `proof` of its promise yet, or a run of heartbeats started since.
+    pub(super) fn unproven(&self, slot: &Slot, proof: Option<Instant>) -> bool {
+        let nodes = self.lock();
+        let run = nodes.get(&slot.address).and_then(|n| n.runs.last());
+        proof.is_none_or(|proof| run.is_some_and(|(run, _)| proof < *run))
     }
 }
 

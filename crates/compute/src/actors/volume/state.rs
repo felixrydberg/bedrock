@@ -6,11 +6,11 @@ use bedrock_lib::volume::{self as pb, Refusal, entry::Kind};
 use prost::Message;
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, sleep_until};
-use tonic::Code;
+use tonic::{Code, Status};
 
 use super::host::Joined;
 use super::slot::{
-    Error, FENCE, HEARTBEAT, MAX_ENTRY_BYTES, RETAIN, RETAIN_BYTES, RETRY, Slot, call_moving,
+    Error, FENCE, HEARTBEAT, MAX_ENTRY_BYTES, RETAIN, RETAIN_BYTES, RETRY, Slot, call, call_moving,
     quorum_point, refused, repaired_above, slot_of,
 };
 
@@ -27,6 +27,8 @@ pub(super) struct State {
     pub(super) acked: [u64; SLOTS],
     pub(super) voting: [bool; SLOTS],
     pub(super) told: [u64; SLOTS],
+    /// Per slot, when the last claim was sent that it answered with a promise to this writer's epoch.
+    pub(super) proof: [Option<Instant>; SLOTS],
     pub(super) commit: u64,
     /// The alarm at `commit`, including the flushed baseline; pending entries never change it.
     pub(super) alarm_ms: Option<u64>,
@@ -56,6 +58,7 @@ impl State {
             acked: [0; SLOTS],
             voting: [true; SLOTS],
             told: [0; SLOTS],
+            proof: [None; SLOTS],
             commit: 0,
             alarm_ms: None,
             pending: 0,
@@ -222,16 +225,112 @@ impl Shared {
         voters < 2
     }
 
-    /// The slots still taking this writer's appends.
-    pub(super) fn usable(&self, state: &State) -> Vec<Slot> {
+    /// Slot `i` holds the actor's tombstone: it knows a `DELETE` committed, and takes nothing more. Any writer that is
+    /// not deleting stops serving. Returns false: nothing is left to send the slot.
+    fn buried(&self, state: &mut State, i: usize) -> bool {
+        state.told[i] = u64::MAX;
+        if self.deleting {
+            self.changed.notify_waiters();
+        } else {
+            self.fence(state, format!("slot {i} holds the actor's tombstone"));
+        }
+        false
+    }
+
+    /// The slots that promised this writer's epoch and still take its appends, with when each last showed the promise:
+    /// their heartbeats hold its lease.
+    pub(super) fn usable(&self, state: &State) -> Vec<(Slot, Instant)> {
         (0..SLOTS)
             .filter(|&i| !state.lost[i])
-            .map(|i| self.joined.slots[i].clone())
+            .filter_map(|i| Some((self.joined.slots[i].clone(), state.proof[i]?)))
             .collect()
     }
 }
 
-/// Sends slot `i` the log until the writer stops.
+/// Asks slot `i` whether it promised this writer's epoch, by sending it the claim (again). A slot that has not taken the
+/// claim yet does so; one that has refuses the repeat, names the promise and writes nothing. Returns false once the
+/// writer stopped.
+async fn prove(shared: &Shared, i: usize) -> bool {
+    let host = &shared.joined.host;
+    let request = pb::ClaimRequest {
+        actor: Some(shared.actor.clone()),
+        holder: Some(host.holder.clone()),
+        epoch: shared.epoch,
+        version: shared.version,
+    };
+    let sent = bedrock_lib::monotonic_now();
+    let claim = call(&host.peers, &shared.joined.slots[i], |mut c| async move {
+        c.claim(request).await
+    });
+    let answer = match claim.await {
+        Ok(answer) => answer,
+        // A node that just restarted answers heartbeats before it knows its ranges, and one that sealed the range is
+        // unavailable for it. The slot holds no lease until it shows its promise, so it is asked again rather than
+        // dropped for good.
+        Err(status) if matches!(status.code(), Code::FailedPrecondition | Code::Unavailable) => {
+            sleep(HEARTBEAT).await;
+            return true;
+        }
+        Err(status) => return failed(shared, i, status).await,
+    };
+    let slot = slot_of(&answer);
+    let ours = slot.epoch == shared.epoch && slot.holder.as_ref() == Some(&host.holder);
+    let mut state = shared.lock();
+    match refused(&answer) {
+        Some(Refusal::None | Refusal::StaleEpoch) if ours => {
+            state.proof[i] = Some(sent);
+            state.voting[i] = slot.voting;
+            !shared.fence_without_quorum(&mut state, &format!("slot {i} answered the claim"))
+        }
+        Some(refusal @ (Refusal::StaleEpoch | Refusal::StaleVersion)) => {
+            let why = format!("slot {i} answered {refusal:?} at epoch {}", slot.epoch);
+            shared.fence(&mut state, why);
+            false
+        }
+        Some(Refusal::Deleted) => shared.buried(&mut state, i),
+        // An older holder's lease is still live there, or the slot takes no claim yet.
+        _ => {
+            drop(state);
+            sleep(HEARTBEAT).await;
+            true
+        }
+    }
+}
+
+/// Handles a call to slot `i` that failed with `status`. Returns false once the writer stopped.
+async fn failed(shared: &Shared, i: usize, status: Status) -> bool {
+    match status.code() {
+        // The slot refuses this request itself, so a retry cannot help: stop rather than hold every commit.
+        Code::InvalidArgument
+        | Code::ResourceExhausted
+        | Code::OutOfRange
+        | Code::Unimplemented => {
+            shared.fence(
+                &mut shared.lock(),
+                format!("slot {i} refused a call: {status}"),
+            );
+            false
+        }
+        // A corrupt slot is dropped until it repairs, and so is a node that no longer serves the slot's range (a
+        // handoff moved it, or it is not ready yet): its heartbeats would otherwise keep a writer serving that can
+        // commit nothing there. A new claim reads where the range is now.
+        // It is still sent the log after a pause: once repaired it answers above this epoch, and the writer stops
+        // so a new claim lifts it (#77 / B-58). Its answers never count.
+        Code::DataLoss | Code::FailedPrecondition => {
+            shared.lose(i, status);
+            sleep(HEARTBEAT).await;
+            true
+        }
+        _ => {
+            sleep(RETRY).await;
+            true
+        }
+    }
+}
+
+/// Sends slot `i` the log until the writer stops. A slot gets no append until it has shown that it promised this epoch:
+/// an append that overtakes the claim is refused like one to a slot that lost its promise, which drops the slot (#217).
+/// It shows it again after a gap in the heartbeats, in which it may have promised another host.
 pub(super) async fn replicate(shared: Arc<Shared>, i: usize) {
     let mut idle = false;
     // When an idle slot is sent the commit point alone. Absolute, so other slots' acknowledgements, which wake this
@@ -246,7 +345,16 @@ pub(super) async fn replicate(shared: Arc<Shared>, i: usize) {
             if state.fenced {
                 return;
             }
-            state.request(&shared, i, idle)
+            let slot = &shared.joined.slots[i];
+            // A lost slot counts towards nothing, so it needs no proof.
+            let ask = !state.lost[i] && shared.joined.host.unproven(slot, state.proof[i]);
+            (!ask).then(|| state.request(&shared, i, idle))
+        };
+        let Some(next) = next else {
+            if !prove(&shared, i).await {
+                return;
+            }
+            continue;
         };
         idle = false;
         let request = match next {
@@ -285,34 +393,10 @@ pub(super) async fn replicate(shared: Arc<Shared>, i: usize) {
         .await;
         let answer = match answer {
             Ok(answer) => answer,
-            // The slot refuses this request itself, so a retry cannot help: stop rather than hold every commit.
-            Err(status)
-                if matches!(
-                    status.code(),
-                    Code::InvalidArgument
-                        | Code::ResourceExhausted
-                        | Code::OutOfRange
-                        | Code::Unimplemented
-                ) =>
-            {
-                shared.fence(
-                    &mut shared.lock(),
-                    format!("slot {i} refused an append: {status}"),
-                );
-                return;
-            }
-            // A corrupt slot is dropped until it repairs, and so is a node that no longer serves the slot's range (a
-            // handoff moved it, or it is not ready yet): its heartbeats would otherwise keep a writer serving that can
-            // commit nothing there. A new claim reads where the range is now.
-            // It is still sent the log after a pause: once repaired it answers above this epoch, and the writer stops
-            // so a new claim lifts it (#77 / B-58). Its answers never count.
-            Err(status) if matches!(status.code(), Code::DataLoss | Code::FailedPrecondition) => {
-                shared.lose(i, status);
-                sleep(HEARTBEAT).await;
-                continue;
-            }
-            Err(_) => {
-                sleep(RETRY).await;
+            Err(status) => {
+                if !failed(&shared, i, status).await {
+                    return;
+                }
                 continue;
             }
         };
@@ -335,15 +419,8 @@ pub(super) async fn replicate(shared: Arc<Shared>, i: usize) {
                 }
                 shared.changed.notify_waiters();
             }
-            // The slot holds the actor's tombstone: it knows a `DELETE` committed, and takes nothing more. Any other
-            // writer stops serving.
             Some(Refusal::Deleted) => {
-                state.told[i] = u64::MAX;
-                if !shared.deleting {
-                    return shared
-                        .fence(&mut state, format!("slot {i} holds the actor's tombstone"));
-                }
-                shared.changed.notify_waiters();
+                shared.buried(&mut state, i);
                 return;
             }
             Some(Refusal::LogGap) => {

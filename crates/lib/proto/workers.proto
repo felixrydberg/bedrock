@@ -6,13 +6,20 @@ syntax = "proto3";
 // `HttpResponse` encoded in their opaque payload bytes.
 package bedrock.volume;
 
+import "volume.proto";
+
 message Header { string name = 1; string value = 2; }
-message HttpRequest { string method = 1; string url = 2; repeated Header headers = 3; bytes body = 4; }
-message HttpResponse { uint32 status = 1; repeated Header headers = 2; bytes body = 3; }
+// `socket` (#267): the client's connection, reserved at its Gateway, when this request may open a WebSocket. Hosts pass it
+// on themselves; customer code can neither set nor choose it.
+message HttpRequest {
+  string method = 1; string url = 2; repeated Header headers = 3; bytes body = 4; SocketConnection socket = 5;
+}
+// `accepted`: this 101 comes from the object that accepted the request's `socket`. Set by the host, never by customer code.
+message HttpResponse { uint32 status = 1; repeated Header headers = 2; bytes body = 3; bool accepted = 4; }
 
 // A stateless Worker request (#118 / S-10): any healthy Compute host runs the active deployment of `worker` in its
 // sandbox, with no claim, lease or actor ID. A Durable Object's `InvokeRequest.payload` and `InvokeReply.payload` are
-// the same `HttpRequest` and `HttpResponse`, encoded.
+// the same `HttpRequest` and `HttpResponse`, encoded; with `InvokeRequest.rpc` set, the payload is the method's arguments.
 service Workers {
   rpc Invoke(WorkerRequest) returns (WorkerReply);
 }

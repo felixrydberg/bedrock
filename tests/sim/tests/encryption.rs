@@ -454,20 +454,19 @@ impl Services for TestServices {
         unreachable!()
     }
 
-    async fn deployment(
-        &self,
-        _: &str,
-        _: &str,
-        _: u64,
-    ) -> Result<(String, Deployment, u64), Error> {
-        Ok(("dep-1".into(), self.deployment.lock().unwrap().clone(), 1))
+    async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
+        Ok(("dep-1".into(), 1))
+    }
+
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+        Ok(self.deployment.lock().unwrap().clone())
     }
 
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(WORKER_CODE))
     }
 
-    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+    async fn call(&self, _: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
         unreachable!()
     }
 }
@@ -497,6 +496,7 @@ fn worker_spec(worker_id: &str) -> ExecutionSpec {
         worker: worker_id.into(),
         deployment: String::new(),
         min_revision: 0,
+        owner: None,
     }
 }
 
@@ -526,7 +526,6 @@ fn seed_kv_namespace(qs: &MockQs, ns_id: &str, tenant: &str, region: &str) -> pb
         home_region: region.into(),
         storage: kv::storage_id(ns_id),
         cache_ttl_seconds: kv::CACHE_TTL_SECONDS,
-        state: kv::Lifecycle::Active as i32,
         ..Default::default()
     };
     state.put(kv::namespace_key(ns_id), record.encode_to_vec());

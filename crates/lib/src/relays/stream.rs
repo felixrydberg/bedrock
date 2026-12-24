@@ -10,13 +10,7 @@ use crate::replication::pb;
 use crate::replication::writer::RecoveryLease;
 
 impl Hub {
-    pub(super) async fn follow(
-        &self,
-        id: u64,
-        follow: pb::Follow,
-        visited: Vec<String>,
-        force: bool,
-    ) {
+    pub(super) async fn follow(&self, id: u64, follow: pb::Follow, forwarded: bool, force: bool) {
         let key = (
             (follow.dataset.clone(), follow.namespace.clone()),
             range(follow.span.as_ref()),
@@ -34,8 +28,8 @@ impl Hub {
             return;
         }
         match key.1.filter(|_| follow.namespace.is_empty()) {
-            Some(range) => self.follow_range(id, follow, range, visited),
-            None => self.follow_stream(id, key, follow.from, follow.follow, visited, force),
+            Some(range) => self.follow_range(id, follow, range, forwarded),
+            None => self.follow_stream(id, key, follow.from, follow.follow, forwarded, force),
         }
     }
 
@@ -50,7 +44,7 @@ impl Hub {
     /// Follows `range` in every namespace of the dataset.
     // ponytail: one stream task per subscriber, namespace and range; drive idle namespaces from one task per range if
     // namespace counts grow.
-    fn follow_range(&self, id: u64, follow: pb::Follow, range: (u64, u64), visited: Vec<String>) {
+    fn follow_range(&self, id: u64, follow: pb::Follow, range: (u64, u64), forwarded: bool) {
         let dataset = follow.dataset.clone();
         match self.0.subscribers.lock().unwrap().get_mut(&id) {
             Some(sub) => sub.ranges.insert((dataset.clone(), range)),
@@ -62,7 +56,7 @@ impl Hub {
             // 0 asks for a fresh baseline; a namespace the subscriber has not seen starts at 1.
             let from = follow.from_namespaces.get(&namespace).copied().unwrap_or(1);
             let key = ((dataset.clone(), namespace), Some(range));
-            self.follow_stream(id, key, from, follow.follow, visited.clone(), from == 0);
+            self.follow_stream(id, key, from, follow.follow, forwarded, from == 0);
         }
     }
 
@@ -72,7 +66,7 @@ impl Hub {
         key: StreamKey,
         from: u64,
         follow: u64,
-        visited: Vec<String>,
+        forwarded: bool,
         force: bool,
     ) {
         // Seed the validated cache's lower bound before upstream traffic can arrive.
@@ -105,7 +99,9 @@ impl Hub {
         self.changed();
         let hub = self.clone();
         tokio::spawn(async move {
-            let result = hub.pump(id, key.clone(), generation, visited, force).await;
+            let result = hub
+                .pump(id, key.clone(), generation, forwarded, force)
+                .await;
             if let Err(error) = result {
                 hub.error(id, &key, error);
             }
@@ -126,7 +122,7 @@ impl Hub {
         id: u64,
         key: StreamKey,
         generation: u64,
-        visited: Vec<String>,
+        forwarded: bool,
         force: bool,
     ) -> Result<(), Status> {
         let control = self.local_control(&key.0)?.cloned();
@@ -137,7 +133,7 @@ impl Hub {
         }) else {
             return Ok(());
         };
-        let mut announced = false;
+        let mut announced = None;
         let mut forced = force;
         let mut lease: Option<Arc<RecoveryLease>> = None;
         let mut local_recovery = false;
@@ -162,12 +158,16 @@ impl Hub {
             let Some((from, acked, bootstrap_acked)) = self.current(id, &key, generation) else {
                 return Ok(());
             };
+            let known = self.knows_head(&key.0);
             let h = if let Some(control) = &control {
                 Some(control.head(&key.0.1)?)
             } else {
                 self.source_head(&key.0)
             };
-            if !announced && let Some(head) = h {
+            // Again whenever the head becomes the writer's or stops being it: the subscriber may be a relay (#224).
+            if announced != Some(known)
+                && let Some(head) = h
+            {
                 let ranges = if control.is_some() {
                     Vec::new()
                 } else {
@@ -188,16 +188,19 @@ impl Hub {
                             namespace: key.0.1.clone(),
                             first,
                             last,
-                            head,
+                            // The log may have grown since the head was read.
+                            head: head.max(last),
                             recovered: false,
                             span: span(key.1),
+                            floor: !known,
+                            ..Default::default()
                         }),
                     )
                     .await
                 {
                     return Ok(());
                 }
-                announced = true;
+                announced = Some(known);
             }
             if local_recovery {
                 // Like the writer's lease: acknowledgement progress renews the slot, silence for IDLE gives it up.
@@ -250,11 +253,10 @@ impl Hub {
                         pb::relay_frame::Kind::Range(pb::ReplayRange {
                             dataset: key.0.0.clone(),
                             namespace: key.0.1.clone(),
-                            first: 0,
-                            last: 0,
                             head: target,
                             recovered: true,
                             span: span(key.1),
+                            ..Default::default()
                         }),
                     )
                     .await;
@@ -377,7 +379,7 @@ impl Hub {
                             forced = false;
                             continue;
                         }
-                        self.proxy(id, &key, generation, &visited, forced).await?;
+                        self.proxy(id, &key, generation, forwarded, forced).await?;
                         forced = false;
                         continue;
                     }

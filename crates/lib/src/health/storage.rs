@@ -3,7 +3,8 @@
 //!
 //! - **Quarantine.** `Corruption` marks the engine instance `Unhealthy` at once, as do [`CONSECUTIVE_FAILURES`] I/O or
 //!   unavailability errors in a row, since the extent of the damage is unknown. `Fenced` and `Unsupported` are not
-//!   storage failures.
+//!   storage failures. A failed write quarantines at once when the engine then reports itself unhealthy: one that takes no
+//!   more writes until a restore (#270) could still serve reads, and each would reset the count.
 //! - **Narrowing** (#103 / B-62). A rebuild first verifies the whole instance and discards the damage it finds
 //!   ([`crate::reconciliation::rebuild`]). When every damaged span lies in L2 hash ranges, [`StorageHealth::narrow`] keeps
 //!   only the ranges overlapping them quarantined, and the rest serve again. Calls are then refused by key: those touching
@@ -22,7 +23,8 @@
 //! - **Restarts.** Quarantine is recorded in the engine itself, so a process that stops before its rebuild finishes starts
 //!   quarantined rather than serving damage nothing would notice: the whole instance, or the ranges a narrowed record
 //!   lists. A record that cannot be read as ranges means the whole instance. A rebuild removes it once it validated.
-//!   Recording is best effort, since the failing disk may refuse it.
+//!   Recording is best effort, since the failing disk may refuse it, except in an instance that was emptied: a full rebuild
+//!   writes the record in the same commit that empties it ([`emptied`], #227).
 //!
 //! Processes are per service, so a broken CDN cache disk never marks the same machine's KV node unhealthy.
 
@@ -178,14 +180,14 @@ impl StorageHealth {
     /// Reports a failure of storage that is not a wrapped engine; for one item the caller evicts and refetches, see
     /// [`StorageHealth::report_contained`].
     pub fn report(&self, dataset: &str, layer: &'static str, error: &StorageError) {
-        self.failed(&self.source(dataset, layer), error, false);
+        self.failed(&self.source(dataset, layer), error, false, false);
     }
 
     /// Reports a failure confined to one item that the caller evicts and refetches, such as one CDN artifact whose hash
     /// mismatched (B-30). Corruption then counts toward [`CONSECUTIVE_FAILURES`] like I/O errors, instead of
     /// quarantining the whole source at once; [`StorageHealth::verified`] resets the count.
     pub fn report_contained(&self, dataset: &str, layer: &'static str, error: &StorageError) {
-        self.failed(&self.source(dataset, layer), error, true);
+        self.failed(&self.source(dataset, layer), error, true, false);
     }
 
     /// A non-engine source served a verified read, so its earlier failures are no longer consecutive.
@@ -320,8 +322,8 @@ impl StorageHealth {
         }
     }
 
-    /// Returns whether this failure quarantined the source.
-    fn failed(&self, source: &Source, error: &StorageError, contained: bool) -> bool {
+    /// Returns whether this failure quarantined the source; one that left it `broken` does so at once.
+    fn failed(&self, source: &Source, error: &StorageError, contained: bool, broken: bool) -> bool {
         let (kind, quarantine) = match error {
             StorageError::Corruption(_) => ("corruption", !contained),
             StorageError::IoError(_) => ("io", false),
@@ -333,6 +335,7 @@ impl StorageHealth {
             }
         };
         let quarantine = quarantine
+            || broken
             || source.consecutive.fetch_add(1, Ordering::Relaxed) + 1 >= CONSECUTIVE_FAILURES;
         self.errors
             .get_or_create(&ErrorLabels {
@@ -400,6 +403,15 @@ impl StorageHealth {
 pub fn quarantine(engine: &dyn StorageEngine) -> StorageResult<()> {
     let mut mark = WriteBatch::default();
     mark.set_revision(QUARANTINED, WHOLE);
+    engine.write(mark)
+}
+
+/// Records in an empty `engine` that it replaces one that held data: quarantined whole until a rebuild validated it, with
+/// the whole hash space listed as discarded, so new damage cannot narrow the quarantine to less.
+pub fn emptied(engine: &dyn StorageEngine) -> StorageResult<()> {
+    let mut mark = WriteBatch::default();
+    mark.set_revision(QUARANTINED, WHOLE)
+        .set_revision(format!("{LISTED}{:016x}-{:016x}", 0, 0), 1);
     engine.write(mark)
 }
 
@@ -585,8 +597,35 @@ impl Monitored {
         result
     }
 
+    /// Writes a batch that removes the quarantine record, unless new damage quarantined the source meanwhile. Such damage
+    /// is recorded only after the state changed, which waits for this write: the removal never takes the newer record with
+    /// it (#227).
+    fn release(&self, batch: WriteBatch) -> StorageResult<()> {
+        let written = {
+            let status = self.source.status.lock().unwrap();
+            if status.state == State::Unhealthy {
+                return Err(self.quarantined_error());
+            }
+            self.inner.write(batch)
+        };
+        self.written(written)
+    }
+
+    /// Reports the outcome of a write.
+    fn written(&self, result: StorageResult<()>) -> StorageResult<()> {
+        match &result {
+            Ok(()) => self.health.succeeded(&self.source),
+            Err(error) => self.report(error, self.inner.health().is_err()),
+        }
+        result
+    }
+
     fn failed(&self, error: &StorageError) {
-        if self.health.failed(&self.source, error, false)
+        self.report(error, false);
+    }
+
+    fn report(&self, error: &StorageError, broken: bool) {
+        if self.health.failed(&self.source, error, false, broken)
             && let Err(error) = quarantine(self.inner.as_ref())
         {
             tracing::warn!(%error, "could not record the quarantine; a restart will forget it");
@@ -630,7 +669,11 @@ impl StorageEngine for Monitored {
                 }
             }
         }
-        self.call(|| self.inner.write(batch))
+        if batch.revisions.get(QUARANTINED) == Some(&None) {
+            return self.release(batch);
+        }
+        self.gate(None)?;
+        self.written(self.inner.write(batch))
     }
 
     fn revision(&self, name: &str) -> StorageResult<Option<u64>> {
@@ -673,7 +716,8 @@ impl StorageEngine for Monitored {
     }
 
     fn discard(&self, range: &KeyRange) -> StorageResult<()> {
-        self.call_on(Some(range), || self.inner.discard(range))
+        self.gate(Some(range))?;
+        self.written(self.inner.discard(range))
     }
 }
 

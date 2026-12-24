@@ -358,6 +358,7 @@ fn actor_namespace_records_round_trip() {
         worker: "chat".into(),
         class: "Room".into(),
         kind: Kind::Do as i32,
+        owner: "tenant".into(),
     };
     assert_eq!(
         ActorNamespace::decode_record(&record.encode_to_vec()),
@@ -368,7 +369,14 @@ fn actor_namespace_records_round_trip() {
             format_version: 2,
             ..record.clone()
         },
-        ActorNamespace { kind: 99, ..record },
+        ActorNamespace {
+            kind: 99,
+            ..record.clone()
+        },
+        ActorNamespace {
+            owner: String::new(),
+            ..record
+        },
     ] {
         assert!(matches!(
             ActorNamespace::decode_record(&edit.encode_to_vec()),
@@ -458,6 +466,21 @@ fn validate_event_and_kind_label_contracts() {
         },
         InvokeRequest {
             alarm_ms: Some(10),
+            socket: Some(Box::new(SocketEvent::default())),
+            ..Default::default()
+        },
+        InvokeRequest {
+            close: Some(1),
+            payload: b"hi".to_vec(),
+            ..Default::default()
+        },
+        InvokeRequest {
+            close: Some(1),
+            alarm_ms: Some(10),
+            ..Default::default()
+        },
+        InvokeRequest {
+            close: Some(1),
             socket: Some(Box::new(SocketEvent::default())),
             ..Default::default()
         },

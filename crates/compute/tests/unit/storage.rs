@@ -19,9 +19,9 @@ fn synced_pages_reopen_and_misses_name_their_page() {
     let changes = lock(&first.pages).sync();
     let size = changes
         .iter()
-        .find(|c| c.key == SIZE_KEY)
-        .and_then(|c| c.value.as_deref())
-        .map(|v| u64::from_be_bytes(v.try_into().unwrap()))
+        .find(|(key, _)| key == SIZE_KEY)
+        .and_then(|(_, value)| value.as_deref())
+        .map(|v| u64::from_be_bytes(v.as_slice().try_into().unwrap()))
         .unwrap();
     assert!(size > PAGE as u64, "the table spans several pages");
     assert!(size.is_multiple_of(PAGE as u64));
@@ -33,10 +33,10 @@ fn synced_pages_reopen_and_misses_name_their_page() {
     let mut second = Db::new(size);
     let pages: BTreeMap<u32, Zeroizing<Vec<u8>>> = changes
         .iter()
-        .filter_map(|c| {
+        .filter_map(|(key, value)| {
             Some((
-                u32::from_be_bytes(c.key.as_slice().try_into().ok()?),
-                Zeroizing::new(c.value.clone()?),
+                u32::from_be_bytes(key.as_slice().try_into().ok()?),
+                value.clone()?,
             ))
         })
         .collect();
@@ -181,11 +181,12 @@ fn truncation_emits_page_deletes_and_size_and_can_be_rolled_back() {
         assert!(
             changes
                 .iter()
-                .any(|change| { change.key == page.to_be_bytes() && change.value.is_none() })
+                .any(|(key, value)| { *key == page.to_be_bytes() && value.is_none() })
         );
     }
-    assert!(changes.iter().any(|change| {
-        change.key == SIZE_KEY && change.value == Some((PAGE as u64).to_be_bytes().to_vec())
+    assert!(changes.iter().any(|(key, value)| {
+        *key == SIZE_KEY
+            && value.as_deref().map(Vec::as_slice) == Some(&(PAGE as u64).to_be_bytes())
     }));
     assert_eq!(lock(&pages).cached.len(), 1);
     assert_eq!(PagesVfs.read(&mut file, PAGE, &mut bytes), Ok(0));

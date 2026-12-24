@@ -7,7 +7,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, State};
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use base64::Engine;
@@ -102,15 +102,16 @@ impl Values {
 
     async fn record(&self, tenant: &str, id: &str, minimum: u64) -> Result<Record, Status> {
         let record = self.directory.record(id, minimum).await?;
-        if record.tenant != tenant || namespaces::admit_open(&record).is_err() {
+        if record.tenant != tenant {
             return Err(Status::not_found("namespace not found"));
         }
         Ok(record)
     }
 
     async fn call(&self, record: &Record, operation: Operation) -> Result<Reply, Status> {
+        // The holder limits each namespace's LISTs itself (#223): a permit here is the cell's, shared by all namespaces.
         let _permit =
-            if matches!(operation, Operation::Get(_) | Operation::List(_)) {
+            if matches!(operation, Operation::Get(_)) {
                 Some(self.limiter.acquire(&self.cell).await.map_err(|error| {
                     Status::unavailable(format!("holder read capacity: {error}"))
                 })?)
@@ -325,9 +326,6 @@ impl pb::reads_server::Reads for Values {
         }
         kv::valid_key(&request.key)?;
         let record = self.directory.record(&request.namespace, minimum).await?;
-        if namespaces::admit_open(&record).is_err() {
-            return Err(Status::not_found("namespace not found"));
-        }
         let local = self
             .local(&record, &request.key, request.min_revision)
             .await?;
@@ -873,6 +871,13 @@ fn error_response(error: Status) -> Response {
         tonic::Code::DataLoss | tonic::Code::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
+    if kv::busy(&error) {
+        let mut response = namespaces::err_envelope(StatusCode::TOO_MANY_REQUESTS, error.message());
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return response;
+    }
     namespaces::err_envelope(status, error.message())
 }
 

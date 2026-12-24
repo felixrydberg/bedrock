@@ -225,7 +225,7 @@ impl Instance for Alarm {
             .commit_with_alarm(
                 vec![pb::Change {
                     key: b"fired".to_vec(),
-                    value: Some(vec![1]),
+                    value: Some(vec![1].into()),
                 }],
                 None,
             )
@@ -302,6 +302,33 @@ async fn volume(
     (slot, store, directory, leases)
 }
 
+/// Serves `service`; answers its address.
+async fn serve(service: Actors) -> String {
+    let service = pb::actors_server::ActorsServer::new(service);
+    #[cfg(not(madsim))]
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        address
+    }
+    #[cfg(madsim)]
+    {
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve("10.9.0.1:7100".parse().unwrap())
+                .await
+                .unwrap();
+        });
+        "10.9.0.1:7100".into()
+    }
+}
+
 async fn scenario() -> Vec<&'static str> {
     let (a, store, directory, leases) = volume(0).await;
     let (b, _, _, _) = volume(1).await;
@@ -341,32 +368,7 @@ async fn scenario() -> Vec<&'static str> {
         Arc::new(RustExecutor::new([])),
         crypto.clone(),
     );
-    #[cfg(not(madsim))]
-    let address = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap().to_string();
-        tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(pb::actors_server::ActorsServer::new(Actors::new(
-                    host.clone(),
-                    holder,
-                )))
-                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
-        );
-        address
-    };
-    #[cfg(madsim)]
-    let address = {
-        let service = Actors::new(host.clone(), holder);
-        tokio::spawn(async move {
-            tonic::transport::Server::builder()
-                .add_service(pb::actors_server::ActorsServer::new(service))
-                .serve("10.9.0.1:7100".parse().unwrap())
-                .await
-                .unwrap();
-        });
-        "10.9.0.1:7100".into()
-    };
+    let address = serve(Actors::new(host.clone(), holder)).await;
     let mut scanner = Scanner::new(
         store,
         Arc::new(First),
@@ -393,6 +395,18 @@ async fn scenario() -> Vec<&'static str> {
         0,
         "pending future alarm kept actor in memory"
     );
+    // #243: a call that names the sleeping actor as another kind is refused and leaves its alarm to fire.
+    for kind in [Kind::Do, Kind::Workflow] {
+        let wrong = pb::Actor {
+            kind: kind as i32,
+            ..target.clone()
+        };
+        match host.acquire(&wrong).await {
+            Err(Error::Unsupported(detail)) => assert_eq!(detail, "no actor namespace ns"),
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("a cron actor woke as another kind"),
+        }
+    }
     let until = bedrock_lib::monotonic_now()
         + Duration::from_millis(at.saturating_sub(now_ms()))
         + Duration::from_secs(3);
@@ -554,7 +568,7 @@ impl Instance for HungAlarm {
                 biased;
                 _ = self.storage.commit(vec![pb::Change {
                     key: b"cancelled".to_vec(),
-                    value: Some(vec![1]),
+                    value: Some(vec![1].into()),
                 }]) => panic!("a storage commit completed without yielding to its volume RPCs"),
                 () = std::future::ready(()) => {}
             }
@@ -691,6 +705,100 @@ async fn expired_acquire_cancels_a_hung_wake_alarm() {
         .unwrap();
 }
 
+/// Its alarm runs longer than a Wake waits.
+struct SlowAlarm {
+    storage: Storage,
+    started: Arc<tokio::sync::Notify>,
+    /// Alarm runs started and committed.
+    runs: Arc<(AtomicUsize, AtomicUsize)>,
+}
+
+#[async_trait]
+impl Instance for SlowAlarm {
+    async fn invoke(&mut self, request: Vec<u8>) -> Result<Vec<u8>, Error> {
+        // Holds the input gate, so a Wake sent meanwhile is queued there before the holder's own timer.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let at = u64::from_be_bytes(request.try_into().unwrap());
+        self.storage.commit_with_alarm(Vec::new(), Some(at)).await?;
+        Ok(Vec::new())
+    }
+
+    async fn alarm(&mut self, _: u64) -> Result<(), Error> {
+        self.runs.0.fetch_add(1, Ordering::SeqCst);
+        self.started.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        self.storage.commit_with_alarm(Vec::new(), None).await?;
+        self.runs.1.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// #121 / S-13: a Wake waits 5 s, less than a cron run may take. Giving up on it leaves its run going.
+async fn abandoned_wake_scenario() {
+    let (a, _, _, _) = volume(0).await;
+    let (b, _, _, _) = volume(1).await;
+    let (c, _, _, _) = volume(2).await;
+    let admin = Admin::new();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let runs = Arc::<(AtomicUsize, AtomicUsize)>::default();
+    let handler: Handler = {
+        let (started, runs) = (started.clone(), runs.clone());
+        Arc::new(move |_, storage| {
+            Box::new(SlowAlarm {
+                storage,
+                started: started.clone(),
+                runs: runs.clone(),
+            })
+        })
+    };
+    let holder = pb::Holder {
+        cell: "cell".into(),
+        host: "compute".into(),
+    };
+    let host = ActorHost::new(
+        &admin,
+        "cell",
+        "dc",
+        Host::start(Arc::new(Peers::new(&admin)), holder.clone()),
+        Arc::new(Fixed([a, b, c])),
+        Arc::new(RustExecutor::new([(Kind::Cron, handler)])),
+        Arc::new(RustExecutor::new([])),
+        test_actor_crypto().await,
+    );
+    let gateway = Direct(serve(Actors::new(host.clone(), holder)).await);
+    let target = actor('i');
+    let awake = host.acquire(&target).await.unwrap();
+    let at = now_ms();
+    let wake = {
+        let target = target.clone();
+        tokio::spawn(async move { gateway.wake(target, at).await })
+    };
+    awake.invoke(at.to_be_bytes().to_vec()).await.unwrap();
+    started.notified().await;
+    wake.abort();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let count = |n: &AtomicUsize| n.load(Ordering::SeqCst);
+    assert_eq!((count(&runs.0), count(&runs.1)), (1, 1));
+}
+
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn an_abandoned_wake_leaves_its_run_going() {
+    abandoned_wake_scenario().await;
+}
+
+#[cfg(madsim)]
+#[madsim::test]
+async fn an_abandoned_wake_leaves_its_run_going() {
+    madsim::runtime::Handle::current()
+        .create_node()
+        .ip("10.9.0.1".parse().unwrap())
+        .build()
+        .spawn(abandoned_wake_scenario())
+        .await
+        .unwrap();
+}
+
 #[cfg(not(madsim))]
 #[tokio::test]
 async fn alarms_sleep_wake_clear_and_retry_after_handler_failure() {
@@ -729,5 +837,247 @@ fn alarms_sleep_wake_clear_and_retry_after_handler_failure_and_replay() {
         let trace = run(seed);
         assert_eq!(trace, run(seed), "seed {seed} changed alarm trace");
         println!("actor alarms seed {seed}: {trace:?}");
+    }
+}
+
+/// #122 / S-14: a workflow under a real workerd, on real volume services.
+#[cfg(all(unix, not(madsim)))]
+mod workflow {
+    use bedrock_compute::sandbox::workerd::Workerd;
+    use bedrock_compute::sandbox::{SandboxExecutor, Services, WorkerdConfig};
+    use bedrock_lib::actors::ActorNamespace;
+    use bedrock_lib::cdn::Hash;
+    use bedrock_lib::deploy::Deployment;
+    use prost::Message;
+    use prost::bytes::Bytes;
+
+    use super::*;
+
+    const BUNDLE: &str = r#"
+import { WorkflowEntrypoint } from "cloudflare:workers";
+export class Sleeper extends WorkflowEntrypoint {
+  async run(event, step) {
+    const token = await step.do("token", async () => {
+      await new Promise((done) => setTimeout(done, 3000));
+      return crypto.randomUUID();
+    });
+    await step.sleep("nap", event.payload);
+    return { token, woke: Date.now() };
+  }
+}
+"#;
+
+    struct Platform;
+
+    #[async_trait]
+    impl Services for Platform {
+        async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
+            Ok(ActorNamespace {
+                format_version: 1,
+                worker: "w".into(),
+                class: "Sleeper".into(),
+                kind: Kind::Workflow as i32,
+                owner: "tenant".into(),
+            })
+        }
+        async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
+            Ok(("d".into(), 0))
+        }
+        async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+            Ok(Deployment {
+                bundle: Hash::of(BUNDLE.as_bytes()).0.to_vec(),
+                owner: "tenant".into(),
+                ..Default::default()
+            })
+        }
+        async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
+            Ok(Bytes::from_static(BUNDLE.as_bytes()))
+        }
+        async fn call(&self, _: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
+            unreachable!()
+        }
+    }
+
+    fn compute(
+        binary: std::path::PathBuf,
+        name: &str,
+        slots: [Slot; 3],
+        crypto: Arc<ActorCrypto>,
+    ) -> (ActorHost, pb::Holder, std::path::PathBuf) {
+        let admin = Admin::new();
+        let holder = pb::Holder {
+            cell: "cell".into(),
+            host: name.into(),
+        };
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let sandbox = Workerd::new(WorkerdConfig {
+            binary,
+            dir: dir.clone(),
+            compatibility_date: "2025-09-01".into(),
+        });
+        let host = ActorHost::new(
+            &admin,
+            "cell",
+            "dc",
+            Host::start(Arc::new(Peers::new(&admin)), holder.clone()),
+            Arc::new(Fixed(slots)),
+            Arc::new(RustExecutor::new([])),
+            Arc::new(SandboxExecutor::new(
+                Arc::new(sandbox),
+                Arc::new(Platform),
+                {
+                    let client = Arc::new(bedrock_lib::client::Client::new(
+                        &admin,
+                        Arc::new(Peers::new(&admin)),
+                        Vec::new(),
+                        String::new(),
+                    ));
+                    let provider = Arc::new(
+                        bedrock_lib::crypto::sim::SimKeyProvider::new("sim").with_region("eu"),
+                    );
+                    let providers = Arc::new(
+                        bedrock_lib::crypto::RegionKeyProviders::new().with_region("eu", provider),
+                    );
+                    let cache = Arc::new(bedrock_lib::crypto::cache::DekCache::new(
+                        bedrock_lib::crypto::cache::DekCacheConfig::default(),
+                    ));
+                    Arc::new(bedrock_lib::crypto::secrets::WorkerSecretResolver::new(
+                        client, cache, providers, "eu",
+                    ))
+                },
+            )),
+            crypto,
+        );
+        (host, holder, dir)
+    }
+
+    async fn call(host: &ActorHost, name: &str, args: &str) -> Result<String, Error> {
+        let actor = pb::Actor {
+            kind: Kind::Workflow as i32,
+            ..actor('w')
+        };
+        let awake = host.acquire(&actor).await.unwrap();
+        let request = pb::InvokeRequest {
+            actor: Some(actor),
+            payload: args.into(),
+            owner: "tenant".into(),
+            rpc: name.into(),
+            ..Default::default()
+        };
+        let reply = pb::HttpResponse::decode(awake.request(request).await?.as_slice()).unwrap();
+        Ok(String::from_utf8(reply.body).unwrap())
+    }
+
+    async fn method(host: &ActorHost, name: &str, args: &str) -> String {
+        call(host, name, args).await.unwrap()
+    }
+
+    /// `name`'s value in an encoded status.
+    fn field<'a>(status: &'a str, name: &str) -> &'a str {
+        let from = status.split_once(&format!("[\"{name}\",")).unwrap().1;
+        from.split_once(']').unwrap().0
+    }
+
+    // A real workerd needs the real file system.
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn a_sleeping_workflow_wakes_on_time_after_its_host_died() {
+        let named = std::env::var_os("BEDROCK_WORKERD").map(std::path::PathBuf::from);
+        let Some(binary) = named.or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .map(|dir| dir.join("workerd"))
+                .find(|path| path.is_file())
+        }) else {
+            eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
+            return;
+        };
+        let runtime = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let (volumes, first) = (runtime(), runtime());
+        let ((a, store, directory, leases), b, c) =
+            volumes.block_on(async { (volume(0).await, volume(1).await.0, volume(2).await.0) });
+        let crypto = volumes.block_on(test_actor_crypto());
+        let slots = [a, b, c];
+        let nap = 9_000;
+        let (dead, slept) = first.block_on(async {
+            let (host, _, dir) = compute(binary.clone(), "bwfa", slots.clone(), crypto.clone());
+            method(&host, "create", &format!(r#"["a",["one",{nap}]]"#)).await;
+            let until = bedrock_lib::monotonic_now() + Duration::from_secs(8);
+            let mut refused = 0;
+            loop {
+                let asked = bedrock_lib::monotonic_now();
+                match call(&host, "status", r#"["a",[]]"#).await {
+                    Ok(status) if status.contains("\"waiting\"") => {
+                        assert!(refused > 0, "no status met the running step");
+                        return (dir, now_ms());
+                    }
+                    Ok(_) => {}
+                    // Behind the running step, for a second only.
+                    Err(Error::Handler(detail)) => {
+                        assert!(
+                            detail.contains("the event waited for the object"),
+                            "{detail}"
+                        );
+                        assert!(asked.elapsed() < Duration::from_secs(2));
+                        refused += 1;
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+                assert!(bedrock_lib::monotonic_now() < until, "it never slept");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        // Its heartbeats end with it, and it releases nothing.
+        first.shutdown_background();
+        volumes.block_on(async {
+            let (host, holder, dir) = compute(binary, "bwfb", slots, crypto);
+            // #243: the slots know the sleeping instance as a workflow.
+            let wrong = pb::Actor {
+                kind: Kind::Do as i32,
+                ..actor('w')
+            };
+            match host.acquire(&wrong).await {
+                Err(Error::Unsupported(detail)) => assert_eq!(detail, "no actor namespace ns"),
+                Err(other) => panic!("{other}"),
+                Ok(_) => panic!("a workflow woke as a Durable Object"),
+            }
+            let address = serve(Actors::new(host.clone(), holder)).await;
+            let mut scanner = Scanner::new(
+                store,
+                Arc::new(First),
+                Arc::new(Direct(address)),
+                "volume-0",
+                leases,
+            );
+            // Nothing but the alarm wakes it.
+            while host.awake().await == 0 {
+                assert!(now_ms() < slept + nap + 5_000, "it never woke");
+                scanner.tick(&directory).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let status = loop {
+                let status = method(&host, "status", r#"["a",[]]"#).await;
+                if status.contains("\"complete\"") {
+                    break status;
+                }
+                assert!(now_ms() < slept + nap + 5_000, "it never ended: {status}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            let woke: u64 = field(&status, "woke").parse().unwrap();
+            // The sleep began at most a status poll and its wake before `slept`.
+            assert!(
+                (slept + nap - 2_000..slept + nap + 2_000).contains(&woke),
+                "slept from {slept} for {nap} ms and woke at {woke}"
+            );
+            drop(host);
+            for dir in [dead, dir] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        });
     }
 }

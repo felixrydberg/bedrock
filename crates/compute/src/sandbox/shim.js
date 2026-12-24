@@ -3,27 +3,62 @@
 // instantiated here, one per class and ID; workerd's own Durable Object storage is unused, so all state lives in the
 // host's volume-backed SQLite.
 //
-// Differences from Cloudflare: `ctx.storage.sql.exec` is async; `sql.batch` runs statements in one transaction and
-// `transaction()` is refused; a Durable Object's KV values are JSON, not structured clones; stubs offer `fetch`, not JS
-// RPC; D1 bindings (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`; KV bindings
-// (#191 / S-24) take no `cacheTtl`. `ASSETS` (#188 / S-21) takes a path too, and answers no `ETag` or `Cache-Control`;
+// Differences from Cloudflare: `ctx.getWebSockets()` is async and leaves out sockets whose Gateway does not answer;
+// a client's WebSocket is only ever accepted with `ctx.acceptWebSocket()`, one per request, by the object whose 101 the
+// client gets, as `accept()` would keep the object awake (#267); an attachment holds what a method call can; an event sends when it ends, so
+// one that fails, or that sends more than the host allows one event, sends nothing, and a failed WebSocket handler closes
+// its socket (#190 / S-23). `ctx.storage.sql.exec` is async; `sql.batch` runs statements in one transaction and
+// `transaction()` is refused; a Durable Object's KV values are JSON, not structured clones; stubs call methods
+// with plain data only: no functions, streams, stubs, class instances or cycles, and no property reads (#192 / S-25);
+// D1 bindings (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`; KV bindings
+// (#191 / S-24) take no `cacheTtl`; for workflows (#122 / S-14), see `Workflow`. `ASSETS` (#188 / S-21) takes a path too, and answers no `ETag` or `Cache-Control`;
 // its body ends with its event, and a `fetch` past what one event may leave unread (64 MiB held by the host) throws.
 // Its path is a URL's, as on Cloudflare and in browsers, so `/a/../b` and `/a\b` name `/b` and `/a/b`; the Gateway
 // takes a request's path as sent, which differs only for a client that sends such a path unparsed.
 
 import * as user from "./user.js";
+import { DurableObject, WorkerEntrypoint, WorkflowEntrypoint } from "cloudflare:workers";
 import { createHash } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { Buffer } from "node:buffer";
 
 const objects = new Map();
 const ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
 const NULL_BODY = [101, 204, 205, 304];
+// Marks a 101 between this shim and its host (`workerd.rs`'s `UPGRADED`), as workerd sends none for a plain request.
+const UPGRADED = "bedrock-upgraded";
 // The most a response may hold (`kv::MAX_MESSAGE_BYTES`): the host refuses more once it has it all.
 const MAX_RESPONSE = 256 << 20;
 // The most a KV value may hold (`kv::MAX_VALUE`), which the host checks too.
 const MAX_KV_VALUE = 25 << 20;
 // The call whose code is running: work an event left behind keeps its own call, so it never acts as a later event.
 const current = new AsyncLocalStorage();
+
+// workerd's base classes refuse any context but its own, and the shim hands out its own: a subclass is re-parented onto
+// a base that takes it, which still passes `instanceof`.
+const BASES = [DurableObject, WorkerEntrypoint, WorkflowEntrypoint].map((real) => {
+  function base(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+  Object.setPrototypeOf(base.prototype, real.prototype);
+  return [real, base];
+});
+
+WebSocket.prototype.accept = () => {
+  throw new Error("accept() is not supported: a Durable Object accepts a WebSocket with ctx.acceptWebSocket()");
+};
+
+function construct(Class, ...args) {
+  for (let c = Class; c; c = Object.getPrototypeOf(c)) {
+    for (const [real, base] of BASES) {
+      if (Object.getPrototypeOf(c) !== real) continue;
+      Object.setPrototypeOf(c, base);
+      Object.setPrototypeOf(c.prototype, base.prototype);
+    }
+  }
+  return new Class(...args);
+}
 
 function caller() {
   const call = current.getStore();
@@ -34,24 +69,42 @@ function caller() {
 export default {
   async fetch(request, env) {
     const meta = JSON.parse(request.headers.get("bedrock-call"));
+    // The host's watchdog: answering says the isolate is not stalled.
+    if (meta.ping) return new Response();
     if (meta.release) {
       objects.delete(objectKey(meta.target.object));
       return new Response(null, { status: 204 });
     }
-    const call = { id: meta.id, host: env.HOST, pending: [] };
+    const call = { id: meta.id, host: env.HOST, pending: [], effects: [], undo: [], upgrade: meta.upgrade };
     try {
       const response = await current.run(call, () => dispatch(meta, request, env.BEDROCK, call));
       const status = response?.status ?? 204;
+      if (status === 101 && !call.accepted && !passed.has(response.webSocket)) {
+        throw new TypeError("a 101 answer needs the WebSocket of an object's answer, or one accepted with ctx.acceptWebSocket()");
+      }
       const body = NULL_BODY.includes(status) || !response.body ? null : await bounded(response);
       // The output gate: the response leaves only after every op of this call has finished.
       await settle(call);
       // A blockConcurrencyWhile callback this call started failed: the object is reset, and the event fails.
       if (call.failed) throw call.failed.reason;
-      const out = new Response(body, { status, headers: response?.headers });
+      call.ended = true;
+      // Accepted, but the client gets another answer: it never becomes a socket.
+      if (status !== 101) call.accepted?.drop();
+      const accept = status === 101 ? call.accepted?.tags : undefined;
+      if (accept || call.effects.length) await op(call, { op: "socket_effects", effects: call.effects, accept });
+      const out = new Response(body, { status: status === 101 ? 200 : status, headers: response?.headers });
+      // Headers for one hop only. workerd drops `connection` itself, so the host cannot see what it names.
+      for (const name of out.headers.get("connection")?.match(/[\w!#$%&'*+.^`|~-]+/g) ?? []) out.headers.delete(name);
       out.headers.delete("bedrock-error");
+      out.headers.delete(UPGRADED);
+      if (status === 101) out.headers.set(UPGRADED, "1");
       return out;
     } catch (error) {
       await settle(call);
+      // Its effects are dropped, so its sockets are again as before it.
+      call.ended = true;
+      for (const undo of call.undo.reverse()) undo();
+      call.accepted?.drop();
       return new Response(String(error?.stack ?? error), { status: 500, headers: { "bedrock-error": "1" } });
     }
   },
@@ -78,15 +131,28 @@ async function dispatch(meta, request, settings, call) {
   const object = meta.target.object;
   if (!object) {
     const ctx = { waitUntil: (p) => wait(call, p), passThroughOnException() {} };
-    return user.default.fetch(customerRequest(meta, request), makeEnv(settings, () => call), ctx);
+    const env = makeEnv(settings, () => call);
+    // A `WorkerEntrypoint` class, or an object of handlers.
+    const worker = typeof user.default === "function" ? construct(user.default, ctx, env) : user.default;
+    if (meta.queue) return consume(worker, meta.queue, request, env, ctx, call);
+    if (!meta.scheduled) return worker.fetch(customerRequest(meta, request), env, ctx);
+    const { cron, time: scheduledTime } = meta.scheduled;
+    await worker.scheduled({ cron, scheduledTime, type: "scheduled", noRetry() {} }, env, ctx);
+    return undefined;
   }
   const key = objectKey(object);
   let o = objects.get(key);
   if (!o) {
     const Class = user[object.class];
     if (typeof Class !== "function") throw new Error(`the bundle exports no class ${object.class}`);
-    o = { key, ready: Promise.resolve(), blocking: 0 };
-    const instance = new Class(state(o, object.id), makeEnv(settings, caller));
+    // Fails the event, whose alarm stays: a rollback then finds the object as it was.
+    if (Class.prototype instanceof WorkflowEntrypoint !== object.workflow) {
+      throw new Error(`the class ${object.class} is ${object.workflow ? "not " : ""}a workflow`);
+    }
+    o = { key, ready: Promise.resolve(), blocking: 0, sockets: new Map() };
+    const args = [state(o, object.id), makeEnv(settings, caller)];
+    const instance =
+      object.workflow ? construct(Workflow, ...args, Class) : construct(Class, ...args);
     o.instance = instance;
     objects.set(key, o);
   }
@@ -103,11 +169,314 @@ async function dispatch(meta, request, settings, call) {
     if (objects.get(key) === o) objects.delete(key);
     throw error;
   }
+  if (meta.rpc != null) return invoke(o.instance, meta.rpc, await request.text());
   if (meta.alarm != null) {
     await o.instance.alarm?.({ retryCount: 0 });
     return undefined;
   }
+  if (meta.socket) return socketEvent(o, meta.socket, await request.arrayBuffer());
   return o.instance.fetch(customerRequest(meta, request));
+}
+
+// `SocketEvent.Kind` of `volume.proto`.
+const MESSAGE = 1;
+const CLOSE = 2;
+
+async function socketEvent(o, { id, kind, text, attachment, tags, code, reason }, data) {
+  const ws = socket(o, id, attachment, tags);
+  if (kind === MESSAGE) {
+    await o.instance.webSocketMessage?.(ws, text ? new TextDecoder("utf-8", { ignoreBOM: true }).decode(data) : data);
+    return;
+  }
+  // The Gateway has dropped it: nothing more can be sent, and closing it again does nothing.
+  ws.readyState = WebSocket.CLOSED;
+  o.sockets.delete(id);
+  if (kind === CLOSE) await o.instance.webSocketClose?.(ws, code, reason, true);
+  else await o.instance.webSocketError?.(ws, new Error("the WebSocket was lost"));
+}
+
+// The WebSockets of the objects' 101 answers: a Worker may wrap such an answer, but not replace its socket.
+const passed = new WeakSet();
+
+// The tags of each socket the object holds.
+const tagged = new WeakMap();
+
+// `ctx.acceptWebSocket`: `ws` becomes the object's socket for the client of this request, once the event ends with a 101.
+function accept(o, call, ws, tags = []) {
+  if (!(ws instanceof WebSocket)) throw new TypeError("acceptWebSocket() takes a WebSocket of a WebSocketPair");
+  if (!call.upgrade) throw new Error("this request is not a WebSocket upgrade");
+  if (call.accepted) throw new Error("this request's WebSocket is already accepted");
+  if (tagged.has(ws)) throw new Error("this WebSocket is already accepted");
+  // `websockets::tags`, which the host checks too.
+  if (!Array.isArray(tags) || tags.length > 10) throw new TypeError("a WebSocket has at most 10 tags");
+  tags = [...new Set(tags.map((tag) => String(tag).toWellFormed()))];
+  if (tags.some((tag) => tag.length > 256)) throw new TypeError("a tag has at most 256 characters");
+  const id = call.upgrade;
+  socket(o, id, "", tags, ws);
+  call.accepted = {
+    ws,
+    tags,
+    drop() {
+      ws.readyState = WebSocket.CLOSED;
+      o.sockets.delete(id);
+    },
+  };
+}
+
+// Cloudflare's limit, and `websockets::Limits`' default.
+const MAX_ATTACHMENT = 2048;
+
+// The object's socket `id`: one per wake, so it can key a Map. `attachment` is the Gateway's; one set in this wake is
+// newer than any that comes with a later event, so a known socket keeps its own. `ws` is the one the object accepted.
+function socket(o, id, attachment, tags, accepted) {
+  let ws = o.sockets.get(id);
+  if (ws) return ws;
+  const stage = (effect) => {
+    const call = caller();
+    if (call.ended) throw new Error("the event has finished");
+    if (effect) call.effects.push([id, effect]);
+    const before = [ws.readyState, attachment];
+    call.undo.push(() => ([ws.readyState, attachment] = before));
+  };
+  const own = {
+    readyState: WebSocket.OPEN,
+    send(message) {
+      if (ws.readyState !== WebSocket.OPEN) throw new TypeError("the WebSocket is closed");
+      if (message instanceof ArrayBuffer) message = new Uint8Array(message);
+      if (ArrayBuffer.isView(message)) {
+        stage({ blob: [...new Uint8Array(message.buffer, message.byteOffset, message.byteLength)] });
+      } else {
+        stage({ text: String(message).toWellFormed() });
+      }
+    },
+    close(code = 1000, reason = "") {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      // `websockets::close`.
+      const valid = (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999);
+      reason = String(reason).toWellFormed();
+      if (!Number.isInteger(code) || !valid || Buffer.byteLength(reason) > 123) {
+        throw new TypeError("invalid WebSocket close code or reason");
+      }
+      stage({ close: { code, reason } });
+      ws.readyState = WebSocket.CLOSING;
+    },
+    serializeAttachment(value) {
+      const text = encode(value);
+      if (Buffer.byteLength(text) > MAX_ATTACHMENT) throw new Error(`an attachment holds at most ${MAX_ATTACHMENT} bytes`);
+      // On a closed socket only this object sees it, and a failed event still takes it back.
+      stage(ws.readyState === WebSocket.OPEN && { attachment: text });
+      attachment = text;
+    },
+    deserializeAttachment() {
+      return attachment ? decode(attachment) : null;
+    },
+  };
+  ws = accepted ?? {};
+  // Defined, as an assignment would reach workerd's own accessors of a real WebSocket.
+  for (const [name, value] of Object.entries(own)) {
+    Object.defineProperty(ws, name, { value, writable: true, enumerable: true, configurable: true });
+  }
+  tagged.set(ws, tags);
+  o.sockets.set(id, ws);
+  return ws;
+}
+
+// One batch for `queue()`; answers one outcome per message. A thrown handler retries every message it did not `ack`.
+async function consume(worker, queue, request, env, ctx, call) {
+  const bytes = new Uint8Array(await request.arrayBuffer());
+  let at = 0;
+  let all;
+  const decided = queue.messages.map(() => undefined);
+  // Always whole seconds in range: one bad delay must not cost the batch its outcomes.
+  const delayOf = (options) =>
+    options?.delaySeconds == null ? null : Math.min(Math.max(Math.trunc(options.delaySeconds) || 0, 0), 86400);
+  const messages = queue.messages.map((m, i) => {
+    const raw = bytes.slice(at, (at += m.len));
+    const text = () => new TextDecoder().decode(raw);
+    const body = m.type === "bytes" ? raw.buffer : m.type === "text" ? text() : JSON.parse(text());
+    return {
+      id: m.id,
+      timestamp: new Date(m.time),
+      attempts: m.attempts,
+      body,
+      // The first call on a message wins, and one on the message beats `ackAll` or `retryAll`.
+      ack() {
+        decided[i] ??= { ack: true, delay_s: null };
+      },
+      retry(options) {
+        decided[i] ??= { ack: false, delay_s: delayOf(options) };
+      },
+    };
+  });
+  const batch = {
+    queue: queue.name,
+    messages,
+    ackAll() {
+      all ??= { ack: true, delay_s: null };
+    },
+    retryAll(options) {
+      all ??= { ack: false, delay_s: delayOf(options) };
+    },
+  };
+  let failed = false;
+  // `waitUntil` work is awaited also when the handler throws, or the `ack` and `retry` it calls would be lost.
+  for (const step of [() => worker.queue(batch, env, ctx), () => settle(call)]) {
+    try {
+      await step();
+    } catch (error) {
+      failed = true;
+      console.error(error?.stack ?? error);
+    }
+  }
+  const otherwise = { ack: !failed, delay_s: null };
+  return Response.json(decided.map((outcome) => outcome ?? all ?? otherwise));
+}
+
+// Names a stub never calls on an object: the handlers, and what an `await` of a stub would ask for.
+const RESERVED = ["constructor", "fetch", "alarm", "webSocketMessage", "webSocketClose", "webSocketError", "dup", "then"];
+
+// The object's side of a stub's method call. A thrown error is the caller's to handle: the event succeeded.
+async function invoke(instance, name, args) {
+  let out;
+  try {
+    // As on Cloudflare, only a `DurableObject` has methods to call, and only its class's, not the instance's fields.
+    if (!(instance instanceof DurableObject)) {
+      throw new TypeError("the object's class does not extend DurableObject, which a method call needs");
+    }
+    let method;
+    for (let p = Object.getPrototypeOf(instance); p && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
+      const found = Object.getOwnPropertyDescriptor(p, name);
+      if (!found) continue;
+      method = found.value;
+      break;
+    }
+    if (RESERVED.includes(name) || typeof method !== "function") {
+      throw new TypeError(`the object has no method "${name}"`);
+    }
+    const given = decode(args);
+    if (!Array.isArray(given)) throw new TypeError("not a method call's arguments");
+    out = encode({ value: await method.apply(instance, given) });
+  } catch (error) {
+    out = encode({ error: error instanceof Error ? error : new Error(String(error)) });
+  }
+  return new Response(out);
+}
+
+// Values between a stub and its object (S-25), and socket attachments (S-23). Every value that is not a JSON scalar is
+// `[tag, ...]`, objects included, so no key or string of the caller's is ever taken for a tag. Both sides check the
+// limits: the other isolate's code can send what it likes.
+const MAX_RPC = 32 << 20;
+const MAX_DEPTH = 64;
+const ERRORS = { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError };
+const VIEWS = {
+  ArrayBuffer,
+  DataView,
+  Int8Array,
+  Uint8Array,
+  Uint8ClampedArray,
+  Int16Array,
+  Uint16Array,
+  Int32Array,
+  Uint32Array,
+  Float16Array,
+  Float32Array,
+  Float64Array,
+  BigInt64Array,
+  BigUint64Array,
+};
+
+function refused(what) {
+  return new DOMException(what, "DataCloneError");
+}
+
+function encode(value) {
+  const open = new Set();
+  let size = 0;
+  const count = (length) => {
+    // Before the whole text is built.
+    if ((size += length) > MAX_RPC) throw refused("a method call carries at most 32 MiB");
+  };
+  const walk = (v, depth) => {
+    count(8);
+    if (v === null || typeof v === "boolean") return v;
+    if (typeof v === "string") {
+      count(v.length);
+      return v;
+    }
+    if (typeof v === "number") return Number.isFinite(v) && !Object.is(v, -0) ? v : ["n", Object.is(v, -0) ? "-0" : String(v)];
+    if (v === undefined) return ["u"];
+    if (typeof v === "bigint") return ["i", String(v)];
+    if (typeof v !== "object") throw refused(`a ${typeof v} cannot be cloned`);
+    if (depth >= MAX_DEPTH) throw refused(`a method call nests at most ${MAX_DEPTH} values`);
+    if (open.has(v)) throw refused("a cycle cannot be cloned");
+    open.add(v);
+    const inner = (x) => walk(x, depth + 1);
+    const proto = Object.getPrototypeOf(v);
+    let out;
+    if (Array.isArray(v)) out = ["a", Array.from(v, inner)];
+    else if (proto === Object.prototype || proto === null) out = ["o", Object.entries(v).map(([k, x]) => [inner(k), inner(x)])];
+    else if (v instanceof Date) out = ["d", inner(v.getTime())];
+    else if (v instanceof Map) out = ["m", Array.from(v, ([k, x]) => [inner(k), inner(x)])];
+    else if (v instanceof Set) out = ["s", Array.from(v, inner)];
+    else if (v instanceof Error) out = ["e", inner(String(v.name)), inner(String(v.message)), inner(v.stack)];
+    else if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) {
+      const bytes = v instanceof ArrayBuffer ? Buffer.from(v) : Buffer.from(v.buffer, v.byteOffset, v.byteLength);
+      count((bytes.byteLength * 4) / 3);
+      const kind = v instanceof ArrayBuffer ? "ArrayBuffer" : (v[Symbol.toStringTag] ?? "Uint8Array");
+      out = ["b", kind, bytes.toString("base64")];
+    } else throw refused(`an instance of ${v.constructor?.name} cannot be cloned`);
+    open.delete(v);
+    return out;
+  };
+  return JSON.stringify(walk(value, 0));
+}
+
+function decode(text) {
+  if (text.length > MAX_RPC) throw refused("a method call carries at most 32 MiB");
+  const bad = () => new TypeError("not a method call's encoding");
+  const walk = (v, depth) => {
+    if (v === null || ["boolean", "string", "number"].includes(typeof v)) return v;
+    if (!Array.isArray(v)) throw bad();
+    if (depth > MAX_DEPTH) throw refused(`a method call nests at most ${MAX_DEPTH} values`);
+    const inner = (x) => walk(x, depth + 1);
+    const pair = ([k, x]) => [inner(k), inner(x)];
+    const [tag, a, b, c] = v;
+    switch (tag) {
+      case "u":
+        return undefined;
+      case "n":
+        return Number(a);
+      case "i":
+        return BigInt(a);
+      case "a":
+        return a.map(inner);
+      // `fromEntries` defines each key on the object itself, `__proto__` too.
+      case "o":
+        return Object.fromEntries(a.map(pair));
+      case "d":
+        return new Date(inner(a));
+      case "m":
+        return new Map(a.map(pair));
+      case "s":
+        return new Set(a.map(inner));
+      case "e": {
+        const name = inner(a);
+        const error = new (Object.hasOwn(ERRORS, name) ? ERRORS[name] : Error)(inner(b));
+        error.name = name;
+        error.stack = inner(c);
+        return error;
+      }
+      case "b": {
+        if (!Object.hasOwn(VIEWS, a)) throw bad();
+        // A copy of its own: a `Buffer` is a slice of a shared pool.
+        const bytes = new Uint8Array(Buffer.from(b, "base64")).buffer;
+        return a === "ArrayBuffer" ? bytes : new VIEWS[a](bytes);
+      }
+      default:
+        throw bad();
+    }
+  };
+  return walk(JSON.parse(text), 0);
 }
 
 // One instance per wake of an object (`Target::Object.instance`), dropped when the wake ends.
@@ -118,6 +487,7 @@ function objectKey(object) {
 function customerRequest(meta, request) {
   const headers = new Headers(request.headers);
   headers.delete("bedrock-call");
+  if (meta.upgrade) headers.set("upgrade", "websocket");
   const body = ["GET", "HEAD"].includes(request.method) ? undefined : request.body;
   return new Request(meta.url, { method: request.method, headers, body });
 }
@@ -156,9 +526,36 @@ function makeEnv(settings, call) {
     if (binding.durable_object) env[binding.name] = namespace(binding, call);
     if (binding.d1) env[binding.name] = database(binding, call);
     if (binding.kv) env[binding.name] = kvNamespace(binding, call);
+    if (binding.workflow) env[binding.name] = workflow(binding, call);
+    if (binding.queue) env[binding.name] = producer(binding, call);
     if (binding.assets) env[binding.name] = assets(binding, call);
   }
   return env;
+}
+
+// A queue binding: `send` and `sendBatch` resolve once the queue has committed the messages.
+function producer(binding, call) {
+  const encode = (body, options) => {
+    const type = options?.contentType ?? "json";
+    let bytes;
+    if (type === "bytes") {
+      bytes = ArrayBuffer.isView(body) ? new Uint8Array(body.buffer, body.byteOffset, body.byteLength) : new Uint8Array(body);
+    } else {
+      const text = type === "text" ? body : JSON.stringify(body);
+      if (typeof text !== "string") throw new TypeError("the message has no serializable body");
+      bytes = new TextEncoder().encode(text);
+    }
+    return { bytes, meta: { len: bytes.byteLength, content_type: type, delay_seconds: options?.delaySeconds ?? null } };
+  };
+  const send = async (messages) => {
+    const op = { op: "queue", binding: binding.name, messages: messages.map((m) => m.meta) };
+    await host(call(), op, new Blob(messages.map((m) => m.bytes)));
+  };
+  return {
+    send: async (body, options) => send([encode(body, options)]),
+    sendBatch: async (messages, options) =>
+      send(Array.from(messages, (m) => encode(m.body, { delaySeconds: options?.delaySeconds, ...m }))),
+  };
 }
 
 class Id {
@@ -210,8 +607,22 @@ function namespace(binding, call) {
   };
 }
 
+// A method call on a stub, sent as `fetch` is.
+function rpc(binding, id, method, args, call) {
+  const owner = call();
+  const sent = (async () => {
+    const response = await host(owner, { op: "rpc", binding: binding.name, id, method }, encode(args));
+    const reply = decode(await response.text());
+    if (reply.error) throw reply.error;
+    return reply.value;
+  })();
+  wait(owner, sent);
+  return sent;
+}
+
+// Every other name is a method of the object; `then` is none, so a stub can be awaited.
 function stub(binding, id, call) {
-  return {
+  const own = {
     id: new Id(id),
     fetch(input, init) {
       // The call that started the fetch owns it, and its output gate waits for it from the start.
@@ -226,10 +637,52 @@ function stub(binding, id, call) {
           url: request.url,
           headers: [...request.headers],
         };
-        return host(owner, operation, await request.arrayBuffer());
+        const response = await host(owner, operation, await request.arrayBuffer());
+        if (!response.headers.has(UPGRADED)) return response;
+        // The object accepted the client's WebSocket. The pair only stands for it: returning this answer passes it on.
+        const answer = new Response(null, { status: 101, webSocket: new WebSocketPair()[0], headers: response.headers });
+        passed.add(answer.webSocket);
+        answer.headers.delete(UPGRADED);
+        return answer;
       })();
       wait(owner, sent);
       return sent;
+    },
+  };
+  return new Proxy(own, {
+    get(target, name) {
+      if (typeof name !== "string" || name === "then" || name in target) return target[name];
+      return (...args) => rpc(binding, id, name, args, call);
+    },
+  });
+}
+
+// A workflow binding: each instance is an object whose name is the instance's ID.
+function workflow(binding, call) {
+  const objects = namespace({ ...binding, durable_object: binding.workflow }, call);
+  const instance = (id) => {
+    const object = objects.get(objects.idFromName(id));
+    const status = () =>
+      object.status().catch((error) => {
+        // The host's refusal (`sandbox::BUSY`): an event of the instance held its gate all the while.
+        if (error.message.includes("the event waited for the object behind another event")) return { status: "running" };
+        throw error;
+      });
+    return { object, handle: { id, status } };
+  };
+  return {
+    async create({ id = crypto.randomUUID(), params } = {}) {
+      if (typeof id !== "string" || !/^\w[\w-]{0,99}$/.test(id)) {
+        throw new TypeError("a workflow instance ID is 1 to 100 letters, digits, `_` or `-`, and does not start with `-`");
+      }
+      const { object, handle } = instance(id);
+      await object.create(id, params);
+      return handle;
+    },
+    async get(id) {
+      const { handle } = instance(String(id));
+      await handle.status();
+      return handle;
     },
   };
 }
@@ -507,7 +960,304 @@ function state(o, id) {
       return track(done);
     },
     waitUntil: (p) => wait(caller(), p),
+    acceptWebSocket: (ws, tags) => accept(o, caller(), ws, tags),
+    async getWebSockets(tag) {
+      const call = caller();
+      const found = (await run({ op: "web_sockets" })).map((found) => socket(o, ...found));
+      // It joins the roster when this event ends.
+      if (call.accepted) found.push(call.accepted.ws);
+      return found.filter(
+        (ws) => ws.readyState === WebSocket.OPEN && (tag === undefined || tagged.get(ws).includes(String(tag))),
+      );
+    },
+    getTags(ws) {
+      const tags = tagged.get(ws);
+      if (!tags) throw new Error("this WebSocket was not accepted by a Durable Object");
+      return [...tags];
+    },
   };
+}
+
+// Workflows (#122 / S-14). One object per instance runs the customer's `run()` inside its alarm events. Each event runs it
+// from the top: a recorded step answers from its row, and one without a result runs. A step's result is committed
+// before `run()` continues, so it never runs again; a step stopped before that runs again, as on Cloudflare.
+//
+// An unfinished instance always has an alarm. Rows are committed before the alarm moves, so a stop in between replays
+// from the old one. Code outside steps runs again on every replay, so it must be deterministic. An instance goes on with
+// its Worker's newest deployment, which finds a recorded step by its name and how often `run()` used that name before. A
+// renamed step is a new one and runs; the record of a step no longer in the code is ignored. Steps that run side by side
+// need names of their own: which of two with the same name comes first may differ in a replay.
+//
+// Not supported yet: a step inside a step, events, pausing, terminating or restarting an instance, `createBatch`,
+// rollbacks and retention. A step's `timeout` is at most 14 minutes, and a step its host's death stops has used an
+// attempt. The function of a step that timed out is not stopped, as on Cloudflare: it may still act while the event runs.
+const MAX_STEPS = 1024;
+const MAX_STEP_VALUE = 1 << 20;
+const MAX_SLEEP = 5 * 365 * 86400_000;
+// An event starts no further step later than this, so that calls get their turn and a step has nearly the 15 minutes of an alarm.
+const EVENT_MS = 10_000;
+const MAX_STEP_MS = 14 * 60_000;
+// Stops in a row, with no step started, after which the instance fails: code outside steps ends its process each time.
+const MAX_STOPS = 6;
+const UNITS = { second: 1000, minute: 60_000, hour: 3600_000, day: 86400_000, week: 604800_000, month: 2592000_000, year: 31536000_000 };
+const NEVER = new Promise(() => {});
+// Set while a step's function runs.
+const inStep = new AsyncLocalStorage();
+
+function duration(value, max) {
+  const [, count, unit] = /^(\d+(?:\.\d+)?) (\w+?)s?$/.exec(value) ?? [];
+  const ms = typeof value === "number" ? value : Object.hasOwn(UNITS, unit) ? count * UNITS[unit] : NaN;
+  if (!(ms >= 0 && ms <= max)) throw new TypeError(`invalid duration ${value}: at most ${max} ms`);
+  return ms;
+}
+
+function recorded(value) {
+  const text = encode(value);
+  if (text.length > MAX_STEP_VALUE) throw new RangeError("a workflow's parameters and results hold at most 1 MiB each");
+  return text;
+}
+
+function failure(error) {
+  const { name, message, stack } = error instanceof Error ? error : new Error(String(error));
+  const plain = Object.assign(new Error(String(message).slice(0, 4096)), { name: String(name).slice(0, 4096) });
+  plain.stack = String(stack).slice(0, 4096);
+  return encode(plain);
+}
+
+class Workflow extends DurableObject {
+  #Class;
+  constructor(ctx, env, Class) {
+    super(ctx, env);
+    this.#Class = Class;
+  }
+
+  async #instance() {
+    try {
+      return (await this.ctx.storage.sql.exec("SELECT * FROM instance")).toArray()[0];
+    } catch (error) {
+      if (/no such table/.test(error.message)) return undefined;
+      throw error;
+    }
+  }
+
+  async create(id, params) {
+    if (await this.#instance()) throw new Error(`the workflow instance ${id} already exists`);
+    const given = recorded(params);
+    // The alarm first: without a row it does nothing, and a row without an alarm would never run.
+    await this.ctx.storage.setAlarm(Date.now());
+    await this.ctx.storage.sql.batch([
+      ["CREATE TABLE IF NOT EXISTS instance (id TEXT, params TEXT, created INTEGER, status TEXT, output TEXT, error TEXT, stops INTEGER)"],
+      ["CREATE TABLE IF NOT EXISTS steps (key TEXT PRIMARY KEY, attempts INTEGER, wake INTEGER, output TEXT, error TEXT) WITHOUT ROWID"],
+      ["INSERT INTO instance VALUES (?, ?, ?, 'queued', NULL, NULL, 0)", id, given, Date.now()],
+    ]);
+  }
+
+  async status() {
+    const row = await this.#instance();
+    if (!row) throw new Error("the workflow instance does not exist");
+    const { name, message } = row.error === null ? {} : decode(row.error);
+    return {
+      status: row.status,
+      ...(row.error !== null && { error: { name, message } }),
+      ...(row.output !== null && { output: decode(row.output) }),
+    };
+  }
+
+  async alarm() {
+    const { storage } = this.ctx;
+    const row = await this.#instance();
+    if (!row || row.status === "complete" || row.status === "errored") return;
+    const finish = async (status, output, error) => {
+      await storage.sql.exec("UPDATE instance SET status = ?, output = ?, error = ?", status, output, error);
+      await storage.deleteAlarm();
+    };
+    if (row.stops >= MAX_STOPS) {
+      return finish("errored", null, failure(new Error("the workflow was stopped outside its steps too many times")));
+    }
+    await storage.sql.exec("UPDATE instance SET status = 'running', stops = stops + 1");
+    // When it runs again if this event is stopped.
+    await storage.setAlarm(Date.now() + 1000 * 2 ** row.stops);
+    const steps = new Steps(storage, await Steps.load(storage));
+    const ctx = { waitUntil: (p) => this.ctx.waitUntil(p), passThroughOnException() {} };
+    const event = { payload: decode(row.params), timestamp: new Date(row.created), instanceId: row.id };
+    const ran = (async () => {
+      const entrypoint = construct(this.#Class, ctx, this.env);
+      const output = recorded(await entrypoint.run(event, steps.api));
+      return () => finish("complete", output, null);
+    })().catch((error) => () => finish("errored", null, failure(error)));
+    // Rejects when storage failed: the event fails, and its alarm runs it again.
+    const wake = await Promise.race([ran, steps.suspended]).finally(() => {
+      steps.closed = true;
+    });
+    if (typeof wake === "function") return wake();
+    const status = wake > Date.now() ? "waiting" : "running";
+    await storage.sql.exec("UPDATE instance SET status = ?, stops = 0", status);
+    await storage.setAlarm(wake);
+  }
+}
+
+// The steps of one event's `run()`. The event ends once no step runs and one waits. If another step finished meanwhile,
+// `run()` may be going on without the one that waits, as after a `Promise.race`, so the event then stays open until
+// `#until` for work outside steps.
+// ponytail: such work that takes longer, or that no finished step precedes, starts again once the waiting step is due.
+class Steps {
+  #storage;
+  #rows;
+  #used = new Map();
+  #running = 0;
+  #started = false;
+  #finished = 0;
+  #beside = false;
+  #wake = Infinity;
+  #until = Date.now() + EVENT_MS;
+  #suspend;
+  #fail;
+  closed = false;
+
+  constructor(storage, rows) {
+    this.#storage = storage;
+    this.#rows = rows;
+    this.suspended = new Promise((resolve, reject) => {
+      this.#suspend = resolve;
+      this.#fail = reject;
+    });
+    this.suspended.catch(() => {});
+    this.api = {
+      do: (name, config, fn) => this.#track("do", name, (key) => this.#do(key, ...(fn ? [config, fn] : [{}, config]))),
+      sleep: (name, time) => this.#track("sleep", name, (key) => this.#sleep(key, () => Date.now() + duration(time, MAX_SLEEP))),
+      sleepUntil: (name, time) =>
+        this.#track("sleep", name, (key) =>
+          this.#sleep(key, () => {
+            const left = Number(time) - Date.now();
+            if (!(left >= 0 && left <= MAX_SLEEP)) throw new RangeError(`cannot sleep until ${time}`);
+            return Number(time);
+          }),
+        ),
+    };
+  }
+
+  // Small results at once, so a replay is not one read per step.
+  static async load(storage) {
+    const rows = await storage.sql.exec(
+      "SELECT key, attempts, wake, output IS NOT NULL AS done, error, CASE WHEN length(output) <= 4096 THEN output END AS output FROM steps",
+    );
+    return new Map(rows.toArray().map((row) => [row.key, row]));
+  }
+
+  // `run` gives the step's outcome as a function, or nothing when the step waits for a later event.
+  async #track(kind, name, run) {
+    if (this.closed) return NEVER;
+    // A replay skips a recorded step's function, so the names used in it would be counted differently.
+    if (inStep.getStore()) throw Object.assign(new Error("a step cannot start another step"), { name: "NonRetryableError" });
+    if (typeof name !== "string" || name.length > 256) throw new TypeError("a step's name is a string of at most 256 characters");
+    const label = `${kind}:${name}`;
+    const count = (this.#used.get(label) ?? 0) + 1;
+    this.#used.set(label, count);
+    this.#running++;
+    const finished = this.#finished;
+    let outcome;
+    try {
+      outcome = await run(`${label}:${count}`);
+    } finally {
+      this.#running--;
+      if (outcome) this.#finished++;
+      // One step waits, and another finished since it started.
+      if (this.#wake !== Infinity && this.#finished !== finished) this.#beside = true;
+      // After the code that waits for this step has had its turn, and perhaps started another.
+      setTimeout(() => this.#rest());
+    }
+    return outcome ? outcome() : NEVER;
+  }
+
+  #wait(until) {
+    this.#wake = Math.min(this.#wake, until);
+  }
+
+  #rest() {
+    if (this.#running > 0 || this.#wake === Infinity) return;
+    const left = Math.min(this.#until, this.#wake) - Date.now();
+    if (this.#beside && left > 0) setTimeout(() => this.#rest(), left);
+    else this.#suspend(this.#wake);
+  }
+
+  // Never answers the step when storage fails: that ends the event, not the step.
+  async #commit(key, row) {
+    if (this.closed) return NEVER;
+    if (!this.#rows.has(key) && this.#rows.size >= MAX_STEPS) throw new RangeError(`a workflow has at most ${MAX_STEPS} steps`);
+    // Before the write, so that steps side by side count each other. A failed write ends the event.
+    this.#rows.set(key, row);
+    try {
+      await this.#storage.sql.batch([
+        ["INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)", key, row.attempts, row.wake, row.output ?? null, row.error ?? null],
+        ["UPDATE instance SET stops = 0"],
+      ]);
+    } catch (error) {
+      this.#fail(error);
+      return NEVER;
+    }
+  }
+
+  async #sleep(key, until) {
+    let row = this.#rows.get(key);
+    if (!row) await this.#commit(key, (row = { attempts: 0, wake: until() }));
+    if (row.wake <= Date.now()) return () => undefined;
+    this.#wait(row.wake);
+  }
+
+  async #do(key, config, fn) {
+    const { limit = 5, delay = 10_000, backoff = "exponential" } = config.retries ?? {};
+    const timeout = duration(config.timeout ?? "10 minutes", MAX_STEP_MS);
+    const first = duration(delay, MAX_SLEEP);
+    const grow = { constant: () => 1, linear: (n) => n, exponential: (n) => 2 ** (n - 1) }[backoff];
+    if (!(Number.isInteger(limit) && limit >= 0 && limit <= 10_000)) throw new TypeError(`invalid retry limit ${limit}`);
+    if (!grow || typeof fn !== "function") throw new TypeError("step.do takes a name, an optional configuration and a function");
+    const row = this.#rows.get(key);
+    if (row?.done) {
+      const output = row.output ?? (await this.#storage.sql.exec("SELECT output FROM steps WHERE key = ?", key)).one().output;
+      return () => decode(output);
+    }
+    // Out of attempts, or its last one was stopped before it recorded anything.
+    if (row && (row.wake === null || row.attempts > limit)) {
+      const error = row.error === null ? new Error("the step was stopped in its last attempt") : decode(row.error);
+      return () => {
+        throw error;
+      };
+    }
+    const now = Date.now();
+    // The first one always starts: `run()` may need longer than that to reach it, in every event.
+    if (row?.wake > now || (this.#started && now >= this.#until)) return this.#wait(Math.max(row?.wake ?? now, now));
+    this.#started = true;
+    const attempt = (row?.attempts ?? 0) + 1;
+    // Finite, as no delay times infinity is not a number.
+    const retry = () => Date.now() + Math.min(first * Math.min(grow(attempt), MAX_SLEEP), MAX_SLEEP);
+    // Before it runs, so a step that ends its process is not retried for ever.
+    await this.#commit(key, { attempts: attempt, wake: retry(), error: row?.error ?? null });
+    let timer;
+    try {
+      const late = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`the step ran past its timeout of ${timeout} ms`)), timeout);
+      });
+      const resolved = { retries: { limit, delay, backoff }, timeout: config.timeout ?? "10 minutes" };
+      const value = await Promise.race([(async () => inStep.run(true, fn, { attempt, config: resolved }))(), late]);
+      const output = recorded(value);
+      await this.#commit(key, { attempts: attempt, wake: null, output, done: true });
+      return () => decode(output);
+    } catch (error) {
+      const last = attempt > limit || error?.name === "NonRetryableError";
+      const wake = last ? null : retry();
+      const failed = failure(error);
+      await this.#commit(key, { attempts: attempt, wake, error: failed });
+      if (last) {
+        // As a replay throws it, so that `run()` takes the same branch.
+        return () => {
+          throw decode(failed);
+        };
+      }
+      this.#wait(wake);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }
 
 function cursor(result) {

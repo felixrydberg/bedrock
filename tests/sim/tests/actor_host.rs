@@ -8,6 +8,8 @@
 //!   never call the sandbox.
 //! - A seed replays its trace.
 #![cfg(madsim)]
+// The boxed async trait methods nest storage and its volume reads past the default 128.
+#![recursion_limit = "256"]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -118,7 +120,7 @@ impl Instance for Counter {
             let next = current + 1;
             let change = pb::Change {
                 key: b"n".to_vec(),
-                value: Some(next.to_be_bytes().to_vec()),
+                value: Some(next.to_be_bytes().to_vec().into()),
             };
             self.storage.commit(vec![change]).await?;
             self.value = Some(next);

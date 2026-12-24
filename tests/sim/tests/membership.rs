@@ -1219,7 +1219,55 @@ async fn replication() -> Vec<String> {
     trace
 }
 
-/// A healthy cell keeps its authority through isolation and a complete relay restart.
+/// The owners that serve `hash`: every one listed for it that is not still `populating`.
+fn serving(directory: &Directory, hash: u64) -> BTreeSet<&str> {
+    let (_, owners) = directory.range(..=hash).next_back().unwrap();
+    owners
+        .iter()
+        .filter(|o| o.state != State::Populating)
+        .map(|o| o.node.as_str())
+        .collect()
+}
+
+/// While the writer is away, `reference`'s directory lists for every hash exactly the serving owners it had `before`
+/// (nobody new is ready, nobody stops serving), and each of them stores every value it serves (#224). `before` must have no
+/// handoff under way: one whose target the relay fixed before it lost the writer may still finish.
+async fn waits(
+    what: &str,
+    before: &Directory,
+    reference: &Leaf,
+    holders: &[(&str, &Arc<Leaf>)],
+    values: &Values,
+) {
+    let until = bedrock_lib::monotonic_now() + IDLE + GRACE;
+    while bedrock_lib::monotonic_now() < until {
+        let directory = reference.directory_of("cdn");
+        for start in before.keys().chain(directory.keys()) {
+            assert_eq!(
+                serving(&directory, *start),
+                serving(before, *start),
+                "{what}: serving owners of {start:x} changed without the writer"
+            );
+        }
+        let held: BTreeMap<_, _> = holders
+            .iter()
+            .map(|(name, leaf)| (*name, stored(leaf.data.as_ref().unwrap())))
+            .collect();
+        for (at, value) in values {
+            for owner in serving(&directory, hash_of("cdn", &at.0, &at.1)) {
+                assert_eq!(
+                    held[owner].get(at).map(|(_, value)| value),
+                    Some(value),
+                    "{what}: {owner} serves {at:?} without its value"
+                );
+            }
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A healthy cell keeps its authority through isolation and a complete relay restart: it accepts a drain and its
+/// cancellation. Moving product data waits for the writer (#224), and every range keeps its serving owners meanwhile.
 async fn autonomous_cell() -> Vec<String> {
     install_disks();
     let handle = Handle::current();
@@ -1240,15 +1288,48 @@ async fn autonomous_cell() -> Vec<String> {
     let leaves: Vec<_> = names
         .iter()
         .zip(["10.0.2.31", "10.0.2.32", "10.0.2.33", "10.0.2.34"])
-        .map(|(name, ip)| spawn_leaf(name, ip, "cdn", "eu-1a", addresses.clone()))
+        .map(|(name, ip)| spawn_holder(name, ip, addresses.clone()))
         .collect();
-    settled("before isolation", &leaves[0].1, &names).await;
-    handle.kill(api_node.id());
+    let holders: Vec<_> = names
+        .into_iter()
+        .zip(leaves.iter().map(|(_, leaf)| leaf))
+        .collect();
     let operator = handle
         .create_node()
         .name("operator")
         .ip(WRITER.parse().unwrap())
         .build();
+    settled("before isolation", &leaves[0].1, &names).await;
+    let values: Values = (0..KEYS)
+        .map(|n| {
+            let key = format!("k{n:02}").into_bytes();
+            ((NAMESPACE.into(), key), format!("v{n}").into_bytes())
+        })
+        .collect();
+    let written = values.clone();
+    operator
+        .spawn(async move {
+            for (n, ((namespace, key), value)) in written.iter().enumerate() {
+                while write("cdn", namespace, key, Some(value), &n.to_string())
+                    .await
+                    .is_err()
+                {
+                    sleep(Duration::from_millis(200)).await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    // Nothing else writes, so the data checks have no writer to pause.
+    let model = Model {
+        values: Mutex::new(values.clone()),
+        paused: AtomicBool::new(true),
+        ..Model::default()
+    };
+    check_data("before isolation", &model, &leaves[0].1, &holders).await;
+    let before = leaves[1].1.directory_of("cdn");
+    assert!(holds(&leaves[1].1, "cdn-1"));
+    handle.kill(api_node.id());
     // Identity is checked before even parsing a Raft packet or delivering it to consensus.
     operator
         .spawn(async {
@@ -1264,7 +1345,7 @@ async fn autonomous_cell() -> Vec<String> {
             voters.sort();
             let packet = pb::ControlPacket {
                 region: "eu".into(),
-                dc: "eu-1".into(),
+                dc: "arn1".into(),
                 cell: "eu-1a".into(),
                 voters,
                 voter_ids: CELL_RELAYS
@@ -1323,7 +1404,15 @@ async fn autonomous_cell() -> Vec<String> {
         })
     };
     let drain_revision = apply(request.clone()).await.unwrap();
-    settled("drain without API/upstream", &leaves[1].1, &names[1..]).await;
+    let drained = &leaves[1].1;
+    waits("drain", &before, drained, &holders, &values).await;
+    // The cell acted on the drain: a move off cdn-1 has started and is waiting for the writer.
+    assert!(drained.directory_of("cdn").values().any(|owners| {
+        owners.iter().any(|o| o.state == State::Populating)
+            && owners
+                .iter()
+                .any(|o| o.node == "cdn-1" && o.state == State::Leaving)
+    }));
     assert_eq!(leaves[1].1.members(), names);
     for relay in &relays {
         handle.kill(relay.id());
@@ -1332,7 +1421,7 @@ async fn autonomous_cell() -> Vec<String> {
     for relay in &relays {
         handle.restart(relay.id());
     }
-    // A fresh subscriber proves the restarted authority serves the drained placement, not a leaf's cached view.
+    // A fresh subscriber proves the restarted authority serves the same owners, not a leaf's cached view.
     let dashboard = Arc::new(Leaf::default());
     let observed = dashboard.clone();
     let fresh = handle
@@ -1355,12 +1444,12 @@ async fn autonomous_cell() -> Vec<String> {
         }
     });
     until(
-        "durable drained view after all relay restarts",
+        "durable drain after all relay restarts",
         Duration::from_secs(60),
         || {
             dashboard.revision.load(Ordering::Relaxed) >= drain_revision
                 && dashboard.members() == names
-                && placed(&dashboard.directory(), &names[1..])
+                && dashboard.directory_of("cdn") == drained.directory_of("cdn")
         },
     )
     .await;
@@ -1375,18 +1464,13 @@ async fn autonomous_cell() -> Vec<String> {
         ..request.clone()
     };
     apply(cancel).await.unwrap();
-    settled("cancel without API/upstream", &dashboard, &names).await;
-    assert!(
-        dashboard
-            .directory()
-            .values()
-            .any(|owners| owners.iter().any(|o| o.node == "cdn-1"))
-    );
+    // No relay has heard the writer since it restarted, only its own replay log.
+    waits("cancel", &before, &dashboard, &holders, &values).await;
     // A single surviving configured voter cannot acknowledge an operator mutation.
     handle.kill(relays[1].id());
     handle.kill(relays[2].id());
     sleep(IDLE + Duration::from_secs(5)).await;
-    let before = dashboard.revision.load(Ordering::Relaxed);
+    let revision = dashboard.revision.load(Ordering::Relaxed);
     let minority = pb::ControlWrite {
         idempotency_key: format!("{}:minority-drain", now()),
         ..request
@@ -1402,12 +1486,20 @@ async fn autonomous_cell() -> Vec<String> {
     sleep(Duration::from_secs(3)).await;
     assert_eq!(
         dashboard.revision.load(Ordering::Relaxed),
-        before,
+        revision,
         "minority published a mutation"
     );
+    handle.restart(relays[1].id());
+    handle.restart(relays[2].id());
+    waits("majority back", &before, &dashboard, &holders, &values).await;
+    // With the writer back the move finishes, and the cancelled drain leaves cdn-1 eligible.
+    handle.restart(api_node.id());
+    settled("API back", &dashboard, &names).await;
+    assert!(holds(&dashboard, "cdn-1"), "the cancel was not honoured");
+    check_data("API back", &model, &dashboard, &holders).await;
     vec![
         format!("drain revision {drain_revision}"),
-        format!("cancel revision {before}"),
+        format!("cancel revision {revision}"),
     ]
 }
 

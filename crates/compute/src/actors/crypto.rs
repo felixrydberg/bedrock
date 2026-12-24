@@ -7,13 +7,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 use async_trait::async_trait;
 use bedrock_lib::actors::{self, ActorId, ActorNamespace, Kind};
 use bedrock_lib::client::Client;
+use bedrock_lib::cron;
 use bedrock_lib::crypto::aead::{self, Aad};
 use bedrock_lib::crypto::directory::TenantKeyResolver;
 use bedrock_lib::crypto::metrics::CryptoMetrics;
 use bedrock_lib::crypto::{CryptoError, DerivedKey, KeyVersion};
 use bedrock_lib::d1;
+use bedrock_lib::datasets::capabilities::QUICKSILVER;
 use bedrock_lib::deploy;
 use bedrock_lib::kv;
+use bedrock_lib::queue;
+use bedrock_lib::records;
 use bedrock_lib::volume as pb;
 use tonic::{Code, Status};
 use zeroize::{Zeroize, Zeroizing};
@@ -32,6 +36,14 @@ pub struct ActorTenant {
 #[async_trait]
 pub trait ActorTenantResolver: Send + Sync {
     async fn resolve(&self, actor: &pb::Actor) -> Result<ActorTenant, CryptoError>;
+
+    async fn resolve_at(
+        &self,
+        actor: &pb::Actor,
+        _min_revision: u64,
+    ) -> Result<ActorTenant, CryptoError> {
+        self.resolve(actor).await
+    }
 }
 
 /// Default [`ActorTenantResolver`] backed by Quicksilver `infrastructure` and `deployments` records.
@@ -48,6 +60,14 @@ impl QuicksilverTenantResolver {
 #[async_trait]
 impl ActorTenantResolver for QuicksilverTenantResolver {
     async fn resolve(&self, actor: &pb::Actor) -> Result<ActorTenant, CryptoError> {
+        self.resolve_at(actor, 0).await
+    }
+
+    async fn resolve_at(
+        &self,
+        actor: &pb::Actor,
+        min_revision: u64,
+    ) -> Result<ActorTenant, CryptoError> {
         let kind = Kind::try_from(actor.kind)
             .map_err(|_| CryptoError::InvalidInput(format!("unknown actor kind {}", actor.kind)))?;
         match kind {
@@ -55,7 +75,7 @@ impl ActorTenantResolver for QuicksilverTenantResolver {
                 let region = actor_region(&actor.id)?;
                 let directory = kv::DirectoryView::new(self.client.clone());
                 let record = directory
-                    .record(&actor.namespace, 0)
+                    .record(&actor.namespace, min_revision)
                     .await
                     .map_err(status_to_crypto)?;
                 if record.tenant.is_empty() || record.home_region.is_empty() {
@@ -83,7 +103,7 @@ impl ActorTenantResolver for QuicksilverTenantResolver {
                     )));
                 }
                 let region = actor_region(&actor.id)?;
-                let (record, _) = d1::read(&self.client, &actor.id, 0)
+                let (record, _) = d1::read(&self.client, &actor.id, min_revision)
                     .await
                     .map_err(status_to_crypto)?;
                 let db = record.ok_or_else(|| CryptoError::NotFound(format!("d1/{}", actor.id)))?;
@@ -98,54 +118,95 @@ impl ActorTenantResolver for QuicksilverTenantResolver {
                     region,
                 })
             }
-            Kind::Do => {
+            Kind::Do | Kind::Workflow => {
                 let region = actor_region(&actor.id)?;
-                let (ns, _) = ActorNamespace::read(&self.client, &actor.namespace, 0)
+                let (ns, _) = ActorNamespace::read(&self.client, &actor.namespace, min_revision)
                     .await
                     .map_err(actors_error_to_crypto)?;
                 let ns = ns.ok_or_else(|| {
                     CryptoError::NotFound(format!("actor_ns/{}", actor.namespace))
                 })?;
-                if ns.kind != Kind::Do as i32 {
+                if ns.kind != kind as i32 {
                     return Err(CryptoError::InvalidInput(format!(
-                        "actor namespace {} has kind {}, expected DO",
-                        actor.namespace, ns.kind
+                        "actor namespace {} has kind {}, expected {}",
+                        actor.namespace,
+                        ns.kind,
+                        kind.as_str()
                     )));
                 }
-                if ns.worker.is_empty() {
+                if ns.owner.is_empty() {
                     return Err(CryptoError::InvalidInput(format!(
-                        "actor namespace {} has empty worker",
+                        "actor namespace {} has empty owner",
                         actor.namespace
                     )));
                 }
-                let (deployment_id, rev) = deploy::active_at(&self.client, &ns.worker, 0)
-                    .await
-                    .map_err(status_to_crypto)?
-                    .ok_or_else(|| CryptoError::NotFound(format!("worker/{}/active", ns.worker)))?;
-                let deployment = deploy::get(&self.client, &deployment_id, rev)
-                    .await
-                    .map_err(status_to_crypto)?
-                    .ok_or_else(|| CryptoError::NotFound(format!("deployment/{deployment_id}")))?;
-                if deployment.worker_id != ns.worker {
-                    return Err(CryptoError::InvalidInput(format!(
-                        "deployment {deployment_id} belongs to worker {}, expected {}",
-                        deployment.worker_id, ns.worker
-                    )));
-                }
-                if deployment.owner.is_empty() {
-                    return Err(CryptoError::InvalidInput(format!(
-                        "deployment {deployment_id} has empty owner"
-                    )));
-                }
                 Ok(ActorTenant {
-                    tenant_id: deployment.owner,
+                    tenant_id: ns.owner,
                     region,
                 })
             }
-            other => Err(CryptoError::InvalidInput(format!(
-                "unsupported actor kind {} for tenant resolution",
-                other.as_str()
-            ))),
+            Kind::Queue => {
+                if actor.namespace != queue::NAMESPACE_ID {
+                    return Err(CryptoError::InvalidInput(format!(
+                        "queue actor {} has unexpected namespace {}",
+                        actor.id, actor.namespace
+                    )));
+                }
+                let region = actor_region(&actor.id)?;
+                let (record, _) =
+                    records::read::<queue::Queue>(&self.client, &actor.id, min_revision)
+                        .await
+                        .map_err(status_to_crypto)?;
+                let q =
+                    record.ok_or_else(|| CryptoError::NotFound(format!("queue/{}", actor.id)))?;
+                if q.owner.is_empty() {
+                    return Err(CryptoError::InvalidInput(format!(
+                        "queue {} has empty owner",
+                        actor.id
+                    )));
+                }
+                Ok(ActorTenant {
+                    tenant_id: q.owner,
+                    region,
+                })
+            }
+            Kind::Cron => {
+                if actor.namespace != cron::NAMESPACE_ID {
+                    return Err(CryptoError::InvalidInput(format!(
+                        "cron actor {} has unexpected namespace {}",
+                        actor.id, actor.namespace
+                    )));
+                }
+                let region = actor_region(&actor.id)?;
+                let key = deploy::cron_owner_key(&actor.id)
+                    .map_err(|e| CryptoError::InvalidInput(e.to_string()))?;
+                let found = self
+                    .client
+                    .get(
+                        QUICKSILVER,
+                        QUICKSILVER,
+                        deploy::NAMESPACE,
+                        &key,
+                        min_revision,
+                    )
+                    .await
+                    .map_err(status_to_crypto)?;
+                let raw = found
+                    .value
+                    .ok_or_else(|| CryptoError::NotFound(format!("cron/{}", actor.id)))?;
+                let owner = String::from_utf8(raw.to_vec())
+                    .map_err(|e| CryptoError::Corruption(format!("cron owner not utf-8: {e}")))?;
+                if owner.is_empty() {
+                    return Err(CryptoError::InvalidInput(format!(
+                        "cron actor {} has empty owner",
+                        actor.id
+                    )));
+                }
+                Ok(ActorTenant {
+                    tenant_id: owner,
+                    region,
+                })
+            }
         }
     }
 }
@@ -182,7 +243,15 @@ impl ActorCrypto {
         &self,
         actor: &pb::Actor,
     ) -> Result<Arc<ActorKeyRing>, CryptoError> {
-        let tenant = self.tenant_resolver.resolve(actor).await?;
+        self.unwrap_for_actor_at(actor, 0).await
+    }
+
+    pub async fn unwrap_for_actor_at(
+        &self,
+        actor: &pb::Actor,
+        min_revision: u64,
+    ) -> Result<Arc<ActorKeyRing>, CryptoError> {
+        let tenant = self.tenant_resolver.resolve_at(actor, min_revision).await?;
         if tenant.tenant_id.is_empty() || tenant.region.is_empty() {
             return Err(CryptoError::InvalidInput(format!(
                 "resolved empty tenant or region for actor {}",
