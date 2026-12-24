@@ -30,7 +30,7 @@ use std::convert::Infallible;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -170,6 +170,7 @@ impl Sandbox for Workerd {
             next: Arc::default(),
             server: None,
             watchdog: None,
+            reported: AtomicBool::new(false),
         };
         let dir = process.dir.clone();
         let settings = &bundle.settings;
@@ -488,16 +489,51 @@ struct Process {
     next: Arc<AtomicU64>,
     server: Option<tokio::task::JoinHandle<()>>,
     watchdog: Option<tokio::task::JoinHandle<()>>,
+    /// Whether [`Process::own_death`] has warned of it.
+    reported: AtomicBool,
 }
 
 impl Process {
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
         self.child.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// The limit a process that died on its own passed, read from its log: V8 at its heap cap, or an allocation the
+    /// backstop refused. A death with no such sign is warned of, once. `None` while it runs.
+    fn own_death(&self) -> Option<Limit> {
+        use std::io::{Read, Seek, SeekFrom};
+        let status = self.lock().as_mut()?.try_wait().ok()??;
+        let mut tail = Vec::new();
+        if let Ok(mut log) = std::fs::File::open(self.dir.join("log")) {
+            let end = log.seek(SeekFrom::End(0)).unwrap_or_default();
+            let _ = log.seek(SeekFrom::Start(end.saturating_sub(64 << 10)));
+            let _ = log.read_to_end(&mut tail);
+        }
+        let tail = String::from_utf8_lossy(&tail);
+        let limit = [
+            "JavaScript heap out of memory",
+            "Fatal process out of memory",
+            "Fatal JavaScript out of memory",
+            "Cannot allocate memory",
+        ]
+        .iter()
+        .any(|sign| tail.contains(sign))
+        .then_some(Limit::Memory);
+        if limit.is_none() && !self.reported.swap(true, Ordering::Relaxed) {
+            // The last few KiB are enough to tell why.
+            let end = &tail[tail.floor_char_boundary(tail.len().saturating_sub(4 << 10))..];
+            tracing::warn!(%status, log = %end, "workerd died without passing a limit");
+        }
+        limit
+    }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
+        // One that died since its last call is told of here, before it is killed below.
+        if self.stopped.get().is_none() {
+            self.own_death();
+        }
         if let Some(mut child) = self.lock().take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -546,27 +582,7 @@ impl Loaded for Process {
         if let Some(limit) = self.stopped.get() {
             return Some(*limit);
         }
-        if self.alive() {
-            return None;
-        }
-        // It died on its own: V8 at its heap cap, or an allocation the backstop refused, each saying so in the log.
-        use std::io::{Read, Seek, SeekFrom};
-        let mut log = std::fs::File::open(self.dir.join("log")).ok()?;
-        let end = log.seek(SeekFrom::End(0)).ok()?;
-        log.seek(SeekFrom::Start(end.saturating_sub(64 << 10)))
-            .ok()?;
-        let mut tail = Vec::new();
-        log.read_to_end(&mut tail).ok()?;
-        let tail = String::from_utf8_lossy(&tail);
-        [
-            "JavaScript heap out of memory",
-            "Fatal process out of memory",
-            "Fatal JavaScript out of memory",
-            "Cannot allocate memory",
-        ]
-        .iter()
-        .any(|sign| tail.contains(sign))
-        .then_some(Limit::Memory)
+        self.own_death()
     }
 
     async fn release(&self, target: &Target) {
