@@ -446,7 +446,6 @@ fn record(id: &str) -> Record {
         permissions: Vec::new(),
         cache_ttl_seconds: 60,
         created_at: 1,
-        ..Default::default()
     }
 }
 

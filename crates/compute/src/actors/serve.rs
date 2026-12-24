@@ -205,27 +205,7 @@ impl pb::actors_server::Actors for Actors {
             && cron.delete
         {
             let admitted = self.admit_cron_delete(&actor, &cron).await;
-            let reply = match admitted {
-                Ok(()) => match self.host.delete(&actor).await {
-                    Ok(()) => pb::InvokeReply {
-                        holder: Some(self.holder.clone()),
-                        ..Default::default()
-                    },
-                    Err(Error::Redirect(holder)) => pb::InvokeReply {
-                        holder: Some(holder),
-                        redirect: true,
-                        ..Default::default()
-                    },
-                    Err(error) => failed(&self.holder, error),
-                },
-                Err(error) => pb::InvokeReply {
-                    holder: Some(self.holder.clone()),
-                    code: error.code() as i32,
-                    message: error.message().into(),
-                    ..Default::default()
-                },
-            };
-            return Ok(Response::new(reply));
+            return Ok(Response::new(self.purge(&actor, admitted, Vec::new()).await));
         }
         let reply = match self.host.acquire(&actor).await {
             Ok(awake) => match match request.alarm_ms {
