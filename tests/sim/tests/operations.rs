@@ -619,7 +619,7 @@ async fn replaced_disk() -> Vec<String> {
     client
         .spawn(async move {
             let peers = Peers::new(&Admin::new());
-            let mut head = 0u64;
+            let mut head = 0;
             for n in 0..KEYS {
                 let written = harness::until_some(
                     "a write",
@@ -632,7 +632,7 @@ async fn replaced_disk() -> Vec<String> {
                             &format!("/v1/quicksilver/{NAMESPACE}/k{n:02}"),
                             Some(TOKEN),
                             Some(&format!("disk-{n}")),
-                            "v".into(),
+                            "v",
                             Duration::from_secs(5),
                         )
                         .await
