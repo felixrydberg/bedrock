@@ -372,18 +372,22 @@ fn next_alarm(tx: &Transaction<'_>, record: &Queue, now: u64) -> rusqlite::Resul
         let wait = !consumer.dead_letter_queue.is_empty();
         next = next.min(if wait { move_after.max(now) } else { now });
     }
-    if ready(tx, now, consumer.max_batch_size)?.0 >= consumer.max_batch_size {
-        next = next.min(run_after.max(now));
-    } else {
-        let visible: Option<u64> = tx.query_row(
-            "SELECT min(visible) FROM messages WHERE dead = 0",
-            [],
-            |r| r.get(0),
-        )?;
-        if let Some(at) = visible {
-            let due = at + u64::from(consumer.max_batch_timeout_s) * 1000;
-            next = next.min(due.max(run_after));
+    // A batch is due when the message that fills it is visible, or the first has waited out the timeout: two index
+    // lookups, however many delays the backlog has.
+    let visible = |skip: u32| {
+        tx.query_row(
+            "SELECT visible FROM messages WHERE dead = 0 ORDER BY visible LIMIT 1 OFFSET ?1",
+            [skip],
+            |r| r.get::<_, u64>(0),
+        )
+        .optional()
+    };
+    if let Some(first) = visible(0)? {
+        let mut due = first + u64::from(consumer.max_batch_timeout_s) * 1000;
+        if let Some(full) = visible(consumer.max_batch_size - 1)? {
+            due = due.min(full);
         }
+        next = next.min(due.max(run_after).max(now));
     }
     Ok(Some(next))
 }

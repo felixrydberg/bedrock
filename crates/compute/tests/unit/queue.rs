@@ -125,6 +125,26 @@ fn a_spent_message_waits_for_the_dead_letter_queue() {
     assert_eq!(held(&mut db), (0, 0));
 }
 
+/// The alarm follows the message that fills a batch, not only the timeout of the first.
+#[test]
+fn delayed_messages_that_fill_a_batch_do_not_wait_out_the_timeout() {
+    let mut record = record("");
+    record.consumer.as_mut().unwrap().max_batch_timeout_s = 60;
+    let mut db = Connection::open_in_memory().unwrap();
+    let delayed = [message("a"), message("b"), message("c")].map(|mut m| {
+        m.delay_s = Some(30);
+        m
+    });
+    run(&mut db, |tx| send(tx, &delayed[..1], 0, 0, u64::MAX >> 1));
+    let alarm = run(&mut db, |tx| next_alarm(tx, &record, 0));
+    assert_eq!(alarm, Some(90_000), "a partial batch waits out the timeout");
+    run(&mut db, |tx| send(tx, &delayed[1..], 0, 0, u64::MAX >> 1));
+    let alarm = run(&mut db, |tx| next_alarm(tx, &record, 0));
+    assert_eq!(alarm, Some(30_000));
+    let leased = run(&mut db, |tx| pick(tx, &record, 30_000)).unwrap();
+    assert_eq!(leased.messages.len(), 2);
+}
+
 #[test]
 fn retention_drops_what_nobody_consumes() {
     let mut record = record("");

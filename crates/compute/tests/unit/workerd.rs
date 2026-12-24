@@ -1207,12 +1207,16 @@ export default {
     await env.Q.sendBatch([{ body: { n: 1 } }, { body: "two", contentType: "text" }], { delaySeconds: 2 });
     return new Response("sent");
   },
-  async queue(batch, env) {
+  async queue(batch, env, ctx) {
     const [first, second, third] = batch.messages;
     if (first.body.n !== 1 || second.body !== "two" || batch.queue !== "jobs") throw new Error("wrong batch");
     first.ack();
     second.retry({ delaySeconds: 7 });
     if (third.body === "throw") throw new Error("asked to");
+    if (third.body === "late") {
+      ctx.waitUntil(scheduler.wait(50).then(() => third.ack()));
+      throw new Error("asked to");
+    }
     if (third.body === "rpc" && (await env.OBJ.get(env.OBJ.idFromName("a")).add(1, 2)) === 3) third.ack();
     if (third.body === "odd") third.retry({ delaySeconds: -1.5 });
     batch.retryAll();
@@ -1368,6 +1372,8 @@ async fn a_queue_sends_and_consumes_in_workerd() {
     let retry = json!({ "ack": false, "delay_s": null });
     assert_eq!(consume("fine").await, json!([ack, later, retry]));
     assert_eq!(consume("throw").await, json!([ack, later, retry]));
+    // What `waitUntil` decides counts also when the handler throws.
+    assert_eq!(consume("late").await, json!([ack, later, ack]));
     let at_once = json!({ "ack": false, "delay_s": 0 });
     assert_eq!(consume("odd").await, json!([ack, later, at_once]));
     // The handler calls an object's method through its stub (#192 / S-25).
