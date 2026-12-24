@@ -459,6 +459,328 @@ fn leaves_a_torn_log_behind(image: &crate::storage::memory::MemoryEngine) {
     }
 }
 
+/// A disk that took only part of a log record and is full until this is dropped: `/dev/full` stands in for the log's file.
+struct FullDisk {
+    fd: c_int,
+    log: std::os::fd::OwnedFd,
+}
+
+unsafe extern "C" {
+    fn dup2(from: c_int, to: c_int) -> c_int;
+}
+
+impl FullDisk {
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)] // test fault injection swaps an open file
+    fn new(engine: &RocksDbAdapter) -> Self {
+        use std::io::Write;
+        use std::os::fd::{AsRawFd, BorrowedFd};
+        let files = |dir: &Path| -> Vec<_> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect()
+        };
+        let log = files(engine.db.path())
+            .into_iter()
+            .filter(|f| f.extension().is_some_and(|e| e == "log"))
+            .max()
+            .unwrap();
+        let fd: c_int = files(Path::new("/proc/self/fd"))
+            .into_iter()
+            .find(|fd| std::fs::read_link(fd).is_ok_and(|to| to == log))
+            .and_then(|fd| fd.file_name()?.to_str()?.parse().ok())
+            .expect("RocksDB holds its log open");
+        // SAFETY: the engine keeps the descriptor open.
+        let log = unsafe { BorrowedFd::borrow_raw(fd) }
+            .try_clone_to_owned()
+            .unwrap();
+        std::fs::File::from(log.try_clone().unwrap())
+            .write_all(&[0xFF; 5])
+            .unwrap();
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        // SAFETY: both descriptors are open.
+        assert_eq!(unsafe { dup2(full.as_raw_fd(), fd) }, fd);
+        FullDisk { fd, log }
+    }
+}
+
+impl Drop for FullDisk {
+    fn drop(&mut self) {
+        // SAFETY: the engine still holds `fd`: it takes no writes and starts no new log while the disk is full.
+        unsafe { dup2(std::os::fd::AsRawFd::as_raw_fd(&self.log), self.fd) };
+    }
+}
+
+/// Keeps RocksDB from creating table files in `dir` until dropped: it cannot create one where a directory is.
+struct BlockedTables(Vec<std::path::PathBuf>);
+
+impl BlockedTables {
+    #[allow(clippy::disallowed_methods)] // test fault injection in the instance's directory
+    fn new(dir: &Path) -> Self {
+        let files = (1..200).map(|n| dir.join(format!("{n:06}.sst")));
+        BlockedTables(
+            files
+                .filter(|file| std::fs::create_dir(file).is_ok())
+                .collect(),
+        )
+    }
+}
+
+impl Drop for BlockedTables {
+    #[allow(clippy::disallowed_methods)] // as above
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            // Opening may have removed it as a file it does not know.
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+/// A copy of the engine's files, as a crash leaves them.
+#[allow(clippy::disallowed_methods)] // copies the instance's files
+fn crash_copy(engine: &RocksDbAdapter) -> TempDir {
+    let crashed = tempfile::tempdir().unwrap();
+    for file in std::fs::read_dir(engine.db.path()).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), crashed.path().join(file.file_name())).unwrap();
+    }
+    crashed
+}
+
+fn after_a_crash(engine: &RocksDbAdapter) -> (TempDir, RocksDbAdapter) {
+    let crashed = crash_copy(engine);
+    let opened =
+        RocksDbAdapter::open(crashed.path(), "crashed", &RocksDbOptions::default()).unwrap();
+    (crashed, opened)
+}
+
+fn put(engine: &dyn StorageEngine, key: &[u8]) -> StorageResult<()> {
+    let mut batch = WriteBatch::default();
+    batch.put(key, *b"1").set_revision("written", 1);
+    engine.write(batch)
+}
+
+/// RocksDB keeps using a log that a failed write tore, and opening stops reading at the tear, so later writes would be
+/// acknowledged and lost (#270).
+#[test]
+fn a_failed_write_refuses_later_ones_until_a_restart() {
+    let mut harness = Rocks::default();
+    let engine = harness.open();
+    put(&engine, b"old").unwrap();
+    let full = FullDisk::new(&engine);
+    let failed = put(&engine, b"torn");
+    assert!(
+        matches!(failed, Err(StorageError::IoError(_))),
+        "{failed:?}"
+    );
+    let refused = |result: StorageResult<()>| {
+        assert!(
+            matches!(result, Err(StorageError::Unavailable(_))),
+            "{result:?}"
+        );
+    };
+    refused(put(&engine, b"refused"));
+    drop(full);
+
+    for _ in 0..3 {
+        refused(put(&engine, b"refused"));
+    }
+    refused(engine.discard(&KeyRange::all()));
+    refused(engine.verify());
+    refused(engine.health());
+    assert_eq!(engine.get(b"old"), Ok(Some(b"1".to_vec())));
+
+    let (_files, crashed) = after_a_crash(&engine);
+    for engine in [crashed, reopened(engine)] {
+        engine.health().unwrap();
+        put(&engine, b"later").unwrap();
+        let (_files, engine) = after_a_crash(&engine);
+        for (key, there) in [
+            ("old", true),
+            ("later", true),
+            ("torn", false),
+            ("refused", false),
+        ] {
+            assert_eq!(
+                engine.get(key.as_bytes()).unwrap().is_some(),
+                there,
+                "{key}"
+            );
+        }
+        assert_eq!(engine.revision("written"), Ok(Some(1)));
+    }
+}
+
+/// Threads share one log record group, so they fail together, and none is acknowledged.
+#[test]
+#[allow(clippy::disallowed_methods)] // concurrent writers need real threads
+fn writes_that_fail_together_are_all_refused() {
+    let mut harness = Rocks::default();
+    let engine = harness.open();
+    put(&engine, b"old").unwrap();
+    let full = FullDisk::new(&engine);
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                start.wait();
+                put(&engine, b"torn").unwrap_err();
+            });
+        }
+    });
+    drop(full);
+    put(&engine, b"torn").unwrap_err();
+    let (_files, engine) = after_a_crash(&engine);
+    assert_eq!(engine.get(b"old"), Ok(Some(b"1".to_vec())));
+    assert_eq!(engine.get(b"torn"), Ok(None));
+}
+
+/// A restore writes to new column families and a new log. While RocksDB cannot write table files it fails instead of
+/// waiting, as RocksDB's own wait for a flush would.
+#[test]
+#[allow(clippy::disallowed_methods)] // bounds a real wait
+fn a_restore_makes_a_failed_store_writable_again() {
+    let mut harness = Rocks::default();
+    let image = harness.open();
+    put(&image, b"restored").unwrap();
+    let engine = harness.open();
+    put(&engine, b"old").unwrap();
+    let full = FullDisk::new(&engine);
+    put(&engine, b"torn").unwrap_err();
+    engine.restore(&*image.snapshot().unwrap()).unwrap_err();
+    drop(full);
+
+    let started = std::time::Instant::now();
+    let blocked = BlockedTables::new(engine.db.path());
+    for _ in 0..5 {
+        let failed = engine.restore(&*image.snapshot().unwrap());
+        assert!(
+            matches!(failed, Err(StorageError::Unavailable(_))),
+            "{failed:?}"
+        );
+        put(&engine, b"refused").unwrap_err();
+        assert_eq!(engine.get(b"old"), Ok(Some(b"1".to_vec())));
+    }
+    assert!(
+        started.elapsed().as_secs() < 30,
+        "a failed restore took too long"
+    );
+    drop(blocked);
+
+    engine.restore(&*image.snapshot().unwrap()).unwrap();
+    engine.health().unwrap();
+    put(&engine, b"later").unwrap();
+    let (_files, engine) = after_a_crash(&engine);
+    for (key, there) in [
+        ("restored", true),
+        ("later", true),
+        ("old", false),
+        ("refused", false),
+    ] {
+        assert_eq!(
+            engine.get(key.as_bytes()).unwrap().is_some(),
+            there,
+            "{key}"
+        );
+    }
+}
+
+/// Opening writes what it read from the log to a table file. Failing at that must not look like damage, which would delete
+/// a dataset's instance.
+#[test]
+fn a_torn_store_that_cannot_write_tables_is_not_taken_for_damaged() {
+    let mut harness = Rocks::default();
+    let engine = harness.open();
+    put(&engine, b"old").unwrap();
+    let full = FullDisk::new(&engine);
+    put(&engine, b"torn").unwrap_err();
+    drop(full);
+    let dir = crash_copy(&engine);
+    let open = || RocksDbAdapter::open(dir.path(), "torn", &RocksDbOptions::default());
+    let blocked = BlockedTables::new(dir.path());
+    if let Err(error) = open() {
+        assert!(!matches!(error, StorageError::Corruption(_)), "{error}");
+    }
+    drop(blocked);
+    assert_eq!(open().unwrap().get(b"old"), Ok(Some(b"1".to_vec())));
+}
+
+/// The replay cache rebuilds itself on traffic, so a full disk must not turn it off until the relay restarts.
+#[test]
+fn the_replay_cache_rebuilds_after_a_failed_write() {
+    use crate::relays::replay::Replay;
+    use crate::replication::{Event, Operation};
+    let mut harness = Rocks::default();
+    let engine = Arc::new(harness.open());
+    let replay = Replay::open(engine.clone(), Default::default()).unwrap();
+    let append = |sequence| {
+        let event = Event {
+            dataset: "kv".into(),
+            namespace: "n".into(),
+            stream: "kv-0".into(),
+            sequence,
+            epoch: 1,
+            committed_at: 1,
+            key: b"key".to_vec(),
+            operation: Operation::Set(b"value".to_vec()),
+        };
+        replay.append(&event, 0)
+    };
+    append(1).unwrap();
+    let full = FullDisk::new(&engine);
+    append(2).unwrap_err();
+    replay.rebuild().unwrap_err();
+    drop(full);
+    assert!(!replay.healthy());
+
+    replay.rebuild().unwrap();
+    assert!(replay.healthy());
+    append(3).unwrap();
+    let (_files, engine) = after_a_crash(&engine);
+    let reopened = Replay::open(Arc::new(engine), Default::default()).unwrap();
+    assert_eq!(reopened.ranges("kv", "n"), [(3, 3)]);
+}
+
+/// Reads that still succeed must not keep a store that takes no writes in service, and a quarantine of some ranges must
+/// become a full restore, as nothing can be discarded.
+#[tokio::test]
+async fn a_failed_write_in_a_narrowed_dataset_ends_in_a_full_restore() {
+    use crate::health::storage::{self, State, StorageHealth};
+    use crate::reconciliation::Reconcile;
+    use crate::reconciliation::rebuild::{Rebuild, Reinitialise, Restore};
+    use crate::storage::l2_key;
+    use std::collections::BTreeMap;
+    let mut harness = Rocks::default();
+    let engine = Arc::new(harness.open());
+    let key = l2_key(1 << 63, "n", b"key");
+    put(engine.as_ref(), &key).unwrap();
+    storage::list(engine.as_ref(), &[(1, 2)], true).unwrap();
+    let health = StorageHealth::new(&crate::admin::Admin::new());
+    let replica = health.wrap_replication("a", "engine", engine.clone());
+    let serving = health.wrap("a", "engine", engine.clone());
+    assert_eq!(health.ranges("a", "engine"), vec![(1, 2)]);
+    assert_eq!(serving.get(&key), Ok(Some(b"1".to_vec())));
+
+    let full = FullDisk::new(&engine);
+    put(replica.as_ref(), &key).unwrap_err();
+    drop(full);
+    assert_eq!(health.state("a", "engine"), Some(State::Unhealthy));
+    assert_eq!(health.ranges("a", "engine"), vec![]);
+    serving.get(&key).unwrap_err();
+
+    let source = ("a".to_owned(), "engine");
+    let restore: Arc<dyn Restore> = Arc::new(Reinitialise::new(replica.clone(), None));
+    let rebuild = Rebuild::new(health.clone(), BTreeMap::from([(source.clone(), restore)]));
+    rebuild.repair(&source, &()).await.unwrap();
+    assert_eq!(health.state("a", "engine"), Some(State::Healthy));
+    assert_eq!(serving.get(&key), Ok(None));
+    put(replica.as_ref(), &key).unwrap();
+    assert_eq!(serving.get(&key), Ok(Some(b"1".to_vec())));
+}
+
 /// A drop that fails outright still loses the handle, so the engine moves on and says that it needs a restart (#265).
 #[test]
 fn a_restore_that_cannot_drop_the_old_data_asks_for_a_restart() {

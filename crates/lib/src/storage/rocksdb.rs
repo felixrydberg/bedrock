@@ -23,8 +23,8 @@ use std::sync::{Arc, RwLock};
 use ::rocksdb::checkpoint::Checkpoint;
 use ::rocksdb::{
     BlockBasedOptions, BoundColumnFamily, Cache, ColumnFamilyDescriptor, DBCompressionType,
-    DBRecoveryMode, DBWithThreadMode, Direction, ErrorKind, IteratorMode, MultiThreaded, Options,
-    ReadOptions, SnapshotWithThreadMode, WriteOptions, properties,
+    DBRecoveryMode, DBWithThreadMode, Direction, ErrorKind, FlushOptions, IteratorMode,
+    MultiThreaded, Options, ReadOptions, SnapshotWithThreadMode, WriteOptions, properties,
 };
 use serde::Deserialize;
 
@@ -67,6 +67,11 @@ pub struct RocksDbAdapter {
     tried: AtomicU64,
     /// A failed restore left a complete generation below the next one, which opening would take for the current one.
     needs_restart: AtomicBool,
+    /// A write failed and may have torn the log (#270). RocksDB keeps using that log, and opening stops reading at the tear,
+    /// so every write is refused until a restore starts a new log or the process restarts. ponytail: a write alongside is
+    /// still acknowledged, and lost at the next restart, if the failing thread pauses before it sets this for longer than
+    /// that write's fsync. Closing that would make each write wait for all those that started before it ended.
+    failed: AtomicBool,
     /// Background errors counted before the last restore, which removed whatever caused them.
     restored_errors: AtomicU64,
 }
@@ -134,6 +139,7 @@ impl RocksDbAdapter {
             generation: RwLock::new(generation),
             tried: AtomicU64::new(generation),
             needs_restart: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             restored_errors: AtomicU64::new(0),
         })
     }
@@ -144,6 +150,26 @@ impl RocksDbAdapter {
             .property_int_value(&**properties::BACKGROUND_ERRORS)
             .map_err(|e| error(&self.instance, e))?;
         Ok(errors.unwrap_or(0))
+    }
+
+    fn unavailable(&self, detail: impl Into<String>) -> StorageError {
+        StorageError::Unavailable(ErrorContext {
+            engine: ENGINE,
+            instance: self.instance.clone(),
+            file: Some(self.db.path().display().to_string()),
+            partition: None,
+            detail: detail.into(),
+        })
+    }
+
+    /// Fails once a write failed, until a restore or a restart.
+    fn writable(&self) -> StorageResult<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(self.unavailable(
+                "a write failed, so this store takes no more until a restore or a restart",
+            ));
+        }
+        Ok(())
     }
 
     fn handle(&self, cf: &str) -> Arc<BoundColumnFamily<'_>> {
@@ -184,11 +210,46 @@ impl RocksDbAdapter {
         }
         // Hides nothing, but flushing an empty image would not start a new log.
         rocks.delete_cf(&revisions, "");
+        // The commit would wait for the flushes of the old generation, which RocksDB never retries once they failed.
+        let stopped = self.db.property_int_value(&**properties::IS_WRITE_STOPPED);
+        if stopped.map_err(|e| error(&self.instance, e))? == Some(1) {
+            return Err(self.unavailable("RocksDB stopped writes until its flushes finish"));
+        }
         self.commit(rocks)?;
         // A write that failed earlier, as on a full disk, tore the log, and opening stops reading there. Flushing puts the
         // image into table files and starts a new log for later writes (#265).
         for cf in [&data, &revisions] {
-            self.db.flush_cf(cf).map_err(|e| error(&self.instance, e))?;
+            self.flush(cf)?;
+        }
+        Ok(())
+    }
+
+    /// Flushes the new column family `cf`, or fails if RocksDB could not write the table file, as on a full disk: with
+    /// `paranoid_checks` off its own wait never ends then, not even once there is space (#270).
+    #[allow(clippy::disallowed_methods)] // adapter code: RocksDB flushes on its own threads
+    fn flush(&self, cf: &Arc<BoundColumnFamily<'_>>) -> StorageResult<()> {
+        let failed = |e| error(&self.instance, e);
+        let errors = self.background_errors()?;
+        let mut options = FlushOptions::default();
+        options.set_wait(false);
+        self.db.flush_cf_opt(cf, &options).map_err(failed)?;
+        let mut idle = 0;
+        while self
+            .db
+            .property_int_value_cf(cf, properties::NUM_IMMUTABLE_MEM_TABLE)
+            .map_err(failed)?
+            != Some(0)
+        {
+            let running = self
+                .db
+                .property_int_value(&**properties::NUM_RUNNING_FLUSHES)
+                .map_err(failed)?;
+            idle = if running == Some(0) { idle + 1 } else { 0 };
+            // RocksDB starts no flush at all after an error that stopped its background work.
+            if self.background_errors()? > errors || idle > 10_000 {
+                return Err(self.unavailable("a flush failed or did not start"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         Ok(())
     }
@@ -197,9 +258,18 @@ impl RocksDbAdapter {
         // ponytail: one fsync per batch; group concurrent batches if write throughput matters.
         let mut options = WriteOptions::default();
         options.set_sync(true);
-        self.db
-            .write_opt(batch, &options)
-            .map_err(|e| error(&self.instance, e))
+        self.db.write_opt(batch, &options).map_err(|e| {
+            let first = !self.failed.swap(true, Ordering::AcqRel);
+            let error = error(&self.instance, e);
+            if first {
+                tracing::error!(
+                    store = %self.instance,
+                    %error,
+                    "a write failed: this store refuses writes until its disk has space and it is rebuilt or the process restarts"
+                );
+            }
+            error
+        })
     }
 
     /// Runs `VerifyChecksum` over a hard-linked checkpoint of the instance, opened read-only through the C API: the
@@ -377,6 +447,7 @@ impl StorageEngine for RocksDbAdapter {
             return Ok(());
         }
         let generation = self.generation.read().unwrap();
+        self.writable()?;
         let (data, revisions) = (
             self.handle(&name(DATA, *generation)),
             self.handle(&name(REVISIONS, *generation)),
@@ -411,9 +482,9 @@ impl StorageEngine for RocksDbAdapter {
         if rocks.is_empty() {
             return Ok(());
         }
-        let result = self.commit(rocks);
-        drop(generation);
-        result
+        self.commit(rocks)?;
+        // A write alongside may have failed first and torn the log before this one.
+        self.writable()
     }
 
     fn revision(&self, name: &str) -> StorageResult<Option<u64>> {
@@ -432,14 +503,9 @@ impl StorageEngine for RocksDbAdapter {
     fn restore(&self, from: &dyn Snapshot) -> StorageResult<()> {
         let mut generation = self.generation.write().unwrap();
         if self.needs_restart.load(Ordering::Relaxed) {
-            return Err(StorageError::Unavailable(ErrorContext {
-                engine: ENGINE,
-                instance: self.instance.clone(),
-                file: Some(self.db.path().display().to_string()),
-                partition: None,
-                detail: "a failed restore left data that only a restart of this node removes"
-                    .into(),
-            }));
+            return Err(self.unavailable(
+                "a failed restore left data that only a restart of this node removes",
+            ));
         }
         // Read first: an error during the restore may come from the new generation.
         let errors = self.background_errors()?;
@@ -461,6 +527,7 @@ impl StorageEngine for RocksDbAdapter {
             return Err(error(&self.instance, e));
         }
         self.restored_errors.store(errors, Ordering::Relaxed);
+        self.failed.store(false, Ordering::Release);
         if let Err(error) = drop_cf(&self.db, &name(REVISIONS, old)) {
             tracing::warn!(%error, "old revisions stay until the next open");
         }
@@ -511,6 +578,8 @@ impl StorageEngine for RocksDbAdapter {
     }
 
     fn verify(&self) -> StorageResult<()> {
+        // A rebuild could not discard what it finds, so this sends it straight to a full restore.
+        self.writable()?;
         self.verify_checksums()?;
         super::read_all(self)
     }
@@ -537,6 +606,7 @@ impl StorageEngine for RocksDbAdapter {
         if range.bounds().is_none() {
             return Ok(());
         }
+        self.writable()?;
         // Errors counted so far came from the damage this removes, as after a restore. ponytail: forgives an unrelated
         // background error too; read the background error status if that hides one.
         let errors = self.background_errors()?;
@@ -555,19 +625,14 @@ impl StorageEngine for RocksDbAdapter {
     }
 
     fn health(&self) -> StorageResult<()> {
+        self.writable()?;
         // RocksDB's counter never falls, so only errors since the last restore count. ponytail: one transient flush error
         // keeps the instance unhealthy until its rebuild; read the background error status if that rebuilds too much.
         let n = self.background_errors()? - self.restored_errors.load(Ordering::Relaxed);
         if n == 0 {
             return Ok(());
         }
-        Err(StorageError::Unavailable(ErrorContext {
-            engine: ENGINE,
-            instance: self.instance.clone(),
-            file: Some(self.db.path().display().to_string()),
-            partition: None,
-            detail: format!("{n} background errors since the last restore"),
-        }))
+        Err(self.unavailable(format!("{n} background errors since the last restore")))
     }
 }
 

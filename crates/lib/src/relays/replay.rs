@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::replication::Event;
 use crate::replication::pb;
+use crate::storage::memory::MemoryEngine;
 use crate::storage::{
     ErrorContext, KeyRange, StorageEngine, StorageError, StorageResult, WriteBatch,
 };
@@ -240,8 +241,10 @@ impl Replay {
     pub fn rebuild(&self) -> StorageResult<()> {
         let mut state = self.lock()?;
         let result: StorageResult<()> = (|| {
-            // Deletion may repair corrupt records, so do not require a healthy engine first.
-            self.engine.delete_range(KeyRange::prefix(PREFIX))?;
+            // The store holds nothing else. After a failed write it takes only a restore (#270), which also replaces
+            // corrupt records, so do not require a healthy engine first.
+            self.engine
+                .restore(&*MemoryEngine::new("empty").snapshot()?)?;
             self.engine.health()?;
             self.check_disk()?;
             Ok(())
@@ -520,7 +523,6 @@ mod tests;
 mod evicted_tests {
     use super::*;
     use crate::replication::Operation;
-    use crate::storage::memory::MemoryEngine;
 
     fn sample_event(dataset: &str, namespace: &str, sequence: u64) -> Event {
         Event {
