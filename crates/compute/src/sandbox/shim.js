@@ -83,6 +83,10 @@ export default {
       return out;
     } catch (error) {
       await settle(call);
+      // Its effects are dropped, so its sockets are again what the Gateway says.
+      // ponytail: effects the host refuses later, over its limits, leave them ahead until the wake ends.
+      const sockets = meta.target.object && objects.get(objectKey(meta.target.object))?.sockets;
+      for (const [id] of call.effects) sockets?.delete(id);
       return new Response(String(error?.stack ?? error), { status: 500, headers: { "bedrock-error": "1" } });
     }
   },

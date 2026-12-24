@@ -325,7 +325,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
         HostOp::Get { keys: vec![] },
     ] {
         assert!(matches!(
-            host.handle(op, Bytes::new(), &Bodies::new(0), later(), &[])
+            host.handle(op, Bytes::new(), &Bodies::new(0), later(), &[], None)
                 .await,
             Err(Error::Handler(_))
         ));
@@ -353,7 +353,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
         fetch("OBJ", "not-an-id"),
     ] {
         assert!(matches!(
-            host.handle(op, Bytes::new(), &Bodies::new(0), later(), &[])
+            host.handle(op, Bytes::new(), &Bodies::new(0), later(), &[], None)
                 .await,
             Err(Error::Handler(_))
         ));
@@ -473,7 +473,7 @@ async fn asset_bodies_are_read_on_demand_within_the_calls_budget() {
             path: path.into(),
             head,
         };
-        host.handle(op, Bytes::new(), &bodies, later(), &[])
+        host.handle(op, Bytes::new(), &bodies, later(), &[], None)
     };
     let body = |reply| match reply {
         Ok(HostReply::Asset { body, .. }) => body.0,
@@ -720,6 +720,7 @@ async fn kv_bindings_carry_the_owner_and_a_call_has_at_most_1000() {
         bodies: Bodies::new(0),
         deadline: later(),
         callers: Vec::new(),
+        sockets: None,
     };
     let op = |binding: &str| {
         serde_json::from_value::<HostOp>(
@@ -806,6 +807,7 @@ async fn d1_bindings_send_query_requests_and_a_call_has_at_most_1000() {
         bodies: Bodies::new(0),
         deadline: later(),
         callers: Vec::new(),
+        sockets: None,
         failed: Mutex::new(None),
         d1_queries: Default::default(),
         kv_ops: Default::default(),

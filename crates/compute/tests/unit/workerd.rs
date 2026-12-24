@@ -1900,7 +1900,7 @@ export class Room extends DurableObject {
   seen = new Map();
   async webSocketMessage(ws, message) {
     if (typeof message !== "string") return ws.send(new Uint8Array(message).reverse());
-    if (message === "throw") { ws.send("dropped"); throw new Error("boom"); }
+    if (message === "throw") { ws.close(); throw new Error("boom"); }
     if (message === "all") {
       for (const other of await this.ctx.getWebSockets()) other.send(JSON.stringify(other.deserializeAttachment()));
       return;
@@ -2012,6 +2012,11 @@ async fn socket_handlers_run_through_workerd() {
         "{ran:?}"
     );
     assert!(effects.is_empty(), "{effects:?}");
+    // Its close was dropped too, so the socket is open again, with the attachment the Gateway has.
+    assert_eq!(
+        message("bob").await,
+        [r#"[("a", Attachment("{\"name\":\"bob\"}")), ("a", Text("\"old\" 1 undefined"))]"#]
+    );
 
     let (ran, effects) = send("Room", "a", Kind::Close, b"", false).await;
     ran.unwrap();

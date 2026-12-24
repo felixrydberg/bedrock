@@ -1,5 +1,5 @@
 //! #123 / S-15: real sockets, Gateway routing/callbacks and quorum-backed actor recovery.
-//! The test executor exercises the production Instance seam while S-10 supplies customer code.
+//! A test executor exercises the production Instance seam; `handlers` runs customer handlers through the sandbox (#190).
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -807,7 +807,7 @@ mod handlers {
         hung: Arc<Notify>,
     ) -> Result<pb::HttpResponse, Error> {
         let version = String::from_utf8_lossy(version);
-        sql(&*host, "CREATE TABLE IF NOT EXISTS log (text TEXT)").await?;
+        const CREATE: &str = "CREATE TABLE IF NOT EXISTS log (text TEXT)";
         match call {
             Call::Socket(event) => {
                 let id = event.connection.unwrap().id;
@@ -816,6 +816,14 @@ mod handlers {
                     Some(frame) => String::from_utf8(frame.data).unwrap(),
                     None => format!("left:{before}"),
                 };
+                if text == "unwritten" {
+                    // The failed write is ignored: only the output gate holds it back.
+                    let early = SocketEffect::Text("early".into());
+                    effects(&*host, vec![(id.clone(), early)]).await?;
+                    let _ = sql(&*host, "INSERT INTO log VALUES ('unwritten')").await;
+                    return Ok(pb::HttpResponse::default());
+                }
+                sql(&*host, CREATE).await?;
                 sql(&*host, &format!("INSERT INTO log VALUES ('{text}')")).await?;
                 if text.starts_with("left:") {
                     return Ok(pb::HttpResponse::default());
@@ -836,18 +844,21 @@ mod handlers {
                 }
                 Ok(pb::HttpResponse::default())
             }
-            // Tells every socket its attachment, and answers the log.
-            Call::Fetch(_) => {
-                let HostReply::Json(sockets) =
-                    host.handle(HostOp::WebSockets, Bytes::new()).await?
-                else {
-                    panic!("no list")
-                };
-                let staged = sockets.as_array().unwrap().iter().map(|socket| {
-                    let text = |at: usize| socket[at].as_str().unwrap().to_owned();
-                    (text(0), SocketEffect::Text(format!("all:{}", text(1))))
-                });
-                effects(&*host, staged.collect()).await?;
+            // Answers the log; a POST also tells every socket its attachment.
+            Call::Fetch(request) => {
+                sql(&*host, CREATE).await?;
+                if request.method == "POST" {
+                    let HostReply::Json(sockets) =
+                        host.handle(HostOp::WebSockets, Bytes::new()).await?
+                    else {
+                        panic!("no list")
+                    };
+                    let staged = sockets.as_array().unwrap().iter().map(|socket| {
+                        let text = |at: usize| socket[at].as_str().unwrap().to_owned();
+                        (text(0), SocketEffect::Text(format!("all:{}", text(1))))
+                    });
+                    effects(&*host, staged.collect()).await?;
+                }
                 Ok(pb::HttpResponse {
                     status: 200,
                     body: sql(&*host, "SELECT text FROM log")
@@ -865,11 +876,19 @@ mod handlers {
         socket.send(Message::Text(text.into())).await.unwrap();
     }
 
-    /// The log, read through `holder`; also a broadcast.
+    /// The log, read through `holder`.
     async fn log(fixture: &Fixture, holder: usize) -> String {
+        fetch(fixture, holder, "GET").await
+    }
+
+    async fn fetch(fixture: &Fixture, holder: usize, method: &str) -> String {
         let request = pb::InvokeRequest {
             owner: "tenant".into(),
-            payload: pb::HttpRequest::default().encode_to_vec(),
+            payload: pb::HttpRequest {
+                method: method.into(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
             ..Default::default()
         };
         let awake = fixture.hosts[holder].acquire(&actor()).await.unwrap();
@@ -925,7 +944,7 @@ mod handlers {
         wait_asleep(&fixture, 0).await;
         say(&mut a, "two").await;
         receive(&mut a, "v1:2:one").await;
-        assert_eq!(log(&fixture, 0).await, r#"[["one"],["two"]]"#);
+        assert_eq!(fetch(&fixture, 0, "POST").await, r#"[["one"],["two"]]"#);
         receive(&mut a, "all:two").await;
         receive(&mut b, "all:").await;
 
@@ -939,7 +958,6 @@ mod handlers {
         say(&mut c, "throw").await;
         ends(&mut c).await;
         logged(&fixture, 0, "left:").await;
-        receive(&mut a, "all:two").await;
 
         // The holder stops in the middle of a handler: the message is not replayed, and the write it had
         // acknowledged is in the volume, where another holder finds it once.
@@ -951,7 +969,7 @@ mod handlers {
         let left = logged(&fixture, 1, "left:three").await;
         assert_eq!(left.matches("hang").count(), 1, "{left}");
 
-        // No reply leaves before its write has a quorum.
+        // A reply whose event's write finds no quorum never leaves, though the handler ignores the failure.
         let mut d = connect(&fixture.gateways[1].address).await;
         for slot in &fixture.volumes_online[..2] {
             slot.store(false, Ordering::SeqCst);
