@@ -261,7 +261,11 @@ impl Cold {
             Ok(values)
         };
         let result = read.await;
-        if result.is_err() {
+        // A reply over the byte limit is the caller's to split: the database is healthy, and other actors share it.
+        if result
+            .as_ref()
+            .is_err_and(|status| status.code() != tonic::Code::OutOfRange)
+        {
             self.forget(&first, &name, &db);
         }
         result

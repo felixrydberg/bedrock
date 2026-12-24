@@ -1,25 +1,21 @@
 //! #56 / B-25 acceptance: customer-KV namespaces managed through `bedrock-kv`'s Cloudflare-compatible API and read
 //! from Quicksilver range owners through the shared client, in two cells. Every cell resolves the same namespace, an
 //! empty namespace creates no database, titles are unique per tenant, concurrent creates commit through conditional
-//! retries, renames and deletions are visible at the revision they returned, and a killed holder or a stale routing
-//! table only costs a retry. Replay one seed with
-//! `BEDROCK_NAMESPACES_SEED=42` and the documented simulation flags.
+//! retries, renames are visible at the revision they returned, a delete that reaches no actor keeps the namespace, and
+//! a killed holder or a stale routing table only costs a retry. Replay one seed with `BEDROCK_NAMESPACES_SEED=42` and
+//! the documented simulation flags.
 #![cfg(madsim)]
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use bedrock_kv::KvConfig;
-use bedrock_kv::namespaces::{
-    CACHE_TTL_SECONDS, FORMAT_VERSION, Lifecycle, PURGE_GRACE, Record, storage as storage_of,
-};
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
 use bedrock_lib::storage::namespace::NamespaceFactory;
 use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
 use bedrock_sim::harness;
 use madsim::runtime::Handle;
-use prost::Message;
 use serde_json::Value;
 use tokio::time::sleep;
 
@@ -264,112 +260,18 @@ async fn scenario() -> Vec<String> {
             assert_eq!(seen["result"]["title"], "store-renamed");
             assert_eq!(seen["result"]["id"], id.as_str());
 
-            // Deleting in cell b is visible in cell a at the revision it returned.
-            let target = format!("{mine}/{id}");
-            let deleted = until("delete", Duration::from_secs(60), 200, || {
+            // This fixture has no Compute or Gateway, so no actor can be deleted: the namespace stays, title included.
+            // `kv_actor.rs` runs whole deletes.
+            let failed = until("delete", Duration::from_secs(60), 503, || {
                 call(kv_b, "DELETE", &target, "")
             })
             .await;
-            let at = deleted["result"]["revision"].as_u64().unwrap();
-            let path = format!("{mine}/{id}?min_revision={at}");
-            until("deletion seen", Duration::from_secs(60), 404, || {
-                call(kv_a, "GET", &path, "")
-            })
-            .await;
-            trace.push(format!("deleted at {at}"));
-            // Deleting again changes nothing; the title is free again; an unknown ID is not found.
-            assert_eq!(call(kv_a, "DELETE", &target, "").await.0, 200);
-            let again = create("store-renamed");
-            let reused = until("title reuse", Duration::from_secs(60), 200, || {
-                call(kv_a, "POST", &mine, &again)
-            })
-            .await;
-            assert_ne!(reused["result"]["id"], id.as_str());
-
-            // A deletion an older binary recorded with no time, under its `delete:{id}` key: deleting it again stamps
-            // the time even while that key's result is retained, so the purge after the grace goes through.
-            let legacy = create("store-legacy");
-            let legacy = until("legacy create", Duration::from_secs(60), 200, || {
-                call(kv_a, "POST", &mine, &legacy)
-            })
-            .await;
-            let legacy = legacy["result"]["id"].as_str().unwrap().to_owned();
-            let unstamped = Record {
-                format_version: FORMAT_VERSION,
-                id: legacy.clone(),
-                tenant: "customer-123".into(),
-                title: "store-legacy".into(),
-                home_region: "eu".into(),
-                storage: storage_of(&legacy),
-                storage_bytes: Some(1_000_000),
-                permissions: Vec::new(),
-                cache_ttl_seconds: CACHE_TTL_SECONDS,
-                state: Lifecycle::Deleting as i32,
-                created_at: 1,
-                deleting_at: 0,
-                ..Default::default()
-            };
-            let (status, _) = harness::http_send(
-                &format!("{API}:7002"),
-                "PUT",
-                &format!("/v1/quicksilver/infrastructure/kv/namespaces/{legacy}"),
-                Some(TOKEN),
-                Some(&format!("delete:{legacy}")),
-                unstamped.encode_to_vec(),
-                Duration::from_secs(30),
-            )
-            .await
-            .unwrap();
-            assert_eq!(status, 200);
-            let legacy_path = format!("{mine}/{legacy}");
-            let stamped = until("legacy delete", Duration::from_secs(60), 200, || {
-                call(kv_a, "DELETE", &legacy_path, "")
-            })
-            .await;
-            sleep(PURGE_GRACE + Duration::from_secs(60)).await;
-            let purge = format!("{legacy_path}/purge");
-            // This fixture has no Compute/volume/Gateway: purge must preserve the directory until the actor's
-            // durable deletion succeeds. The complete actor lifecycle is exercised in kv_actor.rs.
-            let failed = until(
-                "purge needs the actor Gateway",
-                Duration::from_secs(60),
-                503,
-                || call(kv_a, "POST", &purge, ""),
-            )
-            .await;
-            assert!(
-                failed.to_string().contains("actor purge:"),
-                "503 must come from durable actor purge: {failed}"
-            );
-            let admin = bedrock_lib::admin::Admin::new();
-            let directory = bedrock_lib::client::Client::new(
-                &admin,
-                Arc::new(bedrock_lib::transport::Peers::new(&admin)),
-                harness::addresses(&CELLS[0].1, 7000),
-                String::new(),
-            );
-            let found = directory
-                .get(
-                    "quicksilver",
-                    "quicksilver",
-                    "infrastructure",
-                    &bedrock_kv::namespaces::key(&legacy),
-                    stamped["result"]["revision"].as_u64().unwrap(),
-                )
-                .await
-                .unwrap();
-            let preserved = Record::decode(
-                found
-                    .value
-                    .as_deref()
-                    .expect("actor purge failure preserves the authoritative directory record"),
-            )
-            .unwrap();
-            assert_eq!(preserved.state, Lifecycle::Deleting as i32);
-            assert!(
-                preserved.deleting_at > 0,
-                "legacy deletion was durably stamped before actor purge"
-            );
+            assert!(failed.to_string().contains("actor delete:"), "{failed}");
+            assert_eq!(call(kv_b, "GET", &path, "").await.0, 200);
+            let title = create("store-renamed");
+            assert_eq!(call(kv_b, "POST", &mine, &title).await.0, 400);
+            let foreign = format!("{theirs}/{id}");
+            assert_eq!(call(kv_b, "DELETE", &foreign, "").await.0, 404);
             assert!(
                 databases
                     .namespaces()
@@ -378,7 +280,7 @@ async fn scenario() -> Vec<String> {
                     .iter()
                     .all(|(dataset, _)| dataset != "kv")
             );
-            trace.push("purge waits for actor deletion".into());
+            trace.push("an unreachable actor keeps its namespace".into());
             let unknown = call(kv_a, "GET", &format!("{mine}/{}", "0".repeat(32)), "").await;
             assert_eq!(unknown.0, 404);
             // A wrong token never reaches the directory.

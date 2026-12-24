@@ -135,8 +135,6 @@ kv_actor retry-expiry AtomicCommitted
 kv_actor retry-result RetryOriginalResult
 kv_actor retry-time RetryOriginalResult
 kv_actor staged-retry AtomicBuffered
-kv_actor staged-event AtomicBuffered
-kv_actor events YoungEventsSurvive
 kv_actor cache-regress CacheMonotonic
 kv_actor cache-ttl CacheLifetime
 kv_actor minimum ReadMinimum
@@ -152,8 +150,6 @@ kv_actor-local retry-expiry AtomicCommitted
 kv_actor-local retry-result RetryOriginalResult
 kv_actor-local retry-time RetryOriginalResult
 kv_actor-local staged-retry AtomicBuffered
-kv_actor-local staged-event AtomicBuffered
-kv_actor-local events YoungEventsSurvive
 kv_actor-local cache-regress CacheMonotonic
 kv_actor-local cache-ttl CacheLifetime
 kv_actor-local minimum ReadMinimum
@@ -169,8 +165,6 @@ kv_actor-overwrite retry-expiry AtomicCommitted
 kv_actor-overwrite retry-result RetryOriginalResult
 kv_actor-overwrite retry-time RetryOriginalResult
 kv_actor-overwrite staged-retry AtomicBuffered
-kv_actor-overwrite staged-event AtomicBuffered
-kv_actor-overwrite events YoungEventsSurvive
 kv_actor-overwrite cache-regress CacheMonotonic
 kv_actor-overwrite cache-ttl CacheLifetime
 kv_actor-overwrite minimum ReadMinimum
@@ -186,8 +180,6 @@ kv_actor-review retry-expiry AtomicCommitted
 kv_actor-review retry-result RetryOriginalResult
 kv_actor-review retry-time RetryOriginalResult
 kv_actor-review staged-retry AtomicBuffered
-kv_actor-review staged-event AtomicBuffered
-kv_actor-review events YoungEventsSurvive
 kv_actor-review cache-regress CacheMonotonic
 kv_actor-review cache-ttl CacheLifetime
 kv_actor-review minimum ReadMinimum
@@ -199,6 +191,9 @@ kv_actor-spread minimum ReadMinimum
 kv_actor-spread expired ReadVisibility
 kv_actor-spread none SpreadAgree
 kv_admission admin-bypass PurgeAuthorized
+kv_admission tenant-bypass PurgeAuthorized
+kv_admission record-first RecordOutlivesData
+kv_admission revive TombstoneFinal
 kv_admission stale-floor KnownDeletionFences
 publisher unconditional NoLostUpdate
 deploy redeploy LiveHeld

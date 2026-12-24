@@ -16,8 +16,9 @@
 //!   is the key's tenant.
 //! - **Management** writes the `d1/{id}` records through the write API, so it needs `write_token`; without one only
 //!   queries are served. That token grants every write `bedrock-api` takes, to a process that faces the public.
-//! - **Delete** answers success only once the actor is deleted and the record removed ([`bedrock_lib::d1`]). There is no
-//!   grace period and no undelete. After a failure, the same request finishes it.
+//! - **Delete** deletes the actor, then removes the record ([`bedrock_lib::d1`]), and answers success once both are done.
+//!   Both run even if the client disconnects. There is no grace period and no undelete. A delete that is not confirmed
+//!   leaves the database listed and its name taken, and repeating it finishes it.
 //!
 //! Errors use Cloudflare's v4 envelope; only the per-source limit in front of every public route answers plain text.
 
@@ -103,7 +104,7 @@ impl Api {
         app.layer(axum::middleware::from_fn_with_state(Arc::new(self), serve))
     }
 
-    async fn answer(&self, peer: IpAddr, request: Request) -> Result<Response, Status> {
+    async fn answer(self: &Arc<Self>, peer: IpAddr, request: Request) -> Result<Response, Status> {
         let (parts, body) = request.into_parts();
         let admit = |account: &str, permission| {
             let key = bearer_token(&parts.headers)
@@ -158,25 +159,26 @@ impl Api {
             }
             ("GET", [id], Some(_)) => {
                 let owner = admit(account, READ)?;
-                let record = self.owned(&owner, id).await?;
+                let (record, _) = self.owned(&owner, id).await?;
                 Ok(success(database(id, &record), None))
             }
-            ("DELETE", [id], Some(writes)) => {
+            ("DELETE", [id], Some(_)) => {
                 let owner = admit(account, WRITE)?;
-                self.delete(writes, &owner, id).await
+                self.delete(owner, id).await
             }
             _ => Err(no_route()),
         }
     }
 
-    /// `owner`'s active database `id`.
-    async fn owned(&self, owner: &str, id: &str) -> Result<Database, Status> {
+    /// `owner`'s database `id` and the revision its record was read at.
+    async fn owned(&self, owner: &str, id: &str) -> Result<(Database, u64), Status> {
         if d1::key(id).is_err() {
             return Err(no_database());
         }
-        let (record, _) = d1::read(&self.gateway.client, id, 0).await?;
+        let (record, revision) = d1::read(&self.gateway.client, id, 0).await?;
         record
-            .filter(|record| record.active() && record.owner == owner)
+            .filter(|record| record.owner == owner)
+            .map(|record| (record, revision))
             .ok_or_else(no_database)
     }
 
@@ -234,12 +236,22 @@ impl Api {
         Ok(success(shown.into(), Some(info)))
     }
 
-    async fn delete(&self, writes: &WriteApi, owner: &str, id: &str) -> Result<Response, Status> {
-        let revision = d1::delete(&self.gateway.client, writes, owner, id)
+    async fn delete(self: &Arc<Self>, owner: String, id: &str) -> Result<Response, Status> {
+        let (_, revision) = self.owned(&owner, id).await?;
+        let (api, id) = (self.clone(), id.to_owned());
+        // Its own task: a client that disconnects does not stop it between the two steps.
+        tokio::spawn(async move { api.finish(&owner, &id, revision).await })
             .await
-            .map_err(failed)?
-            .ok_or_else(no_database)?;
-        let purged = self.route(id, d1::purge_event(revision)).await?;
+            .map_err(|e| Status::internal(format!("the delete stopped: {e}")))??;
+        Ok(success(Value::Null, None))
+    }
+
+    /// Deletes the actor, then removes the record read at `revision`. Both are safe to repeat. The order matters: a record
+    /// removed first would leave an actor nobody can name.
+    async fn finish(&self, owner: &str, id: &str, revision: u64) -> Result<(), Status> {
+        let writes = self.writes.as_ref();
+        let writes = writes.ok_or_else(|| Status::unimplemented("management is off"))?;
+        let purged = self.route(id, d1::purge_event(owner, revision)).await?;
         // A host from before purges refuses the event as a query.
         if purged.status != 200 {
             return Err(Status::unavailable(format!(
@@ -247,8 +259,7 @@ impl Api {
                 purged.status
             )));
         }
-        d1::remove(writes, id).await.map_err(failed)?;
-        Ok(success(Value::Null, None))
+        d1::remove(writes, id).await.map_err(failed)
     }
 
     /// Sends `payload` to database `id`'s actor and returns its answer.
