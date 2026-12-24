@@ -15,10 +15,12 @@ use futures_util::stream;
 use super::*;
 use crate::bindings::{KvOp, kv_value};
 use crate::builtin::d1;
-use crate::runtime::Instance;
+use crate::runtime::{Batch, Delivered, Instance};
 use crate::sandbox::{
     AssetBody, Host, Running, Services, WORKER_ASSET_BUDGET, execute, kv, unavailable,
 };
+use bedrock_lib::queue;
+use prost::Message as _;
 use tokio::sync::Semaphore;
 
 const BUNDLE: &str = r#"
@@ -1183,6 +1185,150 @@ impl Services for Objects {
 
 /// Code under a real workerd neither sees the owner nor sets it (#206): the object gets the caller's other headers only,
 /// also from a Worker that sends `bedrock-owner` itself, and another tenant's Worker that claims the owner is refused.
+const QUEUE_BUNDLE: &str = r#"
+export default {
+  async fetch(request, env) {
+    await env.Q.sendBatch([{ body: { n: 1 } }, { body: "two", contentType: "text" }], { delaySeconds: 2 });
+    return new Response("sent");
+  },
+  async queue(batch) {
+    const [first, second, third] = batch.messages;
+    if (first.body.n !== 1 || second.body !== "two" || batch.queue !== "jobs") throw new Error("wrong batch");
+    first.ack();
+    second.retry({ delaySeconds: 7 });
+    if (third.body === "throw") throw new Error("asked to");
+    batch.retryAll();
+  },
+};
+"#;
+
+/// Keeps what a queue binding sent.
+#[derive(Default)]
+struct Sent(std::sync::Mutex<Vec<(pb::Actor, Vec<u8>)>>);
+
+#[async_trait]
+impl Services for Sent {
+    async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
+        unreachable!()
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+        unreachable!()
+    }
+    async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
+        unreachable!()
+    }
+    async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
+        self.0.lock().unwrap().push((actor, payload));
+        Ok(Vec::new())
+    }
+}
+
+/// The producer binding and the `queue()` handler under a real workerd: content types, delays, and one outcome per
+/// message, also when the handler throws.
+#[tokio::test]
+async fn a_queue_sends_and_consumes_in_workerd() {
+    let Some(binary) = binary() else {
+        eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("bwq-{}", std::process::id()));
+    let sandbox = Workerd::new(WorkerdConfig {
+        binary,
+        dir: dir.clone(),
+        compatibility_date: "2025-09-01".into(),
+    });
+    let queue_id = format!("eu_{}", "a".repeat(26));
+    let settings = Settings {
+        bindings: vec![Binding {
+            name: "Q".into(),
+            queue: queue_id.clone(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let loaded = sandbox
+        .launch(Arc::new(Bundle {
+            hash: Hash::of(QUEUE_BUNDLE.as_bytes()),
+            code: Bytes::from_static(QUEUE_BUNDLE.as_bytes()),
+            settings: settings.clone(),
+            compiled: None,
+        }))
+        .await
+        .unwrap();
+    let services = Arc::new(Sent::default());
+    let worker = || Running {
+        arrived: None,
+        loaded: loaded.clone(),
+        target: Target::Worker,
+        host: Arc::new(Host {
+            storage: None,
+            settings: Arc::new(settings.clone()),
+            deployment_id: "d".into(),
+            record: Deployment {
+                owner: "tenant".into(),
+                ..Default::default()
+            },
+            services: services.clone(),
+            worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
+            alarm_written: false.into(),
+            object: None,
+        }),
+    };
+
+    let reply = worker()
+        .run(request("GET", "https://example.com/", ""), Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(text(&reply), "sent");
+    let (actor, payload) = services.0.lock().unwrap().remove(0);
+    assert_eq!(actor, queue::actor(&queue_id));
+    let Some(queue::Op::Send(sent)) = queue::Request::decode(payload.as_slice()).unwrap().op else {
+        panic!("not a send");
+    };
+    assert_eq!(sent.owner, "tenant");
+    let bodies: Vec<_> = sent
+        .messages
+        .iter()
+        .map(|m| (&m.body[..], m.content_type, m.delay_s))
+        .collect();
+    assert_eq!(
+        bodies,
+        [(&br#"{"n":1}"#[..], 0, Some(2)), (&b"two"[..], 1, Some(2))]
+    );
+
+    let consume = async |third: &str| {
+        let message = |id: &str, content_type, body: &str| Delivered {
+            id: id.into(),
+            content_type,
+            sent_ms: 1,
+            attempts: 1,
+            body: body.into(),
+        };
+        let batch = Batch {
+            queue: "jobs".into(),
+            messages: vec![
+                message("a", queue::ContentType::Json, r#"{"n":1}"#),
+                message("b", queue::ContentType::Text, "two"),
+                message("c", queue::ContentType::Text, third),
+            ],
+        };
+        let reply = worker()
+            .run(Call::Queue(Arc::new(batch)), Vec::new())
+            .await
+            .unwrap();
+        serde_json::from_str::<Json>(&text(&reply)).unwrap()
+    };
+    let ack = json!({ "ack": true, "delay_s": null });
+    let later = json!({ "ack": false, "delay_s": 7 });
+    let retry = json!({ "ack": false, "delay_s": null });
+    assert_eq!(consume("fine").await, json!([ack, later, retry]));
+    assert_eq!(consume("throw").await, json!([ack, later, retry]));
+
+    drop(loaded);
+    drop(sandbox);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn customer_code_neither_sees_nor_sets_the_owner() {
     let Some(binary) = binary() else {

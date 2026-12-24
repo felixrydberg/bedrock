@@ -56,6 +56,31 @@ impl From<volume::Error> for Error {
     }
 }
 
+/// One batch for a consumer's `queue()` (S-12).
+#[derive(Clone, Debug)]
+pub struct Batch {
+    /// The queue's name.
+    pub queue: String,
+    pub messages: Vec<Delivered>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Delivered {
+    pub id: String,
+    pub content_type: bedrock_lib::queue::ContentType,
+    pub sent_ms: u64,
+    /// This delivery's, from 1.
+    pub attempts: u32,
+    pub body: Vec<u8>,
+}
+
+/// What `queue()` did with one message: acknowledged it, or asked for it again, after `delay_s` if it named one.
+#[derive(Debug, serde::Deserialize)]
+pub struct MessageOutcome {
+    pub ack: bool,
+    pub delay_s: Option<u32>,
+}
+
 /// What to run.
 pub enum ExecutionSpec {
     /// A stateless Worker: one execution of its active deployment's bundle (B-50, B-35) on any host, with no claim,
@@ -113,6 +138,14 @@ pub trait Instance: Send {
     async fn scheduled(&mut self, _cron: &str, _at_ms: u64) -> Result<(), Error> {
         Err(Error::Unsupported(
             "this instance has no scheduled handler".into(),
+        ))
+    }
+
+    /// A consumer Worker's `queue()` handler (S-12), only if `owner`, the queue's, is also the Worker's. Answers one
+    /// outcome per message, in their order.
+    async fn queue(&mut self, _owner: &str, _batch: &Batch) -> Result<Vec<MessageOutcome>, Error> {
+        Err(Error::Unsupported(
+            "this instance has no queue handler".into(),
         ))
     }
 

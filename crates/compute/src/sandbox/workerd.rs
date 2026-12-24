@@ -188,7 +188,7 @@ impl Sandbox for Workerd {
             "vars": settings.vars,
             "bindings": settings.bindings.iter().map(|b| json!({
                 "name": b.name, "durable_object": b.durable_object, "region": b.region, "d1": b.d1,
-                "kv": b.kv,
+                "kv": b.kv, "queue": b.queue,
                 "assets": b.assets,
             })).collect::<Vec<_>>(),
         });
@@ -593,6 +593,28 @@ impl Loaded for Process {
         let (request, mut meta) = match call {
             Call::Fetch(request) => (request, json!({})),
             Call::Alarm(at) => (event("http://alarm/"), json!({ "alarm": at })),
+            Call::Queue(batch) => {
+                // The bodies travel in the request body, as they may be larger than a header holds.
+                let messages: Vec<_> = batch
+                    .messages
+                    .iter()
+                    .map(|m| {
+                        let content_type = m.content_type.name();
+                        json!({ "id": m.id, "type": content_type, "time": m.sent_ms, "attempts": m.attempts,
+                            "len": m.body.len() })
+                    })
+                    .collect();
+                let mut request = event("http://queue/");
+                request.body = batch
+                    .messages
+                    .iter()
+                    .flat_map(|m| m.body.iter().copied())
+                    .collect();
+                (
+                    request,
+                    json!({ "queue": { "name": batch.queue, "messages": messages } }),
+                )
+            }
             Call::Scheduled { cron, at } => (
                 event("http://scheduled/"),
                 json!({ "scheduled": { "cron": cron, "time": at } }),

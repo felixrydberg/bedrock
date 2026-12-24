@@ -65,6 +65,7 @@ use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::GATEWAY;
 use bedrock_lib::deploy::{self, ALARM_WALL, Deployment, Limit, Settings};
 use bedrock_lib::kv;
+use bedrock_lib::queue;
 use bedrock_lib::volume as pb;
 use futures_util::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use prometheus_client::encoding::EncodeLabelSet;
@@ -82,7 +83,7 @@ use tonic::{Request, Response, Status};
 use crate::actors::storage::{self, Storage};
 use crate::bindings::{self, KvOp};
 use crate::builtin::d1;
-use crate::runtime::{Error, ExecutionSpec, Executor, Instance};
+use crate::runtime::{Batch, Error, ExecutionSpec, Executor, Instance, MessageOutcome};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test;
@@ -155,6 +156,8 @@ pub enum Target {
 pub enum Call {
     Fetch(pb::HttpRequest),
     Alarm(u64),
+    /// A queue consumer's batch (S-12); the response body is a JSON [`MessageOutcome`] per message.
+    Queue(Arc<Batch>),
     /// A Cron Trigger (S-13) and the time it was due; its response is ignored.
     Scheduled {
         cron: String,
@@ -262,6 +265,11 @@ pub enum HostOp {
         #[serde(flatten)]
         call: KvOp,
     },
+    /// A queue binding's `send` or `sendBatch` (S-12); the op's body is the messages' bodies, one after another.
+    Queue {
+        binding: String,
+        messages: Vec<Produced>,
+    },
     /// The `ASSETS` binding's `fetch` (#188 / S-21); `path` is the URL's, still percent-encoded. Answers the asset, or
     /// a 404. For a HEAD, a found asset answers its headers and [`ASSET_SIZE`] without being read.
     Asset {
@@ -270,6 +278,16 @@ pub enum HostOp {
         #[serde(default)]
         head: bool,
     },
+}
+
+/// One message of a [`HostOp::Queue`].
+#[derive(Debug, Deserialize)]
+pub struct Produced {
+    /// Its bytes in the op's body.
+    pub len: usize,
+    /// `json`, `text` or `bytes`.
+    pub content_type: String,
+    pub delay_seconds: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -863,6 +881,7 @@ impl Running {
         let limits = self.host.settings.limits.unwrap_or_default();
         let wall = match call {
             Call::Alarm(_) => ALARM_WALL,
+            Call::Queue(_) => queue::RUN_LIMIT,
             Call::Scheduled { .. } => limits.wall().min(bedrock_lib::cron::RUN_LIMIT),
             Call::Fetch(_) => limits.wall(),
         };
@@ -970,6 +989,23 @@ impl Instance for Running {
         self.arrived = Some(at);
     }
 
+    async fn queue(&mut self, owner: &str, batch: &Batch) -> Result<Vec<MessageOutcome>, Error> {
+        if self.host.record.owner != owner {
+            return Err(Error::Handler(
+                "the consumer is another owner's Worker".into(),
+            ));
+        }
+        let batch = Arc::new(batch.clone());
+        let count = batch.messages.len();
+        let response = self.run(Call::Queue(batch), Vec::new()).await?;
+        let outcomes: Vec<MessageOutcome> = serde_json::from_slice(&response.body)
+            .map_err(|e| Error::Handler(format!("queue() answered no outcomes: {e}")))?;
+        if outcomes.len() != count {
+            return Err(Error::Handler("queue() answered too few outcomes".into()));
+        }
+        Ok(outcomes)
+    }
+
     async fn scheduled(&mut self, cron: &str, at_ms: u64) -> Result<(), Error> {
         let cron = cron.to_owned();
         self.run(Call::Scheduled { cron, at: at_ms }, Vec::new())
@@ -1070,7 +1106,7 @@ impl HostChannel for Gate {
                 crate::builtin::d1::sql_error("Too many API requests by single Worker invocation"),
             )));
         }
-        if matches!(op, HostOp::Kv { .. })
+        if matches!(op, HostOp::Kv { .. } | HostOp::Queue { .. })
             && self.kv_ops.fetch_add(1, Ordering::Relaxed) >= u64::from(KV_OPS)
         {
             return Err(Error::Handler(
@@ -1082,7 +1118,11 @@ impl HostChannel for Gate {
         // still answer its failure. Storage ops are not cancelled: a commit left half-way fences the storage.
         let remote = matches!(
             op,
-            HostOp::Fetch { .. } | HostOp::D1 { .. } | HostOp::Kv { .. } | HostOp::Asset { .. }
+            HostOp::Fetch { .. }
+                | HostOp::D1 { .. }
+                | HostOp::Kv { .. }
+                | HostOp::Queue { .. }
+                | HostOp::Asset { .. }
         );
         let mut left = self
             .deadline
@@ -1225,6 +1265,10 @@ impl Host {
             }
             HostOp::D1 { binding, path } => return self.d1(&binding, path, body).await,
             HostOp::Kv { binding, call } => return self.kv(&binding, call, body).await,
+            HostOp::Queue { binding, messages } => {
+                self.send(&binding, messages, body).await?;
+                Json::Null
+            }
             HostOp::Asset {
                 binding,
                 path,
@@ -1291,6 +1335,59 @@ impl Host {
         let response = pb::HttpResponse::decode(reply.as_slice())
             .map_err(|e| Error::Handler(format!("the database answered no HTTP response: {e}")))?;
         Ok(HostReply::Response(response))
+    }
+
+    /// A queue binding's send, to the queue's actor, which checks the deployment's owner.
+    async fn send(&self, binding: &str, produced: Vec<Produced>, body: Bytes) -> Result<(), Error> {
+        let binding = self
+            .settings
+            .bindings
+            .iter()
+            .find(|b| b.name == binding && !b.queue.is_empty())
+            .ok_or_else(|| Error::Handler(format!("no queue binding {binding}")))?;
+        ActorId::hash_of(&binding.queue)
+            .map_err(|e| Error::Handler(format!("invalid queue ID: {e}")))?;
+        if produced.len() > queue::MAX_SEND_MESSAGES || body.len() > queue::MAX_SEND_BYTES {
+            return Err(Error::Handler(
+                "sendBatch() takes at most 100 messages of 256000 bytes together".into(),
+            ));
+        }
+        let mut rest = &body[..];
+        let mut messages = Vec::with_capacity(produced.len());
+        for message in produced {
+            if message.len > queue::MAX_MESSAGE_BYTES || message.len > rest.len() {
+                return Err(Error::Handler("a message exceeds 128000 bytes".into()));
+            }
+            let (content, after) = rest.split_at(message.len);
+            rest = after;
+            let content_type = match message.content_type.as_str() {
+                "json" => queue::ContentType::Json,
+                "text" => queue::ContentType::Text,
+                "bytes" => queue::ContentType::Bytes,
+                other => return Err(Error::Handler(format!("unknown contentType {other}"))),
+            };
+            if message
+                .delay_seconds
+                .is_some_and(|s| s > queue::MAX_DELAY_S)
+            {
+                return Err(Error::Handler("delaySeconds is at most 86400".into()));
+            }
+            messages.push(queue::Message {
+                id: bedrock_lib::uuid(),
+                content_type: content_type as i32,
+                delay_s: message.delay_seconds,
+                body: content.to_vec(),
+            });
+        }
+        let send = queue::Op::Send(queue::Send {
+            owner: self.record.owner.clone(),
+            messages,
+        });
+        let request = queue::Request { op: Some(send) }.encode_to_vec();
+        self.services
+            .call(queue::actor(&binding.queue), request)
+            .await?;
+        Ok(())
     }
 
     /// A KV binding's call, checked against the deployment's owner.

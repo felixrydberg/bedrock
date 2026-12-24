@@ -237,6 +237,7 @@ fn sandbox() -> TestSandbox {
                         return Ok(pb::HttpResponse::default());
                     }
                     Call::Scheduled { .. } => unreachable!("no cron triggers"),
+                    Call::Queue(_) => unreachable!("no queues"),
                     Call::Fetch(request) => request,
                 };
                 let url = request.url;

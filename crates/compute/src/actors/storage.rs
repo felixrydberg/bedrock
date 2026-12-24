@@ -188,7 +188,7 @@ impl Storage {
         &self,
         f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
     ) -> Result<rusqlite::Result<R>, Error> {
-        let committed = self.transaction(f, None, None).await?;
+        let committed = self.transaction(f, |_| None, None).await?;
         Ok(committed.map(|(result, _)| result))
     }
 
@@ -199,7 +199,7 @@ impl Storage {
         at: tokio::time::Instant,
         f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
     ) -> Result<rusqlite::Result<(R, u64)>, Error> {
-        self.transaction(f, None, Some(at)).await
+        self.transaction(f, |_| None, Some(at)).await
     }
 
     /// Commits SQLite pages and the alarm atomically; a failed transaction changes neither.
@@ -209,14 +209,24 @@ impl Storage {
         at_ms: Option<u64>,
     ) -> Result<rusqlite::Result<R>, Error> {
         let alarm = Some(pb::Alarm { at_ms });
-        let committed = self.transaction(f, alarm, None).await?;
+        let committed = self.transaction(f, |_| alarm, None).await?;
         Ok(committed.map(|(result, _)| result))
+    }
+
+    /// [`Storage::sql_with_alarm`] with the alarm `f` answers, read from what it wrote.
+    pub async fn sql_then_alarm<R>(
+        &self,
+        f: impl Fn(&Transaction<'_>) -> rusqlite::Result<(R, Option<u64>)>,
+    ) -> Result<rusqlite::Result<R>, Error> {
+        let alarm = |(_, at_ms): &(R, Option<u64>)| Some(pb::Alarm { at_ms: *at_ms });
+        let committed = self.transaction(f, alarm, None).await?;
+        Ok(committed.map(|((result, _), _)| result))
     }
 
     async fn transaction<R>(
         &self,
         f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
-        alarm: Option<pb::Alarm>,
+        alarm: impl Fn(&R) -> Option<pb::Alarm>,
         at: Option<tokio::time::Instant>,
     ) -> Result<rusqlite::Result<(R, u64)>, Error> {
         self.check()?;
@@ -283,6 +293,7 @@ impl Storage {
                     }
                 }
                 Ok((result, changes)) => {
+                    let alarm = result.as_ref().ok().and_then(|(out, _)| alarm(out));
                     if result.is_ok()
                         && (!changes.is_empty() || alarm.is_some())
                         && let Err(error) = self.write(changes, alarm).await
