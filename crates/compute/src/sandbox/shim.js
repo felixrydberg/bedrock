@@ -5,7 +5,8 @@
 //
 // Differences from Cloudflare: `ctx.storage.sql.exec` is async; `sql.batch` runs statements in one transaction and
 // `transaction()` is refused; a Durable Object's KV values are JSON, not structured clones; stubs call methods
-// with plain data only: no functions, streams, stubs, class instances or cycles, and no property reads (#192 / S-25); D1 bindings (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`; KV bindings
+// with plain data only: no functions, streams, stubs, class instances or cycles, and no property reads (#192 / S-25);
+// D1 bindings (#119 / S-11) offer `prepare`, `batch` and `exec`, not `withSession` or `dump`; KV bindings
 // (#191 / S-24) take no `cacheTtl`. `ASSETS` (#188 / S-21) takes a path too, and answers no `ETag` or `Cache-Control`;
 // its body ends with its event, and a `fetch` past what one event may leave unread (64 MiB held by the host) throws.
 // Its path is a URL's, as on Cloudflare and in browsers, so `/a/../b` and `/a\b` name `/b` and `/a/b`; the Gateway
@@ -189,6 +190,7 @@ const VIEWS = {
   Uint16Array,
   Int32Array,
   Uint32Array,
+  Float16Array,
   Float32Array,
   Float64Array,
   BigInt64Array,

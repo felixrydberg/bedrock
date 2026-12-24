@@ -1295,7 +1295,7 @@ export default {
       scalars: [undefined, null, NaN, -0, -Infinity, 10n, "s", true],
       date: new Date(5),
       map: new Map([[{ k: 1 }, new Set([2])]]),
-      bytes: [new Uint8Array([1, 2]), new Float64Array([1.5]), new Uint8Array([3]).buffer],
+      bytes: [new Uint8Array([1, 2]), new Float16Array([1.5]), new Float64Array([1.5]), new Uint8Array([3]).buffer],
       keys: JSON.parse('{"__proto__": {"own": 1}, "o": ["u"]}'),
     };
     const got = await stub.echo(sent);
@@ -1430,7 +1430,12 @@ async fn stubs_call_an_objects_methods() {
     assert_eq!(seen["map"], json!([[{ "k": 1 }, [2]]]), "{seen}");
     assert_eq!(
         seen["bytes"],
-        json!([["Uint8Array", 2], ["Float64Array", 8], ["ArrayBuffer", 1]]),
+        json!([
+            ["Uint8Array", 2],
+            ["Float16Array", 2],
+            ["Float64Array", 8],
+            ["ArrayBuffer", 1]
+        ]),
         "{seen}"
     );
     assert_eq!(seen["own"], json!(["__proto__", "o"]), "{seen}");
