@@ -403,11 +403,13 @@ On 2026-12-24 (#245), on GitHub's runners with 4 workers and a 10 GB heap, with 
 
 | Config | Generated states | Distinct states | Depth | Time | Result |
 | --- | ---: | ---: | ---: | ---: | --- |
+| `volume-close-handoff` | 212,793,178 | 32,118,243 | 42 | 1,292 s | Passed |
 | `volume-close-wipe` | 92,158,401 | 16,709,711 | 42 | 755 s | Passed |
 | `volume-delete-handoff` | 464,306,343 | 112,611,258 | 43 | 4,083 s | Passed |
 
-Their bugs and those of `volume-close-handoff` broke their invariants, and `reach` broke `NeverClosed` in both
-`volume-close-*` configs: a delete is confirmed after the actor committed something. `pass` is constant without `Closes`, so the other configs keep their state spaces.
+Their bugs broke their invariants, and `reach` broke `NeverClosed` in both `volume-close-*` configs: a delete is
+confirmed after the actor committed something. `pass` is constant without `Closes`, so the other configs keep their state
+spaces.
 
 ## Cold tier: range databases (S-05, #113)
 
