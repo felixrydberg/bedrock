@@ -399,7 +399,7 @@ flushing, as what S3 holds does not matter to a close:
 | `volume-delete-handoff` | 464,306,343 | 112,611,258 | 43 | 4,083 s | Passed |
 | `volume-lease-handoff-small` | 4,312,606 | 442,215 | 33 | 43 s | Passed |
 
-Their bugs broke their invariants, and `reach` in `volume-close-wipe` broke `NeverClosed`: a delete is confirmed after the
+Their bugs and those of `volume-close-handoff` broke their invariants, and `reach` broke `NeverClosed` in both: a delete is confirmed after the
 actor committed something. `pass` is constant without `Closes`, so the other configs keep their state spaces.
 
 ## Cold tier: range databases (S-05, #113)

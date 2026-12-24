@@ -2636,6 +2636,7 @@ fn a_range_finds_its_expired_objects_among_those_of_others() {
 #[cfg(not(madsim))]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement, not a check"]
+#[allow(clippy::disallowed_methods)] // Real threads, time and files are what it measures.
 async fn measure_an_erase_pass() {
     const LONG: u64 = 5000;
     let settings = std::env::var("SETTINGS").unwrap_or("100000 100000 100".into());

@@ -79,6 +79,8 @@ use madsim::runtime::{Handle, NodeHandle, Runtime};
 use madsim::task::NodeId;
 use prost::Message;
 use serde_json::{Value as Json, json};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 const API: &str = "10.0.9.1";
 const TOKEN: &str = "simulation-writer-token";
@@ -1033,6 +1035,23 @@ async fn event(client: &Client, actor: &pb::Actor, payload: &[u8]) -> Option<u64
     Some(u64::from_be_bytes(answer.try_into().unwrap()))
 }
 
+/// Reads `actor` every 20 ms, which keeps it awake although it writes nothing, until aborted. Also returns when the last
+/// read that it answered was sent.
+fn keep_reading(client: &Arc<Client>, actor: pb::Actor) -> (JoinHandle<()>, Arc<Mutex<Instant>>) {
+    let answered = Arc::new(Mutex::new(bedrock_lib::monotonic_now()));
+    let (client, last) = (client.clone(), answered.clone());
+    let reads = tokio::spawn(async move {
+        loop {
+            let sent = bedrock_lib::monotonic_now();
+            if event(&client, &actor, b"read").await.is_some() {
+                *last.lock().unwrap() = sent;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    (reads, answered)
+}
+
 async fn delete_namespace(key: &str, namespace: &str) -> Option<u16> {
     let path = format!("{OWNER}/workers/durable_objects/namespaces/{namespace}");
     call("DELETE", &path, key, Json::Null).await.map(|a| a.0)
@@ -1137,19 +1156,7 @@ async fn delete_namespaces(cluster: Cluster, alarms: Alarms) -> Vec<String> {
         until("an alarm", minute, || event(&client, &actor, &at_bytes)).await;
     }
     let awake = object("doomed", "awake");
-    let answered = Arc::new(Mutex::new(bedrock_lib::monotonic_now()));
-    let reads = {
-        let (client, awake, answered) = (client.clone(), awake.clone(), answered.clone());
-        tokio::spawn(async move {
-            loop {
-                let sent = bedrock_lib::monotonic_now();
-                if event(&client, &awake, b"read").await.is_some() {
-                    *answered.lock().unwrap() = sent;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-    };
+    let (reads, answered) = keep_reading(&client, awake.clone());
     tokio::time::sleep(Duration::from_secs(20)).await;
     let holder = claims(&disks, &awake).into_iter().max_by_key(|c| c.epoch);
     let holder = holder.unwrap().holder.unwrap().host;
@@ -1203,16 +1210,22 @@ async fn delete_namespaces(cluster: Cluster, alarms: Alarms) -> Vec<String> {
 
     // The record cannot be removed: the delete is not confirmed, but no object answers, and repeating it finishes it. One
     // object is awake and keeps its lease, so only the heartbeat replies stop it.
-    let awake = object("unremoved", "awake");
-    until("an awake object", minute, || {
-        event(&client, &awake, b"read")
-    })
-    .await;
+    let (reads, answered) = keep_reading(&client, object("unremoved", "awake"));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let reading = answered.lock().unwrap().elapsed();
+    assert!(reading < Duration::from_secs(1), "not awake: {reading:?}");
     cut(gateway, api);
     let status = delete_namespace(&owner, "unremoved").await;
     assert!(status.is_none_or(|s| s == 503), "{status:?}");
+    let stopped = bedrock_lib::monotonic_now();
     assert!(listed("unremoved").await);
     assert_erased(&client, "unremoved").await;
+    reads.abort();
+    let last = *answered.lock().unwrap();
+    assert!(
+        last < stopped,
+        "an awake object answered after its namespace was closed"
+    );
     mend(gateway, api);
     until("the repeated delete", minute, || async {
         (delete_namespace(&owner, "unremoved").await? == 200).then_some(())

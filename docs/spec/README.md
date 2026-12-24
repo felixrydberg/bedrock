@@ -13,6 +13,11 @@ Built-in customer-KV namespace semantics on that quorum protocol: [S-18 / #126](
 The full `kv_actor.cfg` and separate `kv_actor-local.cfg` check atomic bulk/revision/retry/quota and cached reads.
 Namespace deletion, its authorization and observed directory revision floors: [S-18 admission](kv_admission.md).
 Alarm timers, released and expired-holder scans, and stale wake validation: [S-09 / #117](alarms.md).
+Restarting an awake Durable Object on a newly active deployment: S-22 / #189, `restart.tla`. The host reads the active
+deployment before each event, at the highest revision this wake has seen or later, and swaps the instance under the
+same claim, so the lease, the alarm, the output gate and held WebSockets stay as they are. `NoOldBundle` holds from the
+moment the answering replica has the activation. A new wake may start behind the one before it, until its replica
+catches up; `NeverBack` therefore covers one wake.
 Which volume-range moves `assign` starts from published load and flush lag (move cap, failure-domain spread, no
 range moved back while reports are steady): S-19 / #127, `placement.tla`.
 Its cold tier (range databases split and merged by clone, first-slot moves): [S-05 / #113](volume.md#cold-tier-range-databases-s-05-113), `volume_cold.tla`.
@@ -174,6 +179,7 @@ record, including `handoff-volume-faulty`, which did not finish locally:
 | `publisher` | 2,965 | 436 | 1 s |
 | `deploy` (2026-12-11) | 48,327 | 11,005 | 1 s |
 | `cron` (2026-12-22) | 75,553 | 19,198 | 2 s |
+| `restart` (2026-12-23) | 34,509,260 | 13,650,378 | 66 s |
 | `membership` | 17,874,929 | 1,437,600 | 37 s |
 | `handoff` | 396,310,318 | 34,143,510 | 8 min |
 

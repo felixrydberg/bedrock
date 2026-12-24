@@ -203,7 +203,10 @@ impl Services for Slow {
             ..Default::default()
         })
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
+        Ok(("d".into(), 0))
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
         let settings = Settings {
             bindings: vec![Binding {
                 name: "OBJ".into(),
@@ -219,7 +222,7 @@ impl Services for Slow {
             owner: "tenant".into(),
             ..Default::default()
         };
-        Ok(("d".into(), record))
+        Ok(record)
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(b"fire"))
@@ -340,7 +343,6 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
                 .deployment("w", "", 0)
                 .await
                 .unwrap()
-                .1
                 .settings()
                 .unwrap(),
         ),
@@ -405,13 +407,16 @@ impl Services for Assets {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
+        Ok(("d".into(), 0))
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
         let record = Deployment {
             bundle: Hash::of(b"keep").0.to_vec(),
             settings: assets_settings().encode_to_vec(),
             ..Default::default()
         };
-        Ok(("d".into(), record))
+        Ok(record)
     }
     async fn path_row(&self, id: &str, path: &str, _: u64) -> Result<Option<PathRow>, Error> {
         assert_eq!(id, "d");
@@ -534,6 +539,8 @@ async fn a_call_ends_its_asset_bodies() {
         .unwrap();
     let running = Running {
         arrived: None,
+        restart: None,
+        revision: 0,
         owner: String::new(),
         callers: Vec::new(),
         rpc: String::new(),
@@ -654,7 +661,10 @@ impl Services for Namespaces {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
+        unreachable!()
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
         unreachable!()
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
@@ -741,7 +751,10 @@ impl Services for Databases {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
+        unreachable!()
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
         unreachable!()
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
@@ -876,7 +889,10 @@ impl Services for Cache {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
+        Ok(("d".into(), 0))
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
         let settings = Settings {
             compatibility_date: self.date.lock().unwrap().clone(),
             ..Default::default()
@@ -886,7 +902,7 @@ impl Services for Cache {
             settings: settings.encode_to_vec(),
             ..Default::default()
         };
-        Ok(("d".into(), record))
+        Ok(record)
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(CODE))
@@ -1228,7 +1244,7 @@ async fn customer_sql_has_a_deadline_and_a_result_budget() {
 #[tokio::test]
 async fn an_event_out_of_time_never_starts_and_a_short_one_calls_out() {
     let services = Arc::new(Slow::default());
-    let (_, record) = services.deployment("", "", 0).await.unwrap();
+    let record = services.deployment("", "", 0).await.unwrap();
     let settings = Settings {
         limits: Some(deploy::Limits {
             wall_ms: 900,
@@ -1266,6 +1282,8 @@ async fn an_event_out_of_time_never_starts_and_a_short_one_calls_out() {
         .unwrap();
     let mut running = Running {
         arrived: Some(bedrock_lib::monotonic_now()),
+        restart: None,
+        revision: 0,
         owner: String::new(),
         callers: Vec::new(),
         rpc: String::new(),
