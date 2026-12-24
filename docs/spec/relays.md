@@ -439,9 +439,10 @@ every invariant above plus `ReadyNotLost`: 26,865,595 generated states, 2,705,82
 4 workers). Bug `launder` takes an untrusted part without data for a new range at revision 0 and violates
 `ConfirmedThroughTarget`. The model keeps one part: it does not check that the parts of a split fill the range.
 
-`LoseSource` and `Hear` (#224, 2026-12-23) let the relay forget and learn the writer's heads. TLC 1.8.0 checked
-`relays.cfg` with unchanged bounds and `ReportedCaughtUp`: 621,095,857 generated states, 49,483,352 distinct, depth 34,
-no violation (404 s, 4 workers). Bugs `unheard` and `floor` both violate `ReportedCaughtUp`.
+`LoseSource`, `Hear` and `Fix` (#224, 2026-12-24) let the relay forget and learn the writer's heads and fix a subscriber's
+targets from them. TLC 1.8.0 checked `relays.cfg` with unchanged bounds and `ReportedCaughtUp`: 887,882,633 generated
+states, 69,706,976 distinct, depth 35, no violation (1,216 s, 4 workers, GitHub runner). Bugs `unheard`, `floor` and
+`early` all violate `ReportedCaughtUp`, and every earlier bug still violates its own invariant.
 
 With the [official TLA+ release](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0)
 jar saved as `scripts/tla2tools.jar` (checked in), run from `docs/spec`:
