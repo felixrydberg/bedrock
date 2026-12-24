@@ -826,18 +826,15 @@ export class Sleeper extends WorkflowEntrypoint {
                 owner: "tenant".into(),
             })
         }
-        async fn deployment(
-            &self,
-            _: &str,
-            _: &str,
-            _: u64,
-        ) -> Result<(String, Deployment), Error> {
-            let record = Deployment {
+        async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
+            Ok(("d".into(), 0))
+        }
+        async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+            Ok(Deployment {
                 bundle: Hash::of(BUNDLE.as_bytes()).0.to_vec(),
                 owner: "tenant".into(),
                 ..Default::default()
-            };
-            Ok(("d".into(), record))
+            })
         }
         async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
             Ok(Bytes::from_static(BUNDLE.as_bytes()))

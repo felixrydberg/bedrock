@@ -317,7 +317,7 @@ impl Inner {
             kind: actor.kind,
             lateness: self.metrics.lateness.get_or_create(&kind).clone(),
             storage: Mutex::new(Some(storage)),
-            wall: instance.wall(),
+            wall: Mutex::new(instance.wall()),
             instance: tokio::sync::Mutex::new(Some(instance)),
             last: Mutex::new(bedrock_lib::monotonic_now()),
             busy: AtomicUsize::new(0),
@@ -511,8 +511,8 @@ pub struct Awake {
     lateness: Histogram,
     /// `None` once stopped.
     storage: Mutex<Option<Storage>>,
-    /// [`Instance::wall`], readable while an event holds the gate.
-    wall: Option<std::time::Duration>,
+    /// [`Instance::wall`] as of the last event, readable while the next one holds the gate.
+    wall: Mutex<Option<std::time::Duration>>,
     /// The input gate: one event at a time. `None` once stopped.
     instance: tokio::sync::Mutex<Option<Box<dyn Instance>>>,
     last: Mutex<Instant>,
@@ -627,14 +627,15 @@ impl Awake {
             let arrived = bedrock_lib::monotonic_now();
             let result = {
                 let gate = self.instance.lock();
+                let wall = *self.wall.lock().unwrap_or_else(PoisonError::into_inner);
                 // A queued request is refused at its own deadline; the event ahead of it keeps the gate.
                 let wall = match &event {
                     Event::Request(request)
                         if self.actor.kind == Kind::Workflow as i32 && request.rpc == "status" =>
                     {
-                        self.wall.min(Some(crate::sandbox::STATUS_WAIT))
+                        wall.min(Some(crate::sandbox::STATUS_WAIT))
                     }
-                    _ => self.wall,
+                    _ => wall,
                 };
                 let mut instance = match wall {
                     Some(wall) if matches!(event, Event::Request(_)) => tokio::time::timeout(
@@ -690,16 +691,21 @@ impl Awake {
                                         number,
                                         self,
                                     );
-                                    match &event {
-                                        Event::Request(request) => {
-                                            instance.arrived(arrived, request)
+                                    let result = async {
+                                        context.prepare(&event).await?;
+                                        instance.refresh().await?;
+                                        // Before the event, which others may queue behind.
+                                        *self.wall.lock().unwrap_or_else(PoisonError::into_inner) =
+                                            instance.wall();
+                                        match &event {
+                                            Event::Request(request) => {
+                                                instance.arrived(arrived, request)
+                                            }
+                                            _ => instance.arrived(arrived, &Default::default()),
                                         }
-                                        _ => instance.arrived(arrived, &Default::default()),
+                                        instance.event(event, &mut context).await
                                     }
-                                    let result = match context.prepare(&event).await {
-                                        Ok(()) => instance.event(event, &mut context).await,
-                                        Err(error) => Err(error),
-                                    };
+                                    .await;
                                     context.finish(result, socket_event).await
                                 };
                                 if cancellable {

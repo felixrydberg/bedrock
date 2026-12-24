@@ -9,6 +9,8 @@
 //!   fails. Either way its storage writes stay (#191 / S-24).
 //! - An object answers only deployments of its namespace's owner, though nothing checked them when they were deployed,
 //!   and starts only over such a deployment (#206).
+//! - An awake object restarts on a newly active deployment between two events, under the same claim: no event runs on
+//!   the old bundle after it, no acknowledged write is lost, and nothing runs while the new one cannot start (#189).
 //! - A seed replays its trace.
 #![cfg(madsim)]
 
@@ -47,6 +49,8 @@ use tokio::time::sleep;
 const SLOT_IPS: [&str; 3] = ["10.0.1.1", "10.0.1.2", "10.0.1.3"];
 const CELLS: [&str; 3] = ["cell-1", "cell-2", "cell-3"];
 const BUNDLE: &[u8] = b"counter";
+/// The bundle of deployment `new`, with the same code.
+const NEW: &[u8] = b"new";
 
 fn object() -> pb::Actor {
     pb::Actor {
@@ -102,13 +106,24 @@ impl Placement for Fixed {
     }
 }
 
-/// Every Worker's active deployment is the `counter` bundle, bound to namespace `ns` of `tenant`, which runs class
-/// `Counter` of Worker `w`. Worker `intruder` is of tenant `other`; `lost` is `tenant`'s namespace that names it. Calls go
-/// to the host and are counted.
+/// Every Worker's active deployment is `d`, the `counter` bundle, until another is activated. Each is bound to namespace
+/// `ns` of `tenant`, which runs class `Counter` of Worker `w`. Worker `intruder` is of tenant `other`; `lost` is
+/// `tenant`'s namespace that names it. Calls go to the host and are counted.
 #[derive(Default)]
 struct Platform {
     host: OnceLock<ActorHost>,
     calls: AtomicUsize,
+    /// The deployments activated after `d`, one revision each. `unreadable` fails the read, and `broken` has no bundle
+    /// that starts. `brief` is `new` with a wall time of 2 s.
+    activated: Mutex<Vec<&'static str>>,
+    /// Quicksilver answers with the oldest revision the read allows.
+    stale: AtomicBool,
+}
+
+impl Platform {
+    fn activate(&self, id: &'static str) {
+        self.activated.lock().unwrap().push(id);
+    }
 }
 
 /// Namespaces a Durable Object binding must not reach, bound under their own names: two built-in actors' without a
@@ -139,12 +154,18 @@ impl Services for Platform {
             owner: "tenant".into(),
         })
     }
-    async fn deployment(
-        &self,
-        worker: &str,
-        _: &str,
-        _: u64,
-    ) -> Result<(String, Deployment), Error> {
+    async fn active(&self, _: &str, min_revision: u64) -> Result<(String, u64), Error> {
+        let activated = self.activated.lock().unwrap();
+        let revision = match self.stale.load(Ordering::SeqCst) {
+            true => min_revision as usize,
+            false => activated.len(),
+        };
+        match revision.checked_sub(1).map_or("d", |at| activated[at]) {
+            "unreadable" => Err(Error::Handler("Quicksilver is down".into())),
+            id => Ok((id.into(), revision as u64)),
+        }
+    }
+    async fn deployment(&self, worker: &str, id: &str, _: u64) -> Result<Deployment, Error> {
         let owner = match worker {
             "w" | "peer" => "tenant",
             "intruder" => "other",
@@ -163,12 +184,23 @@ impl Services for Platform {
             ..Default::default()
         };
         // Worker `peer`'s objects, in namespace `quick`, have less wall time than a caller of theirs.
-        let limits = (worker == "peer").then(|| Limits {
-            wall_ms: 5_000,
+        let wall_ms = match (worker, id) {
+            ("peer", _) => 5_000,
+            (_, "brief") => 2_000,
+            _ => 0,
+        };
+        let limits = Some(Limits {
+            wall_ms,
             ..Default::default()
         });
         let record = Deployment {
-            bundle: Hash::of(BUNDLE).0.to_vec(),
+            bundle: Hash::of(match id {
+                "d" => BUNDLE,
+                "brief" => NEW,
+                id => id.as_bytes(),
+            })
+            .0
+            .to_vec(),
             settings: Settings {
                 limits,
                 bindings: vec![
@@ -191,10 +223,12 @@ impl Services for Platform {
             owner: owner.into(),
             ..Default::default()
         };
-        Ok(("d".into(), record))
+        Ok(record)
     }
-    async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
-        Ok(Bytes::from_static(BUNDLE))
+    async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
+        let bundles = [BUNDLE, NEW, b"broken"];
+        let bundle = bundles.into_iter().find(|code| Hash::of(code) == *hash);
+        Ok(Bytes::from_static(bundle.expect("a known bundle")))
     }
     async fn call(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -340,6 +374,17 @@ fn sandbox() -> TestSandbox {
                         ..Default::default()
                     });
                 }
+                // A pragma lives on the database's connection.
+                if let Some((_, on)) = url.split_once("/like") {
+                    if !on.is_empty() {
+                        sql(&*host, &["PRAGMA case_sensitive_like = ON"]).await?;
+                    }
+                    let like = sql(&*host, &["SELECT 'a' LIKE 'A'"]).await?;
+                    return Ok(pb::HttpResponse {
+                        body: like[0]["rows"][0][0].to_string().into_bytes(),
+                        ..Default::default()
+                    });
+                }
                 if url.ends_with("/alarm-at") {
                     let HostReply::Json(at) = host.handle(HostOp::GetAlarm, Bytes::new()).await?
                     else {
@@ -437,6 +482,9 @@ fn sandbox() -> TestSandbox {
                 )
                 .await?;
                 let count = results[2]["rows"][0][0].as_u64().unwrap();
+                if url.ends_with("/pause") {
+                    sleep(Duration::from_secs(2)).await;
+                }
                 if url.ends_with("/slow") || url.ends_with("/slow/") {
                     let late = host.clone();
                     tokio::spawn(async move {
@@ -481,6 +529,29 @@ fn sandbox() -> TestSandbox {
             .boxed()
         }),
     );
+    sandbox
+}
+
+/// The bundle and the object instance of every event, in order.
+type Ran = Arc<Mutex<Vec<(&'static [u8], u64)>>>;
+
+/// The counter as both bundles.
+fn versions(ran: &Ran) -> TestSandbox {
+    let mut sandbox = sandbox();
+    let counter = sandbox.code[BUNDLE].clone();
+    for bundle in [BUNDLE, NEW] {
+        let (counter, ran) = (counter.clone(), ran.clone());
+        sandbox.code.insert(
+            bundle.to_vec(),
+            Arc::new(move |target, call, host| {
+                let Target::Object { instance, .. } = &target else {
+                    unreachable!("no Worker requests")
+                };
+                ran.lock().unwrap().push((bundle, *instance));
+                counter(target, call, host)
+            }),
+        );
+    }
     sandbox
 }
 
@@ -534,11 +605,22 @@ async fn request(host: &ActorHost, url: &str) -> Result<u64, Error> {
         url: url.into(),
         ..Default::default()
     };
-    let reply = host
-        .acquire(&object())
-        .await?
-        .request(sent("tenant", &request))
-        .await?;
+    answer(host, sent("tenant", &request)).await
+}
+
+/// A method call that does what a request to `/{path}` does.
+async fn method(host: &ActorHost, path: &str) -> Result<u64, Error> {
+    let request = pb::InvokeRequest {
+        payload: path.into(),
+        owner: "tenant".into(),
+        rpc: "run".into(),
+        ..Default::default()
+    };
+    answer(host, request).await
+}
+
+async fn answer(host: &ActorHost, request: pb::InvokeRequest) -> Result<u64, Error> {
+    let reply = host.acquire(&object()).await?.request(request).await?;
     let response = pb::HttpResponse::decode(reply.as_slice()).unwrap();
     Ok(String::from_utf8(response.body).unwrap().parse().unwrap())
 }
@@ -874,6 +956,174 @@ fn limits_end_slow_events_deadlocks_and_alarm_retries() {
         .unwrap_or_else(|failure| std::panic::resume_unwind(failure));
 }
 
+async fn restarts() {
+    let _slots: Vec<NodeHandle> = (0..3)
+        .map(|i| {
+            let disk = SimEngine::new(&format!("volume-{i}"), Arc::new(|_| None), None, false);
+            slot_node(i, Arc::new(disk))
+        })
+        .collect();
+    sleep(Duration::from_secs(6)).await;
+    let platform = Arc::new(Platform::default());
+    let ran = Ran::default();
+    let serving = {
+        let (platform, ran) = (platform.clone(), ran.clone());
+        move |name: &str| {
+            let sandbox = Arc::new(versions(&ran));
+            host(
+                name,
+                Arc::new(SandboxExecutor::new(sandbox, platform.clone())),
+            )
+        }
+    };
+    let (first, start) = (compute(0), serving.clone());
+    let p = platform.clone();
+    let acknowledged = first
+        .spawn(async move {
+            let host = start("first");
+            let ran = || std::mem::take(&mut *ran.lock().unwrap());
+            assert_eq!(count(&host).await.unwrap(), 1);
+            assert_eq!(request(&host, "https://object/like-on").await.unwrap(), 0);
+            assert_eq!(request(&host, "https://object/like").await.unwrap(), 0);
+            let awake = host.acquire(&object()).await.unwrap();
+            let old = ran()[0];
+            assert_eq!(old.0, BUNDLE);
+
+            // Activated while an event runs and two wait: that one finishes on the old bundle, the others run on the new.
+            let (paused, a, b, ()) = tokio::join!(
+                request(&host, "https://object/pause"),
+                async {
+                    sleep(Duration::from_millis(500)).await;
+                    count(&host).await
+                },
+                async {
+                    sleep(Duration::from_millis(500)).await;
+                    count(&host).await
+                },
+                async {
+                    sleep(Duration::from_secs(1)).await;
+                    p.activate("new");
+                }
+            );
+            let mut queued = [a.unwrap(), b.unwrap()];
+            queued.sort();
+            assert_eq!((paused.unwrap(), queued), (2, [3, 4]));
+            let events = ran();
+            let new = events[1];
+            assert_eq!(events, [old, new, new]);
+            assert!(new.0 == NEW && new.1 != old.1, "{events:?}");
+            // The old code's connection settings are gone.
+            assert_eq!(request(&host, "https://object/like").await.unwrap(), 1);
+
+            // A replica behind the activation does not take the object back.
+            p.stale.store(true, Ordering::SeqCst);
+            assert_eq!(count(&host).await.unwrap(), 5);
+            p.stale.store(false, Ordering::SeqCst);
+            assert_eq!(ran(), [new, new]);
+
+            // A due alarm restarts the object too, here on a rollback.
+            request(&host, "https://object/arm").await.unwrap();
+            p.activate("d");
+            sleep(Duration::from_secs(2)).await;
+            let events = ran();
+            assert_eq!((events.len(), events[0]), (3, new));
+            assert!(events[1].0 == BUNDLE && events[1] != old && events[1] == events[2]);
+
+            // Nothing runs while the pointer cannot be read or the new bundle does not start. The alarm waits.
+            request(&host, "https://object/arm").await.unwrap();
+            ran();
+            for id in ["unreadable", "broken"] {
+                p.activate(id);
+                for refused in [count(&host).await, method(&host, "").await] {
+                    match refused {
+                        Err(Error::Handler(_)) => {}
+                        other => panic!("{id} answered {other:?}"),
+                    }
+                }
+                sleep(Duration::from_secs(1)).await;
+            }
+            assert_eq!(ran(), []);
+            p.activate("new");
+            sleep(Duration::from_secs(6)).await;
+            let events = ran();
+            assert!(!events.is_empty() && events.iter().all(|e| e.0 == NEW));
+            assert_eq!(count(&host).await.unwrap(), 6);
+            // All of it in one wake, so under one claim.
+            assert!(Arc::ptr_eq(&awake, &host.acquire(&object()).await.unwrap()));
+
+            // A method call restarts the object too. Events queued behind a long alarm then wait as long as the new
+            // deployment allows, not the first one.
+            p.activate("brief");
+            method(&host, "nap").await.unwrap();
+            sleep(Duration::from_secs(1)).await;
+            let sent = bedrock_lib::monotonic_now();
+            let (fetch, rpc) = tokio::join!(count(&host), method(&host, ""));
+            assert!(fetch.is_err() && rpc.is_err(), "{fetch:?} {rpc:?}");
+            assert!(sent.elapsed() < Duration::from_secs(3));
+            sleep(Duration::from_secs(41)).await;
+            // An alarm that restarts the object publishes the limit before its handler runs: a request that arrives
+            // behind it waits for the new deployment's 30 s, not the old one's 2 s.
+            method(&host, "nap").await.unwrap();
+            p.activate("new");
+            sleep(Duration::from_secs(1)).await;
+            let sent = bedrock_lib::monotonic_now();
+            assert!(count(&host).await.is_err());
+            assert!(
+                sent.elapsed() > Duration::from_secs(20),
+                "refused at the old limit"
+            );
+            sleep(Duration::from_secs(15)).await;
+
+            // Restart before every event until the host is killed.
+            let acknowledged = Arc::new(AtomicUsize::new(6));
+            let a = acknowledged.clone();
+            tokio::spawn(async move {
+                for id in ["d", "new"].into_iter().cycle() {
+                    p.activate(id);
+                    a.store(count(&host).await.unwrap() as usize, Ordering::SeqCst);
+                }
+            });
+            acknowledged
+        })
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(
+        1000 + madsim::rand::random::<u64>() % 500,
+    ))
+    .await;
+    Handle::current().kill(first.id());
+    let last = acknowledged.load(Ordering::SeqCst) as u64;
+    assert!(last > 8, "too few restarts before the kill");
+    let woken = compute(1)
+        .spawn(async move { eventually(&serving("second")).await })
+        .await
+        .unwrap();
+    assert!(
+        woken == last + 1 || woken == last + 2,
+        "woke at {woken} after {last} acknowledged"
+    );
+}
+
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // As above: the scenario needs the stack.
+#[test]
+fn awake_objects_restart_on_a_newly_active_deployment() {
+    for seed in 1..=3 {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || {
+                let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
+                runtime.set_time_limit(Duration::from_secs(300));
+                runtime.block_on(restarts());
+            })
+            .unwrap()
+            .join()
+            .unwrap_or_else(|failure| {
+                eprintln!("Failed at seed {seed}");
+                std::panic::resume_unwind(failure)
+            });
+    }
+}
+
 fn assert_unsupported<T>(result: Result<T, Error>, expected: &str) {
     match result {
         Err(Error::Unsupported(detail)) => assert_eq!(detail, expected),
@@ -894,7 +1144,10 @@ async fn ownership() {
     compute(0)
         .spawn(async move {
             let platform = Arc::new(Platform::default());
-            let executor = Arc::new(SandboxExecutor::new(Arc::new(sandbox()), platform.clone()));
+            let mut sandbox = sandbox();
+            let code = sandbox.code[BUNDLE].clone();
+            sandbox.code.insert(NEW.to_vec(), code);
+            let executor = Arc::new(SandboxExecutor::new(Arc::new(sandbox), platform.clone()));
             let host = host("first", executor.clone());
             assert!(platform.host.set(host.clone()).is_ok());
 
@@ -953,6 +1206,9 @@ async fn ownership() {
             }
             assert_eq!(count(&host).await.unwrap(), 3);
             assert_eq!(stub(&executor, "w", "workflow").await.unwrap(), "1");
+            // An awake workflow restarts on a new deployment as what it is.
+            platform.activate("new");
+            assert_eq!(stub(&executor, "w", "workflow").await.unwrap(), "2");
         })
         .await
         .unwrap();
