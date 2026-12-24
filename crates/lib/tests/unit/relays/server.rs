@@ -1881,7 +1881,8 @@ impl pb::relay_server::Relay for Mute {
     }
 }
 
-/// #228: ticks do not keep a recovery on a source, so it gives its slot to the next one within the idle limit.
+/// #228: ticks do not keep a recovery on a source that knows no head, so it moves on within the idle limit. A source asked
+/// for a baseline gets longer: it may tick while it captures the snapshot.
 #[cfg(madsim)]
 #[tokio::test]
 async fn a_recovery_leaves_a_source_that_only_ticks() {
@@ -1902,22 +1903,27 @@ async fn a_recovery_leaves_a_source_that_only_ticks() {
         sessions.push(count);
     }
     tokio::task::yield_now().await;
-    let hub = Hub::relay(
-        "cell".into(),
-        1,
-        Arc::new(Peers::new(&Admin::new())),
-        Vec::new(),
-        sources,
-        None,
-    );
-    let (_frames, _) = subscriber(&hub, 1, MAX_EVENTS);
     let stream = (("auth".into(), "keys".into()), None);
-    let error = tokio::time::timeout(IDLE * 2 + PROGRESS, hub.proxy(1, &stream, 1, &[], true))
-        .await
-        .expect("ticks kept the recovery on one source")
-        .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
-    for count in sessions {
-        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 1);
+    for (force, least, most) in [(false, IDLE, IDLE), (true, IDLE * 2 + PROGRESS, IDLE * 3)] {
+        // A new hub: the first pass trips the breakers of its peers.
+        let hub = Hub::relay(
+            "cell".into(),
+            1,
+            Arc::new(Peers::new(&Admin::new())),
+            Vec::new(),
+            sources.clone(),
+            None,
+        );
+        let (_frames, _) = subscriber(&hub, 1, MAX_EVENTS);
+        let started = crate::monotonic_now();
+        let error = tokio::time::timeout(most * 2 + PROGRESS, hub.proxy(1, &stream, 1, &[], force))
+            .await
+            .expect("ticks kept the recovery on one source")
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+        assert!(started.elapsed() >= least * 2, "left a source too early");
+        for count in &sessions {
+            assert_eq!(count.swap(0, std::sync::atomic::Ordering::Relaxed), 1);
+        }
     }
 }

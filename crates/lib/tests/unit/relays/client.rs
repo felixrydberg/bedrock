@@ -866,6 +866,10 @@ async fn scoped_remote_error_keeps_other_dataset_delivering_and_minimum_reads_av
         .unwrap();
     assert!(auth.validated());
     assert!(intake.failed.is_empty());
+    assert!(
+        intake.retries.is_empty(),
+        "the next failure starts at the shortest delay"
+    );
 }
 
 #[test]
