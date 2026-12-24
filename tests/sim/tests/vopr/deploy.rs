@@ -623,12 +623,14 @@ async fn replicated(run: &Run, worker: &str, revision: u64) {
     let deadline = bedrock_lib::monotonic_now() + LIVENESS_BOUND;
     while run.deploy.running.load(Ordering::SeqCst) && !run.failed() {
         let processes = run.deploy.replicas.lock().unwrap().clone();
+        // From each disk's stored progress, not [`copies`]: that skips a whole replica for one damaged record, and such a
+        // replica still answers for every other key, the pointer included.
         let revisions: Vec<u64> = processes
             .iter()
-            .flat_map(|process| copies(run, process))
-            .filter(|copy| copy.stream == stream)
-            .filter(|copy| copy.span.is_some_and(|span| within(span, hash)))
-            .map(|copy| copy.revision)
+            .filter_map(|process| run.disks.get(&process.dir, QUICKSILVER))
+            .flat_map(|disk| applied_ranges(&disk.frozen(), QUICKSILVER).unwrap())
+            .filter(|(namespace, span, _)| *namespace == stream.1 && within(*span, hash))
+            .map(|(_, _, revision)| revision)
             .collect();
         if !revisions.is_empty() && revisions.iter().all(|held| *held >= revision) {
             return;
