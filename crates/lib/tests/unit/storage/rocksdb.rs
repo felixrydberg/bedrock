@@ -953,6 +953,30 @@ fn a_compaction_that_cannot_write_table_files_fails() {
     assert_eq!(engine.get(b"a"), Ok(Some(b"1".to_vec())));
 }
 
+/// With many files in level 0, RocksDB starts a flush only after a compaction, which here fails each time.
+#[test]
+fn a_compaction_behind_failing_ones_fails() {
+    let mut harness = Rocks::default();
+    let engine = Arc::new(damaged(&mut harness));
+    let full = (0..200).any(|_| {
+        let files = engine
+            .db
+            .property_value_cf(&engine.data(), "rocksdb.num-files-at-level0")
+            .unwrap()
+            .unwrap();
+        if files.parse::<u32>().unwrap() >= 19 {
+            return true;
+        }
+        engine.put(FIRST, b"newer").unwrap();
+        engine.put(LAST, b"newer").unwrap();
+        engine.db.flush_cf(&engine.data()).unwrap();
+        false
+    });
+    assert!(full, "compactions keep level 0 small");
+    let compacted = engine.clone();
+    ends(move || compacted.compact(&KeyRange::all())).unwrap_err();
+}
+
 /// A compaction that waits for a slow flush lets a restore start, and ends when that restore drops the data.
 #[test]
 #[allow(clippy::disallowed_methods)] // a real wait

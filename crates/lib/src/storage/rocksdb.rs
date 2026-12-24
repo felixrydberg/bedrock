@@ -235,6 +235,14 @@ impl RocksDbAdapter {
     fn flush(&self, cf: &str, errors: u64) -> StorageResult<()> {
         let mut options = FlushOptions::default();
         options.set_wait(false);
+        // Or RocksDB first waits for compactions to make room in level 0, without end while they fail (#292).
+        // SAFETY: `FlushOptions` is only this pointer, valid while `options` lives. The crate has no setter for it.
+        unsafe {
+            librocksdb_sys::rocksdb_flushoptions_set_allow_write_stall(
+                std::mem::transmute_copy(&options),
+                1,
+            );
+        }
         self.db
             .flush_cf_opt(&self.current(cf)?, &options)
             .map_err(|e| error(&self.instance, e))?;
