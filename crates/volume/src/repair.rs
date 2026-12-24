@@ -10,8 +10,8 @@
 //!   owner of the range in every cell of the DC, keeping per actor the more advanced log and the higher promise and
 //!   reservation. Every copied actor is then `repaired`: it takes claims and appends but counts towards no quorum until
 //!   a claim above the reservation it copied commits (#131 / S-02b). An actor no source had a record of is repaired too,
-//!   unless the copy read two slots of every part and none was repaired: then it votes (#77 / B-58). Such a copy
-//!   starts only [`HOLD`] after the node first tried to repair the range.
+//!   unless the copy read two slots of every part and none was repaired: then it votes (#77 / B-58). A copy starts only
+//!   [`HOLD`] after the node first tried to repair the range.
 //! - **Bootstrap.** A store that started empty while the node owned no range is `fresh`: a range it is then given
 //!   `ready` (a cell's first owners, `crates/relay` placement) has nothing anywhere to copy. Only spans it later held,
 //!   copied into or cleared lose that trust ([`Store::trusts`]): two bootstrap owners that each forgot another range
@@ -37,12 +37,20 @@ use tonic::Status;
 use crate::serve::{blocking, status};
 use crate::store::{self, Store};
 
-/// How long a repair that could lift the range mark waits after this node first tried it, which is after the data was
-/// lost: longer than a claim attempt runs at the hosts (`compute` `Writer::open`: a heartbeat call, then at most eight
-/// rounds of a reserve and a claim call of 2 s each, about 35 s). A grant the lost copy gave an attempt still in flight
-/// is then at a peer too, or that attempt never completes a quorum; without the wait, two losses let two holders claim
-/// one epoch (`volume.tla` `Held`, bug "unheld", #77 / B-58).
-pub const HOLD: Duration = Duration::from_secs(40);
+/// How long a node takes new reservations and claims after it asked a majority of its relays and they listed it as an
+/// owner of the range (#268). The relays may replace a node they cannot reach while hosts still reach it. A relay outage
+/// of up to about 8 s goes unnoticed, as the node asks every 5 s and a call may hang for 5 s; one longer than this stops
+/// new claims, not awake actors.
+pub const CONFIRMED: Duration = Duration::from_secs(20);
+
+/// How long a repair waits after this node first tried it, which is after the data was lost or the relays replaced the
+/// range's owner. First that owner's [`CONFIRMED`] runs out: no confirmation asked for after the replacement names it.
+/// Then the longest claim attempt at the hosts does. A grant the lost copy gave an attempt still in flight is then at a
+/// peer too, or that attempt never completes a quorum. Without the wait, two losses let two holders claim one epoch
+/// (`volume.tla` `Held`, bug "unheld", #77 / B-58), and so does one replaced owner that still answers (`Replace`, bugs
+/// "unconfirmed" and "early-copy", #268).
+pub const HOLD: Duration = Duration::from_secs(60);
+const _: () = assert!(HOLD.as_millis() >= CONFIRMED.as_millis() + pb::CLAIM_ATTEMPT.as_millis());
 
 /// Where a copy reads from: one owner's part `[start, end)` of the range (`end` 0 meaning 2⁶⁴).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,9 +83,10 @@ pub struct Repair {
     peers: Arc<dyn Peers>,
     node: String,
     cell: String,
-    /// When this node first tried each range's clean repair, by start and end ([`HOLD`]).
+    /// The assignment (its generation) each range's repair is for, by start and end, and when this node first tried it
+    /// ([`HOLD`]).
     // ponytail: an entry of a range that split before its repair landed stays until the range is revoked.
-    holding: Mutex<BTreeMap<(u64, u64), tokio::time::Instant>>,
+    holding: Mutex<BTreeMap<(u64, u64), (u64, tokio::time::Instant)>>,
 }
 
 impl Repair {
@@ -162,7 +171,7 @@ impl Repair {
             _ => {}
         }
         let forgotten = self.store.start_copy(start, end, generation);
-        let copied = self.fill(start, end, owners, mine).await;
+        let copied = self.fill(start, end, owners, mine, generation).await;
         let (store, ok) = (self.store.clone(), copied.is_ok());
         let held = blocking(move || store.finish_copy(start, end, generation, forgotten, ok))
             .await?
@@ -182,6 +191,7 @@ impl Repair {
         end: u64,
         owners: &[bedrock_lib::placement::Owner],
         mine: Option<State>,
+        generation: u64,
     ) -> Result<(), Status> {
         match mine {
             Some(State::Populating) => {
@@ -198,7 +208,7 @@ impl Repair {
                         };
                         self.copy(&[source], false, start, end).await?;
                     }
-                    None => self.repair(start, end, owners).await?,
+                    None => self.repair(start, end, owners, generation).await?,
                 }
             }
             _ => {
@@ -207,7 +217,7 @@ impl Repair {
                     || self.store.repaired().overlaps(start, end)
                     || self.store.held().overlaps(start, end)
                 {
-                    self.repair(start, end, owners).await?;
+                    self.repair(start, end, owners, generation).await?;
                 }
             }
         }
@@ -220,6 +230,7 @@ impl Repair {
         start: u64,
         end: u64,
         owners: &[bedrock_lib::placement::Owner],
+        generation: u64,
     ) -> Result<(), Status> {
         let sources = self.peers.sources(start, end).await?;
         // A copy from one source leaves the range marked `repaired`, and only a later clean repair lifts that. Where this
@@ -235,20 +246,20 @@ impl Repair {
                 "the routes list fewer sources than this node's view",
             ));
         }
-        // Only a copy that may come out clean lifts the mark, so only it waits out the claims in flight at the loss.
-        if covered >= 2 {
-            let now = bedrock_lib::monotonic_now();
-            let first = *self
-                .holding
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry((start, end))
-                .or_insert(now);
-            if now < first + HOLD {
-                return Err(Status::unavailable(
-                    "waiting out claim attempts in flight at the data loss",
-                ));
+        let now = bedrock_lib::monotonic_now();
+        let first = {
+            let mut holding = self.holding.lock().unwrap_or_else(PoisonError::into_inner);
+            let first = holding.entry((start, end)).or_insert((generation, now));
+            // Lost and given back between two passes: another owner was replaced since, so its claims count from now.
+            if first.0 != generation {
+                *first = (generation, now);
             }
+            first.1
+        };
+        if now < first + HOLD {
+            return Err(Status::unavailable(
+                "waiting out the claims a lost or replaced owner may still take",
+            ));
         }
         self.copy(&sources, true, start, end).await?;
         self.holding

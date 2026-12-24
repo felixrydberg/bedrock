@@ -340,6 +340,12 @@ volume-lease-handoff reach NeverMovedOn
 volume-lease-handoff-small moved-lease OneWriter
 volume-lease-handoff-small gone-proof OneWriter
 volume-lease-handoff-small reach NeverMovedOn
+volume-replace unconfirmed NoLostAck
+volume-replace early-copy NoLostAck
+volume-replace reach NeverReplaced
+volume-replace-epochs unconfirmed NoLostAck
+volume-replace-epochs early-copy NoLostAck
+volume-replace-epochs reach NeverReplaced
 volume-delete-wipe undelete DeletedNeverServes
 volume-delete-handoff undelete DeletedNeverServes
 volume-delete-truncate undelete DeletedNeverServes
@@ -350,6 +356,10 @@ volume-close-handoff reach NeverClosed
 volume-close-wipe close-copy ClosedEverywhere
 volume-close-wipe close-early ClosedNeverServes
 volume-close-wipe reach NeverClosed
+volume-close-replace close-copy ClosedEverywhere
+volume-close-replace close-once ClosedEverywhere
+volume-close-replace close-early ClosedNeverServes
+volume-close-replace reach NeverClosed
 volume_cold-split no-retire NoLostFlush
 volume_cold-split no-cas NoLostFlush
 volume_cold-split prefix-truncate NoLostFlush
@@ -427,7 +437,7 @@ bug() {
     fi
 }
 
-models="websocket_transport websockets websockets-local alarms queue relays cells freshness follows merge materialized raft_writer raft_writer-durable raft_writer-small raft_members raft_members-small raft_members-two raft_members-four appointed_writer appointed_writer-small appointed_writer-log appointed_writer-members appointed_writer-members-log appointed_writer-single kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_actor-spread kv_admission publisher deploy cron restart membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty handoff-cdn cdn_gc cdn_gc-split cdn_idle cell volume-base volume-handoff volume-wipe volume-rewipe volume-topology volume-truncate volume-kinds volume-lease volume-lease-handoff volume-lease-handoff-small volume-delete-wipe volume-delete-handoff volume-delete-truncate volume-close-handoff volume-close-wipe volume_cold-split volume_cold-move volume_dc volume_dc-small placement placement-single"
+models="websocket_transport websockets websockets-local alarms queue relays cells freshness follows merge materialized raft_writer raft_writer-durable raft_writer-small raft_members raft_members-small raft_members-two raft_members-four appointed_writer appointed_writer-small appointed_writer-log appointed_writer-members appointed_writer-members-log appointed_writer-single kv_actor kv_actor-local kv_actor-overwrite kv_actor-review kv_actor-spread kv_admission publisher deploy cron restart membership service_isolation handoff handoff-ranges-restart handoff-volume handoff-volume-faulty handoff-cdn cdn_gc cdn_gc-split cdn_idle cell volume-base volume-handoff volume-wipe volume-rewipe volume-topology volume-truncate volume-kinds volume-lease volume-lease-handoff volume-lease-handoff-small volume-replace volume-replace-epochs volume-delete-wipe volume-delete-handoff volume-delete-truncate volume-close-handoff volume-close-wipe volume-close-replace volume_cold-split volume_cold-move volume_dc volume_dc-small placement placement-single"
 slow="appointed_writer appointed_writer-members"
 case "${1:-}" in
     bugs) ;;
