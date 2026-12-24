@@ -467,15 +467,38 @@ async fn scenario() -> Vec<String> {
             Handle::current().kill(hosts[&host].id());
             settled(&log, &sent).await;
 
-            let log = log.lock().unwrap();
-            assert!(
-                log.dead
-                    .iter()
-                    .all(|b| !b.starts_with("ok") && !b.starts_with("twice")),
-                "{:?}",
-                log.dead
-            );
-            vec![format!("{:?} {:?}", log.acked, log.dead)]
+            let trace = {
+                let log = log.lock().unwrap();
+                assert!(
+                    log.dead
+                        .iter()
+                        .all(|b| !b.starts_with("ok") && !b.starts_with("twice")),
+                    "{:?}",
+                    log.dead
+                );
+                format!("{:?} {:?}", log.acked, log.dead)
+            };
+
+            // Delete (#264): another owner's purge is refused, the owner's deletes the actor, whose record then names
+            // no queue anyone can send to.
+            let purge = |owner: &str| pb::InvokeRequest {
+                actor: Some(jobs.clone()),
+                payload: queue::purge_event(0),
+                owner: owner.into(),
+                ..Default::default()
+            };
+            let refused = bindings::send(&client, purge("intruder")).await;
+            assert_eq!(refused.unwrap_err().code(), tonic::Code::PermissionDenied);
+            until("delete", || async {
+                bindings::send(&client, purge(OWNER)).await.ok()
+            })
+            .await;
+            let report = queue::Request {
+                op: Some(queue::Op::Report(queue::Report::default())),
+            };
+            let gone = bindings::call(&client, jobs.clone(), report.encode_to_vec()).await;
+            assert_eq!(gone.unwrap_err().code(), tonic::Code::NotFound);
+            vec![trace]
         })
         .await
         .unwrap()
@@ -496,6 +519,7 @@ async fn create(client: &Client, name: &str, worker: &str, dead_letter_queue: St
             dead_letter_queue,
             ..queue::Consumer::new(worker)
         }),
+        created_at: 0,
     };
     until(name, || async {
         queue::create(client, &write_api(), "eu", &record)
@@ -545,14 +569,17 @@ async fn settled(log: &Mutex<Log>, sent: &BTreeSet<String>) {
     .await;
 }
 
-#[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run(seed: u64) -> Vec<String> {
-    std::thread::spawn(move || {
-        let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
-        runtime.set_time_limit(Duration::from_secs(7200));
-        runtime.block_on(Box::pin(scenario()))
-    })
-    .join()
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
+            runtime.set_time_limit(Duration::from_secs(7200));
+            runtime.block_on(Box::pin(scenario()))
+        })
+        .unwrap()
+        .join()
     .unwrap_or_else(|failure| {
         eprintln!(
             "Replay: BEDROCK_QUEUE_SEED={seed} RUSTFLAGS=\"--cfg madsim\" cargo test -p bedrock-sim --test queue -- --nocapture"

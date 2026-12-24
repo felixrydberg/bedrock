@@ -2,22 +2,21 @@
 //! actor of kind `queue` in the actor namespace [`NAMESPACE_ID`], whose ID is the queue ID. Its record is `queue/{id}`
 //! in Quicksilver's `infrastructure` namespace and holds the owner, the settings and the consumer.
 //!
-//! There is no management API yet, so only tests and operators' tools call [`create`] and [`update`]; a delete comes
-//! with that API.
+//! The cell Gateway's management API calls these. The record, its names and its two-step delete are [`records`]'s; the
+//! purge is a [`Op::Purge`], which no tenant code can send.
 
 use std::time::Duration;
 
-use prost::Message as _;
 use tonic::Status;
 
-use crate::actors::{self, ActorId, Kind, Topology};
-use crate::cdn::{self, Bulks, retry};
+use crate::actors::Kind;
+use crate::cdn::{self, Bulks};
 use crate::client::Client;
+use crate::records::{self, Record};
 use crate::volume as pb;
 
 /// The actor namespace every queue's actor is in.
 pub const NAMESPACE_ID: &str = "queue";
-const PREFIX: &str = "queue/";
 pub const FORMAT_VERSION: u32 = 1;
 
 /// Cloudflare's limits.
@@ -52,6 +51,9 @@ pub struct Queue {
     pub retention_s: u32,
     #[prost(message, optional, tag = "6")]
     pub consumer: Option<Consumer>,
+    /// Wall-clock milliseconds since the Unix epoch.
+    #[prost(uint64, tag = "7")]
+    pub created_at: u64,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -86,14 +88,28 @@ impl Consumer {
 }
 
 impl Queue {
+    pub fn decode_record(bytes: &[u8]) -> Result<Self, Status> {
+        records::decode(bytes)
+    }
+}
+
+impl Record for Queue {
+    const PREFIX: &'static str = "queue/";
+    const KIND: &'static str = "queue";
+
     fn valid(&self) -> bool {
         self.version == FORMAT_VERSION
             && !self.owner.is_empty()
             && !self.name.is_empty()
             && self.delivery_delay_s <= MAX_DELAY_S
             && (MIN_RETENTION_S..=MAX_RETENTION_S).contains(&self.retention_s)
+            // The year 10000, which RFC 3339 cannot represent.
+            && self.created_at < 253_402_300_800_000
             && self.consumer.as_ref().is_none_or(|c| {
+                // The Gateway's customers name it; a Worker ID has no `/` ([`crate::deploy`]).
                 !c.worker.is_empty()
+                    && c.worker.len() <= records::MAX_NAME
+                    && !c.worker.contains('/')
                     && (1..=MAX_BATCH).contains(&c.max_batch_size)
                     && c.max_batch_timeout_s <= MAX_BATCH_TIMEOUT_S
                     && c.max_retries <= MAX_RETRIES
@@ -101,19 +117,19 @@ impl Queue {
             })
     }
 
-    pub fn decode_record(bytes: &[u8]) -> Result<Self, Status> {
-        let record = Self::decode(bytes).map_err(|e| Status::data_loss(e.to_string()))?;
-        if !record.valid() {
-            return Err(Status::data_loss("invalid queue record"));
-        }
-        Ok(record)
+    fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    fn name(&self) -> &str {
+        &self.name
     }
 }
 
 /// A queue actor's request. `Send` comes from a producer binding or a dead-letter move, `Report` from a delivery.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Request {
-    #[prost(oneof = "Op", tags = "1, 2")]
+    #[prost(oneof = "Op", tags = "1, 2, 3")]
     pub op: Option<Op>,
 }
 
@@ -123,6 +139,9 @@ pub enum Op {
     Send(Send),
     #[prost(message, tag = "2")]
     Report(Report),
+    /// Deletes the actor. The revision the queue's record was read at, sent with its owner as `owner`.
+    #[prost(uint64, tag = "3")]
+    Purge(u64),
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -187,12 +206,6 @@ pub struct Retry {
     pub delay_s: Option<u32>,
 }
 
-/// `queue/{id}`, for a well-formed actor ID.
-pub fn key(id: &str) -> Result<Vec<u8>, Status> {
-    ActorId::hash_of(id).map_err(|e| Status::invalid_argument(format!("queue ID: {e}")))?;
-    Ok(format!("{PREFIX}{id}").into_bytes())
-}
-
 /// The actor that holds queue `id`.
 pub fn actor(id: &str) -> pb::Actor {
     pb::Actor {
@@ -202,78 +215,69 @@ pub fn actor(id: &str) -> pb::Actor {
     }
 }
 
+/// The event that deletes a queue's actor.
+pub fn purge_event(revision: u64) -> Vec<u8> {
+    let op = Some(Op::Purge(revision));
+    prost::Message::encode_to_vec(&Request { op })
+}
+
+/// The revision of a [`purge_event`]; `None` for any other payload.
+pub fn purge_of(payload: &[u8]) -> Option<u64> {
+    match <Request as prost::Message>::decode(payload).ok()?.op? {
+        Op::Purge(revision) => Some(revision),
+        _ => None,
+    }
+}
+
 /// Queue `id`'s record and the revision that proves it; `None` when it does not exist.
 pub async fn read(
     client: &Client,
     id: &str,
     min_revision: u64,
 ) -> Result<(Option<Queue>, u64), Status> {
-    let found = client
-        .get(
-            actors::SERVICE,
-            actors::DATASET,
-            actors::NAMESPACE,
-            &key(id)?,
-            min_revision,
-        )
-        .await?;
-    let record = found
-        .value
-        .map(|bytes| Queue::decode_record(&bytes))
-        .transpose()?;
-    Ok((record, found.revision))
+    records::read(client, id, min_revision).await
 }
 
-/// Creates a queue in `region` and returns its ID, which is its identity; names need not be unique.
+/// The dead-letter queue must be another of the owner's queues, at the revision the write expects.
+fn dead_letters_exist(
+    record: &Queue,
+    id: Option<&str>,
+) -> impl Fn(&[(String, Queue)]) -> Result<(), cdn::Error> {
+    let dlq = record.consumer.as_ref().map(|c| &c.dead_letter_queue);
+    move |queues| match dlq {
+        Some(dlq)
+            if !dlq.is_empty()
+                && (id == Some(dlq) || !queues.iter().any(|(other, _)| other == dlq)) =>
+        {
+            Err(cdn::Error::Invalid(
+                "the dead-letter queue must be another queue of the same owner".into(),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Creates a queue in `region` and returns its ID ([`records::create`]).
 pub async fn create(
     client: &Client,
     bulks: &dyn Bulks,
     region: &str,
     record: &Queue,
 ) -> Result<String, cdn::Error> {
-    let unavailable = |e: actors::Error| cdn::Error::Unavailable(e.to_string());
-    let (topology, _) = Topology::read(client, region, 0)
-        .await
-        .map_err(unavailable)?;
-    let regions = [(region.to_owned(), topology)].into();
-    let id = ActorId::unique(&regions, region)
-        .map_err(|e| cdn::Error::Invalid(e.to_string()))?
-        .to_string();
-    update(client, bulks, &id, record).await?;
+    let check = dead_letters_exist(record, None);
+    let (id, _) = records::create(client, bulks, region, record, check).await?;
     Ok(id)
 }
 
-/// Writes queue `id`'s record. Its dead-letter queue must be another queue of the same owner.
-// ponytail: last write wins; the management API brings the revision check.
+/// Replaces queue `id`'s record ([`records::update`]).
 pub async fn update(
     client: &Client,
     bulks: &dyn Bulks,
     id: &str,
     record: &Queue,
 ) -> Result<(), cdn::Error> {
-    if !record.valid() {
-        return Err(cdn::Error::Invalid("invalid queue settings".into()));
-    }
-    if let Some(dlq) = record
-        .consumer
-        .as_ref()
-        .map(|c| c.dead_letter_queue.as_str())
-        .filter(|dlq| !dlq.is_empty())
-    {
-        let (found, _) = read(client, dlq, 0)
-            .await
-            .map_err(|e| cdn::Error::Unavailable(e.to_string()))?;
-        if dlq == id || found.is_none_or(|q| q.owner != record.owner) {
-            return Err(cdn::Error::Invalid(
-                "the dead-letter queue must be another queue of the same owner".into(),
-            ));
-        }
-    }
-    let key = key(id).map_err(|e| cdn::Error::Invalid(e.message().to_owned()))?;
-    let change = vec![(key, Some(prost::Message::encode_to_vec(record)))];
-    retry(|| bulks.commit(actors::DATASET, actors::NAMESPACE, change.clone(), None))
-        .await
-        .map(|_| ())
+    let check = dead_letters_exist(record, Some(id));
+    records::update(client, bulks, id, record, check).await
 }
 
 #[cfg(test)]

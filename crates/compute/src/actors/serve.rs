@@ -7,6 +7,8 @@ use bedrock_lib::admin::Admin;
 use bedrock_lib::d1;
 use bedrock_lib::datasets::capabilities::GATEWAY;
 use bedrock_lib::kv::{self, request::Operation};
+use bedrock_lib::queue::{self, Queue};
+use bedrock_lib::records::{self, Record};
 use bedrock_lib::transport::Caller;
 use bedrock_lib::volume as pb;
 use prometheus_client::encoding::EncodeLabelSet;
@@ -181,7 +183,7 @@ impl Actors {
         crate::builtin::verify_kv_actor(&directory.client, actor, &record).await
     }
 
-    async fn admit_d1_purge(
+    async fn admit_record_purge<R: Record>(
         &self,
         actor: &pb::Actor,
         owner: &str,
@@ -190,8 +192,8 @@ impl Actors {
         let directory = self
             .kv
             .as_ref()
-            .ok_or_else(|| Status::unimplemented("D1 purges are not configured"))?;
-        d1::admit_purge(&directory.client, &actor.id, owner, revision).await
+            .ok_or_else(|| Status::unimplemented("purges are not configured"))?;
+        records::admit_purge::<R>(&directory.client, &actor.id, owner, revision).await
     }
 
     /// Deletes `actor` once `admitted`, answering `payload`, or names the live holder that must do it.
@@ -262,12 +264,25 @@ impl pb::actors_server::Actors for Actors {
         if actor == d1::actor(&actor.id)
             && let Some(revision) = d1::purge_of(&request.payload)
         {
-            let admitted = self.admit_d1_purge(&actor, &request.owner, revision).await;
+            let admitted = self
+                .admit_record_purge::<d1::Database>(&actor, &request.owner, revision)
+                .await;
             let done = pb::HttpResponse {
                 status: 200,
                 ..Default::default()
             };
             let reply = self.purge(&actor, admitted, done.encode_to_vec()).await;
+            return Ok(Response::new(reply));
+        }
+        if actor == queue::actor(&actor.id)
+            && request.socket.is_none()
+            && request.alarm_ms.is_none()
+            && let Some(revision) = queue::purge_of(&request.payload)
+        {
+            let admitted = self
+                .admit_record_purge::<Queue>(&actor, &request.owner, revision)
+                .await;
+            let reply = self.purge(&actor, admitted, Vec::new()).await;
             return Ok(Response::new(reply));
         }
         // A KV event's operation, for admission. One that does not decode is the actor's to refuse.
@@ -330,9 +345,12 @@ impl pb::actors_server::Actors for Actors {
                 redirect: true,
                 ..Default::default()
             },
-            // A purged namespace's or database's actor. Its record may remain, or still be in a replica that lags.
+            // A purged namespace's, database's or queue's actor. Its record may remain, or still be in a replica that lags.
             Err(Error::Volume(volume::Error::Deleted)) if actor.kind == Kind::Kv as i32 => {
                 refused(&self.holder, Status::not_found("namespace not found"))
+            }
+            Err(Error::Volume(volume::Error::Deleted)) if actor.kind == Kind::Queue as i32 => {
+                refused(&self.holder, Status::not_found("queue not found"))
             }
             Err(Error::Volume(volume::Error::Deleted)) if actor.kind == Kind::D1 as i32 => {
                 pb::InvokeReply {

@@ -713,6 +713,7 @@ async fn scenario() -> u64 {
                     worker: "w".into(),
                     deployment: String::new(),
                     min_revision: 0,
+                    owner: None,
                 })
                 .await
                 .unwrap();
@@ -753,6 +754,7 @@ async fn stub(executor: &SandboxExecutor, worker: &str, namespace: &str) -> Resu
         worker: worker.into(),
         deployment: String::new(),
         min_revision: 0,
+        owner: None,
     };
     let request = pb::HttpRequest {
         url: format!("https://worker/stub/{namespace}"),
