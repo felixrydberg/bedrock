@@ -2059,8 +2059,8 @@ async fn a_deleted_actor_is_purged_in_the_normal_flush_batch() {
     let answer = append(&store, 0, 1, vec![delete], 2).unwrap();
     assert_eq!(answer.refused, Refusal::Deleted as i32);
     // The grace period runs from the DELETE's committed_at (0 here).
-    assert!(store.expired(0, 0, 0).unwrap().is_empty());
-    assert_eq!(store.expired(0, 0, 1).unwrap().len(), 1);
+    assert!(store.expired(0, 0, 0, 1000).unwrap().is_empty());
+    assert_eq!(store.expired(0, 0, 1, 1000).unwrap().len(), 1);
     append(&store, 1, 1, vec![entry(2, &[("k", Some("x"))])], 2).unwrap();
 
     cold.tick(&directory).await;
@@ -2076,7 +2076,7 @@ async fn a_deleted_actor_is_purged_in_the_normal_flush_batch() {
     );
     assert_eq!(stored(&bucket, 1, "k"), Some(b"x".to_vec()));
     assert_eq!(stored(&bucket, 1, "j"), Some(b"w".to_vec()));
-    assert!(store.expired(0, 0, u64::MAX).unwrap().is_empty());
+    assert!(store.expired(0, 0, u64::MAX, 1000).unwrap().is_empty());
     assert_eq!(
         store.reserve(&gone, 5, 0).unwrap().refused,
         Refusal::Deleted as i32
@@ -2120,7 +2120,7 @@ async fn a_large_deleted_actor_is_purged_one_page_per_batch() {
             .keys()
             .any(|k| k.starts_with(gone.name()))
     );
-    assert!(store.expired(0, 0, u64::MAX).unwrap().is_empty());
+    assert!(store.expired(0, 0, u64::MAX, 1000).unwrap().is_empty());
 }
 
 /// A tombstone younger than the grace period keeps the actor's keys in the range database.
@@ -2147,7 +2147,7 @@ async fn a_deleted_actor_keeps_its_keys_during_the_grace_period() {
     assert_eq!(bucket.commits(), 1);
     assert_eq!(stored(&bucket, 0, "k"), Some(b"v".to_vec()));
     assert_eq!(
-        n.store.expired(0, 0, u64::MAX).unwrap().len(),
+        n.store.expired(0, 0, u64::MAX, 1000).unwrap().len(),
         1,
         "still waiting"
     );
@@ -2311,7 +2311,7 @@ async fn purge_work_left_over_is_not_flush_lag() {
     append(&store, 0, 1, vec![delete], 2).unwrap();
     cold.tick(&directory).await;
     assert!(
-        !store.expired(0, 0, u64::MAX).unwrap().is_empty(),
+        !store.expired(0, 0, u64::MAX, 1000).unwrap().is_empty(),
         "purge pages are left"
     );
     tokio::time::sleep(Duration::from_secs(5)).await;

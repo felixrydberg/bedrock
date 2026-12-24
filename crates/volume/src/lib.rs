@@ -190,6 +190,7 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
     let assignments = Arc::new(std::sync::RwLock::new(None));
     let mut alarming = std::pin::pin!(alarm_loop(alarms, assignments.clone()));
     let (held_tx, mut held_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut erasing = std::pin::pin!(erase(store.clone()));
     let mut repairing = std::pin::pin!(repairs(repair, assignments.clone(), held_tx));
     let mut published = Vec::new();
     let mut shutdown = std::pin::pin!(node::shutdown_signal());
@@ -199,6 +200,7 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
             ()=&mut flushing=>unreachable!("the flush loop runs until shutdown"),
             ()=&mut repairing=>unreachable!("the repair loop runs until shutdown"),
             ()=&mut alarming=>unreachable!("the alarm loop runs until shutdown"),
+            ()=&mut erasing=>unreachable!("the erase loop runs until shutdown"),
             Some(())=held_rx.recv()=>session.report(),
             served=&mut serving=>{
                 served.map_err(|e| ConfigError(format!("listen {}: {e}", node.listen)))?;
@@ -288,6 +290,38 @@ async fn flush(cold: Arc<cold::Cold>, directory: Arc<std::sync::RwLock<Directory
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         cold.tick(&current).await;
+    }
+}
+
+/// Actors one page of [`erase`] looks at.
+const ERASE_PAGE: usize = 64;
+
+/// Erases the objects of deleted Durable Object namespaces (#245). One pass covers every namespace closed before it, and
+/// it rests four times as long as each page took, so however often tenants delete, it uses a fifth of one thread. It
+/// starts over after a restart, which reads the whole store anyway.
+async fn erase(store: Arc<store::Store>) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        if !store.erase_due() {
+            continue;
+        }
+        let started = bedrock_lib::monotonic_now();
+        let mut from = Some(Vec::new());
+        while let Some(at) = from {
+            let (page, began) = (store.clone(), bedrock_lib::monotonic_now());
+            from = match serve::blocking(move || page.erase(&at, ERASE_PAGE)).await {
+                Ok(Ok(next)) => next,
+                failed => {
+                    let error = failed.and_then(|r| r.map_err(serve::status));
+                    tracing::warn!(?error, "erasing deleted namespaces failed; starting over");
+                    store.erase_again();
+                    break;
+                }
+            };
+            let rest = (began.elapsed() * 4).max(std::time::Duration::from_millis(1));
+            tokio::time::sleep(rest).await;
+        }
+        tracing::info!(elapsed = ?started.elapsed(), "a pass over deleted namespaces ended");
     }
 }
 

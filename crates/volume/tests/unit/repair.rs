@@ -81,6 +81,7 @@ impl Peers for Leaving {
             records,
             more,
             repaired: Vec::new(),
+            closed: Vec::new(),
         })
     }
 }
@@ -414,6 +415,7 @@ impl Peers for Two {
             records,
             more,
             repaired,
+            closed: Vec::new(),
         })
     }
 }

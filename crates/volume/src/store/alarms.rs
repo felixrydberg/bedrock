@@ -137,7 +137,7 @@ impl Store {
     /// delivered after its host lease expires; the caller checks that lease. These are hints, and never consume an
     /// alarm. Compute validates against recovered committed state under its input gate.
     ///
-    /// Only an actor whose `DELETE` committed, or that moved to another DC, is skipped. An uncommitted `DELETE` is an
+    /// Only an actor whose `DELETE` committed, whose namespace is closed, or that moved to another DC, is skipped. An uncommitted `DELETE` is an
     /// old epoch's tail: a wake may make the next claim truncate it, exactly as any other request would, so the actor
     /// still serves and its committed alarm still fires. A repaired actor is due at 0 until a claim lifts its slot.
     pub fn due_alarms(&self, now_ms: u64) -> Result<Vec<AlarmCandidate>, Error> {
@@ -157,7 +157,8 @@ impl Store {
             let wire = alarm_actor(&prefix)?;
             let actor = Actor::new(&wire)?;
             let _stripe = self.lock(&actor);
-            let claim = self.load(&actor)?;
+            let claim = self.stored(&actor)?;
+            let claim = self.close_claim(&actor, claim.kind, claim);
             if claim.released
                 && self.alarm_key(&actor, &claim, None)?.as_ref() == Some(&key)
                 && claim.deleted.is_none()
@@ -187,7 +188,8 @@ impl Store {
             let wire = alarm_actor(&prefix)?;
             let actor = Actor::new(&wire)?;
             let _stripe = self.lock(&actor);
-            let claim = self.load(&actor)?;
+            let claim = self.stored(&actor)?;
+            let claim = self.close_claim(&actor, claim.kind, claim);
             // A pending clear or reschedule above the commit point leaves the committed alarm wakeable.
             let alarm = self.committed_alarm(&actor, &claim)?;
             if end(&claim).seq <= claim.committed

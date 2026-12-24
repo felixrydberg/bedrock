@@ -28,6 +28,8 @@ service Volume {
   // A DC change or restore (S-17, `docs/spec/volume_dc.tla`): starts the actor on this slot of its new DC at the
   // flushed `MOVE` entry, or the restored point. Accepted only on a slot holding nothing of the actor, or the same import.
   rpc Import(ImportRequest) returns (Answer);
+  // Deletes a whole Durable Object namespace on this node, for good (#245): from a Compute host of its cell.
+  rpc Close(CloseRequest) returns (CloseReply);
 }
 
 // `kind` is a `bedrock_lib::actors::Kind`. An actor keeps the kind its first entry was written as: its slots send alarm
@@ -141,7 +143,8 @@ message Ended { Actor actor = 1; uint64 epoch = 2; }
 // resends the others.
 // `seals` changes with every range this node seals for a handoff: a holder's older proofs of its promises then no longer
 // count towards its leases (#259).
-message HeartbeatReply { repeated Ended ended = 1; uint64 seals = 2; }
+// `closed`: the Durable Object namespaces this node closed within the last 10 s; the host stops their writers (#245).
+message HeartbeatReply { repeated Ended ended = 1; uint64 seals = 2; repeated string closed = 3; }
 
 message ReadRequest { Actor actor = 1; repeated bytes keys = 2; uint64 min_seq = 3; }
 // `value` is absent when the key is deleted or was never written.
@@ -166,7 +169,15 @@ message Import { uint64 epoch = 1; uint64 seq = 2; optional uint64 alarm_ms = 3;
 message RepairRequest { uint64 start = 1; uint64 end = 2; bytes after = 3; uint32 limit = 4; bool seal = 5; }
 message Record { bytes key = 1; bytes value = 2; }
 // `repaired`: the parts of the span where an actor the node has no record of starts repaired (S-06).
-message RepairReply { repeated Record records = 1; bool more = 2; repeated HashSpan repaired = 3; }
+// `closed`: in the first page, every Durable Object namespace the answering node closed (#245).
+message RepairReply {
+  repeated Record records = 1; bool more = 2; repeated HashSpan repaired = 3; repeated Closed closed = 4;
+}
+// A deleted Durable Object namespace and when it was closed, which starts the grace period of its objects' data.
+message Closed { string namespace = 1; uint64 at_ms = 2; }
+message CloseRequest { string namespace = 1; }
+// `settled`: the node closed the namespace at least one lease ago, so no holder still counts on this node for it.
+message CloseReply { bool settled = 1; }
 // `[start, end)` of the hash space, `end` 0 meaning 2⁶⁴.
 message HashSpan { uint64 start = 1; uint64 end = 2; }
 

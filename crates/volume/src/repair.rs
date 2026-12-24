@@ -300,6 +300,14 @@ impl Repair {
                     }
                 }
                 clean &= reply.repaired.is_empty();
+                // Before the range is held, so its objects of a deleted namespace are never served (`Copy` in
+                // `volume.tla`, #245).
+                if !reply.closed.is_empty() {
+                    let store = self.store.clone();
+                    blocking(move || store.close(&reply.closed))
+                        .await?
+                        .map_err(status)?;
+                }
                 if let Some(last) = reply.records.last() {
                     after = last.key.clone();
                 }

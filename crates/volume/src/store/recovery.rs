@@ -325,6 +325,7 @@ impl Store {
                 marks.fresh = fresh == [1];
             }
         }
+        self.recover_closed()?;
         let mut bytes = BTreeMap::new();
         let mut kind = 0;
         let mut logged = 0;

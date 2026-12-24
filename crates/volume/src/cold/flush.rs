@@ -14,7 +14,7 @@ use super::catalog::{Plan, maintainer, plan};
 use super::db::{Database, Generation, RETIRED, Writer, database};
 use super::meta::{Meta, data_key, meta_key, undecodable};
 use super::{
-    COPY_ATTEMPTS, Cold, FLUSH_BYTES, FLUSH_ROUNDS, KNOWN, Maintained, OPEN_ATTEMPTS, PURGE_PAGE,
+    COPY_ATTEMPTS, Cold, FLUSH_BYTES, FLUSH_ROUNDS, KNOWN, Maintained, OPEN_ATTEMPTS, PURGE_ACTORS, PURGE_PAGE,
     SETTLE_ACTORS, SETTLE_CONCURRENCY, SETTLE_WAIT, close, status, storage,
 };
 use crate::store::{Actor, Pending};
@@ -309,9 +309,10 @@ impl Cold {
         // adds no commit of its own. Once they are durable the tombstone leaves the expiry index; it stays itself.
         let before = bedrock_lib::wall_ms().saturating_sub(self.grace.as_millis() as u64);
         let store = self.store.clone();
-        let expired = crate::serve::blocking(move || store.expired(start, end, before))
+        let expired = crate::serve::blocking(move || store.expired(start, end, before, PURGE_ACTORS))
             .await?
             .map_err(status)?;
+        more |= expired.len() == PURGE_ACTORS;
         let mut purged = Vec::new();
         for (actor, deleted) in expired {
             if bytes >= FLUSH_BYTES {
