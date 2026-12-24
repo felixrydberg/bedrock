@@ -236,10 +236,25 @@ async fn cut_off(fingerprint: &Fingerprint, next: &mut usize) {
         let writer = open(&host, actor(case)).await;
         writer.commit(change("k", 1), None, 1).await.unwrap();
         let _ = ready.send(());
-        while writer.serving() {
-            sleep(Duration::from_millis(50)).await;
-        }
-        let fenced = bedrock_lib::monotonic_now();
+        let serving = async {
+            while writer.serving() {
+                sleep(Duration::from_millis(50)).await;
+            }
+            bedrock_lib::monotonic_now()
+        };
+        // A read in flight must not outlast the writer: the actor's next wake waits for it (#215).
+        let reading = async {
+            while writer.read(vec![b"k".to_vec()]).await.is_ok() {
+                sleep(Duration::from_millis(50)).await;
+            }
+            bedrock_lib::monotonic_now()
+        };
+        let (fenced, read_ended) = tokio::join!(serving, reading);
+        assert!(
+            read_ended <= fenced + Duration::from_millis(100),
+            "a read ended {:?} after its writer stopped",
+            read_ended.duration_since(fenced)
+        );
         let late = writer.commit(change("k", 2), None, 2).await;
         assert!(
             matches!(late, Err(Error::Fenced(_))),

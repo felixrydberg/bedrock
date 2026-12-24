@@ -1264,7 +1264,7 @@ async fn autonomous_cell() -> Vec<String> {
             voters.sort();
             let packet = pb::ControlPacket {
                 region: "eu".into(),
-                dc: "eu-1".into(),
+                dc: "arn1".into(),
                 cell: "eu-1a".into(),
                 voters,
                 voter_ids: CELL_RELAYS

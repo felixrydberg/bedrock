@@ -508,12 +508,19 @@ impl Writer {
         let mut order: Vec<usize> = (0..SLOTS).collect();
         order.sort_by_key(|&i| shared.joined.slots[i].cell != shared.joined.host.holder.cell);
         let mut last = String::from("no slot answered");
-        for i in order {
-            // A writer that stopped serving may be behind a newer holder.
-            if !self.serving() {
-                return Err(self.shared.lock().stopped());
-            }
-            match call(&shared.joined.host.peers, &shared.joined.slots[i], &f).await {
+        for (attempt, i) in order.into_iter().enumerate() {
+            // The reply's size is unknown. A hung slot asked first costs only `CALL`; a serving writer has at most one, so
+            // the next slot may take as long as the largest reply needs.
+            let bytes = if attempt == 0 { 0 } else { MAX_ENTRY_BYTES };
+            let slot = &shared.joined.slots[i];
+            let reply = tokio::select! {
+                biased;
+                // A writer that stopped serving may be behind a newer holder. Its read ends now, as the actor's gate and
+                // its next wake wait for it.
+                Err(error) = self.wait::<()>(|_| None) => return Err(error),
+                reply = call_moving(&shared.joined.host.peers, slot, bytes, &f) => reply,
+            };
+            match reply {
                 Ok(reply) => match answer(&reply).map(|a| (refused(a), slot_of(a).epoch)) {
                     Some((Some(Refusal::None), epoch)) if epoch == shared.epoch => {
                         if !self.serving() {
