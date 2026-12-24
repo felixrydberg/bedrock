@@ -92,6 +92,9 @@ workflow take-then-record ExactlyOnce
 workflow record-without-check OwnRun
 workflow resume-to-running OwnRun
 workflow start-while-paused NoStepWhileStopped
+workflow remove-before-deciding KeepsEntry
+workflow late-add-accepted NoGhost
+workflow finish-unlisted-without-alarm EntryComes
 cell buffered DurableCommit
 cell uncommitted CommittedApply
 cell cas OrderedCAS
