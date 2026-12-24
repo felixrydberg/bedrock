@@ -410,27 +410,15 @@ impl Session {
                     }
                     // Read again: damage found in a later range quarantines the engine after the read above passed,
                     // and then this range waits for the relays too.
-                    let mut resumed = match Consumer::resumed(&target, range) {
+                    let resumed = match Consumer::missing(&dataset, range, &target.engine, |_| {
+                        false
+                    }) {
                         Err(error) if local(&error) => {
                             tracing::warn!(%dataset, %error, "held range unreadable; waiting for the relays");
                             continue;
                         }
                         resumed => resumed?,
                     };
-                    let held: BTreeSet<Scope> = resumed.iter().map(Consumer::scope).collect();
-                    let missing = match Consumer::missing(
-                        &dataset,
-                        range,
-                        &target.engine,
-                        |scope| held.contains(scope),
-                    ) {
-                        Err(error) if local(&error) => {
-                            tracing::warn!(%dataset, %error, "held range unreadable; waiting for the relays");
-                            continue;
-                        }
-                        missing => missing?,
-                    };
-                    resumed.extend(missing);
                     if groups.insert((dataset, range), target.engine).is_some() {
                         return Err(Status::invalid_argument("duplicate relay range"));
                     }

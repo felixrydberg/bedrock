@@ -906,6 +906,20 @@ fn a_quarantined_scope_asks_for_no_recovery_until_its_rebuild() {
     assert_eq!(intake.due(&consumers), BTreeSet::from([scope]));
 }
 
+/// A range revoked and assigned again at once still gets frames of its first stream. They must not end the session (#225).
+#[test]
+fn a_new_range_drains_the_frames_of_its_earlier_stream() {
+    let range = (0, 0);
+    let mut consumer = ranged(Arc::new(MemoryEngine::new("auth")), range);
+    let late = in_range(delivery(5, 5, vec![]), range, |d, s| d.span = s);
+    let effect = Intake::default()
+        .apply(&consumer.scope(), &mut consumer, Action::Delivery(late))
+        .unwrap();
+    assert!(!effect.acknowledge && !effect.refollow && effect.error.is_none());
+    assert_eq!((consumer.validated(), consumer.resume()), (false, 0));
+    recover_empty(&mut consumer);
+}
+
 /// #103 / B-62: once a quarantine is narrowed, a range scope outside it retries at once and one inside it waits.
 #[test]
 fn only_scopes_in_a_narrowed_quarantine_wait_to_retry() {

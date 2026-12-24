@@ -52,7 +52,8 @@ disconnection aborts recovery. No readiness follows a partial or corrupt transfe
 - **New ranges.** A range without a stored position always starts with a recovery, in every namespace, and holds nothing
   until that is confirmed (#225). The subscriber cannot tell a range that is new to it from one the directory already lists
   it as ready for: its disk may have been replaced, wiped for a rebuild (#227) or left without a position by a split. In a
-  new cluster the recovery installs an empty baseline at revision 0. The marker that a range is held only says which ranges
+  new cluster the recovery installs an empty baseline at revision 0. Relays keep no baselines of these datasets and forward
+  the recovery to the writer, so a new range waits while the writer is unreachable. The marker that a range is held only says which ranges
   have local data, so that a restart resumes them and a revoke deletes them.
 - **Bootstrap.** Each namespace of the range bootstraps at its own boundary under its own lease and installs
   atomically. Readiness requires every namespace confirmed and caught up.
