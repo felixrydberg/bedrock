@@ -16,7 +16,9 @@
 //!   deadline, so a later heartbeat cannot hide a lapse. Slots refuse another claim for 5 s after the host's last
 //!   heartbeat, so the writer stops first. A slot that heard no heartbeat for longer may have promised another holder,
 //!   and its heartbeats do not say so: it counts again only once it has answered the claim, sent again, with this
-//!   writer's epoch (#217).
+//!   writer's epoch (#217). The same holds after its node sealed a range for a handoff, which it says in its heartbeat
+//!   answers (#259). The writer keeps the slots it opened with, so it goes on with two after one of them moved and stops
+//!   after a second; the next event claims the actor where its slots are then.
 //! - **Reads** go to the nearest slot (the holder's cell first) with `min_seq` = the commit point, and to the next slot
 //!   when one is behind or not promised to this writer's epoch. A slot's overlay also holds this writer's own appended
 //!   but uncommitted entries, so a read may see this writer's pending writes, never another holder's: a claim truncates

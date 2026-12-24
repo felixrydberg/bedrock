@@ -3,7 +3,6 @@ use crate::admin::Admin;
 
 fn hub() -> Hub {
     Hub::relay(
-        "cell".into(),
         1,
         Arc::new(Peers::new(&Admin::new())),
         Vec::new(),
@@ -44,7 +43,6 @@ async fn reconnect_resumes_after_only_the_contiguous_cached_prefix() {
         replay.append(&replay_event(sequence), 6).unwrap();
     }
     let hub = Hub::relay(
-        "cell".into(),
         1,
         Arc::new(Peers::new(&Admin::new())),
         Vec::new(),
@@ -216,7 +214,6 @@ async fn cell_membership_uses_local_control_despite_central_history_and_unavaila
     central.namespace = "kv.cell".into();
     replay.append(&central, 1).unwrap();
     let hub = Hub::relay(
-        "one".into(),
         1,
         peers,
         vec!["unavailable:7000".into()],
@@ -271,7 +268,7 @@ async fn cell_membership_uses_local_control_despite_central_history_and_unavaila
     );
     assert!(datasets.is_empty());
     let pumping = hub.clone();
-    let task = tokio::spawn(async move { pumping.pump(1, key, 1, Vec::new(), true).await });
+    let task = tokio::spawn(async move { pumping.pump(1, key, 1, false, true).await });
     let mut began = false;
     let mut ended = false;
     loop {
@@ -430,7 +427,7 @@ async fn a_cell_recovery_never_acknowledged_gives_up_its_slot() {
     let (hub, _frames, key) = cell_recovery(5, false);
     let permits = hub.0.recoveries.available_permits();
     let pumping = hub.clone();
-    let task = tokio::spawn(async move { pumping.pump(1, key, 1, Vec::new(), true).await });
+    let task = tokio::spawn(async move { pumping.pump(1, key, 1, false, true).await });
     // Bootstrapped through 5, but the subscriber never acknowledges: the slot is held, then released after IDLE.
     tokio::time::sleep(IDLE / 2).await;
     assert_eq!(hub.0.recoveries.available_permits(), permits - 1);
@@ -456,7 +453,7 @@ async fn bootstrap_ack_renews_recovery(boundary: u64) {
     let head = boundary + 1;
     let permits = hub.0.recoveries.available_permits();
     let pumping = hub.clone();
-    let task = tokio::spawn(async move { pumping.pump(1, key, 1, Vec::new(), true).await });
+    let task = tokio::spawn(async move { pumping.pump(1, key, 1, false, true).await });
     let mut next = async || {
         tokio::time::timeout(PROGRESS, tokio_stream::StreamExt::next(&mut frames))
             .await
@@ -510,7 +507,7 @@ async fn a_recovery_under_steady_writes_is_confirmed_at_its_target() {
     let (hub, mut frames, key, head) = cell_recovery_with_head(5, true);
     let permits = hub.0.recoveries.available_permits();
     let pumping = hub.clone();
-    let task = tokio::spawn(async move { pumping.pump(1, key, 1, Vec::new(), true).await });
+    let task = tokio::spawn(async move { pumping.pump(1, key, 1, false, true).await });
     let mut next = async || {
         tokio::time::timeout(PROGRESS, tokio_stream::StreamExt::next(&mut frames))
             .await
@@ -554,19 +551,12 @@ async fn a_recovery_under_steady_writes_is_confirmed_at_its_target() {
 async fn a_closed_recovery_does_not_trip_its_sources() {
     let peers = Arc::new(Peers::new(&Admin::new()));
     let sources = vec!["first:7000".to_owned(), "second:7000".to_owned()];
-    let hub = Hub::relay(
-        "cell".into(),
-        1,
-        peers.clone(),
-        sources.clone(),
-        Vec::new(),
-        None,
-    );
+    let hub = Hub::relay(1, peers.clone(), sources.clone(), Vec::new(), None);
     let (frames, _) = subscriber(&hub, 1, 1);
     drop(frames);
     let stream = (("auth".into(), "keys".into()), None);
 
-    hub.proxy(1, &stream, 1, &[], false).await.unwrap();
+    hub.proxy(1, &stream, 1, false, false).await.unwrap();
     for source in &sources {
         assert_eq!(peers.health().state(source), crate::health::State::Closed);
     }
@@ -657,13 +647,7 @@ async fn unsubscribe_wakes_a_full_window_without_dropping_other_interests() {
     let pumping = hub.clone();
     let task = tokio::spawn(async move {
         pumping
-            .pump(
-                1,
-                (("auth".into(), "keys".into()), None),
-                1,
-                Vec::new(),
-                false,
-            )
+            .pump(1, (("auth".into(), "keys".into()), None), 1, false, false)
             .await
     });
     tokio::task::yield_now().await;
@@ -781,7 +765,6 @@ async fn a_full_replay_persistence_queue_never_blocks_live_history() {
         .unwrap(),
     );
     let hub = Hub::relay(
-        "cell".into(),
         1,
         Arc::new(Peers::new(&Admin::new())),
         Vec::new(),
@@ -835,16 +818,12 @@ async fn bootstrap_waits_for_a_slow_reader_instead_of_disconnecting() {
             .await
             .unwrap();
     }
-    let hub = Hub::writer(
-        "writer".into(),
-        writer.clone(),
-        Arc::new(Peers::new(&Admin::new())),
-    );
+    let hub = Hub::writer(writer.clone(), Arc::new(Peers::new(&Admin::new())));
     let (mut frames, closed) = subscriber(&hub, 1, MAX_EVENTS);
     let pumping = hub.clone();
     let task = tokio::spawn(async move {
         let key = (("auth".into(), "keys".into()), None);
-        pumping.pump(1, key, 1, Vec::new(), true).await
+        pumping.pump(1, key, 1, false, true).await
     });
     // The reader stalls while the queue holds more than MAX_EVENTS worth of entries.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1187,7 +1166,6 @@ async fn a_member_becomes_ready_only_against_the_writers_head() {
         replay.append(&replay_event(sequence), 20).unwrap();
     }
     let hub = Hub::relay(
-        "cell".into(),
         1,
         Arc::new(Peers::new(&Admin::new())),
         Vec::new(),
@@ -1263,7 +1241,7 @@ async fn a_relay_knows_the_head_only_while_its_upstream_does() {
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
     }
     let peers = || Arc::new(Peers::new(&Admin::new()));
-    let top = Hub::relay("top".into(), 3, peers(), Vec::new(), Vec::new(), None);
+    let top = Hub::relay(3, peers(), Vec::new(), Vec::new(), None);
     let key: Key = ("auth".into(), "keys".into());
     top.publish(replay_event(1));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1277,7 +1255,7 @@ async fn a_relay_knows_the_head_only_while_its_upstream_does() {
                 async { drop(stopped.await) },
             ),
     );
-    let cell = Hub::relay("cell".into(), 1, peers(), vec![address], Vec::new(), None);
+    let cell = Hub::relay(1, peers(), vec![address], Vec::new(), None);
     let (_frames, _) = subscriber(&cell, 1, MAX_EVENTS);
     let upstream = cell.start();
 
@@ -1306,7 +1284,7 @@ async fn a_relay_knows_the_head_only_while_its_upstream_does() {
         from: 2,
         ..Default::default()
     };
-    cell.follow(1, follow, Vec::new(), false).await;
+    cell.follow(1, follow, false, false).await;
     until("the next follow", || cell.knows_head(&key)).await;
 
     // An announcement still on its way from the first follow says nothing about the second (`follows.tla`, `unnumbered`).
@@ -1906,7 +1884,6 @@ async fn a_recovery_leaves_a_source_that_only_ticks() {
     for (force, least, most) in [(false, IDLE, IDLE), (true, IDLE * 2 + PROGRESS, IDLE * 3)] {
         // A new hub: the first pass trips the breakers of its peers.
         let hub = Hub::relay(
-            "cell".into(),
             1,
             Arc::new(Peers::new(&Admin::new())),
             Vec::new(),
@@ -1915,10 +1892,11 @@ async fn a_recovery_leaves_a_source_that_only_ticks() {
         );
         let (_frames, _) = subscriber(&hub, 1, MAX_EVENTS);
         let started = crate::monotonic_now();
-        let error = tokio::time::timeout(most * 2 + PROGRESS, hub.proxy(1, &stream, 1, &[], force))
-            .await
-            .expect("ticks kept the recovery on one source")
-            .unwrap_err();
+        let error =
+            tokio::time::timeout(most * 2 + PROGRESS, hub.proxy(1, &stream, 1, false, force))
+                .await
+                .expect("ticks kept the recovery on one source")
+                .unwrap_err();
         assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
         assert!(started.elapsed() >= least * 2, "left a source too early");
         for count in &sessions {

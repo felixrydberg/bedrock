@@ -294,10 +294,14 @@ async fn a_message_that_outwaits_its_gateway_never_runs() {
             matches!(ended, None | Some(Err(_)) | Some(Ok(Message::Close(_)))),
             "{ended:?}"
         );
+        // The host counts from the message's arrival, later than its Gateway, and the simulator cancels no call.
+        tokio::time::sleep(Duration::from_secs(1)).await;
         backend.resume_message.notify_one();
         busy.await.unwrap().unwrap();
         // Queued behind every event that still waits.
-        snapshot(&fixture, 0).await;
+        tokio::time::timeout(Duration::from_secs(3), snapshot(&fixture, 0))
+            .await
+            .expect("the late message runs");
         let message = pb::socket_event::Kind::Message as i32;
         assert!(!backend.events.lock().unwrap().contains(&message));
     })
