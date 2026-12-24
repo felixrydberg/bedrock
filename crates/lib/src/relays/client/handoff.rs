@@ -135,7 +135,7 @@ pub(super) async fn settle(
                 }
             }
             for range in plan.added.into_iter().filter(clear) {
-                // Where each namespace resumes; the relay starts the others at their first revision, as a new range does.
+                // Where each namespace resumes; the relay starts the others at their first revision.
                 let mut from_namespaces = BTreeMap::new();
                 for consumer in Consumer::missing(&dataset, range, &engine, |scope| {
                     consumers.contains_key(scope)
@@ -523,7 +523,7 @@ pub(super) fn narrow(
         // Every namespace marked above, also those of a held range that was unreadable and so had no consumers (#219).
         // Read before the group exists: if this fails, the next pushed set still adds the part and asks where it resumes.
         let mut resumed = Consumer::resumed(&group, kept)?;
-        // A namespace without a mark may need a recovery too, in an engine that was emptied (#227).
+        // A namespace without a mark recovers too (#227).
         let held: BTreeSet<Scope> = resumed.iter().map(Consumer::scope).collect();
         resumed.extend(Consumer::missing(dataset, kept, engine, |scope| {
             held.contains(scope)
