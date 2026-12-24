@@ -93,6 +93,10 @@ Moved(n) == LET h == promise[n].h IN
             /\ SlotLeases /\ Change = "handoff" /\ Bug # "moved-lease" /\ n = "d" /\ h # NoHost
             /\ Live(h) \/ phase[h] = "claiming"
             /\ "c" \in granted[h]
+\* With SlotLeases, what nothing reads again goes back to its first value, which only merges states: the slots a
+\* stopped holder counted, a fenced holder's acknowledgements, and the log and reservation of an owner that gave
+\* its range up (the new owner copied both after the seal).
+Stopped(h) == IF SlotLeases THEN [granted EXCEPT ![h] = {}] ELSE granted
 \* What a populating node copies from before it is ready.
 Sources(n) == CASE Change = "handoff" -> {"c"}
                 [] Change = "rewipe" -> {a, b, "c"} \ {n}
@@ -160,7 +164,7 @@ Grant(n, h) == /\ phase[h] \notin {"idle", "reserving", "fenced"} /\ TakesClaim(
                   THEN /\ granted' = [granted EXCEPT ![h] = @ \cup {n}]
                        /\ hlog' = [hlog EXCEPT ![h] =
                               IF Bug = "appoint" \/ Adv(log[n], hlog[h]) THEN log[n] ELSE @]
-                  ELSE /\ granted' = IF SlotLeases /\ phase[h] # "claiming" THEN [granted EXCEPT ![h] = @ \cup {n}] ELSE granted
+                  ELSE /\ granted' = IF SlotLeases /\ Live(h) THEN [granted EXCEPT ![h] = @ \cup {n}] ELSE granted
                        /\ UNCHANGED hlog
                /\ UNCHANGED <<owed, log, st, copied, reserved, fl, gone, phase, epoch, hv, ackd, acked, cp, s3, maint, tv, jointDone>>
 \* Acceptances at a quorum of every config of the version: the recovered log is fixed.
@@ -194,13 +198,14 @@ Write(h, d) == /\ phase[h] \in {"recover", "open"} /\ Len(hlog[h]) < MaxLen
                /\ UNCHANGED <<owed, slots, epoch, hv, granted, ackd, acked, cp, s3, maint, tv, jointDone>>
 Release(h) == /\ phase[h] = "open" /\ Len(hlog[h]) < MaxLen
               /\ hlog' = [hlog EXCEPT ![h] = Append(@, Entry(h, FALSE))]
-              /\ phase' = [phase EXCEPT ![h] = "released"]
-              /\ UNCHANGED <<owed, slots, epoch, hv, granted, ackd, acked, cp, s3, maint, tv, jointDone>>
+              /\ phase' = [phase EXCEPT ![h] = "released"] /\ granted' = Stopped(h)
+              /\ UNCHANGED <<owed, slots, epoch, hv, ackd, acked, cp, s3, maint, tv, jointDone>>
 \* Self-fence (fewer than two heartbeats acknowledged within 4 s, or fewer than two slots that can still
 \* count towards a quorum of its epoch) or a crash.
 Fence(h) == /\ phase[h] \in {"reserving", "claiming", "recover", "claimed", "open", "deleting"}
-            /\ phase' = [phase EXCEPT ![h] = "fenced"]
-            /\ UNCHANGED <<owed, slots, epoch, hv, granted, hlog, ackd, acked, cp, s3, maint, tv, jointDone>>
+            /\ phase' = [phase EXCEPT ![h] = "fenced"] /\ granted' = Stopped(h)
+            /\ ackd' = IF SlotLeases THEN [ackd EXCEPT ![h] = [n \in Nodes |-> 0]] ELSE ackd
+            /\ UNCHANGED <<owed, slots, epoch, hv, hlog, acked, cp, s3, maint, tv, jointDone>>
 
 \* ---- Slot ----
 \* An append (or the recovery tail copy) at the slot's promise: the slot takes the holder's log,
@@ -343,7 +348,9 @@ Blank(n) == /\ Bug # "unblank"
 Ready(n) == /\ st[n] = "pop" /\ copied[n] = Sources(n)
             /\ st' = IF Change = "handoff" THEN [st EXCEPT ![n] = "vote", !["c"] = "off"]
                      ELSE [st EXCEPT ![n] = IF Blank(n) THEN "vote" ELSE "repaired"]
-            /\ UNCHANGED <<owed, promise, log, sv, copied, reserved, fl, gone, holders, acked, cp, s3, maint, tv, jointDone>>
+            /\ log' = IF SlotLeases /\ Change = "handoff" THEN [log EXCEPT !["c"] = <<>>] ELSE log
+            /\ reserved' = IF SlotLeases /\ Change = "handoff" THEN [reserved EXCEPT !["c"] = 0] ELSE reserved
+            /\ UNCHANGED <<owed, promise, sv, copied, fl, gone, holders, acked, cp, s3, maint, tv, jointDone>>
 \* Topology: the version moves to the joint sets, then to the new set once an entry has committed
 \* under joint majorities. A slot learns a newer version from a claim or append and then refuses
 \* older ones. Reading it from the topology record sooner only adds refusals, which a lost message
