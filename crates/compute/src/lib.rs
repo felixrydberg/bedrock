@@ -18,6 +18,7 @@ pub mod sandbox;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -311,6 +312,7 @@ async fn serve(
     )
     .map_err(|e| ConfigError(e.to_string()))?;
     let actors = host.clone();
+    let left = Arc::new(AtomicBool::new(false));
     let router = bedrock_lib::transport::server(tls.as_ref())
         .add_service(
             pb::actors_server::ActorsServer::new(
@@ -324,7 +326,7 @@ async fn serve(
         )
         .add_service(
             pb::workers_server::WorkersServer::new(
-                sandbox::Workers::new(customer, cell.clone()).with_host(actors.clone()),
+                sandbox::Workers::new(customer, cell.clone()).until(left.clone()),
             )
             .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
             .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),
@@ -348,6 +350,7 @@ async fn serve(
     let leave = async {
         actors.stop().await;
         session.drain().await;
+        left.store(true, Ordering::Relaxed);
         tokio::time::sleep(LINGER).await;
     };
     server.serve_while(leave).await;

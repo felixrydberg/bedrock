@@ -108,7 +108,7 @@ pub struct Deployments {
     records: Mutex<LruCache<String, Arc<Deployment>>>,
     rows: Mutex<LruCache<(String, String), Option<PathRow>>>,
     artifacts: Mutex<Artifacts>,
-    /// A compute table revision whose hosts all failed a request, or that names a host that is gone or stopping, so the
+    /// A compute table revision whose hosts all failed a request, or that names a host that is gone or leaving, so the
     /// next request fetches a newer one; 0 is none.
     stale: AtomicU64,
     /// Holds the clients' WebSockets.

@@ -259,11 +259,6 @@ impl ActorHost {
         result
     }
 
-    /// Whether [`ActorHost::stop`] was called.
-    pub fn stopping(&self) -> bool {
-        self.0.stopping.get()
-    }
-
     /// For shutdown: takes no more events, lets each actor finish those it has and releases it. An event that arrives
     /// meanwhile waits for its actor's release and is then redirected. So the cell's tables must name this host until
     /// then: other hosts redirect to it. An actor still busy after [`bedrock_lib::transport::DRAIN`] is left to its
