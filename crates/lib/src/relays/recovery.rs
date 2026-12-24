@@ -417,13 +417,15 @@ impl Hub {
                 let mut target = None;
                 let mut recovering = force;
                 let mut progress = tokio::time::interval(PROGRESS);
+                // A source that knows no head sends only ticks: they do not count, or it would keep the slot (#228).
+                let mut quiet = crate::monotonic_now() + IDLE;
                 loop {
                     if self.current(id, key, generation).is_none() {
                         return Ok(());
                     }
                     let frame = {
                         let mut read =
-                            std::pin::pin!(tokio::time::timeout(IDLE, stream.message()));
+                            std::pin::pin!(tokio::time::timeout_at(quiet, stream.message()));
                         loop {
                             tokio::select! {biased;
                                 result = &mut read => break result.map_err(|_| Status::deadline_exceeded("recovery source idle"))??.ok_or_else(|| Status::unavailable("recovery source closed"))?,
@@ -431,6 +433,7 @@ impl Hub {
                             }
                         }
                     };
+                    let tick = matches!(frame.kind, Some(pb::relay_frame::Kind::Tick(_)));
                     match frame.kind {
                         Some(pb::relay_frame::Kind::Welcome(_)) => {
                             return Err(Status::failed_precondition("invalid recovery handshake"));
@@ -529,6 +532,9 @@ impl Hub {
                             return Err(Status::new(tonic::Code::from_i32(e.code as i32), e.detail));
                         }
                         _ => {}
+                    }
+                    if !tick {
+                        quiet = crate::monotonic_now() + IDLE;
                     }
                 }
             }

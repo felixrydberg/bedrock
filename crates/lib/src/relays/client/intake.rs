@@ -1,4 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use tonic::Status;
 
@@ -22,34 +25,69 @@ pub(super) struct Effect {
     pub(super) error: Option<Status>,
 }
 
+/// The longest wait between two recovery requests for a scope.
+pub(super) const RETRY: Duration = Duration::from_secs(10);
+
+/// 1, 2, 4, 8, then [`RETRY`] seconds, less up to half as seeded jitter so failed scopes do not return together.
+fn delay(attempts: u32) -> Duration {
+    let full = Duration::from_secs(1 << attempts.min(4)).min(RETRY);
+    let half = full.as_millis() as u64 / 2;
+    full - Duration::from_millis(madsim::rand::random::<u64>() % half)
+}
+
+#[derive(Default)]
+pub(super) struct Retry {
+    attempts: u32,
+    /// When to ask again; `None` while a request is out.
+    at: Option<Instant>,
+}
+
 #[derive(Default)]
 pub(super) struct Intake {
     pub(super) failed: BTreeSet<Scope>,
-    pub(super) retries: BTreeSet<Scope>,
+    /// Kept until the scope validates, so that the delay keeps growing over failed requests.
+    pub(super) retries: BTreeMap<Scope, Retry>,
 }
 
 impl Intake {
     /// Drops the failures and retries of scopes a revoke or split removed while they were pending.
     pub(super) fn forget(&mut self, consumers: &BTreeMap<Scope, Consumer>) {
         self.failed.retain(|scope| consumers.contains_key(scope));
-        self.retries.retain(|scope| consumers.contains_key(scope));
+        self.retries
+            .retain(|scope, _| consumers.contains_key(scope));
     }
 
-    /// Takes the retries to send now. A quarantined engine refuses every install until its rebuild starts, and starting
-    /// it requests again, so those wait: each request would hold one of the relay's few recovery slots for nothing,
-    /// starving other recoveries, including this node's rebuild of another dataset. Once a quarantine is narrowed to some
-    /// ranges (#103 / B-62), only the scopes overlapping them wait, which a read at the range's first key tells.
-    pub(super) fn due(&mut self, consumers: &BTreeMap<Scope, Consumer>) -> BTreeSet<Scope> {
-        let (due, held) = std::mem::take(&mut self.retries)
-            .into_iter()
-            .partition(|scope| {
-                let target = &consumers[scope].target;
-                target.engine.health().is_ok()
-                    && target.span.is_none_or(|(start, end)| {
-                        target.engine.get(&l2_span(start, end).start).is_ok()
-                    })
-            });
-        self.retries = held;
+    /// When [`due`](Self::due) next has something to look at.
+    pub(super) fn next_retry(&self) -> Option<Instant> {
+        self.retries.values().filter_map(|retry| retry.at).min()
+    }
+
+    /// Takes the retries to send by `now`. A quarantined engine refuses every install until its rebuild starts, and
+    /// starting it requests again, so those wait: each request would hold one of the relay's few recovery slots for
+    /// nothing, starving other recoveries, including this node's rebuild of another dataset. Once a quarantine is narrowed
+    /// to some ranges (#103 / B-62), only the scopes overlapping them wait, which a read at the range's first key tells.
+    pub(super) fn due(
+        &mut self,
+        consumers: &BTreeMap<Scope, Consumer>,
+        now: Instant,
+    ) -> Vec<Scope> {
+        let mut due = Vec::new();
+        for (scope, retry) in &mut self.retries {
+            if retry.at.is_none_or(|at| at > now) {
+                continue;
+            }
+            let target = &consumers[scope].target;
+            if target.engine.health().is_ok()
+                && target.span.is_none_or(|(start, end)| {
+                    target.engine.get(&l2_span(start, end).start).is_ok()
+                })
+            {
+                retry.at = None;
+                due.push(scope.clone());
+            } else {
+                retry.at = Some(now + RETRY);
+            }
+        }
         due
     }
 
@@ -60,7 +98,11 @@ impl Intake {
         // A failed engine may reject this marker too; the in-process gate still isolates that scope.
         let _ = consumer.target.engine.write(batch);
         self.failed.insert(scope.clone());
-        self.retries.insert(scope.clone());
+        let retry = self.retries.entry(scope.clone()).or_default();
+        if retry.at.is_none() {
+            retry.at = Some(crate::monotonic_now() + delay(retry.attempts));
+            retry.attempts += 1;
+        }
         assert!(!consumer.validated(), "a failed scope still counts");
         Effect {
             error: Some(error),
