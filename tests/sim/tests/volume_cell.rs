@@ -699,7 +699,7 @@ fn disk(disks: &Disks, dir: &str) -> Option<store::Store> {
 /// that all lag the last commit: the followers have it logged at most, not applied. The leader is cut
 /// off from both followers just before they learn that the cell's first owners committed, pushes them to the volume
 /// nodes, and dies. `v1`, which by then holds its range, loses its disk and can ask only the two followers. Taking its
-/// empty store for a new node's would let it vote blank, without the promises and commits it acknowledged.
+/// empty store for a new node's would let it vote blank, without the promises it may have made.
 async fn stale_start() -> Vec<String> {
     let committed = |ids: &[NodeId]| {
         for follower in &ids[1..] {
