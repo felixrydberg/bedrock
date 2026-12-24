@@ -934,6 +934,8 @@ struct Running {
     sockets: Option<Arc<EventSockets>>,
     /// The attachments set in this wake, also by an earlier deployment's code: an event that waited at the input gate may
     /// bring an older one.
+    // ponytail: one for each socket that had one, until its terminal event or the wake's end; drop them with the roster
+    // if a wake outlives many sockets whose Gateway was lost.
     attachments: BTreeMap<String, Vec<u8>>,
 }
 

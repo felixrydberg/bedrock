@@ -1996,7 +1996,11 @@ async fn socket_handlers_run_through_workerd() {
                 code: 1001,
                 reason: "gone".into(),
             }),
-            attachment: b"\"old\"".to_vec(),
+            // The largest attachment, whose characters all take an escape in the header that carries it.
+            attachment: match id {
+                "large" => format!("\"{}\"", "é".repeat(1023)).into_bytes(),
+                _ => b"\"old\"".to_vec(),
+            },
         };
         let ran = loaded
             .call(&target, Call::Socket(Box::new(event)), host.clone())
@@ -2093,6 +2097,10 @@ async fn socket_handlers_run_through_workerd() {
         let effects = std::mem::take(&mut *host.0.lock().unwrap());
         assert_eq!(effects, [format!(r#"[("b", Text("{name}"))]"#)]);
     }
+
+    let (ran, effects) = send("Room", "large", Kind::Message, b"x", true).await;
+    ran.unwrap();
+    assert!(effects[0].contains(&"é".repeat(1023)), "{effects:?}");
 
     // An attachment keeps what JSON would change, and refuses what it cannot hold.
     let (ran, effects) = send("Room", "f", Kind::Message, b"values", true).await;

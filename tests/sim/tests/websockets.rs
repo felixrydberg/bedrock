@@ -846,6 +846,9 @@ mod handlers {
                     assert!(effects(&*host, flood).await.is_err());
                     let large = SocketEffect::Blob(vec![0; 64 * 1024 + 1]);
                     assert!(effects(&*host, vec![(id, large)]).await.is_err());
+                    // The alarm floods too, the first time.
+                    let at = Some(bedrock_lib::wall_ms());
+                    host.handle(HostOp::SetAlarm { at }, Bytes::new()).await?;
                     return Ok(pb::HttpResponse::default());
                 }
                 if text == "mark" {
@@ -854,6 +857,7 @@ mod handlers {
                     else {
                         panic!("no list")
                     };
+                    hung.notify_one();
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     let marks = sockets.as_array().unwrap().iter().map(|socket| {
                         let id = socket[0].as_str().unwrap().to_owned();
@@ -879,6 +883,12 @@ mod handlers {
                 Ok(pb::HttpResponse::default())
             }
             Call::Alarm(_) => {
+                let log = sql(&*host, "SELECT text FROM log").await?.to_string();
+                if log.contains("flood") && !log.contains("again") {
+                    sql(&*host, "INSERT INTO log VALUES ('again')").await?;
+                    let id = "0".repeat(64);
+                    effects(&*host, vec![(id, SocketEffect::Text("x".into())); 129]).await?;
+                }
                 tell(&*host, "alarm").await?;
                 Ok(pb::HttpResponse::default())
             }
@@ -1011,16 +1021,19 @@ mod handlers {
         // A message that waits behind an event that changes its socket's attachment sees the change, also if the object
         // restarts on a new deployment in between.
         say(&mut b, "mark").await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        hung.notified().await;
         say(&mut a, "four").await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         platform.0.store(2, Ordering::SeqCst);
         receive(&mut a, "v3:5:marked").await;
 
-        // Effects over the event's limits fail while the handler still runs.
+        // Effects over the event's limits fail while the handler still runs, so an alarm that has them stays set and
+        // fires again.
         say(&mut a, "flood").await;
+        receive(&mut a, "alarm:four").await;
+        receive(&mut b, "alarm:marked").await;
         say(&mut a, "five").await;
-        receive(&mut a, "v3:7:four").await;
+        receive(&mut a, "v3:8:four").await;
 
         // A handler that throws sends nothing, and its socket closes. Its write stays.
         let mut c = connect(&fixture.gateways[0].address).await;
