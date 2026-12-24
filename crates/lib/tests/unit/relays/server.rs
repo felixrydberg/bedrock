@@ -566,7 +566,7 @@ async fn a_closed_recovery_does_not_trip_its_sources() {
     drop(frames);
     let stream = (("auth".into(), "keys".into()), None);
 
-    hub.proxy(1, &stream, 1, &[], false).await.unwrap();
+    hub.proxy(1, &stream, 1, false, false).await.unwrap();
     for source in &sources {
         assert_eq!(peers.health().state(source), crate::health::State::Closed);
     }
@@ -1915,10 +1915,11 @@ async fn a_recovery_leaves_a_source_that_only_ticks() {
         );
         let (_frames, _) = subscriber(&hub, 1, MAX_EVENTS);
         let started = crate::monotonic_now();
-        let error = tokio::time::timeout(most * 2 + PROGRESS, hub.proxy(1, &stream, 1, &[], force))
-            .await
-            .expect("ticks kept the recovery on one source")
-            .unwrap_err();
+        let error =
+            tokio::time::timeout(most * 2 + PROGRESS, hub.proxy(1, &stream, 1, false, force))
+                .await
+                .expect("ticks kept the recovery on one source")
+                .unwrap_err();
         assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
         assert!(started.elapsed() >= least * 2, "left a source too early");
         for count in &sessions {

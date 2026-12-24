@@ -10,13 +10,7 @@ use crate::replication::pb;
 use crate::replication::writer::RecoveryLease;
 
 impl Hub {
-    pub(super) async fn follow(
-        &self,
-        id: u64,
-        follow: pb::Follow,
-        visited: Vec<String>,
-        force: bool,
-    ) {
+    pub(super) async fn follow(&self, id: u64, follow: pb::Follow, forwarded: bool, force: bool) {
         let key = (
             (follow.dataset.clone(), follow.namespace.clone()),
             range(follow.span.as_ref()),
@@ -34,8 +28,8 @@ impl Hub {
             return;
         }
         match key.1.filter(|_| follow.namespace.is_empty()) {
-            Some(range) => self.follow_range(id, follow, range, visited),
-            None => self.follow_stream(id, key, follow.from, follow.follow, visited, force),
+            Some(range) => self.follow_range(id, follow, range, forwarded),
+            None => self.follow_stream(id, key, follow.from, follow.follow, forwarded, force),
         }
     }
 
@@ -50,7 +44,7 @@ impl Hub {
     /// Follows `range` in every namespace of the dataset.
     // ponytail: one stream task per subscriber, namespace and range; drive idle namespaces from one task per range if
     // namespace counts grow.
-    fn follow_range(&self, id: u64, follow: pb::Follow, range: (u64, u64), visited: Vec<String>) {
+    fn follow_range(&self, id: u64, follow: pb::Follow, range: (u64, u64), forwarded: bool) {
         let dataset = follow.dataset.clone();
         match self.0.subscribers.lock().unwrap().get_mut(&id) {
             Some(sub) => sub.ranges.insert((dataset.clone(), range)),
@@ -62,7 +56,7 @@ impl Hub {
             // 0 asks for a fresh baseline; a namespace the subscriber has not seen starts at 1.
             let from = follow.from_namespaces.get(&namespace).copied().unwrap_or(1);
             let key = ((dataset.clone(), namespace), Some(range));
-            self.follow_stream(id, key, from, follow.follow, visited.clone(), from == 0);
+            self.follow_stream(id, key, from, follow.follow, forwarded, from == 0);
         }
     }
 
@@ -72,7 +66,7 @@ impl Hub {
         key: StreamKey,
         from: u64,
         follow: u64,
-        visited: Vec<String>,
+        forwarded: bool,
         force: bool,
     ) {
         // Seed the validated cache's lower bound before upstream traffic can arrive.
@@ -105,7 +99,9 @@ impl Hub {
         self.changed();
         let hub = self.clone();
         tokio::spawn(async move {
-            let result = hub.pump(id, key.clone(), generation, visited, force).await;
+            let result = hub
+                .pump(id, key.clone(), generation, forwarded, force)
+                .await;
             if let Err(error) = result {
                 hub.error(id, &key, error);
             }
@@ -126,7 +122,7 @@ impl Hub {
         id: u64,
         key: StreamKey,
         generation: u64,
-        visited: Vec<String>,
+        forwarded: bool,
         force: bool,
     ) -> Result<(), Status> {
         let control = self.local_control(&key.0)?.cloned();
@@ -383,7 +379,7 @@ impl Hub {
                             forced = false;
                             continue;
                         }
-                        self.proxy(id, &key, generation, &visited, forced).await?;
+                        self.proxy(id, &key, generation, forwarded, forced).await?;
                         forced = false;
                         continue;
                     }

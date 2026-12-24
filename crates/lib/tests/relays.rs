@@ -378,7 +378,7 @@ async fn invalid_tier_and_customer_kv_subscriptions_are_rejected() {
         pb::relay_request::Kind::Follow(customer.clone()),
         pb::relay_request::Kind::Recover(pb::Recover {
             follow: Some(customer),
-            visited: Vec::new(),
+            forwarded: false,
         }),
     ] {
         tx.send(request(kind)).await.unwrap();
@@ -1487,4 +1487,93 @@ async fn a_cell_relay_reports_ready_only_against_the_writers_head_through_two_ti
     top_task.abort();
     cell_task.abort();
     writer.close().await.unwrap();
+}
+
+/// Asks the relay at `address` for a baseline and returns the first recovery frame: a bootstrap chunk or an error.
+async fn recover(address: &str) -> pb::relay_frame::Kind {
+    let (tx, mut stream) = raw(address, 0).await;
+    let recover = pb::relay_request::Kind::Recover(pb::Recover {
+        follow: Some(pb::Follow {
+            dataset: "auth".into(),
+            namespace: "keys".into(),
+            ..Default::default()
+        }),
+        forwarded: false,
+    });
+    tx.send(request(recover)).await.unwrap();
+    loop {
+        match frame(&mut stream).await {
+            kind @ (pb::relay_frame::Kind::Bootstrap(_) | pb::relay_frame::Kind::Error(_)) => {
+                return kind;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn bare(tier: u32, upstreams: &[&str], siblings: &[&str]) -> Hub {
+    let owned = |addresses: &[&str]| addresses.iter().map(|a| a.to_string()).collect();
+    let id = format!("relay-{tier}");
+    Hub::relay(id, tier, peers(), owned(upstreams), owned(siblings), None)
+}
+
+/// #278: only the relay a recovery entered asks its siblings. Every relay asked its own, so with the writer gone a recovery
+/// walked every path through them.
+#[cfg(madsim)]
+#[tokio::test]
+async fn a_failing_recovery_takes_each_path_up_once() {
+    const CELL: [&str; 3] = ["127.0.0.1:18301", "127.0.0.1:18302", "127.0.0.1:18303"];
+    const REGION: [&str; 2] = ["127.0.0.1:18304", "127.0.0.1:18305"];
+    let mut hubs = Vec::new();
+    let mut servers = Vec::new();
+    for (port, address) in (18301..).zip(CELL.iter().chain(&REGION)) {
+        let siblings = |all: &[&'static str]| -> Vec<_> {
+            all.iter().filter(|a| *a != address).copied().collect()
+        };
+        let hub = if CELL.contains(address) {
+            bare(1, &REGION, &siblings(&CELL))
+        } else {
+            bare(3, &["127.0.0.1:18399"], &siblings(&REGION))
+        };
+        hubs.push(hub.clone());
+        servers.push(serve(hub, port).await);
+    }
+    let pb::relay_frame::Kind::Error(error) = recover(CELL[0]).await else {
+        panic!("recovered without a writer");
+    };
+    assert_eq!(error.code, tonic::Code::Unavailable as u32, "{error:?}");
+    // The client asks the first. It asks both siblings, and all three ask both region relays.
+    let asked: Vec<_> = hubs.iter().map(|hub| hub.requests("auth").1).collect();
+    assert_eq!(asked, [1, 1, 1, 3, 3]);
+}
+
+#[tokio::test]
+async fn a_recovery_succeeds_through_the_one_sibling_that_reaches_the_tier_above() {
+    let writer = writer().await;
+    commit(&writer, "auth", "keys", Operation::Set(b"one".to_vec())).await;
+    let source = serve(Hub::writer("writer".into(), writer.clone(), peers()), 18311).await;
+    let top = serve(bare(3, &[&source.address], &[]), 18312).await;
+    let sibling = serve(bare(1, &[&top.address], &[]), 18313).await;
+    let cell = serve(bare(1, &[], &[&sibling.address]), 18314).await;
+    let kind = recover(&cell.address).await;
+    assert!(
+        matches!(kind, pb::relay_frame::Kind::Bootstrap(_)),
+        "{kind:?}"
+    );
+    writer.close().await.unwrap();
+}
+
+/// #278: nothing else stops a recovery from going around relays configured as each other's upstreams.
+#[tokio::test]
+async fn a_recovery_refuses_an_upstream_that_is_not_in_a_higher_tier() {
+    for (port, tier) in [(18321, 1), (18323, 3)] {
+        let lower = bare(tier, &[], &[]);
+        let upstream = serve(lower.clone(), port).await;
+        let relay = serve(bare(3, &[&upstream.address], &[]), port + 1).await;
+        let pb::relay_frame::Kind::Error(error) = recover(&relay.address).await else {
+            panic!("recovered from tier {tier}");
+        };
+        assert_eq!(error.code, tonic::Code::FailedPrecondition as u32);
+        assert_eq!(lower.requests("auth").1, 0, "it must not be asked");
+    }
 }

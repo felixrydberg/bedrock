@@ -3,8 +3,8 @@
 The Relay.Session protocol multiplexes pushed datasets over one persistent
 subscription. Hello negotiates version 1 and the downstream tier (leaf, cell, DC,
 region); Welcome identifies the source (writer, region, DC, cell). Live edges must
-strictly increase tier. Recovery requests may visit siblings, carry a visited path,
-and never create a live edge. This is the sole subscription transport; the
+strictly increase tier. A recovery request may take one hop to a sibling, from the relay it entered, and otherwise
+only goes up. It never creates a live edge. This is the sole subscription transport; the
 superseded B-10 Replication.Subscribe client, service and relay bridge were removed.
 The writer's ordered log and change notifications remain shared primitives.
 
@@ -140,7 +140,10 @@ non-empty `cached`.
 
 `bedrock-relay` serves Relay.Session on `listen`. `upstreams` retains preference order;
 the peer's negotiated tier must be higher. `replay_peers` names same-tier siblings:
-recovery sources and the [sibling stream](membership.md), not live parents. Recovery carries a visited path capped at eight relays.
+recovery sources and the [sibling stream](membership.md), not live parents. Only the relay a recovery entered asks its
+siblings; a relay that got the request forwarded asks only its `upstreams`, and refuses one that is not in a higher tier
+(#278). `upstreams` should therefore list every relay of the tier above: an upper relay that lost the writer does not ask
+its siblings for a relay below it, which then needs another entry in the list.
 There is one persistent subscription per process; temporary recovery sessions are
 bounded and may use other peers. Control traffic remains separate from artifact
 bulk connections.

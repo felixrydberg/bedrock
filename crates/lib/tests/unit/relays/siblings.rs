@@ -364,10 +364,9 @@ async fn only_the_relay_a_recovery_entered_needs_a_slot() {
     let hub = hub();
     let stream = (key("cdn", "deployments"), None);
     let _held = hub.0.recoveries.clone().acquire_many_owned(4).await;
-    let entered = hub.proxy(1, &stream, 1, &[], false).await.unwrap_err();
+    let entered = hub.proxy(1, &stream, 1, false, false).await.unwrap_err();
     assert_eq!(entered.code(), tonic::Code::ResourceExhausted);
-    let visited = ["sibling".to_owned()];
-    let forwarded = hub.proxy(1, &stream, 1, &visited, false).await.unwrap_err();
+    let forwarded = hub.proxy(1, &stream, 1, true, false).await.unwrap_err();
     assert_eq!(forwarded.code(), tonic::Code::Unavailable);
 }
 
