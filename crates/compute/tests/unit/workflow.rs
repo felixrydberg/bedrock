@@ -397,7 +397,8 @@ async fn workflows_retry_time_out_and_fail() {
     assert_eq!(actor.runs().get("do:last:1"), None);
     // An alarm before the sleep ends runs nothing, and leaves the instance its alarm.
     let fire = async |class: &str, actor: &Arc<Actor>| {
-        let ran = loaded.call(&target(class), Call::Alarm(0), actor.clone());
+        let target = target(class);
+        let ran = loaded.call(&target, Call::Alarm(0), actor.clone());
         ran.await.unwrap();
     };
     let at = actor.alarm();
@@ -416,7 +417,7 @@ async fn workflows_retry_time_out_and_fail() {
     // A status that waited behind a running event, and one that failed otherwise.
     for (refusal, says) in [
         (crate::sandbox::WAITED, json!({"status": "running"})),
-        ("KV is down", json!("aborted: KV is down")),
+        ("KV is down", json!("handler failed: aborted: KV is down")),
     ] {
         let worker = Arc::new(Caller {
             loaded: loaded.clone(),
