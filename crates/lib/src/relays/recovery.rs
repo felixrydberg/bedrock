@@ -430,10 +430,10 @@ impl Hub {
                     } else {
                         IDLE
                     };
-                    let deadline = (heard + quiet).min(crate::monotonic_now() + IDLE);
+                    let wait = quiet.saturating_sub(heard.elapsed()).min(IDLE);
                     let frame = {
                         let mut read =
-                            std::pin::pin!(tokio::time::timeout_at(deadline, stream.message()));
+                            std::pin::pin!(tokio::time::timeout(wait, stream.message()));
                         loop {
                             tokio::select! {biased;
                                 result = &mut read => break result.map_err(|_| Status::deadline_exceeded("recovery source idle"))??.ok_or_else(|| Status::unavailable("recovery source closed"))?,
