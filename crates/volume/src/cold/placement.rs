@@ -8,8 +8,8 @@
 //! region's topology checks that configuration against this DC's cells; while it does not match, calls to other cells
 //! fail closed.
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -20,6 +20,7 @@ use bedrock_lib::placement::{self, State};
 use bedrock_lib::replication::pb::Member;
 use bedrock_lib::transport::{Class, Peers, tls};
 use bedrock_lib::volume as pb;
+use tokio::time::Instant;
 use tonic::Status;
 use tonic::transport::Channel;
 
@@ -29,8 +30,13 @@ use crate::repair::Source;
 /// How long one slot truncation call may take.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How often failed copies may ask a cell's relays for newer routes.
+const REFRESH: Duration = Duration::from_secs(1);
+
 pub struct Cells {
     lookup: Lookup,
+    /// When a failed copy last asked for each cell's newer routes ([`refresh`]).
+    refreshed: Mutex<BTreeMap<String, Instant>>,
     peers: Arc<Peers>,
     region: String,
     dc: String,
@@ -48,11 +54,25 @@ impl Cells {
     ) -> Self {
         Self {
             lookup: Lookup::new(client, location, siblings),
+            refreshed: Mutex::default(),
             peers,
             region: location.region.clone(),
             dc: location.dc.clone(),
             cell: location.cell.clone(),
             node: node.to_owned(),
+        }
+    }
+
+    /// A copy from `cell` failed with its routes at `revision`: the source no longer serves the span, or the relays lost it
+    /// and may have dropped it from a newer view (#282). The next fetch must be newer, since a view in use never expires
+    /// and the retries would ask a lost source for good.
+    fn copy_failed(&self, cell: &str, revision: u64) {
+        let mut refreshed = self
+            .refreshed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if refresh(&mut refreshed, cell, bedrock_lib::monotonic_now()) {
+            self.lookup.stale(cell, revision);
         }
     }
 
@@ -81,6 +101,16 @@ impl Cells {
             .await?;
         Ok(reply.into_inner())
     }
+}
+
+/// Whether a copy that failed at `now` may ask for `cell`'s newer routes, noting it if so. Without a newer table that
+/// asks every relay for the whole one, so many ranges waiting for one lost source share it.
+fn refresh(refreshed: &mut BTreeMap<String, Instant>, cell: &str, now: Instant) -> bool {
+    let due = refreshed.get(cell).is_none_or(|at| now >= *at + REFRESH);
+    if due {
+        refreshed.insert(cell.to_owned(), now);
+    }
+    due
 }
 
 fn hash(actor: &pb::Actor) -> Result<u64, Status> {
@@ -239,7 +269,7 @@ impl crate::repair::Peers for Cells {
     ) -> Result<pb::RepairReply, Status> {
         let table = self.lookup.routes(&source.cell).await?;
         let Some(member) = table.members.get(&source.node) else {
-            self.lookup.stale(&source.cell, table.revision);
+            self.copy_failed(&source.cell, table.revision);
             return Err(Status::unavailable(format!(
                 "{} is not in its cell's routes",
                 source.node
@@ -248,12 +278,13 @@ impl crate::repair::Peers for Cells {
         let reply = self
             .call_volume(member, |mut c| async move { c.repair(request).await })
             .await;
-        // The source no longer serves the span as this view says: the next fetch must be newer.
-        if let Err(status) = &reply
-            && status.code() == tonic::Code::FailedPrecondition
-        {
-            self.lookup.stale(&source.cell, table.revision);
+        if reply.is_err() {
+            self.copy_failed(&source.cell, table.revision);
         }
         reply
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/placement.rs"]
+mod tests;
