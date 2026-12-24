@@ -688,6 +688,152 @@ fn a_restore_makes_a_failed_store_writable_again() {
     }
 }
 
+/// RocksDB never retries a failed flush by itself, so once its memtables are full a write would wait for one forever, and
+/// keep a restore out. The log still takes writes here: only table files cannot be written.
+#[test]
+#[allow(clippy::disallowed_methods)] // bounds a real wait
+fn a_write_is_refused_instead_of_waiting_for_a_failed_flush() {
+    let mut harness = Rocks::default();
+    let image = harness.open();
+    put(&image, b"restored").unwrap();
+    let engine = Arc::new(harness.open());
+    let blocked = BlockedTables::new(engine.db.path());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let writer = engine.clone();
+    std::thread::spawn(move || {
+        let refused = (0..400u32).find_map(|n| {
+            let mut batch = WriteBatch::default();
+            batch.put(n.to_be_bytes(), vec![7; 1 << 20]);
+            writer.write(batch).err().map(|error| (n, error))
+        });
+        drop(writer);
+        sender.send(refused).unwrap();
+    });
+    let (acknowledged, error) = receiver
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .expect("a write hangs")
+        .expect("memtables grew without bound");
+    assert!(matches!(error, StorageError::Unavailable(_)), "{error}");
+    engine.health().unwrap_err();
+    drop(blocked);
+
+    let (_files, crashed) = after_a_crash(&engine);
+    for n in 0..acknowledged {
+        assert!(crashed.get(&n.to_be_bytes()).unwrap().is_some(), "{n}");
+    }
+    engine.restore(&*image.snapshot().unwrap()).unwrap();
+    engine.health().unwrap();
+    put(engine.as_ref(), b"later").unwrap();
+    assert_eq!(engine.get(b"restored"), Ok(Some(b"1".to_vec())));
+}
+
+/// Keeps this process's one flush thread busy until dropped, which is what a very slow disk looks like to a store: its
+/// flushes neither finish nor fail. The thread hangs opening a pipe that nothing reads.
+struct SlowFlushes {
+    pipes: Vec<std::path::PathBuf>,
+    _engine: RocksDbAdapter,
+    _dir: TempDir,
+}
+
+impl SlowFlushes {
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)] // test fault injection in its own instance's directory
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = RocksDbAdapter::open(dir.path(), "slow", &RocksDbOptions::default()).unwrap();
+        let pipes: Vec<_> = (1..50)
+            .map(|n| dir.path().join(format!("{n:06}.sst")))
+            .filter(|pipe| !pipe.exists())
+            .collect();
+        let made = std::process::Command::new("mkfifo").args(&pipes).status();
+        assert!(made.unwrap().success());
+        put(&engine, b"key").unwrap();
+        let mut options = FlushOptions::default();
+        options.set_wait(false);
+        engine.db.flush_cf_opt(&engine.data(), &options).unwrap();
+        SlowFlushes {
+            pipes,
+            _engine: engine,
+            _dir: dir,
+        }
+    }
+}
+
+impl Drop for SlowFlushes {
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)] // as above
+    fn drop(&mut self) {
+        // Opening both ends never blocks, and lets the flush go on. It then fails, but only in this instance.
+        let open = |pipe: &std::path::PathBuf| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(pipe)
+        };
+        let ends: Vec<_> = self
+            .pipes
+            .iter()
+            .filter_map(|pipe| open(pipe).ok())
+            .collect();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        drop(ends);
+    }
+}
+
+/// Waiting for slow flushes bounds the memtables as RocksDB's own stop did, refuses nothing, and lets a restore start.
+#[test]
+#[allow(clippy::disallowed_methods)] // concurrent writers and a real wait
+fn writes_wait_for_slow_flushes() {
+    const WRITERS: u32 = 4;
+    const EACH: u32 = 100;
+    let mut harness = Rocks::default();
+    let engine = harness.open();
+    let slow = SlowFlushes::new();
+    let done = AtomicU64::new(0);
+    let sleep = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+    std::thread::scope(|scope| {
+        for writer in 0..WRITERS {
+            let (engine, done) = (&engine, &done);
+            scope.spawn(move || {
+                for n in 0..EACH {
+                    let mut batch = WriteBatch::default();
+                    batch.put((writer * EACH + n).to_be_bytes(), vec![7; 1 << 20]);
+                    engine.write(batch).unwrap();
+                    done.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        let waiting = (0..600).any(|_| {
+            sleep(100);
+            engine.unflushed(&engine.data()).unwrap() == 2
+        });
+        sleep(1000);
+        let before = done.load(Ordering::Relaxed);
+        sleep(1000);
+        let after = done.load(Ordering::Relaxed);
+        let memtables = engine
+            .db
+            .property_int_value_cf(&engine.data(), properties::SIZE_ALL_MEM_TABLES);
+        let healthy = engine.health();
+        let unlocked = (0..1000).any(|_| {
+            sleep(1);
+            engine.generation.try_write().is_ok()
+        });
+        // Before the checks: a failed one would leave the writers waiting.
+        drop(slow);
+        assert!(waiting, "no write had to wait");
+        assert_eq!(before, after);
+        assert!(after < u64::from(WRITERS * EACH));
+        // Three memtables of 64 MiB is RocksDB's limit. Each writer can go over it by one write.
+        let memtables = memtables.unwrap().unwrap();
+        assert!(memtables <= (3 * 64 + 8) << 20, "{memtables}");
+        healthy.unwrap();
+        assert!(unlocked, "a waiting write keeps a restore out");
+    });
+    engine.health().unwrap();
+    for n in 0..WRITERS * EACH {
+        assert!(engine.get(&n.to_be_bytes()).unwrap().is_some(), "{n}");
+    }
+}
+
 /// Opening writes what it read from the log to a table file. Failing at that must not look like damage, which would delete
 /// a dataset's instance.
 #[test]
