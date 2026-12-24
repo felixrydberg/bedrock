@@ -298,25 +298,29 @@ impl bedrock_compute::sandbox::Services for Published {
     ) -> Result<bedrock_lib::actors::ActorNamespace, bedrock_compute::runtime::Error> {
         self.inner.namespace(id).await
     }
+    async fn active(
+        &self,
+        worker: &str,
+        min_revision: u64,
+    ) -> Result<(String, u64), bedrock_compute::runtime::Error> {
+        self.inner.active(worker, min_revision).await
+    }
     async fn deployment(
         &self,
         worker: &str,
-        deployment: &str,
+        id: &str,
         min_revision: u64,
-    ) -> Result<(String, Deployment), bedrock_compute::runtime::Error> {
-        self.inner
-            .deployment(worker, deployment, min_revision)
-            .await
+    ) -> Result<Deployment, bedrock_compute::runtime::Error> {
+        self.inner.deployment(worker, id, min_revision).await
     }
     async fn bundle(&self, hash: &Hash) -> Result<Bytes, bedrock_compute::runtime::Error> {
         self.inner.bundle(hash).await
     }
     async fn call(
         &self,
-        actor: bedrock_lib::volume::Actor,
-        payload: Vec<u8>,
+        request: bedrock_lib::volume::InvokeRequest,
     ) -> Result<Vec<u8>, bedrock_compute::runtime::Error> {
-        self.inner.call(actor, payload).await
+        self.inner.call(request).await
     }
     async fn compiled(&self, key: &Hash) -> Result<Option<Bytes>, bedrock_compute::runtime::Error> {
         self.inner.compiled(key).await

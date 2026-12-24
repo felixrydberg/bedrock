@@ -73,10 +73,10 @@ impl Instance for Object {
                 event.frame.as_ref().map(|frame| &frame.data)
             ),
             Event::Alarm(_) => "alarm".to_owned(),
-            Event::Request(command) if command.starts_with(b"alarm:") => {
+            Event::Request(request) if request.payload.starts_with(b"alarm:") => {
                 "schedule-alarm".to_owned()
             }
-            Event::Request(command) => format!("request:{command:?}"),
+            Event::Request(request) => format!("request:{:?}", request.payload),
         };
         self.backend.trace.lock().unwrap().push(observed);
         if let Event::Socket(event) = &event {
@@ -132,7 +132,7 @@ impl Instance for Object {
                     )?;
                 }
             }
-            Event::Request(command) if command == b"snapshot" => {
+            Event::Request(request) if request.payload == b"snapshot" => {
                 return Ok(pb::SocketSnapshots {
                     sockets: connections
                         .iter()
@@ -145,11 +145,12 @@ impl Instance for Object {
                 }
                 .encode_to_vec());
             }
-            Event::Request(command) if command.starts_with(b"alarm:") => {
-                let at = u64::from_be_bytes(command[6..].try_into().unwrap());
+            Event::Request(request) if request.payload.starts_with(b"alarm:") => {
+                let at = u64::from_be_bytes(request.payload[6..].try_into().unwrap());
                 self.storage.commit_with_alarm(Vec::new(), Some(at)).await?;
             }
-            Event::Request(command) => {
+            Event::Request(request) => {
+                let command = request.payload;
                 for connection in connections.iter() {
                     let data = if command == b"fail"
                         || command == b"hang"

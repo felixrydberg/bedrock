@@ -114,21 +114,17 @@ impl Services for Platform {
         unreachable!("no Durable Objects")
     }
 
-    async fn deployment(
-        &self,
-        worker: &str,
-        _: &str,
-        at: u64,
-    ) -> Result<(String, Deployment), Error> {
-        let failed = |status: tonic::Status| Error::Handler(status.to_string());
-        let (id, at) = deploy::active_at(&self.0, worker, at)
+    async fn active(&self, worker: &str, at: u64) -> Result<(String, u64), Error> {
+        deploy::active_at(&self.0, worker, at)
             .await
-            .map_err(failed)?
-            .ok_or_else(|| Error::Unsupported("no active deployment".into()))?;
-        deploy::get(&self.0, &id, at)
+            .map_err(|status| Error::Handler(status.to_string()))?
+            .ok_or_else(|| Error::Unsupported("no active deployment".into()))
+    }
+
+    async fn deployment(&self, _: &str, id: &str, at: u64) -> Result<Deployment, Error> {
+        deploy::get(&self.0, id, at)
             .await
-            .map_err(failed)?
-            .map(|record| (id, record))
+            .map_err(|status| Error::Handler(status.to_string()))?
             .ok_or_else(|| Error::Unsupported("no live deployment".into()))
     }
 
@@ -136,7 +132,7 @@ impl Services for Platform {
         Ok(Bytes::from_static(BUNDLE))
     }
 
-    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+    async fn call(&self, _: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
         unreachable!("no bindings")
     }
 }

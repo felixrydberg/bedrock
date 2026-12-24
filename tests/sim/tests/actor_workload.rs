@@ -535,6 +535,7 @@ impl Recorder {
                 host: String::new(),
                 alarm_ms: None,
                 socket: None,
+                ..Default::default()
             });
             let reply = tokio::time::timeout(Duration::from_secs(10), invoke)
                 .await

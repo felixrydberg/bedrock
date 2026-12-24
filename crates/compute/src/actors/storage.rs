@@ -228,6 +228,14 @@ impl Storage {
         Ok(committed.map(|((result, _), _)| result))
     }
 
+    /// Closes the SQLite connection between two transactions, and its settings with it. The committed pages stay cached.
+    pub(crate) async fn close(&self) {
+        let _serial = self.0.sql.lock().await;
+        if let Some(db) = self.lock().as_mut() {
+            db.connection = None;
+        }
+    }
+
     async fn transaction<R>(
         &self,
         f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,

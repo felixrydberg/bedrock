@@ -39,6 +39,7 @@ impl Wake for Gateway {
             host: String::new(),
             alarm_ms: Some(at_ms),
             socket: None,
+            ..Default::default()
         };
         let reply = self.0.invoke_actor(request).await?;
         if reply.code != 0 {

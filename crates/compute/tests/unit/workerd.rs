@@ -1095,7 +1095,10 @@ impl Services for Streamed {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
+        unreachable!()
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
         unreachable!()
     }
     async fn path_row(&self, _: &str, path: &str, _: u64) -> Result<Option<PathRow>, Error> {
@@ -1134,28 +1137,38 @@ impl Services for Streamed {
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         unreachable!()
     }
-    async fn call(&self, _: pb::Actor, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+    async fn call(&self, _: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
         unreachable!()
     }
 }
 
+/// Written as classes extending Cloudflare's bases, the object's through one of its own.
 const OWNER_BUNDLE: &str = r#"
-export default {
-  async fetch(request, env) {
+import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+export default class extends WorkerEntrypoint {
+  async fetch(request) {
+    const env = this.env;
     const stub = env.OBJ.get(env.OBJ.idFromName("x"));
-    const forged = { "Bedrock-Owner": "tenant", "x-kept": "1" };
+    const forged = { "Bedrock-Owner": "forged", "x-kept": "1" };
     const seen = { env: JSON.stringify(env), inbound: [...request.headers] };
     try {
       seen.object = await (await stub.fetch("http://object/", { headers: forged })).json();
       seen.forwarded = await (await stub.fetch(new Request(request, { headers: forged }))).json();
     } catch (e) { seen.error = e.message; }
+    seen.entrypoint = this instanceof WorkerEntrypoint;
     return Response.json(seen);
-  },
-};
-export class Counter {
-  constructor(state, env) { this.env = env; }
+  }
+}
+class Named extends DurableObject {
+  name() { return this.ctx.id.toString(); }
+}
+export class Counter extends Named {
   async fetch(request) {
-    return Response.json({ headers: [...request.headers], env: JSON.stringify(this.env) });
+    return Response.json({
+      headers: [...request.headers],
+      env: JSON.stringify(this.env),
+      durable: this instanceof DurableObject && this.name().length > 0,
+    });
   }
 }
 "#;
@@ -1172,14 +1185,19 @@ impl Services for Objects {
             ..Default::default()
         })
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
+        unreachable!()
+    }
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
         unreachable!()
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         unreachable!()
     }
-    async fn call(&self, _: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
-        self.0.lock().await.invoke(payload).await
+    async fn call(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
+        let mut object = self.0.lock().await;
+        object.arrived(bedrock_lib::monotonic_now(), &request);
+        object.invoke(request.payload).await
     }
 }
 
@@ -1189,36 +1207,50 @@ export default {
     await env.Q.sendBatch([{ body: { n: 1 } }, { body: "two", contentType: "text" }], { delaySeconds: 2 });
     return new Response("sent");
   },
-  async queue(batch) {
+  async queue(batch, env) {
     const [first, second, third] = batch.messages;
     if (first.body.n !== 1 || second.body !== "two" || batch.queue !== "jobs") throw new Error("wrong batch");
     first.ack();
     second.retry({ delaySeconds: 7 });
     if (third.body === "throw") throw new Error("asked to");
+    if (third.body === "rpc" && (await env.OBJ.get(env.OBJ.idFromName("a")).add(1, 2)) === 3) third.ack();
     if (third.body === "odd") third.retry({ delaySeconds: -1.5 });
     batch.retryAll();
   },
 };
 "#;
 
-/// Keeps what a queue binding sent.
+/// Keeps what the bindings sent.
 #[derive(Default)]
-struct Sent(std::sync::Mutex<Vec<(pb::Actor, Vec<u8>)>>);
+struct Sent(std::sync::Mutex<Vec<pb::InvokeRequest>>);
 
 #[async_trait]
 impl Services for Sent {
     async fn namespace(&self, _: &str) -> Result<ActorNamespace, Error> {
+        Ok(ActorNamespace {
+            kind: Kind::Do as i32,
+            owner: "tenant".into(),
+            ..Default::default()
+        })
+    }
+    async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(String, Deployment), Error> {
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
         unreachable!()
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
         unreachable!()
     }
-    async fn call(&self, actor: pb::Actor, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
-        self.0.lock().unwrap().push((actor, payload));
-        Ok(Vec::new())
+    async fn call(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
+        // An object's answer to a method call; a queue's send ignores it.
+        let reply = pb::HttpResponse {
+            status: 200,
+            body: br#"["o",[["value",3]]]"#.to_vec(),
+            ..Default::default()
+        };
+        self.0.lock().unwrap().push(request);
+        Ok(reply.encode_to_vec())
     }
 }
 
@@ -1238,11 +1270,19 @@ async fn a_queue_sends_and_consumes_in_workerd() {
     });
     let queue_id = format!("eu_{}", "a".repeat(26));
     let settings = Settings {
-        bindings: vec![Binding {
-            name: "Q".into(),
-            queue: queue_id.clone(),
-            ..Default::default()
-        }],
+        bindings: vec![
+            Binding {
+                name: "Q".into(),
+                queue: queue_id.clone(),
+                ..Default::default()
+            },
+            Binding {
+                name: "OBJ".into(),
+                durable_object: "ns".into(),
+                region: "eu".into(),
+                ..Default::default()
+            },
+        ],
         ..Default::default()
     };
     let loaded = sandbox
@@ -1257,6 +1297,11 @@ async fn a_queue_sends_and_consumes_in_workerd() {
     let services = Arc::new(Sent::default());
     let worker = || Running {
         arrived: None,
+        restart: None,
+        revision: 0,
+        owner: String::new(),
+        callers: Vec::new(),
+        rpc: String::new(),
         loaded: loaded.clone(),
         target: Target::Worker,
         host: Arc::new(Host {
@@ -1279,9 +1324,10 @@ async fn a_queue_sends_and_consumes_in_workerd() {
         .await
         .unwrap();
     assert_eq!(text(&reply), "sent");
-    let (actor, payload) = services.0.lock().unwrap().remove(0);
-    assert_eq!(actor, queue::actor(&queue_id));
-    let Some(queue::Op::Send(sent)) = queue::Request::decode(payload.as_slice()).unwrap().op else {
+    let request = services.0.lock().unwrap().remove(0);
+    assert_eq!(request.actor, Some(queue::actor(&queue_id)));
+    let request = queue::Request::decode(request.payload.as_slice()).unwrap();
+    let Some(queue::Op::Send(sent)) = request.op else {
         panic!("not a send");
     };
     assert_eq!(sent.owner, "tenant");
@@ -1324,14 +1370,18 @@ async fn a_queue_sends_and_consumes_in_workerd() {
     assert_eq!(consume("throw").await, json!([ack, later, retry]));
     let at_once = json!({ "ack": false, "delay_s": 0 });
     assert_eq!(consume("odd").await, json!([ack, later, at_once]));
+    // The handler calls an object's method through its stub (#192 / S-25).
+    assert_eq!(consume("rpc").await, json!([ack, later, ack]));
+    let called = services.0.lock().unwrap().remove(0);
+    assert_eq!((&*called.rpc, &*called.owner), ("add", "tenant"));
 
     drop(loaded);
     drop(sandbox);
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Code under a real workerd neither sees the owner nor sets it (#206): the object gets the caller's other headers only,
-/// also from a Worker that sends `bedrock-owner` itself, and another tenant's Worker that claims the owner is refused.
+/// Code under a real workerd neither sees the owner nor sets it (#206): it travels outside the request, so a header of
+/// the old name is an ordinary one, and another tenant's Worker that claims the owner with it is refused.
 #[tokio::test]
 async fn customer_code_neither_sees_nor_sets_the_owner() {
     let Some(binary) = binary() else {
@@ -1364,6 +1414,11 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
         .unwrap();
     let running = |target, namespace: &str, owner: &str, services: Arc<dyn Services>| Running {
         arrived: None,
+        restart: None,
+        revision: 0,
+        owner: String::new(),
+        callers: Vec::new(),
+        rpc: String::new(),
         loaded: loaded.clone(),
         target,
         host: Arc::new(Host {
@@ -1399,15 +1454,14 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
     let own = ask("tenant").await;
     let seen: Json = serde_json::from_str(&own).unwrap();
     assert_eq!(seen["error"], Json::Null, "{own}");
+    assert_eq!(seen["entrypoint"], true, "{own}");
+    assert_eq!(seen["object"]["durable"], true, "{own}");
     for call in ["object", "forwarded"] {
         let headers = seen[call]["headers"].as_array().unwrap();
         assert!(headers.contains(&json!(["x-kept", "1"])), "{own}");
     }
     // Not in any header or `env`, of the Worker or the object.
-    assert!(
-        !own.contains("tenant") && !own.contains("bedrock-owner"),
-        "{own}"
-    );
+    assert!(!own.contains("tenant"), "{own}");
 
     let foreign = ask("other").await;
     let seen: Json = serde_json::from_str(&foreign).unwrap();
@@ -1418,6 +1472,226 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
     drop(services);
     drop(loaded);
     drop(sandbox);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+const RPC_BUNDLE: &str = r#"
+import { DurableObject } from "cloudflare:workers";
+export default {
+  async fetch(request, env) {
+    const stub = env.OBJ.get(env.OBJ.idFromName("x"));
+    const sent = {
+      scalars: [undefined, null, NaN, -0, -Infinity, 10n, "s", true],
+      date: new Date(5),
+      map: new Map([[{ k: 1 }, new Set([2])]]),
+      bytes: [new Uint8Array([1, 2]), new Float16Array([1.5]), new Float64Array([1.5]), new Uint8Array([3]).buffer],
+      keys: JSON.parse('{"__proto__": {"own": 1}, "o": ["u"]}'),
+    };
+    const got = await stub.echo(sent);
+    const scalars = got.scalars.map((v) => (Object.is(v, -0) ? "-0" : `${typeof v}:${v}`));
+    const seen = {
+      awaited: (await stub) === stub,
+      scalars,
+      date: got.date instanceof Date && got.date.getTime(),
+      map: [...got.map].map(([k, v]) => [k, [...v]]),
+      bytes: got.bytes.map((b) => [b.constructor.name, [...new Uint8Array(b.buffer ?? b)].length]),
+      own: Object.keys(got.keys),
+      tag: got.keys.o,
+      polluted: ({}).own === 1 || Object.getPrototypeOf(got.keys) !== Object.prototype,
+      two: await stub.add(1, 1),
+    };
+    const fails = async (name, call) => {
+      try { await call(); seen[name] = "answered"; } catch (e) { seen[name] = `${e.name}: ${e.message}`; }
+    };
+    const cycle = {};
+    cycle.cycle = cycle;
+    let deep = 1;
+    for (let i = 0; i < 100; i++) deep = [deep];
+    await fails("thrown", () => stub.boom());
+    await fails("missing", () => stub.nope());
+    await fails("field", () => stub.field());
+    await fails("handler", () => stub.alarm());
+    await fails("fn", () => stub.echo(() => 1));
+    await fails("stream", () => stub.echo(new ReadableStream()));
+    await fails("stubArg", () => stub.echo(stub));
+    await fails("instance", () => stub.echo(new (class Thing {})()));
+    await fails("cycle", () => stub.echo(cycle));
+    await fails("deep", () => stub.echo(deep));
+    await fails("returned", () => stub.gives());
+    // Under 32 MiB of UTF-16 units, which the shim counts, and over it in bytes, which the host does.
+    const wide = () => "\u0800".repeat(12 * 1024 * 1024);
+    await fails("wideArgument", () => stub.echo(wide()));
+    await fails("wideResult", () => stub.wide());
+    return Response.json(seen);
+  },
+};
+export class Counter extends DurableObject {
+  field = () => 1;
+  echo(value) { return value; }
+  add(a, b) { return a + b; }
+  async boom() { throw new RangeError("kaboom"); }
+  gives() { return () => 1; }
+  wide() { return "\u0800".repeat(12 * 1024 * 1024); }
+  alarm() {}
+}
+export class Plain { echo(value) { return value; } }
+"#;
+
+/// A stub's method calls under a real workerd (#192 / S-25): values arrive as sent, what cannot be sent is refused by
+/// name, a thrown error reaches the caller, and an object takes no malformed arguments.
+#[tokio::test]
+async fn stubs_call_an_objects_methods() {
+    let Some(binary) = binary() else {
+        eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("bwr-{}", std::process::id()));
+    let sandbox = Workerd::new(WorkerdConfig {
+        binary,
+        dir: dir.clone(),
+        compatibility_date: "2025-09-01".into(),
+    });
+    let settings = Settings {
+        // Room for the values over the size limit, which both isolates hold at once.
+        limits: Some(bedrock_lib::deploy::Limits {
+            memory_mb: 1024,
+            ..Default::default()
+        }),
+        bindings: vec![Binding {
+            name: "OBJ".into(),
+            durable_object: "ns".into(),
+            region: "eu".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let loaded = sandbox
+        .launch(Arc::new(Bundle {
+            hash: Hash::of(RPC_BUNDLE.as_bytes()),
+            code: Bytes::from_static(RPC_BUNDLE.as_bytes()),
+            settings: settings.clone(),
+            compiled: None,
+        }))
+        .await
+        .unwrap();
+    let running = |target, namespace: &str, services: Arc<dyn Services>| Running {
+        arrived: None,
+        restart: None,
+        revision: 0,
+        owner: "tenant".into(),
+        callers: Vec::new(),
+        rpc: String::new(),
+        loaded: loaded.clone(),
+        target,
+        host: Arc::new(Host {
+            storage: None,
+            settings: Arc::new(settings.clone()),
+            deployment_id: "d".into(),
+            record: Deployment {
+                owner: "tenant".into(),
+                ..Default::default()
+            },
+            services,
+            worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
+            alarm_written: false.into(),
+            object: (!namespace.is_empty()).then(|| (namespace.into(), String::new())),
+        }),
+    };
+    let object = |class: &str| {
+        let target = Target::Object {
+            class: class.into(),
+            id: format!("eu_{}", "a".repeat(26)),
+            instance: 0,
+        };
+        running(target, "ns", Arc::new(Streamed::default()))
+    };
+    let services = Arc::new(Objects(tokio::sync::Mutex::new(object("Counter"))));
+    let worker = running(Target::Worker, "", services.clone());
+    let reply = worker
+        .run(request("GET", "https://example.com/", ""), Vec::new())
+        .await
+        .unwrap();
+    let seen: Json = serde_json::from_str(&text(&reply)).unwrap();
+    assert_eq!(
+        seen["scalars"],
+        json!([
+            "undefined:undefined",
+            "object:null",
+            "number:NaN",
+            "-0",
+            "number:-Infinity",
+            "bigint:10",
+            "string:s",
+            "boolean:true"
+        ]),
+        "{seen}"
+    );
+    assert_eq!(seen["awaited"], true, "{seen}");
+    assert_eq!(seen["date"], 5, "{seen}");
+    assert_eq!(seen["map"], json!([[{ "k": 1 }, [2]]]), "{seen}");
+    assert_eq!(
+        seen["bytes"],
+        json!([
+            ["Uint8Array", 2],
+            ["Float16Array", 2],
+            ["Float64Array", 8],
+            ["ArrayBuffer", 1]
+        ]),
+        "{seen}"
+    );
+    assert_eq!(seen["own"], json!(["__proto__", "o"]), "{seen}");
+    assert_eq!(seen["tag"], json!(["u"]), "{seen}");
+    assert_eq!(seen["polluted"], false, "{seen}");
+    assert_eq!(seen["two"], 2, "{seen}");
+    assert_eq!(seen["thrown"], "RangeError: kaboom", "{seen}");
+    for (name, says) in [
+        ("missing", "no method \"nope\""),
+        ("field", "no method \"field\""),
+        ("handler", "no method \"alarm\""),
+        ("fn", "DataCloneError: a function"),
+        ("stream", "DataCloneError: an instance of ReadableStream"),
+        ("stubArg", "DataCloneError: an instance of Id"),
+        ("instance", "DataCloneError: an instance of Thing"),
+        ("cycle", "DataCloneError: a cycle"),
+        ("deep", "DataCloneError: a method call nests"),
+        ("returned", "DataCloneError: a function"),
+        (
+            "wideArgument",
+            "DataCloneError: a method call carries at most",
+        ),
+        (
+            "wideResult",
+            "DataCloneError: a method call carries at most",
+        ),
+    ] {
+        assert!(
+            seen[name].as_str().unwrap().contains(says),
+            "{name}: {seen}"
+        );
+    }
+
+    // What another isolate's code could send in the shim's place.
+    let nested = "[\"a\",[".repeat(100) + &"]]".repeat(100);
+    for (class, payload, says) in [
+        ("Counter", r#"["z"]"#, "not a method call's encoding"),
+        ("Counter", r#"{"a":1}"#, "not a method call's encoding"),
+        ("Counter", "1", "not a method call's arguments"),
+        ("Counter", &nested, "nests at most"),
+        ("Plain", r#"["a",[1]]"#, "does not extend DurableObject"),
+    ] {
+        let mut object = object(class);
+        let request = pb::InvokeRequest {
+            owner: "tenant".into(),
+            rpc: "echo".into(),
+            ..Default::default()
+        };
+        object.arrived(bedrock_lib::monotonic_now(), &request);
+        let reply = object.invoke(payload.as_bytes().to_vec()).await.unwrap();
+        let reply = text(&<pb::HttpResponse as prost::Message>::decode(reply.as_slice()).unwrap());
+        assert!(reply.contains(says), "{payload}: {reply}");
+    }
+
+    drop((worker, services, loaded, sandbox));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1460,6 +1734,11 @@ async fn assets_stream_through_workerd() {
     let services = Arc::new(Streamed::default());
     let running = Running {
         arrived: None,
+        restart: None,
+        revision: 0,
+        owner: String::new(),
+        callers: Vec::new(),
+        rpc: String::new(),
         loaded,
         target: Target::Worker,
         host: Arc::new(Host {

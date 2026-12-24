@@ -626,6 +626,13 @@ impl Loaded for Process {
         };
         let (request, mut meta) = match call {
             Call::Fetch(request) => (request, json!({})),
+            Call::Rpc { method, args } => (
+                pb::HttpRequest {
+                    body: args,
+                    ..event("http://rpc/")
+                },
+                json!({ "rpc": method }),
+            ),
             Call::Alarm(at) => (event("http://alarm/"), json!({ "alarm": at })),
             Call::Queue(batch) => {
                 // The bodies travel in the request body, as they may be larger than a header holds.
