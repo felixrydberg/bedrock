@@ -401,9 +401,18 @@ fn a_restore_that_fails_on_a_full_disk_can_be_retried() {
 /// A write that failed on a full disk leaves a torn record in the log. Opening reads the log only up to there, so a restore
 /// that kept using it lost its own records and every later write at the next restart (#265).
 #[test]
+fn a_restore_leaves_a_torn_log_behind() {
+    let marked = empty();
+    crate::health::storage::emptied(&marked).unwrap();
+    // The Gateway replaces an unreadable `auth/keys` copy with an image that holds nothing at all.
+    for image in [marked, empty()] {
+        leaves_a_torn_log_behind(&image);
+    }
+}
+
 // Test fault injection damages the log and copies the files as a crash leaves them.
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn a_restore_leaves_a_torn_log_behind() {
+fn leaves_a_torn_log_behind(image: &crate::storage::memory::MemoryEngine) {
     let mut harness = Rocks::default();
     let engine = harness.open();
     engine.put(b"old", b"1").unwrap();
@@ -421,22 +430,28 @@ fn a_restore_leaves_a_torn_log_behind() {
     let end = log.metadata().unwrap().len();
     std::os::unix::fs::FileExt::write_all_at(&log, &[0xFF; 4], end - 4).unwrap();
 
-    let image = empty();
-    crate::health::storage::emptied(&image).unwrap();
+    let crash = || {
+        let crashed = tempfile::tempdir().unwrap();
+        for file in files() {
+            std::fs::copy(&file, crashed.path().join(file.file_name().unwrap())).unwrap();
+        }
+        crashed
+    };
     engine.restore(&*image.snapshot().unwrap()).unwrap();
+    let restored = crash();
     engine.put(b"later", b"1").unwrap();
+    let written = crash();
 
-    let crashed = tempfile::tempdir().unwrap();
-    for file in files() {
-        std::fs::copy(&file, crashed.path().join(file.file_name().unwrap())).unwrap();
-    }
-    let options = RocksDbOptions::default();
-    for engine in [
-        RocksDbAdapter::open(crashed.path(), "crashed", &options).unwrap(),
-        reopened(engine),
+    let open = |dir: &TempDir| {
+        RocksDbAdapter::open(dir.path(), "crashed", &RocksDbOptions::default()).unwrap()
+    };
+    for (engine, later) in [
+        (open(&written), Some(b"1".to_vec())),
+        (reopened(engine), Some(b"1".to_vec())),
+        (open(&restored), None),
     ] {
         assert_eq!(engine.get(b"old"), Ok(None));
-        assert_eq!(engine.get(b"later"), Ok(Some(b"1".to_vec())));
+        assert_eq!(engine.get(b"later"), Ok(later));
         assert_eq!(
             engine.snapshot().unwrap().revisions().unwrap(),
             image.snapshot().unwrap().revisions().unwrap()

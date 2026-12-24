@@ -164,8 +164,7 @@ impl RocksDbAdapter {
         }
     }
 
-    /// Creates generation `next` holding `from`'s contents. An empty `from` writes nothing, so an engine whose writes
-    /// stopped can still be emptied.
+    /// Creates generation `next` holding `from`'s contents.
     fn fill(&self, next: u64, from: &dyn Snapshot) -> StorageResult<()> {
         let (data, revisions) = (name(DATA, next), name(REVISIONS, next));
         for cf in [&data, &revisions] {
@@ -183,9 +182,8 @@ impl RocksDbAdapter {
         for (name, revision) in from.revisions()? {
             rocks.put_cf(&revisions, name, revision.to_be_bytes());
         }
-        if rocks.is_empty() {
-            return Ok(());
-        }
+        // Hides nothing, but flushing an empty image would not start a new log.
+        rocks.delete_cf(&revisions, "");
         self.commit(rocks)?;
         // A write that failed earlier, as on a full disk, tore the log, and opening stops reading there. Flushing puts the
         // image into table files and starts a new log for later writes (#265).
