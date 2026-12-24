@@ -574,10 +574,17 @@ async fn delete(run: &Arc<Run>, namespace: &Namespace) -> Option<u64> {
         pause().await;
     };
     let (id, key) = (namespace.id.clone(), record_key(&namespace.id));
+    let created = namespace.created;
     run.pend(
         &infrastructure(),
         revision,
         Box::new(move |history| {
+            // The record is absent before its creation too.
+            if revision <= created {
+                return Err(lifecycle(format!(
+                    "deleting {id} answered {revision}, but it was created at {created}"
+                )));
+            }
             if history.blind(&infrastructure(), revision) {
                 return Ok(());
             }

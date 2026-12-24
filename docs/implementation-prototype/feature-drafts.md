@@ -641,8 +641,8 @@ Created: [#57](https://github.com/felixrydberg/bedrock/issues/57) — Feature �
 
 Created: [#58](https://github.com/felixrydberg/bedrock/issues/58) — Feature 🚀: Customer KV write path with home-region forwarding
 
-Replaced by S-18 (decision 16, user decision 2026-11-14). PR #74 is closed unmerged; its retry results, event retention,
-limit checks and quota accounting are reused in S-18. Amendment:
+Replaced by S-18 (decision 16, user decision 2026-11-14). PR #74 is closed unmerged; its retry results, limit
+checks and quota accounting are reused in S-18; its event retention was removed again (#247). Amendment:
 [#58 comment](https://github.com/felixrydberg/bedrock/issues/58#issuecomment-6867978192).
 
 ---
@@ -1092,8 +1092,8 @@ issue, its body is written from those sections in the usual template. All are cr
     - **Persistent layout:** each namespace has its own S3 database `kv/{id}` (SlateDB through B-11's namespace contract).
       Empty namespaces need only Quicksilver directory metadata. No LSM per virtual bucket and no whole-namespace local
       disk requirement.
-    - **One writer per namespace,** which orders mutations with per-namespace revisions and keeps retry results and
-      events. One logical writer remains a write-throughput limit even when caches scale out.
+    - **One writer per namespace,** which orders mutations with per-namespace revisions and keeps retry results, but
+      no events (#247). One logical writer remains a write-throughput limit even when caches scale out.
     - **Reads:** optional local L1 → the cell value cache, chosen by HRW over `(namespace, key)` with no ranges or buckets
       (decisions 12, 13) → on a miss, the writer. The cache keeps a value for at most 60 seconds; the TTL bounds cache
       residence, not freshness. A minimum-revision read, including one for an absence, needs a source that can prove that
