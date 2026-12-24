@@ -137,21 +137,38 @@ async fn an_unconfirmed_range_takes_no_new_reservation_or_claim() {
         let answer = service.claim(Request::new(request)).await;
         answer.map(|a| a.into_inner().refused).map_err(|e| e.code())
     };
+    let import = async || {
+        let moved = pb::Actor {
+            id: format!("eu_d{}a", "c".repeat(24)),
+            ..actor()
+        };
+        let request = pb::ImportRequest {
+            actor: Some(moved),
+            epoch: 3,
+            seq: 7,
+            ..Default::default()
+        };
+        let answer = service.import(Request::new(request)).await;
+        answer.map(|a| a.into_inner().refused).map_err(|e| e.code())
+    };
     let none = Ok(pb::Refusal::None as i32);
     let now = bedrock_lib::monotonic_now;
     let hash = Actor::new(&actor()).unwrap().hash();
 
     service.store.confirm(now(), Vec::new());
     assert_eq!(reserve(1).await, Err(Code::Unavailable), "never confirmed");
+    assert_eq!(import().await, Err(Code::Unavailable), "never confirmed");
     // The time counts from the question, not from its answer.
     let asked = now();
     tokio::time::sleep(CONFIRMED - Duration::from_millis(1)).await;
     service.store.confirm(asked, vec![(0, 0)]);
     assert_eq!(reserve(1).await, none);
     assert_eq!(claim(1).await, none);
+    assert_eq!(import().await, none);
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(reserve(2).await, Err(Code::Unavailable));
     assert_eq!(claim(2).await, Err(Code::Unavailable));
+    assert_eq!(import().await, none, "a repeated import adds nothing");
     let stale = Ok(pb::Refusal::StaleEpoch as i32);
     assert_eq!(
         claim(1).await,

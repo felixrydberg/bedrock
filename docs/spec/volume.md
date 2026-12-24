@@ -278,7 +278,7 @@ relay checks it, is `handoff.tla` with `Reported` ([membership.md](membership.md
   reported its range repaired, lifts the mark, and such an actor votes (`Blank` in `volume.tla`, #77 / B-58). Where
   the node's own view lists two other owners, a repair whose routes list fewer sources for some part waits and tries
   again, so a lagging route table does not leave the mark behind (soak seed 1). Every repair copies only
-  `HOLD` (60 s) after the node first tried it: the 20 s below, and then the longest a host's claim attempt runs. A
+  `HOLD` (60 s) after the node first tried it for this assignment of the range: the 20 s below, and then the longest a host's claim attempt runs. A
   grant the lost copy gave an attempt in flight at the loss is then at a peer too, or the attempt never completes a
   quorum. Copying at once let a
   slot judge itself blank before a peer saw the attempt; after two such losses two holders claimed one epoch (`Held`,
@@ -286,8 +286,8 @@ relay checks it, is `handoff.tla` with `Reported` ([membership.md](membership.md
   Without the lift, each removed owner's replacement added a repaired slot for every actor never claimed since, and two
   of them left a new actor no quorum (`UntouchedVotes` in `rewipe`).
 - **Confirmed ranges** (#268, `Expire`). A node cut off from the relays goes on serving from its last directory, and
-  hosts may still reach it after the relays replaced it. So it takes a new reservation or claim only if a majority of
-  its relays, asked within the last 20 s (`CONFIRMED`), named it for that actor's range. It asks all of them every 5 s,
+  hosts may still reach it after the relays replaced it. So it takes a new reservation, claim or import (S-17) only if a majority
+  of its relays, asked within the last 20 s (`CONFIRMED`), named it for that actor's range. It asks all of them every 5 s,
   and has none at startup. A minority is not enough: relays cut off with the node still name it. The check runs right
   before the write. A refusal is `UNAVAILABLE`, which a host treats as a slot that did not answer: it needs the other
   two, and tries again. Appends, reads, heartbeats and a repeated claim go on without a confirmation, so awake actors do

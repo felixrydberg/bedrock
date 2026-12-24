@@ -455,6 +455,27 @@ async fn held_after_hold(
     repair.tick(view, generations).await.unwrap()
 }
 
+/// #268: a node lost a range it was about to copy and got it back before a pass saw the loss. The owner replaced now is
+/// another one, so its claims are waited out from the start.
+#[tokio::test(start_paused = true)]
+async fn a_range_given_again_waits_out_the_hold_again() {
+    let target = Arc::new(Store::new(Arc::new(MemoryEngine::new("volume"))));
+    decide(&target, &Directory::new(), "d").unwrap();
+    let view = Directory::from([(
+        0,
+        vec![Owner {
+            node: "d".into(),
+            state: State::Populating,
+        }],
+    )]);
+    let given = |generation| BTreeMap::from([(0, BTreeMap::from([("d".to_owned(), generation)]))]);
+    let repair = Repair::new(target.clone(), Arc::new(Nobody), "d", "cell-c");
+    assert!(!repair.tick(&view, &given(1)).await.unwrap());
+    tokio::time::sleep(HOLD).await;
+    assert!(held_after_hold(&repair, &view, &given(2)).await);
+    assert_eq!(target.held().generation(0, 0), Some(2));
+}
+
 fn voting(store: &Store, actor: &pb::Actor) -> pb::Slot {
     let actor = store::Actor::new(actor).unwrap();
     store.reserve(&actor, 9, 0).unwrap().slot.unwrap()

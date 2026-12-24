@@ -83,9 +83,10 @@ pub struct Repair {
     peers: Arc<dyn Peers>,
     node: String,
     cell: String,
-    /// When this node first tried each range's repair, by start and end ([`HOLD`]).
+    /// The assignment (its generation) each range's repair is for, by start and end, and when this node first tried it
+    /// ([`HOLD`]).
     // ponytail: an entry of a range that split before its repair landed stays until the range is revoked.
-    holding: Mutex<BTreeMap<(u64, u64), tokio::time::Instant>>,
+    holding: Mutex<BTreeMap<(u64, u64), (u64, tokio::time::Instant)>>,
 }
 
 impl Repair {
@@ -170,7 +171,7 @@ impl Repair {
             _ => {}
         }
         let forgotten = self.store.start_copy(start, end, generation);
-        let copied = self.fill(start, end, owners, mine).await;
+        let copied = self.fill(start, end, owners, mine, generation).await;
         let (store, ok) = (self.store.clone(), copied.is_ok());
         let held = blocking(move || store.finish_copy(start, end, generation, forgotten, ok))
             .await?
@@ -190,6 +191,7 @@ impl Repair {
         end: u64,
         owners: &[bedrock_lib::placement::Owner],
         mine: Option<State>,
+        generation: u64,
     ) -> Result<(), Status> {
         match mine {
             Some(State::Populating) => {
@@ -206,7 +208,7 @@ impl Repair {
                         };
                         self.copy(&[source], false, start, end).await?;
                     }
-                    None => self.repair(start, end, owners).await?,
+                    None => self.repair(start, end, owners, generation).await?,
                 }
             }
             _ => {
@@ -215,7 +217,7 @@ impl Repair {
                     || self.store.repaired().overlaps(start, end)
                     || self.store.held().overlaps(start, end)
                 {
-                    self.repair(start, end, owners).await?;
+                    self.repair(start, end, owners, generation).await?;
                 }
             }
         }
@@ -228,6 +230,7 @@ impl Repair {
         start: u64,
         end: u64,
         owners: &[bedrock_lib::placement::Owner],
+        generation: u64,
     ) -> Result<(), Status> {
         let sources = self.peers.sources(start, end).await?;
         // A copy from one source leaves the range marked `repaired`, and only a later clean repair lifts that. Where this
@@ -244,12 +247,15 @@ impl Repair {
             ));
         }
         let now = bedrock_lib::monotonic_now();
-        let first = *self
-            .holding
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry((start, end))
-            .or_insert(now);
+        let first = {
+            let mut holding = self.holding.lock().unwrap_or_else(PoisonError::into_inner);
+            let first = holding.entry((start, end)).or_insert((generation, now));
+            // Lost and given back between two passes: another owner was replaced since, so its claims count from now.
+            if first.0 != generation {
+                *first = (generation, now);
+            }
+            first.1
+        };
         if now < first + HOLD {
             return Err(Status::unavailable(
                 "waiting out the claims a lost or replaced owner may still take",

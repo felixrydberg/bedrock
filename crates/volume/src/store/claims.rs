@@ -43,7 +43,7 @@ fn wrong_kind(claim: &pb::ClaimRecord, actor: &Actor) -> bool {
 
 impl Store {
     /// Records that the relays, asked at `asked`, listed this node as serving exactly `spans`. From the first call on,
-    /// the store takes a new reservation or claim only in a span confirmed within [`CONFIRMED`].
+    /// the store takes a new reservation, claim or import only in a span confirmed within [`CONFIRMED`].
     pub fn confirm(&self, asked: Instant, spans: Vec<(u64, u64)>) {
         *self
             .confirmed
@@ -200,6 +200,8 @@ impl Store {
         if blank != pb::ClaimRecord::default() {
             return Ok(answer(Refusal::StaleEpoch, &old, voting));
         }
+        // An import only this node and one peer took would be missing at the range's new owner, which may have copied.
+        self.check_confirmed(actor)?;
         let new = pb::ClaimRecord {
             epoch,
             reserved: epoch,
