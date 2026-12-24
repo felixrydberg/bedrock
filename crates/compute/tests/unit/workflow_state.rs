@@ -249,6 +249,7 @@ fn an_instance_adds_itself_and_is_gone_after_its_retention() {
     };
     let mut i = Instance::new();
     assert_eq!(i.due(100), Due::Run(Some(entry())));
+    i.engine(json!({"do": "begin"}), 100);
     i.engine(json!({"do": "finish", "output": "1"}), 200);
     assert_eq!(i.alarm, Some(60_200));
     // Ended and not listed, also while the index does not answer.
@@ -262,6 +263,7 @@ fn an_instance_adds_itself_and_is_gone_after_its_retention() {
     // A restart that commits first keeps it, listed.
     i.call(Request::Restart, 200 + WEEK);
     assert_eq!(i.due(200 + WEEK), Due::Run(None));
+    i.engine(json!({"do": "begin"}), 200 + WEEK);
     i.engine(json!({"do": "finish", "error": "1"}), 300 + WEEK);
     assert_eq!(i.alarm, Some(300 + 2 * WEEK));
 
@@ -305,9 +307,20 @@ fn retention_is_a_minute_to_thirty_days_and_one_each_for_success_and_error() {
         i.db = Connection::open_in_memory().unwrap();
         assert_eq!(i.call(create(60_000), 100), Reply::Done);
         i.commit(|tx| listed(tx, 100));
+        i.engine(json!({"do": "begin"}), 100);
         let mut finish = end;
         finish["do"] = "finish".into();
         i.engine(finish, 200);
         assert_eq!(i.alarm, Some(200 + ends));
     }
+}
+
+#[test]
+fn an_add_answered_late_leaves_it_a_minute_before_retention() {
+    const DONE: u64 = 7 * 86400_000 + 200;
+    let mut i = Instance::new();
+    i.engine(json!({"do": "begin"}), 100);
+    i.engine(json!({"do": "finish", "output": "1"}), 200);
+    i.commit(|tx| listed(tx, DONE));
+    assert_eq!(i.alarm, Some(DONE + 60_000));
 }

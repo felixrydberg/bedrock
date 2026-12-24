@@ -171,9 +171,10 @@ pub(crate) fn listed(tx: &Transaction<'_>, now: u64) -> Result<((), Alarm)> {
         return Ok(((), None));
     };
     let ends: Option<u64> = tx.query_row("SELECT ends FROM instance", [], |row| row.get(0))?;
+    // Not sooner than the add can still be on its way.
     let alarm = ends
         .filter(|_| ended(&status))
-        .map(|ends| Some(ends.max(now)));
+        .map(|ends| Some(ends.max(now + RETRY_MS)));
     Ok(((), alarm))
 }
 

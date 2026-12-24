@@ -1510,6 +1510,8 @@ async fn workflow_calls() {
                 if index.has("removing one") {
                     break;
                 }
+                // Keeps the actor awake, whose alarm does the work.
+                drop(call(&host, "tenant", Request::Status).await);
                 sleep(Duration::from_millis(500)).await;
             }
             assert!(index.has("add one") && index.has("removing one"));
@@ -1530,7 +1532,7 @@ async fn workflow_calls() {
     compute(2)
         .spawn(async move {
             let host = serving("third");
-            for _ in 0..120 {
+            for _ in 0..300 {
                 match call(&host, "tenant", Request::Status).await {
                     Err(Error::Volume(bedrock_compute::actors::volume::Error::Deleted)) => {
                         assert!(indexed.has("removed one"));
