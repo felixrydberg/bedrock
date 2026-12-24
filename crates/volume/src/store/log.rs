@@ -187,7 +187,7 @@ impl Store {
     /// Keys come from the log, not the overlay, which may already hold a newer, uncommitted value.
     pub fn pending(&self, actor: &Actor, max_bytes: u64) -> Result<Option<Pending>, Error> {
         let _lock = self.lock(actor);
-        let claim = self.load(actor)?;
+        let claim = self.stored(actor)?;
         if claim.committed <= claim.flushed {
             return Ok(None);
         }
@@ -508,7 +508,23 @@ impl Store {
             Some(entry) => entry.committed_at,
             None => self.entry(actor, delete.seq)?.committed_at,
         };
+        self.entomb(actor, old, new, delete, at)
+    }
+
+    /// Replaces everything stored of the actor with its tombstone: deleted by the entry `delete` at `at`, the start of the
+    /// grace period.
+    pub(super) fn entomb(
+        &self,
+        actor: &Actor,
+        old: &pb::ClaimRecord,
+        new: pb::ClaimRecord,
+        delete: pb::LogEnd,
+        at: u64,
+    ) -> Result<Outcome, Error> {
         let (mut logged, mut overlay) = (0, 0);
+        // Key by key, as this reads every key anyway: deleting a namespace erases many small actors at once (#245), and a
+        // range delete for each made 100,000 of them take 556 s instead of 126 s, likely because they slow later scans.
+        let mut batch = WriteBatch::default();
         for item in self.engine.scan(&KeyRange::prefix(actor.prefix.clone()))? {
             let (key, value) = item?;
             let name = &key[actor.prefix.len()..];
@@ -518,6 +534,7 @@ impl Store {
             } else if name.starts_with(b"data/") {
                 overlay += size;
             }
+            batch.delete(key);
         }
         let end = end(&new);
         let tomb = pb::ClaimRecord {
@@ -532,8 +549,6 @@ impl Store {
             deleted_at_ms: at,
             ..new
         };
-        let mut batch = WriteBatch::default();
-        batch.delete_range(KeyRange::prefix(actor.prefix.clone()));
         let fsync = self.save_and_commit(batch, actor, old, &tomb)?;
         self.unflushed.fetch_sub(logged, Ordering::Relaxed);
         self.mark(&actor.prefix, &tomb);
@@ -564,7 +579,7 @@ impl Store {
 
     fn truncate_and(&self, actor: &Actor, owed: u64, owe: bool) -> Result<Outcome, Error> {
         let _lock = self.lock(actor);
-        let old = self.load(actor)?;
+        let old = self.stored(actor)?;
         let voting = !old.repaired;
         let refused = if owed > old.committed {
             Refusal::Behind
@@ -573,6 +588,8 @@ impl Store {
         };
         let through = owed.min(old.committed);
         // The actor's stripe lock is held, so the obligation cannot change under this check.
+        // A tombstone owes nothing: a flush under way when its namespace closed (#245) can end after the erase pass.
+        let owe = owe && old.deleted.is_none();
         let owed = self
             .owed
             .lock()

@@ -331,6 +331,8 @@ impl Store {
                 held = true;
             }
         })?;
+        // The copy may hold objects of namespaces closed here before.
+        self.erase_again();
         Ok(held)
     }
 
@@ -409,12 +411,17 @@ impl Store {
                 m.seals += 1;
             })?;
         }
-        // Writes check the seal under their actor's stripe lock: taking each lock once waits out those already past it.
         // Every call waits, even one that finds the span sealed: a concurrent first seal may still be waiting.
+        self.drain();
+        Ok(())
+    }
+
+    /// Waits out the writes in flight. They check the marks under their actor's stripe lock, so taking each lock once
+    /// waits for those already past the check.
+    pub(super) fn drain(&self) {
         for lock in &self.locks {
             drop(lock.lock().unwrap_or_else(PoisonError::into_inner));
         }
-        Ok(())
     }
 
     pub fn mark_repaired(&self, start: u64, end: u64) -> Result<(), Error> {
@@ -496,7 +503,10 @@ impl Store {
             let Ok(claim) = pb::ClaimRecord::decode(bytes.as_slice()) else {
                 return Ok(true);
             };
-            if claim.repaired && claim.deleted.is_none() && claim.moved.is_none() {
+            // No claim heals an object of a closed namespace, and none needs to.
+            let closed = Actor::parse(&prefix, claim.kind)
+                .is_some_and(|a| self.closed_at(&a.namespace, a.kind).is_some());
+            if claim.repaired && claim.deleted.is_none() && claim.moved.is_none() && !closed {
                 return Ok(true);
             }
         }

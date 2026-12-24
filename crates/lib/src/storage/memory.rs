@@ -58,18 +58,20 @@ impl View {
         })
     }
 
-    // ponytail: copies the range up front so no lock is held while the caller iterates; fine for tests and simulation.
+    /// Reads from a snapshot, one entry at a time: no lock is held, and a caller that wants only the first pays for one.
     fn scan_owned(&self, range: &KeyRange) -> Scan<'static> {
-        let entries: Vec<_> = range
-            .bounds()
-            .into_iter()
-            .flat_map(|bounds| self.data.range::<[u8], _>(bounds))
-            .map(|(key, value)| match value {
+        let (view, range) = (self.clone(), range.clone());
+        let mut after: Option<Vec<u8>> = None;
+        Box::new(std::iter::from_fn(move || {
+            let bounds = range.bounds_after(after.as_deref())?;
+            let (key, value) = view.data.range::<[u8], _>(bounds).next()?;
+            let entry = match value {
                 Some(value) => Ok((key.clone(), value.clone())),
-                None => Err(self.corruption(key)),
-            })
-            .collect();
-        Box::new(entries.into_iter())
+                None => Err(view.corruption(key)),
+            };
+            after = Some(key.clone());
+            Some(entry)
+        }))
     }
 }
 

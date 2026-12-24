@@ -469,6 +469,21 @@ fn validate_event_and_kind_label_contracts() {
             socket: Some(Box::new(SocketEvent::default())),
             ..Default::default()
         },
+        InvokeRequest {
+            close: Some(1),
+            payload: b"hi".to_vec(),
+            ..Default::default()
+        },
+        InvokeRequest {
+            close: Some(1),
+            alarm_ms: Some(10),
+            ..Default::default()
+        },
+        InvokeRequest {
+            close: Some(1),
+            socket: Some(Box::new(SocketEvent::default())),
+            ..Default::default()
+        },
     ] {
         let err = validate_event(&conflicting).unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);

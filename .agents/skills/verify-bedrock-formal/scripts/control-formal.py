@@ -51,7 +51,7 @@ COVERAGE_RULES: list[tuple[str, list[str]]] = [
     ("crates/lib/src/websockets", ["websockets-local", "websocket_transport"]),
     ("crates/gateway/src/cells", ["cells"]),
     ("crates/gateway/src/", ["cells", "freshness", "websockets-local"]),
-    ("crates/volume/src/", ["volume-base", "volume-handoff", "volume-wipe", "volume-truncate", "volume-delete-handoff", "volume-delete-truncate", "volume-delete-wipe", "volume_cold-split", "volume_cold-move"]),
+    ("crates/volume/src/", ["volume-base", "volume-handoff", "volume-wipe", "volume-truncate", "volume-delete-handoff", "volume-delete-truncate", "volume-delete-wipe", "volume-close-handoff", "volume-close-wipe", "volume_cold-split", "volume_cold-move"]),
     ("crates/compute/src/alarms", ["alarms"]),
     ("crates/compute/src/sandbox", ["restart"]),
     ("crates/compute/src/", ["volume-base", "alarms", "kv_actor-local", "volume_dc-small"]),
@@ -70,6 +70,7 @@ HEAVY_MODELS = {
     "kv_actor",
     "websockets",
     "raft_members",
+    "volume-close-handoff",
 }
 MEDIUM_MODELS = {
     "appointed_writer-small",
@@ -85,6 +86,7 @@ MEDIUM_MODELS = {
     "volume-delete-handoff",
     "volume-delete-truncate",
     "volume-delete-wipe",
+    "volume-close-wipe",
     "kv_actor-local",
     "kv_actor-overwrite",
     "kv_actor-review",
