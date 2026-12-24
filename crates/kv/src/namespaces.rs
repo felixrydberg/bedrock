@@ -8,10 +8,10 @@
 //!   (#191 / S-24); `title` is descriptive only.
 //! - **Nothing locational** is recorded: no cell, origin or cache holder. Adding a cell changes no record.
 //! - **Create** writes only the record, so an empty namespace creates no storage objects.
-//! - **Delete** marks the record `Deleting` and stamps `deleting_at`. Reads at its publication revision close admission;
-//!   callers without that floor learn deletion through ordinary directory propagation.
-//!   Explicit **purge** ([`Directory::purge`]) after [`PURGE_GRACE`] tombstones the actor before removing the record;
-//!   volume reclaims its range keys after its own deletion grace. There is no undelete.
+//! - **Delete** deletes the actor, then removes the record (#248), and answers success once both are done. Both run even
+//!   if the client disconnects. The actor's tombstone refuses every later claim, also by a host whose directory still has
+//!   the record, and the volume erases the data by itself. There is no undelete. A delete that is not confirmed leaves
+//!   the namespace listed and its title taken, and repeating it finishes it.
 //! - Writes are planned from a read and committed with `If-Match` on the `infrastructure` head. The answering range may
 //!   lag the head; a 412 carries the head, and the operation re-reads at it and plans again.
 //! - **The management API** is Cloudflare's namespace API (`/client/v4/accounts/{tenant}/storage/kv/namespaces`): the
@@ -27,7 +27,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::get;
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::Client;
 use bedrock_lib::transport::tls::Tls;
@@ -53,14 +53,14 @@ const MAX_TITLE: usize = 512;
 const MAX_REGION: usize = 64;
 
 pub use bedrock_lib::kv::{
-    CACHE_TTL_SECONDS, FORMAT_VERSION, Lifecycle, NAMESPACE_PREFIX as PREFIX, Record,
-    namespace_key as key, storage_id as storage,
+    CACHE_TTL_SECONDS, FORMAT_VERSION, NAMESPACE_PREFIX as PREFIX, Record, namespace_key as key,
+    storage_id as storage,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     NotFound,
-    /// The tenant already has an active namespace with this title.
+    /// The tenant already has a namespace with this title.
     Duplicate,
     Invalid(String),
     /// The directory kept moving under this operation; retry later.
@@ -68,11 +68,6 @@ pub enum Error {
     Unavailable(String),
     /// A stored record could not be decoded or failed validation.
     Corrupt(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Rejected {
-    Deleted,
 }
 
 impl std::fmt::Display for Error {
@@ -92,29 +87,6 @@ impl std::fmt::Display for Error {
 /// corruption, never a namespace.
 pub fn decode(id: &str, bytes: &[u8]) -> Result<Record, Error> {
     bedrock_lib::kv::decode_record_checked(id, bytes).map_err(Error::Corrupt)
-}
-
-/// Whether a read or write may use the namespace. A warm value cache also checks a fresh directory read.
-pub fn admit_open(record: &Record) -> Result<(), Rejected> {
-    match record.state() {
-        Lifecycle::Active => Ok(()),
-        Lifecycle::Deleting => Err(Rejected::Deleted),
-    }
-}
-
-/// Directory propagation grace before actor deletion. Volume's tombstone then fences every old holder before the
-/// directory record is removed; its separate grace governs physical reclamation of range-database keys.
-pub use bedrock_lib::kv::PURGE_GRACE;
-
-/// Whether `record`'s storage may be purged at wall-clock `now_ms`. A deletion with no recorded time never is: deleting
-/// it again records one.
-pub fn purgeable(record: &Record, now_ms: u64) -> bool {
-    record.state() == Lifecycle::Deleting
-        && record.deleting_at > 0
-        && record
-            .deleting_at
-            .saturating_add(PURGE_GRACE.as_millis() as u64)
-            <= now_ms
 }
 
 /// What a caller asks for when creating a namespace.
@@ -144,12 +116,12 @@ fn label(field: &str, value: &str, max: usize) -> Result<(), Error> {
     Ok(())
 }
 
-/// Whether an active namespace of `tenant` other than `id` is titled `title`. Cloudflare refuses a duplicate title
+/// Whether a namespace of `tenant` other than `id` is titled `title`. Cloudflare refuses a duplicate title
 /// until its holder is deleted.
 fn taken(records: &[Record], tenant: &str, title: &str, id: &str) -> bool {
     records
         .iter()
-        .any(|r| r.tenant == tenant && r.title == title && r.id != id && admit_open(r).is_ok())
+        .any(|r| r.tenant == tenant && r.title == title && r.id != id)
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -174,19 +146,24 @@ enum Put {
 impl Api {
     async fn put(&self, record: &Record, expected: u64, idempotency: &str) -> Result<Put, Error> {
         let body = Some(record.encode_to_vec());
-        self.write(&record.id, body, expected, idempotency).await
+        self.write(&record.id, body, Some(expected), idempotency)
+            .await
     }
 
-    /// Removes namespace `id`'s record.
-    async fn delete(&self, id: &str, expected: u64, idempotency: &str) -> Result<Put, Error> {
-        self.write(id, None, expected, idempotency).await
+    /// Removes namespace `id`'s record, whatever its revision: no ID is used twice, and a rename planned before the
+    /// removal fails its own `If-Match`.
+    async fn delete(&self, id: &str) -> Result<u64, Error> {
+        match self.write(id, None, None, &format!("delete:{id}")).await? {
+            Put::Committed { revision } => Ok(revision),
+            Put::Conflict { .. } => Err(Error::Contended),
+        }
     }
 
     async fn write(
         &self,
         id: &str,
         body: Option<Vec<u8>>,
-        expected: u64,
+        expected: Option<u64>,
         idempotency: &str,
     ) -> Result<Put, Error> {
         let path = format!(
@@ -199,13 +176,16 @@ impl Api {
         };
         let body = Bytes::from(body.unwrap_or_default());
         let request = |address: &str| {
-            hyper::Request::builder()
+            let mut request = hyper::Request::builder()
                 .method(method.clone())
                 .uri(path.as_str())
                 .header("host", bedrock_lib::transport::host_of(address))
                 .header("authorization", format!("Bearer {}", self.token))
-                .header("if-match", expected.to_string())
-                .header("idempotency-key", idempotency)
+                .header("idempotency-key", idempotency);
+            if let Some(expected) = expected {
+                request = request.header("if-match", expected.to_string());
+            }
+            request
                 .body(Full::new(body.clone()))
                 .map_err(|e| e.to_string())
         };
@@ -281,7 +261,7 @@ impl Directory {
         result
     }
 
-    /// Namespace `id` in any state and the directory revision that proves it, from a holder at least at
+    /// Namespace `id` and the directory revision that proves it, from a holder at least at
     /// `min_revision`.
     pub async fn get(&self, id: &str, min_revision: u64) -> Result<(Record, u64), Error> {
         let found = self
@@ -394,10 +374,7 @@ impl Directory {
                         storage_bytes: request.storage_bytes,
                         permissions: request.permissions.clone(),
                         cache_ttl_seconds: CACHE_TTL_SECONDS,
-                        state: Lifecycle::Active as i32,
                         created_at: bedrock_lib::wall_ms(),
-                        deleting_at: 0,
-                        purge_grant_hash: String::new(),
                     })
                 })
                 .await
@@ -407,7 +384,7 @@ impl Directory {
         self.count("create", created)
     }
 
-    /// Retitles the tenant's active namespace `id`; its ID and storage stay.
+    /// Retitles the tenant's namespace `id`; its ID and storage stay.
     pub async fn rename(
         &self,
         tenant: &str,
@@ -422,7 +399,7 @@ impl Directory {
                     }
                     let mut record = records
                         .into_iter()
-                        .find(|r| r.id == id && r.tenant == tenant && admit_open(r).is_ok())
+                        .find(|r| r.id == id && r.tenant == tenant)
                         .ok_or(Error::NotFound)?;
                     record.title = title.to_owned();
                     Ok(record)
@@ -434,108 +411,45 @@ impl Directory {
         self.count("rename", renamed)
     }
 
-    /// Marks the tenant's namespace `id` `Deleting` and returns it with the directory revision that holds that;
-    /// deleting one that already is changes nothing. A read at that revision or later, in any region, sees the
-    /// deletion.
-    pub async fn delete(&self, tenant: &str, id: &str) -> Result<(Record, u64), Error> {
-        let deleted = self.try_delete(tenant, id).await;
-        self.count("delete", deleted)
+    /// Deletes the tenant's namespace `id` and its data, and returns the directory revision without it. A read at that
+    /// revision or later, in any region, finds no namespace.
+    pub async fn delete(self: &Arc<Self>, tenant: &str, id: &str) -> Result<u64, Error> {
+        let (directory, tenant, id) = (self.clone(), tenant.to_owned(), id.to_owned());
+        // Its own task: a client that disconnects does not stop it between the two steps.
+        tokio::spawn(async move {
+            let deleted = directory.try_delete(&tenant, &id).await;
+            directory.count("delete", deleted)
+        })
+        .await
+        .unwrap_or_else(|e| Err(Error::Unavailable(format!("the delete stopped: {e}"))))
     }
 
-    async fn try_delete(&self, tenant: &str, id: &str) -> Result<(Record, u64), Error> {
-        let mut floor = 0;
-        for _ in 0..ATTEMPTS {
-            let (record, revision) = self.read(id, floor).await?;
-            let mut record = record
-                .filter(|r| r.tenant == tenant)
-                .ok_or(Error::NotFound)?;
-            // A deletion recorded before `deleting_at` existed is stamped now, so it can be purged after the grace.
-            if record.state() == Lifecycle::Deleting && record.deleting_at > 0 {
-                return Ok((record, revision));
-            }
-            record.set_state(Lifecycle::Deleting);
-            record.deleting_at = bedrock_lib::wall_ms();
-            // Keyed by the revision planned from, so a retained result of an earlier delete, such as an older binary's
-            // `delete:{id}` that recorded no time, never stands in for this write.
-            match self
-                .api
-                .put(&record, revision, &format!("delete:{id}:{revision}"))
-                .await?
-            {
-                // Storage stays until a purge after `PURGE_GRACE`.
-                Put::Committed { revision } => {
-                    self.directory.observe(revision);
-                    return Ok((record, revision));
-                }
-                Put::Conflict { head } => floor = head,
-            }
-        }
-        Err(Error::Contended)
+    /// Both steps are safe to repeat. The order matters: a record removed first would leave data nobody can name.
+    async fn try_delete(&self, tenant: &str, id: &str) -> Result<u64, Error> {
+        let (record, _) = self.read(id, 0).await?;
+        let record = record
+            .filter(|r| r.tenant == tenant)
+            .ok_or(Error::NotFound)?;
+        bedrock_lib::kv::purge(&self.directory, &record)
+            .await
+            .map_err(|error| match error.code() {
+                // Another delete finished since this one read the record.
+                tonic::Code::NotFound => Error::NotFound,
+                _ => Error::Unavailable(format!("actor delete: {error}")),
+            })?;
+        let revision = self.api.delete(id).await?;
+        self.directory.observe(revision);
+        Ok(revision)
     }
 
-    /// Publishes an unguessable management grant, tombstones the tenant's `Deleting` actor after [`PURGE_GRACE`], then deletes
-    /// its record, and returns the directory revision without it. Retrying after a failure repeats only what is left.
-    pub async fn purge(&self, tenant: &str, id: &str) -> Result<u64, Error> {
-        let purged = self.try_purge(tenant, id).await;
-        self.count("purge", purged)
-    }
-
-    async fn try_purge(&self, tenant: &str, id: &str) -> Result<u64, Error> {
-        let mut floor = 0;
-        for _ in 0..ATTEMPTS {
-            let (record, revision) = self.read(id, floor).await?;
-            let mut record = record
-                .filter(|r| r.tenant == tenant)
-                .ok_or(Error::NotFound)?;
-            if !purgeable(&record, bedrock_lib::wall_ms()) {
-                return Err(Error::Invalid(
-                    "only a namespace deleted at least PURGE_GRACE ago can be purged".into(),
-                ));
-            }
-            let grant = bedrock_lib::uuid();
-            record.purge_grant_hash = bedrock_lib::kv::purge_grant_hash(&grant);
-            let revision = match self
-                .api
-                .put(
-                    &record,
-                    revision,
-                    &format!("purge-grant:{id}:{revision}:{}", record.purge_grant_hash),
-                )
-                .await?
-            {
-                Put::Committed { revision } => revision,
-                Put::Conflict { head } => {
-                    floor = head;
-                    continue;
-                }
-            };
-            self.directory.observe(revision);
-            bedrock_lib::kv::purge(&self.directory, &record, &grant)
-                .await
-                .map_err(|error| Error::Unavailable(format!("actor purge: {error}")))?;
-            match self
-                .api
-                .delete(id, revision, &format!("purge:{id}"))
-                .await?
-            {
-                Put::Committed { revision } => {
-                    self.directory.observe(revision);
-                    return Ok(revision);
-                }
-                Put::Conflict { head } => floor = head,
-            }
-        }
-        Err(Error::Contended)
-    }
-
-    /// The tenant's active namespaces in ID order, with the lowest revision among the ranges read, each at least at
+    /// The tenant's namespaces in ID order, with the lowest revision among the ranges read, each at least at
     /// `min_revision`.
     pub async fn list(&self, tenant: &str, min_revision: u64) -> Result<(Vec<Record>, u64), Error> {
         let listed = self
             .scan(min_revision)
             .await
             .map(|(mut records, revision)| {
-                records.retain(|r| r.tenant == tenant && admit_open(r).is_ok());
+                records.retain(|r| r.tenant == tenant);
                 (records, revision)
             });
         self.count("list", listed)
@@ -553,11 +467,6 @@ pub fn routes(directory: Arc<Directory>) -> Router {
         .route(
             "/client/v4/accounts/{tenant}/storage/kv/namespaces/{id}",
             get(read).put(rename).delete(delete),
-        )
-        // Not in Cloudflare's API, which purges on its own schedule.
-        .route(
-            "/client/v4/accounts/{tenant}/storage/kv/namespaces/{id}/purge",
-            post(purge),
         )
         .with_state(directory)
 }
@@ -635,7 +544,7 @@ async fn read(
         .get(&id, query.min_revision)
         .await
         .and_then(|(record, revision)| {
-            if record.tenant == tenant && admit_open(&record).is_ok() {
+            if record.tenant == tenant {
                 Ok(namespace(&record, revision))
             } else {
                 Err(Error::NotFound)
@@ -666,17 +575,9 @@ async fn delete(
 ) -> Response {
     let deleted = directory.delete(&tenant, &id).await;
     reply(
-        deleted.map(|(_, revision)| json!({ "revision": revision })),
+        deleted.map(|revision| json!({ "revision": revision })),
         None,
     )
-}
-
-async fn purge(
-    State(directory): State<Arc<Directory>>,
-    Path((tenant, id)): Path<(String, String)>,
-) -> Response {
-    let purged = directory.purge(&tenant, &id).await;
-    reply(purged.map(|revision| json!({ "revision": revision })), None)
 }
 
 async fn list(

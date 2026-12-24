@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use bedrock_lib::deploy::Limit;
 use bedrock_lib::volume as pb;
 use futures_util::future::BoxFuture;
 use prost::bytes::Bytes;
@@ -46,6 +47,8 @@ pub struct TestSandbox {
     pub refuses_compiled: AtomicBool,
     /// Whether the launched bundles' process has died.
     pub dead: Arc<AtomicBool>,
+    /// While set, the bundles' process is over its memory limit: it is gone, and every launch stops at it.
+    pub over_limit: Arc<AtomicBool>,
 }
 
 /// What [`TestSandbox`] compiles `code` to for `date`; it launches no other compiled bytes.
@@ -89,16 +92,23 @@ impl Sandbox for TestSandbox {
         if bundle.compiled.is_some() {
             self.compiled_launches.fetch_add(1, Ordering::SeqCst);
         }
-        Ok(Arc::new(Launched(code, self.dead.clone())))
+        if self.over_limit.load(Ordering::SeqCst) {
+            return Err(Error::Limit(Limit::Memory));
+        }
+        Ok(Arc::new(Launched(
+            code,
+            self.dead.clone(),
+            self.over_limit.clone(),
+        )))
     }
 }
 
-struct Launched(Code, Arc<AtomicBool>);
+struct Launched(Code, Arc<AtomicBool>, Arc<AtomicBool>);
 
 #[async_trait]
 impl Loaded for Launched {
     fn alive(&self) -> bool {
-        !self.1.load(Ordering::SeqCst)
+        !self.1.load(Ordering::SeqCst) && !self.2.load(Ordering::SeqCst)
     }
 
     async fn call(

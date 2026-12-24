@@ -162,7 +162,10 @@ on the existing progress interval rather than restarting healthy streams.
 A storage rebuild (#23 / B-22) recreates a quarantined dataset's engine empty and asks
 the session to recover that dataset's scopes at once (`Rebuilder`). Like a local failure,
 the scope drains its old subscription; it is ready again only after a fresh validated
-bootstrap and its recovered confirmation (`LoseLocal`, `ReadyNotLost`).
+bootstrap and its recovered confirmation (`LoseLocal`, `ReadyNotLost`). The model's `lost` is stored: the wipe
+commits the quarantine record with the empty state, and only a validated rebuild removes it, so an abandoned rebuild
+or a restart cannot forget it (#227). A second record, that the engine was once emptied, stays: such an engine no longer
+knows which ranges it held, so a range it opens without stored progress recovers instead of starting as new.
 
 ### Sibling interests
 

@@ -98,6 +98,11 @@ pub trait Instance: Send {
     /// When the next actor event reached this host: its wall-time limit counts its wait at the input gate.
     fn arrived(&mut self, _at: tokio::time::Instant) {}
 
+    /// How long a request may wait at the input gate and run, counted from when it arrived.
+    fn wall(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Every actor event shares the host's input/output gate. Effects are borrowed for this event only.
     async fn event(&mut self, event: Event, _sockets: &mut Context<'_>) -> Result<Vec<u8>, Error> {
         match event {

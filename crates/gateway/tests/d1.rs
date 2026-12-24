@@ -17,7 +17,7 @@ use bedrock_lib::admin::Admin;
 use bedrock_lib::auth::{self, ApiKey};
 use bedrock_lib::cdn::WriteApi;
 use bedrock_lib::client::{Client, Location};
-use bedrock_lib::d1::{self, Database, State as DatabaseState};
+use bedrock_lib::d1::{self, Database};
 use bedrock_lib::ratelimit::{Limiter, Metrics, Policy};
 use bedrock_lib::relays::client::Proven;
 use bedrock_lib::replication::pb;
@@ -46,6 +46,8 @@ struct Cluster {
     lost: usize,
     /// How the next purges end instead of deleting the actor: a gRPC code, or an HTTP status from an older host.
     purges: Vec<Result<u32, tonic::Code>>,
+    /// How long a purge takes.
+    slow: std::time::Duration,
     /// Every event the compute host took.
     events: Vec<(vpb::Actor, vpb::HttpRequest)>,
 }
@@ -181,8 +183,10 @@ impl vpb::actors_server::Actors for Fake {
     ) -> Result<Response<vpb::InvokeReply>, Status> {
         let request = request.into_inner();
         let event = vpb::HttpRequest::decode(request.payload.as_slice()).unwrap();
+        self.lock().events.push((request.actor.unwrap(), event));
+        let slow = self.lock().slow;
+        tokio::time::sleep(slow).await;
         let mut cluster = self.lock();
-        cluster.events.push((request.actor.unwrap(), event));
         let mut reply = vpb::InvokeReply {
             holder: Some(vpb::Holder {
                 cell: "c1".into(),
@@ -191,7 +195,7 @@ impl vpb::actors_server::Actors for Fake {
             ..Default::default()
         };
         let mut status = 200;
-        if d1::purge_revision(&request.payload).is_some() {
+        if d1::purge_of(&request.payload).is_some() {
             match cluster.purges.pop() {
                 Some(Err(code)) => {
                     reply.code = code as i32;
@@ -440,7 +444,7 @@ async fn a_key_is_refused_before_anything_is_read_or_run() {
         );
     }
     assert_eq!(h.fake.events(), [], "a refused request reached the actor");
-    assert!(h.fake.record(&id).unwrap().active());
+    assert!(h.fake.record(&id).is_some());
 
     // The tenant's own limit answers in the envelope too.
     let slow = h.owner("slow");
@@ -512,7 +516,7 @@ async fn databases_are_created_listed_and_deleted_only_by_their_owner() {
     let (owner, other) = (h.owner("t1"), h.owner("t2"));
     let id = h.created(&owner, "orders").await;
     let record = h.fake.record(&id).unwrap();
-    assert_eq!((record.owner.as_str(), record.active()), ("t1", true));
+    assert_eq!(record.owner, "t1");
     for name in ["users", "logs"] {
         h.created(&owner, name).await;
     }
@@ -568,7 +572,7 @@ async fn databases_are_created_listed_and_deleted_only_by_their_owner() {
         let path = format!("{theirs}/{id}");
         assert_eq!(h.call(method, &path, &other, json!({})).await.0, 404);
     }
-    assert!(h.fake.record(&id).unwrap().active());
+    assert!(h.fake.record(&id).is_some());
     assert_eq!(h.fake.events(), []);
 
     let (status, deleted) = h.call("DELETE", &one, &owner, json!({})).await;
@@ -606,7 +610,6 @@ async fn an_unreadable_record_fails_only_its_own_tenant() {
             owner: "t2".into(),
             name: "orders".into(),
             created_at,
-            ..Default::default()
         };
         let entry = (d1::key(&id).unwrap(), unreadable.encode_to_vec());
         h.fake.lock().versions[1].extend([entry]);
@@ -623,7 +626,7 @@ async fn an_unreadable_record_fails_only_its_own_tenant() {
 }
 
 #[tokio::test]
-async fn an_interrupted_delete_hides_the_database_and_its_retry_finishes() {
+async fn an_interrupted_delete_keeps_the_record_and_its_retry_finishes() {
     let h = harness(true).await;
     let owner = h.owner("t1");
     let id = h.created(&owner, "orders").await;
@@ -633,18 +636,38 @@ async fn an_interrupted_delete_hides_the_database_and_its_retry_finishes() {
     for _ in 0..2 {
         let (status, body) = h.call("DELETE", &one, &owner, json!({})).await;
         assert_eq!((status, &body["success"]), (503, &json!(false)));
-        let record = h.fake.record(&id).expect("kept until the actor is deleted");
-        assert_eq!(record.state, DatabaseState::Deleting as i32);
-        assert_eq!(h.call("GET", &one, &owner, json!({})).await.0, 404);
-        let (_, listed) = h.call("GET", ROOT, &owner, json!({})).await;
-        assert_eq!(listed["result"], json!([]));
-        h.fake.events();
-        let query = format!("{one}/query");
-        assert_eq!(h.call("POST", &query, &owner, json!({})).await.0, 404);
-        assert_eq!(h.fake.events(), []);
+        // The record stays until the actor is deleted, and with it the name.
+        assert!(h.fake.record(&id).is_some());
+        assert_eq!(h.call("GET", &one, &owner, json!({})).await.0, 200);
+        assert_eq!(h.create("t1", &owner, "orders").await.0, 400);
     }
     assert_eq!(h.call("DELETE", &one, &owner, json!({})).await.0, 200);
     assert_eq!(h.fake.record(&id), None);
+}
+
+#[tokio::test]
+async fn a_client_that_disconnects_does_not_stop_its_delete() {
+    let h = harness(true).await;
+    let owner = h.owner("t1");
+    let id = h.created(&owner, "orders").await;
+    h.fake.lock().slow = std::time::Duration::from_millis(500);
+    let request = format!(
+        "DELETE {ROOT}/{id} HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: Bearer {owner}\r\n\r\n"
+    );
+    let mut stream = tokio::net::TcpStream::connect(&h.address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let wait = std::time::Duration::from_millis(10);
+    while h.fake.lock().events.is_empty() {
+        tokio::time::sleep(wait).await;
+    }
+    drop(stream);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while h.fake.record(&id).is_some() {
+            tokio::time::sleep(wait).await;
+        }
+    })
+    .await
+    .expect("the record is removed");
 }
 
 #[tokio::test]
@@ -658,9 +681,13 @@ async fn lagging_replicas_and_lost_acknowledgments_change_no_answer() {
     assert_eq!(status, 400, "a duplicate the replica does not show yet");
     let one = format!("{ROOT}/{id}");
     assert_eq!(h.call("GET", &one, &owner, json!({})).await.0, 404);
+    // Nor can it be deleted until the replica shows it.
+    assert_eq!(h.call("DELETE", &one, &owner, json!({})).await.0, 404);
+    h.fake.lock().lag = 0;
     assert_eq!(h.call("DELETE", &one, &owner, json!({})).await.0, 200);
     assert_eq!(h.fake.record(&id), None);
-    // The replica still shows the deletion under way, so a repeat finishes it once more.
+    h.fake.lock().lag = 1;
+    // The replica still shows the record, so a repeat finishes it once more.
     assert_eq!(h.call("DELETE", &one, &owner, json!({})).await.0, 200);
     assert_eq!(h.fake.record(&id), None);
 
@@ -671,7 +698,7 @@ async fn lagging_replicas_and_lost_acknowledgments_change_no_answer() {
     let (_, listed) = h.call("GET", ROOT, &owner, json!({})).await;
     assert_eq!(names(&listed), ["users"]);
     assert_eq!(listed["result"][0]["uuid"], json!(id));
-    // So is a deletion's mark.
+    // A removal that commits without an acknowledgment is found done.
     h.fake.lock().lost = 1;
     let one = format!("{ROOT}/{id}");
     assert_eq!(h.call("DELETE", &one, &owner, json!({})).await.0, 200);

@@ -454,3 +454,83 @@ fn a_damaged_quarantine_listing_does_not_stop_its_rebuild() {
     engine.restore(&*empty.snapshot().unwrap()).unwrap();
     assert!(health.recovered("a", ENGINE));
 }
+
+#[cfg(not(madsim))] // the test needs a second thread
+/// An engine where `on_release` runs just before a batch that removes the quarantine record commits.
+struct Releasing {
+    inner: MemoryEngine,
+    on_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[cfg(not(madsim))]
+impl StorageEngine for Releasing {
+    fn get(&self, key: &[u8]) -> StorageResult<Option<Vec<u8>>> {
+        self.inner.get(key)
+    }
+    fn scan(&self, range: &KeyRange) -> StorageResult<Scan<'_>> {
+        self.inner.scan(range)
+    }
+    fn write(&self, batch: WriteBatch) -> StorageResult<()> {
+        if batch.revisions.get(QUARANTINED) == Some(&None)
+            && let Some(hook) = self.on_release.lock().unwrap().take()
+        {
+            hook();
+        }
+        self.inner.write(batch)
+    }
+    fn revision(&self, name: &str) -> StorageResult<Option<u64>> {
+        self.inner.revision(name)
+    }
+    fn snapshot(&self) -> StorageResult<Box<dyn Snapshot + '_>> {
+        self.inner.snapshot()
+    }
+    fn restore(&self, from: &dyn Snapshot) -> StorageResult<()> {
+        self.inner.restore(from)
+    }
+    fn disk_usage(&self) -> StorageResult<u64> {
+        self.inner.disk_usage()
+    }
+    fn health(&self) -> StorageResult<()> {
+        self.inner.health()
+    }
+}
+
+/// #227: damage found while a finished rebuild removed its record had its own record removed too, so a restart before the
+/// next rebuild trusted the engine.
+#[cfg(not(madsim))]
+#[test]
+#[allow(clippy::disallowed_methods)] // the race needs a second thread; nothing here is simulated
+fn releasing_a_quarantine_keeps_the_record_of_damage_found_meanwhile() {
+    let health = StorageHealth::new(&Admin::new());
+    let disk = Arc::new(Releasing {
+        inner: MemoryEngine::new("a"),
+        on_release: Mutex::new(None),
+    });
+    let engine = health.wrap_replication("a", ENGINE, disk.clone());
+    engine.put(b"first", b"v").unwrap();
+    engine.put(b"later", b"v").unwrap();
+    disk.inner.corrupt(b"first");
+    assert!(engine.get(b"first").is_err());
+    assert!(health.rebuilding("a", ENGINE));
+    engine.put(b"first", b"v").unwrap();
+    disk.inner.corrupt(b"later");
+
+    let (done, reader_done) = std::sync::mpsc::channel();
+    let reader = engine.clone();
+    *disk.on_release.lock().unwrap() = Some(Box::new(move || {
+        std::thread::spawn(move || {
+            let read = reader.get(b"later");
+            done.send(read.is_err()).unwrap();
+        });
+        // Long enough for the reader to record the damage first, unless the release holds it off.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }));
+    let _ = release(engine.as_ref());
+    assert!(reader_done.recv().unwrap(), "the damage was found");
+
+    assert!(!health.recovered("a", ENGINE));
+    assert_eq!(disk.inner.revision(QUARANTINED), Ok(Some(WHOLE)));
+    // Once it is known, the record cannot be removed at all.
+    assert!(release(engine.as_ref()).is_err());
+    assert_eq!(disk.inner.revision(QUARANTINED), Ok(Some(WHOLE)));
+}

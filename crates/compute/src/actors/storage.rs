@@ -82,6 +82,11 @@ impl Storage {
         !self.0.fenced.load(Ordering::Relaxed) && self.0.writer.serving()
     }
 
+    /// Gives this storage up: an op still in its quorum has outlived its event.
+    pub(crate) fn fence(&self) {
+        drop(Barrier(&self.0));
+    }
+
     pub(crate) async fn wait_stopped(&self) {
         let changed = self.0.fenced_changed.notified();
         tokio::pin!(changed);

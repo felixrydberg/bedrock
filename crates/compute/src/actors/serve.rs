@@ -117,7 +117,7 @@ impl Actors {
         self
     }
 
-    /// Enables namespace administrative lifecycle admission against the authoritative directory.
+    /// Lets this host delete KV, D1 and cron actors, once the record read through `directory` admits it.
     pub fn with_kv(mut self, directory: Arc<bedrock_lib::kv::DirectoryView>) -> Self {
         self.kv = Some(directory);
         self
@@ -156,16 +156,17 @@ impl Actors {
         Ok(())
     }
 
+    /// A KV actor is deleted only for its tenant, and only while its record exists at the revision management read or
+    /// later.
     async fn admit_purge(
         &self,
         actor: &pb::Actor,
         request: &bedrock_lib::kv::Request,
     ) -> Result<(), Status> {
-        use bedrock_lib::kv;
         let directory = self
             .kv
             .as_ref()
-            .ok_or_else(|| Status::unimplemented("KV lifecycle admission is not configured"))?;
+            .ok_or_else(|| Status::unimplemented("KV purges are not configured"))?;
         if request.operation != Some(kv::request::Operation::Purge(true)) {
             return Err(Status::invalid_argument("invalid purge request"));
         }
@@ -177,34 +178,20 @@ impl Actors {
                 "namespace belongs to another tenant",
             ));
         }
-        if request.purge_grant.len() != 32
-            || record.purge_grant_hash.is_empty()
-            || kv::purge_grant_hash(&request.purge_grant) != record.purge_grant_hash
-        {
-            return Err(Status::permission_denied(
-                "namespace-management purge grant required",
-            ));
-        }
-        if record.state != kv::Lifecycle::Deleting as i32
-            || record.deleting_at == 0
-            || record
-                .deleting_at
-                .saturating_add(kv::PURGE_GRACE.as_millis() as u64)
-                > bedrock_lib::wall_ms()
-        {
-            return Err(Status::failed_precondition(
-                "namespace purge grace has not elapsed",
-            ));
-        }
         crate::builtin::verify_kv_actor(&directory.client, actor, &record).await
     }
 
-    async fn admit_d1_purge(&self, actor: &pb::Actor, revision: u64) -> Result<(), Status> {
+    async fn admit_d1_purge(
+        &self,
+        actor: &pb::Actor,
+        owner: &str,
+        revision: u64,
+    ) -> Result<(), Status> {
         let directory = self
             .kv
             .as_ref()
             .ok_or_else(|| Status::unimplemented("D1 purges are not configured"))?;
-        d1::admit_purge(&directory.client, &actor.id, revision).await
+        d1::admit_purge(&directory.client, &actor.id, owner, revision).await
     }
 
     /// Deletes `actor` once `admitted`, answering `payload`, or names the live holder that must do it.
@@ -215,12 +202,7 @@ impl Actors {
         payload: Vec<u8>,
     ) -> pb::InvokeReply {
         if let Err(error) = admitted {
-            return pb::InvokeReply {
-                holder: Some(self.holder.clone()),
-                code: error.code() as i32,
-                message: error.message().into(),
-                ..Default::default()
-            };
+            return refused(&self.holder, error);
         }
         match self.host.delete(actor).await {
             Ok(()) => pb::InvokeReply {
@@ -249,6 +231,10 @@ fn failed(holder: &pb::Holder, error: Error) -> pb::InvokeReply {
         Error::Handler(detail) => Status::aborted(detail),
         Error::Limit(limit) => Status::new(limit.code(), limit.message()),
     };
+    refused(holder, status)
+}
+
+fn refused(holder: &pb::Holder, status: Status) -> pb::InvokeReply {
     pb::InvokeReply {
         holder: Some(holder.clone()),
         code: status.code() as i32,
@@ -273,9 +259,9 @@ impl pb::actors_server::Actors for Actors {
             .actor
             .ok_or_else(|| Status::invalid_argument("missing actor"))?;
         if actor == d1::actor(&actor.id)
-            && let Some(revision) = d1::purge_revision(&request.payload)
+            && let Some((owner, revision)) = d1::purge_of(&request.payload)
         {
-            let admitted = self.admit_d1_purge(&actor, revision).await;
+            let admitted = self.admit_d1_purge(&actor, &owner, revision).await;
             let done = pb::HttpResponse {
                 status: 200,
                 ..Default::default()
@@ -303,39 +289,17 @@ impl pb::actors_server::Actors for Actors {
             && cron.delete
         {
             let admitted = self.admit_cron_delete(&actor, &cron).await;
-            let reply = match admitted {
-                Ok(()) => match self.host.delete(&actor).await {
-                    Ok(()) => pb::InvokeReply {
-                        holder: Some(self.holder.clone()),
-                        ..Default::default()
-                    },
-                    Err(Error::Redirect(holder)) => pb::InvokeReply {
-                        holder: Some(holder),
-                        redirect: true,
-                        ..Default::default()
-                    },
-                    Err(error) => failed(&self.holder, error),
-                },
-                Err(error) => pb::InvokeReply {
-                    holder: Some(self.holder.clone()),
-                    code: error.code() as i32,
-                    message: error.message().into(),
-                    ..Default::default()
-                },
-            };
-            return Ok(Response::new(reply));
+            return Ok(Response::new(
+                self.purge(&actor, admitted, Vec::new()).await,
+            ));
         }
         let operation = event.as_ref().and_then(|kv| kv.operation.as_ref());
         // Taken before the wake and event locks, and held until the event is over.
         let _place = match self.admission.place(&actor.namespace, operation) {
             Ok(place) => place,
             Err(busy) => {
-                return Ok(Response::new(pb::InvokeReply {
-                    holder: Some(self.holder.clone()),
-                    code: tonic::Code::ResourceExhausted as i32,
-                    message: busy.into(),
-                    ..Default::default()
-                }));
+                let busy = Status::resource_exhausted(busy);
+                return Ok(Response::new(refused(&self.holder, busy)));
             }
         };
         // Its bytes need not stay in memory while the event waits.
@@ -365,7 +329,10 @@ impl pb::actors_server::Actors for Actors {
                 redirect: true,
                 ..Default::default()
             },
-            // A purged database's tombstone. Its record may still be active in a replica that lags.
+            // A purged namespace's or database's actor. Its record may remain, or still be in a replica that lags.
+            Err(Error::Volume(volume::Error::Deleted)) if actor.kind == Kind::Kv as i32 => {
+                refused(&self.holder, Status::not_found("namespace not found"))
+            }
             Err(Error::Volume(volume::Error::Deleted)) if actor.kind == Kind::D1 as i32 => {
                 pb::InvokeReply {
                     holder: Some(self.holder.clone()),
