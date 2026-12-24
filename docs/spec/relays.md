@@ -119,6 +119,9 @@ checks that each target is the writer's head when it is fixed, and that a subscr
 namespace through its target (#224). Bug `unheard` takes an unknown head for 0, `floor` takes the end of the relay's cache for
 it, and `early` does not wait for the acknowledgements. That a known head comes from the current follow is checked in
 follows.tla (`KnownFromFollow`, bug `unnumbered`).
+A subscriber that loses its storage clears the target at once in the model, but in the code only when its recovery's follow
+reaches the relay: nothing is acknowledged in between, so an unreached target stays unreached, and a reached one is the same
+as a report just before the loss.
 `Split` keeps one part of a followed range, still reported ready, with its coverage only if that was validated.
 It does not prove payload routing, Rust correctness, disk checksums, fairness,
 resource limits, or the complete B-23 gate. Implementation tests must cover those.
