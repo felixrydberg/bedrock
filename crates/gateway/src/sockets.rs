@@ -607,6 +607,7 @@ impl Sockets {
                             ping
                         };
                     tokio::select! {
+                        biased;
                         () = notify.notified() => {},
                         () = tokio::time::sleep_until(due) => {},
                     }
