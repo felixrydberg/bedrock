@@ -890,11 +890,11 @@ mod handlers {
     }
 
     /// The log, read through `holder`.
-    async fn log(fixture: &Fixture, holder: usize) -> String {
+    async fn log(fixture: &Fixture, holder: usize) -> Result<String, Error> {
         fetch(fixture, holder, "GET").await
     }
 
-    async fn fetch(fixture: &Fixture, holder: usize, method: &str) -> String {
+    async fn fetch(fixture: &Fixture, holder: usize, method: &str) -> Result<String, Error> {
         let request = pb::InvokeRequest {
             owner: "tenant".into(),
             payload: pb::HttpRequest {
@@ -904,10 +904,10 @@ mod handlers {
             .encode_to_vec(),
             ..Default::default()
         };
-        let awake = fixture.hosts[holder].acquire(&actor()).await.unwrap();
-        let reply = awake.request(request).await.unwrap();
+        let awake = fixture.hosts[holder].acquire(&actor()).await?;
+        let reply = awake.request(request).await?;
         let reply = pb::HttpResponse::decode(reply.as_slice()).unwrap();
-        String::from_utf8(reply.body).unwrap()
+        Ok(String::from_utf8(reply.body).unwrap())
     }
 
     /// The socket ends without another frame.
@@ -921,15 +921,19 @@ mod handlers {
         );
     }
 
-    /// Waits for `text` in the log, as a terminal event is not answered to the client.
+    /// Waits for `text` in the log: a terminal event is not answered to the client, and a new holder may have to wait
+    /// for the old one's lease.
     async fn logged(fixture: &Fixture, holder: usize, text: &str) -> String {
-        let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(5);
+        let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(15);
         loop {
             let log = log(fixture, holder).await;
-            if log.contains(text) {
-                return log;
+            match log {
+                Ok(log) if log.contains(text) => return log,
+                log => assert!(
+                    bedrock_lib::monotonic_now() < deadline,
+                    "no {text}: {log:?}"
+                ),
             }
-            assert!(bedrock_lib::monotonic_now() < deadline, "no {text}: {log}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
@@ -957,7 +961,10 @@ mod handlers {
         wait_asleep(&fixture, 0).await;
         say(&mut a, "two").await;
         receive(&mut a, "v1:2:one").await;
-        assert_eq!(fetch(&fixture, 0, "POST").await, r#"[["one"],["two"]]"#);
+        assert_eq!(
+            fetch(&fixture, 0, "POST").await.unwrap(),
+            r#"[["one"],["two"]]"#
+        );
         receive(&mut a, "all:two").await;
         receive(&mut b, "all:").await;
         // So can an alarm and a method call.
@@ -985,15 +992,20 @@ mod handlers {
         ends(&mut c).await;
         logged(&fixture, 0, "left:").await;
 
-        // The holder stops in the middle of a handler: the message is not replayed, and the write it had
+        // The holder loses its lease in the middle of a handler: the message is not replayed, and the write it had
         // acknowledged is in the volume, where another holder finds it once.
         say(&mut b, "hang").await;
         hung.notified().await;
-        let _ = fixture.hosts[0].delete(&actor()).await;
+        for slot in &fixture.volumes_online[..2] {
+            slot.store(false, Ordering::SeqCst);
+        }
         ends(&mut b).await;
+        for slot in &fixture.volumes_online[..2] {
+            slot.store(true, Ordering::SeqCst);
+        }
         fixture.publish_second_holder();
-        let left = logged(&fixture, 1, "left:three").await;
-        assert_eq!(left.matches("hang").count(), 1, "{left}");
+        let found = logged(&fixture, 1, "hang").await;
+        assert_eq!(found.matches("hang").count(), 1, "{found}");
 
         // A reply whose event's write finds no quorum never leaves, though the handler ignores the failure.
         let mut d = connect(&fixture.gateways[1].address).await;

@@ -1124,7 +1124,8 @@ impl Instance for Running {
                         Ok(Vec::new())
                     }
                     Event::Socket(event) => {
-                        self.run(Call::Socket(event), Vec::new()).await?;
+                        // Boxed, as the other two are: it would make every event's future larger.
+                        Box::pin(self.run(Call::Socket(event), Vec::new())).await?;
                         Ok(Vec::new())
                     }
                 }
