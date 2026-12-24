@@ -11,7 +11,7 @@
 //! Gateways, then the target region's, listed in Quicksilver at [`gateways_key`]. The caller holds no table of the
 //! target cell; a read in its own cell goes to the holder directly, as before.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -144,15 +144,16 @@ struct RefreshLabels {
 /// directory write commits once a majority logged it, and an answer is current only once its relay applied its whole
 /// log, so one of them holds every write committed before this asks: lagging relays cannot hide an owner
 /// (`docs/spec/cell.tla` CurrentStart, #107 / B-66). All are asked at once, and the first majority is enough: a relay that
-/// does not answer costs no time.
+/// does not answer costs no time. A relay listed twice counts once.
 pub async fn newest_table(
     peers: &Arc<Peers>,
     relays: &[String],
     service: &str,
 ) -> Option<Arc<Table>> {
+    let relays: BTreeSet<&String> = relays.iter().collect();
     let mut asked: FuturesUnordered<_> = (relays.iter())
         .map(|relay| {
-            let client = Client::ephemeral(peers.clone(), vec![relay.clone()]);
+            let client = Client::ephemeral(peers.clone(), vec![(*relay).clone()]);
             async move { client.routes(service, None).await }
         })
         .collect();

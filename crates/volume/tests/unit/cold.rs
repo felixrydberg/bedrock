@@ -2122,7 +2122,7 @@ async fn a_deleted_namespace_does_not_hold_up_another_tenants_flush() {
             at_ms: 1,
         }])
         .unwrap();
-    n.store.erase(&[], objects).unwrap();
+    assert!(n.store.erase(&[], objects).unwrap().failed.is_none());
     assert_eq!(n.store.expired(0, 0, 2, 1000).unwrap().len(), objects);
     let other = write("other", 0);
     let left = || {

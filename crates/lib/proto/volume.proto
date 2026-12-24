@@ -166,10 +166,13 @@ message Import { uint64 epoch = 1; uint64 seq = 2; optional uint64 alarm_ms = 3;
 // Records whose hash lies in `[start, end)`, `end` 0 meaning 2⁶⁴, after the raw key `after`. With `seal` (a range
 // handoff) the answering node must be the range's `leaving` owner, and it first seals the span: from then on it refuses
 // reservations, claims and appends there, so the copy holds every promise it gave.
-message RepairRequest { uint64 start = 1; uint64 end = 2; bytes after = 3; uint32 limit = 4; bool seal = 5; }
+// `closed_after`: also answer the closed namespaces after this one, in name order; empty for the first (#245).
+message RepairRequest {
+  uint64 start = 1; uint64 end = 2; bytes after = 3; uint32 limit = 4; bool seal = 5; optional string closed_after = 6;
+}
 message Record { bytes key = 1; bytes value = 2; }
 // `repaired`: the parts of the span where an actor the node has no record of starts repaired (S-06).
-// `closed`: in the first page, every Durable Object namespace the answering node closed (#245).
+// `closed`: a page of the Durable Object namespaces the answering node closed (#245). `more`: records or marks are left.
 message RepairReply {
   repeated Record records = 1; bool more = 2; repeated HashSpan repaired = 3; repeated Closed closed = 4;
 }

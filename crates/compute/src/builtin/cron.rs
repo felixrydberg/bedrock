@@ -193,6 +193,7 @@ impl Instance for Cron {
                     worker: state.worker.clone(),
                     deployment: deployment.clone(),
                     min_revision: state.revision,
+                    owner: None,
                 })
                 .await;
             let worker = match started {

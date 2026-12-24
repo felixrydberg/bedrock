@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bedrock_lib::client::newest_table;
@@ -17,7 +18,7 @@ pub async fn close(
     cell: &str,
     namespace: &str,
 ) -> Result<bool, Status> {
-    if relays.len() < 3 {
+    if relays.iter().collect::<BTreeSet<_>>().len() < 3 {
         return Err(Status::failed_precondition(
             "closing a namespace needs all three of the cell's relays configured",
         ));

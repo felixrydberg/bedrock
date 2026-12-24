@@ -66,6 +66,8 @@ use bedrock_lib::client::{Client, gateways_key};
 use bedrock_lib::d1;
 use bedrock_lib::datasets::capabilities::VOLUME;
 use bedrock_lib::node::{ApiConfig, NodeConfig, RelayConfig, ServiceConfig};
+use bedrock_lib::queue;
+use bedrock_lib::records;
 use bedrock_lib::replication::pb as rpb;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
@@ -193,8 +195,9 @@ impl Instance for Object {
     }
 
     async fn alarm(&mut self, _at: u64) -> Result<(), Error> {
-        self.storage.commit_with_alarm(Vec::new(), None).await?;
+        // Counted before the commit, which a closed namespace refuses.
         self.alarms.lock().unwrap().push(self.name.clone());
+        self.storage.commit_with_alarm(Vec::new(), None).await?;
         Ok(())
     }
 }
@@ -336,10 +339,10 @@ fn batch(n: u64) -> Json {
     json!({ "batch": batch })
 }
 
-/// Each volume disk's claim record of `actor`.
+/// Each volume disk's claim record of `actor`, on the node that joins a scenario later as well.
 fn claims(disks: &Disks, actor: &pb::Actor) -> Vec<pb::ClaimRecord> {
     let key = store::claim_key(&store::Actor::new(actor).unwrap());
-    (0..VOLUMES.len())
+    (0..=VOLUMES.len())
         .filter_map(|i| {
             let bytes = disks
                 .get(format!("/data/volume-{i}").as_ref(), "volume")?
@@ -660,7 +663,7 @@ async fn atomicity() -> Vec<String> {
 
             // A database answers 404 once its record is gone.
             until("delete", Duration::from_secs(60), || async {
-                d1::remove(&writes(), &id).await.ok()?;
+                records::remove::<d1::Database>(&writes(), &id).await.ok()?;
                 Some(())
             })
             .await;
@@ -864,7 +867,59 @@ async fn delete_databases(
         .unwrap_err();
     assert_eq!(overtaken.code(), tonic::Code::NotFound);
     trace.push("an interrupted delete finished".to_owned());
+    delete_a_queue(&client).await;
     trace
+}
+
+/// A queue's delete takes the same way (#264): from the Gateway's public API to the host that holds its message.
+async fn delete_a_queue(client: &Client) {
+    let minute = Duration::from_secs(60);
+    let all = [
+        bedrock_gateway::queues::READ,
+        bedrock_gateway::queues::WRITE,
+    ];
+    let key = api_key(OWNER, &all, auth::Status::Active).await;
+    let root = format!("{OWNER}/queues");
+    let id = until("queue create", minute, || async {
+        let body = json!({ "queue_name": "jobs" });
+        let (status, created) = call("POST", &root, &key, body).await?;
+        (status == 200).then(|| created["result"]["queue_id"].as_str().unwrap().to_owned())
+    })
+    .await;
+    let message = queue::Message {
+        id: "1".into(),
+        content_type: queue::ContentType::Text as i32,
+        delay_s: None,
+        body: b"kept until the delete".to_vec(),
+    };
+    let send = queue::Request {
+        op: Some(queue::Op::Send(queue::Send {
+            owner: OWNER.into(),
+            messages: vec![message],
+        })),
+    }
+    .encode_to_vec();
+    until("a send", minute, || async {
+        bedrock_compute::bindings::call(client, queue::actor(&id), send.clone())
+            .await
+            .ok()
+    })
+    .await;
+
+    let path = format!("{root}/{id}");
+    until("the queue's delete", minute, || async {
+        let (status, _) = call("DELETE", &path, &key, Json::Null).await?;
+        (status == 200).then_some(())
+    })
+    .await;
+    let gone = bedrock_compute::bindings::call(client, queue::actor(&id), send.clone()).await;
+    assert_eq!(gone.unwrap_err().code(), tonic::Code::NotFound);
+    // The Gateway's replica may still have the record.
+    until("the queue to be gone", minute, || async {
+        let (status, _) = call("GET", &path, &key, Json::Null).await?;
+        (status == 404).then_some(())
+    })
+    .await;
 }
 
 /// Creates `owner`'s database `name` through the public API, with one table and one row.
@@ -1456,14 +1511,17 @@ async fn delete_namespaces(
     trace
 }
 
-#[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // A fresh test thread resets the simulator's seeded std map hashing.
 fn run<F: Future<Output = Vec<String>> + 'static>(seed: u64, scenario: fn() -> F) -> Vec<String> {
-    std::thread::spawn(move || {
-        let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
-        runtime.set_time_limit(Duration::from_secs(900));
-        runtime.block_on(Box::pin(scenario()))
-    })
-    .join()
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
+            runtime.set_time_limit(Duration::from_secs(900));
+            runtime.block_on(Box::pin(scenario()))
+        })
+        .unwrap()
+        .join()
     .unwrap_or_else(|failure| {
         eprintln!(
             "Replay: BEDROCK_D1_SEED={seed} RUSTFLAGS=\"--cfg madsim\" cargo test -p bedrock-sim --test d1 -- --nocapture"

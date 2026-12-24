@@ -272,6 +272,8 @@ async fn a_silent_relay_does_not_hold_up_the_newest_table() {
         2
     );
     assert!(newest_table(&peers, &relays[2..], "volume").await.is_none());
+    let twice = [relays[1].clone(), relays[1].clone(), relays[3].clone()];
+    assert!(newest_table(&peers, &twice, "volume").await.is_none());
 }
 
 /// Cell relays apply the view separately; a caller that needs a newer table asks past one that lags.

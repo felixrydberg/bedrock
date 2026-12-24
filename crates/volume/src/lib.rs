@@ -21,6 +21,7 @@ use bedrock_lib::placement::{Directory, State, ranges};
 use bedrock_lib::replication::pb::RangeSize;
 use bedrock_lib::s3::S3Config;
 use bedrock_lib::storage::StorageEngine;
+use prometheus_client::metrics::gauge::Gauge;
 use serde::Deserialize;
 
 #[derive(Clone, Deserialize)]
@@ -106,6 +107,7 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
     )
     .map_err(|e| ConfigError(format!("reading the store: {e}")))?;
     let directory = service.directory.clone();
+    let overlay = service.object_overlay();
     let (members, target) = membership::View::new(VOLUME, &node.location.cell);
     let tls = bedrock_lib::transport::tls::start(node, VOLUME, &admin).await?;
     let peers = Arc::new(bedrock_lib::transport::Peers::new(&admin).with_tls(tls.clone()));
@@ -193,7 +195,7 @@ pub async fn run(config: impl Into<VolumeConfig>) -> Result<(), ConfigError> {
     let assignments = Arc::new(std::sync::RwLock::new(None));
     let mut alarming = std::pin::pin!(alarm_loop(alarms, assignments.clone()));
     let (held_tx, mut held_rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut erasing = std::pin::pin!(erase(store.clone()));
+    let mut erasing = std::pin::pin!(erase(store.clone(), overlay));
     let mut repairing = std::pin::pin!(repairs(repair, assignments.clone(), held_tx));
     let mut published = Vec::new();
     let mut shutdown = std::pin::pin!(node::shutdown_signal());
@@ -271,37 +273,55 @@ async fn flush(cold: Arc<cold::Cold>, directory: Arc<std::sync::RwLock<Directory
 /// Actors one page of [`erase`] looks at.
 const ERASE_PAGE: usize = 64;
 
+/// How long after a pass of [`erase`] that failed the next one starts.
+const ERASE_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Erases the objects of deleted Durable Object namespaces (#245). One pass covers every namespace closed before it, and
 /// it rests four times as long as each page took, so however often tenants delete, it uses a fifth of one thread. It
 /// starts over after a restart, which reads the whole store anyway.
-async fn erase(store: Arc<store::Store>) {
+async fn erase(store: Arc<store::Store>, overlay: Gauge) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        if store.erase_due() {
-            erase_pass(&store).await;
+        if store.erase_due() && !erase_pass(&store, &overlay).await {
+            store.erase_again();
+            tokio::time::sleep(ERASE_RETRY).await;
         }
     }
 }
 
-/// One pass of [`erase`].
-async fn erase_pass(store: &Arc<store::Store>) {
+/// One pass of [`erase`], which takes what it erased off `overlay`. An object that fails does not stop it. Returns
+/// whether none did.
+async fn erase_pass(store: &Arc<store::Store>, overlay: &Gauge) -> bool {
     let started = bedrock_lib::monotonic_now();
+    let mut failed = None;
     let mut from = Some(Vec::new());
     while let Some(at) = from {
         let (page, began) = (store.clone(), bedrock_lib::monotonic_now());
         from = match serve::blocking(move || page.erase(&at, ERASE_PAGE)).await {
-            Ok(Ok(next)) => next,
-            failed => {
-                let error = failed.and_then(|r| r.map_err(serve::status));
-                tracing::warn!(?error, "erasing deleted namespaces failed; starting over");
-                store.erase_again();
-                return;
+            Ok(Ok(page)) => {
+                overlay.inc_by(page.overlay);
+                failed = failed.or(page.failed.map(serve::status));
+                page.next
+            }
+            Ok(Err(error)) => {
+                failed = Some(serve::status(error));
+                None
+            }
+            Err(error) => {
+                failed = Some(error);
+                None
             }
         };
         let rest = (began.elapsed() * 4).max(std::time::Duration::from_millis(1));
         tokio::time::sleep(rest).await;
     }
-    tracing::info!(elapsed = ?started.elapsed(), "a pass over deleted namespaces ended");
+    match &failed {
+        Some(error) => tracing::warn!(%error, "erasing deleted namespaces failed; trying again"),
+        None => {
+            tracing::info!(elapsed = ?started.elapsed(), "a pass over deleted namespaces ended");
+        }
+    }
+    failed.is_none()
 }
 
 /// Scans alarms independently of listener/readiness polling, using only validated assignments from a ready session.

@@ -25,7 +25,7 @@ use futures_util::FutureExt;
 use futures_util::future::join_all;
 use tonic::{Code, Status};
 
-use crate::d1::{Api, failed};
+use crate::api::{Api, failed};
 
 /// The API-key permission to delete Durable Object namespaces.
 pub const WRITE: &str = "workers:write";

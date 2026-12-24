@@ -83,6 +83,8 @@ after a disk wipe. S-03 (#111), S-04 (#112) and S-06 (#114) implement it.
   node listed for the range, in any state, so also to a leaving, populating or wiped one. `Mark(n)` sets the same
   tombstone (`gone`) without a `DELETE` in any log, and `Copy` carries it. A node can finish its copy before its source
   has the mark, and join after the directory was read. So passes repeat until one finds every node already marked.
+  The code copies in pages, so a mark set at the source during a copy may be missed. That is a copy from before the mark:
+  its target was in the directory already, so the passes mark it directly.
   - **`Waited` is a premise of the model, as `Live` is.** It says that one lease after a mark no holder still counts a
     marked slot: its heartbeat reply named the namespace, or it heard nothing and let the lease lapse. The code keeps
     it with `Store::settled`, which is true once this process has known the mark for a lease. The simulation

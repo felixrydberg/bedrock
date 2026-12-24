@@ -8,6 +8,7 @@
 //! actor may use the same namespace ID.
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::{PoisonError, RwLockReadGuard};
 
 use bedrock_lib::actors::Kind;
@@ -16,7 +17,7 @@ use bedrock_lib::volume as pb;
 use prost::Message as _;
 use tokio::time::Instant;
 
-use super::{Actor, Error, Store, corrupt, end, invalid, prefix_len, span};
+use super::{Actor, Error, MAX_LIMIT, Store, corrupt, end, invalid, prefix_len, span};
 use crate::serve::LEASE;
 
 const CLOSED: &[u8] = b"m/closed/";
@@ -28,6 +29,17 @@ pub(super) struct Closed {
     namespaces: BTreeMap<String, (u64, Instant)>,
     /// Objects of a closed namespace may be stored that no pass of [`Store::erase`] has seen.
     unerased: bool,
+}
+
+/// What one page of [`Store::erase`] did.
+#[derive(Default)]
+pub struct Erased {
+    /// Where the next page starts; `None` after the last actor.
+    pub next: Option<Vec<u8>>,
+    /// Change in overlay bytes.
+    pub overlay: i64,
+    /// Why the first object that could not be erased was not.
+    pub failed: Option<Error>,
 }
 
 impl Store {
@@ -103,15 +115,19 @@ impl Store {
             .collect()
     }
 
-    /// Every closed namespace, for the copy of a range.
-    // ponytail: one message; page them once they outgrow it (about 400,000 namespaces).
-    pub fn all_closed(&self) -> Vec<pb::Closed> {
-        (self.closed().namespaces.iter())
+    /// At most `limit` closed namespaces after `after` in name order, for the copy of a range, and whether more follow.
+    pub fn closed_after(&self, after: &str, limit: u32) -> (Vec<pb::Closed>, bool) {
+        let closed = self.closed();
+        let mut rest = (closed.namespaces)
+            .range::<str, _>((Bound::Excluded(after), Bound::Unbounded))
             .map(|(namespace, (at_ms, _))| pb::Closed {
                 namespace: namespace.clone(),
                 at_ms: *at_ms,
-            })
-            .collect()
+            });
+        let page = (rest.by_ref())
+            .take(limit.clamp(1, MAX_LIMIT) as usize)
+            .collect();
+        (page, rest.next().is_some())
     }
 
     /// Reads the marks at startup. Objects a pass had not reached before the restart are found by a new one.
@@ -147,16 +163,16 @@ impl Store {
     }
 
     /// Erases the objects of closed namespaces among the next `limit` actors from key `from` on (empty for the first),
-    /// and returns where the next page starts, or `None` after the last actor. It seeks from one actor to the next, so
-    /// long logs of other actors cost nothing.
-    pub fn erase(&self, from: &[u8], limit: usize) -> Result<Option<Vec<u8>>, Error> {
+    /// going on past one that fails. It seeks from one actor to the next, so long logs of other actors cost nothing.
+    pub fn erase(&self, from: &[u8], limit: usize) -> Result<Erased, Error> {
+        let mut erased = Erased::default();
         let mut range = span(0, 0);
         if !from.is_empty() {
             range.start = from.to_vec();
         }
         for _ in 0..limit {
             let Some(item) = self.engine.scan(&range)?.next() else {
-                return Ok(None);
+                return Ok(erased);
             };
             let (key, value) = item?;
             let Some(at) = prefix_len(&key) else {
@@ -169,30 +185,39 @@ impl Store {
             if key[at..] != *b"claim" {
                 continue;
             }
-            let claim =
-                pb::ClaimRecord::decode(value.as_slice()).map_err(|e| corrupt("a claim", e))?;
-            if let Some(wire) = Actor::parse(&key[..at], claim.kind)
-                && self.closed_at(&wire.namespace, claim.kind).is_some()
-            {
-                self.erase_object(&Actor::new(&wire)?)?;
+            let object = Actor::parse(&key[..at], Kind::Do as i32);
+            let Some(object) = object.filter(|o| self.closed_at(&o.namespace, o.kind).is_some())
+            else {
+                continue;
+            };
+            match self.erase_object(&object, &value) {
+                Ok(overlay) => erased.overlay += overlay,
+                Err(error) => erased.failed = erased.failed.or(Some(error)),
             }
         }
-        Ok(Some(range.start))
+        erased.next = Some(range.start);
+        Ok(erased)
     }
 
-    /// Replaces what is stored of an object in a closed namespace with its tombstone.
-    fn erase_object(&self, actor: &Actor) -> Result<(), Error> {
+    /// Replaces what is stored of `object`, in a closed namespace, with its tombstone, unless its `claim` is of an actor of
+    /// another kind. Returns the change in overlay bytes.
+    fn erase_object(&self, object: &pb::Actor, claim: &[u8]) -> Result<i64, Error> {
+        let claim = pb::ClaimRecord::decode(claim).map_err(|e| corrupt("a claim", e))?;
+        if claim.kind != object.kind {
+            return Ok(0);
+        }
+        let actor = &Actor::new(object)?;
         let _lock = self.lock(actor);
         let old = self.stored(actor)?;
         // Without an entry the claim may be a refused call to an actor of another kind (`wrong_kind`), and holds no data.
         // A sealed range is its new owner's to erase, which copies it with the mark.
         if old.deleted.is_some() || old.end.is_none() || self.check_sealed(actor).is_err() {
-            return Ok(());
+            return Ok(0);
         }
         let Some(at_ms) = self.closed_at(actor.namespace(), old.kind) else {
-            return Ok(());
+            return Ok(0);
         };
-        self.entomb(actor, &old, old.clone(), end(&old), at_ms)?;
-        Ok(())
+        let outcome = self.entomb(actor, &old, old.clone(), end(&old), at_ms)?;
+        Ok(outcome.overlay)
     }
 }

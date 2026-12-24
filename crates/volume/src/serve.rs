@@ -219,6 +219,13 @@ impl Service {
         })
     }
 
+    /// `volume_overlay_bytes` of Durable Objects, for what the erase pass removes (#245).
+    pub(crate) fn object_overlay(&self) -> Gauge {
+        (self.metrics.overlay)
+            .get_or_create(&label(Kind::Do as i32))
+            .clone()
+    }
+
     /// Serves reads of what S3 holds through `cold`.
     pub fn with_cold(mut self, cold: Arc<Cold>) -> Self {
         self.cold = Some(cold);
@@ -757,21 +764,18 @@ impl pb::volume_server::Volume for Service {
                 .map_err(status)?;
         }
         let store = self.store.clone();
-        let first = request.after.is_empty();
         let (records, more) = blocking(move || {
             store.records(request.start, request.end, &request.after, request.limit)
         })
         .await?
         .map_err(|e| status(e.into()))?;
         let repaired = Store::messages(&self.store.repaired().within(request.start, request.end));
-        let closed = if first {
-            self.store.all_closed()
-        } else {
-            Vec::new()
-        };
+        let (closed, left) = (request.closed_after)
+            .map(|after| self.store.closed_after(&after, request.limit))
+            .unwrap_or_default();
         Ok(Response::new(pb::RepairReply {
             records,
-            more,
+            more: more || left,
             repaired,
             closed,
         }))

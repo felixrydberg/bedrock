@@ -2423,12 +2423,24 @@ fn close(store: &Store, namespace: &str) {
         .unwrap();
 }
 
-/// Every page of a pass, two actors at a time.
-fn erase_all(store: &Store) {
+/// Every page of a pass, two actors at a time. Returns the change in overlay bytes.
+fn erase_all(store: &Store) -> i64 {
+    let (overlay, failed) = erase_most(store);
+    assert!(!failed);
+    overlay
+}
+
+/// [`erase_all`], and whether an object failed.
+fn erase_most(store: &Store) -> (i64, bool) {
+    let (mut overlay, mut failed) = (0, false);
     let mut from = Some(Vec::new());
     while let Some(at) = from {
-        from = store.erase(&at, 2).unwrap();
+        let page = store.erase(&at, 2).unwrap();
+        overlay += page.overlay;
+        failed |= page.failed.is_some();
+        from = page.next;
     }
+    (overlay, failed)
 }
 
 fn of(namespace: &str, c: char, kind: Kind) -> Actor {
@@ -2568,6 +2580,36 @@ fn a_flush_across_a_close_hides_no_object_from_the_erase_pass() {
     assert!(store.dirty(0, 0).is_empty() && store.owed().is_empty());
 }
 
+/// A claim that does not decode stops neither the erasure of the objects after it nor, in an open namespace, the pass.
+/// What was erased is off the overlay.
+#[test]
+fn an_object_that_fails_does_not_hold_up_the_others() {
+    let engine = Arc::new(MemoryEngine::new("volume"));
+    let store = Store::new(engine.clone());
+    let damage = |actor: &Actor| {
+        let mut batch = WriteBatch::default();
+        batch.put(claim_key(actor), vec![0xff]);
+        engine.write(batch).unwrap();
+    };
+    damage(&of("open", 'b', Kind::Do));
+    for c in ['c', 'd', 'e'] {
+        written(&store, &of("ns", c, Kind::Do));
+    }
+    assert_eq!(erase_all(&store), 0);
+    close(&store, "ns");
+    let size = |c| {
+        let data = [of("ns", c, Kind::Do).prefix, b"data/".to_vec()].concat();
+        let records = engine.scan(&KeyRange::prefix(data)).unwrap();
+        let sizes = records.map(|r| r.map(|(key, value)| (key.len() + value.len()) as i64));
+        sizes.sum::<Result<i64, _>>().unwrap()
+    };
+    let others = size('d') + size('e');
+    assert!(others > 0);
+    damage(&of("ns", 'c', Kind::Do));
+    assert_eq!(erase_most(&store), (-others, true));
+    assert_eq!(store.expired(0, 0, u64::MAX, 9).unwrap().len(), 2);
+}
+
 /// Marks outlive the clearing of a range, and a range copied later has its objects erased too.
 #[test]
 fn a_range_copied_after_a_close_is_erased_too() {
@@ -2587,11 +2629,14 @@ fn a_range_copied_after_a_close_is_erased_too() {
     erase_all(&store);
     assert_eq!(store.expired(0, 0, u64::MAX, 9).unwrap().len(), 1);
     assert_eq!(
-        store.all_closed(),
-        [pb::Closed {
-            namespace: "ns".into(),
-            at_ms: 5000
-        }]
+        store.closed_after("", 9),
+        (
+            vec![pb::Closed {
+                namespace: "ns".into(),
+                at_ms: 5000
+            }],
+            false
+        )
     );
 }
 
@@ -2761,7 +2806,7 @@ async fn measure_an_erase_pass() {
             },
         );
         assert!(store.erase_due());
-        crate::erase_pass(&store).await;
+        assert!(crate::erase_pass(&store, &Default::default()).await);
         let took = began.elapsed();
         finish(label);
         println!("{label}: the pass took {took:?}");
