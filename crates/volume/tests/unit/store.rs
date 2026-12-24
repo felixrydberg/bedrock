@@ -1714,6 +1714,7 @@ fn a_repaired_actor_is_due_at_zero_until_a_newer_claim_lets_its_slot_vote() {
     append(&logged, &a, 1, 0, vec![entry(1, 1, &[])], 1);
     let target = store();
     target.install(&records(&logged), true).unwrap();
+    target.hold(0, 0, 1).unwrap();
     let due = |store: &Store| -> Vec<u64> {
         store
             .due_alarms(1000)
@@ -1768,11 +1769,23 @@ fn a_repaired_deleted_actor_is_not_due() {
     assert!(target.alarms.lock().unwrap().is_empty());
 }
 
+/// #282: an owner that lost its disk waits out `HOLD` before it copies. It holds nothing yet, so it is no whole voter
+/// that lets the relays replace another owner of the range.
+#[test]
+fn a_range_without_a_complete_copy_counts_as_healing() {
+    let store = store();
+    assert!(store.size(0, 0).unwrap().healing);
+    store.hold(0, 1 << 63, 1).unwrap();
+    assert!(store.size(0, 0).unwrap().healing, "half of it is missing");
+    assert!(!store.size(0, 1 << 63).unwrap().healing);
+}
+
 /// Sweep seed 133 (#77 / B-58): a range a repair left marked held no actor yet, so it reported nothing healing, and
 /// placement replaced another of its owners. Actors first written there later started repaired on two slots.
 #[test]
 fn a_range_marked_repaired_heals_only_once_the_mark_is_lifted() {
     let store = store();
+    store.hold(0, 0, 1).unwrap();
     store.mark_repaired(0, 0).unwrap();
     assert!(store.size(0, 0).unwrap().healing);
     store.unmark_repaired(0, 0).unwrap();

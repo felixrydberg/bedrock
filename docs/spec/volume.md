@@ -267,8 +267,14 @@ relay checks it, is `handoff.tla` with `Reported` ([membership.md](membership.md
   ([membership.md](membership.md)). The relays write those first owners
   only once `replicas` volume members can take them: an owner added later would repair from one slot, and the range
   would stay `repaired` (#77 / B-58, seed 426). Likewise the relays replace owners that left membership one at a time:
-  the others stay listed, taking nothing new, until no range copies or heals, so a relay partition that expires two
-  owners together repairs neither from one source, and an owner that comes back keeps its copy (seed 302).
+  the others stay listed, taking nothing new, while another owner of one of their ranges copies or heals, so a relay
+  partition that expires two owners together repairs neither from one source, and an owner that comes back keeps its
+  copy (seed 302). Copies in other ranges do not count, since an actor lies in one range (#282). At most `max_moving`
+  ranges (16 by default) are in handoff or replacement at once, which bounds the load on the owners copied from.
+- **A lost owner in the middle of a move** (#282). The relays drop a `leaving` owner they lost, as above, and the
+  `populating` one then repairs from the other slots, after `HOLD`. `volume.tla` needs no config for it. An owner that
+  had not sealed the range is `c` in `volume-replace`: it still answers hosts. One that had sealed it is the same `c`
+  when no message reaches it any more. A copy from the sealed owner that ends after the drop is `volume-handoff`'s.
 - **Repair** copies from every `ready` or `leaving` owner of the range in every cell of the DC, keeping only actors
   with a slot both there and here. Per actor it keeps the more advanced log with its overlay, and the higher promise
   and reservation, which is `Copy`'s rule. It then marks the actor `repaired`. A source copy that is itself repaired

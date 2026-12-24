@@ -301,7 +301,7 @@ Expire == /\ Bug = "early-copy" /\ st["d"] # "off" /\ st["c"] = "vote" /\ st' = 
           /\ UNCHANGED <<owed, promise, log, sv, copied, reserved, fl, gone, holders, acked, cp, s3, maint, tv, jointDone>>
 \* The slot loses its data (crash or wipe), reservations and tombstone included, and comes back
 \* populating. Each slot loses its data at most once, and one at a time. Relays replacing an owner
-\* that left membership is this step too: they replace one at a time, none while a range copies or
+\* that left membership is this step too: they replace one at a time, none while the actor's range copies or
 \* heals (#77 / B-58), which only removes behaviours; "rewipe" checks a disk lost meanwhile.
 Wipe(n) == /\ \/ Change = "wipe" /\ n = "c"
               \/ Change = "rewipe" /\ n \in {b, "c"} /\ \A m \in Nodes : st[m] # "pop"
