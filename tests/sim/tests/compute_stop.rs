@@ -4,6 +4,9 @@
 //!
 //! - No request, socket message or Worker request fails that never ran, and none runs twice. A handler that was running
 //!   when the process ended may fail: the caller cannot know whether it committed.
+//! - A call whose connection the closing listener had not accepted yet may fail too. The simulated transport connects for
+//!   each call and accepts one at a time, so this takes [`CLOSING`]; real callers keep their connections, which close
+//!   gracefully (`transport`'s unit tests).
 //! - The same when the host's relays answer its leave late, so that it drains for seconds.
 //!
 //! Replay one seed with `BEDROCK_COMPUTE_STOP_SEED=42` and the documented simulation flags.
@@ -64,6 +67,9 @@ const BEFORE: Duration = Duration::from_secs(3);
 const AFTER: Duration = Duration::from_secs(15);
 /// How long the relays keep a slow drain waiting.
 const SLOW: Duration = Duration::from_secs(3);
+const CLOSING: Duration = Duration::from_millis(50);
+/// How long an actor's event runs before its commit, so that events queue.
+const WORK: Duration = Duration::from_millis(20);
 
 fn node(name: &str, ip: &str) -> NodeConfig {
     harness::node(name, ip, CELL)
@@ -147,6 +153,7 @@ impl Running {
             ran.entry(name).or_default().push(self.host.clone());
         }
         if let Some(storage) = &self.storage {
+            sleep(WORK).await;
             storage
                 .commit(vec![pb::Change {
                     key: b"last".to_vec(),
@@ -375,7 +382,7 @@ async fn echo(socket: &mut Socket, id: &str) -> Result<(), String> {
 /// One client's place in the load.
 enum Caller {
     Worker(usize),
-    Actor(usize, Arc<Client>),
+    Actor(usize, &'static str, Arc<Client>),
     Socket(usize, Box<Socket>),
 }
 
@@ -390,7 +397,7 @@ impl Caller {
     fn name(&self) -> String {
         match self {
             Self::Worker(n) => format!("worker-{n}"),
-            Self::Actor(n, _) => format!("actor-{n}"),
+            Self::Actor(n, caller, _) => format!("actor-{n}{caller}"),
             Self::Socket(n, _) => format!("socket-{n}"),
         }
     }
@@ -406,7 +413,7 @@ impl Caller {
             let sent = bedrock_lib::monotonic_now();
             let result = match &mut self {
                 Self::Worker(n) => fetch(*n, &id).await,
-                Self::Actor(n, client) => {
+                Self::Actor(n, _, client) => {
                     bindings::call(client, actor(&format!("actor-{n}")), id.clone().into())
                         .await
                         .map(|_| ())
@@ -552,7 +559,9 @@ async fn scenario(slow: bool) -> Vec<String> {
                 bindings::call(&client, target.clone(), id).await.ok()
             })
             .await;
-            callers.push(Caller::Actor(n, client.clone()));
+            // Two callers each, so that events wait for each other.
+            callers.push(Caller::Actor(n, "a", client.clone()));
+            callers.push(Caller::Actor(n, "b", client.clone()));
         }
         for n in 0..SOCKETS {
             let mut socket = until("a socket", || connect(n)).await;
@@ -611,8 +620,9 @@ async fn scenario(slow: bool) -> Vec<String> {
             .iter()
             .filter(|(id, hosts)| !id.starts_with("warm") && hosts.len() > 1)
             .collect();
-        let (unsent, cut): (Vec<_>, Vec<_>) =
-            failures.iter().partition(|f| !ran.contains_key(&f.id));
+        let (cut, unsent): (Vec<_>, Vec<_>) = failures
+            .iter()
+            .partition(|f| ran.contains_key(&f.id) || (f.sent <= took && f.sent + CLOSING >= took));
         let list = |failures: &[&Failure]| {
             failures.iter().fold(String::new(), |list, f| {
                 format!(
@@ -622,7 +632,7 @@ async fn scenario(slow: bool) -> Vec<String> {
             })
         };
         println!(
-            "stopped in {took:?}; {} ran, {} failed after they ran:{}",
+            "stopped in {took:?}; {} ran, {} failed after they ran or as the host closed:{}",
             ran.len(),
             cut.len(),
             list(&cut)

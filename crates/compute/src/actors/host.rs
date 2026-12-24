@@ -23,6 +23,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bedrock_lib::actors::{Kind, KindLabel, SLOTS};
 use bedrock_lib::admin::Admin;
+use bedrock_lib::replication::log::Watched;
 use bedrock_lib::volume as pb;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -112,7 +113,7 @@ struct Inner {
     metrics: Metrics,
     sockets: Option<Arc<Settings>>,
     cell: String,
-    stopping: tokio::sync::watch::Sender<bool>,
+    stopping: Arc<Watched<bool>>,
 }
 
 impl ActorHost {
@@ -135,7 +136,7 @@ impl ActorHost {
             metrics: Metrics::new(admin, cell, dc),
             sockets: None,
             cell: cell.to_owned(),
-            stopping: tokio::sync::watch::Sender::new(false),
+            stopping: Arc::default(),
         }))
     }
 
@@ -162,7 +163,7 @@ impl ActorHost {
         let result = {
             let mut awake = cell.clone().lock_owned().await;
             match awake.as_ref() {
-                _ if *self.0.stopping.borrow() => Err(self.0.elsewhere()),
+                _ if self.0.stopping.get() => Err(self.0.elsewhere()),
                 // The key has no kind: a Durable Object binding that names a built-in actor must not reach it (#206).
                 // Answered as when it sleeps, so the caller does not learn that it is awake.
                 Some(running) if running.kind != actor.kind => {
@@ -223,7 +224,7 @@ impl ActorHost {
         let cell = self.0.lock().entry(key.clone()).or_default().clone();
         let result = {
             let mut current = cell.lock().await;
-            if *self.0.stopping.borrow() {
+            if self.0.stopping.get() {
                 return Err(self.0.elsewhere());
             }
             if let Some(awake) = current.as_ref() {
@@ -258,7 +259,7 @@ impl ActorHost {
     /// meanwhile waits for its actor's release and is then redirected. An actor still busy after
     /// [`bedrock_lib::transport::DRAIN`] is left to its lease.
     pub async fn stop(&self) {
-        self.0.stopping.send_replace(true);
+        self.0.stopping.update(|stopping| *stopping = true);
         let released = async {
             while !self.0.lock().is_empty() {
                 sleep(Duration::from_millis(10)).await;
@@ -388,22 +389,19 @@ async fn watch(
     storage: Storage,
     timer: AlarmTimer,
 ) {
-    let Some(mut stopping) = host.upgrade().map(|host| host.stopping.subscribe()) else {
-        cleanup(&awake, storage, timer).await;
-        return;
-    };
     // Keep cleanup ownership even if a cancelled or panicked event removes Awake's storage.
     loop {
-        let stop = tokio::select! {biased;
-            stop = stopping.wait_for(|stop| *stop) => stop.is_ok(),
-            () = sleep(HEARTBEAT) => false,
-        };
+        if let Some(stopping) = host.upgrade().map(|host| host.stopping.clone()) {
+            let stop = stopping.wait_until(|stopping| *stopping);
+            let _ = tokio::time::timeout(HEARTBEAT, stop).await;
+        }
         #[cfg(feature = "test-support")]
         let _watch = awake.watch_gate.lock().await;
         let Some(host) = host.upgrade() else {
             cleanup(&awake, storage, timer).await;
             return;
         };
+        let stop = host.stopping.get();
         let serving = awake.serving();
         if serving && !awake.idle() && !stop {
             continue;

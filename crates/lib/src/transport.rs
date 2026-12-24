@@ -420,10 +420,11 @@ pub fn unsent(status: &Status) -> bool {
         }
         false
     }
-    // madsim's channel connects for each call, and this is the one error of that step.
+    // madsim's channel connects twice for each call before it sends anything, and these are the errors of the two.
     #[cfg(madsim)]
     {
-        status.code() == Code::Unavailable && status.message() == "connection refused"
+        status.code() == Code::Unavailable
+            && ["transport error", "connection refused"].contains(&status.message())
     }
 }
 

@@ -255,6 +255,71 @@ async fn a_draining_listener_takes_new_connections() {
         .unwrap();
 }
 
+/// One `Get` to `addr` over a new connection.
+#[cfg(not(madsim))]
+async fn get_once(addr: std::net::SocketAddr) -> Status {
+    let channel = Endpoint::from_shared(format!("http://{addr}")).unwrap();
+    crate::replication::pb::reads_client::ReadsClient::new(channel.connect_lazy())
+        .get(crate::replication::pb::GetRequest::default())
+        .await
+        .expect_err("nothing answers there")
+}
+
+/// Only then may a caller send its event again (#288).
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn only_a_failed_connect_proves_that_a_call_was_not_sent() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let taken = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_ne!(stream.read(&mut [0; 1024]).await.unwrap(), 0);
+    };
+    let (status, ()) = tokio::join!(get_once(addr), taken);
+    assert!(!unsent(&status), "{status:?}");
+    drop(listener);
+    let status = get_once(addr).await;
+    assert!(unsent(&status), "{status:?}");
+    assert!(unsent(&status.clone()), "a copy proves it too");
+}
+
+/// Callers keep their connections, so a peer's listener that closes under load costs none of them a call it cannot
+/// send elsewhere (#288).
+#[cfg(not(madsim))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_over_open_connections_run_or_are_unsent_when_the_listener_closes() {
+    for _ in 0..20 {
+        let (mut listener, addr, _call, _) = slow_call(0).await;
+        let channel = Endpoint::from_shared(format!("http://{addr}")).unwrap();
+        let mut client =
+            crate::replication::pb::reads_client::ReadsClient::new(channel.connect_lazy());
+        let callers: Vec<_> = (0..8)
+            .map(|_| {
+                let mut client = client.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let request = crate::replication::pb::GetRequest::default();
+                        if let Err(status) = client.get(request).await {
+                            return status;
+                        }
+                    }
+                })
+            })
+            .collect();
+        let warm = client.get(crate::replication::pb::GetRequest::default());
+        listener.serve_while(warm).await.unwrap();
+        listener
+            .serve_while(tokio::time::sleep(Duration::from_millis(20)))
+            .await;
+        listener.close().await;
+        for caller in callers {
+            let status = caller.await.unwrap();
+            assert!(unsent(&status), "{status:?}");
+        }
+    }
+}
+
 #[cfg(not(madsim))]
 #[tokio::test]
 async fn close_cuts_off_rpcs_still_running_after_the_drain() {
