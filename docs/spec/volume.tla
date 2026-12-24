@@ -146,7 +146,8 @@ Reserved(h) == /\ phase[h] = "reserving" /\ Quorum(hv[h], granted[h])
 \* lease is live there. A quorum may have reserved the epoch before the actor's first entry, so the
 \* claim checks the kind again (bug "reserve-only" does not). While the claim is open, the holder keeps
 \* the most advanced log it was sent.
-\* A late acceptance only moves the promise, so that slot can take the holder's appends.
+\* A late acceptance only moves the promise, so that slot can take the holder's appends. A repaired slot's
+\* acceptance never counts towards the claim, so with SlotLeases it is counted later (Prove).
 Grant(n, h) == /\ phase[h] \notin {"idle", "reserving", "fenced"} /\ TakesClaim(n)
                /\ epoch[h] > promise[n].e /\ hv[h] >= sv[n] /\ (Bug = "reserve-only" \/ ~WrongKind(n, h))
                /\ promise[n].h = h \/ (~Moved(n) /\ (~Live(promise[n].h) \/ Lapsed(n)))
@@ -155,7 +156,7 @@ Grant(n, h) == /\ phase[h] \notin {"idle", "reserving", "fenced"} /\ TakesClaim(
                   THEN /\ granted' = [granted EXCEPT ![h] = @ \cup {n}]
                        /\ hlog' = [hlog EXCEPT ![h] =
                               IF Bug = "appoint" \/ Adv(log[n], hlog[h]) THEN log[n] ELSE @]
-                  ELSE /\ granted' = IF SlotLeases THEN [granted EXCEPT ![h] = @ \cup {n}] ELSE granted
+                  ELSE /\ granted' = IF SlotLeases /\ phase[h] # "claiming" THEN [granted EXCEPT ![h] = @ \cup {n}] ELSE granted
                        /\ UNCHANGED hlog
                /\ UNCHANGED <<owed, log, st, copied, reserved, fl, gone, phase, epoch, hv, ackd, acked, cp, s3, maint, tv, jointDone>>
 \* Acceptances at a quorum of every config of the version: the recovered log is fixed.

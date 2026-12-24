@@ -927,8 +927,11 @@ fn at(nodes: [usize; SLOTS]) -> [Slot; SLOTS] {
 }
 
 fn compute(name: &str, ip: &str) -> NodeHandle {
-    let node = Handle::current().create_node();
-    node.name(name).ip(ip.parse().unwrap()).build()
+    Handle::current()
+        .create_node()
+        .name(name)
+        .ip(ip.parse().unwrap())
+        .build()
 }
 
 fn host(name: &str) -> Arc<Host> {
