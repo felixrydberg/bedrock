@@ -1,47 +1,52 @@
 # S-18 namespace admission model
 
-`kv_admission.tla` models #126 / S-18's purge authorization and directory revision
-floors above the existing authorized CAS and Actors transport. The namespace
-already exists at abstract revision 0; revision 1 marks it `Deleting`, and
-revision 2 publishes the management workflow's purge grant hash. Grace passage is
-one abstract step. The two clients are authenticated namespace management and an
-ordinary binding. Tenant and canonical actor-ID checks are Boolean abstractions.
+`kv_admission.tla` models how a KV namespace is deleted (#248) and the directory revision floors of #126 / S-18, above
+the existing authorized CAS and Actors transport. The namespace exists at abstract revision 0. A rename or the record's
+removal takes the next revision. The two clients are authenticated namespace management and an ordinary binding. Tenant
+and canonical actor-ID checks are Boolean abstractions.
 
-Only the bearer-authenticated namespace-management workflow issues a grant,
-through the authorized directory CAS after deletion grace. Production creates a
-secret random nonce, publishes its SHA-256 hash in the `Deleting` record, and
-sends the nonce and publication minimum revision through Actors. Compute checks
-the hash, tenant, state, grace and canonical actor ID before deletion. The model
-represents possession with `grantIssued` and the management client identity;
-reading a directory snapshot never grants possession. It assumes an ordinary
-binding cannot recover a nonce from its published hash. It does not prove
-cryptography, bearer authentication, random generation, wire validation, CAS or
-transport authorization; Rust checks cover those boundaries.
+A delete has two steps. Management sends a purge through Actors, and the host tombstones the actor if the record it
+reads exists, names the request's tenant and derives this actor's ID. Then management removes the record. No step
+depends on which process ran the one before, so the model covers a crash between them, a repeated delete and two
+deletes at once. A rename commits only at the head it was planned from, so it cannot restore a removed record.
+
+The model assumes only management can send a purge. In Rust, `Directory::delete` is its only sender, a KV binding cannot
+build one, and a Durable Object's calls carry another actor kind. It does not prove bearer authentication, wire
+validation, CAS or transport authorization; Rust checks cover those boundaries. `volume.tla` checks the tombstone.
 
 `knownFloor` represents the shared `DirectoryView`'s observed infrastructure
 revision. Every successful directory read must be at least the maximum of that
 floor and the caller's minimum. Only the returned, observed revision can raise
 the shared floor. A failed read cannot advance it; a caller's request alone does
-not publish progress. Management purge requests carry at least the grant's
-publication revision. `Attempt` combines a successful directory read and its
+not publish progress. `Attempt` combines a successful directory read and its
 admission decision, so floor checks apply at that read, without asserting a
 barrier against concurrent future observations.
 
-`PurgeAuthorized` requires every accepted purge to have the issued secret grant,
-its matching published record, tenant, `Deleting` state, elapsed grace, canonical
-actor ID and publication minimum. `KnownDeletionFences` requires successful
-directory results to meet both observed and caller floors. An `Active` result at
-revision 0 can therefore still be admitted after an unobserved deletion when
-neither floor requires revision 1. That ordinary propagation delay is allowed;
-this model adds no authoritative global read barrier or replication protocol.
-There is no liveness claim, data deletion protocol, grant rotation, namespace
-recreation or multi-namespace interaction in this model.
+- `PurgeAuthorized`: every accepted purge came from management, for the record's tenant and its canonical actor, while
+  the record it read existed.
+- `RecordOutlivesData`: a removed record means a tombstoned actor, so a delete that stops partway stays listed and
+  repeating it finishes it.
+- `TombstoneFinal`: the actor accepts nothing after its tombstone, also from a host whose directory still has the record.
+- `KnownDeletionFences`: directory results meet both the observed and the caller's floor, and neither the actor nor a
+  value cache answers once that floor includes the removal.
 
-`kv_admission.cfg` has two clients and revisions 0 through 2. The deliberate
-`admin-bypass` bug accepts purge without grant verification and must violate
-`PurgeAuthorized`; `stale-floor` accepts directory results below the required
-floor and must violate `KnownDeletionFences`. Both are registered in
-`scripts/tlc.sh`. Run
-`TLC_WORKERS=1 TLC_HEAP=4g scripts/tlc.sh kv_admission` for the normal model and
-both isolated bug checks. On 2026-11-24 it passed all 8 reachable states at depth 5
-with one worker and a 4 GiB heap; both bugs broke their named invariants.
+A value cache may still answer with a value it holds while its directory read shows the record: before the removal, or
+after it on a node that has not seen it. That ordinary propagation delay is allowed, and in Rust the 60-second cache
+lifetime bounds it. This model has no clock and adds no authoritative global read barrier or replication protocol.
+There is no liveness claim, physical data deletion, namespace recreation or multi-namespace interaction in this model.
+
+`kv_admission.cfg` has two clients and revisions 0 through 2. The deliberate bugs, registered in `scripts/tlc.sh`:
+
+| Bug | Breaks |
+| --- | --- |
+| `admin-bypass`: a binding's purge is accepted | `PurgeAuthorized` |
+| `tenant-bypass`: a purge for another tenant is accepted | `PurgeAuthorized` |
+| `record-first`: the record is removed before the tombstone | `RecordOutlivesData` |
+| `revive`: a stale record reopens a tombstoned actor | `TombstoneFinal` |
+| `stale-floor`: directory results below the required floor are accepted | `KnownDeletionFences` |
+
+#248 replaced the `Deleting` state, the 20-minute grace and the purge grant that this model checked before.
+
+Run `TLC_WORKERS=1 TLC_HEAP=4g scripts/tlc.sh kv_admission` for the normal model and every isolated bug check.
+On 2026-12-23 it passed all 20 reachable states at depth 6 with four workers and a 4 GiB heap, and all five bugs broke
+their named invariants.

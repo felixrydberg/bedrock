@@ -29,6 +29,10 @@ pub(super) struct Node {
     pub(super) users: usize,
     /// When the newest acknowledged heartbeat was sent.
     pub(super) acked: Option<Instant>,
+    /// When the current run of heartbeats started: no lease of this host's can have ended on the node since. Each
+    /// acknowledgement of a run arrived within [`FENCE`] of when the one before it was sent, and a slot's lease lasts
+    /// longer than that. After a longer gap the node may have promised an actor to another host.
+    pub(super) run: Option<Instant>,
     /// When this node entry was added, used to bound eviction when it has never answered a heartbeat.
     since: Instant,
     /// Claims this host stopped running during the current active period, sent with each heartbeat until acknowledged.
@@ -136,6 +140,13 @@ impl Host {
         if let Ok(reply) = beat.await {
             let mut nodes = self.lock();
             if let Some(node) = nodes.get_mut(&slot.address) {
+                let now = bedrock_lib::monotonic_now();
+                if node
+                    .acked
+                    .is_none_or(|last| now.duration_since(last) >= FENCE)
+                {
+                    node.run = Some(now);
+                }
                 node.acked = node.acked.max(Some(sent));
                 requeue(&mut node.ended, &ended, &reply.ended);
                 requeue(&mut node.restored_ended, &ended, &reply.ended);
@@ -172,6 +183,7 @@ impl Host {
                 slot: slot.clone(),
                 users: 0,
                 acked: None,
+                run: None,
                 since: bedrock_lib::monotonic_now(),
                 ended: Vec::new(),
                 restored_ended,
@@ -202,29 +214,39 @@ impl Host {
 
     /// When fewer than two of `slots` will have acknowledged a heartbeat sent within [`FENCE`], unless another is
     /// acknowledged first; `None` when fewer than two ever have.
-    pub(super) fn deadline(&self, slots: &[Slot]) -> Option<Instant> {
-        let nodes = self.lock();
-        let mut acked: Vec<Instant> = slots
-            .iter()
-            .filter_map(|s| nodes.get(&s.address).and_then(|n| n.acked))
-            .collect();
+    pub(super) fn deadline(&self, slots: &[(Slot, Instant)]) -> Option<Instant> {
+        let mut acked = self.held(slots);
         acked.sort_unstable_by(|a, b| b.cmp(a));
         acked.get(1).map(|sent| *sent + FENCE)
     }
 
     /// How many of `slots` acknowledged a heartbeat sent within [`FENCE`].
-    pub(super) fn live(&self, slots: &[Slot]) -> usize {
+    pub(super) fn live(&self, slots: &[(Slot, Instant)]) -> usize {
         let now = bedrock_lib::monotonic_now();
+        self.held(slots)
+            .into_iter()
+            .filter(|sent| now.duration_since(*sent) < FENCE)
+            .count()
+    }
+
+    /// When the newest acknowledged heartbeat was sent to each of `slots` whose proof of its promise was asked for in
+    /// the current run. An older proof says nothing: the slot may have promised another host since.
+    fn held(&self, slots: &[(Slot, Instant)]) -> Vec<Instant> {
         let nodes = self.lock();
         slots
             .iter()
-            .filter(|s| {
-                nodes
-                    .get(&s.address)
-                    .and_then(|n| n.acked)
-                    .is_some_and(|sent| now.duration_since(sent) < FENCE)
+            .filter_map(|(slot, proof)| {
+                let node = nodes.get(&slot.address)?;
+                node.acked
+                    .filter(|_| node.run.is_some_and(|run| *proof >= run))
             })
-            .count()
+            .collect()
+    }
+
+    /// Whether `slot` has given no `proof` of its promise yet, or a run of heartbeats started since.
+    pub(super) fn unproven(&self, slot: &Slot, proof: Option<Instant>) -> bool {
+        let run = self.lock().get(&slot.address).and_then(|n| n.run);
+        proof.is_none_or(|proof| run.is_some_and(|run| proof < run))
     }
 }
 

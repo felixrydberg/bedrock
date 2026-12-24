@@ -9,7 +9,7 @@ new quorum protocol and does not re-prove those properties.
 
 One namespace has two keys and two retry identities. Each accepted single-key or
 bulk mutation creates one namespace revision with a complete reference snapshot,
-fixed original commit time, event and retry result. Buffered and committed state
+fixed original commit time and retry result. Buffered and committed state
 must match that snapshot, including exact physical byte accounting. Replacing a
 key subtracts its old size; deletion subtracts its full size. Expired physical
 rows remain charged until removed. Oversized requests are disabled. Byte sizes
@@ -20,11 +20,10 @@ quota decreases and the resulting already-over-quota state are outside this
 model: production permits a write in that state only when its physical bytes do
 not increase after expiry cleanup. Rust acceptance checks cover that admission
 rule; this model introduces no dynamic quota or control-plane protocol.
-The event snapshot is an oracle abstraction of the original mutation payload;
-production retains the mutation, not a full copy of the namespace.
-While an entry is staged but not committed, `AtomicBuffered` requires both its
-exact retry result and its event, rather than merely checking any records that
-happen to be present. Cleanup is still legal after commitment and acknowledgement.
+The snapshot history is an oracle: production keeps no copy of a mutation (#247).
+While an entry is staged but not committed, `AtomicBuffered` requires its
+exact retry result, rather than merely checking any record that
+happens to be present. Cleanup is still legal after commitment and acknowledgement.
 
 Only a data mutation allocates a namespace revision. Claims and recovery do not.
 Acknowledgement requires committed progress. The model can commit without
@@ -32,10 +31,8 @@ acknowledging, recover on another holder, commit another request, and retry the
 first identity. Its response must retain the original revision and commit time,
 checked against the original history entry independently of the stored retry
 expiry. Retention must preserve that expiry too. Expired retry identities may be
-reused. Event cleanup and retry cleanup
-use separate windows, can lag indefinitely, and must preserve young records.
-The configured units compress the real fixed 24-hour retry and 60-second event
-windows while preserving their relative order; changing the model constants does
+reused. Retry cleanup can lag indefinitely and must preserve young records.
+The configured units compress the real fixed 24-hour retry window; changing the model constants does
 not configure production retention. Data-row compaction is omitted: it may remove
 expired physical rows and adjust bytes atomically without allocating a revision.
 
@@ -52,7 +49,7 @@ response tuples, keeping observations from multiplying the reachable state space
 `Spread` is the number of cell value caches a key may be read from (#88 / B-41). Each cache keeps its own revision
 high-water mark and window, and caches never copy from each other. The four original configurations keep one cache.
 `kv_actor-spread` checks two caches with two revisions, two time units and one holder (holder moves do not touch the
-caches), and only the cache bugs: the other thirteen are writer bugs the original configurations already catch. Four
+caches), and only the cache bugs: the other eleven are writer bugs the original configurations already catch. Four
 (stale overwrite, extended TTL, unproved minimum, expired read) need one cache. The fifth, `cache-copy`, needs two: it
 fills a cache from another cache's answer, which restarts the window. `CacheAge` catches it by bounding each entry by
 the actor fetch it came from (`born`), where `CacheLifetime` uses the entry's own window. This configuration alone has
@@ -62,7 +59,7 @@ absences, as in `bedrock-kv`: after a delete, a cache keeps its older row until 
 `SpreadAgree` entry is a reachability check, not a safety property: TLC must find two live caches holding different
 revisions of one key, the accepted non-monotonic read across a spread key.
 
-All configurations use the same safety invariants, plus `CacheAge` with two caches; all but `kv_actor-spread` check the seventeen deliberate bugs:
+All configurations use the same safety invariants, plus `CacheAge` with two caches; all but `kv_actor-spread` check the fifteen deliberate bugs:
 
 | Configuration | Revisions | Time | Holders | Quota |
 | --- | ---: | ---: | ---: | ---: |
@@ -82,7 +79,7 @@ recovery and the deliberate claim bug. Three time units allow a retry identity t
 expire before its reuse for the third revision.
 
 Safety invariants cover both sides of the atomic commit, revision ordering, committed
-acknowledgement, quota, retry retention/results, event retention, cache monotonicity
+acknowledgement, quota, retry retention/results, cache monotonicity
 and lifetime, minimum reads and value/absence visibility. There is no fairness or
 liveness claim. Listing pagination, directory deletion, multiple namespaces,
 production resource limits and the runtime/sandbox binding contract require
@@ -90,9 +87,8 @@ implementation acceptance checks.
 
 Every deliberate bug is registered in `scripts/tlc.sh`: partial bulk application,
 torn commit, early acknowledgement, claim-induced revision, double-counted bytes,
-quota bypass, lost/renewed retry, retry returning the latest revision, early event
-cleanup, stale cache overwrite, extended cache TTL, unproved minimum reads,
-expired-value reads, one cache copying another, missing staged retry/event records,
+quota bypass, lost/renewed retry, retry returning the latest revision, stale cache overwrite, extended cache TTL, unproved minimum reads,
+expired-value reads, one cache copying another, a missing staged retry record,
 and a retry reporting a later commit time while retaining the original expiry. Each bug checks its named
 invariant alone.
 
@@ -110,7 +106,7 @@ Reproduce the strengthened local check with
 bounded overwrite coverage. Full commands are
 `TLC_WORKERS=1 TLC_HEAP=4g scripts/tlc.sh kv_actor` and
 `TLC_WORKERS=1 TLC_HEAP=4g scripts/tlc.sh kv_actor-overwrite`.
-Each command checks its normal configuration and all seventeen bugs.
+Each command checks its normal configuration and its registered bugs.
 
 On 2026-11-24 the strengthened `kv_actor-local` passed 10,188,440 distinct states,
 depth 16, in 801 seconds, with one worker and a 4 GiB heap; all seventeen bugs
@@ -145,3 +141,15 @@ more time unit. Earlier counts therefore no longer apply; every committed bound 
 | `kv_actor-review` | 3,529,140 | 19 | 208 |
 | `kv_actor` | 4,459,564 | 20 | 244 |
 | `kv_actor-overwrite` | 19,939,680 | 20 | 1,162 |
+
+On 2026-12-23 (#247) the retained event copy left the model, with `EventWindow`, `YoungEventsSurvive` and the
+`staged-event` and `events` bugs. Every committed bound is unchanged. With four workers and a 4 GiB heap, all invariants
+passed and every registered bug broke its invariant:
+
+| Configuration | Distinct states | Depth | Seconds |
+| --- | ---: | ---: | ---: |
+| `kv_actor-spread` | 287,016 | 14 | 14 |
+| `kv_actor-local` | 637,940 | 17 | 20 |
+| `kv_actor-review` | 1,996,856 | 19 | 66 |
+| `kv_actor` | 2,451,476 | 20 | 90 |
+| `kv_actor-overwrite` | 10,886,756 | 20 | 366 |
