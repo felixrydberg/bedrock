@@ -398,3 +398,10 @@ The selected scenarios include their retained-seed replay and deliberate-bug
 checks. An additional 500-seed WebSocket sweep was not repeated because other
 issue sessions held the host's heavy-job lock. Full simulation workspace,
 nightly and opt-in real-binary S3 checks were not run.
+
+## Opening from the public Gateway (#267, 2026-12-24)
+
+The model gained the accepting event, the abandoned connection and seven deliberate bugs. On GitHub, with 4 workers and
+a 10 GiB heap, `websockets-local` completed at its committed bounds: 671,374 distinct states at depth 32. All 18 of its
+deliberate bugs and all 23 of the full `websockets` bounds broke their intended invariants. The full baseline was not
+run: it has never completed, and its bounds are unchanged.

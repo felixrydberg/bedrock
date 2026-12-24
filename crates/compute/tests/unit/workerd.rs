@@ -2390,6 +2390,7 @@ async fn socket_handlers_run_through_workerd() {
         class: "Room".into(),
         id: "o".into(),
         instance: 0,
+        workflow: false,
     };
     let (ran, effects) = upgrade(&room, "/ws", Some("new")).await;
     let response = ran.unwrap();
