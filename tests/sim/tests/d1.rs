@@ -39,6 +39,7 @@
 //!
 //! Replay one seed with `BEDROCK_D1_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
+#![recursion_limit = "256"]
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
