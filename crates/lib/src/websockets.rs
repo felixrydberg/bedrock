@@ -39,7 +39,7 @@ impl Default for Limits {
             total_queue_bytes: 64 * 1024 * 1024,
             connections: 4096,
             roster: 1024,
-            effects: 128,
+            effects: 1024,
             effect_bytes: 1024 * 1024,
             callback_concurrency: 4,
             callback_ms: 1000,

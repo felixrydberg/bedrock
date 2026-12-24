@@ -842,7 +842,7 @@ mod handlers {
                 }
                 if text == "flood" {
                     // Refused while the handler runs, which then answers all the same.
-                    let flood = vec![(id.clone(), SocketEffect::Text("x".into())); 129];
+                    let flood = vec![(id.clone(), SocketEffect::Text("x".into())); 1025];
                     assert!(effects(&*host, flood).await.is_err());
                     let large = SocketEffect::Blob(vec![0; 64 * 1024 + 1]);
                     assert!(effects(&*host, vec![(id, large)]).await.is_err());
@@ -892,7 +892,7 @@ mod handlers {
                         panic!("no list")
                     };
                     let id = sockets[0][0].as_str().unwrap().to_owned();
-                    effects(&*host, vec![(id, SocketEffect::Text("x".into())); 129]).await?;
+                    effects(&*host, vec![(id, SocketEffect::Text("x".into())); 1025]).await?;
                     return Ok(pb::HttpResponse::default());
                 }
                 tell(&*host, "alarm").await?;

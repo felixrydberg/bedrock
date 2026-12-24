@@ -102,7 +102,7 @@ fields use `bedrock_lib::websockets::Limits` defaults:
 | Message / attachment | 64 KiB / 2 KiB |
 | Pending per connection | 64 messages, 1 MiB (including in-flight input) |
 | Gateway | 4,096 connections, 64 MiB pending across connections |
-| Actor roster / event effects | 1,024 references / 128 effects, 1 MiB |
+| Actor roster / event effects | 1,024 references / 1,024 effects, 1 MiB |
 | Owner callbacks / input recovery | 4 concurrent, 1 s configured callback budget / 15 s |
 
 The Gateway exposes `Sockets::upgrade` as a mountable HTTP handler, plus internal
@@ -132,10 +132,12 @@ the event succeeded. The model's states and steps do not change.
   the event ends. If the event fails, its sends, closes and attachment changes
   are dropped. On Cloudflare, what a handler sent before it threw may already
   have reached the client.
-- **Limits.** The host refuses an event's effects over 128, 1 MiB or a message's
-  or attachment's size when the handler ends, and the event fails like one that
-  threw: a request answers an error and an alarm stays set. So one event reaches
-  at most 128 sockets, though a roster may hold 1,024.
+- **Limits.** The host refuses an event's effects over 1,024, 1 MiB or a
+  message's or attachment's size when the handler ends, and the event fails like
+  one that threw: a request answers an error and an alarm stays set. One event
+  can so reach a full roster once. The 1 MiB counts a message once for each
+  socket it goes to, with 42 bytes beside its text or data: a broadcast to 1,024
+  sockets has at most 982 bytes for its message.
 - **Attachments** hold what a stub's method call can carry (#192), such as
   dates, maps and bytes. Any other value throws. Message, Close and Error events
   carry the socket's attachment as it was when the Gateway sent the event. For Close and Error it is the last

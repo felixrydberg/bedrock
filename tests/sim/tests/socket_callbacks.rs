@@ -75,9 +75,10 @@ impl Instance for Object {
             Event::Request(request) => {
                 let command = request.payload;
                 let connections = sockets.connections().await?;
-                if command == b"broadcast" {
+                if let Some(text) = command.strip_prefix(b"broadcast") {
+                    let text = if text.is_empty() { &b"wave"[..] } else { text };
                     for connection in connections.iter() {
-                        sockets.send(&connection.reference.id, b"wave".to_vec(), true)?;
+                        sockets.send(&connection.reference.id, text.to_vec(), true)?;
                     }
                     Ok(Vec::new())
                 } else {
@@ -245,6 +246,45 @@ async fn wait_terminal(backend: &Backend, id: &str, kind: pb::socket_event::Kind
     })
     .await
     .expect("terminal event was blocked by the lowered roster cap");
+}
+
+/// One event reaches a full roster (#190): 1,024 sockets of two Gateways, with the largest message that fits 1 MiB for
+/// all of them.
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+#[cfg_attr(not(madsim), ignore = "opens over 2,048 files: needs `ulimit -n 4096`")]
+async fn one_event_broadcasts_to_a_full_roster_over_two_gateways() {
+    in_node(async {
+        let limits = Limits::default();
+        let roster = limits.roster;
+        // What an effect takes beside its text.
+        let largest = limits.effect_bytes / roster - 42;
+        let fixture = Fixture::new(Arc::new(Adapter(Arc::new(Backend::default()))), limits).await;
+        let addresses = [0, 1].map(|at| fixture.gateways[at].address.clone());
+        let mut clients: Vec<Socket> = futures_util::stream::iter(0..roster)
+            .map(|at| {
+                let address = addresses[at % 2].clone();
+                async move { connect(&address).await }
+            })
+            .buffer_unordered(16)
+            .collect()
+            .await;
+        let awake = fixture.hosts[0].acquire(&actor()).await.unwrap();
+        let broadcast =
+            |bytes: usize| awake.invoke([&b"broadcast"[..], &vec![b'x'; bytes]].concat());
+        // A byte more for each is refused as a whole: nobody receives it.
+        assert!(broadcast(largest + 1).await.is_err());
+        broadcast(largest).await.unwrap();
+        for client in &mut clients {
+            let message = tokio::time::timeout(Duration::from_secs(3), client.next())
+                .await
+                .expect("a socket missed the broadcast")
+                .unwrap()
+                .unwrap();
+            assert_eq!(message, Message::Text("x".repeat(largest).into()));
+        }
+    })
+    .await;
 }
 
 #[cfg_attr(madsim, madsim::test)]
