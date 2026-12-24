@@ -250,16 +250,18 @@ message InvokeRequest {
 message InvokeReply { Holder holder = 1; bool redirect = 2; bytes payload = 3; int32 code = 4; string message = 5; }
 
 // S-15: the actor persists this reference; live transport and attachments stay at this Gateway.
-message SocketConnection { string id = 1; bedrock.replication.Member gateway = 2; }
+// `tags` are the object's, and only in its roster.
+message SocketConnection { string id = 1; bedrock.replication.Member gateway = 2; repeated string tags = 3; }
 message SocketFrame { bytes data = 1; bool text = 2; }
 message SocketClose { uint32 code = 1; string reason = 2; }
 message SocketEvent {
-  enum Kind { OPEN = 0; MESSAGE = 1; CLOSE = 2; ERROR = 3; }
+  // ABANDONED (#267): the client never got its 101. The object hears of it only if it recorded the connection.
+  enum Kind { ABANDONED = 0; MESSAGE = 1; CLOSE = 2; ERROR = 3; }
   SocketConnection connection = 1;
   Kind kind = 2;
   SocketFrame frame = 3;
   SocketClose close = 4;
-  // The attachment when the Gateway sent the event; empty for OPEN (#190 / S-23).
+  // The attachment when the Gateway sent the event (#190 / S-23).
   bytes attachment = 5;
 }
 message SocketEffect {
@@ -285,7 +287,11 @@ message SocketApply {
   uint64 event = 3;
   repeated SocketEffect effects = 4;
 }
+// Binds a reserved connection to the first object that accepts it, before that object commits its roster entry (#267).
+message SocketBind { Actor actor = 1; string id = 2; }
+message SocketBound {}
 service Sockets {
+  rpc Bind(SocketBind) returns (SocketBound);
   rpc Lookup(SocketLookup) returns (SocketSnapshots);
   rpc Apply(SocketApply) returns (SocketReport);
 }

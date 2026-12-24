@@ -3,8 +3,9 @@
 // instantiated here, one per class and ID; workerd's own Durable Object storage is unused, so all state lives in the
 // host's volume-backed SQLite.
 //
-// Differences from Cloudflare: `ctx.getWebSockets()` is async, takes no tag and leaves out sockets whose Gateway does not
-// answer; there is no `acceptWebSocket` yet; an attachment holds what a method call can; an event sends when it ends, so
+// Differences from Cloudflare: `ctx.getWebSockets()` is async and leaves out sockets whose Gateway does not answer;
+// a client's WebSocket is only ever accepted with `ctx.acceptWebSocket()`, one per request, by the object whose 101 the
+// client gets, as `accept()` would keep the object awake (#267); an attachment holds what a method call can; an event sends when it ends, so
 // one that fails, or that sends more than the host allows one event, sends nothing, and a failed WebSocket handler closes
 // its socket (#190 / S-23). `ctx.storage.sql.exec` is async; `sql.batch` runs statements in one transaction and
 // `transaction()` is refused; a Durable Object's KV values are JSON, not structured clones; stubs call methods
@@ -24,6 +25,8 @@ import { Buffer } from "node:buffer";
 const objects = new Map();
 const ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
 const NULL_BODY = [101, 204, 205, 304];
+// Marks a 101 between this shim and its host (`workerd.rs`'s `UPGRADED`), as workerd sends none for a plain request.
+const UPGRADED = "bedrock-upgraded";
 // The most a response may hold (`kv::MAX_MESSAGE_BYTES`): the host refuses more once it has it all.
 const MAX_RESPONSE = 256 << 20;
 // The most a KV value may hold (`kv::MAX_VALUE`), which the host checks too.
@@ -41,6 +44,10 @@ const BASES = [DurableObject, WorkerEntrypoint, WorkflowEntrypoint].map((real) =
   Object.setPrototypeOf(base.prototype, real.prototype);
   return [real, base];
 });
+
+WebSocket.prototype.accept = () => {
+  throw new Error("accept() is not supported: a Durable Object accepts a WebSocket with ctx.acceptWebSocket()");
+};
 
 function construct(Class, ...args) {
   for (let c = Class; c; c = Object.getPrototypeOf(c)) {
@@ -68,25 +75,36 @@ export default {
       objects.delete(objectKey(meta.target.object));
       return new Response(null, { status: 204 });
     }
-    const call = { id: meta.id, host: env.HOST, pending: [], effects: [], undo: [] };
+    const call = { id: meta.id, host: env.HOST, pending: [], effects: [], undo: [], upgrade: meta.upgrade };
     try {
       const response = await current.run(call, () => dispatch(meta, request, env.BEDROCK, call));
       const status = response?.status ?? 204;
+      if (status === 101 && !call.accepted && !passed.has(response.webSocket)) {
+        throw new TypeError("a 101 answer needs the WebSocket of an object's answer, or one accepted with ctx.acceptWebSocket()");
+      }
       const body = NULL_BODY.includes(status) || !response.body ? null : await bounded(response);
       // The output gate: the response leaves only after every op of this call has finished.
       await settle(call);
       // A blockConcurrencyWhile callback this call started failed: the object is reset, and the event fails.
       if (call.failed) throw call.failed.reason;
       call.ended = true;
-      if (call.effects.length) await op(call, { op: "socket_effects", effects: call.effects });
-      const out = new Response(body, { status, headers: response?.headers });
+      // Accepted, but the client gets another answer: it never becomes a socket.
+      if (status !== 101) call.accepted?.drop();
+      const accept = status === 101 ? call.accepted?.tags : undefined;
+      if (accept || call.effects.length) await op(call, { op: "socket_effects", effects: call.effects, accept });
+      const out = new Response(body, { status: status === 101 ? 200 : status, headers: response?.headers });
+      // Headers for one hop only. workerd drops `connection` itself, so the host cannot see what it names.
+      for (const name of out.headers.get("connection")?.match(/[\w!#$%&'*+.^`|~-]+/g) ?? []) out.headers.delete(name);
       out.headers.delete("bedrock-error");
+      out.headers.delete(UPGRADED);
+      if (status === 101) out.headers.set(UPGRADED, "1");
       return out;
     } catch (error) {
       await settle(call);
       // Its effects are dropped, so its sockets are again as before it.
       call.ended = true;
       for (const undo of call.undo.reverse()) undo();
+      call.accepted?.drop();
       return new Response(String(error?.stack ?? error), { status: 500, headers: { "bedrock-error": "1" } });
     }
   },
@@ -164,8 +182,8 @@ async function dispatch(meta, request, settings, call) {
 const MESSAGE = 1;
 const CLOSE = 2;
 
-async function socketEvent(o, { id, kind, text, attachment, code, reason }, data) {
-  const ws = socket(o, id, attachment);
+async function socketEvent(o, { id, kind, text, attachment, tags, code, reason }, data) {
+  const ws = socket(o, id, attachment, tags);
   if (kind === MESSAGE) {
     await o.instance.webSocketMessage?.(ws, text ? new TextDecoder("utf-8", { ignoreBOM: true }).decode(data) : data);
     return;
@@ -177,12 +195,40 @@ async function socketEvent(o, { id, kind, text, attachment, code, reason }, data
   else await o.instance.webSocketError?.(ws, new Error("the WebSocket was lost"));
 }
 
+// The WebSockets of the objects' 101 answers: a Worker may wrap such an answer, but not replace its socket.
+const passed = new WeakSet();
+
+// The tags of each socket the object holds.
+const tagged = new WeakMap();
+
+// `ctx.acceptWebSocket`: `ws` becomes the object's socket for the client of this request, once the event ends with a 101.
+function accept(o, call, ws, tags = []) {
+  if (!(ws instanceof WebSocket)) throw new TypeError("acceptWebSocket() takes a WebSocket of a WebSocketPair");
+  if (!call.upgrade) throw new Error("this request is not a WebSocket upgrade");
+  if (call.accepted) throw new Error("this request's WebSocket is already accepted");
+  if (tagged.has(ws)) throw new Error("this WebSocket is already accepted");
+  // `websockets::tags`, which the host checks too.
+  if (!Array.isArray(tags) || tags.length > 10) throw new TypeError("a WebSocket has at most 10 tags");
+  tags = [...new Set(tags.map((tag) => String(tag).toWellFormed()))];
+  if (tags.some((tag) => tag.length > 256)) throw new TypeError("a tag has at most 256 characters");
+  const id = call.upgrade;
+  socket(o, id, "", tags, ws);
+  call.accepted = {
+    ws,
+    tags,
+    drop() {
+      ws.readyState = WebSocket.CLOSED;
+      o.sockets.delete(id);
+    },
+  };
+}
+
 // Cloudflare's limit, and `websockets::Limits`' default.
 const MAX_ATTACHMENT = 2048;
 
 // The object's socket `id`: one per wake, so it can key a Map. `attachment` is the Gateway's; one set in this wake is
-// newer than any that comes with a later event, so a known socket keeps its own.
-function socket(o, id, attachment) {
+// newer than any that comes with a later event, so a known socket keeps its own. `ws` is the one the object accepted.
+function socket(o, id, attachment, tags, accepted) {
   let ws = o.sockets.get(id);
   if (ws) return ws;
   const stage = (effect) => {
@@ -192,7 +238,7 @@ function socket(o, id, attachment) {
     const before = [ws.readyState, attachment];
     call.undo.push(() => ([ws.readyState, attachment] = before));
   };
-  ws = {
+  const own = {
     readyState: WebSocket.OPEN,
     send(message) {
       if (ws.readyState !== WebSocket.OPEN) throw new TypeError("the WebSocket is closed");
@@ -225,6 +271,12 @@ function socket(o, id, attachment) {
       return attachment ? decode(attachment) : null;
     },
   };
+  ws = accepted ?? {};
+  // Defined, as an assignment would reach workerd's own accessors of a real WebSocket.
+  for (const [name, value] of Object.entries(own)) {
+    Object.defineProperty(ws, name, { value, writable: true, enumerable: true, configurable: true });
+  }
+  tagged.set(ws, tags);
   o.sockets.set(id, ws);
   return ws;
 }
@@ -435,6 +487,7 @@ function objectKey(object) {
 function customerRequest(meta, request) {
   const headers = new Headers(request.headers);
   headers.delete("bedrock-call");
+  if (meta.upgrade) headers.set("upgrade", "websocket");
   const body = ["GET", "HEAD"].includes(request.method) ? undefined : request.body;
   return new Request(meta.url, { method: request.method, headers, body });
 }
@@ -584,7 +637,13 @@ function stub(binding, id, call) {
           url: request.url,
           headers: [...request.headers],
         };
-        return host(owner, operation, await request.arrayBuffer());
+        const response = await host(owner, operation, await request.arrayBuffer());
+        if (!response.headers.has(UPGRADED)) return response;
+        // The object accepted the client's WebSocket. The pair only stands for it: returning this answer passes it on.
+        const answer = new Response(null, { status: 101, webSocket: new WebSocketPair()[0], headers: response.headers });
+        passed.add(answer.webSocket);
+        answer.headers.delete(UPGRADED);
+        return answer;
       })();
       wait(owner, sent);
       return sent;
@@ -901,10 +960,20 @@ function state(o, id) {
       return track(done);
     },
     waitUntil: (p) => wait(caller(), p),
+    acceptWebSocket: (ws, tags) => accept(o, caller(), ws, tags),
     async getWebSockets(tag) {
-      if (tag !== undefined) throw new Error("WebSocket tags are not supported");
-      const found = await run({ op: "web_sockets" });
-      return found.map(([id, attachment]) => socket(o, id, attachment)).filter((ws) => ws.readyState === WebSocket.OPEN);
+      const call = caller();
+      const found = (await run({ op: "web_sockets" })).map((found) => socket(o, ...found));
+      // It joins the roster when this event ends.
+      if (call.accepted) found.push(call.accepted.ws);
+      return found.filter(
+        (ws) => ws.readyState === WebSocket.OPEN && (tag === undefined || tagged.get(ws).includes(String(tag))),
+      );
+    },
+    getTags(ws) {
+      const tags = tagged.get(ws);
+      if (!tags) throw new Error("this WebSocket was not accepted by a Durable Object");
+      return [...tags];
     },
   };
 }

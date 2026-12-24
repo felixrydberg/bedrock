@@ -218,6 +218,7 @@ impl vpb::actors_server::Actors for Fake {
             status,
             headers: Vec::new(),
             body: br#"{"success":true}"#.to_vec(),
+            ..Default::default()
         }
         .encode_to_vec();
         Ok(Response::new(reply))
@@ -569,6 +570,7 @@ async fn a_query_reaches_only_its_owners_actor_with_no_header_of_the_client() {
             url: format!("/{action}"),
             headers: vec![header("content-type", "application/json")],
             body: body.into(),
+            ..Default::default()
         };
         assert_eq!(h.fake.events(), [(d1::actor(&id), expected)]);
         assert_eq!(std::mem::take(&mut h.fake.lock().owners), ["t1"]);
