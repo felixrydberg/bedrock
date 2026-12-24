@@ -29,6 +29,9 @@ a candidate. A certified owner's NotFound can remove it; a timeout preserves it
 as unavailable. Wake recovers the candidate roster, not a claim that every
 candidate is still live.
 
+Restarting an awake object on a newly active deployment (#189 / S-22, `restart.tla`) happens between two events under
+the same claim. It changes no state here: the holder keeps serving at its epoch, and the roster and sockets stay.
+
 An explicit actor close retires its ID even while the owner is unreachable.
 The physical socket may remain open temporarily, but later input for that ID
 is refused. IDs are never reused, including after Gateway restart.

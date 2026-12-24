@@ -139,30 +139,24 @@ impl Services for Platform {
         unreachable!("no Durable Objects")
     }
 
-    async fn deployment(
-        &self,
-        worker: &str,
-        id: &str,
-        at: u64,
-    ) -> Result<(String, Deployment), Error> {
+    async fn active(&self, worker: &str, at: u64) -> Result<(String, u64), Error> {
+        deploy::active_at(&self.0, worker, at)
+            .await
+            .map_err(|status| Error::Handler(status.to_string()))?
+            .ok_or_else(|| Error::Unsupported("no active deployment".into()))
+    }
+
+    async fn deployment(&self, _: &str, id: &str, at: u64) -> Result<Deployment, Error> {
         let failed = |status: tonic::Status| Error::Handler(status.to_string());
         let overtaken = std::mem::take(&mut self.1.lock().unwrap().overtaken);
         if overtaken {
             activate_silently("overtaking", "none").await;
             sleep(Duration::from_secs(1)).await;
         }
-        let (id, at) = match id {
-            "" => deploy::active_at(&self.0, worker, at)
-                .await
-                .map_err(failed)?
-                .ok_or_else(|| Error::Unsupported("no active deployment".into()))?,
-            id => (id.to_owned(), at),
-        };
-        self.1.lock().unwrap().started.push(id.clone());
-        deploy::get(&self.0, &id, at)
+        self.1.lock().unwrap().started.push(id.to_owned());
+        deploy::get(&self.0, id, at)
             .await
             .map_err(failed)?
-            .map(|record| (id, record))
             .ok_or_else(|| Error::Unsupported("no live deployment".into()))
     }
 
