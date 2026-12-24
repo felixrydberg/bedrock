@@ -224,27 +224,53 @@ impl RocksDbAdapter {
         self.commit(rocks)?;
         // A write that failed earlier, as on a full disk, tore the log, and opening stops reading there. Flushing puts the
         // image into table files and starts a new log for later writes (#265).
-        for cf in [&data, &revisions] {
-            self.flush(cf, errors)?;
+        for base in [DATA, REVISIONS] {
+            self.flush(&name(base, next), errors)?;
         }
         Ok(())
     }
 
-    /// Flushes the new column family `cf`, or fails if RocksDB counted more than `errors` background errors, as on a full
-    /// disk: with `paranoid_checks` off its own wait never ends then, not even once there is space (#270).
-    fn flush(&self, cf: &Arc<BoundColumnFamily<'_>>, errors: u64) -> StorageResult<()> {
+    /// Flushes the column family named `cf`, or fails once that cannot finish, as when RocksDB counted more than `errors`
+    /// background errors: with `paranoid_checks` off its own wait never ends then, not even once there is space (#270).
+    fn flush(&self, cf: &str, errors: u64) -> StorageResult<()> {
         let mut options = FlushOptions::default();
         options.set_wait(false);
+        // Or RocksDB first waits for compactions to make room in level 0, without end while they fail (#292).
+        const { assert!(size_of::<FlushOptions>() == size_of::<*mut u8>()) };
+        // SAFETY: `FlushOptions` is only this pointer, valid while `options` lives. The crate has no setter for it.
+        unsafe {
+            librocksdb_sys::rocksdb_flushoptions_set_allow_write_stall(
+                std::mem::transmute_copy(&options),
+                1,
+            );
+        }
         self.db
-            .flush_cf_opt(cf, &options)
+            .flush_cf_opt(&self.current(cf)?, &options)
             .map_err(|e| error(&self.instance, e))?;
-        while self.unflushed(cf)? > 0 {
-            if self.background_errors()? > errors {
-                return Err(self.unavailable("a flush failed"));
-            }
+        while self.unflushed(&self.current(cf)?)? > 0 {
+            self.flushing(errors)?;
             pause();
         }
         Ok(())
+    }
+
+    /// The column family named `cf`, unless a restore dropped it. RocksDB never flushes a dropped one.
+    fn current(&self, cf: &str) -> StorageResult<Arc<BoundColumnFamily<'_>>> {
+        self.db
+            .cf_handle(cf)
+            .ok_or_else(|| self.unavailable("a restore replaced the data"))
+    }
+
+    /// Fails once the flushes under way cannot finish.
+    fn flushing(&self, errors: u64) -> StorageResult<()> {
+        if self.background_errors()? > errors {
+            return Err(self.unavailable("a flush failed"));
+        }
+        // An error that stopped RocksDB's flushes for good may not be counted, as when it could not start a new log.
+        // Every write returns it, so an empty one asks for it.
+        self.db
+            .write(::rocksdb::WriteBatch::default())
+            .map_err(|e| self.refuse(error(&self.instance, e)))
     }
 
     /// How many full memtables of `cf` are not in table files yet.
@@ -296,9 +322,18 @@ impl RocksDbAdapter {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io_error(e)),
             _ => {}
         }
+        // Without a flush, which can wait without end after one failed (#292). The checkpoint then holds the logs instead.
         Checkpoint::new(&self.db)
-            .and_then(|checkpoint| checkpoint.create_checkpoint(&path))
+            .and_then(|checkpoint| checkpoint.create_checkpoint_with_log_size(&path, u64::MAX))
             .map_err(|e| error(&self.instance, e))?;
+        // Only table files are verified here, and a restore leaves a log behind that a failed write tore. The records in
+        // use are in the memtables too, where `verify` reads them.
+        for entry in std::fs::read_dir(&path).map_err(io_error)? {
+            let file = entry.map_err(io_error)?.path();
+            if file.extension().is_some_and(|e| e == "log") {
+                std::fs::remove_file(file).map_err(io_error)?;
+            }
+        }
         let verified = verify_checkpoint(&path, &self.instance);
         let removed = std::fs::remove_dir_all(&path).map_err(io_error);
         verified.and(removed)
@@ -460,14 +495,8 @@ impl StorageEngine for RocksDbAdapter {
             if self.unflushed(&data)? < 2 && self.unflushed(&revisions)? < 2 {
                 break (generation, data, revisions);
             }
-            if self.background_errors()? > self.restored_errors.load(Ordering::Relaxed) {
-                return Err(self.refuse(self.unavailable("a flush failed")));
-            }
-            // An error that stopped RocksDB's flushes for good may not be counted, as when it could not start a new log.
-            // Every write returns it, so an empty one asks for it.
-            self.db
-                .write(::rocksdb::WriteBatch::default())
-                .map_err(|e| self.refuse(error(&self.instance, e)))?;
+            self.flushing(self.restored_errors.load(Ordering::Relaxed))
+                .map_err(|error| self.refuse(error))?;
             // Without the lock, so that a restore can start.
             drop(generation);
             pause();
@@ -578,6 +607,11 @@ impl StorageEngine for RocksDbAdapter {
         if range.bounds().is_none() {
             return Ok(());
         }
+        self.writable()?;
+        // Otherwise RocksDB flushes first if the memtables hold anything in the range, and can wait for that without end
+        // (#292). ponytail: a write into the range from here on brings that back; no one writes to a dropped range.
+        let data = name(DATA, *self.generation.read().unwrap());
+        self.flush(&data, self.background_errors()?)?;
         let end = range.end.as_deref().map_or(KEY_END.to_vec(), data_key);
         self.db
             .compact_range_cf(&self.data(), Some(data_key(&range.start)), Some(end));
