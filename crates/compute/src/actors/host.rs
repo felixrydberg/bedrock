@@ -37,8 +37,8 @@ use crate::runtime::{Error, Event, ExecutionSpec, Executor, Instance};
 
 /// An actor with no event for this long sleeps.
 pub const IDLE: Duration = Duration::from_secs(10);
-/// How long a stopping host answers that it is stopping, at least. Each Gateway still calling it then fetches a newer
-/// table, so that none is calling when the listener closes: a call in flight then can fail without having run (#288).
+/// How long a stopping host answers that it is stopping, at least, so that no Gateway still calls it when its listener
+/// closes: a call in flight then can fail without having run (#288).
 const LINGER: Duration = Duration::from_secs(1);
 
 /// Where an actor's slots are.
