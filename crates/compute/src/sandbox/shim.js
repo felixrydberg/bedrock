@@ -709,7 +709,9 @@ function workflow(binding, call) {
       await create(encode(params));
       return handle;
     },
-    async createBatch({ instances, count, params } = {}) {
+    async createBatch(batched) {
+      if (Array.isArray(batched)) throw new Error("createBatch() with an array is not supported: pass { instances }");
+      const { instances, count, params } = batched ?? {};
       if ((instances === undefined) === (count === undefined)) throw new TypeError("createBatch() takes either `instances` or `count`");
       const entries = instances ?? (Number.isInteger(count) && count <= 100 ? Array(Math.max(count, 0)).fill({ params }) : []);
       if (!Array.isArray(entries) || entries.length < 1 || entries.length > 100) throw new TypeError("createBatch() creates 1 to 100 instances");

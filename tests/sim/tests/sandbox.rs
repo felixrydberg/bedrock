@@ -11,6 +11,8 @@
 //!   and starts only over such a deployment (#206).
 //! - An awake object restarts on a newly active deployment between two events, under the same claim: no event runs on
 //!   the old bundle after it, no acknowledged write is lost, and nothing runs while the new one cannot start (#189).
+//! - A workflow instance's calls commit beside its running step: a pause lets it finish, a restart or end stops it, and
+//!   an accepted event outlives the host (#281).
 //! - A seed replays its trace.
 #![cfg(madsim)]
 
@@ -1385,6 +1387,9 @@ async fn workflow_calls() {
                 params: "1".into(),
             };
             assert_eq!(run(create).await.unwrap(), Reply::Done);
+            // Its commit alone starts it: no other call comes.
+            sleep(Duration::from_secs(3)).await;
+            assert_eq!(ran.load(Ordering::SeqCst), 1, "the alarm did not fire");
             until(&host, "running").await;
             // Another tenant sees and changes nothing.
             for request in [Request::Status, Request::Terminate] {
@@ -1402,7 +1407,9 @@ async fn workflow_calls() {
             sleep(Duration::from_secs(5)).await;
             assert_eq!(status(&host).await.0, "paused");
             run(Request::Resume).await.unwrap();
-            let output = until(&host, "complete").await;
+            sleep(Duration::from_secs(3)).await;
+            let (ended, output) = status(&host).await;
+            assert_eq!(ended, "complete", "the alarm did not fire");
             assert!(output.contains(r#"["payload",2]"#), "{output}");
             assert_eq!(ran.load(Ordering::SeqCst), 1, "the recorded step ran again");
 

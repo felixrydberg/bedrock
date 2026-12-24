@@ -35,6 +35,7 @@ export default {
     if (path === "/batch") {
       const some = (result) => ({ created: result.created.map((i) => i.id), errors: result.errors });
       await env.WF.create({ id: "old" });
+      await fails("array", () => env.WF.createBatch([{ id: "new" }]));
       await fails("both", () => env.WF.createBatch({ count: 1, instances: [] }));
       await fails("none", () => env.WF.createBatch({ count: 0 }));
       await fails("invalid", () => env.WF.createBatch({ instances: [{ id: "new" }, { id: "-" }] }));
@@ -645,7 +646,7 @@ async fn a_binding_controls_its_instances_and_creates_batches() {
     );
     assert_eq!(seen["count"], 3);
     assert_eq!(seen["untouched"], "the workflow instance does not exist");
-    for refused in ["both", "none", "invalid"] {
+    for refused in ["array", "both", "none", "invalid"] {
         assert_ne!(seen[refused], "answered", "{seen}");
     }
     drop(loaded);
