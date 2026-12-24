@@ -2435,7 +2435,7 @@ fn erase_most(store: &Store) -> (i64, bool) {
     let (mut overlay, mut failed) = (0, false);
     let mut from = Some(Vec::new());
     while let Some(at) = from {
-        let page = store.erase(&at, 2).unwrap();
+        let page = store.erase(&at, 2);
         overlay += page.overlay;
         failed |= page.failed.is_some();
         from = page.next;
@@ -2603,11 +2603,17 @@ fn an_object_that_fails_does_not_hold_up_the_others() {
         let sizes = records.map(|r| r.map(|(key, value)| (key.len() + value.len()) as i64));
         sizes.sum::<Result<i64, _>>().unwrap()
     };
-    let others = size('d') + size('e');
-    assert!(others > 0);
+    assert!(size('d') > 0);
     damage(&of("ns", 'c', Kind::Do));
-    assert_eq!(erase_most(&store), (-others, true));
-    assert_eq!(store.expired(0, 0, u64::MAX, 9).unwrap().len(), 2);
+    // A record the engine cannot read ends the pass, but what the page erased before it still counts.
+    let first = size('d');
+    engine.corrupt(&claim_key(&of("ns", 'e', Kind::Do)));
+    let page = store.erase(&[], 9);
+    assert_eq!((page.overlay, page.next), (-first, None));
+    assert!(page.failed.is_some());
+    damage(&of("ns", 'e', Kind::Do));
+    assert_eq!(erase_most(&store), (0, true));
+    assert_eq!(store.expired(0, 0, u64::MAX, 9).unwrap().len(), 1);
 }
 
 /// Marks outlive the clearing of a range, and a range copied later has its objects erased too.

@@ -298,14 +298,10 @@ async fn erase_pass(store: &Arc<store::Store>, overlay: &Gauge) -> bool {
     while let Some(at) = from {
         let (page, began) = (store.clone(), bedrock_lib::monotonic_now());
         from = match serve::blocking(move || page.erase(&at, ERASE_PAGE)).await {
-            Ok(Ok(page)) => {
+            Ok(page) => {
                 overlay.inc_by(page.overlay);
                 failed = failed.or(page.failed.map(serve::status));
                 page.next
-            }
-            Ok(Err(error)) => {
-                failed = Some(serve::status(error));
-                None
             }
             Err(error) => {
                 failed = Some(error);

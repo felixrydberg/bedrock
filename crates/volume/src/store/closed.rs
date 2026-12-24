@@ -38,7 +38,7 @@ pub struct Erased {
     pub next: Option<Vec<u8>>,
     /// Change in overlay bytes.
     pub overlay: i64,
-    /// Why the first object that could not be erased was not.
+    /// Why an object could not be erased, or the pass ended early.
     pub failed: Option<Error>,
 }
 
@@ -164,17 +164,26 @@ impl Store {
 
     /// Erases the objects of closed namespaces among the next `limit` actors from key `from` on (empty for the first),
     /// going on past one that fails. It seeks from one actor to the next, so long logs of other actors cost nothing.
-    pub fn erase(&self, from: &[u8], limit: usize) -> Result<Erased, Error> {
+    /// A record the engine cannot read ends the pass, as it gives no key to go on from.
+    pub fn erase(&self, from: &[u8], limit: usize) -> Erased {
         let mut erased = Erased::default();
         let mut range = span(0, 0);
         if !from.is_empty() {
             range.start = from.to_vec();
         }
         for _ in 0..limit {
-            let Some(item) = self.engine.scan(&range)?.next() else {
-                return Ok(erased);
+            let first = self
+                .engine
+                .scan(&range)
+                .and_then(|mut s| s.next().transpose());
+            let (key, value) = match first {
+                Ok(Some(entry)) => entry,
+                Ok(None) => return erased,
+                Err(error) => {
+                    erased.failed = Some(error.into());
+                    return erased;
+                }
             };
-            let (key, value) = item?;
             let Some(at) = prefix_len(&key) else {
                 range.start = [key.as_slice(), &[0]].concat();
                 continue;
@@ -196,7 +205,7 @@ impl Store {
             }
         }
         erased.next = Some(range.start);
-        Ok(erased)
+        erased
     }
 
     /// Replaces what is stored of `object`, in a closed namespace, with its tombstone, unless its `claim` is of an actor of
