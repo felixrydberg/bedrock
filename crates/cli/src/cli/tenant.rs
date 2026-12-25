@@ -48,6 +48,7 @@ pub enum Tenant {
 pub enum Key {
     /// Every key, or those of `--tenant`. A key's ID is its SHA-256
     List,
+    /// A key's tenant, permissions, address ranges, expiry and status
     Get {
         /// The key, or its ID
         id: String,
@@ -67,6 +68,7 @@ pub enum Key {
         #[arg(long)]
         revoked: Option<bool>,
     },
+    /// Deletes a key for good; `key update --revoked true` can be undone
     Delete {
         /// The key, or its ID
         id: String,

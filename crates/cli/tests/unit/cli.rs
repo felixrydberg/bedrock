@@ -26,6 +26,10 @@ fn help_lists_the_commands_of_every_group() {
     ] {
         assert!(help.contains(command), "{command} in {help}");
     }
+    assert!(
+        !help.contains("\n      \n"),
+        "a command without a description: {help}"
+    );
 }
 
 fn quicksilver(namespace: &str, key: &str, value: &[u8]) -> Row {

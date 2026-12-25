@@ -84,7 +84,8 @@ enum Command {
     },
     /// The write API's Raft members, and its leader's write endpoint if `raft.writes` lists it
     Raft,
-    /// Calls the Cloudflare-compatible API: KV, D1, Queues, Workflows, Durable Object namespaces
+    /// Calls the Cloudflare-compatible API, which creates, changes and deletes KV namespaces, D1 databases, queues and
+    /// workflow instances
     Api {
         /// GET, POST, PUT, PATCH or DELETE
         method: reqwest::Method,

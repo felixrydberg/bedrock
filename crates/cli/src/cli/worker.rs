@@ -55,6 +55,7 @@ pub enum Cdn {
 
 #[derive(Args)]
 pub struct Upload {
+    /// The Worker's name; a new one is created
     worker: String,
     /// The Worker's bundled ES module
     #[arg(long, value_name = "FILE")]
@@ -74,16 +75,19 @@ pub struct Upload {
     /// A queue to send to, by name or ID
     #[arg(long, value_name = "NAME=QUEUE", value_parser = pair)]
     queue: Vec<(String, String)>,
-    /// Creates the class's actor namespace the first time
+    /// A Durable Object class the script exports; its namespace is created the first time
     #[arg(long, value_name = "NAME=CLASS", value_parser = pair)]
     durable_object: Vec<(String, String)>,
-    /// Creates the class's actor namespace the first time
+    /// A workflow class the script exports; its namespace is created the first time
     #[arg(long, value_name = "NAME=CLASS", value_parser = pair)]
     workflow: Vec<(String, String)>,
+    /// A plain-text variable in `env`
     #[arg(long, value_name = "NAME=VALUE", value_parser = pair)]
     var: Vec<(String, String)>,
+    /// When to run the script's `scheduled()`, such as '*/5 * * * *'; may be repeated, as every binding may
     #[arg(long, value_name = "EXPRESSION")]
     cron: Vec<String>,
+    /// workerd's compatibility date [default: the sandbox's]
     #[arg(long, value_name = "YYYY-MM-DD")]
     compatibility_date: Option<String>,
     /// The deployment's ID, to repeat a deploy that failed [default: a new one]
