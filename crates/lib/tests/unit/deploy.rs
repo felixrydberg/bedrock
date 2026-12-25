@@ -40,6 +40,7 @@ fn a_record_round_trips_and_names_its_bundle() {
         state: State::Live as i32,
         assets: Hash::of(b"assets").0.to_vec(),
         owner: "tenant".into(),
+        preview_urls: true,
     };
     let decoded = decode(Some(record.encode_to_vec())).unwrap().unwrap();
     assert_eq!(decoded, record);
@@ -51,12 +52,69 @@ fn a_record_round_trips_and_names_its_bundle() {
         ..record.clone()
     };
     assert_eq!(rerun.requested(), record.requested());
+    // A record from before `preview_urls` (#301), here of Worker `w1` alone, has previews off.
+    let old = decode(Some(b"\x0a\x02w1".to_vec())).unwrap().unwrap();
+    assert!(old.worker_id == "w1" && !old.preview_urls);
+    let closed = Deployment {
+        preview_urls: false,
+        ..record.clone()
+    };
+    assert_ne!(closed.requested(), record.requested());
     // What a deploy writes first is pending, and so is a record without a state.
     assert!(record.requested().is(State::Pending));
     assert!(Deployment::default().is(State::Pending));
     assert!(decode(Some(vec![0xff])).is_err());
     let unknown = Deployment { state: 7, ..record };
     assert!(decode(Some(unknown.encode_to_vec())).is_err());
+}
+
+/// A Worker ID that a Gateway would take for a deployment ID (#301) is refused before anything is read or written.
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn a_worker_id_in_the_form_of_a_deployment_id_is_refused() {
+    let id = "0123456789abcdef0123456789abcdef";
+    assert!(is_id(id) && is_id(&crate::uuid()));
+    for other in [
+        &id[1..],
+        &format!("{id}0"),
+        &id.to_uppercase(),
+        &id.replace('f', "g"),
+    ] {
+        assert!(!is_id(other), "{other}");
+    }
+    let admin = crate::admin::Admin::new();
+    let peers = std::sync::Arc::new(crate::transport::Peers::new(&admin));
+    let deployer = Deployer {
+        client: Client::new(&admin, peers, Vec::new(), String::new()),
+        publisher: Publisher {
+            origin: std::sync::Arc::new(cdn::S3::new(
+                std::sync::Arc::new(object_store::memory::InMemory::new()),
+                None,
+            )),
+            bulks: std::sync::Arc::new(cdn::WriteApi {
+                addresses: Vec::new(),
+                token: String::new(),
+                tls: None,
+            }),
+            bulk_max_bytes: 1 << 20,
+        },
+    };
+    let deploy = async |worker: &str| {
+        let deploy = Deploy {
+            deployment_id: "d1",
+            record: Deployment {
+                worker_id: worker.into(),
+                ..Default::default()
+            },
+            files: &[],
+            wait: None,
+            activate: false,
+        };
+        deployer.deploy(deploy).await
+    };
+    assert!(matches!(deploy(id).await, Err(Error::Invalid(_))));
+    // Any other goes on to Quicksilver, which this client cannot reach.
+    assert!(matches!(deploy("w1").await, Err(Error::Unavailable(_))));
 }
 
 /// A binding names one target, so the host and the shim cannot disagree on what it is (#119 / S-11).
