@@ -408,6 +408,12 @@ impl pb::actors_server::Actors for Actors {
                 ));
             }
             min_revision = cron.revision;
+        } else if actor.kind == Kind::WorkflowIndex as i32
+            && request.socket.is_none()
+            && request.alarm_ms.is_none()
+            && let Ok(idx) = bedrock_lib::workflow::index::Request::decode(request.payload.as_slice())
+        {
+            min_revision = idx.revision;
         }
         let operation = event.as_ref().and_then(|kv| kv.operation.as_ref());
         // Taken before the wake and event locks, and held until the event is over.

@@ -416,7 +416,11 @@ impl Inner {
         }
     }
 
-    async fn wake(self: &Arc<Self>, actor: &pb::Actor, min_revision: u64) -> Result<Arc<Awake>, Error> {
+    async fn wake(
+        self: &Arc<Self>,
+        actor: &pb::Actor,
+        min_revision: u64,
+    ) -> Result<Arc<Awake>, Error> {
         let started = bedrock_lib::monotonic_now();
         let (slots, version) = self.placement.slots(actor).await?;
         let (writer_res, keys_res) = tokio::join!(

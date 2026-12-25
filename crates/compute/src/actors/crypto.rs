@@ -118,7 +118,7 @@ impl ActorTenantResolver for QuicksilverTenantResolver {
                     region,
                 })
             }
-            Kind::Do | Kind::Workflow => {
+            Kind::Do | Kind::Workflow | Kind::WorkflowIndex => {
                 let region = actor_region(&actor.id)?;
                 let (ns, _) = ActorNamespace::read(&self.client, &actor.namespace, min_revision)
                     .await
@@ -126,12 +126,17 @@ impl ActorTenantResolver for QuicksilverTenantResolver {
                 let ns = ns.ok_or_else(|| {
                     CryptoError::NotFound(format!("actor_ns/{}", actor.namespace))
                 })?;
-                if ns.kind != kind as i32 {
+                let expected_kind = if kind == Kind::WorkflowIndex {
+                    Kind::Workflow
+                } else {
+                    kind
+                };
+                if ns.kind != expected_kind as i32 {
                     return Err(CryptoError::InvalidInput(format!(
                         "actor namespace {} has kind {}, expected {}",
                         actor.namespace,
                         ns.kind,
-                        kind.as_str()
+                        expected_kind.as_str()
                     )));
                 }
                 if ns.owner.is_empty() {
