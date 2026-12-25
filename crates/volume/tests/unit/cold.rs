@@ -1496,6 +1496,7 @@ mod slate {
         PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
     };
 
+    use bedrock_lib::storage::KeyRange;
     use bedrock_lib::storage::namespace::Changes;
 
     use super::super::db::Slate;
@@ -1503,10 +1504,12 @@ mod slate {
 
     type Listing = Pin<Box<dyn Stream<Item = Result<ObjectMeta>> + Send>>;
 
-    /// Requests by kind: puts, gets, lists, copies, deletes.
+    /// Requests by kind: puts, gets, lists, copies, deletes; the bytes gets returned; and how long each get waits first.
     #[derive(Debug, Default)]
     struct Counting {
         inner: InMemory,
+        got_bytes: AtomicU64,
+        get_delay_ms: AtomicU64,
         puts: AtomicU64,
         gets: AtomicU64,
         lists: AtomicU64,
@@ -1524,6 +1527,23 @@ mod slate {
                 &self.deletes,
             ]
             .map(|c| c.load(Ordering::SeqCst))
+        }
+
+        /// Counts a get and waits as long as S3 would take to answer it.
+        async fn getting(&self) {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            let delay = self.get_delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+        }
+
+        /// Gets made and bytes they returned while `read` ran, with its result.
+        async fn cost<T>(&self, read: impl Future<Output = T>) -> (u64, u64, T) {
+            let now = || (self.requests()[1], self.got_bytes.load(Ordering::SeqCst));
+            let (gets, bytes) = now();
+            let result = read.await;
+            (now().0 - gets, now().1 - bytes, result)
         }
     }
 
@@ -1555,8 +1575,14 @@ mod slate {
         }
 
         async fn get_opts(&self, at: &Path, options: GetOptions) -> Result<GetResult> {
-            self.gets.fetch_add(1, Ordering::SeqCst);
-            self.inner.get_opts(at, options).await
+            self.getting().await;
+            let head = options.head;
+            let result = self.inner.get_opts(at, options).await?;
+            if !head {
+                let bytes = result.range.end - result.range.start;
+                self.got_bytes.fetch_add(bytes, Ordering::SeqCst);
+            }
+            Ok(result)
         }
 
         async fn get_ranges(
@@ -1564,7 +1590,9 @@ mod slate {
             at: &Path,
             ranges: &[Range<u64>],
         ) -> Result<Vec<slatedb::bytes::Bytes>> {
-            self.gets.fetch_add(1, Ordering::SeqCst);
+            self.getting().await;
+            let bytes = ranges.iter().map(|r| r.end - r.start).sum();
+            self.got_bytes.fetch_add(bytes, Ordering::SeqCst);
             self.inner.get_ranges(at, ranges).await
         }
 
@@ -1853,6 +1881,168 @@ mod slate {
             );
             writer.close().await.unwrap();
         }
+    }
+
+    /// L0 files the scan tests spread their rows over: fewer than SlateDB compacts.
+    const FILES: u32 = 3;
+
+    /// Writes rows `0..count` of `size` bytes to actor `i` in [`FILES`] commits: consecutive runs of rows, or with
+    /// `interleaved` every file spans them all. Returns the actor's data prefix.
+    async fn rows(
+        db: &dyn Writer,
+        i: usize,
+        count: u32,
+        size: usize,
+        interleaved: bool,
+    ) -> Vec<u8> {
+        let name = Actor::new(&actor(i)).unwrap().name().to_vec();
+        for file in 0..FILES {
+            let in_file = |row: &u32| {
+                file == if interleaved {
+                    row % FILES
+                } else {
+                    row / count.div_ceil(FILES)
+                }
+            };
+            let changes: Changes = (0..count)
+                .filter(in_file)
+                .map(|row| {
+                    let key = data_key(&name, &row.to_be_bytes());
+                    (key, Some(vec![row as u8; size]))
+                })
+                .collect();
+            db.commit(changes).await.unwrap();
+        }
+        data_key(&name, b"")
+    }
+
+    /// Reads every row under `prefix` in pages of `limit`, checking each, and returns how many there are.
+    async fn read_rows(db: &dyn Database, prefix: &[u8], size: usize, limit: usize) -> u32 {
+        let end = KeyRange::prefix(prefix.to_vec()).end.unwrap();
+        let mut start = prefix.to_vec();
+        let mut row = 0u32;
+        loop {
+            let (page, more) = db.page(&start, &end, limit).await.unwrap();
+            assert!(page.len() == limit || !more, "only the last page is short");
+            for (key, value) in &page {
+                assert_eq!(key[prefix.len()..], row.to_be_bytes());
+                assert_eq!(*value, vec![row as u8; size]);
+                row += 1;
+            }
+            if !more {
+                return row;
+            }
+            start = [page.last().unwrap().0.as_slice(), &[0]].concat();
+        }
+    }
+
+    /// Flushes 64 SQLite pages of actor 0.
+    async fn write_chunk(store: &Arc<Counting>) {
+        let n = slate_node(store, "n1");
+        claim(&n.store, 0);
+        let changes = (0..64u32)
+            .map(|page| pb::Change {
+                key: page.to_be_bytes().to_vec(),
+                value: Some(vec![page as u8; 4096].into()),
+            })
+            .collect();
+        let entry = pb::Entry {
+            seq: 1,
+            epoch: 1,
+            committed_at: 1234,
+            changes,
+            ..Default::default()
+        };
+        append(&n.store, 0, 0, vec![entry], 1).unwrap();
+        n.cold.tick(&n.directory).await;
+        assert_eq!(flushed(&n.store, 0), 1);
+    }
+
+    /// Reads [`write_chunk`]'s pages in one call, as Compute's `read_chunk` does, and checks them.
+    async fn read_chunk(n: &Node) {
+        let keys: Vec<_> = (0..64u32).map(|p| p.to_be_bytes().to_vec()).collect();
+        let values = n
+            .cold
+            .get("cell-1", &actor(0), 1, &keys, crate::store::PAGE_BYTES)
+            .await
+            .unwrap();
+        for (page, value) in values.into_iter().enumerate() {
+            assert_eq!(value, Some(vec![page as u8; 4096]));
+        }
+    }
+
+    /// Gets and bytes of cold scans and of one SQLite chunk read. The scan of 240 MB is only counted; single pages are
+    /// also timed with 3 ms per get. Run with `--ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "a measurement, not a check"]
+    async fn measure_cold_scans() {
+        const PAGES: u32 = 60_000;
+        let name = first_db();
+        let delay = |store: &Counting, ms| store.get_delay_ms.store(ms, Ordering::SeqCst);
+        for interleaved in [false, true] {
+            let store = Arc::new(Counting::default());
+            let databases = Slate::new(store.clone(), None);
+            let writer = databases.open(&name).await.unwrap();
+            let pages = rows(writer.as_ref(), 1, PAGES, 4096, interleaved).await;
+            writer.close().await.unwrap();
+            for through_writer in [false, true] {
+                let case = format!("interleaved {interleaved}, writer {through_writer}");
+                for timed in [false, true] {
+                    // A fresh handle has a cold block cache.
+                    let db: Arc<dyn Database> = if through_writer {
+                        databases.open(&name).await.unwrap()
+                    } else {
+                        databases.open_reader(&name).await.unwrap().unwrap()
+                    };
+                    if timed {
+                        delay(&store, 3);
+                        let started = std::time::Instant::now();
+                        let (gets, bytes, page) = store.cost(db.page(&pages, &[0xff], 1000)).await;
+                        let took = started.elapsed();
+                        delay(&store, 0);
+                        assert_eq!(page.unwrap().0.len(), 1000);
+                        println!("one page of 1000, {case}: {gets} gets, {bytes} bytes, {took:?}");
+                    } else {
+                        let read = read_rows(db.as_ref(), &pages, 4096, 1000);
+                        let (gets, bytes, count) = store.cost(read).await;
+                        assert_eq!(count, PAGES);
+                        println!("240 MB, {case}: {gets} gets, {bytes} bytes");
+                    }
+                    db.close().await.unwrap();
+                }
+            }
+        }
+
+        let store = Arc::new(Counting::default());
+        let databases = Slate::new(store.clone(), None);
+        let writer = databases.open(&name).await.unwrap();
+        let small = rows(writer.as_ref(), 2, 10_000, 100, true).await;
+        writer.close().await.unwrap();
+        for limit in [1, 32, 128, 1000] {
+            let db = databases.open_reader(&name).await.unwrap().unwrap();
+            delay(&store, 3);
+            let started = std::time::Instant::now();
+            let (gets, bytes, page) = store.cost(db.page(&small, &[0xff], limit)).await;
+            let took = started.elapsed();
+            delay(&store, 0);
+            assert_eq!(page.unwrap().0.len(), limit);
+            println!("{limit} rows of 100 bytes: {gets} gets, {bytes} bytes, {took:?}");
+            db.close().await.unwrap();
+        }
+
+        let store = Arc::new(Counting::default());
+        write_chunk(&store).await;
+        let n = slate_node(&store, "n2");
+        // Opens the reader and reads the actor's meta, as every read does first.
+        n.cold
+            .get("cell-1", &actor(0), 1, &[], crate::store::PAGE_BYTES)
+            .await
+            .unwrap();
+        delay(&store, 3);
+        let started = std::time::Instant::now();
+        let (gets, bytes, ()) = store.cost(read_chunk(&n)).await;
+        let took = started.elapsed();
+        println!("one chunk of 64 pages: {gets} gets, {bytes} bytes, {took:?}");
     }
 
     /// A new range owner opens the same database: no object is copied, the old writer is fenced, and readers see every
