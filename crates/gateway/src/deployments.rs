@@ -8,10 +8,10 @@
 //! read.
 //!
 //! - **Previews** (#301). `{deployment_id}.{deployments_domain}`, with an ID of 32 hex digits ([`deploy::is_id`]), serves
-//!   that live deployment to anyone who has the ID, while its Worker's active one has `preview_urls`. So a rollback brings
-//!   back the earlier deployment's setting, and a Worker without an active deployment has no previews. The previewed
-//!   record is read on every request and never cached here: a deleted deployment is a 404 once Quicksilver has the
-//!   delete. A preview uses its own record's bindings, usually the same D1, KV and queues as the active deployment; Durable
+//!   that live deployment to anyone who has the ID, while its Worker's active one has `preview_urls` and the same owner. So
+//!   a rollback brings back the earlier deployment's setting, and a Worker without an active deployment has no previews.
+//!   The previewed record is read on every request and never cached here: a deleted deployment is a 404 once Quicksilver
+//!   has the delete. A preview uses its own record's bindings, usually the same D1, KV and queues as the active deployment; Durable
 //!   Objects, cron and queue consumers run the active one's code.
 //! - **Assets** are served here, never through compute: `path/{id}/{path}` read at the record's `cdn_revision`, then
 //!   the artifact from its holders. A published path is the file's name; the request path is its percent-encoding,
@@ -274,22 +274,32 @@ impl Deployments {
         }))
     }
 
-    /// The live deployment `id`, if its Worker's active one has `preview_urls`. Not through [`Self::record`], whose cache
-    /// would keep a deployment that is deleted later.
+    /// The live deployment `id`, if its Worker's active one has `preview_urls` and the same owner. Not through
+    /// [`Self::record`], whose cache would keep a deployment that is deleted later.
     async fn preview(&self, id: &str) -> Result<Option<Resolved>, Status> {
         let Some((record, revision)) = deploy::get_at(&self.client, id, 0).await? else {
             return Ok(None);
         };
         let active = self.active(record.worker_id.clone(), revision).await?;
-        Ok(active
-            .filter(|active| active.record.preview_urls)
-            .map(|active| Resolved {
-                preview: active.id != id,
-                id: id.to_owned(),
-                record: Arc::new(record),
-                revision,
-                worker: active.worker,
-            }))
+        let Some(active) =
+            active.filter(|a| a.record.preview_urls && a.record.owner == record.owner)
+        else {
+            return Ok(None);
+        };
+        // It may have been deleted before this one became active. Deleted is final, so live now is live then too.
+        if active.revision > revision
+            && deploy::get(&self.client, id, active.revision)
+                .await?
+                .is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(Resolved {
+            preview: active.id != id,
+            id: id.to_owned(),
+            record: Arc::new(record),
+            ..active
+        }))
     }
 
     /// The live record of `id`, readable from `revision`, where its Worker's active pointer named it.

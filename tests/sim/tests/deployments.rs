@@ -11,7 +11,8 @@
 //! - Previews (#301): `{deployment_id}.{domain}` is a 404 while the active deployment has previews off. With them on it
 //!   serves that deployment's assets and Worker, also when it was never active, while the Worker's address serves the
 //!   active one. An unknown, a pending and a deleted deployment are 404s, the deleted one also at Gateways that cached it
-//!   while it was active. Without Quicksilver the answer is 503, which nothing caches.
+//!   while it was active. So are another owner's deployment, and one deleted before previews were turned on, also for a
+//!   request that read it while it was live. Without Quicksilver the answer is 503, which nothing caches.
 //! - The `ASSETS` binding (#188 / S-21) answers a path as the Gateway does, in bytes and content type, from the
 //!   pinned deployment's assets only; a miss is that deployment's fallback page, or else 404.
 //! - With no compute host a Worker request answers 503 while assets are still served.
@@ -21,7 +22,7 @@
 #![cfg(madsim)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bedrock_cdn::artifact_storage::Memory;
@@ -64,6 +65,14 @@ const CUSTOM: &str = "shop.example.com";
 const A: &str = "0000000000000000000000000000000a";
 const B: &str = "0000000000000000000000000000000b";
 const C: &str = "0000000000000000000000000000000c";
+
+/// Never activated, of another owner.
+const D: &str = "0000000000000000000000000000000d";
+
+/// Calls to Quicksilver until one is held, that one included; 0 holds none.
+static HOLD: AtomicUsize = AtomicUsize::new(0);
+/// Whether that call is waiting.
+static HELD: AtomicBool = AtomicBool::new(false);
 
 /// Worker invocations the test sandbox ran.
 static INVOKED: AtomicUsize = AtomicUsize::new(0);
@@ -264,6 +273,10 @@ async fn answer(
         tokio::spawn(connection);
         let response = sender.send_request(request).await.ok()?;
         let status = response.status().as_u16();
+        for name in ["cache-control", "expires"] {
+            let cacheable = response.headers().contains_key(name);
+            assert!(status != 503 || !cacheable, "a 503 with {name}");
+        }
         let content_type = response.headers().get("content-type");
         let content_type = content_type
             .and_then(|v| v.to_str().ok())
@@ -394,9 +407,24 @@ async fn scenario() -> Vec<String> {
     install(Hooks {
         engine: Box::new(move |dir, name| disks.open(dir, name) as Arc<dyn StorageEngine>),
         namespaces: Box::new(move || databases.clone() as Arc<dyn NamespaceFactory>),
-        rpc: Box::new(|_| Box::pin(async { Ok(None) })),
+        rpc: Box::new(|addr| {
+            let counted = QUICKSILVER.iter().any(|ip| addr == format!("{ip}:7000"));
+            let calls = HOLD.load(Ordering::SeqCst);
+            if counted && calls > 0 {
+                HOLD.store(calls - 1, Ordering::SeqCst);
+                HELD.store(calls == 1, Ordering::SeqCst);
+            }
+            Box::pin(async move {
+                while counted && calls == 1 && HELD.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                Ok(None)
+            })
+        }),
     });
     INVOKED.store(0, Ordering::SeqCst);
+    HOLD.store(0, Ordering::SeqCst);
+    HELD.store(false, Ordering::SeqCst);
     spawn("api", API, || {
         bedrock_api::run(harness::api(API, TOKEN, S3))
     });
@@ -595,11 +623,26 @@ async fn check(
     assert!(stopped.contains("artifacts ready in [false]"), "{stopped}");
     let (status, body) = get(first, "GET", &preview(C), "/", None).await.unwrap();
     assert_eq!((status, &body[..]), (404, &b"not found"[..]));
+    // Live before c is, but of another owner than b.
+    let foreign = Deploy {
+        deployment_id: D,
+        record: Deployment {
+            owner: "other".into(),
+            ..record(Missing::Worker, false)
+        },
+        files: &c[..2],
+        wait: None,
+        activate: false,
+    };
+    deployer.deploy(foreign).await.unwrap();
     deploy_c(None).await.unwrap();
     until(first, "GET", &preview(C), "/", 200, "c index.html").await;
     until(first, "GET", &preview(C), "/missing", 200, "worker c").await;
     until(first, "GET", &subdomain, "/", 200, "b index.html").await;
     trace.push("a deployment is previewed once live, without an activation".to_owned());
+    let (status, body) = get(first, "GET", &preview(D), "/", None).await.unwrap();
+    assert_eq!((status, &body[..]), (404, &b"not found"[..]));
+    trace.push("another owner's deployment is not previewed".to_owned());
 
     // A pinned invocation runs its own deployment's bundle, and only for its own Worker.
     assert_eq!(
@@ -640,6 +683,26 @@ async fn check(
     );
     trace.push("the assets binding reads its own deployment".to_owned());
 
+    // A rollback to a turns previews off. A request reads c while it is live, and is held before it reads the active
+    // pointer until c is deleted and b, with previews on, is active again. The two were never true together, so it is a
+    // 404, though the Gateway has c's page cached.
+    deployer.activate(WORKER, A).await.unwrap();
+    until(first, "GET", &preview(C), "/", 404, "not found").await;
+    HOLD.store(2, Ordering::SeqCst);
+    let host = preview(C);
+    let race = async {
+        while !HELD.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        deployer.delete(WORKER, C, &c[..2]).await.unwrap();
+        deployer.activate(WORKER, B).await.unwrap();
+        HELD.store(false, Ordering::SeqCst);
+    };
+    let (answered, ()) = tokio::join!(get(first, "GET", &host, "/", None), race);
+    let (status, body) = answered.unwrap();
+    assert_eq!((status, &body[..]), (404, &b"not found"[..]));
+    trace.push("a deployment deleted before previews are on is not previewed".to_owned());
+
     // Both Gateways hold a's record from when it was active, and its rows and bytes, but its delete ends its preview.
     for gateway in GATEWAYS {
         until(gateway, "GET", &preview(A), "/app.js", 200, "a app.js").await;
@@ -654,11 +717,11 @@ async fn check(
     for node in &quicksilver {
         Handle::current().kill(node.id());
     }
-    until(first, "GET", &preview(C), "/", 503, "unavailable").await;
+    until(first, "GET", &preview(B), "/", 503, "unavailable").await;
     for node in &quicksilver {
         Handle::current().restart(node.id());
     }
-    until(first, "GET", &preview(C), "/", 200, "c index.html").await;
+    until(first, "GET", &preview(B), "/", 200, "b index.html").await;
     trace.push("a preview is unavailable only while Quicksilver is".to_owned());
 
     // Without a compute host a Worker request is unavailable, while assets are still served.

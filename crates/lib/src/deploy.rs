@@ -102,8 +102,8 @@ pub struct Deployment {
     /// this tenant's namespaces and databases, and for a Worker whose Durable Objects run (#206). The publisher sets it from the caller it authenticated, never from the caller's settings.
     #[prost(string, tag = "10")]
     pub owner: String,
-    /// While this deployment is active, anyone may open each live deployment of its Worker by ID at a Gateway (#301). It
-    /// goes with the active pointer, so a rollback brings back the earlier deployment's setting.
+    /// While this deployment is active, anyone may open each live deployment of its Worker and owner by ID at a Gateway
+    /// (#301). It goes with the active pointer, so a rollback brings back the earlier deployment's setting.
     #[prost(bool, tag = "11")]
     pub preview_urls: bool,
 }
