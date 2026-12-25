@@ -979,7 +979,6 @@ impl SandboxExecutor {
                 alarm_written: AtomicBool::new(false),
                 listing: Mutex::default(),
             }),
-            finished: false,
         })
     }
 }
@@ -987,7 +986,173 @@ impl SandboxExecutor {
 #[async_trait]
 impl Executor for SandboxExecutor {
     async fn start(&self, spec: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
-        Ok(Box::new(self.running(spec, None).await?))
+        match spec {
+            // Its Worker is loaded only for `run()`: the rest of its alarms and its calls need none (#294).
+            ExecutionSpec::Actor { actor, storage } if actor.kind == Kind::Workflow as i32 => {
+                let namespace = self.services.namespace(&actor.namespace).await?;
+                if namespace.kind != actor.kind {
+                    return Err(Error::Unsupported(format!(
+                        "actor namespace {} is of another kind",
+                        actor.namespace
+                    )));
+                }
+                Ok(Box::new(WorkflowInstance {
+                    executor: self.clone(),
+                    owner: namespace.owner,
+                    actor,
+                    storage,
+                    arrived: None,
+                    ran: None,
+                    finished: false,
+                }))
+            }
+            spec => Ok(Box::new(self.running(spec, None).await?)),
+        }
+    }
+}
+
+/// A workflow instance, and its Worker once an event of it has had `run()` to run.
+struct WorkflowInstance {
+    executor: SandboxExecutor,
+    actor: pb::Actor,
+    storage: Storage,
+    /// The namespace's.
+    owner: String,
+    /// When the event about to run reached this host.
+    arrived: Option<tokio::time::Instant>,
+    ran: Option<Box<Running>>,
+    /// Its entry is gone, so that its actor can go.
+    finished: bool,
+}
+
+impl WorkflowInstance {
+    /// Runs `f` as one transaction with the alarm it answers.
+    async fn transaction<R>(
+        &self,
+        f: impl Fn(&Transaction<'_>) -> rusqlite::Result<(R, workflow::Alarm)>,
+    ) -> Result<R, Error> {
+        let until = bedrock_lib::monotonic_now() + SQL_LIMIT;
+        self.storage
+            .sql_moving_alarm(Some(until), f)
+            .await?
+            .map_err(sql)
+    }
+
+    /// An alarm: listing and retention (#294), or `run()` on the Worker.
+    async fn alarmed(&mut self, at: u64, context: &mut Context<'_>) -> Result<(), Error> {
+        let now = bedrock_lib::wall_ms();
+        let due = self.transaction(|tx| workflow::due(tx, now)).await?;
+        let index = Index {
+            services: self.executor.services.clone(),
+            namespace: self.actor.namespace.clone(),
+            id: self.actor.id.clone(),
+            owner: self.owner.clone(),
+        };
+        // A failure leaves the alarm that `due` set, which tries again.
+        let failed = |error| tracing::warn!(%error, "the workflow index did not answer");
+        match due {
+            Due::Run(entry) => {
+                let ran = match &mut self.ran {
+                    Some(ran) => {
+                        ran.refresh().await?;
+                        ran
+                    }
+                    none => {
+                        let spec = ExecutionSpec::Actor {
+                            actor: self.actor.clone(),
+                            storage: self.storage.clone(),
+                        };
+                        // As a failed wake: the actor stops, and its alarm wakes it again.
+                        let started = self
+                            .executor
+                            .running(spec, None)
+                            .await
+                            .map_err(|e| Error::Volume(volume::Error::Fenced(e.to_string())))?;
+                        none.insert(Box::new(started))
+                    }
+                };
+                if let Some(entry) = entry {
+                    *ran.host.listing() = Some(tokio::spawn(index.add(entry)));
+                }
+                if let Some(arrived) = self.arrived {
+                    ran.arrived(arrived, &Default::default());
+                }
+                // Boxed: it would make every event's future larger.
+                Box::pin(ran.event(Event::Alarm(at), context)).await?;
+            }
+            Due::Add(entry) => match index.add(entry).await {
+                Ok(()) => {
+                    let now = bedrock_lib::wall_ms();
+                    self.transaction(|tx| workflow::listed(tx, now)).await?;
+                }
+                Err(error) => failed(error),
+            },
+            Due::Remove(id) => match index.send(index::Op::Remove(id)).await {
+                Ok(()) => self.finished = true,
+                Err(error) => failed(error),
+            },
+            Due::Wait => {}
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Instance for WorkflowInstance {
+    /// Its calls are answered beside the gate, and nothing else is for an instance.
+    async fn invoke(&mut self, _request: Vec<u8>) -> Result<Vec<u8>, Error> {
+        Err(no_namespace(&self.actor.namespace))
+    }
+
+    fn arrived(&mut self, at: tokio::time::Instant, _request: &pb::InvokeRequest) {
+        self.arrived = Some(at);
+    }
+
+    fn workflow(&self) -> Option<String> {
+        Some(self.owner.clone())
+    }
+
+    fn finished(&self) -> bool {
+        self.finished
+    }
+
+    async fn event(&mut self, event: Event, context: &mut Context<'_>) -> Result<Vec<u8>, Error> {
+        match event {
+            Event::Alarm(at) => self.alarmed(at, context).await.map(|()| Vec::new()),
+            _ => self.invoke(Vec::new()).await,
+        }
+    }
+}
+
+/// The index of a workflow, as one of its instances reaches it.
+struct Index {
+    services: Arc<dyn Services>,
+    namespace: String,
+    /// The instance's, which names the index's region.
+    id: String,
+    owner: String,
+}
+
+impl Index {
+    async fn send(self, op: index::Op) -> Result<(), Error> {
+        let region = self.id.rsplit_once('_').map_or("", |(region, _)| region);
+        let request = index::Request {
+            owner: self.owner,
+            revision: 0,
+            op: Some(op),
+        };
+        let sent = self.services.index(region, &self.namespace, request);
+        tokio::time::timeout(INDEX_LIMIT, sent)
+            .await
+            .map_err(|_| Error::Handler("the workflow index did not answer in time".into()))?
+    }
+
+    async fn add(self, entry: index::Entry) -> Result<(), Error> {
+        let add = index::Add {
+            instance: Some(entry),
+            sent_ms: bedrock_lib::wall_ms(),
+        };
+        self.send(index::Op::Add(add)).await
     }
 }
 
@@ -1017,8 +1182,6 @@ struct Running {
     rpc: String,
     /// The running event's.
     sockets: Option<Arc<EventSockets>>,
-    /// A workflow instance whose entry is gone, so that its actor can go (#294).
-    finished: bool,
     /// The attachments set or read in this wake, also by an earlier deployment's code: an event that waited at the input
     /// gate may bring an older one.
     // ponytail: one for each socket that had one, until its terminal event or the wake's end; drop them with the roster
@@ -1409,10 +1572,6 @@ impl Instance for Running {
         Ok(outcomes)
     }
 
-    fn workflow(&self) -> Option<String> {
-        self.is_workflow().then(|| self.host.record.owner.clone())
-    }
-
     fn wall(&self) -> Option<Duration> {
         Some(self.host.settings.limits.unwrap_or_default().wall())
     }
@@ -1424,14 +1583,7 @@ impl Instance for Running {
         Ok(())
     }
 
-    fn finished(&self) -> bool {
-        self.finished
-    }
-
     async fn alarm(&mut self, at_ms: u64) -> Result<(), Error> {
-        if self.is_workflow() && self.retention().await? {
-            return Ok(());
-        }
         self.host.alarm_written.store(false, Ordering::Relaxed);
         let ran = self.run(Call::Alarm(at_ms), Vec::new()).await;
         if let Err(error) = ran {
@@ -1456,42 +1608,6 @@ impl Instance for Running {
 impl Running {
     fn is_workflow(&self) -> bool {
         matches!(self.target, Target::Object { workflow: true, .. })
-    }
-
-    /// A workflow instance's listing and retention at an alarm (#294). `true` when the event is done: `run()` does not.
-    async fn retention(&mut self) -> Result<bool, Error> {
-        let now = bedrock_lib::wall_ms();
-        let until = || bedrock_lib::monotonic_now() + SQL_LIMIT;
-        let due = self
-            .host
-            .transaction_moving_alarm(until(), |tx| workflow::due(tx, now))
-            .await?;
-        // A failure leaves the alarm that `due` set, which tries again.
-        let failed = |error| tracing::warn!(%error, "the workflow index did not answer");
-        match due {
-            Due::Run(entry) => {
-                if let Some(entry) = entry {
-                    let added = tokio::spawn(self.host.clone().add(entry));
-                    *self.host.listing() = Some(added);
-                }
-                return Ok(false);
-            }
-            Due::Add(entry) => match self.host.clone().add(entry).await {
-                Ok(()) => {
-                    let now = bedrock_lib::wall_ms();
-                    self.host
-                        .transaction_moving_alarm(until(), |tx| workflow::listed(tx, now))
-                        .await?;
-                }
-                Err(error) => failed(error),
-            },
-            Due::Remove(id) => match self.host.clone().index(index::Op::Remove(id)).await {
-                Ok(()) => self.finished = true,
-                Err(error) => failed(error),
-            },
-            Due::Wait => {}
-        }
-        Ok(true)
     }
 
     /// Whether the alarm that fired is still set: the handler wrote none, not even at the same time.
@@ -1812,29 +1928,6 @@ impl Host {
         &self,
     ) -> std::sync::MutexGuard<'_, Option<tokio::task::JoinHandle<Result<(), Error>>>> {
         self.listing.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Sends `op` to this workflow's index, in the region the instance's ID names.
-    async fn index(self: Arc<Self>, op: index::Op) -> Result<(), Error> {
-        let (namespace, id) = self.object.as_ref().expect("an instance is an object");
-        let region = id.rsplit_once('_').map_or("", |(region, _)| region);
-        let request = index::Request {
-            owner: self.record.owner.clone(),
-            revision: 0,
-            op: Some(op),
-        };
-        let sent = self.services.index(region, namespace, request);
-        tokio::time::timeout(INDEX_LIMIT, sent)
-            .await
-            .map_err(|_| Error::Handler("the workflow index did not answer in time".into()))?
-    }
-
-    async fn add(self: Arc<Self>, entry: index::Entry) -> Result<(), Error> {
-        let add = index::Add {
-            instance: Some(entry),
-            sent_ms: bedrock_lib::wall_ms(),
-        };
-        self.index(index::Op::Add(add)).await
     }
 
     /// Whether the add of this event was answered, waiting briefly for it.

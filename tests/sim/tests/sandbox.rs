@@ -124,6 +124,8 @@ struct Platform {
     /// Quicksilver answers with the oldest revision the read allows.
     stale: AtomicBool,
     index: Arc<Index>,
+    /// No deployment of its Worker can be read.
+    broken: bool,
 }
 
 /// A workflow's index, shared by the hosts: what reached it, and nothing while `down`.
@@ -204,6 +206,10 @@ impl Services for Platform {
     }
 
     async fn active(&self, _: &str, min_revision: u64) -> Result<(String, u64), Error> {
+        if self.broken {
+            sleep(Duration::from_secs(1)).await;
+            return Err(Error::Unsupported("no active deployment".into()));
+        }
         let activated = self.activated.lock().unwrap();
         let revision = match self.stale.load(Ordering::SeqCst) {
             true => min_revision as usize,
@@ -1359,6 +1365,93 @@ fn engine(starts: Arc<AtomicUsize>) -> TestSandbox {
     sandbox
 }
 
+/// The instance of workflow `flow`.
+fn flow() -> pb::Actor {
+    pb::Actor {
+        namespace: "flow".into(),
+        kind: Kind::Workflow as i32,
+        ..object()
+    }
+}
+
+async fn call_flow(
+    host: &ActorHost,
+    owner: &str,
+    call: bedrock_lib::workflow::Request,
+) -> Result<bedrock_lib::workflow::Reply, Error> {
+    let request = pb::InvokeRequest {
+        payload: serde_json::to_vec(&call).unwrap(),
+        owner: owner.into(),
+        rpc: bedrock_lib::workflow::RPC.into(),
+        ..Default::default()
+    };
+    let sent = bedrock_lib::monotonic_now();
+    let reply = host.acquire(&flow()).await?.request(request).await?;
+    // A step runs for 30 s, and waking a stopped actor takes a few.
+    assert!(
+        sent.elapsed() < Duration::from_secs(12),
+        "{call:?} waited for the step"
+    );
+    let reply = pb::HttpResponse::decode(reply.as_slice()).unwrap();
+    Ok(serde_json::from_slice(&reply.body).unwrap())
+}
+
+/// #294: an instance whose Worker cannot start is still listed and deleted once it has ended.
+async fn workflow_without_a_worker() {
+    use bedrock_lib::workflow::{Reply, Request};
+    let _slots: Vec<NodeHandle> = (0..3)
+        .map(|i| {
+            let disk = SimEngine::new(&format!("volume-{i}"), Arc::new(|_| None), None, false);
+            slot_node(i, Arc::new(disk))
+        })
+        .collect();
+    sleep(Duration::from_secs(6)).await;
+    let indexed = Arc::new(Index::default());
+    let index = indexed.clone();
+    compute(0)
+        .spawn(async move {
+            let starts = Arc::new(AtomicUsize::new(0));
+            let platform = Arc::new(Platform {
+                index: index.clone(),
+                broken: true,
+                ..Default::default()
+            });
+            let sandbox = Arc::new(engine(starts.clone()));
+            let host = host("first", Arc::new(SandboxExecutor::new(sandbox, platform)));
+            // Its alarm stops the actor each time, so a call may meet that.
+            let answered = async |request: Request| {
+                for _ in 0..40 {
+                    if let Ok(reply) = call_flow(&host, "tenant", request.clone()).await {
+                        return reply;
+                    }
+                    sleep(Duration::from_millis(500)).await;
+                }
+                panic!("{request:?} never answered");
+            };
+            let create = Request::Create {
+                id: "one".into(),
+                params: "1".into(),
+                success_retention_ms: Some(60_000),
+                error_retention_ms: None,
+            };
+            assert_eq!(answered(create).await, Reply::Done);
+            assert_eq!(answered(Request::Terminate).await, Reply::Done);
+            for _ in 0..400 {
+                match call_flow(&host, "tenant", Request::Status).await {
+                    Err(Error::Volume(bedrock_compute::actors::volume::Error::Deleted)) => {
+                        assert!(index.has("add one") && index.has("removed one"));
+                        assert_eq!(starts.load(Ordering::SeqCst), 0, "a Worker ran");
+                        return;
+                    }
+                    _ => sleep(Duration::from_millis(500)).await,
+                }
+            }
+            panic!("the actor was never deleted");
+        })
+        .await
+        .unwrap();
+}
+
 /// #281: the calls to a workflow instance commit while its step holds the input gate.
 async fn workflow_calls() {
     use bedrock_lib::workflow::{RPC, Refusal, Reply, Request};
@@ -1369,28 +1462,7 @@ async fn workflow_calls() {
         })
         .collect();
     sleep(Duration::from_secs(6)).await;
-    let flow = || pb::Actor {
-        namespace: "flow".into(),
-        kind: Kind::Workflow as i32,
-        ..object()
-    };
-    let call = async move |host: &ActorHost, owner: &str, call: Request| {
-        let request = pb::InvokeRequest {
-            payload: serde_json::to_vec(&call).unwrap(),
-            owner: owner.into(),
-            rpc: RPC.into(),
-            ..Default::default()
-        };
-        let sent = bedrock_lib::monotonic_now();
-        let reply = host.acquire(&flow()).await?.request(request).await?;
-        // A step runs for 30 s, and waking a stopped actor takes a few.
-        assert!(
-            sent.elapsed() < Duration::from_secs(12),
-            "{call:?} waited for the step"
-        );
-        let reply = pb::HttpResponse::decode(reply.as_slice()).unwrap();
-        Ok::<Reply, Error>(serde_json::from_slice(&reply.body).unwrap())
-    };
+    let call = call_flow;
     // An actor that was stopped wakes again once its writer is released.
     let status = async move |host: &ActorHost| {
         for _ in 0..40 {
@@ -1628,6 +1700,10 @@ fn workflow_calls_commit_beside_a_running_step() {
                 let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
                 runtime.set_time_limit(Duration::from_secs(600));
                 runtime.block_on(workflow_calls());
+                // A fresh cluster, whose instance the run above has deleted.
+                let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
+                runtime.set_time_limit(Duration::from_secs(600));
+                runtime.block_on(workflow_without_a_worker());
             })
             .unwrap()
             .join()
