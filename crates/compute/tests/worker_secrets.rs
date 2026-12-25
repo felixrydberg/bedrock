@@ -612,9 +612,7 @@ async fn deployment_revision_passed_to_secret_resolver_on_zero_min_revision() {
     );
 
     // Pinned deployment ID with request revision 0 also uses the deployment's read revision.
-    let mut behind_state = bulks.0.lock().unwrap();
-    behind_state.revision = 1;
-    drop(behind_state);
+    bulks.0.lock().unwrap().revision = 1;
     let fresh_admin2 = Admin::new();
     let fresh_holder_addr2 = serve(tonic::transport::Server::builder().add_service(
         rep_pb::reads_server::ReadsServer::new(TestHolder {
