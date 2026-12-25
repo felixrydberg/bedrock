@@ -164,7 +164,6 @@ impl ActorHost {
         let result = {
             let mut awake = cell.clone().lock_owned().await;
             match awake.as_ref() {
-                _ if self.0.stopping.get() => Err(Error::Redirect(self.0.elsewhere())),
                 // The key has no kind: a Durable Object binding that names a built-in actor must not reach it (#206).
                 // Answered as when it sleeps, so the caller does not learn that it is awake.
                 Some(running) if running.kind != actor.kind => {
@@ -175,6 +174,7 @@ impl ActorHost {
                     running.touch();
                     Ok(running.clone())
                 }
+                _ if self.0.stopping.get() => Err(Error::Redirect(self.0.elsewhere())),
                 _ => {
                     let (host, actor, key, cell) =
                         (self.clone(), actor.clone(), key.clone(), cell.clone());
@@ -225,16 +225,15 @@ impl ActorHost {
         let cell = self.0.lock().entry(key.clone()).or_default().clone();
         let result = {
             let mut current = cell.lock().await;
-            if !self.0.stopping.get()
-                && let Some(awake) = current.as_ref()
-            {
+            let elsewhere = self.0.stopping.get() && current.is_none();
+            if let Some(awake) = current.as_ref() {
                 let storage = awake.stop().await;
                 *current = None;
                 if let Some(storage) = storage {
                     release(storage).await;
                 }
             }
-            let slots = match self.0.stopping.get() {
+            let slots = match elsewhere {
                 true => Err(Error::Redirect(self.0.elsewhere())),
                 false => self.0.placement.slots(actor).await,
             };
@@ -259,10 +258,10 @@ impl ActorHost {
         result
     }
 
-    /// For shutdown: takes no more events, lets each actor finish those it has and releases it. An event that arrives
-    /// meanwhile waits for its actor's release and is then redirected. So the cell's tables must name this host until
-    /// then: other hosts redirect to it. An actor still busy after [`bedrock_lib::transport::DRAIN`] is left to its
-    /// lease.
+    /// For shutdown: wakes no more actors, lets each awake one finish the events it has and releases it. An event that
+    /// arrives meanwhile runs before the release, or waits for it and is then redirected. So the cell's tables must name
+    /// this host until then: other hosts redirect to it. An actor still busy after [`bedrock_lib::transport::DRAIN`] is
+    /// left to its lease.
     pub async fn stop(&self) {
         self.0.stopping.update(|stopping| *stopping = true);
         let released = async {
