@@ -7,6 +7,7 @@ use std::time::Duration;
 use bedrock_lib::placement::span_end;
 use bedrock_lib::storage::KeyRange;
 use bedrock_lib::volume as pb;
+use futures_util::{StreamExt, stream};
 use prost::Message;
 use tonic::Status;
 
@@ -14,6 +15,10 @@ use super::db::Database;
 use super::meta::{Meta, data_key, meta_key};
 use super::{BEHIND_WAIT, Cold, status, storage};
 use crate::store::Actor;
+
+/// Keys one read fetches at a time, each its own S3 request when cold. Up to this many values are held before the byte
+/// limit is checked.
+const READS: usize = 8;
 
 impl Cold {
     /// The database handle of `first`'s range database for `actor`'s reads: this node's writer when it maintains it, a
@@ -243,14 +248,16 @@ impl Cold {
         let read = async {
             let mut values = Vec::with_capacity(keys.len());
             let mut bytes = 0;
+            let reader = &db;
+            let stored: Vec<_> = keys.iter().map(|k| data_key(parsed.name(), k)).collect();
+            let mut found = stream::iter(stored)
+                .map(|key| async move { reader.get(&key).await })
+                .buffered(READS);
             for key in keys {
-                let value = db
-                    .get(&data_key(parsed.name(), key))
-                    .await
-                    .map_err(storage)?;
+                let value = found.next().await.expect("one result per key");
                 let value = pb::Value {
                     key: key.clone(),
-                    value,
+                    value: value.map_err(storage)?,
                 };
                 bytes += value.encoded_len() + 10;
                 if bytes > max_bytes.min(crate::store::PAGE_BYTES) {
