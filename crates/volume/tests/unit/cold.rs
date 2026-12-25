@@ -982,6 +982,32 @@ async fn a_reply_over_the_byte_limit_keeps_the_reader_open() {
     assert!(Arc::ptr_eq(&before, &open().await.unwrap().unwrap()));
 }
 
+/// A cold SQLite chunk is 64 keys, each its own S3 request: they are not read one after another, and stay in order.
+#[tokio::test(start_paused = true)]
+async fn a_cold_read_fetches_several_keys_at_a_time() {
+    let bucket = Memory::default();
+    let n = node(&bucket, "n1", u64::MAX);
+    claim(&n.store, 0);
+    let names: Vec<String> = (0..64).map(|i| format!("{i:02}")).collect();
+    let changes: Vec<_> = names
+        .iter()
+        .map(|k| (k.as_str(), Some(k.as_str())))
+        .collect();
+    append(&n.store, 0, 0, vec![entry(1, &changes)], 1).unwrap();
+    n.cold.tick(&n.directory).await;
+    let keys: Vec<_> = names.iter().map(|k| k.clone().into_bytes()).collect();
+    let latency = Duration::from_millis(100);
+    bucket.slow(latency);
+    let started = bedrock_lib::monotonic_now();
+    let values = n
+        .cold
+        .get("cell-1", &actor(0), 1, &keys, crate::store::PAGE_BYTES)
+        .await
+        .unwrap();
+    assert_eq!(values, keys.into_iter().map(Some).collect::<Vec<_>>());
+    assert!(started.elapsed() < latency * 16, "{:?}", started.elapsed());
+}
+
 /// A cached catalog can name a database a split has already retired; it never catches up, so a read reloads the
 /// catalog and reads the database that serves the range now instead of waiting on the retired one.
 #[tokio::test(start_paused = true)]
@@ -1933,6 +1959,52 @@ mod slate {
                 return row;
             }
             start = [page.last().unwrap().0.as_slice(), &[0]].concat();
+        }
+    }
+
+    /// Scans fetch many blocks per request, but no more than their limit warrants. The bounds leave room for each file's
+    /// index and filter and for SlateDB's manifest polls.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scans_read_ahead_as_far_as_their_limit_warrants() {
+        let name = first_db();
+        let store = Arc::new(Counting::default());
+        let databases = Slate::new(store.clone(), None);
+        let writer = databases.open(&name).await.unwrap();
+        let pages = rows(writer.as_ref(), 1, 3000, 4096, true).await;
+        writer.close().await.unwrap();
+        // One block per request would make 3000.
+        for through_writer in [false, true] {
+            let db: Arc<dyn Database> = if through_writer {
+                databases.open(&name).await.unwrap()
+            } else {
+                databases.open_reader(&name).await.unwrap().unwrap()
+            };
+            let (gets, _, count) = store.cost(read_rows(db.as_ref(), &pages, 4096, 1000)).await;
+            assert_eq!(count, 3000);
+            assert!(gets < 300, "writer {through_writer}: {gets} gets");
+            db.close().await.unwrap();
+        }
+
+        let store = Arc::new(Counting::default());
+        let databases = Slate::new(store.clone(), None);
+        let writer = databases.open(&name).await.unwrap();
+        let small = rows(writer.as_ref(), 2, 3000, 100, true).await;
+        writer.close().await.unwrap();
+        for through_writer in [false, true] {
+            for (limit, most) in [(1, 40_000), (128, 160_000)] {
+                let db: Arc<dyn Database> = if through_writer {
+                    databases.open(&name).await.unwrap()
+                } else {
+                    databases.open_reader(&name).await.unwrap().unwrap()
+                };
+                let (_, bytes, found) = store.cost(db.scan(&small, &[0xff], limit)).await;
+                assert_eq!(found.unwrap().len(), limit);
+                assert!(
+                    bytes < most,
+                    "writer {through_writer}, limit {limit}: {bytes} bytes"
+                );
+                db.close().await.unwrap();
+            }
         }
     }
 
