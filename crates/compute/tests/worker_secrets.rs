@@ -651,7 +651,7 @@ async fn deployment_revision_passed_to_secret_resolver_on_zero_min_revision() {
     let pinned_spec = ExecutionSpec::Worker {
         worker: "w1".into(),
         deployment: "dep-1".into(),
-        revision: 0,
+        min_revision: 0,
         owner: None,
     };
     assert!(matches!(

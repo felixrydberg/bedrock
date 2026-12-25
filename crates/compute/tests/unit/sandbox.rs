@@ -386,6 +386,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
                 .deployment("w", "", 0)
                 .await
                 .unwrap()
+                .0
                 .settings()
                 .unwrap(),
         ),
@@ -1313,7 +1314,7 @@ async fn customer_sql_has_a_deadline_and_a_result_budget() {
 #[tokio::test]
 async fn an_event_out_of_time_never_starts_and_a_short_one_calls_out() {
     let services = Arc::new(Slow::default());
-    let record = services.deployment("", "", 0).await.unwrap();
+    let (record, _) = services.deployment("", "", 0).await.unwrap();
     let settings = Settings {
         limits: Some(deploy::Limits {
             wall_ms: 900,
