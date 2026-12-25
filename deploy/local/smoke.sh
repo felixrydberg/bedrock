@@ -207,7 +207,8 @@ second=$(cli worker deploy smoke-site --assets "$work/assets" | json deployment)
 expect "<h1>second $$</h1>" site smoke-site /
 has '"index.html"' retry cli deployment get "$second"
 hash=$(sha256sum "$work/assets/blob.bin" | cut -d ' ' -f 1)
-cli artifact "$hash" | cmp - "$work/assets/blob.bin"
+has "$hash" cli cdn list smoke-site
+cli cdn get "$hash" | cmp - "$work/assets/blob.bin"
 cli worker activate smoke-site "$first" >/dev/null
 expect "<h1>smoke $$</h1>" site smoke-site /
 refused deployment delete "$first"

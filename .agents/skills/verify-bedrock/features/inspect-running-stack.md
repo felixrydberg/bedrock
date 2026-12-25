@@ -7,7 +7,7 @@
 - `cli-status`: every process ready, every member healthy, ranges and owners (`status`, `routes`, `raft`, `admin`).
 - `cli-records`: decoded Quicksilver, `auth/keys` and CDN records with the revision that proves them (`record`).
 - `cli-tenants`: tenants and API keys (`tenant`, `key`).
-- `cli-workers`: deploy, roll back, route and delete Workers (`worker`, `deployment`, `artifact`).
+- `cli-workers`: deploy, roll back, route and delete Workers (`worker`, `deployment`), and the files the CDN keeps for them (`cdn`).
 - `cli-actors`: Durable Object, D1, queue, KV, cron and workflow actors: slots, holder, stored keys, requests (`actor`).
 - `cli-api`: the Cloudflare-compatible KV, D1, Queues and Workflows routes (`api`).
 
@@ -25,7 +25,7 @@ Preconditions: the local stack runs (`docker compose -f deploy/local/compose.yml
 - **Health:** `cli status` exits 0 and prints `"ok": true`; it exits 1 and names the process or member otherwise.
 - **Records:** `cli record list quicksilver infrastructure`, `cli record list auth keys` and `cli record list cdn deployments` print decoded records. One its readers would refuse has an `error` as its value.
 - **Tenant:** `cli tenant create acme` prints the API key once; `cli tenant get acme` lists its keys and everything it owns; `cli tenant delete acme` is refused until it owns nothing.
-- **Worker:** `cli worker deploy site --assets DIR` prints the deployment ID; `cli worker activate site ID` rolls back; `cli deployment get ID` shows its assets. `ready` says whether both CDN holders of each artifact have it, so it stays `false` on the local stack, which has one CDN node.
+- **Worker:** `cli worker deploy site --assets DIR` prints the deployment ID and each uploaded file; `cli cdn list site` shows what the CDN keeps of them and `cli cdn get SHA256` a file's bytes; `cli worker activate site ID` rolls back; `cli deployment get ID` shows its assets. `ready` says whether both CDN holders of each artifact have it, so it stays `false` on the local stack, which has one CDN node.
 - **Actor:** `cli actor get d1 --id ID` shows three slots; on a healthy actor they have the same `epoch` and `holder`, and at least two the same `committed`. `cli actor scan NAMESPACE --name NAME` prints the stored keys.
 - **Metrics:** `cli admin gateway /metrics --grep NAME`.
 

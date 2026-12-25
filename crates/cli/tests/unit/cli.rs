@@ -153,6 +153,34 @@ fn workers_gather_what_names_them() {
 }
 
 #[test]
+fn a_deployments_files_are_its_assets_and_its_script() {
+    let (page, script) = (Hash::of(b"page"), Hash::of(b"script"));
+    let row_of_page = PathRow {
+        sha256: page,
+        content_type: "text/html".into(),
+        size: 4,
+    };
+    let kept = |key: String, value: &[u8]| row("cdn", "deployments", key.as_bytes(), value);
+    let kept = [
+        kept("path/d1/a/b.html".into(), &row_of_page.encode().unwrap()),
+        kept(format!("ref/{page}/d1"), b""),
+        kept(format!("ref/{script}/d1"), b""),
+    ];
+    let deployments = [quicksilver(
+        "deployments",
+        "deployment/d1",
+        &deployment(State::Live),
+    )];
+    let files = worker::files(&kept, &deployments);
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert_eq!(files[0]["path"], "a/b.html");
+    assert_eq!(files[0]["sha256"], page.to_string());
+    assert_eq!(files[1]["path"], json!(null));
+    assert_eq!(files[1]["sha256"], script.to_string());
+    assert!(files.iter().all(|file| file["worker"] == "site"));
+}
+
+#[test]
 fn a_binding_names_its_tenants_resource() {
     let database = |id: &str, owner: &str, name: &str| {
         let record = Database {

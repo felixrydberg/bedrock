@@ -55,6 +55,8 @@ bedrock-cli status
 bedrock-cli worker list
 bedrock-cli worker get counter
 bedrock-cli deployment list counter
+bedrock-cli cdn list
+bedrock-cli cdn list guestbook
 bedrock-cli actor list
 bedrock-cli tenant get local
 bedrock-cli key list
@@ -75,7 +77,7 @@ These take an ID that the commands above print:
 | Command | Shows |
 |---|---|
 | `bedrock-cli deployment get DEPLOYMENT` | its settings and assets |
-| `bedrock-cli artifact SHA256` | an asset's or script's bytes |
+| `bedrock-cli cdn get SHA256` | an asset's or script's bytes |
 | `bedrock-cli actor get NAMESPACE --name /` | who holds the counter of `/`, and its three volume slots |
 | `bedrock-cli actor scan NAMESPACE --name /` | what it stored |
 | `bedrock-cli actor invoke NAMESPACE --name /` | its answer to a request |

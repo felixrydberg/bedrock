@@ -1,6 +1,6 @@
 //! Workers, their deployments, hostnames and artifacts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -43,6 +43,14 @@ pub enum Deployment {
     Get { id: String },
     /// Deletes a deployment that is not active and releases its artifacts; repeat it if it fails
     Delete { id: String },
+}
+
+#[derive(Subcommand)]
+pub enum Cdn {
+    /// Every file, or those of one Worker: its deployment, path, SHA-256, size and type. A script has no path
+    List { worker: Option<String> },
+    /// Writes a file's bytes to stdout
+    Get { sha256: String },
 }
 
 #[derive(Args)]
@@ -268,11 +276,50 @@ async fn deploy(cluster: &Cluster, upload: Upload, tenant: String) -> Result<Ans
         "worker": worker,
         "deployment": id,
         "active": !upload.no_activate,
-        "files": files.len(),
+        "files": files.iter().map(|f| json!({
+            "path": f.path,
+            "sha256": f.sha256.to_string(),
+            "size": f.size,
+            "content_type": f.content_type,
+        })).collect::<Vec<_>>(),
         "actor_namespaces": namespaces,
         "revision": revision,
     });
     Ok(body.into())
+}
+
+/// Each deployment's files, from the CDN's path rows and, for one without a path, its ref key.
+pub(super) fn files(kept: &[Row], deployments: &[Row]) -> Vec<Value> {
+    let workers: BTreeMap<_, _> = (deployments.iter())
+        .filter(|row| row.kind == "deployment")
+        .map(|row| (row.id(), &row.value["worker"]))
+        .collect();
+    let mut files = Vec::new();
+    let mut with_path = BTreeSet::new();
+    for row in kept.iter().filter(|row| row.kind == "path") {
+        let mut parts = row.key.splitn(3, '/').skip(1);
+        let (Some(deployment), Some(path)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        with_path.insert((row.value["sha256"].as_str(), deployment));
+        let mut file = row.value.clone();
+        file["path"] = path.into();
+        file["deployment"] = deployment.into();
+        file["worker"] = json!(workers.get(deployment));
+        files.push(file);
+    }
+    for row in kept.iter().filter(|row| row.kind == "ref") {
+        let (deployment, sha256) = (row.id(), row.key.split('/').nth(1));
+        if !with_path.contains(&(sha256, deployment)) {
+            files.push(json!({
+                "path": null,
+                "sha256": sha256,
+                "deployment": deployment,
+                "worker": workers.get(deployment),
+            }));
+        }
+    }
+    files
 }
 
 /// The ID of `tenant`'s `kind` that `wanted` names.
@@ -473,8 +520,19 @@ async fn artifacts(cluster: &Cluster, id: &str, record: &deploy::Deployment) -> 
     Ok(files)
 }
 
-pub async fn artifact(cluster: &Cluster, sha256: &str) -> Result<Answer> {
-    let hash = decode::hash(sha256)?;
+pub async fn cdn(cluster: &Cluster, command: Cdn) -> Result<Answer> {
+    let sha256 = match command {
+        Cdn::Get { sha256 } => sha256,
+        Cdn::List { worker } => {
+            let (revision, kept) = cluster.rows(CDN, ASSETS, "").await?;
+            let mut files = files(&kept, &records(cluster).await?);
+            files.retain(|file| {
+                (worker.as_ref()).is_none_or(|worker| file["worker"] == worker.as_str())
+            });
+            return Ok(json!({ "revision": revision, "files": files }).into());
+        }
+    };
+    let hash = decode::hash(&sha256)?;
     let bytes = cdn::get_artifact_whole(&cluster.client, &hash).await?;
     let bytes = bytes.ok_or_else(|| format!("no artifact {sha256}"))?;
     Ok(Answer {

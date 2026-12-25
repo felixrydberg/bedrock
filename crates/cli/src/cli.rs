@@ -37,6 +37,7 @@ Examples:
   bedrock-cli tenant create acme
   bedrock-cli --tenant acme worker deploy site --assets ./dist
   bedrock-cli worker list
+  bedrock-cli cdn list site
   bedrock-cli actor get d1 --id eu_abc...
   bedrock-cli record list quicksilver infrastructure
   bedrock-cli api GET storage/kv/namespaces
@@ -111,8 +112,9 @@ enum Command {
     /// Single deployments
     #[command(subcommand)]
     Deployment(worker::Deployment),
-    /// Writes a CDN artifact, by SHA-256, to stdout
-    Artifact { sha256: String },
+    /// The files the CDN keeps for deployments
+    #[command(subcommand)]
+    Cdn(worker::Cdn),
     /// Actors (Durable Objects, D1, queues, KV, cron, workflows) and their namespaces
     #[command(subcommand)]
     Actor(actor::Actor),
@@ -260,7 +262,7 @@ async fn run(cli: Cli) -> Result<Answer> {
         Command::Key(command) => tenant::keys(&cluster, command, tenant, acting).await,
         Command::Worker(command) => worker::workers(&cluster, command, tenant, acting).await,
         Command::Deployment(command) => worker::deployments(&cluster, command).await,
-        Command::Artifact { sha256 } => worker::artifact(&cluster, &sha256).await,
+        Command::Cdn(command) => worker::cdn(&cluster, command).await,
         Command::Actor(command) => actor::actors(&cluster, command, tenant, acting).await,
     }
 }
