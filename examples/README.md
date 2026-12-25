@@ -92,6 +92,8 @@ bedrock-cli worker delete acme-site
 bedrock-cli tenant delete acme
 ```
 
+`worker deploy` uploads code or files and makes them live at `{name}.localhost`. `worker route` uploads nothing: it adds another hostname to a Worker that is already deployed.
+
 | Command | Does |
 |---|---|
 | `bedrock-cli worker activate WORKER DEPLOYMENT` | rolls back, or forward |
@@ -114,4 +116,4 @@ bedrock-cli worker delete workflow
 
 This keeps their databases, namespaces and queues. To drop everything, run `docker compose -f deploy/local/compose.yml down -v` outside the shell.
 
-`bedrock-cli --help`, and `--help` after any command, list every option.
+`bedrock-cli --help` lists every command, and `--help` after a command its options.

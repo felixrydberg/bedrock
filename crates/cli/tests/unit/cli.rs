@@ -3,7 +3,6 @@ use bedrock_lib::auth::{ApiKey, Status};
 use bedrock_lib::cdn::{Hash, PathRow};
 use bedrock_lib::d1::Database;
 use bedrock_lib::deploy::{Binding, Deployment, Settings, State};
-use clap::CommandFactory;
 use prost::Message;
 use serde_json::json;
 
@@ -12,7 +11,21 @@ use super::*;
 
 #[test]
 fn arguments_are_consistent() {
-    Cli::command().debug_assert();
+    parser().debug_assert();
+}
+
+#[test]
+fn help_lists_the_commands_of_every_group() {
+    let help = parser().render_help().to_string();
+    for command in [
+        "\n  status\n",
+        "\n  admin <NODE> [PATH]\n",
+        "\n  worker deploy <WORKER>\n",
+        "\n  worker route <WORKER> <HOSTNAME>\n",
+        "\n  record get <DATASET> <NAMESPACE> <KEY>\n",
+    ] {
+        assert!(help.contains(command), "{command} in {help}");
+    }
 }
 
 fn quicksilver(namespace: &str, key: &str, value: &[u8]) -> Row {

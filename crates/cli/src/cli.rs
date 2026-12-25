@@ -22,13 +22,15 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde_json::{Value, json};
 
 use cluster::Cluster;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Without clap's list of commands, which stops at the first level: [`commands`] comes after the options.
+const HELP: &str = "{about}\n\n{usage-heading} {usage}\n\nOptions:\n{options}{after-help}\n";
 const EXAMPLES: &str = "\
 Examples:
   bedrock-cli status
@@ -43,7 +45,7 @@ Examples:
 
 /// Inspects and manages a running Bedrock cluster. Output is JSON.
 #[derive(Parser)]
-#[command(name = "bedrock-cli", after_help = EXAMPLES)]
+#[command(name = "bedrock-cli", help_template = HELP)]
 struct Cli {
     /// The cluster's addresses and credentials (TOML)
     #[arg(
@@ -174,8 +176,40 @@ impl From<Value> for Answer {
     }
 }
 
+/// The parser, whose `--help` lists the commands of every group too.
+fn parser() -> clap::Command {
+    let cli = Cli::command();
+    let help = format!("{}\n{EXAMPLES}", commands(&cli));
+    cli.after_help(help)
+}
+
+fn commands(cli: &clap::Command) -> String {
+    let about = |command: &clap::Command| command.get_about().cloned().unwrap_or_default();
+    let line = |group: &str, command: &clap::Command| {
+        let arguments: String = (command.get_positionals())
+            .map(|argument| format!(" {argument}"))
+            .collect();
+        let name = command.get_name();
+        format!("  {group}{name}{arguments}\n      {}\n", about(command))
+    };
+    let mut single = String::from("Commands (`bedrock-cli COMMAND --help` lists its options):\n");
+    let mut groups = String::new();
+    for command in cli.get_subcommands() {
+        if !command.has_subcommands() {
+            single += &line("", command);
+            continue;
+        }
+        let name = command.get_name();
+        groups += &format!("\n{name}: {}\n", about(command));
+        for inner in command.get_subcommands() {
+            groups += &line(&format!("{name} "), inner);
+        }
+    }
+    single + &groups
+}
+
 pub async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::from_arg_matches(&parser().get_matches()).unwrap_or_else(|error| error.exit());
     let level = tracing_subscriber::EnvFilter::try_from_default_env();
     tracing_subscriber::fmt()
         .with_env_filter(level.unwrap_or_else(|_| "error".into()))

@@ -22,15 +22,15 @@ pub enum Worker {
     List,
     /// A Worker's active deployment, hostnames, cron actor and deployments
     Get { worker: String },
-    /// Publishes a script, assets or both as a new deployment and activates it
+    /// Uploads a script, assets or both as a new deployment and makes it live, at `{worker}.{the Gateway's domain}`
     Deploy(Box<Upload>),
     /// Makes one of the Worker's deployments active: an earlier one is a rollback
     Activate { worker: String, deployment: String },
     /// Deletes a Worker: its hostnames, cron actor and every deployment. Its Durable Objects stay
     Delete { worker: String },
-    /// Serves the Worker at a hostname
+    /// Also serves a deployed Worker at another hostname, such as your own domain; uploads nothing
     Route { worker: String, hostname: String },
-    /// Stops serving the Worker at a hostname
+    /// Stops serving the Worker at a hostname that `route` added
     Unroute { worker: String, hostname: String },
 }
 
