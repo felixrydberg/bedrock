@@ -2270,11 +2270,23 @@ fn to_json(value: ValueRef<'_>) -> Json {
 pub struct Workers {
     executor: Arc<dyn Executor>,
     cell: String,
+    left: Arc<AtomicBool>,
 }
 
 impl Workers {
     pub fn new(executor: Arc<dyn Executor>, cell: String) -> Self {
-        Self { executor, cell }
+        Self {
+            executor,
+            cell,
+            left: Arc::default(),
+        }
+    }
+
+    /// Refuses requests with `RESOURCE_EXHAUSTED` once `left` is set, when the cell's tables no longer name this host: a
+    /// Gateway then tries the next host and fetches a newer table.
+    pub fn until(mut self, left: Arc<AtomicBool>) -> Self {
+        self.left = left;
+        self
     }
 }
 
@@ -2286,6 +2298,9 @@ impl pb::workers_server::Workers for Workers {
     ) -> Result<Response<pb::WorkerReply>, Status> {
         if let Some(caller) = bedrock_lib::transport::Caller::of(&request) {
             caller.require(&[GATEWAY], Some(&self.cell))?;
+        }
+        if self.left.load(Ordering::Relaxed) {
+            return Err(Status::resource_exhausted("the host is stopping"));
         }
         let request = request.into_inner();
         let spec = ExecutionSpec::Worker {

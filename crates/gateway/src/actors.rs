@@ -9,7 +9,8 @@
 //!   target cell in `bedrock-cell` metadata ([`Client::through_gateways`]); they pick the cell as for reads.
 //! - **Delivery.** The target cell's Gateway hands it to the named host, or on a miss to the wake host among its own
 //!   cell's healthy `compute` members ([`actors::host_in`]). A miss tries `cells_of(id)` in order, skipping a cell with
-//!   no healthy host; with none, it answers `UNAVAILABLE`.
+//!   no healthy host; with none, it answers `UNAVAILABLE`. A host that cannot be connected to, or that is stopping and
+//!   redirects to no host by name, ran nothing: the event goes to the cell's next wake host (#288).
 //! - **Redirects.** The host's `Acquire` serves, wakes, or redirects to the live holder. The entry Gateway follows at most
 //!   [`REDIRECTS`], then answers `UNAVAILABLE` (a retryable 503).
 //! - **At most once per request.** A host that took the event answers with its outcome, failures included. A forwarding
@@ -27,7 +28,7 @@ use bedrock_lib::actors::{self, ActorId, Kind, KindLabel, Regions, Topology};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::{Client, Location, event_timeout, targeted};
 use bedrock_lib::datasets::capabilities::COMPUTE;
-use bedrock_lib::transport::{Class, Peers};
+use bedrock_lib::transport::{Class, Peers, unsent};
 use bedrock_lib::volume as pb;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -50,12 +51,13 @@ pub struct Dispatch {
 
 impl Dispatch {
     /// Failures a Gateway answers before it hands the event on: a cell it does not serve or has no healthy host for
-    /// (`FAILED_PRECONDITION`), and its own limit (`RESOURCE_EXHAUSTED`). Host failures travel inside the reply.
+    /// (`FAILED_PRECONDITION`), and its own limit (`RESOURCE_EXHAUSTED`). Host failures travel inside the reply. A call
+    /// that never had a connection was not dispatched either.
     pub fn undispatched(status: &Status) -> bool {
         matches!(
             status.code(),
             Code::FailedPrecondition | Code::ResourceExhausted
-        )
+        ) || unsent(status)
     }
 
     /// Sends with `send` unless an earlier send may have dispatched the event.
@@ -126,6 +128,11 @@ fn placement(error: actors::Error) -> Status {
         actors::Error::Read(code, detail) => Status::new(code, detail),
         other => Status::invalid_argument(other.to_string()),
     }
+}
+
+/// Whether a redirect names no host: the one that answered is stopping.
+fn stopping(answer: &pb::InvokeReply) -> bool {
+    answer.holder.as_ref().is_some_and(|h| h.host.is_empty())
 }
 
 impl Router {
@@ -362,18 +369,25 @@ impl Router {
     }
 
     /// Delivers to a Compute host of this cell: the named one while it is a member, otherwise the wake host.
-    /// `FAILED_PRECONDITION` when the cell has no healthy host.
+    /// `FAILED_PRECONDITION` when the cell has no healthy host. A host that certainly did not take the event is left out,
+    /// and the next one is tried.
     pub async fn deliver(&self, request: pb::InvokeRequest) -> Result<pb::InvokeReply, Status> {
         let actor = request
             .actor
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing actor"))?;
         let hash = ActorId::hash_of(&actor.id).map_err(placement)?;
+        // One for all hosts tried: a host that stops may hold the event for seconds before it turns it away.
+        let deadline = bedrock_lib::monotonic_now() + event_timeout(actor.kind);
         // A cached table may predate a host that joined or name one that left: a miss fetches a newer one once.
-        let mut stale = None;
-        let member = loop {
-            let table = self.client.routes(COMPUTE, stale).await?;
-            let members: Vec<_> = table.members.values().cloned().collect();
+        let mut table = self.client.routes(COMPUTE, None).await?;
+        let mut fetched = false;
+        let mut refused = Vec::new();
+        loop {
+            let members: Vec<_> = (table.members.values())
+                .filter(|m| !refused.contains(&m.node_id))
+                .cloned()
+                .collect();
             // An open breaker whose backoff has passed is usable, so the next event is its probe: excluding every open
             // breaker kept a host that came back out of service forever, since no traffic could close it (#61 / B-29).
             // No fail-open: a cell with none usable refuses, so a miss tries the next cell.
@@ -389,33 +403,50 @@ impl Router {
             });
             let found = match named {
                 Some(member) => Some(member),
-                None if stale.is_none() && !request.host.is_empty() => None,
+                None if !fetched && refused.is_empty() && !request.host.is_empty() => None,
                 None => actors::host_in(hash, &self.home.cell, &members, healthy),
             };
-            match found {
-                Some(member) => break member.clone(),
-                None if stale.is_none() => stale = Some(table.revision),
+            let member = match found {
+                Some(member) => member,
+                None if !fetched => {
+                    table = self.client.routes(COMPUTE, Some(table.revision)).await?;
+                    fetched = true;
+                    continue;
+                }
                 None => {
                     return Err(Status::failed_precondition(format!(
                         "no healthy compute host in cell {}",
                         self.home.cell
                     )));
                 }
+            };
+            let event = pb::InvokeRequest {
+                host: String::new(),
+                ..request.clone()
+            };
+            let timeout = deadline.saturating_duration_since(bedrock_lib::monotonic_now());
+            let reply = self
+                .client
+                .call_member_on(member, Class::Control, timeout, |channel| async move {
+                    pb::actors_client::ActorsClient::new(channel)
+                        .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
+                        .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
+                        .invoke(event)
+                        .await
+                })
+                .await;
+            match &reply {
+                Ok(answer) if answer.redirect && stopping(answer) => {}
+                Err(status) if unsent(status) => {}
+                Err(status) => {
+                    self.client.failed(COMPUTE, &table, status).await;
+                    return reply;
+                }
+                Ok(_) => return reply,
             }
-        };
-        let timeout = event_timeout(actor.kind);
-        let request = pb::InvokeRequest {
-            host: String::new(),
-            ..request
-        };
-        self.client
-            .call_member_on(&member, Class::Control, timeout, |channel| async move {
-                pb::actors_client::ActorsClient::new(channel)
-                    .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
-                    .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
-                    .invoke(request)
-                    .await
-            })
-            .await
+            refused.push(member.node_id.clone());
+            // Fetched aside: this table may still name another host, and a relay that hangs would use up the deadline.
+            self.client.refresh(COMPUTE, table.revision);
+        }
     }
 }

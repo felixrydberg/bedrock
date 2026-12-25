@@ -674,6 +674,225 @@ async fn in_flight_input_remains_charged_to_the_gateway_budget() {
         .unwrap();
 }
 
+/// A host that fails a call may be gone: the Gateway asks for a newer table, and does not send the event again (#288).
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn a_failed_actor_call_fetches_a_newer_host_table() {
+    let backend = Arc::new(Backend::default());
+    let fixture = Fixture::new(Arc::new(ExecutorAdapter(backend)), Limits::default()).await;
+    let gateway = &fixture.gateways[0];
+    let cached = gateway.client.routes("compute", None).await.unwrap();
+    assert_eq!(cached.members.len(), 1);
+    fixture.publish_second_holder();
+    fixture.compute_online.store(false, Ordering::SeqCst);
+    let request = pb::InvokeRequest {
+        actor: Some(actor()),
+        ..Default::default()
+    };
+    gateway.router.route(request).await.unwrap_err();
+    assert_eq!(fixture.compute_refused.load(Ordering::SeqCst), 1);
+    let fetched = gateway.client.routes("compute", None).await.unwrap();
+    assert_eq!(fetched.members.len(), 2);
+}
+
+/// An event for a host that is gone was never sent, so the next host gets it, once (#288). It does not wait for a relay
+/// that hangs.
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn an_actor_call_goes_past_a_host_that_is_gone() {
+    let backend = Arc::new(Backend::default());
+    let fixture = Fixture::new(Arc::new(ExecutorAdapter(backend)), Limits::default()).await;
+    let gone = "127.0.0.1:1".to_owned();
+    fixture.publish(&[
+        ("compute-0", fixture.computes[0].clone()),
+        ("compute-1", gone),
+    ]);
+    let gateway = &fixture.gateways[0];
+    let table = gateway.client.routes("compute", None).await.unwrap();
+    assert_eq!(table.members.len(), 2);
+    fixture.relay_offline(true);
+    let request = pb::InvokeRequest {
+        actor: Some(actor()),
+        host: "compute-1".into(),
+        ..Default::default()
+    };
+    let delivered = gateway.router.deliver(request);
+    tokio::time::timeout(Duration::from_secs(3), delivered)
+        .await
+        .expect("it waited for the relay")
+        .unwrap();
+}
+
+/// An event whose actor is released before it reaches the gate never ran: it goes to another host (#288).
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn a_stopping_host_redirects_what_it_did_not_run() {
+    let fixture = Fixture::new(Arc::new(Recorder::default()), Limits::default()).await;
+    let host = &fixture.hosts[0];
+    let awake = host.acquire(&actor()).await.unwrap();
+    host.stop().await;
+    let elsewhere = |error| matches!(error, Error::Redirect(holder) if holder.host.is_empty());
+    assert!(elsewhere(awake.invoke(Vec::new()).await.unwrap_err()));
+    assert!(elsewhere(host.acquire(&actor()).await.err().unwrap()));
+    assert!(elsewhere(host.delete(&actor()).await.unwrap_err()));
+    // None of these leaves something to wait for.
+    tokio::time::timeout(Duration::from_secs(1), host.stop())
+        .await
+        .unwrap();
+}
+
+/// Holds its event until it is told to go on: started, go on, finished.
+#[cfg(not(madsim))]
+#[derive(Clone, Default)]
+struct Held(Arc<(Notify, Notify, AtomicUsize)>);
+
+#[cfg(not(madsim))]
+#[async_trait]
+impl Executor for Held {
+    async fn start(&self, _: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+#[cfg(not(madsim))]
+#[async_trait]
+impl Instance for Held {
+    async fn invoke(&mut self, _: Vec<u8>) -> Result<Vec<u8>, Error> {
+        self.0.0.notify_one();
+        self.0.1.notified().await;
+        self.0.2.fetch_add(1, Ordering::SeqCst);
+        Ok(Vec::new())
+    }
+}
+
+/// An event goes on without its caller (#286), so a stopping host waits for it before it releases the actor (#288).
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn a_stopping_host_waits_for_an_event_whose_caller_left() {
+    let held = Held::default();
+    let fixture = Fixture::new(Arc::new(held.clone()), Limits::default()).await;
+    let host = fixture.hosts[0].clone();
+    let awake = host.acquire(&actor()).await.unwrap();
+    let caller = tokio::spawn(async move { awake.invoke(Vec::new()).await.map(drop) });
+    held.0.0.notified().await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+
+    let mut stop = tokio::spawn(async move { host.stop().await });
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut stop).await;
+    assert!(early.is_err(), "it did not wait");
+    assert!(
+        fixture.hosts[1].acquire(&actor()).await.is_err(),
+        "released"
+    );
+    held.0.1.notify_one();
+    tokio::time::timeout(Duration::from_secs(1), stop)
+        .await
+        .expect("it waited for more than the event")
+        .unwrap();
+    assert_eq!(held.0.2.load(Ordering::SeqCst), 1);
+    fixture.hosts[1].acquire(&actor()).await.unwrap();
+}
+
+/// Records the payload of each event it runs.
+#[cfg(not(madsim))]
+#[derive(Clone, Default)]
+struct Recorder(Arc<Mutex<Vec<Vec<u8>>>>);
+
+#[cfg(not(madsim))]
+#[async_trait]
+impl Executor for Recorder {
+    async fn start(&self, _: ExecutionSpec) -> Result<Box<dyn Instance>, Error> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+#[cfg(not(madsim))]
+#[async_trait]
+impl Instance for Recorder {
+    async fn invoke(&mut self, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
+        self.0.lock().unwrap().push(payload);
+        Ok(Vec::new())
+    }
+}
+
+/// A real listener that closes fails calls in flight that never ran. So a stopping host first turns its callers away, and
+/// none is left when it closes (#288). `compute_stop` simulates whole processes, but not HTTP/2 connections.
+#[cfg(not(madsim))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopping_host_fails_no_actor_call_over_real_connections() {
+    let mut failed = Vec::new();
+    for _ in 0..5 {
+        let recorder = Recorder::default();
+        let fixture = Fixture::new(Arc::new(recorder.clone()), Limits::default()).await;
+        let holder = pb::Holder {
+            cell: "cell".into(),
+            host: "compute-0".into(),
+        };
+        let service = bedrock_compute::actors::serve::Actors::new(fixture.hosts[0].clone(), holder);
+        let address = support::listen(0).await.local_addr().unwrap();
+        let router = tonic::transport::Server::builder()
+            .add_service(pb::actors_server::ActorsServer::new(service));
+        let mut server = bedrock_lib::transport::serve(router, address, None);
+        fixture.publish(&[("compute-0", address.to_string())]);
+        let done = Arc::new(AtomicBool::new(false));
+        let callers: Vec<_> = (0..8)
+            .map(|caller| {
+                let (router, done) = (fixture.gateways[0].router.clone(), done.clone());
+                let mut actor = actor();
+                actor.id = actor.id.replacen('b', &"cdefghij"[caller..=caller], 1);
+                tokio::spawn(async move {
+                    let mut failed = Vec::new();
+                    for n in 0.. {
+                        if done.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let payload = format!("{caller}/{n}").into_bytes();
+                        let request = pb::InvokeRequest {
+                            actor: Some(actor.clone()),
+                            payload: payload.clone(),
+                            ..Default::default()
+                        };
+                        if let Err(status) = router.route(request).await {
+                            failed.push((payload, status));
+                        }
+                        // Some are calling all the time, and others when the host is about to close.
+                        tokio::time::sleep(Duration::from_millis(2 * caller as u64)).await;
+                    }
+                    failed
+                })
+            })
+            .collect();
+        let load = tokio::time::sleep(Duration::from_millis(500));
+        server.serve_while(load).await;
+        assert_eq!(fixture.hosts[0].awake().await, 8);
+        // As `bedrock_compute::run` stops.
+        let stop = async {
+            fixture.publish(&[
+                ("compute-0", address.to_string()),
+                ("compute-1", fixture.computes[1].clone()),
+            ]);
+            fixture.hosts[0].stop().await;
+            fixture.publish(&[("compute-1", fixture.computes[1].clone())]);
+            tokio::time::sleep(bedrock_compute::LINGER).await;
+        };
+        server.serve_while(stop).await;
+        server.close().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        done.store(true, Ordering::SeqCst);
+        for caller in callers {
+            failed.extend(caller.await.unwrap());
+        }
+        let mut ran = recorder.0.lock().unwrap().clone();
+        let events = ran.len();
+        ran.sort();
+        ran.dedup();
+        assert_eq!(ran.len(), events, "an event ran twice");
+        println!("{events} ran, {} failed so far", failed.len());
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
 #[cfg(not(madsim))]
 #[tokio::test]
 async fn sockets_survive_hibernation_move_and_owner_faults_without_replay() {
@@ -1167,6 +1386,60 @@ mod handlers {
         receive(&mut client, "all:two").await;
     }
 
+    /// A host that left refuses a Worker request once per Gateway: it then has a newer table (#288). Without one, the
+    /// other hosts of its old table still serve.
+    #[cfg(not(madsim))]
+    pub async fn leaving() {
+        use bedrock_compute::sandbox::Workers;
+        let (fixture, ..) = start(Limits::default()).await;
+        let workers: Vec<_> = (0..8).map(|n| format!("w-{n}")).collect();
+        for worker in &workers {
+            fixture.record(deploy::active_key(worker).unwrap(), "0".into());
+            let record = deployment(worker, "0").encode_to_vec();
+            fixture.record(deploy::deployment_key("0").unwrap(), record);
+        }
+        let refused = Arc::new(AtomicUsize::new(0));
+        let count = refused.clone();
+        let left = Workers::new(
+            Arc::new(bedrock_compute::runtime::RustExecutor::new([])),
+            "cell".into(),
+        )
+        .until(Arc::new(AtomicBool::new(true)));
+        let left = pb::workers_server::WorkersServer::with_interceptor(
+            left,
+            move |request: tonic::Request<()>| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(request)
+            },
+        );
+        let listener = support::listen(0).await;
+        let address = listener.local_addr().unwrap().to_string();
+        let router = tonic::transport::Server::builder().add_service(left);
+        tokio::spawn(
+            router.serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+
+        let other = ("compute-1", fixture.computes[1].clone());
+        for (gateway, offline) in fixture.gateways.iter().zip([true, false]) {
+            fixture.relay_offline(false);
+            fixture.publish(&[("compute-0", address.clone()), other.clone()]);
+            gateway.client.routes("compute", None).await.unwrap();
+            fixture.publish(std::slice::from_ref(&other));
+            fixture.relay_offline(offline);
+            refused.store(0, Ordering::SeqCst);
+            let public = gateway.public("workers.test", Duration::from_secs(5)).await;
+            // Twice, so that a Worker whose first host left comes back to it.
+            for worker in workers.iter().chain(&workers) {
+                // 502 is the Worker's forged answer; without a host it is 503.
+                let answer = open(&public, worker, "/forge").await.map(drop);
+                assert_eq!(answer, Err(502), "{worker}, relay offline: {offline}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let refused = refused.load(Ordering::SeqCst);
+            assert!(refused > 0 && (offline || refused == 1), "{refused}");
+        }
+    }
+
     /// Between the commit and the client's 101 (#267): a broadcast already reaches the new socket, and a client that
     /// leaves is one `webSocketError` for the object, which then no longer holds it.
     pub async fn before_the_answer() {
@@ -1327,6 +1600,12 @@ async fn customer_handlers_run_once_and_reply_after_their_writes() {
 #[tokio::test]
 async fn a_client_reaches_an_object_through_the_public_listener() {
     handlers::public().await;
+}
+
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn worker_requests_leave_a_host_that_left() {
+    handlers::leaving().await;
 }
 
 #[cfg(not(madsim))]

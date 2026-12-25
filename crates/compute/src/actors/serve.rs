@@ -378,6 +378,12 @@ impl pb::actors_server::Actors for Actors {
                     payload,
                     ..Default::default()
                 },
+                // Released before the event ran.
+                Err(Error::Redirect(holder)) => pb::InvokeReply {
+                    holder: Some(holder),
+                    redirect: true,
+                    ..Default::default()
+                },
                 Err(error) => failed(&self.holder, error),
             },
             Err(Error::Redirect(holder)) => pb::InvokeReply {

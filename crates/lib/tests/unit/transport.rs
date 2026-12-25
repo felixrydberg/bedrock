@@ -255,6 +255,35 @@ async fn a_draining_listener_takes_new_connections() {
         .unwrap();
 }
 
+/// One `Get` to `addr` over a new connection.
+#[cfg(not(madsim))]
+async fn get_once(addr: std::net::SocketAddr) -> Status {
+    let channel = Endpoint::from_shared(format!("http://{addr}")).unwrap();
+    crate::replication::pb::reads_client::ReadsClient::new(channel.connect_lazy())
+        .get(crate::replication::pb::GetRequest::default())
+        .await
+        .expect_err("nothing answers there")
+}
+
+/// Only then may a caller send its event again (#288).
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn only_a_failed_connect_proves_that_a_call_was_not_sent() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let taken = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_ne!(stream.read(&mut [0; 1024]).await.unwrap(), 0);
+    };
+    let (status, ()) = tokio::join!(get_once(addr), taken);
+    assert!(!unsent(&status), "{status:?}");
+    drop(listener);
+    let status = get_once(addr).await;
+    assert!(unsent(&status), "{status:?}");
+    assert!(unsent(&status.clone()), "a copy proves it too");
+}
+
 #[cfg(not(madsim))]
 #[tokio::test]
 async fn close_cuts_off_rpcs_still_running_after_the_drain() {

@@ -62,6 +62,7 @@ handoff whose targets were all fixed before may still finish meanwhile.
 - **Nodes.** `bedrock-quicksilver`, `bedrock-kv` and `bedrock-cdn` subscribe to their own `{service}.{cell}` namespace in memory
   (`membership::View`). When the view advances, they drop the connections and circuit breakers of members
   that left. Shutdown drains the session: `draining`, half-close, then wait for the relay to end the stream.
+  The node takes new connections until then, since callers may still hold a table that names it (#288).
 
 A relay-to-relay split leaves at most one publishing side, and its view decides: nodes held only by the minority's
 relays are removed after the grace period. Run at least three relays per cell; with two, one relay down freezes
