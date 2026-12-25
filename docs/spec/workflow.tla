@@ -7,10 +7,10 @@
    commit writes rows and alarm together. An event's storage is fenced once another one starts, so at most one engine
    exists. `restart` and `terminate` ask the host to stop the engine, which may still commit until it is gone (Kill).
    Listing and retention (#294): an event adds the instance to the index beside the run, and the commit that ends it
-   stores `listed` if the answer came. An ended instance that is not listed adds itself from a later alarm. Retention
-   moves a listed, ended instance to "deleting", removes the entry, then deletes the actor ("gone"). The index refuses
-   an add older than 30 s, and retention is at least 60 s after the last add: so no add that can still be taken is on
-   the way when retention begins.
+   stores `listed` if the answer came. An ended instance that is not listed adds itself from a later alarm. Past its
+   retention an ended instance, listed or not, moves to "deleting", removes the entry, then deletes the actor ("gone").
+   The index refuses an add older than 30 s, and an alarm that begins retention is at least 60 s after the last add: so
+   no add that can still be taken is on the way then.
    Not modelled: steps side by side, retries and sleeps, limit stops, and how the volume deletes (volume.tla). *)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -203,7 +203,7 @@ Late ==
 (* The alarm of an instance that has ended. *)
 
 \* A retention of a minute or more has passed, so no add on its way is fresh.
-Ready == phase = "off" /\ alarm # "none" /\ status \in Ended /\ listed /\ "fresh" \notin wire
+Due == phase = "off" /\ alarm # "none" /\ status \in Ended /\ "fresh" \notin wire
 
 \* Not listed: it adds itself, and `Take` stores the answer.
 Add ==
@@ -213,12 +213,12 @@ Add ==
 
 \* One transaction decides against a restart, before the entry goes.
 Retire ==
-  /\ Ready /\ status' = "deleting" /\ alarm' = "soon"
+  /\ Due /\ status' = "deleting" /\ alarm' = "soon"
   /\ UNCHANGED <<engine, listing>>
 
 \* The wrong order: the entry goes while a restart can still win.
 Unlist ==
-  /\ Bug = "remove-before-deciding" /\ Ready /\ entry' = FALSE
+  /\ Bug = "remove-before-deciding" /\ Due /\ listed /\ entry' = FALSE
   /\ UNCHANGED <<status, alarm, engine, listed, wire, answered>>
 
 \* The answer may be lost: the next alarm removes again.
