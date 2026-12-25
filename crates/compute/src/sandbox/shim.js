@@ -657,27 +657,101 @@ function stub(binding, id, call) {
   });
 }
 
-// A workflow binding: each instance is an object whose name is the instance's ID.
+// A workflow binding: each instance is an object whose name is the instance's ID. Its host answers these calls itself, also
+// while a step runs (`workflow.rs`).
 function workflow(binding, call) {
   const objects = namespace({ ...binding, durable_object: binding.workflow }, call);
+  // In whole milliseconds, which is all the host takes.
+  const kept = (retention) => {
+    const ms = (time) => (time === undefined ? undefined : Math.round(duration(time, MAX_RETENTION)));
+    return { success_retention_ms: ms(retention?.successRetention), error_retention_ms: ms(retention?.errorRetention) };
+  };
   const instance = (id) => {
-    const object = objects.get(objects.idFromName(id));
-    const status = () =>
-      object.status().catch((error) => {
-        // The host's refusal (`sandbox::BUSY`): an event of the instance held its gate all the while.
-        if (error.message.includes("the event waited for the object behind another event")) return { status: "running" };
-        throw error;
-      });
-    return { object, handle: { id, status } };
+    if (typeof id !== "string" || !/^\w[\w-]{0,99}$/.test(id)) {
+      throw new TypeError("a workflow instance ID is 1 to 100 letters, digits, `_` or `-`, and does not start with `-`");
+    }
+    const send = (request) => {
+      const owner = call();
+      const sent = (async () => {
+        const operation = { op: "rpc", binding: binding.name, id: String(objects.idFromName(id)), method: "workflow" };
+        const reply = await (await host(owner, operation, JSON.stringify(request))).json();
+        if (reply.refused) throw Object.assign(new Error(reply.refused.message), { refused: reply.refused.code });
+        return reply.status;
+      })();
+      wait(owner, sent);
+      return sent;
+    };
+    const handle = {
+      id,
+      async status() {
+        const { status, output, error } = await send({ call: "status" });
+        const { name, message } = error === null ? {} : decode(error);
+        return { status, ...(error !== null && { error: { name, message } }), ...(output !== null && { output: decode(output) }) };
+      },
+      async sendEvent({ type, payload }) {
+        await send({ call: "send_event", type: String(type), payload: encode(payload) });
+      },
+      async pause() {
+        await send({ call: "pause" });
+      },
+      async resume() {
+        await send({ call: "resume" });
+      },
+      async terminate(options) {
+        if (options?.rollback) throw new Error("terminate({ rollback }) is not supported");
+        await send({ call: "terminate" });
+      },
+      async restart(options) {
+        if (options?.from) throw new Error("restart({ from }) is not supported");
+        await send({ call: "restart" });
+      },
+    };
+    const create = (params, retention) => send({ call: "create", id, params, ...retention });
+    return { handle, create };
   };
   return {
-    async create({ id = crypto.randomUUID(), params } = {}) {
-      if (typeof id !== "string" || !/^\w[\w-]{0,99}$/.test(id)) {
-        throw new TypeError("a workflow instance ID is 1 to 100 letters, digits, `_` or `-`, and does not start with `-`");
-      }
-      const { object, handle } = instance(id);
-      await object.create(id, params);
+    async create({ id = crypto.randomUUID(), params, retention } = {}) {
+      const { handle, create } = instance(id);
+      await create(encode(params), kept(retention));
       return handle;
+    },
+    async createBatch(batched) {
+      // The deprecated form answers only the instances it created, and nothing of a taken ID or parameters it cannot store.
+      if (Array.isArray(batched)) {
+        const { created, errors } = await this.createBatch({ instances: batched });
+        const failed = errors.find(({ code }) => code === 10001);
+        if (failed) throw new Error(failed.message);
+        return created;
+      }
+      const { instances, count, params } = batched ?? {};
+      if ((instances === undefined) === (count === undefined)) throw new TypeError("createBatch() takes either `instances` or `count`");
+      const entries = instances ?? (Number.isInteger(count) && count <= 100 ? Array(Math.max(count, 0)).fill({ params }) : []);
+      if (!Array.isArray(entries) || entries.length < 1 || entries.length > 100) throw new TypeError("createBatch() creates 1 to 100 instances");
+      // Every ID is checked before any instance is created.
+      const batch = entries.map(({ id = crypto.randomUUID(), params, retention }) => ({ ...instance(id), id, params, retention }));
+      const seen = new Set();
+      const errors = [];
+      const made = await Promise.all(
+        batch.map(async ({ id, params, retention, handle, create }, index) => {
+          const failed = (code, message) => void errors.push({ index, id, code, message });
+          if (seen.has(id)) return failed(10415, `the batch has the workflow instance ${id} already`);
+          seen.add(id);
+          let encoded, times;
+          try {
+            encoded = encode(params);
+            times = kept(retention);
+          } catch (error) {
+            return failed(10002, error.message);
+          }
+          try {
+            await create(encoded, times);
+            return handle;
+          } catch (error) {
+            return failed({ exists: 10405, invalid: 10002 }[error.refused] ?? 10001, error.message);
+          }
+        }),
+      );
+      return { created: made.filter(Boolean), errors: errors.sort((a, b) => a.index - b.index) };
     },
     async get(id) {
       const { handle } = instance(String(id));
@@ -982,23 +1056,25 @@ function state(o, id) {
 // from the top: a recorded step answers from its row, and one without a result runs. A step's result is committed
 // before `run()` continues, so it never runs again; a step stopped before that runs again, as on Cloudflare.
 //
-// An unfinished instance always has an alarm. Rows are committed before the alarm moves, so a stop in between replays
-// from the old one. Code outside steps runs again on every replay, so it must be deterministic. An instance goes on with
+// Every commit is one of `workflow.rs`, which writes rows and alarm together and refuses the engine once the instance is
+// paused, ended or restarted: the event then ends without starting another step. Code outside steps runs again on every
+// replay, so it must be deterministic. An instance goes on with
 // its Worker's newest deployment, which finds a recorded step by its name and how often `run()` used that name before. A
 // renamed step is a new one and runs; the record of a step no longer in the code is ignored. Steps that run side by side
 // need names of their own: which of two with the same name comes first may differ in a replay.
 //
-// Not supported yet: a step inside a step, events, pausing, terminating or restarting an instance, `createBatch`,
-// rollbacks and retention. A step's `timeout` is at most 14 minutes, and a step its host's death stops has used an
-// attempt. The function of a step that timed out is not stopped, as on Cloudflare: it may still act while the event runs.
+// Not supported yet: a step inside a step, rollbacks and `restart({ from })`.
+// A step's `timeout` is at most 14 minutes, and a step its host's death stops has used an attempt. The function of a step
+// that timed out is not stopped, as on Cloudflare: it may still act while the event runs. An event for a wait beside a
+// running step reaches it once that step has ended, as the end of a sleep does.
 const MAX_STEPS = 1024;
 const MAX_STEP_VALUE = 1 << 20;
 const MAX_SLEEP = 5 * 365 * 86400_000;
+// The host also refuses less than a minute.
+const MAX_RETENTION = 30 * 86400_000;
 // An event starts no further step later than this, so that calls get their turn and a step has nearly the 15 minutes of an alarm.
 const EVENT_MS = 10_000;
 const MAX_STEP_MS = 14 * 60_000;
-// Stops in a row, with no step started, after which the instance fails: code outside steps ends its process each time.
-const MAX_STOPS = 6;
 const UNITS = { second: 1000, minute: 60_000, hour: 3600_000, day: 86400_000, week: 604800_000, month: 2592000_000, year: 31536000_000 };
 const NEVER = new Promise(() => {});
 // Set while a step's function runs.
@@ -1024,6 +1100,8 @@ function failure(error) {
   return encode(plain);
 }
 
+const engine = (step) => op(caller(), { op: "workflow", ...step });
+
 class Workflow extends DurableObject {
   #Class;
   constructor(ctx, env, Class) {
@@ -1031,68 +1109,21 @@ class Workflow extends DurableObject {
     this.#Class = Class;
   }
 
-  async #instance() {
-    try {
-      return (await this.ctx.storage.sql.exec("SELECT * FROM instance")).toArray()[0];
-    } catch (error) {
-      if (/no such table/.test(error.message)) return undefined;
-      throw error;
-    }
-  }
-
-  async create(id, params) {
-    if (await this.#instance()) throw new Error(`the workflow instance ${id} already exists`);
-    const given = recorded(params);
-    // The alarm first: without a row it does nothing, and a row without an alarm would never run.
-    await this.ctx.storage.setAlarm(Date.now());
-    await this.ctx.storage.sql.batch([
-      ["CREATE TABLE IF NOT EXISTS instance (id TEXT, params TEXT, created INTEGER, status TEXT, output TEXT, error TEXT, stops INTEGER)"],
-      ["CREATE TABLE IF NOT EXISTS steps (key TEXT PRIMARY KEY, attempts INTEGER, wake INTEGER, output TEXT, error TEXT) WITHOUT ROWID"],
-      ["INSERT INTO instance VALUES (?, ?, ?, 'queued', NULL, NULL, 0)", id, given, Date.now()],
-    ]);
-  }
-
-  async status() {
-    const row = await this.#instance();
-    if (!row) throw new Error("the workflow instance does not exist");
-    const { name, message } = row.error === null ? {} : decode(row.error);
-    return {
-      status: row.status,
-      ...(row.error !== null && { error: { name, message } }),
-      ...(row.output !== null && { output: decode(row.output) }),
-    };
-  }
-
   async alarm() {
-    const { storage } = this.ctx;
-    const row = await this.#instance();
-    if (!row || row.status === "complete" || row.status === "errored") return;
-    const finish = async (status, output, error) => {
-      await storage.sql.exec("UPDATE instance SET status = ?, output = ?, error = ?", status, output, error);
-      await storage.deleteAlarm();
-    };
-    if (row.stops >= MAX_STOPS) {
-      return finish("errored", null, failure(new Error("the workflow was stopped outside its steps too many times")));
-    }
-    await storage.sql.exec("UPDATE instance SET status = 'running', stops = stops + 1");
-    // When it runs again if this event is stopped.
-    await storage.setAlarm(Date.now() + 1000 * 2 ** row.stops);
-    const steps = new Steps(storage, await Steps.load(storage));
+    const instance = await engine({ do: "begin" });
+    if (!instance) return;
+    const steps = new Steps(instance.steps);
     const ctx = { waitUntil: (p) => this.ctx.waitUntil(p), passThroughOnException() {} };
-    const event = { payload: decode(row.params), timestamp: new Date(row.created), instanceId: row.id };
+    const event = { payload: decode(instance.params), timestamp: new Date(instance.created), instanceId: instance.id };
     const ran = (async () => {
       const entrypoint = construct(this.#Class, ctx, this.env);
-      const output = recorded(await entrypoint.run(event, steps.api));
-      return () => finish("complete", output, null);
-    })().catch((error) => () => finish("errored", null, failure(error)));
+      return { do: "finish", output: recorded(await entrypoint.run(event, steps.api)) };
+    })().catch((error) => ({ do: "finish", error: failure(error) }));
     // Rejects when storage failed: the event fails, and its alarm runs it again.
-    const wake = await Promise.race([ran, steps.suspended]).finally(() => {
+    const last = await Promise.race([ran, steps.suspended]).finally(() => {
       steps.closed = true;
     });
-    if (typeof wake === "function") return wake();
-    const status = wake > Date.now() ? "waiting" : "running";
-    await storage.sql.exec("UPDATE instance SET status = ?, stops = 0", status);
-    await storage.setAlarm(wake);
+    await engine(last);
   }
 }
 
@@ -1101,8 +1132,9 @@ class Workflow extends DurableObject {
 // `#until` for work outside steps.
 // ponytail: such work that takes longer, or that no finished step precedes, starts again once the waiting step is due.
 class Steps {
-  #storage;
   #rows;
+  // The event types of its waits that found none.
+  #types = new Set();
   #used = new Map();
   #running = 0;
   #started = false;
@@ -1114,9 +1146,8 @@ class Steps {
   #fail;
   closed = false;
 
-  constructor(storage, rows) {
-    this.#storage = storage;
-    this.#rows = rows;
+  constructor(rows) {
+    this.#rows = new Map(rows.map((row) => [row.key, row]));
     this.suspended = new Promise((resolve, reject) => {
       this.#suspend = resolve;
       this.#fail = reject;
@@ -1133,15 +1164,8 @@ class Steps {
             return Number(time);
           }),
         ),
+      waitForEvent: (name, options) => this.#track("waitForEvent", name, (key) => this.#event(key, name, options)),
     };
-  }
-
-  // Small results at once, so a replay is not one read per step.
-  static async load(storage) {
-    const rows = await storage.sql.exec(
-      "SELECT key, attempts, wake, output IS NOT NULL AS done, error, CASE WHEN length(output) <= 4096 THEN output END AS output FROM steps",
-    );
-    return new Map(rows.toArray().map((row) => [row.key, row]));
   }
 
   // `run` gives the step's outcome as a function, or nothing when the step waits for a later event.
@@ -1177,31 +1201,62 @@ class Steps {
     if (this.#running > 0 || this.#wake === Infinity) return;
     const left = Math.min(this.#until, this.#wake) - Date.now();
     if (this.#beside && left > 0) setTimeout(() => this.#rest(), left);
-    else this.#suspend(this.#wake);
+    else this.#suspend({ do: "wait", wake: this.#wake, types: [...this.#types] });
+  }
+
+  // Refused, as the instance was paused, ended or restarted: the event ends once the other running steps have.
+  #refused() {
+    this.#wait(Date.now());
   }
 
   // Never answers the step when storage fails: that ends the event, not the step.
-  async #commit(key, row) {
+  async #commit(step, row) {
     if (this.closed) return NEVER;
-    if (!this.#rows.has(key) && this.#rows.size >= MAX_STEPS) throw new RangeError(`a workflow has at most ${MAX_STEPS} steps`);
+    if (!this.#rows.has(step.key) && this.#rows.size >= MAX_STEPS) throw new RangeError(`a workflow has at most ${MAX_STEPS} steps`);
     // Before the write, so that steps side by side count each other. A failed write ends the event.
-    this.#rows.set(key, row);
+    this.#rows.set(step.key, row);
     try {
-      await this.#storage.sql.batch([
-        ["INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?)", key, row.attempts, row.wake, row.output ?? null, row.error ?? null],
-        ["UPDATE instance SET stops = 0"],
-      ]);
+      return await engine(step);
     } catch (error) {
       this.#fail(error);
       return NEVER;
     }
   }
 
+  async #output(key, row) {
+    const output = row.output ?? (await engine({ do: "output", key }));
+    if (output === null) return this.#refused();
+    return () => decode(output);
+  }
+
   async #sleep(key, until) {
     let row = this.#rows.get(key);
-    if (!row) await this.#commit(key, (row = { attempts: 0, wake: until() }));
+    if (!row) {
+      row = { attempts: 0, wake: Math.ceil(until()) };
+      if (!(await this.#commit({ do: "start", key, ...row }, row))) return this.#refused();
+    }
     if (row.wake <= Date.now()) return () => undefined;
     this.#wait(row.wake);
+  }
+
+  async #event(key, name, { type, timeout = "24 hours" } = {}) {
+    if (typeof type !== "string" || !/^[\w-]{1,100}$/.test(type)) throw new TypeError("an event's type is 1 to 100 letters, digits, `_` or `-`");
+    const ms = duration(timeout, MAX_SLEEP);
+    if (ms < 1000) throw new TypeError(`invalid timeout ${timeout}: at least 1 second`);
+    const row = this.#rows.get(key);
+    if (row?.done) return this.#output(key, row);
+    const fails = (error) => () => {
+      throw decode(error);
+    };
+    if (row?.error) return fails(row.error);
+    const wake = row?.wake ?? Math.ceil(Date.now() + ms);
+    const late = `no event of type ${type} came for the step ${name} within its timeout`;
+    const taken = await this.#commit({ do: "take", key, type, wake, late }, { attempts: 0, wake });
+    if (!taken) return this.#refused();
+    if (taken.error) return fails(taken.error);
+    if (taken.output) return () => decode(taken.output);
+    this.#types.add(type);
+    this.#wait(wake);
   }
 
   async #do(key, config, fn) {
@@ -1212,10 +1267,7 @@ class Steps {
     if (!(Number.isInteger(limit) && limit >= 0 && limit <= 10_000)) throw new TypeError(`invalid retry limit ${limit}`);
     if (!grow || typeof fn !== "function") throw new TypeError("step.do takes a name, an optional configuration and a function");
     const row = this.#rows.get(key);
-    if (row?.done) {
-      const output = row.output ?? (await this.#storage.sql.exec("SELECT output FROM steps WHERE key = ?", key)).one().output;
-      return () => decode(output);
-    }
+    if (row?.done) return this.#output(key, row);
     // Out of attempts, or its last one was stopped before it recorded anything.
     if (row && (row.wake === null || row.attempts > limit)) {
       const error = row.error === null ? new Error("the step was stopped in its last attempt") : decode(row.error);
@@ -1229,9 +1281,10 @@ class Steps {
     this.#started = true;
     const attempt = (row?.attempts ?? 0) + 1;
     // Finite, as no delay times infinity is not a number.
-    const retry = () => Date.now() + Math.min(first * Math.min(grow(attempt), MAX_SLEEP), MAX_SLEEP);
+    const retry = () => Math.ceil(Date.now() + Math.min(first * Math.min(grow(attempt), MAX_SLEEP), MAX_SLEEP));
     // Before it runs, so a step that ends its process is not retried for ever.
-    await this.#commit(key, { attempts: attempt, wake: retry(), error: row?.error ?? null });
+    const started = { attempts: attempt, wake: retry(), error: row?.error ?? null };
+    if (!(await this.#commit({ do: "start", key, ...started }, started))) return this.#refused();
     let timer;
     try {
       const late = new Promise((_, reject) => {
@@ -1240,13 +1293,15 @@ class Steps {
       const resolved = { retries: { limit, delay, backoff }, timeout: config.timeout ?? "10 minutes" };
       const value = await Promise.race([(async () => inStep.run(true, fn, { attempt, config: resolved }))(), late]);
       const output = recorded(value);
-      await this.#commit(key, { attempts: attempt, wake: null, output, done: true });
+      const done = { attempts: attempt, wake: null, output };
+      if (!(await this.#commit({ do: "record", key, ...done }, { ...done, done: true }))) return this.#refused();
       return () => decode(output);
     } catch (error) {
       const last = attempt > limit || error?.name === "NonRetryableError";
       const wake = last ? null : retry();
       const failed = failure(error);
-      await this.#commit(key, { attempts: attempt, wake, error: failed });
+      const ended = { attempts: attempt, wake, error: failed };
+      if (!(await this.#commit({ do: "record", key, ...ended }, ended))) return this.#refused();
       if (last) {
         // As a replay throws it, so that `run()` takes the same branch.
         return () => {

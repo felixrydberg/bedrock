@@ -251,7 +251,7 @@ impl Peers for Nobody {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_fresh_store_given_a_range_again_repairs_its_old_copy() {
     // A cell's first owner holds its range at generation 1, with an actor in it.
     let target = source();
@@ -265,11 +265,8 @@ async fn a_fresh_store_given_a_range_again_repairs_its_old_copy() {
         }],
     )]);
     let generations = BTreeMap::from([(0, BTreeMap::from([("d".to_owned(), 2)]))]);
-    let held = Repair::new(target.clone(), Arc::new(Nobody), "d", "cell-c")
-        .tick(&ready, &generations)
-        .await
-        .unwrap();
-    assert!(held);
+    let repair = Repair::new(target.clone(), Arc::new(Nobody), "d", "cell-c");
+    assert!(held_after_hold(&repair, &ready, &generations).await);
     assert_eq!(target.held().generation(0, 0), Some(2));
     assert!(
         target.repaired().overlaps(0, 0),
@@ -279,7 +276,7 @@ async fn a_fresh_store_given_a_range_again_repairs_its_old_copy() {
     assert!(records.is_empty(), "the stale copy is gone");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_revoked_copy_leaves_the_range_untrusted_and_a_later_ready_range_repairs() {
     // A fresh store's handoff copy is revoked partway: part of the leaving owner's actor is left behind, unheld.
     let (target, held) = copied(true).await;
@@ -293,11 +290,8 @@ async fn a_revoked_copy_leaves_the_range_untrusted_and_a_later_ready_range_repai
         }],
     )]);
     let generations = BTreeMap::from([(0, BTreeMap::from([("d".to_owned(), 2)]))]);
-    let held = Repair::new(target.clone(), Arc::new(Nobody), "d", "cell-c")
-        .tick(&ready, &generations)
-        .await
-        .unwrap();
-    assert!(held);
+    let repair = Repair::new(target.clone(), Arc::new(Nobody), "d", "cell-c");
+    assert!(held_after_hold(&repair, &ready, &generations).await);
     assert!(
         target.repaired().overlaps(0, 0),
         "the range is repaired, not trusted"
@@ -330,7 +324,7 @@ async fn a_cell_s_first_owner_holds_its_range_without_a_repair() {
 /// Seed 16 (#85 / B-59): a bootstrap owner that forgot one range still holds a range it never held without a repair,
 /// while the forgotten range repairs. Before, the forget made the whole store untrusted, and two such owners of one
 /// range each waited on the other as a repair source.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_forgotten_range_leaves_a_never_held_range_trusted() {
     let target = Arc::new(Store::new(Arc::new(MemoryEngine::new("volume"))));
     decide(&target, &Directory::new(), "d").unwrap();
@@ -348,16 +342,15 @@ async fn a_forgotten_range_leaves_a_never_held_range_trusted() {
         (0, BTreeMap::from([("d".to_owned(), 2)])),
         (half, BTreeMap::from([("d".to_owned(), 2)])),
     ]);
-    let held = Repair::new(target.clone(), Arc::new(Nobody), "d", "cell-c")
-        .tick(&ready, &generations)
-        .await
-        .unwrap();
-    assert!(held);
+    let repair = Repair::new(target.clone(), Arc::new(Nobody), "d", "cell-c");
+    assert!(repair.tick(&ready, &generations).await.unwrap());
     assert_eq!(target.held().generation(half, 0), Some(2));
     assert!(
         !target.repaired().overlaps(half, 0),
         "the never-held range is trusted"
     );
+    tokio::time::sleep(HOLD).await;
+    assert!(repair.tick(&ready, &generations).await.unwrap());
     assert_eq!(target.held().generation(0, half), Some(2));
     assert!(
         target.repaired().overlaps(0, half),
@@ -443,7 +436,9 @@ impl Peers for Two {
             records,
             more,
             repaired,
-            closed: Vec::new(),
+            closed: (request.closed_after)
+                .map(|after| store.closed_after(&after, store::MAX_LIMIT).0)
+                .unwrap_or_default(),
         })
     }
 }
@@ -471,7 +466,7 @@ async fn repaired_from(peers: Two) -> Arc<Store> {
     target
 }
 
-/// A repair that could lift the range mark copies only [`HOLD`] after its first try, so a claim attempt in flight at the
+/// A repair copies only [`HOLD`] after its first try, so a claim attempt in flight at the
 /// loss has finished or given up and any grant the lost copy gave it is at a peer too (`volume.tla` `Held`, bug
 /// "unheld", #77 / B-58). Needs a paused clock.
 async fn held_after_hold(
@@ -492,6 +487,27 @@ async fn held_after_hold(
     repair.tick(view, generations).await.unwrap()
 }
 
+/// #268: a node lost a range it was about to copy and got it back before a pass saw the loss. The owner replaced now is
+/// another one, so its claims are waited out from the start.
+#[tokio::test(start_paused = true)]
+async fn a_range_given_again_waits_out_the_hold_again() {
+    let target = Arc::new(Store::new(Arc::new(MemoryEngine::new("volume"))));
+    decide(&target, &Directory::new(), "d").unwrap();
+    let view = Directory::from([(
+        0,
+        vec![Owner {
+            node: "d".into(),
+            state: State::Populating,
+        }],
+    )]);
+    let given = |generation| BTreeMap::from([(0, BTreeMap::from([("d".to_owned(), generation)]))]);
+    let repair = Repair::new(target.clone(), Arc::new(Nobody), "d", "cell-c");
+    assert!(!repair.tick(&view, &given(1)).await.unwrap());
+    tokio::time::sleep(HOLD).await;
+    assert!(held_after_hold(&repair, &view, &given(2)).await);
+    assert_eq!(target.held().generation(0, 0), Some(2));
+}
+
 fn voting(store: &Store, actor: &pb::Actor) -> pb::Slot {
     let actor = store::Actor::new(actor).unwrap();
     store.reserve(&actor, 9, 0).unwrap().slot.unwrap()
@@ -508,11 +524,19 @@ async fn a_repair_from_two_unrepaired_slots_lets_unseen_actors_vote() {
         ..actor()
     };
 
+    // The copy after the hold also brings the marks of deleted namespaces, whichever slot has them (#245).
+    let marks = [pb::Closed {
+        namespace: "deleted".into(),
+        at_ms: 1,
+    }];
+    let marking = empty();
+    marking.close(&marks).unwrap();
     let clean = repaired_from(Two {
-        stores: [empty(), empty()],
+        stores: [empty(), marking],
         repaired: false,
     })
     .await;
+    assert_eq!(clean.closed_after("", 9).0, marks);
     assert!(!clean.repaired().overlaps(0, 0));
     assert!(voting(&clean, &unseen).voting);
 

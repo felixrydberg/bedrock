@@ -269,6 +269,8 @@ impl Placement for Fixed {
 /// Fixed authoritative topology/membership HINTS; no actor or socket outcomes are fabricated.
 struct Control {
     computes: Mutex<Vec<rp::Member>>,
+    /// Whether the relay takes requests for the Compute hosts and never answers.
+    offline: AtomicBool,
     revision: AtomicU64,
     quicksilver: Mutex<Option<rp::Member>>,
     /// Quicksilver's records besides the topology.
@@ -296,6 +298,9 @@ impl rp::relay_server::Relay for Control {
     ) -> Result<Response<rp::RoutesReply>, Status> {
         let mut entries = Vec::new();
         if request.get_ref().service == "compute" {
+            if self.offline.load(Ordering::SeqCst) {
+                return std::future::pending().await;
+            }
             for member in self.computes.lock().unwrap().iter() {
                 entries.push(rp::StateEntry {
                     key: member.node_id.as_bytes().to_vec(),
@@ -483,7 +488,7 @@ pub struct Gateway {
     pub endpoint: Arc<OwnerEndpoint>,
     owner: rp::Member,
     pub router: Arc<Router>,
-    client: Arc<Client>,
+    pub client: Arc<Client>,
     peers: Arc<Peers>,
     limits: Limits,
 }
@@ -637,12 +642,24 @@ impl Fixture {
         self.control.records.lock().unwrap().insert(key, value);
     }
 
+    pub fn relay_offline(&self, offline: bool) {
+        self.control.offline.store(offline, Ordering::SeqCst);
+    }
+
     pub fn publish_second_holder(&self) {
         self.control
             .computes
             .lock()
             .unwrap()
             .push(self.second.clone());
+        self.control.revision.fetch_add(1, Ordering::SeqCst);
+    }
+    /// Publishes these Compute hosts, as (name, address), in place of the table's.
+    pub fn publish(&self, hosts: &[(&str, String)]) {
+        let hosts = hosts
+            .iter()
+            .map(|(name, address)| member(name, "compute", address.clone()));
+        *self.control.computes.lock().unwrap() = hosts.collect();
         self.control.revision.fetch_add(1, Ordering::SeqCst);
     }
     pub async fn new(executor: Arc<dyn Executor>, limits: Limits) -> Self {
@@ -726,6 +743,7 @@ impl Fixture {
         }
         let control = Arc::new(Control {
             computes: Mutex::new(Vec::new()),
+            offline: AtomicBool::new(false),
             revision: AtomicU64::new(1),
             quicksilver: Mutex::new(None),
             records: Mutex::default(),

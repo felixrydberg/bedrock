@@ -359,12 +359,30 @@ fn actor_namespace_records_round_trip() {
         class: "Room".into(),
         kind: Kind::Do as i32,
         owner: "tenant".into(),
+        region: String::new(),
     };
     assert_eq!(
         ActorNamespace::decode_record(&record.encode_to_vec()),
         Ok(record.clone())
     );
+    let flows = ActorNamespace {
+        kind: Kind::Workflow as i32,
+        region: "eu".into(),
+        ..record.clone()
+    };
+    assert_eq!(
+        ActorNamespace::decode_record(&flows.encode_to_vec()),
+        Ok(flows.clone())
+    );
     for edit in [
+        ActorNamespace {
+            region: String::new(),
+            ..flows
+        },
+        ActorNamespace {
+            region: "eu".into(),
+            ..record.clone()
+        },
         ActorNamespace {
             format_version: 2,
             ..record.clone()
@@ -387,7 +405,15 @@ fn actor_namespace_records_round_trip() {
 
 #[test]
 fn kinds_have_stable_names() {
-    for name in ["do", "d1", "queue", "cron", "workflow", "kv"] {
+    for name in [
+        "do",
+        "d1",
+        "queue",
+        "cron",
+        "workflow",
+        "kv",
+        "workflow_index",
+    ] {
         assert_eq!(Kind::parse(name).unwrap().as_str(), name);
     }
     assert_eq!(Kind::parse("worker"), None);

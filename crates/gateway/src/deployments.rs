@@ -35,7 +35,7 @@ use bedrock_lib::cdn::{self, Hash, PathRow};
 use bedrock_lib::client::Client;
 use bedrock_lib::datasets::capabilities::COMPUTE;
 use bedrock_lib::deploy::{self, ASSETS, Deployment, Limit, Missing, asset_path, decode_path};
-use bedrock_lib::transport::{Class, Peers};
+use bedrock_lib::transport::{Class, Peers, unsent};
 use bedrock_lib::volume as pb;
 use futures_util::future::BoxFuture;
 use lru::LruCache;
@@ -504,7 +504,14 @@ impl Deployments {
                     .await;
                 match sent {
                     Ok(reply) => return Ok(worker_reply(reply)),
-                    Err(status) if crate::actors::Dispatch::undispatched(&status) => last = status,
+                    Err(status) if crate::actors::Dispatch::undispatched(&status) => {
+                        // A host that is leaving or gone: a later request to it may meet its close (#288). Fetched aside,
+                        // since this table still names other hosts.
+                        if status.code() == Code::ResourceExhausted || unsent(&status) {
+                            self.client.refresh(COMPUTE, table.revision);
+                        }
+                        last = status;
+                    }
                     Err(status) => {
                         last = status;
                         break 'tables;

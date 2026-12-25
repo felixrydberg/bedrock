@@ -29,9 +29,14 @@ pub mod sim;
 pub mod storage;
 pub mod transport;
 pub mod websockets;
+pub mod workflow;
 /// The `bedrock-volume` protocol (`proto/volume.proto`, #111 / S-03).
 pub mod volume {
     tonic::include_proto!("bedrock.volume");
+
+    /// The longest a claim attempt runs at a host, from its first call to its last. A volume node that replaces a lost
+    /// one waits it out before it copies (`bedrock-volume` `repair::HOLD`); `bedrock-compute` checks it against its calls.
+    pub const CLAIM_ATTEMPT: std::time::Duration = std::time::Duration::from_secs(35);
 }
 
 // madsim's Tokio clock uses `std::time::Instant`; scope the lint exception to this adapter.

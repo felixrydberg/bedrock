@@ -80,6 +80,8 @@ pub enum Kind {
     Cron = 3,
     Workflow = 4,
     Kv = 5,
+    /// The list of one workflow's instances (#294).
+    WorkflowIndex = 6,
 }
 
 impl Kind {
@@ -91,6 +93,7 @@ impl Kind {
             Self::Cron => "cron",
             Self::Workflow => "workflow",
             Self::Kv => "kv",
+            Self::WorkflowIndex => "workflow_index",
         }
     }
 
@@ -102,6 +105,7 @@ impl Kind {
             Self::Cron,
             Self::Workflow,
             Self::Kv,
+            Self::WorkflowIndex,
         ]
         .into_iter()
         .find(|kind| kind.as_str() == name)
@@ -380,6 +384,10 @@ pub struct ActorNamespace {
     /// The tenant the namespace belongs to, fixed when it is created: only its deployments reach the objects.
     #[prost(string, tag = "5")]
     pub owner: String,
+    /// Where a workflow's instances live, so that they can be addressed without a binding (#294). Empty for every
+    /// other kind.
+    #[prost(string, tag = "6")]
+    pub region: String,
 }
 
 /// The key of actor namespace `id`'s record.
@@ -398,6 +406,13 @@ impl ActorNamespace {
         }
         if record.owner.is_empty() {
             return malformed("no owner");
+        }
+        if record.kind == Kind::Workflow as i32 {
+            if !valid_region(&record.region) {
+                return malformed("a workflow needs a region");
+            }
+        } else if !record.region.is_empty() {
+            return malformed("only a workflow has a region");
         }
         Ok(record)
     }

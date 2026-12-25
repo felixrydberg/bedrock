@@ -423,7 +423,7 @@ pub async fn run(config: impl Into<CdnConfig>) -> Result<(), ConfigError> {
     for task in prewarming.into_iter().chain(collecting) {
         task.abort();
     }
-    session.drain().await;
+    serving.serve_while(session.drain()).await;
     serving.close().await;
     if let Err(error) = artifacts.close().await {
         tracing::warn!(%error, "closing the artifact cache");

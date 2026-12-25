@@ -18,6 +18,7 @@ pub mod sandbox;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -249,10 +250,14 @@ fn sandbox_executor(
     Ok(Arc::new(RustExecutor::new([])))
 }
 
+/// How long a stopping host still answers once it left the cell's tables, so that no Gateway still calls it when its
+/// listener closes: a call in flight then can fail without having run (#288).
+pub const LINGER: Duration = Duration::from_secs(1);
+
 /// Runs the host until Ctrl-C or SIGTERM. KV, D1, cron and queue actors run here. `main` and the simulation both start
-/// here. Per-tenant envelope encryption is mandatory for every actor and Worker secret (#231).
-// ponytail: awake actors are not released on shutdown; their slots' 5 s lease lets another host claim them. Events
-// accepted before shutdown get [`bedrock_lib::transport::DRAIN`] to finish.
+/// here. Per-tenant envelope encryption is mandatory for every actor and Worker secret (#231). A host that stops
+/// releases its actors, leaves the cell and closes its listener, in that order, so that callers find each actor on
+/// this host or on another at any time (#288).
 pub async fn run(config: ComputeConfig) -> Result<(), ConfigError> {
     serve(config, None).await
 }
@@ -361,6 +366,10 @@ async fn serve(
                 Kind::Queue,
                 builtin::queue_handler(client.clone(), customer.clone()),
             ),
+            (
+                Kind::WorkflowIndex,
+                builtin::workflow_index_handler(client.clone()),
+            ),
         ])),
         customer.clone(),
         actor_crypto,
@@ -377,6 +386,8 @@ async fn serve(
         BTreeMap::new(),
     )
     .map_err(|e| ConfigError(e.to_string()))?;
+    let actors = host.clone();
+    let left = Arc::new(AtomicBool::new(false));
     let router = bedrock_lib::transport::server(tls.as_ref())
         .add_service(
             pb::actors_server::ActorsServer::new(
@@ -389,9 +400,11 @@ async fn serve(
             .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),
         )
         .add_service(
-            pb::workers_server::WorkersServer::new(sandbox::Workers::new(customer, cell.clone()))
-                .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
-                .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),
+            pb::workers_server::WorkersServer::new(
+                sandbox::Workers::new(customer, cell.clone()).until(left.clone()),
+            )
+            .max_decoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(bedrock_lib::kv::MAX_MESSAGE_BYTES),
         );
     let mut server = bedrock_lib::transport::serve(router, node.listen, tls);
     let mut shutdown = std::pin::pin!(node::shutdown_signal());
@@ -410,7 +423,13 @@ async fn serve(
     };
     admin.set_ready(false);
     revocation_watch.abort();
-    session.drain().await;
+    let leave = async {
+        actors.stop().await;
+        session.drain().await;
+        left.store(true, Ordering::Relaxed);
+        tokio::time::sleep(LINGER).await;
+    };
+    server.serve_while(leave).await;
     server.close().await;
     tracing::info!("shutting down");
     result

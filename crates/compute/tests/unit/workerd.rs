@@ -260,6 +260,26 @@ struct Memory {
     kv: Mutex<BTreeMap<String, bedrock_lib::kv::Stored>>,
 }
 
+impl Memory {
+    /// Runs a workflow's transaction and sets the alarm it answers.
+    fn workflow<R>(
+        &self,
+        f: impl FnOnce(
+            &rusqlite::Transaction<'_>,
+        ) -> rusqlite::Result<(R, crate::sandbox::workflow::Alarm)>,
+    ) -> R {
+        let mut db = self.db.lock().unwrap();
+        let connection = db.get_or_insert_with(|| Connection::open_in_memory().unwrap());
+        let tx = connection.transaction().unwrap();
+        let (reply, alarm) = f(&tx).unwrap();
+        tx.commit().unwrap();
+        if let Some(at) = alarm {
+            *self.alarm.lock().unwrap() = at;
+        }
+        reply
+    }
+}
+
 #[async_trait]
 impl HostChannel for Memory {
     async fn handle(&self, op: HostOp, body: Bytes) -> Result<HostReply, Error> {
@@ -407,6 +427,8 @@ impl HostChannel for Memory {
                     ..Default::default()
                 }));
             }
+            HostOp::Workflow { step } => self
+                .workflow(|tx| crate::sandbox::workflow::engine(tx, &step, bedrock_lib::wall_ms())),
             HostOp::GetAlarm => json!(*self.alarm.lock().unwrap()),
             HostOp::SetAlarm { at } => {
                 *self.alarm.lock().unwrap() = at;
@@ -1337,6 +1359,7 @@ async fn a_queue_sends_and_consumes_in_workerd() {
             services: services.clone(),
             worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: false.into(),
+            listing: Default::default(),
             object: None,
         }),
     };
@@ -1459,6 +1482,7 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
             services,
             worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: false.into(),
+            listing: Default::default(),
             object: (!namespace.is_empty()).then(|| (namespace.into(), String::new())),
         }),
     };
@@ -1625,6 +1649,7 @@ async fn stubs_call_an_objects_methods() {
             services,
             worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: false.into(),
+            listing: Default::default(),
             object: (!namespace.is_empty()).then(|| (namespace.into(), String::new())),
         }),
     };
@@ -1784,6 +1809,7 @@ async fn assets_stream_through_workerd() {
             services: services.clone(),
             worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: false.into(),
+            listing: Default::default(),
             object: None,
         }),
     };

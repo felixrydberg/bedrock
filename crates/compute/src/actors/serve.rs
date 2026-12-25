@@ -12,6 +12,7 @@ use bedrock_lib::queue::{self, Queue};
 use bedrock_lib::records::{self, Record};
 use bedrock_lib::transport::{Caller, Peers};
 use bedrock_lib::volume as pb;
+use bedrock_lib::workflow::{self, Refusal};
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -159,6 +160,25 @@ impl Actors {
         volume::close(peers, relays, &self.holder.cell, id).await
     }
 
+    /// The answer to a call for a deleted workflow instance, whose ID stays taken. Only its owner learns that: anyone
+    /// else is told what a live instance would tell them.
+    async fn gone(&self, actor: &pb::Actor, owner: &str, call: &[u8]) -> pb::InvokeReply {
+        let Some(directory) = &self.kv else {
+            return failed(&self.holder, no_namespace(&actor.namespace));
+        };
+        match ActorNamespace::read(&directory.client, &actor.namespace, 0).await {
+            Ok((record, _)) if record.as_ref().is_some_and(|r| r.owner == owner) => {
+                pb::InvokeReply {
+                    holder: Some(self.holder.clone()),
+                    payload: gone_reply(call),
+                    ..Default::default()
+                }
+            }
+            Ok(_) => failed(&self.holder, no_namespace(&actor.namespace)),
+            Err(error) => refused(&self.holder, Status::unavailable(error.to_string())),
+        }
+    }
+
     /// A cron actor is destroyed only while its Worker's record says so (S-13): no schedule update can ask for it.
     async fn admit_cron_delete(
         &self,
@@ -290,6 +310,27 @@ fn refused(holder: &pb::Holder, status: Status) -> pb::InvokeReply {
     }
 }
 
+/// The answer to the call `payload` for an instance that is deleted: its ID stays taken.
+fn gone_reply(payload: &[u8]) -> Vec<u8> {
+    let (code, message) = match serde_json::from_slice(payload) {
+        Ok(workflow::Request::Create { id, .. }) => (
+            Refusal::Exists,
+            format!("(instance.already_exists) the workflow instance {id} already exists"),
+        ),
+        _ => (
+            Refusal::Missing,
+            "the workflow instance does not exist".into(),
+        ),
+    };
+    pb::HttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&workflow::Reply::Refused { code, message })
+            .expect("a reply is JSON"),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
 #[tonic::async_trait]
 impl pb::actors_server::Actors for Actors {
     async fn invoke(
@@ -381,12 +422,7 @@ impl pb::actors_server::Actors for Actors {
         drop(event);
         let reply = match self.host.acquire_at(&actor, min_revision).await {
             Ok(awake) => match match request.alarm_ms {
-                // In its own task: a Wake is a hint whose sender gives up after 5 s, less than a handler may run, and
-                // cancelling the handler would run it again from the start.
-                Some(at_ms) => tokio::spawn(async move { awake.alarm(at_ms).await })
-                    .await
-                    .unwrap_or_else(|error| Err(Error::Handler(format!("alarm failed: {error}"))))
-                    .map(|()| Vec::new()),
+                Some(at_ms) => awake.alarm(at_ms).await.map(|()| Vec::new()),
                 None => match request.socket.take() {
                     Some(event) => awake.socket(*event).await,
                     None => awake.request(request).await,
@@ -395,6 +431,12 @@ impl pb::actors_server::Actors for Actors {
                 Ok(payload) => pb::InvokeReply {
                     holder: Some(self.holder.clone()),
                     payload,
+                    ..Default::default()
+                },
+                // Released before the event ran.
+                Err(Error::Redirect(holder)) => pb::InvokeReply {
+                    holder: Some(holder),
+                    redirect: true,
                     ..Default::default()
                 },
                 Err(error) => failed(&self.holder, error),
@@ -417,6 +459,18 @@ impl pb::actors_server::Actors for Actors {
                     payload: refused_response(not_found()).encode_to_vec(),
                     ..Default::default()
                 }
+            }
+            // A workflow instance is deleted only at the end of its retention (#294). Its alarm still firing means that
+            // delete was interrupted: slots without the tombstone go on waking it, so finish it.
+            Err(Error::Volume(volume::Error::Deleted))
+                if actor.kind == Kind::Workflow as i32 && request.alarm_ms.is_some() =>
+            {
+                self.purge(&actor, Ok(()), Vec::new()).await
+            }
+            Err(Error::Volume(volume::Error::Deleted))
+                if actor.kind == Kind::Workflow as i32 && request.rpc == workflow::RPC =>
+            {
+                self.gone(&actor, &request.owner, &request.payload).await
             }
             // A deleted namespace's object (#245), as when the record is gone.
             Err(Error::Volume(volume::Error::Deleted)) if actor.kind == Kind::Do as i32 => {

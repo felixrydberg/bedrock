@@ -105,7 +105,7 @@ impl Api {
             ..Default::default()
         };
         let answer = self
-            .route(d1::actor(id), request.encode_to_vec(), owner)
+            .route(d1::actor(id), request.encode_to_vec(), owner, "")
             .await?;
         Ok(http_response(decode(&answer)?))
     }

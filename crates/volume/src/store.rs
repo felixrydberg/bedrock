@@ -55,6 +55,7 @@ use pb::Refusal;
 #[cfg(test)]
 use pb::entry::Kind as EntryKind;
 use prost::Message;
+use tokio::time::Instant;
 
 use alarms::AlarmSummary;
 use closed::Closed;
@@ -90,6 +91,8 @@ pub enum Error {
     ReplyTooLarge,
     /// A range handoff sealed the actor's range here (S-06); its new owner serves it once ready.
     Sealed,
+    /// The relays have not confirmed this node's range lately ([`Store::confirm`]), so another node may have it.
+    Unconfirmed,
 }
 
 impl From<StorageError> for Error {
@@ -155,6 +158,9 @@ impl Outcome {
     }
 }
 
+/// When the relays were asked, and the spans they said this node serves.
+type Confirmed = (Instant, Vec<(u64, u64)>);
+
 pub struct Store {
     engine: Arc<dyn StorageEngine>,
     locks: Vec<Mutex<()>>,
@@ -171,6 +177,8 @@ pub struct Store {
     /// Truncations the actors' other slots owe after a flush, by slot-store prefix; stored as `owed` records too.
     owed: Mutex<BTreeMap<Vec<u8>, (pb::Actor, u64)>>,
     marks: RwLock<Marks>,
+    /// The relays' last confirmation (#268). `None` needs none: only [`crate::run`] has relays.
+    confirmed: RwLock<Option<Confirmed>>,
     closed: RwLock<Closed>,
 }
 
@@ -225,6 +233,7 @@ impl Store {
             max_unflushed: MAX_UNFLUSHED_BYTES,
             owed: Mutex::default(),
             marks: RwLock::default(),
+            confirmed: RwLock::default(),
             closed: RwLock::default(),
         }
     }

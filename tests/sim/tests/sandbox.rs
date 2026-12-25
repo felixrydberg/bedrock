@@ -11,11 +11,14 @@
 //!   and starts only over such a deployment (#206).
 //! - An awake object restarts on a newly active deployment between two events, under the same claim: no event runs on
 //!   the old bundle after it, no acknowledged write is lost, and nothing runs while the new one cannot start (#189).
+//! - A workflow instance's calls commit beside its running step: a pause lets it finish, a restart or end stops it, and
+//!   an accepted event outlives the host (#281). A host that stops normally answers or redirects each call, loses none it
+//!   accepted, and releases the instance.
 //! - A seed replays its trace.
 #![cfg(madsim)]
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -38,12 +41,15 @@ use bedrock_lib::storage::sim::{Access, Fault, Fingerprint, SimEngine};
 use bedrock_lib::transport::{Peers, tls};
 use bedrock_lib::volume::volume_server::VolumeServer;
 use bedrock_lib::volume::{self as pb};
+use bedrock_lib::workflow::index;
 use bedrock_volume::serve::Service;
 use bedrock_volume::store::Store;
 use futures_util::FutureExt;
+use madsim::net::NetSim;
 use madsim::runtime::{Handle, NodeHandle, Runtime};
 use prost::Message;
 use prost::bytes::Bytes;
+use serde_json::json;
 use tokio::time::sleep;
 
 const SLOT_IPS: [&str; 3] = ["10.0.1.1", "10.0.1.2", "10.0.1.3"];
@@ -118,6 +124,28 @@ struct Platform {
     activated: Mutex<Vec<&'static str>>,
     /// Quicksilver answers with the oldest revision the read allows.
     stale: AtomicBool,
+    index: Arc<Index>,
+    /// No deployment of its Worker can be read.
+    broken: bool,
+    /// Pauses the host for longer than an add may take, at the next read of a broken Worker.
+    pause: Arc<AtomicBool>,
+}
+
+/// A workflow's index, shared by the hosts: what reached it, and nothing while `down`.
+#[derive(Default)]
+struct Index {
+    down: AtomicBool,
+    log: Mutex<Vec<String>>,
+    /// The oldest an add was on arrival, in ms.
+    oldest: AtomicU64,
+    /// Takes removes and no add.
+    refuses: AtomicBool,
+}
+
+impl Index {
+    fn has(&self, entry: &str) -> bool {
+        self.log.lock().unwrap().iter().any(|e| e == entry)
+    }
 }
 
 impl Platform {
@@ -152,9 +180,53 @@ impl Services for Platform {
                 _ => Kind::Do,
             } as i32,
             owner: "tenant".into(),
+            region: match id {
+                "flow" => "eu".into(),
+                _ => String::new(),
+            },
         })
     }
+    async fn index(
+        &self,
+        region: &str,
+        namespace: &str,
+        request: index::Request,
+    ) -> Result<(), Error> {
+        assert_eq!(
+            (region, namespace, &*request.owner),
+            ("eu", "flow", "tenant")
+        );
+        if self.index.down.load(Ordering::SeqCst) {
+            return Err(Error::Handler("the index is down".into()));
+        }
+        let push = |entry: String| self.index.log.lock().unwrap().push(entry);
+        match request.op.unwrap() {
+            index::Op::Add(add) => {
+                if self.index.refuses.load(Ordering::SeqCst) {
+                    return Err(Error::Refused("the add is too old".into()));
+                }
+                let age = bedrock_lib::wall_ms().saturating_sub(add.sent_ms);
+                self.index.oldest.fetch_max(age, Ordering::SeqCst);
+                push(format!("add {}", add.instance.unwrap().id));
+            }
+            index::Op::Remove(id) => {
+                push(format!("removing {id}"));
+                sleep(Duration::from_secs(5)).await;
+                push(format!("removed {id}"));
+            }
+            index::Op::List(_) => panic!("a host never lists"),
+        }
+        Ok(())
+    }
+
     async fn active(&self, _: &str, min_revision: u64) -> Result<(String, u64), Error> {
+        if self.broken {
+            if self.pause.swap(false, Ordering::SeqCst) {
+                madsim::time::advance(Duration::from_secs(40));
+            }
+            sleep(Duration::from_secs(1)).await;
+            return Err(Error::Unsupported("no active deployment".into()));
+        }
         let activated = self.activated.lock().unwrap();
         let revision = match self.stale.load(Ordering::SeqCst) {
             true => min_revision as usize,
@@ -1300,6 +1372,579 @@ async fn ownership() {
         })
         .await
         .unwrap();
+}
+
+/// One commit of a workflow's engine.
+async fn commit(
+    host: &dyn HostChannel,
+    step: serde_json::Value,
+) -> Result<serde_json::Value, Error> {
+    let mut op = step;
+    op["op"] = "workflow".into();
+    let op = serde_json::from_value(op).unwrap();
+    match host.handle(op, Bytes::new()).await? {
+        HostReply::Json(reply) => Ok(reply),
+        _ => unreachable!(),
+    }
+}
+
+/// A workflow whose run is a step of 30 s and a wait, as `shim.js` replays it. `starts` counts the step's runs.
+fn engine(starts: Arc<AtomicUsize>) -> TestSandbox {
+    let mut sandbox = TestSandbox::default();
+    sandbox.code.insert(
+        BUNDLE.to_vec(),
+        Arc::new(move |_, call: Call, host: Arc<dyn HostChannel>| {
+            let starts = starts.clone();
+            async move {
+                assert!(matches!(call, Call::Alarm(_)), "{call:?}");
+                let done = Ok(pb::HttpResponse::default());
+                let begun = commit(&*host, json!({"do": "begin"})).await?;
+                if begun.is_null() {
+                    return done;
+                }
+                let steps = begun["steps"].as_array().unwrap();
+                if !steps
+                    .iter()
+                    .any(|step| step["key"] == "a" && step["done"] == true)
+                {
+                    let start = json!({"do": "start", "key": "a", "attempts": 1, "wake": 0});
+                    if commit(&*host, start).await? == false {
+                        commit(&*host, json!({"do": "wait", "wake": 0, "types": []})).await?;
+                        return done;
+                    }
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    sleep(Duration::from_secs(30)).await;
+                    let record = json!({"do": "record", "key": "a", "attempts": 1, "output": "1"});
+                    commit(&*host, record).await?;
+                }
+                let day = bedrock_lib::wall_ms() + 86_400_000;
+                let take =
+                    json!({"do": "take", "key": "w", "type": "x", "wake": day, "late": "late"});
+                let taken = commit(&*host, take).await?;
+                let unread = sql(&*host, &["SELECT count(*) FROM events"]).await?;
+                let end = match &taken["output"] {
+                    serde_json::Value::Null => json!({"do": "wait", "wake": day, "types": ["x"]}),
+                    output => {
+                        let output =
+                            format!("[{},{}]", unread[0]["rows"][0][0], output.as_str().unwrap());
+                        json!({"do": "finish", "output": output})
+                    }
+                };
+                commit(&*host, end).await?;
+                done
+            }
+            .boxed()
+        }),
+    );
+    sandbox
+}
+
+/// The instance of workflow `flow`.
+fn flow() -> pb::Actor {
+    pb::Actor {
+        namespace: "flow".into(),
+        kind: Kind::Workflow as i32,
+        ..object()
+    }
+}
+
+async fn call_flow(
+    host: &ActorHost,
+    owner: &str,
+    call: bedrock_lib::workflow::Request,
+) -> Result<bedrock_lib::workflow::Reply, Error> {
+    let request = pb::InvokeRequest {
+        payload: serde_json::to_vec(&call).unwrap(),
+        owner: owner.into(),
+        rpc: bedrock_lib::workflow::RPC.into(),
+        ..Default::default()
+    };
+    let sent = bedrock_lib::monotonic_now();
+    let reply = host.acquire(&flow()).await?.request(request).await?;
+    // A step runs for 30 s, and waking a stopped actor takes a few.
+    assert!(
+        sent.elapsed() < Duration::from_secs(12),
+        "{call:?} waited for the step"
+    );
+    let reply = pb::HttpResponse::decode(reply.as_slice()).unwrap();
+    Ok(serde_json::from_slice(&reply.body).unwrap())
+}
+
+/// #294: an instance whose Worker cannot start is listed, once, and deleted after its retention, also while the index
+/// refuses its adds.
+async fn workflow_without_a_worker(refuses: bool) {
+    use bedrock_lib::workflow::{Reply, Request};
+    let _slots: Vec<NodeHandle> = (0..3)
+        .map(|i| {
+            let disk = SimEngine::new(&format!("volume-{i}"), Arc::new(|_| None), None, false);
+            slot_node(i, Arc::new(disk))
+        })
+        .collect();
+    sleep(Duration::from_secs(6)).await;
+    let indexed = Arc::new(Index::default());
+    indexed.refuses.store(refuses, Ordering::SeqCst);
+    let index = indexed.clone();
+    compute(0)
+        .spawn(async move {
+            let starts = Arc::new(AtomicUsize::new(0));
+            // The host is paused between the first add's alarm and its sending.
+            let platform = Arc::new(Platform {
+                index: index.clone(),
+                broken: true,
+                pause: Arc::new(AtomicBool::new(!refuses)),
+                ..Default::default()
+            });
+            let sandbox = Arc::new(engine(starts.clone()));
+            let host = host(
+                "first",
+                Arc::new(SandboxExecutor::new(
+                    sandbox,
+                    platform,
+                    bedrock_sim::harness::test_secret_resolver("eu"),
+                )),
+            );
+            // Another tenant is refused before the Worker is tried.
+            let stranger = sent("other", &pb::HttpRequest::default());
+            assert_unsupported(
+                host.acquire(&flow()).await.unwrap().request(stranger).await,
+                "no actor namespace flow",
+            );
+            let create = pb::InvokeRequest {
+                payload: serde_json::to_vec(&Request::Create {
+                    id: "one".into(),
+                    params: "1".into(),
+                    success_retention_ms: Some(60_000),
+                    error_retention_ms: None,
+                })
+                .unwrap(),
+                owner: "tenant".into(),
+                rpc: bedrock_lib::workflow::RPC.into(),
+                ..Default::default()
+            };
+            host.acquire(&flow())
+                .await
+                .unwrap()
+                .request(create)
+                .await
+                .unwrap();
+            if !refuses {
+                for _ in 0..200 {
+                    if index.has("add one") {
+                        break;
+                    }
+                    sleep(Duration::from_millis(500)).await;
+                }
+                assert!(index.has("add one"), "never listed");
+                let oldest = index.oldest.load(Ordering::SeqCst);
+                assert!(oldest >= 40_000, "an add looked {oldest} ms old");
+                // Calls wake it, so that its alarm goes on failing. The paused event may have lost its claim before
+                // it stored the answer: after a few more, it is stored.
+                let calls = async || {
+                    for _ in 0..40 {
+                        let _ = call_flow(&host, "tenant", Request::Status).await;
+                        sleep(Duration::from_millis(500)).await;
+                    }
+                    index.log.lock().unwrap().len()
+                };
+                let adds = calls().await;
+                assert_eq!(calls().await, adds, "a listed instance added itself again");
+            }
+            // Its alarm stops the actor each time, so a call may meet that.
+            for _ in 0..40 {
+                match call_flow(&host, "tenant", Request::Terminate).await {
+                    Ok(reply) => {
+                        assert_eq!(reply, Reply::Done);
+                        break;
+                    }
+                    Err(_) => sleep(Duration::from_millis(500)).await,
+                }
+            }
+            for _ in 0..600 {
+                match call_flow(&host, "tenant", Request::Status).await {
+                    Err(Error::Volume(bedrock_compute::actors::volume::Error::Deleted)) => {
+                        assert!(index.has("removed one"));
+                        assert_eq!(index.has("add one"), !refuses);
+                        assert_eq!(starts.load(Ordering::SeqCst), 0, "a Worker ran");
+                        return;
+                    }
+                    _ => sleep(Duration::from_millis(500)).await,
+                }
+            }
+            panic!("the actor was never deleted");
+        })
+        .await
+        .unwrap();
+}
+
+/// #294: a retention counts from the commit that ends the instance, not from when its call reached the host.
+async fn workflow_retention_counts_from_its_commit() {
+    use bedrock_lib::workflow::{Reply, Request};
+    let slots: Vec<NodeHandle> = (0..3)
+        .map(|i| {
+            let disk = SimEngine::new(&format!("volume-{i}"), Arc::new(|_| None), None, false);
+            slot_node(i, Arc::new(disk))
+        })
+        .collect();
+    let slots: Vec<_> = slots.iter().map(|slot| slot.id()).collect();
+    sleep(Duration::from_secs(6)).await;
+    compute(0)
+        .spawn(async move {
+            let platform = Arc::new(Platform::default());
+            let sandbox = Arc::new(engine(Arc::new(AtomicUsize::new(0))));
+            let host = host(
+                "first",
+                Arc::new(SandboxExecutor::new(
+                    sandbox,
+                    platform,
+                    bedrock_sim::harness::test_secret_resolver("eu"),
+                )),
+            );
+            let create = Request::Create {
+                id: "one".into(),
+                params: "1".into(),
+                success_retention_ms: Some(180_000),
+                error_retention_ms: None,
+            };
+            let reply = call_flow(&host, "tenant", create).await.unwrap();
+            assert_eq!(reply, Reply::Done);
+            // Into its step, which commits nothing for 30 s.
+            sleep(Duration::from_secs(3)).await;
+            // No commit passes for 2 s: `terminate` waits for the storage behind the event.
+            for slot in &slots[..2] {
+                NetSim::current().clog_node(*slot);
+            }
+            let send = Request::SendEvent {
+                kind: "x".into(),
+                payload: "1".into(),
+            };
+            let (sent, ended, unclogged) = tokio::join!(
+                call_flow(&host, "tenant", send),
+                async {
+                    sleep(Duration::from_millis(50)).await;
+                    call_flow(&host, "tenant", Request::Terminate).await
+                },
+                async {
+                    // Less than the writer waits for its heartbeats.
+                    sleep(Duration::from_secs(2)).await;
+                    for slot in &slots[..2] {
+                        NetSim::current().unclog_node(*slot);
+                    }
+                    bedrock_lib::wall_ms()
+                },
+            );
+            assert_eq!((sent.unwrap(), ended.unwrap()), (Reply::Done, Reply::Done));
+            for _ in 0..600 {
+                match call_flow(&host, "tenant", Request::Status).await {
+                    Ok(Reply::Refused { .. })
+                    | Err(Error::Volume(bedrock_compute::actors::volume::Error::Deleted)) => {
+                        let kept = bedrock_lib::wall_ms() - unclogged;
+                        assert!(kept >= 180_000, "gone {kept} ms after its terminate");
+                        return;
+                    }
+                    _ => sleep(Duration::from_millis(500)).await,
+                }
+            }
+            panic!("the instance stayed");
+        })
+        .await
+        .unwrap();
+}
+
+/// #281: the calls to a workflow instance commit while its step holds the input gate.
+async fn workflow_calls() {
+    use bedrock_lib::workflow::{RPC, Refusal, Reply, Request};
+    let _slots: Vec<NodeHandle> = (0..3)
+        .map(|i| {
+            let disk = SimEngine::new(&format!("volume-{i}"), Arc::new(|_| None), None, false);
+            slot_node(i, Arc::new(disk))
+        })
+        .collect();
+    sleep(Duration::from_secs(6)).await;
+    let call = call_flow;
+    // An actor that was stopped wakes again once its writer is released.
+    let status = async move |host: &ActorHost| {
+        for _ in 0..40 {
+            match call(host, "tenant", Request::Status).await {
+                Ok(Reply::Status { status, output, .. }) => {
+                    return (status, output.unwrap_or_default());
+                }
+                Ok(other) => panic!("{other:?}"),
+                Err(_) => sleep(Duration::from_millis(500)).await,
+            }
+        }
+        panic!("the instance never answered");
+    };
+    // Its alarm needs an awake actor here: no volume node scans for due ones.
+    let until = async move |host: &ActorHost, wanted: &str| {
+        for _ in 0..120 {
+            let (status, output) = status(host).await;
+            if status == wanted {
+                return output;
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        panic!("never {wanted}");
+    };
+    let event = |payload: &str| Request::SendEvent {
+        kind: "x".into(),
+        payload: payload.into(),
+    };
+    let starts = Arc::new(AtomicUsize::new(0));
+    let indexed = Arc::new(Index::default());
+    indexed.down.store(true, Ordering::SeqCst);
+    let serving = {
+        let (starts, indexed) = (starts.clone(), indexed.clone());
+        move |name: &str| {
+            let platform = Arc::new(Platform {
+                index: indexed.clone(),
+                ..Default::default()
+            });
+            let sandbox = Arc::new(engine(starts.clone()));
+            host(
+                name,
+                Arc::new(SandboxExecutor::new(
+                    sandbox,
+                    platform,
+                    bedrock_sim::harness::test_secret_resolver("eu"),
+                )),
+            )
+        }
+    };
+    let (first, start, ran) = (compute(0), serving.clone(), starts.clone());
+    first
+        .spawn(async move {
+            let host = start("first");
+            let run = |request| call(&host, "tenant", request);
+            let create = Request::Create {
+                id: "one".into(),
+                params: "1".into(),
+                success_retention_ms: Some(60_000),
+                error_retention_ms: None,
+            };
+            assert_eq!(run(create).await.unwrap(), Reply::Done);
+            // Its commit alone starts it: no other call comes.
+            sleep(Duration::from_secs(3)).await;
+            assert_eq!(ran.load(Ordering::SeqCst), 1, "the alarm did not fire");
+            until(&host, "running").await;
+            // Another tenant sees and changes nothing.
+            for request in [Request::Status, Request::Terminate] {
+                assert_unsupported(
+                    call(&host, "other", request).await,
+                    "no actor namespace flow",
+                );
+            }
+
+            // Paused in its step, which ends and is recorded. The event is kept meanwhile.
+            run(Request::Pause).await.unwrap();
+            run(event("2")).await.unwrap();
+            assert_eq!(status(&host).await.0, "waitingForPause");
+            until(&host, "paused").await;
+            sleep(Duration::from_secs(5)).await;
+            assert_eq!(status(&host).await.0, "paused");
+            run(Request::Resume).await.unwrap();
+            sleep(Duration::from_secs(3)).await;
+            let (ended, output) = status(&host).await;
+            assert_eq!(ended, "complete", "the alarm did not fire");
+            assert!(output.contains(r#"["payload",2]"#), "{output}");
+            assert_eq!(ran.load(Ordering::SeqCst), 1, "the recorded step ran again");
+
+            // Restarted in its step: that one is stopped, and the new run does not wait for it.
+            let awake = host.acquire(&flow()).await.unwrap();
+            run(Request::Restart).await.unwrap();
+            until(&host, "running").await;
+            sleep(Duration::from_secs(1)).await;
+            assert_eq!(ran.load(Ordering::SeqCst), 2);
+            assert!(awake.serving(), "a restart stopped the run it began");
+            let restarted = bedrock_lib::monotonic_now();
+            run(Request::Restart).await.unwrap();
+            while ran.load(Ordering::SeqCst) == 2 {
+                status(&host).await;
+                sleep(Duration::from_millis(200)).await;
+            }
+            assert!(
+                restarted.elapsed() < Duration::from_secs(15),
+                "{:?}",
+                restarted.elapsed()
+            );
+            // Ended in its step: nothing goes on.
+            run(Request::Terminate).await.unwrap();
+            sleep(Duration::from_secs(40)).await;
+            assert_eq!(status(&host).await.0, "terminated");
+            assert_eq!(ran.load(Ordering::SeqCst), 3);
+
+            // An event accepted while the step runs outlives the host.
+            run(Request::Restart).await.unwrap();
+            until(&host, "running").await;
+            sleep(Duration::from_secs(1)).await;
+            run(event("3")).await.unwrap();
+        })
+        .await
+        .unwrap();
+    Handle::current().kill(first.id());
+    // Without an index the instance ran all the same. It appears once the index answers.
+    assert!(indexed.log.lock().unwrap().is_empty());
+    indexed.down.store(false, Ordering::SeqCst);
+    let (second, start) = (compute(1), serving.clone());
+    let accepted = second
+        .spawn(async move {
+            let host = start("second");
+            let run = |request| call(&host, "tenant", request);
+            let output = until(&host, "complete").await;
+            assert!(output.contains(r#"["payload",3]"#), "{output}");
+
+            // Stopped normally under callers that never pause. Paused, so that no event holds the gate and the stop meets
+            // only calls beside it.
+            run(Request::Restart).await.unwrap();
+            until(&host, "waiting").await;
+            run(Request::Pause).await.unwrap();
+            assert_eq!(status(&host).await.0, "paused");
+            // Half of the callers keep the actor they acquired before the stop.
+            let early = host.acquire(&flow()).await.unwrap();
+            let stopped = AtomicBool::new(false);
+            let caller = async |n: usize| {
+                let (mut accepted, mut redirected) = (0, 0);
+                while !stopped.load(Ordering::SeqCst) {
+                    for call in [event("4"), Request::Status] {
+                        let sent = call == event("4");
+                        let request = pb::InvokeRequest {
+                            payload: serde_json::to_vec(&call).unwrap(),
+                            owner: "tenant".into(),
+                            rpc: RPC.into(),
+                            ..Default::default()
+                        };
+                        let reply = if n % 2 == 0 {
+                            early.request(request).await
+                        } else {
+                            match host.acquire(&flow()).await {
+                                Ok(awake) => awake.request(request).await,
+                                Err(error) => Err(error),
+                            }
+                        };
+                        match reply {
+                            Ok(_) => {
+                                assert_eq!(redirected, 0, "served after the release");
+                                accepted += u64::from(sent);
+                            }
+                            Err(Error::Redirect(_)) => {
+                                redirected += 1;
+                                // A redirect takes no time, and the simulation needs some to go on.
+                                sleep(Duration::from_micros(100)).await;
+                            }
+                            Err(error) => panic!("neither accepted nor redirected: {error}"),
+                        }
+                    }
+                }
+                assert!(redirected > 0, "caller {n} was never redirected");
+                accepted
+            };
+            let stop = async {
+                sleep(Duration::from_millis(200)).await;
+                let stopping = bedrock_lib::monotonic_now();
+                host.stop().await;
+                let took = stopping.elapsed();
+                assert!(
+                    took < Duration::from_secs(1),
+                    "the callers held up the stop: {took:?}"
+                );
+                // Everyone meets the released actor too.
+                sleep(Duration::from_millis(20)).await;
+                stopped.store(true, Ordering::SeqCst);
+            };
+            let callers = futures_util::future::join_all((0..8).map(caller));
+            let (accepted, ()) = futures_util::join!(callers, stop);
+            accepted.into_iter().sum::<u64>()
+        })
+        .await
+        .unwrap();
+    assert!(accepted > 8, "only {accepted} events were sent");
+    Handle::current().kill(second.id());
+    let (third, start, index) = (compute(2), serving.clone(), indexed.clone());
+    third
+        .spawn(async move {
+            let host = start("third");
+            let waking = bedrock_lib::monotonic_now();
+            call(&host, "tenant", Request::Resume).await.unwrap();
+            let woke = waking.elapsed();
+            assert!(
+                woke < Duration::from_secs(2),
+                "it waited {woke:?} for the lease"
+            );
+            let output = until(&host, "complete").await;
+            let unread = accepted - 1;
+            assert!(
+                output.starts_with(&format!("[{unread},")),
+                "{accepted} sent: {output}"
+            );
+            // Its retention ends, and the host dies while the entry is removed.
+            for _ in 0..300 {
+                if index.has("removing one") {
+                    break;
+                }
+                // Keeps the actor awake, whose alarm does the work.
+                drop(call(&host, "tenant", Request::Status).await);
+                sleep(Duration::from_millis(500)).await;
+            }
+            assert!(index.has("add one") && index.has("removing one"));
+            let gone = call(&host, "tenant", Request::Restart).await.unwrap();
+            let missing = matches!(
+                gone,
+                Reply::Refused {
+                    code: Refusal::Missing,
+                    ..
+                }
+            );
+            assert!(missing, "{gone:?}");
+        })
+        .await
+        .unwrap();
+    Handle::current().kill(third.id());
+    assert!(!indexed.has("removed one"));
+    compute(3)
+        .spawn(async move {
+            let host = serving("fourth");
+            for _ in 0..300 {
+                match call(&host, "tenant", Request::Status).await {
+                    Err(Error::Volume(bedrock_compute::actors::volume::Error::Deleted)) => {
+                        assert!(indexed.has("removed one"));
+                        return;
+                    }
+                    _ => sleep(Duration::from_millis(500)).await,
+                }
+            }
+            panic!("the actor was never deleted");
+        })
+        .await
+        .unwrap();
+}
+
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // As above: the scenario needs the stack.
+#[test]
+fn workflow_calls_commit_beside_a_running_step() {
+    for seed in 1..=3 {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(move || {
+                let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
+                runtime.set_time_limit(Duration::from_secs(600));
+                runtime.block_on(workflow_calls());
+                // A fresh cluster, whose instance the run above has deleted.
+                let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
+                runtime.set_time_limit(Duration::from_secs(600));
+                runtime.block_on(workflow_without_a_worker(false));
+                let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
+                runtime.set_time_limit(Duration::from_secs(600));
+                runtime.block_on(workflow_without_a_worker(true));
+                let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
+                runtime.set_time_limit(Duration::from_secs(600));
+                runtime.block_on(workflow_retention_counts_from_its_commit());
+            })
+            .unwrap()
+            .join()
+            .unwrap_or_else(|failure| {
+                eprintln!("Failed at seed {seed}");
+                std::panic::resume_unwind(failure)
+            });
+    }
 }
 
 // A fresh test thread resets the simulator's seeded std map hashing, and debug-build futures need the stack.

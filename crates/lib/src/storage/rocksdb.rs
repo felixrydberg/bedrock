@@ -36,6 +36,8 @@ use super::{
 const ENGINE: &str = "rocksdb";
 const DATA: &str = "data";
 const REVISIONS: &str = "revisions";
+/// Total log size at which RocksDB flushes the column family that holds the oldest log; close to its own default.
+const MAX_LOG_BYTES: u64 = 1 << 30;
 /// The first byte after every stored data key.
 const KEY_END: [u8; 1] = [0x01];
 
@@ -87,6 +89,8 @@ impl RocksDbAdapter {
         let mut db_options = Options::default();
         db_options.create_if_missing(true);
         db_options.create_missing_column_families(true);
+        // RocksDB's own limit follows from the memtable limit below, which is not the real one.
+        db_options.set_max_total_wal_size(MAX_LOG_BYTES);
         // With paranoid checks, a damaged block read by compaction stops every write until a reopen, so the restore that
         // removes the block could never refill the instance. Without them the error still counts in `health`, but opening
         // skips damaged write-ahead log records without a word, which only an instance that can be refilled may do.
@@ -108,6 +112,11 @@ impl RocksDbAdapter {
         let mut cf_options = Options::default();
         cf_options.set_compression_type(DBCompressionType::Lz4);
         cf_options.set_block_based_table_factory(&table);
+        // RocksDB never stops writes: it would wait without end for a flush that failed, and also hold up a restore
+        // (#285). `write` waits for flushes itself, which bounds the memtables. RocksDB's slowdowns stay.
+        cf_options.set_max_write_buffer_number(64);
+        cf_options.set_level_zero_stop_writes_trigger(i32::MAX);
+        cf_options.set_hard_pending_compaction_bytes_limit(0);
         // Listing fails only for an instance that does not exist yet, or one that opening reports properly.
         let existing: BTreeSet<String> = Db::list_cf(&db_options, path)
             .unwrap_or_default()
@@ -210,66 +219,88 @@ impl RocksDbAdapter {
         }
         // Hides nothing, but flushing an empty image would not start a new log.
         rocks.delete_cf(&revisions, "");
-        // The commit would wait for the flushes of the old generation, which RocksDB never retries once they failed.
-        let stopped = self.db.property_int_value(&**properties::IS_WRITE_STOPPED);
-        if stopped.map_err(|e| error(&self.instance, e))? == Some(1) {
-            return Err(self.unavailable("RocksDB stopped writes until its flushes finish"));
-        }
+        // The commit fails if RocksDB stopped its background work, so a flush can only fail from here on.
+        let errors = self.background_errors()?;
         self.commit(rocks)?;
         // A write that failed earlier, as on a full disk, tore the log, and opening stops reading there. Flushing puts the
         // image into table files and starts a new log for later writes (#265).
-        for cf in [&data, &revisions] {
-            self.flush(cf)?;
+        for base in [DATA, REVISIONS] {
+            self.flush(&name(base, next), errors)?;
         }
         Ok(())
     }
 
-    /// Flushes the new column family `cf`, or fails if RocksDB could not write the table file, as on a full disk: with
-    /// `paranoid_checks` off its own wait never ends then, not even once there is space (#270).
-    #[allow(clippy::disallowed_methods)] // adapter code: RocksDB flushes on its own threads
-    fn flush(&self, cf: &Arc<BoundColumnFamily<'_>>) -> StorageResult<()> {
-        let failed = |e| error(&self.instance, e);
-        let errors = self.background_errors()?;
+    /// Flushes the column family named `cf`, or fails once that cannot finish, as when RocksDB counted more than `errors`
+    /// background errors: with `paranoid_checks` off its own wait never ends then, not even once there is space (#270).
+    fn flush(&self, cf: &str, errors: u64) -> StorageResult<()> {
         let mut options = FlushOptions::default();
         options.set_wait(false);
-        self.db.flush_cf_opt(cf, &options).map_err(failed)?;
-        let mut idle = 0;
-        while self
-            .db
-            .property_int_value_cf(cf, properties::NUM_IMMUTABLE_MEM_TABLE)
-            .map_err(failed)?
-            != Some(0)
-        {
-            let running = self
-                .db
-                .property_int_value(&**properties::NUM_RUNNING_FLUSHES)
-                .map_err(failed)?;
-            idle = if running == Some(0) { idle + 1 } else { 0 };
-            // RocksDB starts no flush at all after an error that stopped its background work.
-            if self.background_errors()? > errors || idle > 10_000 {
-                return Err(self.unavailable("a flush failed or did not start"));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        // Or RocksDB first waits for compactions to make room in level 0, without end while they fail (#292).
+        const { assert!(size_of::<FlushOptions>() == size_of::<*mut u8>()) };
+        // SAFETY: `FlushOptions` is only this pointer, valid while `options` lives. The crate has no setter for it.
+        unsafe {
+            librocksdb_sys::rocksdb_flushoptions_set_allow_write_stall(
+                std::mem::transmute_copy(&options),
+                1,
+            );
+        }
+        self.db
+            .flush_cf_opt(&self.current(cf)?, &options)
+            .map_err(|e| error(&self.instance, e))?;
+        while self.unflushed(&self.current(cf)?)? > 0 {
+            self.flushing(errors)?;
+            pause();
         }
         Ok(())
+    }
+
+    /// The column family named `cf`, unless a restore dropped it. RocksDB never flushes a dropped one.
+    fn current(&self, cf: &str) -> StorageResult<Arc<BoundColumnFamily<'_>>> {
+        self.db
+            .cf_handle(cf)
+            .ok_or_else(|| self.unavailable("a restore replaced the data"))
+    }
+
+    /// Fails once the flushes under way cannot finish.
+    fn flushing(&self, errors: u64) -> StorageResult<()> {
+        if self.background_errors()? > errors {
+            return Err(self.unavailable("a flush failed"));
+        }
+        // An error that stopped RocksDB's flushes for good may not be counted, as when it could not start a new log.
+        // Every write returns it, so an empty one asks for it.
+        self.db
+            .write(::rocksdb::WriteBatch::default())
+            .map_err(|e| self.refuse(error(&self.instance, e)))
+    }
+
+    /// How many full memtables of `cf` are not in table files yet.
+    fn unflushed(&self, cf: &Arc<BoundColumnFamily<'_>>) -> StorageResult<u64> {
+        let count = self
+            .db
+            .property_int_value_cf(cf, properties::NUM_IMMUTABLE_MEM_TABLE)
+            .map_err(|e| error(&self.instance, e))?;
+        Ok(count.unwrap_or(0))
     }
 
     fn commit(&self, batch: ::rocksdb::WriteBatch) -> StorageResult<()> {
         // ponytail: one fsync per batch; group concurrent batches if write throughput matters.
         let mut options = WriteOptions::default();
         options.set_sync(true);
-        self.db.write_opt(batch, &options).map_err(|e| {
-            let first = !self.failed.swap(true, Ordering::AcqRel);
-            let error = error(&self.instance, e);
-            if first {
-                tracing::error!(
-                    store = %self.instance,
-                    %error,
-                    "a write failed: this store refuses writes until its disk has space and it is rebuilt or the process restarts"
-                );
-            }
-            error
-        })
+        self.db
+            .write_opt(batch, &options)
+            .map_err(|e| self.refuse(error(&self.instance, e)))
+    }
+
+    /// Refuses writes from now on, because of `error`.
+    fn refuse(&self, error: StorageError) -> StorageError {
+        if !self.failed.swap(true, Ordering::AcqRel) {
+            tracing::error!(
+                store = %self.instance,
+                %error,
+                "a write failed: this store refuses writes until its disk has space and it is rebuilt or the process restarts"
+            );
+        }
+        error
     }
 
     /// Runs `VerifyChecksum` over a hard-linked checkpoint of the instance, opened read-only through the C API: the
@@ -291,9 +322,18 @@ impl RocksDbAdapter {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io_error(e)),
             _ => {}
         }
+        // Without a flush, which can wait without end after one failed (#292). The checkpoint then holds the logs instead.
         Checkpoint::new(&self.db)
-            .and_then(|checkpoint| checkpoint.create_checkpoint(&path))
+            .and_then(|checkpoint| checkpoint.create_checkpoint_with_log_size(&path, u64::MAX))
             .map_err(|e| error(&self.instance, e))?;
+        // Only table files are verified here, and a restore leaves a log behind that a failed write tore. The records in
+        // use are in the memtables too, where `verify` reads them.
+        for entry in std::fs::read_dir(&path).map_err(io_error)? {
+            let file = entry.map_err(io_error)?.path();
+            if file.extension().is_some_and(|e| e == "log") {
+                std::fs::remove_file(file).map_err(io_error)?;
+            }
+        }
         let verified = verify_checkpoint(&path, &self.instance);
         let removed = std::fs::remove_dir_all(&path).map_err(io_error);
         verified.and(removed)
@@ -446,12 +486,21 @@ impl StorageEngine for RocksDbAdapter {
         if batch.ops.is_empty() && batch.revisions.is_empty() {
             return Ok(());
         }
-        let generation = self.generation.read().unwrap();
-        self.writable()?;
-        let (data, revisions) = (
-            self.handle(&name(DATA, *generation)),
-            self.handle(&name(REVISIONS, *generation)),
-        );
+        let (_generation, data, revisions) = loop {
+            let generation = self.generation.read().unwrap();
+            self.writable()?;
+            let data = self.handle(&name(DATA, *generation));
+            let revisions = self.handle(&name(REVISIONS, *generation));
+            // Where RocksDB stops writes by default. Writes that pass alongside each other go over it by their own size.
+            if self.unflushed(&data)? < 2 && self.unflushed(&revisions)? < 2 {
+                break (generation, data, revisions);
+            }
+            self.flushing(self.restored_errors.load(Ordering::Relaxed))
+                .map_err(|error| self.refuse(error))?;
+            // Without the lock, so that a restore can start.
+            drop(generation);
+            pause();
+        };
         let mut rocks = ::rocksdb::WriteBatch::default();
         for op in batch.ops {
             match op {
@@ -558,6 +607,11 @@ impl StorageEngine for RocksDbAdapter {
         if range.bounds().is_none() {
             return Ok(());
         }
+        self.writable()?;
+        // Otherwise RocksDB flushes first if the memtables hold anything in the range, and can wait for that without end
+        // (#292). ponytail: a write into the range from here on brings that back; no one writes to a dropped range.
+        let data = name(DATA, *self.generation.read().unwrap());
+        self.flush(&data, self.background_errors()?)?;
         let end = range.end.as_deref().map_or(KEY_END.to_vec(), data_key);
         self.db
             .compact_range_cf(&self.data(), Some(data_key(&range.start)), Some(end));
@@ -634,6 +688,12 @@ impl StorageEngine for RocksDbAdapter {
         }
         Err(self.unavailable(format!("{n} background errors since the last restore")))
     }
+}
+
+/// Between two looks at RocksDB's flushes.
+#[allow(clippy::disallowed_methods)] // adapter code: RocksDB flushes on its own threads
+fn pause() {
+    std::thread::sleep(std::time::Duration::from_millis(1));
 }
 
 /// Drops `cf`. RocksDB writes its `OPTIONS` file after the drop took effect, so failing at that is no failure to drop.

@@ -18,6 +18,11 @@ deployment before each event, at the highest revision this wake has seen or late
 same claim, so the lease, the alarm, the output gate and held WebSockets stay as they are. `NoOldBundle` holds from the
 moment the answering replica has the activation. A new wake may start behind the one before it, until its replica
 catches up; `NeverBack` therefore covers one wake.
+A workflow instance's calls beside its input gate: #281, `workflow.tla`. Events, pause, resume, terminate and
+restart commit at any moment while the engine runs steps and waits; an accepted event reaches one wait, a stopped run
+records nothing in the next one, and no unfinished instance is left without an alarm. Listing and retention (#294):
+a restart either beats retention or is refused, an instance never loses its entry before that, and a deleted one gets
+none, also from a late or unanswered add. Bounds: three events, two restarts.
 Which volume-range moves `assign` starts from published load and flush lag (move cap, failure-domain spread, no
 range moved back while reports are steady): S-19 / #127, `placement.tla`.
 Its cold tier (range databases split and merged by clone, first-slot moves): [S-05 / #113](volume.md#cold-tier-range-databases-s-05-113), `volume_cold.tla`.
@@ -179,6 +184,7 @@ record, including `handoff-volume-faulty`, which did not finish locally:
 | `publisher` | 2,965 | 436 | 1 s |
 | `deploy` (2026-12-11) | 48,327 | 11,005 | 1 s |
 | `cron` (2026-12-22) | 75,553 | 19,198 | 2 s |
+| `workflow` (2026-12-25, GitHub runner) | 921,154 | 176,562 | 8 s |
 | `restart` (2026-12-23) | 34,509,260 | 13,650,378 | 66 s |
 | `membership` | 17,874,929 | 1,437,600 | 37 s |
 | `handoff` | 396,310,318 | 34,143,510 | 8 min |

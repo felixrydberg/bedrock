@@ -252,6 +252,17 @@ impl Storage {
         Ok(committed.map(|((result, _), _)| result))
     }
 
+    /// [`Storage::sql_until`] with the alarm `f` answers, if it answers one: `None` leaves the alarm as it is.
+    pub(crate) async fn sql_moving_alarm<R>(
+        &self,
+        at: Option<tokio::time::Instant>,
+        f: impl Fn(&Transaction<'_>) -> rusqlite::Result<(R, Option<Option<u64>>)>,
+    ) -> Result<rusqlite::Result<R>, Error> {
+        let alarm = |(_, moved): &(R, Option<Option<u64>>)| moved.map(|at_ms| pb::Alarm { at_ms });
+        let committed = self.transaction(f, alarm, at).await?;
+        Ok(committed.map(|((result, _), _)| result))
+    }
+
     /// Closes the SQLite connection between two transactions, and its settings with it. The committed pages stay cached.
     pub(crate) async fn close(&self) {
         let _serial = self.0.sql.lock().await;

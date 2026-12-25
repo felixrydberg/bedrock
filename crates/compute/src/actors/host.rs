@@ -12,6 +12,8 @@
 //!   instance and counts a lease expiry. A volume error drops the instance too, so pages of a commit that failed are
 //!   never read again.
 //! - **Sleep.** An actor with no event for [`IDLE`] appends `Release` and stops. Neither sleep nor wake touches S3.
+//! - **Stop.** A host that stops releases its awake actors ([`ActorHost::stop`]) and redirects to no host in particular,
+//!   so their next event wakes them elsewhere without a lease wait (#288).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -19,13 +21,16 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bedrock_lib::actors::{Kind, KindLabel, SLOTS};
+use bedrock_lib::actors::{KindLabel, SLOTS};
 use bedrock_lib::admin::Admin;
+use bedrock_lib::client::event_timeout;
 use bedrock_lib::crypto::CryptoError;
+use bedrock_lib::replication::log::Watched;
 use bedrock_lib::volume as pb;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
+use prost::Message;
 use tokio::time::{Instant, sleep};
 
 use super::crypto::{ActorCrypto, crypto_error_to_runtime};
@@ -112,6 +117,8 @@ struct Inner {
     metrics: Metrics,
     sockets: Option<Arc<Settings>>,
     crypto: Arc<ActorCrypto>,
+    cell: String,
+    stopping: Arc<Watched<bool>>,
 }
 
 impl ActorHost {
@@ -136,6 +143,8 @@ impl ActorHost {
             metrics: Metrics::new(admin, cell, dc),
             sockets: None,
             crypto,
+            cell: cell.to_owned(),
+            stopping: Arc::default(),
         }))
     }
 
@@ -181,6 +190,7 @@ impl ActorHost {
                     running.touch();
                     Ok(running.clone())
                 }
+                _ if self.0.stopping.get() => Err(Error::Redirect(self.0.elsewhere())),
                 _ => {
                     let (host, actor, key, cell) =
                         (self.clone(), actor.clone(), key.clone(), cell.clone());
@@ -231,6 +241,7 @@ impl ActorHost {
         let cell = self.0.lock().entry(key.clone()).or_default().clone();
         let result = {
             let mut current = cell.lock().await;
+            let elsewhere = self.0.stopping.get() && current.is_none();
             if let Some(awake) = current.as_ref() {
                 let storage = awake.stop().await;
                 *current = None;
@@ -238,7 +249,11 @@ impl ActorHost {
                     release(storage).await;
                 }
             }
-            match self.0.placement.slots(actor).await {
+            let slots = match elsewhere {
+                true => Err(Error::Redirect(self.0.elsewhere())),
+                false => self.0.placement.slots(actor).await,
+            };
+            match slots {
                 Ok((slots, version)) => Writer::delete(
                     self.0.volume.clone(),
                     actor.clone(),
@@ -257,6 +272,23 @@ impl ActorHost {
         drop(cell);
         self.0.forget(&key);
         result
+    }
+
+    /// For shutdown: wakes no more actors, lets each awake one finish the events it has and releases it. An event that
+    /// arrives meanwhile runs before the release, or waits for it and is then redirected. So the cell's tables must name
+    /// this host until then: other hosts redirect to it. An actor still busy after [`bedrock_lib::transport::DRAIN`] is
+    /// left to its lease.
+    pub async fn stop(&self) {
+        self.0.stopping.update(|stopping| *stopping = true);
+        let released = async {
+            while !self.0.lock().is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let drain = bedrock_lib::transport::DRAIN;
+        if tokio::time::timeout(drain, released).await.is_err() {
+            tracing::warn!(?drain, "actors still running at shutdown keep their leases");
+        }
     }
 
     /// How many actors are awake here.
@@ -366,6 +398,14 @@ impl Inner {
         self.actors.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The answer of a host that is stopping: any other host of the cell.
+    fn elsewhere(&self) -> pb::Holder {
+        pb::Holder {
+            cell: self.cell.clone(),
+            host: String::new(),
+        }
+    }
+
     /// Drops `key`'s wake lock when nobody holds or waits for it and no actor is awake.
     fn forget(&self, key: &Key) {
         let mut actors = self.lock();
@@ -376,7 +416,7 @@ impl Inner {
         }
     }
 
-    async fn wake(&self, actor: &pb::Actor, min_revision: u64) -> Result<Arc<Awake>, Error> {
+    async fn wake(self: &Arc<Self>, actor: &pb::Actor, min_revision: u64) -> Result<Arc<Awake>, Error> {
         let started = bedrock_lib::monotonic_now();
         let (slots, version) = self.placement.slots(actor).await?;
         let (writer_res, keys_res) = tokio::join!(
@@ -448,10 +488,13 @@ impl Inner {
             actor_keys,
             storage: Mutex::new(Some(storage)),
             wall: Mutex::new(instance.wall()),
-            instance: tokio::sync::Mutex::new(Some(instance)),
+            workflow: instance.workflow(),
+            host: Arc::downgrade(self),
+            instance: Arc::new(tokio::sync::Mutex::new(Some(instance))),
             last: Mutex::new(bedrock_lib::monotonic_now()),
             busy: AtomicUsize::new(0),
             timer: OnceLock::new(),
+            moved: OnceLock::new(),
             stopped: tokio::sync::Notify::new(),
             #[cfg(feature = "test-support")]
             watch_gate: tokio::sync::Mutex::new(()),
@@ -490,15 +533,19 @@ async fn watch(
 ) {
     // Keep cleanup ownership even if a cancelled or panicked event removes Awake's storage.
     loop {
-        sleep(HEARTBEAT).await;
+        if let Some(stopping) = host.upgrade().map(|host| host.stopping.clone()) {
+            let stop = stopping.wait_until(|stopping| *stopping);
+            let _ = tokio::time::timeout(HEARTBEAT, stop).await;
+        }
         #[cfg(feature = "test-support")]
         let _watch = awake.watch_gate.lock().await;
         let Some(host) = host.upgrade() else {
             cleanup(&awake, storage, timer).await;
             return;
         };
+        let stop = host.stopping.get();
         let serving = awake.serving();
-        if serving && !awake.idle() {
+        if serving && !awake.idle() && !stop {
             continue;
         }
         let cell = { host.lock().get(&key).cloned() };
@@ -517,7 +564,14 @@ async fn watch(
                 timer.0.abort();
                 *current = None;
                 host.expired(&awake).await;
-            } else if awake.idle() {
+            } else if stop || awake.idle() {
+                if stop {
+                    // The gate is first come, first served: the events already waiting run first. It opens again only
+                    // once the actor no longer serves, so that every later event is redirected.
+                    let _gate = awake.instance.lock().await;
+                    let _ = awake.moved.set(host.elsewhere());
+                    drop(awake.take());
+                }
                 *current = None;
                 // Under the wake lock, so a new wake waits for the release and then needs no lease wait.
                 drop(awake.stop().await);
@@ -550,6 +604,11 @@ impl Drop for AlarmTimer {
 async fn cleanup(awake: &Awake, storage: Storage, timer: AlarmTimer) {
     timer.stop().await;
     drop(awake.stop().await);
+    // A workflow's calls beside the gate hold the storage until they are answered (#281). Every other event is refused at
+    // the gate by now.
+    while awake.busy.load(Ordering::Relaxed) > 0 {
+        sleep(Duration::from_millis(10)).await;
+    }
     storage.evict_crypto_state();
     // A healthy writer releases even after a local handler failed. A fenced writer refuses.
     release(storage).await;
@@ -650,11 +709,17 @@ pub struct Awake {
     storage: Mutex<Option<Storage>>,
     /// [`Instance::wall`] as of the last event, readable while the next one holds the gate.
     wall: Mutex<Option<std::time::Duration>>,
+    /// [`Instance::workflow`].
+    workflow: Option<String>,
+    /// The host it is awake on, to delete an actor that is [`Instance::finished`].
+    host: Weak<Inner>,
     /// The input gate: one event at a time. `None` once stopped.
-    instance: tokio::sync::Mutex<Option<Box<dyn Instance>>>,
+    instance: Arc<tokio::sync::Mutex<Option<Box<dyn Instance>>>>,
     last: Mutex<Instant>,
     busy: AtomicUsize,
     timer: OnceLock<tokio::task::AbortHandle>,
+    /// Where an event goes that this host acquired the actor for, but released it before the event reached the gate.
+    moved: OnceLock<pb::Holder>,
     stopped: tokio::sync::Notify,
     #[cfg(feature = "test-support")]
     watch_gate: tokio::sync::Mutex<()>,
@@ -680,6 +745,15 @@ impl Awake {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+    /// The answer to an event that finds no storage.
+    fn gone(&self) -> Error {
+        match self.moved.get() {
+            Some(holder) => Error::Redirect(holder.clone()),
+            None => Error::Volume(volume::Error::Fenced(
+                "the instance no longer serves".into(),
+            )),
+        }
     }
     /// Stops serving.
     fn take(&self) -> Option<Storage> {
@@ -725,10 +799,12 @@ impl Awake {
                 >= IDLE
     }
 
-    /// Runs one event; its response leaves only after its commits and while this holder serves. An event whose caller
-    /// is cancelled, or whose handler panics, may leave the instance's memory ahead of or behind its commits, so the
-    /// actor stops and the next `Acquire` wakes it again from its slots.
-    pub async fn invoke(&self, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
+    /// Runs one event; its response leaves only after its commits and while this holder serves. A caller that goes away
+    /// takes its event along only while that waits for the input gate: one that runs finishes, as stopping it would stop
+    /// the actor under every other caller (#286). A handler that panics, or runs longer than any caller waits, may leave
+    /// the instance's memory ahead of or behind its commits, so the actor stops and the next `Acquire` wakes it again
+    /// from its slots.
+    pub async fn invoke(self: &Arc<Self>, payload: Vec<u8>) -> Result<Vec<u8>, Error> {
         self.request(pb::InvokeRequest {
             payload,
             ..Default::default()
@@ -737,158 +813,254 @@ impl Awake {
     }
 
     /// [`Awake::invoke`] with the owner and callers the request carries.
-    pub async fn request(&self, request: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
+    pub async fn request(self: &Arc<Self>, request: pb::InvokeRequest) -> Result<Vec<u8>, Error> {
         self.event(Event::Request(Box::new(request))).await
     }
 
     /// A Wake hint: stale, duplicate and future alarms do nothing. Validation shares the request input gate.
-    pub async fn alarm(&self, at_ms: u64) -> Result<(), Error> {
+    pub async fn alarm(self: &Arc<Self>, at_ms: u64) -> Result<(), Error> {
         self.event(Event::Alarm(at_ms)).await.map(|_| ())
     }
 
     pub fn socket(
-        &self,
+        self: &Arc<Self>,
         event: pb::SocketEvent,
     ) -> futures_util::future::BoxFuture<'_, Result<Vec<u8>, Error>> {
         self.event(Event::Socket(Box::new(event)))
     }
 
-    fn event(&self, event: Event) -> futures_util::future::BoxFuture<'_, Result<Vec<u8>, Error>> {
+    fn event(
+        self: &Arc<Self>,
+        event: Event,
+    ) -> futures_util::future::BoxFuture<'_, Result<Vec<u8>, Error>> {
         // Bound the future type exposed to simulated callers with nested task/time adapters.
         Box::pin(async move {
             self.busy.fetch_add(1, Ordering::Relaxed);
-            let mut busy = Busy {
-                awake: self,
+            let busy = Busy {
+                awake: self.clone(),
                 armed: false,
             };
+            if let (Event::Request(request), Some(tenant)) = (&event, &self.workflow)
+                && request.rpc == bedrock_lib::workflow::RPC
+            {
+                // Its own task: a commit that is dropped fences the storage, under a running step.
+                let call = self.clone().beside(request.clone(), tenant.clone(), busy);
+                return tokio::spawn(call).await.unwrap_or_else(|error| {
+                    Err(Error::Handler(format!("the call failed: {error}")))
+                });
+            }
             let arrived = bedrock_lib::monotonic_now();
-            let result = {
-                let gate = self.instance.lock();
-                let wall = *self.wall.lock().unwrap_or_else(PoisonError::into_inner);
-                // A queued event is refused at its own deadline; the event ahead of it keeps the gate.
-                let wait = match &event {
-                    Event::Request(request)
-                        if self.actor.kind == Kind::Workflow as i32 && request.rpc == "status" =>
-                    {
-                        wall.min(Some(crate::sandbox::STATUS_WAIT))
-                    }
-                    Event::Request(_) => wall,
-                    // Its Gateway has given up by then and closed the socket. Its cancelled call drops the event sooner,
-                    // unless their connection broke without a word.
-                    Event::Socket(_) => self
-                        .sockets
-                        .as_ref()
-                        .map(|settings| Duration::from_millis(settings.limits.recovery_ms)),
-                    Event::Alarm(_) => None,
-                };
-                let mut instance = match wait {
-                    Some(wait) => tokio::time::timeout(
-                        (arrived + wait).saturating_duration_since(bedrock_lib::monotonic_now()),
-                        gate,
-                    )
-                    .await
-                    .map_err(|_| Error::Handler(crate::sandbox::BUSY.into()))?,
-                    None => gate.await,
-                };
-                // Register before checking serving, so stop cannot miss an alarm entering its handler.
-                let stopped = self.stopped.notified();
-                tokio::pin!(stopped);
-                stopped.as_mut().enable();
-                let result = match instance.as_mut() {
-                    Some(instance) if self.serving() => {
-                        // Only once the event runs: a caller cancelled while queued at the gate leaves the actor alone.
-                        match event {
-                            Event::Alarm(at)
-                                if at > bedrock_lib::wall_ms() || self.alarm_ms() != Some(at) =>
-                            {
-                                Ok(Vec::new())
+            let gate = self.instance.clone().lock_owned();
+            let wall = *self.wall.lock().unwrap_or_else(PoisonError::into_inner);
+            // A queued event is refused at its own deadline; the event ahead of it keeps the gate.
+            let wait = match &event {
+                Event::Request(_) => wall,
+                // Its Gateway has given up by then and closed the socket. Its cancelled call drops the event sooner,
+                // unless their connection broke without a word.
+                Event::Socket(_) => self
+                    .sockets
+                    .as_ref()
+                    .map(|settings| Duration::from_millis(settings.limits.recovery_ms)),
+                Event::Alarm(_) => None,
+            };
+            let instance = match wait {
+                Some(wait) => tokio::time::timeout(
+                    (arrived + wait).saturating_duration_since(bedrock_lib::monotonic_now()),
+                    gate,
+                )
+                .await
+                .map_err(|_| Error::Handler(crate::sandbox::BUSY.into()))?,
+                None => gate.await,
+            };
+            // Its own task, so that only the wait above ends with the caller.
+            tokio::spawn(Box::pin(self.clone().run(event, arrived, instance, busy)))
+                .await
+                .unwrap_or_else(|error| Err(Error::Handler(format!("the event failed: {error}"))))
+        })
+    }
+
+    /// Runs a workflow instance's call as one transaction beside the input gate (#281). One that ends the current run
+    /// stops the event that is at it.
+    async fn beside(
+        self: Arc<Self>,
+        request: Box<pb::InvokeRequest>,
+        tenant: String,
+        _busy: Busy,
+    ) -> Result<Vec<u8>, Error> {
+        let fenced = |why: &str| Error::Volume(volume::Error::Fenced(why.into()));
+        if request.owner != tenant {
+            return Err(crate::sandbox::no_namespace(&self.actor.namespace));
+        }
+        let call = serde_json::from_slice(&request.payload)
+            .map_err(|e| Error::Handler(format!("not a workflow call: {e}")))?;
+        let storage = self.storage().ok_or_else(|| self.gone())?;
+        // An event that takes the gate only after this transaction belongs to the run that it starts.
+        let run = storage.sql_moving_alarm(None, |tx| {
+            // Read here, after the wait for the storage: a retention counts from its commit.
+            let now = bedrock_lib::wall_ms();
+            let (reply, alarm) = crate::sandbox::workflow::call(tx, &call, now)?;
+            Ok(((reply, self.instance.try_lock().is_err()), alarm))
+        });
+        let (reply, held) = tokio::time::timeout(event_timeout(self.kind), run)
+            .await
+            .map_err(|_| fenced("the call ran longer than any caller waits"))??
+            .map_err(|e| Error::Handler(format!("SQL: {e}")))?;
+        // Not `self.serving()`: the call is committed also if another one has stopped the actor since.
+        if !storage.serving() {
+            return Err(fenced("the writer stopped serving during the call"));
+        }
+        // Before the stop: the writer is released only once no clone is left.
+        drop(storage);
+        use bedrock_lib::workflow::{Reply, Request};
+        if matches!(call, Request::Terminate | Request::Restart)
+            && reply == Reply::Done
+            && held
+            && self.instance.try_lock().is_err()
+        {
+            drop(self.stop().await);
+        }
+        Ok(pb::HttpResponse {
+            status: 200,
+            body: serde_json::to_vec(&reply).expect("a reply is JSON"),
+            ..Default::default()
+        }
+        .encode_to_vec())
+    }
+
+    /// Runs `event` behind the input gate, which `instance` holds.
+    async fn run(
+        self: Arc<Self>,
+        event: Event,
+        arrived: Instant,
+        instance: tokio::sync::OwnedMutexGuard<Option<Box<dyn Instance>>>,
+        mut busy: Busy,
+    ) -> Result<Vec<u8>, Error> {
+        let finished;
+        let result = {
+            let mut instance = instance;
+            // Register before checking serving, so stop cannot miss an alarm entering its handler.
+            let stopped = self.stopped.notified();
+            tokio::pin!(stopped);
+            stopped.as_mut().enable();
+            let result = match instance.as_mut() {
+                Some(instance) if self.serving() => {
+                    // Only once the event runs: a caller cancelled while queued at the gate leaves the actor alone.
+                    match event {
+                        Event::Alarm(at)
+                            if at > bedrock_lib::wall_ms() || self.alarm_ms() != Some(at) =>
+                        {
+                            Ok(Vec::new())
+                        }
+                        event => {
+                            busy.armed = true;
+                            if let Event::Alarm(at) = &event {
+                                self.lateness.observe(
+                                    bedrock_lib::wall_ms().saturating_sub(*at) as f64 / 1000.0,
+                                );
                             }
-                            event => {
-                                busy.armed = true;
-                                if let Event::Alarm(at) = &event {
-                                    self.lateness.observe(
-                                        bedrock_lib::wall_ms().saturating_sub(*at) as f64 / 1000.0,
-                                    );
-                                }
-                                // Ordinary requests drain across administrative stop, as before S-15.
-                                let cancellable = !matches!(event, Event::Request(_));
-                                let execute = async {
-                                    let storage = self.storage().ok_or_else(|| {
-                                        Error::Volume(volume::Error::Fenced(
-                                            "the instance no longer serves".into(),
-                                        ))
+                            // Ordinary requests drain across administrative stop, as before S-15.
+                            let cancellable = !matches!(event, Event::Request(_));
+                            // A built-in actor has no limit of its own, e.g. on a write stuck in its quorum.
+                            let limit = (!matches!(event, Event::Alarm(_)))
+                                .then(|| event_timeout(self.kind));
+                            // Boxed: it is large, and each layer below would copy it on the stack.
+                            let execute = Box::pin(async {
+                                let storage = self.storage().ok_or_else(|| {
+                                    Error::Volume(volume::Error::Fenced(
+                                        "the instance no longer serves".into(),
+                                    ))
+                                })?;
+                                // The instance mutex serializes event numbers, including across storage awaits.
+                                let number = self
+                                    .socket_event
+                                    .load(Ordering::Relaxed)
+                                    .checked_add(1)
+                                    .ok_or_else(|| {
+                                        Error::Handler("actor event number exhausted".into())
                                     })?;
-                                    // The instance mutex serializes event numbers, including across storage awaits.
-                                    let number = self
-                                        .socket_event
-                                        .load(Ordering::Relaxed)
-                                        .checked_add(1)
-                                        .ok_or_else(|| {
-                                            Error::Handler("actor event number exhausted".into())
-                                        })?;
-                                    self.socket_event.store(number, Ordering::Relaxed);
-                                    let socket_event = matches!(event, Event::Socket(_));
-                                    let mut context = Context::new(
-                                        &self.actor,
-                                        &storage,
-                                        self.sockets.as_deref(),
-                                        number,
-                                        self,
-                                    );
-                                    let result = async {
-                                        context.prepare(&event).await?;
-                                        instance.refresh().await?;
-                                        // Before the event, which others may queue behind.
-                                        *self.wall.lock().unwrap_or_else(PoisonError::into_inner) =
-                                            instance.wall();
-                                        match &event {
-                                            Event::Request(request) => {
-                                                instance.arrived(arrived, request)
-                                            }
-                                            _ => instance.arrived(arrived, &Default::default()),
+                                self.socket_event.store(number, Ordering::Relaxed);
+                                let socket_event = matches!(event, Event::Socket(_));
+                                let mut context = Context::new(
+                                    &self.actor,
+                                    &storage,
+                                    self.sockets.as_deref(),
+                                    number,
+                                    &self,
+                                );
+                                let result = async {
+                                    context.prepare(&event).await?;
+                                    instance.refresh().await?;
+                                    // Before the event, which others may queue behind.
+                                    *self.wall.lock().unwrap_or_else(PoisonError::into_inner) =
+                                        instance.wall();
+                                    match &event {
+                                        Event::Request(request) => {
+                                            instance.arrived(arrived, request)
                                         }
-                                        instance.event(event, &mut context).await
+                                        _ => instance.arrived(arrived, &Default::default()),
                                     }
-                                    .await;
-                                    context.finish(result, socket_event).await
-                                };
-                                if cancellable {
-                                    tokio::select! {
-                                        biased;
-                                        () = &mut stopped => Err(Error::Volume(volume::Error::Fenced(
-                                            "the host stopped the actor during its event".into(),
-                                        ))),
-                                        result = execute => result,
-                                    }
-                                } else {
-                                    execute.await
+                                    instance.event(event, &mut context).await
                                 }
+                                .await;
+                                context.finish(result, socket_event).await
+                            });
+                            let execute = async {
+                                match limit {
+                                    Some(limit) => tokio::time::timeout(limit, execute)
+                                        .await
+                                        .unwrap_or_else(|_| {
+                                            Err(Error::Volume(volume::Error::Fenced(
+                                                "the event ran longer than any caller waits".into(),
+                                            )))
+                                        }),
+                                    None => execute.await,
+                                }
+                            };
+                            if cancellable {
+                                tokio::select! {
+                                    biased;
+                                    () = &mut stopped => Err(Error::Volume(volume::Error::Fenced(
+                                        "the host stopped the actor during its event".into(),
+                                    ))),
+                                    result = execute => result,
+                                }
+                            } else {
+                                execute.await
                             }
                         }
                     }
-                    _ => Err(Error::Volume(volume::Error::Fenced(
-                        "the instance no longer serves".into(),
-                    ))),
-                };
-                // Before the gate opens: a queued event must not run on an instance a stopped handler may still change.
-                if matches!(result, Err(Error::Volume(_) | Error::Limit(_))) {
-                    drop(self.take());
                 }
-                match result {
-                    Ok(_) if !self.serving() => Err(Error::Volume(volume::Error::Fenced(
-                        "the writer stopped serving during the call".into(),
-                    ))),
-                    other => other,
-                }
+                _ => Err(self.gone()),
             };
-            busy.armed = false;
-            drop(busy);
-            // A handler stopped by a limit may still be changing the instance, so its wake ends too.
+            finished = result.is_ok() && instance.as_ref().is_some_and(|i| i.finished());
+            // Before the gate opens: a queued event must not run on an instance a stopped handler may still change.
             if matches!(result, Err(Error::Volume(_) | Error::Limit(_))) {
-                self.stop().await;
+                drop(self.take());
             }
-            result
-        })
+            match result {
+                Ok(_) if !self.serving() => Err(Error::Volume(volume::Error::Fenced(
+                    "the writer stopped serving during the call".into(),
+                ))),
+                other => other,
+            }
+        };
+        busy.armed = false;
+        drop(busy);
+        // A handler stopped by a limit may still be changing the instance, so its wake ends too.
+        if matches!(result, Err(Error::Volume(_) | Error::Limit(_))) {
+            self.stop().await;
+        }
+        // Its own task: the delete stops this actor, which waits for its timer. Nothing leaves that state, so whoever
+        // holds the actor may delete it; after a failure or a redirect its alarm comes here again.
+        if finished && let Some(host) = self.host.upgrade() {
+            let actor = self.actor.clone();
+            tokio::spawn(async move {
+                if let Err(error) = ActorHost(host).delete(&actor).await {
+                    tracing::warn!(%error, "a finished workflow instance was not deleted");
+                }
+            });
+        }
+        result
     }
 
     /// Drops the instance and returns the storage, once no event runs.
@@ -910,14 +1082,14 @@ impl Awake {
     }
 }
 
-/// One event: on every exit it leaves the busy count and marks the actor used. An event dropped while armed (started
-/// but not finished and cleaned up) takes the storage, so the actor stops serving.
-struct Busy<'a> {
-    awake: &'a Awake,
+/// One event: on every exit it leaves the busy count and marks the actor used. An event dropped while armed (its
+/// handler panicked) takes the storage, so the actor stops serving.
+struct Busy {
+    awake: Arc<Awake>,
     armed: bool,
 }
 
-impl Drop for Busy<'_> {
+impl Drop for Busy {
     fn drop(&mut self) {
         if self.armed {
             drop(self.awake.take());
