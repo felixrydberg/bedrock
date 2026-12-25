@@ -47,6 +47,7 @@ grep -q '"n":42' <<<"$rows" || {
   echo "D1: unexpected answer $rows" >&2
   exit 1
 }
+retry d1 -d '{"sql":"CREATE TABLE IF NOT EXISTS t (n)"}' "$db/$uuid/query" >/dev/null
 echo "D1: database $uuid answered a query"
 
 # A GET (or with more curl arguments, any request) on the deployment at {worker}.localhost.
