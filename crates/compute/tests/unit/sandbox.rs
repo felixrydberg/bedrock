@@ -681,12 +681,12 @@ async fn a_workers_concurrent_calls_share_its_asset_budget() {
         }),
     );
     let executor = SandboxExecutor::new(Arc::new(sandbox), Arc::new(Assets::default()));
-    let call = async |worker: &str| {
+    let call = async |worker: &str, preview: bool| {
         let spec = ExecutionSpec::Worker {
             worker: worker.into(),
             deployment: String::new(),
             min_revision: 0,
-            preview: false,
+            preview,
             owner: None,
         };
         let mut instance = executor.start(spec).await.unwrap();
@@ -695,22 +695,28 @@ async fn a_workers_concurrent_calls_share_its_asset_budget() {
     };
     let held = || kept.lock().unwrap().len() as u64;
     let whole = u64::from(WORKER_ASSET_BUDGET) / ASSET_FLOOR;
-    futures_util::future::join_all((0..100).map(|_| call("a"))).await;
+    futures_util::future::join_all((0..100).map(|_| call("a", true))).await;
     assert_eq!(held(), whole);
-    call("b").await;
-    assert_eq!(held(), whole + u64::from(ASSET_BUDGET) / ASSET_FLOOR);
+    // Neither the Worker's active deployment (#301) nor another Worker misses them.
+    for (calls, worker) in [(1, "a"), (2, "b")] {
+        call(worker, false).await;
+        assert_eq!(
+            held(),
+            whole + calls * u64::from(ASSET_BUDGET) / ASSET_FLOOR
+        );
+    }
     assert_eq!(
-        executor.asset_budgets.of("a").available_permits(),
+        executor.asset_budgets.of("a", true).available_permits(),
         0,
         "the bodies hold it"
     );
     kept.lock().unwrap().clear();
     assert_eq!(
-        executor.asset_budgets.of("a").available_permits(),
+        executor.asset_budgets.of("a", true).available_permits(),
         WORKER_ASSET_BUDGET as usize
     );
-    call("c").await;
-    let entries: Vec<String> = executor
+    call("c", false).await;
+    let entries: Vec<(String, bool)> = executor
         .asset_budgets
         .0
         .lock()
@@ -718,7 +724,7 @@ async fn a_workers_concurrent_calls_share_its_asset_budget() {
         .keys()
         .cloned()
         .collect();
-    assert_eq!(entries, ["c"]);
+    assert_eq!(entries, [("c".to_owned(), false)]);
 }
 
 /// Records the owner and namespace of every KV call (#191 / S-24).

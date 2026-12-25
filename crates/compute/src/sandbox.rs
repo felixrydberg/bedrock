@@ -375,20 +375,22 @@ const ASSET_FLOOR: u64 = 64 << 10;
 /// being read at once: well above what reads that progress hold together, and small beside a host's memory.
 const WORKER_ASSET_BUDGET: u32 = 4 * ASSET_BUDGET;
 
-/// What is left of each Worker's [`WORKER_ASSET_BUDGET`]. Its instances and unfinished bodies hold the semaphore, so an
-/// idle Worker's entry is dead, and dropped when another Worker's is added.
+/// What is left of each Worker's [`WORKER_ASSET_BUDGET`]. Its previews (#301), keyed `true`, have one of their own, so
+/// whoever opens them cannot fail the active deployment's reads. Its instances and unfinished bodies
+/// hold the semaphore, so an idle Worker's entry is dead, and dropped when another Worker's is added.
 #[derive(Default)]
-struct WorkerBudgets(Mutex<BTreeMap<String, Weak<Semaphore>>>);
+struct WorkerBudgets(Mutex<BTreeMap<(String, bool), Weak<Semaphore>>>);
 
 impl WorkerBudgets {
-    fn of(&self, worker: &str) -> Arc<Semaphore> {
+    fn of(&self, worker: &str, preview: bool) -> Arc<Semaphore> {
+        let key = (worker.to_owned(), preview);
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(budget) = all.get(worker).and_then(Weak::upgrade) {
+        if let Some(budget) = all.get(&key).and_then(Weak::upgrade) {
             return budget;
         }
         all.retain(|_, budget| budget.strong_count() > 0);
         let budget = Arc::new(Semaphore::new(WORKER_ASSET_BUDGET as usize));
-        all.insert(worker.to_owned(), Arc::downgrade(&budget));
+        all.insert(key, Arc::downgrade(&budget));
         budget
     }
 }
@@ -964,7 +966,7 @@ impl SandboxExecutor {
             Target::Object { id, .. } => Some(id.clone()),
             Target::Worker => None,
         };
-        let worker_assets = self.asset_budgets.of(&worker);
+        let worker_assets = self.asset_budgets.of(&worker, preview);
         Ok(Running {
             loaded,
             arrived: None,
