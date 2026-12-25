@@ -12,7 +12,7 @@
 //!   no healthy host; with none, it answers `UNAVAILABLE`. A host that cannot be connected to, or that is stopping and
 //!   redirects to no host by name, ran nothing (#288). On a miss the event then goes to the cell's next wake host. A
 //!   named host that left or ran nothing is `FAILED_PRECONDITION`: the entry Gateway drops the cached place and wakes the
-//!   actor afresh, once per event, so that it returns to its first cell.
+//!   actor afresh, so that it returns to its first cell. [`REDIRECTS`] and the event's deadline bound how often.
 //! - **Redirects.** The host's `Acquire` serves, wakes, or redirects to the live holder. The entry Gateway follows at most
 //!   [`REDIRECTS`], then answers `UNAVAILABLE` (a retryable 503).
 //! - **At most once per request.** A host that took the event answers with its outcome, failures included. A forwarding
@@ -214,8 +214,8 @@ impl Router {
         // One for all hosts tried: a host that stops may hold the event for seconds before it turns it away.
         let deadline = bedrock_lib::monotonic_now() + event_timeout(actor.kind);
         let mut place = self.cache().as_mut().and_then(|c| c.get(&key).cloned());
+        // Never reset, also not by a fresh wake: only this and the deadline end the loop when each host found refuses.
         let mut redirects = 0;
-        let mut afresh = false;
         loop {
             let result = match &place {
                 Some(place) => self
@@ -237,10 +237,9 @@ impl Router {
                         return Err(status);
                     }
                     // The place's host did not take the event.
-                    if afresh || bedrock_lib::monotonic_now() >= deadline {
+                    if bedrock_lib::monotonic_now() >= deadline {
                         return Err(Status::unavailable(format!("{}; retry", status.message())));
                     }
-                    afresh = true;
                     place = None;
                     continue;
                 }

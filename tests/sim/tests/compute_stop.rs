@@ -649,6 +649,10 @@ async fn scenario(slow: bool, workers_only: bool, work: Duration) -> Vec<String>
             list(&cut)
         );
         assert!(twice.is_empty(), "ran twice: {twice:?}");
+        // With long events, each actor has one running and one waiting all the time: later ones must not hold up its
+        // release.
+        let limit = bedrock_lib::transport::DRAIN + bedrock_compute::LINGER;
+        assert!(slow || took < limit, "the host stopped only at its limit");
         assert!(
             unsent.is_empty(),
             "{} failed that never ran, slow drain: {slow}{}",

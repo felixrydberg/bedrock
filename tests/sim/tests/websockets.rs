@@ -741,7 +741,19 @@ async fn a_stopping_host_redirects_what_it_did_not_run() {
     let fixture = Fixture::new(Arc::new(Recorder::default()), Limits::default()).await;
     let host = &fixture.hosts[0];
     let awake = host.acquire(&actor()).await.unwrap();
-    host.stop().await;
+
+    // Until the release other hosts redirect here, so an event is not turned away yet.
+    let unreleased = awake.pause_watcher().await;
+    let stop = tokio::spawn({
+        let host = host.clone();
+        async move { host.stop().await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let still = host.acquire(&actor()).await.unwrap();
+    still.invoke(Vec::new()).await.unwrap();
+    drop(unreleased);
+    stop.await.unwrap();
+
     let elsewhere = |error| matches!(error, Error::Redirect(holder) if holder.host.is_empty());
     assert!(elsewhere(awake.invoke(Vec::new()).await.unwrap_err()));
     assert!(elsewhere(host.acquire(&actor()).await.err().unwrap()));

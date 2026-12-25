@@ -1587,44 +1587,66 @@ async fn workflow_calls() {
             let output = until(&host, "complete").await;
             assert!(output.contains(r#"["payload",3]"#), "{output}");
 
-            // Stopped normally while calls commit. Paused, so that no event holds the gate and the stop meets only them.
+            // Stopped normally under callers that never pause. Paused, so that no event holds the gate and the stop meets
+            // only calls beside it.
             run(Request::Restart).await.unwrap();
             until(&host, "waiting").await;
             run(Request::Pause).await.unwrap();
             assert_eq!(status(&host).await.0, "paused");
+            // Half of the callers keep the actor they acquired before the stop.
             let early = host.acquire(&flow()).await.unwrap();
-            let sender = async || {
-                for accepted in 0.. {
-                    match run(event("4")).await {
-                        Ok(reply) => assert_eq!(reply, Reply::Done),
-                        Err(Error::Redirect(_)) => return accepted,
-                        Err(error) => panic!("neither accepted nor redirected: {error}"),
+            let stopped = AtomicBool::new(false);
+            let caller = async |n: usize| {
+                let (mut accepted, mut redirected) = (0, 0);
+                while !stopped.load(Ordering::SeqCst) {
+                    for call in [event("4"), Request::Status] {
+                        let sent = call == event("4");
+                        let request = pb::InvokeRequest {
+                            payload: serde_json::to_vec(&call).unwrap(),
+                            owner: "tenant".into(),
+                            rpc: RPC.into(),
+                            ..Default::default()
+                        };
+                        let reply = if n % 2 == 0 {
+                            early.request(request).await
+                        } else {
+                            match host.acquire(&flow()).await {
+                                Ok(awake) => awake.request(request).await,
+                                Err(error) => Err(error),
+                            }
+                        };
+                        match reply {
+                            Ok(_) => {
+                                assert_eq!(redirected, 0, "served after the release");
+                                accepted += u64::from(sent);
+                            }
+                            Err(Error::Redirect(_)) => {
+                                redirected += 1;
+                                // A redirect takes no time, and the simulation needs some to go on.
+                                sleep(Duration::from_micros(100)).await;
+                            }
+                            Err(error) => panic!("neither accepted nor redirected: {error}"),
+                        }
                     }
                 }
-                unreachable!()
+                assert!(redirected > 0, "caller {n} was never redirected");
+                accepted
             };
             let stop = async {
                 sleep(Duration::from_millis(200)).await;
                 let stopping = bedrock_lib::monotonic_now();
                 host.stop().await;
+                let took = stopping.elapsed();
                 assert!(
-                    stopping.elapsed() < Duration::from_secs(2),
-                    "it did not drain"
+                    took < Duration::from_secs(1),
+                    "the callers held up the stop: {took:?}"
                 );
+                // Everyone meets the released actor too.
+                sleep(Duration::from_millis(20)).await;
+                stopped.store(true, Ordering::SeqCst);
             };
-            let (accepted, ()) = futures_util::join!(
-                futures_util::future::join_all((0..8).map(|_| sender())),
-                stop
-            );
-            // One that had the actor before the stop, and calls it after the release.
-            let late = pb::InvokeRequest {
-                payload: serde_json::to_vec(&event("4")).unwrap(),
-                owner: "tenant".into(),
-                rpc: RPC.into(),
-                ..Default::default()
-            };
-            let late = early.request(late).await;
-            assert!(matches!(late, Err(Error::Redirect(_))), "{late:?}");
+            let callers = futures_util::future::join_all((0..8).map(caller));
+            let (accepted, ()) = futures_util::join!(callers, stop);
             accepted.into_iter().sum::<u64>()
         })
         .await
