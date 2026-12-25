@@ -831,6 +831,79 @@ async fn check() -> Vec<String> {
     .unwrap();
     full.activate(secret_worker, "d-sec").await.unwrap();
 
+    // Pinned secret bundle missing an allowed region or cron_region is refused before switching active.
+    let pinned_worker = "w-sec-pinned";
+    let pinned_dep = Deployment {
+        worker_id: pinned_worker.into(),
+        state: deploy::State::Live as i32,
+        owner: "tenant-a".into(),
+        settings: prost::Message::encode_to_vec(&deploy::Settings {
+            secrets_version: 1,
+            allowed_regions: vec!["eu".into(), "us".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let pinned_bundle = deploy::WorkerSecretsBundle {
+        tenant_id: "tenant-a".into(),
+        worker_id: pinned_worker.into(),
+        version: 1,
+        ciphertext: vec![1, 2, 3],
+        wrapped_deks: std::collections::BTreeMap::from([("eu".into(), vec![4, 5, 6])]),
+        kek_refs: std::collections::BTreeMap::from([("eu".into(), "sim://eu/kek".into())]),
+        home_region: "eu".into(),
+        pinned: true,
+        created_at_ms: 1,
+    };
+    api.commit(
+        bedrock_lib::datasets::capabilities::QUICKSILVER,
+        qs_ns,
+        vec![
+            (
+                deploy::deployment_key("d-sec-pinned").unwrap(),
+                Some(prost::Message::encode_to_vec(&pinned_dep)),
+            ),
+            (
+                deploy::secrets_key(pinned_worker, 1).unwrap(),
+                Some(prost::Message::encode_to_vec(&pinned_bundle)),
+            ),
+        ],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        full.activate(pinned_worker, "d-sec-pinned").await,
+        Err(Error::Invalid(_))
+    ));
+    let pinned_cron_dep = Deployment {
+        worker_id: pinned_worker.into(),
+        state: deploy::State::Live as i32,
+        owner: "tenant-a".into(),
+        settings: prost::Message::encode_to_vec(&deploy::Settings {
+            secrets_version: 1,
+            crons: vec!["* * * * *".into()],
+            cron_region: "us".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    api.commit(
+        bedrock_lib::datasets::capabilities::QUICKSILVER,
+        qs_ns,
+        vec![(
+            deploy::deployment_key("d-sec-pinned-cron").unwrap(),
+            Some(prost::Message::encode_to_vec(&pinned_cron_dep)),
+        )],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        full.activate(pinned_worker, "d-sec-pinned-cron").await,
+        Err(Error::Invalid(_))
+    ));
+
     let cron_worker = "w-cron-owner";
     let cron_actor_id = "eu_ownercheckactor";
     let cron_dep = Deployment {
@@ -844,6 +917,13 @@ async fn check() -> Vec<String> {
         }),
         ..Default::default()
     };
+    let unscheduled_ownerless = Deployment {
+        worker_id: cron_worker.into(),
+        state: deploy::State::Live as i32,
+        owner: String::new(),
+        settings: prost::Message::encode_to_vec(&deploy::Settings::default()),
+        ..Default::default()
+    };
     api.commit(
         bedrock_lib::datasets::capabilities::QUICKSILVER,
         qs_ns,
@@ -851,6 +931,10 @@ async fn check() -> Vec<String> {
             (
                 deploy::deployment_key("d-cron-owner").unwrap(),
                 Some(prost::Message::encode_to_vec(&cron_dep)),
+            ),
+            (
+                deploy::deployment_key("d-cron-stop").unwrap(),
+                Some(prost::Message::encode_to_vec(&unscheduled_ownerless)),
             ),
             (
                 deploy::cron_key(cron_worker).unwrap(),
@@ -869,6 +953,8 @@ async fn check() -> Vec<String> {
         full.activate(cron_worker, "d-cron-owner").await,
         Err(Error::Invalid(_))
     ));
+    // An ownerless, unscheduled deployment can still activate to stop schedules.
+    full.activate(cron_worker, "d-cron-stop").await.unwrap();
     trace.push("activation preconditions enforced".into());
     trace
 }

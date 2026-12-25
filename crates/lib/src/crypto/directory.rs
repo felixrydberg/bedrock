@@ -153,11 +153,30 @@ impl<B: Bulks> TenantKeyManager<B> {
         let path = tenant_key_path(tenant_id, region)?;
         let dest_provider = providers.resolve(region, new_kek_ref)?;
         let key = path.clone().into_bytes();
-        let mut at = 0;
+        let mut verified_head = self
+            .bulks
+            .head(QUICKSILVER, INFRASTRUCTURE_NAMESPACE)
+            .await
+            .map_err(cdn_to_crypto)?;
+        let mut at = verified_head.unwrap_or(0);
 
         for _ in 0..PLANS {
             let (existing, rev) = read_with_retry(&self.client, tenant_id, region, at).await?;
-            let mut record = existing.ok_or_else(|| CryptoError::NotFound(path.clone()))?;
+            let Some(mut record) = existing else {
+                if verified_head.is_some() {
+                    return Err(CryptoError::NotFound(path));
+                }
+                let changes = vec![(key.clone(), None)];
+                match commit_with_retry(&self.bulks, changes, rev).await {
+                    Ok(_) => return Err(CryptoError::NotFound(path)),
+                    Err(CommitStepError::Conflict(head)) => {
+                        at = head;
+                        verified_head = Some(head);
+                        continue;
+                    }
+                    Err(CommitStepError::Crypto(err)) => return Err(err),
+                }
+            };
             if record.key_state()? == KeyState::Revoked {
                 return Err(CryptoError::Revoked {
                     tenant: tenant_id.to_owned(),
@@ -186,7 +205,10 @@ impl<B: Bulks> TenantKeyManager<B> {
             let changes = vec![(key.clone(), Some(record.encode_record()))];
             match commit_with_retry(&self.bulks, changes, rev).await {
                 Ok(_) => return Ok(record),
-                Err(CommitStepError::Conflict(head)) => at = head,
+                Err(CommitStepError::Conflict(head)) => {
+                    at = head;
+                    verified_head = Some(head);
+                }
                 Err(CommitStepError::Crypto(err)) => return Err(err),
             }
         }
@@ -207,11 +229,30 @@ impl<B: Bulks> TenantKeyManager<B> {
         let path = tenant_key_path(tenant_id, region)?;
         let key = path.clone().into_bytes();
         let mut prepared_wrapped: Option<(WrappedDek, u64)> = None;
-        let mut at = 0;
+        let mut verified_head = self
+            .bulks
+            .head(QUICKSILVER, INFRASTRUCTURE_NAMESPACE)
+            .await
+            .map_err(cdn_to_crypto)?;
+        let mut at = verified_head.unwrap_or(0);
 
         for _ in 0..PLANS {
             let (existing, rev) = read_with_retry(&self.client, tenant_id, region, at).await?;
-            let mut record = existing.ok_or_else(|| CryptoError::NotFound(path.clone()))?;
+            let Some(mut record) = existing else {
+                if verified_head.is_some() {
+                    return Err(CryptoError::NotFound(path));
+                }
+                let changes = vec![(key.clone(), None)];
+                match commit_with_retry(&self.bulks, changes, rev).await {
+                    Ok(_) => return Err(CryptoError::NotFound(path)),
+                    Err(CommitStepError::Conflict(head)) => {
+                        at = head;
+                        verified_head = Some(head);
+                        continue;
+                    }
+                    Err(CommitStepError::Crypto(err)) => return Err(err),
+                }
+            };
             if let Some((ref wrapped, created_at_ms)) = prepared_wrapped
                 && record.versions.iter().any(|entry| {
                     entry.kek_ref == kek_ref.as_str()
@@ -258,7 +299,10 @@ impl<B: Bulks> TenantKeyManager<B> {
             let changes = vec![(key.clone(), Some(record.encode_record()))];
             match commit_with_retry(&self.bulks, changes, rev).await {
                 Ok(_) => return Ok(record),
-                Err(CommitStepError::Conflict(head)) => at = head,
+                Err(CommitStepError::Conflict(head)) => {
+                    at = head;
+                    verified_head = Some(head);
+                }
                 Err(CommitStepError::Crypto(err)) => return Err(err),
             }
         }
@@ -273,11 +317,30 @@ impl<B: Bulks> TenantKeyManager<B> {
     ) -> Result<TenantKeyRecord, CryptoError> {
         let path = tenant_key_path(tenant_id, region)?;
         let key = path.clone().into_bytes();
-        let mut at = 0;
+        let mut verified_head = self
+            .bulks
+            .head(QUICKSILVER, INFRASTRUCTURE_NAMESPACE)
+            .await
+            .map_err(cdn_to_crypto)?;
+        let mut at = verified_head.unwrap_or(0);
 
         for _ in 0..PLANS {
             let (existing, rev) = read_with_retry(&self.client, tenant_id, region, at).await?;
-            let mut record = existing.ok_or_else(|| CryptoError::NotFound(path.clone()))?;
+            let Some(mut record) = existing else {
+                if verified_head.is_some() {
+                    return Err(CryptoError::NotFound(path));
+                }
+                let changes = vec![(key.clone(), None)];
+                match commit_with_retry(&self.bulks, changes, rev).await {
+                    Ok(_) => return Err(CryptoError::NotFound(path)),
+                    Err(CommitStepError::Conflict(head)) => {
+                        at = head;
+                        verified_head = Some(head);
+                        continue;
+                    }
+                    Err(CommitStepError::Crypto(err)) => return Err(err),
+                }
+            };
             if record.key_state()? == KeyState::Revoked {
                 return Ok(record);
             }
@@ -289,7 +352,10 @@ impl<B: Bulks> TenantKeyManager<B> {
             let changes = vec![(key.clone(), Some(record.encode_record()))];
             match commit_with_retry(&self.bulks, changes, rev).await {
                 Ok(_) => return Ok(record),
-                Err(CommitStepError::Conflict(head)) => at = head,
+                Err(CommitStepError::Conflict(head)) => {
+                    at = head;
+                    verified_head = Some(head);
+                }
                 Err(CommitStepError::Crypto(err)) => return Err(err),
             }
         }

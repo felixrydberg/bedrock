@@ -1208,3 +1208,120 @@ async fn rotate_dek_lost_ack_retry_is_idempotent() {
     assert_eq!(v3.versions.len(), 3);
     assert_eq!(provider.wrap_count(), 3);
 }
+
+#[tokio::test]
+async fn rotate_and_revoke_recover_from_stale_revision_zero_read() {
+    let cluster = setup_cluster().await;
+    let provider = Arc::new(SimKeyProvider::new("sim").with_region("eu-west-1"));
+    let providers = RegionKeyProviders::new().with_region("eu-west-1", provider.clone());
+    let manager = TenantKeyManager::new(cluster.client.clone(), cluster.bulks.clone());
+    let kek1 = KekRef::new("sim://eu-west-1/kek-1").unwrap();
+    let kek2 = KekRef::new("sim://eu-west-1/kek-2").unwrap();
+
+    // Provision commits to the writer and advances revision, then use a lagging rev-0 reader
+    // with head() unavailable so initial read_with_retry returns (None, 0).
+    manager
+        .provision("t-stale", "eu-west-1", &kek1, provider.as_ref())
+        .await
+        .unwrap();
+    cluster.bulks.report_head.store(false, Ordering::SeqCst);
+
+    let real_state = cluster.state.clone();
+    let lagging_addr = serve(tonic::transport::Server::builder().add_service(
+        pb::reads_server::ReadsServer::new(LaggingRevZeroHolder {
+            state: real_state.clone(),
+        }),
+    ))
+    .await;
+    let lag_relay_addr = serve(tonic::transport::Server::builder().add_service(
+        pb::relay_server::RelayServer::new(TestRelay {
+            table: routes_reply(&lagging_addr),
+        }),
+    ))
+    .await;
+    let admin = Admin::new();
+    let lag_client = Arc::new(Client::new(
+        &admin,
+        Arc::new(Peers::new(&admin)),
+        vec![lag_relay_addr],
+        "az1".into(),
+    ));
+    let lag_manager = TenantKeyManager::new(lag_client, cluster.bulks.clone());
+
+    let rewrapped = lag_manager
+        .rotate_kek("t-stale", "eu-west-1", &kek2, &providers)
+        .await
+        .unwrap();
+    assert_eq!(rewrapped.versions[0].kek_ref, kek2.as_str());
+
+    let rotated = lag_manager
+        .rotate_dek("t-stale", "eu-west-1", &kek2, provider.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(rotated.active_version, 2);
+
+    let revoked = lag_manager.revoke("t-stale", "eu-west-1").await.unwrap();
+    assert_eq!(revoked.key_state().unwrap(), KeyState::Revoked);
+
+    // A genuinely absent key still returns NotFound after verifying absence conditionally.
+    assert!(matches!(
+        lag_manager
+            .revoke("t-never-created", "eu-west-1")
+            .await,
+        Err(CryptoError::NotFound(_))
+    ));
+}
+
+struct LaggingRevZeroHolder {
+    state: Arc<Mutex<StoreState>>,
+}
+
+#[tonic::async_trait]
+impl pb::reads_server::Reads for LaggingRevZeroHolder {
+    async fn get(
+        &self,
+        request: Request<pb::GetRequest>,
+    ) -> Result<Response<pb::GetReply>, Status> {
+        let req = request.into_inner();
+        if req.min_revision == 0 {
+            return Ok(Response::new(pb::GetReply {
+                revision: 0,
+                value: None,
+            }));
+        }
+        let state = self.state.lock().unwrap();
+        if state.revision < req.min_revision {
+            return Err(Status::aborted("behind"));
+        }
+        Ok(Response::new(pb::GetReply {
+            revision: state.revision,
+            value: state.entries.get(&req.key).cloned(),
+        }))
+    }
+
+    async fn list(
+        &self,
+        request: Request<pb::ListRequest>,
+    ) -> Result<Response<pb::ListReply>, Status> {
+        let req = request.into_inner();
+        let state = self.state.lock().unwrap();
+        if state.revision < req.min_revision {
+            return Err(Status::aborted("behind"));
+        }
+        let entries = state
+            .entries
+            .iter()
+            .filter(|(k, _)| k.starts_with(&req.prefix) && **k > req.start_after)
+            .take(req.limit as usize)
+            .map(|(k, v)| pb::StateEntry {
+                key: k.clone(),
+                value: v.clone(),
+            })
+            .collect();
+        Ok(Response::new(pb::ListReply {
+            revision: state.revision,
+            entries,
+            more: false,
+        }))
+    }
+}

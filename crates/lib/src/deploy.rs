@@ -1038,6 +1038,31 @@ impl Deployer {
                                         "deployment {deployment_id}: secret bundle identity mismatch for Worker {worker_id} version {version}"
                                     )));
                                 }
+                                if !bundle.pinned
+                                    && !bundle.wrapped_deks.contains_key(&bundle.home_region)
+                                {
+                                    return Err(Error::Invalid(format!(
+                                        "deployment {deployment_id}: unpinned secret bundle version {version} is missing home_region {}",
+                                        bundle.home_region
+                                    )));
+                                }
+                                if bundle.pinned {
+                                    for region in &settings.allowed_regions {
+                                        if !bundle.wrapped_deks.contains_key(region) {
+                                            return Err(Error::Invalid(format!(
+                                                "deployment {deployment_id}: pinned secret bundle version {version} is missing allowed region {region}"
+                                            )));
+                                        }
+                                    }
+                                    if !settings.crons.is_empty()
+                                        && !bundle.wrapped_deks.contains_key(&settings.cron_region)
+                                    {
+                                        return Err(Error::Invalid(format!(
+                                            "deployment {deployment_id}: pinned secret bundle version {version} is missing cron region {}",
+                                            settings.cron_region
+                                        )));
+                                    }
+                                }
                             }
                             _ => {
                                 expand_to =
@@ -1069,17 +1094,21 @@ impl Deployer {
                             return Ok(Vec::new());
                         }
                         CronActor::Armed { id, arming } => {
-                            match &cron_owner_idx {
-                                Some((idx, expected_id)) if expected_id == &id => {
-                                    if found[*idx].as_deref() != Some(owner.as_bytes()) {
-                                        return Err(Error::Invalid(format!(
-                                            "the Worker's cron actor {id} belongs to another owner"
-                                        )));
+                            let allow_ownerless_unscheduled =
+                                settings.crons.is_empty() && owner.is_empty();
+                            if !allow_ownerless_unscheduled {
+                                match &cron_owner_idx {
+                                    Some((idx, expected_id)) if expected_id == &id => {
+                                        if found[*idx].as_deref() != Some(owner.as_bytes()) {
+                                            return Err(Error::Invalid(format!(
+                                                "the Worker's cron actor {id} belongs to another owner"
+                                            )));
+                                        }
                                     }
-                                }
-                                _ => {
-                                    expand_to = Some((Some(id), checked_secrets_version));
-                                    return Ok(Vec::new());
+                                    _ => {
+                                        expand_to = Some((Some(id), checked_secrets_version));
+                                        return Ok(Vec::new());
+                                    }
                                 }
                             }
                             if arming {

@@ -574,6 +574,86 @@ impl Placement for FixedPlacement {
     }
 }
 
+async fn wait_for_key(
+    states: &[Arc<Mutex<VolumeState>>],
+    actor_key: &(String, String),
+    key: &[u8],
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ready = states.iter().all(|state| {
+                state
+                    .lock()
+                    .unwrap()
+                    .actors
+                    .get(actor_key)
+                    .is_some_and(|slot| slot.kv.contains_key(key))
+            });
+            if ready {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for key {key:?} on all replicas"));
+}
+
+async fn wait_for_key_version(
+    states: &[Arc<Mutex<VolumeState>>],
+    actor_key: &(String, String),
+    key: &[u8],
+    version: u32,
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ready = states.iter().all(|state| {
+                state
+                    .lock()
+                    .unwrap()
+                    .actors
+                    .get(actor_key)
+                    .and_then(|slot| slot.kv.get(key))
+                    .and_then(|raw| peek_key_version(raw).ok())
+                    .is_some_and(|v| v.get() == version)
+            });
+            if ready {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("timed out waiting for key {key:?} at version {version} on all replicas")
+    });
+}
+
+async fn wait_for_absent(
+    states: &[Arc<Mutex<VolumeState>>],
+    actor_key: &(String, String),
+    key: &[u8],
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let absent = states.iter().all(|state| {
+                state
+                    .lock()
+                    .unwrap()
+                    .actors
+                    .get(actor_key)
+                    .is_some_and(|slot| !slot.kv.contains_key(key))
+            });
+            if absent {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for key {key:?} removal on all replicas"));
+}
+
 async fn start_volume_slots() -> (Vec<Arc<Mutex<VolumeState>>>, Arc<FixedPlacement>) {
     let mut states = Vec::new();
     let mut slots = Vec::new();
@@ -899,6 +979,8 @@ async fn sqlite_pages_and_size_key_are_encrypted_at_rest() {
 
     // Verify raw Volume bytes hold BENC envelopes and zero plaintext.
     let key = (actor.namespace.clone(), actor.id.clone());
+    wait_for_key(&states, &key, SIZE_KEY).await;
+    wait_for_key(&states, &key, &0u32.to_be_bytes()).await;
     let slot_kv = states[0]
         .lock()
         .unwrap()
@@ -985,6 +1067,15 @@ async fn kv_actor_encrypts_values_and_events_while_keeping_keys_plaintext() {
 
     // Raw Volume keys stay plaintext for native prefix LIST while all values are BENC envelopes.
     let key = (actor.namespace.clone(), actor.id.clone());
+    for expected in [
+        b"m".as_slice(),
+        b"d/alpha/1".as_slice(),
+        b"d/alpha/2".as_slice(),
+        b"d/beta/1".as_slice(),
+        b"r/retry-1".as_slice(),
+    ] {
+        wait_for_key(&states, &key, expected).await;
+    }
     let slot_kv = states[0]
         .lock()
         .unwrap()
@@ -1138,6 +1229,7 @@ async fn dek_rotation_decrypts_v1_and_encrypts_new_writes_with_v2() {
     .unwrap();
     assert_eq!(rep1.code, 0, "{}", rep1.message);
     let key = (actor.namespace.clone(), actor.id.clone());
+    wait_for_key(&states, &key, b"d/k1").await;
     let raw_v1 = states[0].lock().unwrap().actors[&key].kv[b"d/k1".as_slice()].clone();
     assert_eq!(peek_key_version(&raw_v1).unwrap().get(), 1);
 
@@ -1174,6 +1266,7 @@ async fn dek_rotation_decrypts_v1_and_encrypts_new_writes_with_v2() {
     )
     .unwrap();
     assert_eq!(rep2.code, 0, "{}", rep2.message);
+    wait_for_key(&states, &key, b"d/k2").await;
     let raw_v2 = states[0].lock().unwrap().actors[&key].kv[b"d/k2".as_slice()].clone();
     assert_eq!(peek_key_version(&raw_v2).unwrap().get(), 2);
 
@@ -1234,17 +1327,18 @@ async fn bit_flip_tampering_returns_data_loss_and_increments_metric() {
     assert_eq!(sql_host1.evict_tenant_region("tenant-a", "eu").await, 1);
 
     let sql_key = (sql_actor.namespace.clone(), sql_actor.id.clone());
+    wait_for_key(&sql_states, &sql_key, &0u32.to_be_bytes()).await;
     for state in &sql_states {
-        if let Some(page) = state
-            .lock()
-            .unwrap()
+        let mut guard = state.lock().unwrap();
+        let page = guard
             .actors
             .get_mut(&sql_key)
-            .and_then(|s| s.kv.get_mut(0u32.to_be_bytes().as_slice()))
-        {
-            let last = page.len() - 1;
-            page[last] ^= 0xff;
-        }
+            .expect("SQLite actor slot must exist on replica")
+            .kv
+            .get_mut(0u32.to_be_bytes().as_slice())
+            .expect("SQLite page 0 must exist on replica");
+        let last = page.len() - 1;
+        page[last] ^= 0xff;
     }
     let storages2 = Arc::new(Mutex::new(BTreeMap::new()));
     let exec2 = Arc::new(StorageCaptureExecutor {
@@ -1300,17 +1394,18 @@ async fn bit_flip_tampering_returns_data_loss_and_increments_metric() {
     assert_eq!(rep.code, 0);
 
     let kv_key = (kv_actor.namespace.clone(), kv_actor.id.clone());
+    wait_for_key(&kv_states, &kv_key, b"d/k1").await;
     for state in &kv_states {
-        if let Some(val) = state
-            .lock()
-            .unwrap()
+        let mut guard = state.lock().unwrap();
+        let val = guard
             .actors
             .get_mut(&kv_key)
-            .and_then(|s| s.kv.get_mut(b"d/k1".as_slice()))
-        {
-            let last = val.len() - 1;
-            val[last] ^= 0x01;
-        }
+            .expect("KV actor slot must exist on replica")
+            .kv
+            .get_mut(b"d/k1".as_slice())
+            .expect("KV key d/k1 must exist on replica");
+        let last = val.len() - 1;
+        val[last] ^= 0x01;
     }
     let get = kv::Request {
         tenant: "tenant-a".into(),
@@ -1704,18 +1799,19 @@ async fn key_version_header_bit_flip_returns_data_loss_and_increments_metric() {
     assert_eq!(sql_host1.evict_tenant_region("tenant-a", "eu").await, 1);
 
     let sql_key = (sql_actor.namespace.clone(), sql_actor.id.clone());
+    wait_for_key(&sql_states, &sql_key, &0u32.to_be_bytes()).await;
     for state in &sql_states {
-        if let Some(page) = state
-            .lock()
-            .unwrap()
+        let mut guard = state.lock().unwrap();
+        let page = guard
             .actors
             .get_mut(&sql_key)
-            .and_then(|s| s.kv.get_mut(0u32.to_be_bytes().as_slice()))
-        {
-            // Header bytes 6..10 hold big-endian key_version (0x00000001 -> 0x00000003).
-            page[9] ^= 0x02;
-            assert_eq!(peek_key_version(page).unwrap().get(), 3);
-        }
+            .expect("SQLite actor slot must exist on replica")
+            .kv
+            .get_mut(0u32.to_be_bytes().as_slice())
+            .expect("SQLite page 0 must exist on replica");
+        // Header bytes 6..10 hold big-endian key_version (0x00000001 -> 0x00000003).
+        page[9] ^= 0x02;
+        assert_eq!(peek_key_version(page).unwrap().get(), 3);
     }
     let storages2 = Arc::new(Mutex::new(BTreeMap::new()));
     let exec2 = Arc::new(StorageCaptureExecutor {
@@ -1774,16 +1870,20 @@ async fn key_version_header_bit_flip_returns_data_loss_and_increments_metric() {
     assert_eq!(rep.code, 0);
 
     let kv_key = (kv_actor.namespace.clone(), kv_actor.id.clone());
+    wait_for_key(&kv_states, &kv_key, b"d/k1").await;
+    wait_for_key(&kv_states, &kv_key, b"d/k2").await;
     for state in &kv_states {
         let mut guard = state.lock().unwrap();
-        if let Some(slot) = guard.actors.get_mut(&kv_key) {
-            if let Some(val) = slot.kv.get_mut(b"d/k1".as_slice()) {
-                val[9] ^= 0x02;
-            }
-            if let Some(val) = slot.kv.get_mut(b"d/k2".as_slice()) {
-                val[9] ^= 0x01;
-            }
-        }
+        let slot = guard
+            .actors
+            .get_mut(&kv_key)
+            .expect("KV actor slot must exist on replica");
+        slot.kv
+            .get_mut(b"d/k1".as_slice())
+            .expect("KV key d/k1 must exist on replica")[9] ^= 0x02;
+        slot.kv
+            .get_mut(b"d/k2".as_slice())
+            .expect("KV key d/k2 must exist on replica")[9] ^= 0x01;
     }
 
     let get_k1 = kv::Request {
@@ -1865,6 +1965,8 @@ async fn sqlite_dek_rotation_and_size_key_tamper() {
         .await
         .unwrap()
         .unwrap();
+    wait_for_key(&states, &key, SIZE_KEY).await;
+    wait_for_key(&states, &key, &0u32.to_be_bytes()).await;
     {
         let slot_kv = &states[0].lock().unwrap().actors[&key].kv;
         assert_eq!(peek_key_version(&slot_kv[SIZE_KEY]).unwrap().get(), 1);
@@ -1913,6 +2015,7 @@ async fn sqlite_dek_rotation_and_size_key_tamper() {
         .await
         .unwrap()
         .unwrap();
+    wait_for_key_version(&states, &key, SIZE_KEY, 2).await;
     {
         let slot_kv = &states[0].lock().unwrap().actors[&key].kv;
         assert_eq!(peek_key_version(&slot_kv[SIZE_KEY]).unwrap().get(), 2);
@@ -1961,17 +2064,18 @@ async fn sqlite_dek_rotation_and_size_key_tamper() {
 
     // Tamper SIZE_KEY and verify DataLoss + aead_failures increment on open.
     assert_eq!(host3.evict_tenant_region("tenant-a", "eu").await, 1);
+    wait_for_key(&states, &key, SIZE_KEY).await;
     for state in &states {
-        if let Some(size_val) = state
-            .lock()
-            .unwrap()
+        let mut guard = state.lock().unwrap();
+        let size_val = guard
             .actors
             .get_mut(&key)
-            .and_then(|s| s.kv.get_mut(SIZE_KEY))
-        {
-            let last = size_val.len() - 1;
-            size_val[last] ^= 0xff;
-        }
+            .expect("SQLite actor slot must exist on replica")
+            .kv
+            .get_mut(SIZE_KEY)
+            .expect("SIZE_KEY must exist on replica");
+        let last = size_val.len() - 1;
+        size_val[last] ^= 0xff;
     }
     let storages4 = Arc::new(Mutex::new(BTreeMap::new()));
     let exec4 = Arc::new(StorageCaptureExecutor {
@@ -2048,18 +2152,19 @@ async fn serve_invoke_reply_preserves_permission_denied_and_data_loss_codes() {
 
     // Tamper d/k1 and verify Actors::invoke surfaces Code::DataLoss.
     let key = (actor.namespace.clone(), actor.id.clone());
+    wait_for_key(&states, &key, b"d/k1").await;
     let orig_k1 = states[0].lock().unwrap().actors[&key].kv[b"d/k1".as_slice()].clone();
     for state in &states {
-        if let Some(val) = state
-            .lock()
-            .unwrap()
+        let mut guard = state.lock().unwrap();
+        let val = guard
             .actors
             .get_mut(&key)
-            .and_then(|s| s.kv.get_mut(b"d/k1".as_slice()))
-        {
-            let last = val.len() - 1;
-            val[last] ^= 0x80;
-        }
+            .expect("KV actor slot must exist on replica")
+            .kv
+            .get_mut(b"d/k1".as_slice())
+            .expect("KV key d/k1 must exist on replica");
+        let last = val.len() - 1;
+        val[last] ^= 0x80;
     }
     let get_k1 = kv::Request {
         tenant: "tenant-a".into(),
@@ -2088,9 +2193,12 @@ async fn serve_invoke_reply_preserves_permission_denied_and_data_loss_codes() {
 
     // Restore d/k1, rotate DEK to v2, and rewrite k2 on host1 so META is v2 while d/k1 stays v1.
     for state in &states {
-        if let Some(slot) = state.lock().unwrap().actors.get_mut(&key) {
-            slot.kv.insert(b"d/k1".to_vec(), orig_k1.clone());
-        }
+        let mut guard = state.lock().unwrap();
+        let slot = guard
+            .actors
+            .get_mut(&key)
+            .expect("KV actor slot must exist on replica");
+        slot.kv.insert(b"d/k1".to_vec(), orig_k1.clone());
     }
     env.manager
         .rotate_dek("tenant-a", "eu", &env.kek, env.sim.as_ref())
@@ -2602,6 +2710,8 @@ async fn kv_quota_retry_and_cleanup_under_encryption() {
 
     // 4. Backdate encrypted d/k_exp and r/idem-1 so Compact cleans both and reclaims quota.
     let ring = crypto.unwrap_for_actor(&actor).await.unwrap();
+    wait_for_key(&states, &key, b"d/k_exp").await;
+    wait_for_key(&states, &key, b"r/idem-1").await;
     let (raw_row, raw_retry) = {
         let slot_kv = &states[0].lock().unwrap().actors[&key].kv;
         (
@@ -2652,6 +2762,9 @@ async fn kv_quota_retry_and_cleanup_under_encryption() {
     .unwrap();
     assert_eq!(compact_rep.code, 0, "{}", compact_rep.message);
     assert_eq!(compact_rep.revision, 2);
+    wait_for_absent(&states, &key, b"d/k_exp").await;
+    wait_for_absent(&states, &key, b"r/idem-1").await;
+    wait_for_key(&states, &key, b"m").await;
     {
         let slot_kv = &states[0].lock().unwrap().actors[&key].kv;
         assert!(!slot_kv.contains_key(b"d/k_exp".as_slice()));
@@ -2833,6 +2946,7 @@ async fn sql_until_interrupts_on_decrypt_meta_and_decrypt_page_timeout() {
     // Case 2: Re-encrypt only SIZE_KEY under v2 (warmed on wake) while SQLite pages stay on v1,
     // proving the timeout interrupts inside decrypt_page rather than SIZE_KEY or a pre-SQL check.
     let key = (actor.namespace.clone(), actor.id.clone());
+    wait_for_key(&states, &key, SIZE_KEY).await;
     let size_enc_v1 = states[0].lock().unwrap().actors[&key].kv[SIZE_KEY].clone();
     let size_plain = ring_v1.decrypt_meta(SIZE_KEY, &size_enc_v1).await.unwrap();
     let crypto_v2 = ActorCrypto::new(
@@ -2846,9 +2960,11 @@ async fn sql_until_interrupts_on_decrypt_meta_and_decrypt_page_timeout() {
     let size_enc_v2 = ring_v2.encrypt_meta(SIZE_KEY, &size_plain).await.unwrap();
     for state in &states {
         let mut guard = state.lock().unwrap();
-        if let Some(slot) = guard.actors.get_mut(&key) {
-            slot.kv.insert(SIZE_KEY.to_vec(), size_enc_v2.clone());
-        }
+        let slot = guard
+            .actors
+            .get_mut(&key)
+            .expect("SQLite actor slot must exist on replica");
+        slot.kv.insert(SIZE_KEY.to_vec(), size_enc_v2.clone());
     }
     assert_eq!(
         run_gated_timeout().await,
