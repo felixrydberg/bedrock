@@ -1265,9 +1265,7 @@ async fn rotate_and_revoke_recover_from_stale_revision_zero_read() {
 
     // A genuinely absent key still returns NotFound after verifying absence conditionally.
     assert!(matches!(
-        lag_manager
-            .revoke("t-never-created", "eu-west-1")
-            .await,
+        lag_manager.revoke("t-never-created", "eu-west-1").await,
         Err(CryptoError::NotFound(_))
     ));
 }
