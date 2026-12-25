@@ -411,7 +411,8 @@ impl pb::actors_server::Actors for Actors {
         } else if actor.kind == Kind::WorkflowIndex as i32
             && request.socket.is_none()
             && request.alarm_ms.is_none()
-            && let Ok(idx) = bedrock_lib::workflow::index::Request::decode(request.payload.as_slice())
+            && let Ok(idx) =
+                bedrock_lib::workflow::index::Request::decode(request.payload.as_slice())
         {
             min_revision = idx.revision;
         }
