@@ -115,7 +115,7 @@ TOML
 
 cat >"$CONF/cli.toml" <<TOML
 node_id = "cli"
-host = "cli"
+host = "localhost"
 relays = $RELAYS
 api = ["127.0.0.1:7002"]
 write_token = "$TOKEN"

@@ -32,7 +32,7 @@ const HTTP: Duration = Duration::from_secs(90);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// The node ID and host that `tls`'s certificate names, of service `compute` in `location`'s cell.
+    /// The node ID and a host that `tls`'s certificate names, of service `compute` in `location`'s cell.
     pub node_id: String,
     pub host: String,
     /// The cell to talk to.
