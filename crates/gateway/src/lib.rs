@@ -532,7 +532,9 @@ impl bedrock_lib::volume::actors_server::Actors for Gateway {
                         }
                         let router =
                             router.ok_or_else(|| Status::unimplemented("no actor routing"))?;
-                        router.deliver(r).await
+                        router
+                            .deliver(r, bedrock_lib::monotonic_now() + timeout)
+                            .await
                     },
                     |channel, request| {
                         dispatch.send(async move {

@@ -203,7 +203,8 @@ pub(crate) fn call(tx: &Transaction<'_>, request: &Request, now: u64) -> Result<
             return refused(Refusal::Invalid, "invalid workflow instance ID");
         }
         if status.is_some() {
-            let message = format!("the workflow instance {id} already exists");
+            let message =
+                format!("(instance.already_exists) the workflow instance {id} already exists");
             return refused(Refusal::Exists, &message);
         }
         if large(params) {

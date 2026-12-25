@@ -304,7 +304,7 @@ fn gone_reply(payload: &[u8]) -> Vec<u8> {
     let (code, message) = match serde_json::from_slice(payload) {
         Ok(workflow::Request::Create { id, .. }) => (
             Refusal::Exists,
-            format!("the workflow instance {id} already exists"),
+            format!("(instance.already_exists) the workflow instance {id} already exists"),
         ),
         _ => (
             Refusal::Missing,
@@ -417,6 +417,12 @@ impl pb::actors_server::Actors for Actors {
                 Ok(payload) => pb::InvokeReply {
                     holder: Some(self.holder.clone()),
                     payload,
+                    ..Default::default()
+                },
+                // Released before the event ran.
+                Err(Error::Redirect(holder)) => pb::InvokeReply {
+                    holder: Some(holder),
+                    redirect: true,
                     ..Default::default()
                 },
                 Err(error) => failed(&self.holder, error),

@@ -3,10 +3,9 @@
 //! transaction beside the actor's input gate, so none waits for a running step.
 //!
 //! Parameters, event payloads, results and errors are texts in the encoding of `compute`'s `shim.js`, which keeps what
-//! JSON cannot, such as dates. [`from_json`] encodes a JSON value.
+//! JSON cannot, such as dates.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 /// `InvokeRequest::rpc` of these calls.
 pub const RPC: &str = "workflow";
@@ -80,67 +79,6 @@ pub fn valid_type(kind: &str) -> bool {
 pub const RETENTION_MS: std::ops::RangeInclusive<u64> = 60_000..=30 * DAY_MS;
 pub const DEFAULT_RETENTION_MS: u64 = 7 * DAY_MS;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
-
-/// A text in the shim's encoding as JSON. What JSON has no form for becomes the nearest one: a date its milliseconds, a
-/// map its pairs, a set its items, bytes their base64 text, and `undefined` null.
-pub fn to_json(text: &str) -> Result<Value, serde_json::Error> {
-    fn walk(value: Value) -> Value {
-        let Value::Array(parts) = value else {
-            return value;
-        };
-        let mut parts = parts.into_iter();
-        let tag = parts.next().unwrap_or_default();
-        let first = parts.next().unwrap_or_default();
-        let items = |value: Value| match value {
-            Value::Array(items) => items,
-            _ => Vec::new(),
-        };
-        let pair = |value: Value| {
-            let mut pair = items(value).into_iter().map(walk);
-            (
-                pair.next().unwrap_or_default(),
-                pair.next().unwrap_or_default(),
-            )
-        };
-        match tag.as_str().unwrap_or_default() {
-            "a" | "s" => items(first).into_iter().map(walk).collect(),
-            "o" => Value::Object(
-                items(first)
-                    .into_iter()
-                    .map(|field| {
-                        let (key, value) = pair(field);
-                        (key.as_str().unwrap_or_default().to_owned(), value)
-                    })
-                    .collect(),
-            ),
-            "m" => (items(first).into_iter().map(pair))
-                .map(|(key, value)| json!([key, value]))
-                .collect(),
-            "d" | "n" | "i" => walk(first),
-            "e" => {
-                json!({ "name": walk(first), "message": walk(parts.next().unwrap_or_default()) })
-            }
-            "b" => parts.next().unwrap_or_default(),
-            _ => Value::Null,
-        }
-    }
-    serde_json::from_str(text).map(walk)
-}
-
-/// `value` in the shim's encoding, where an array is a tagged value.
-pub fn from_json(value: &Value) -> String {
-    fn walk(value: &Value) -> Value {
-        match value {
-            Value::Array(items) => json!(["a", items.iter().map(walk).collect::<Vec<_>>()]),
-            Value::Object(fields) => {
-                let fields: Vec<_> = fields.iter().map(|(k, v)| json!([k, walk(v)])).collect();
-                json!(["o", fields])
-            }
-            plain => plain.clone(),
-        }
-    }
-    walk(value).to_string()
-}
 
 /// The list of a workflow's instances (#294).
 ///

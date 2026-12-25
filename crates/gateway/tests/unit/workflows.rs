@@ -22,3 +22,12 @@ fn an_output_nested_too_deeply_to_read_is_null() {
     assert_eq!(decoded(deep(2)), serde_json::json!([[1]]));
     assert_eq!(decoded(deep(100)), serde_json::Value::Null);
 }
+
+#[test]
+fn the_shims_encoding_reads_back_as_json() {
+    let value = json!({ "a": [1, "x", null, { "b": true }] });
+    assert_eq!(to_json(&from_json(&value)).unwrap(), value);
+    let rich = r#"["o",[["at",["d",5]],["none",["u"]],["m",["m",[["k",1]]]],["e",["e","Error","no",""]]]]"#;
+    let read = json!({ "at": 5, "none": null, "m": [["k", 1]], "e": { "name": "Error", "message": "no" } });
+    assert_eq!(to_json(rich).unwrap(), read);
+}

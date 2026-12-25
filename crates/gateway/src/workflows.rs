@@ -100,8 +100,69 @@ fn missing_instance() -> Status {
 /// `output` or `error` of an instance, from the shim's encoding. One nested too deeply for a JSON reader is null, so
 /// that its status can still be read.
 fn decoded(text: Option<String>) -> Value {
-    text.and_then(|text| workflow::to_json(&text).ok())
+    text.and_then(|text| to_json(&text).ok())
         .unwrap_or_default()
+}
+
+/// A text in the shim's encoding as JSON. What JSON has no form for becomes the nearest one: a date its milliseconds, a
+/// map its pairs, a set its items, bytes their base64 text, and `undefined` null.
+fn to_json(text: &str) -> Result<Value, serde_json::Error> {
+    fn walk(value: Value) -> Value {
+        let Value::Array(parts) = value else {
+            return value;
+        };
+        let mut parts = parts.into_iter();
+        let tag = parts.next().unwrap_or_default();
+        let first = parts.next().unwrap_or_default();
+        let items = |value: Value| match value {
+            Value::Array(items) => items,
+            _ => Vec::new(),
+        };
+        let pair = |value: Value| {
+            let mut pair = items(value).into_iter().map(walk);
+            (
+                pair.next().unwrap_or_default(),
+                pair.next().unwrap_or_default(),
+            )
+        };
+        match tag.as_str().unwrap_or_default() {
+            "a" | "s" => items(first).into_iter().map(walk).collect(),
+            "o" => Value::Object(
+                items(first)
+                    .into_iter()
+                    .map(|field| {
+                        let (key, value) = pair(field);
+                        (key.as_str().unwrap_or_default().to_owned(), value)
+                    })
+                    .collect(),
+            ),
+            "m" => (items(first).into_iter().map(pair))
+                .map(|(key, value)| json!([key, value]))
+                .collect(),
+            "d" | "n" | "i" => walk(first),
+            "e" => {
+                json!({ "name": walk(first), "message": walk(parts.next().unwrap_or_default()) })
+            }
+            "b" => parts.next().unwrap_or_default(),
+            _ => Value::Null,
+        }
+    }
+    serde_json::from_str(text).map(walk)
+}
+
+/// `value` in the shim's encoding, where an array is a tagged value.
+fn from_json(value: &Value) -> String {
+    fn walk(value: &Value) -> Value {
+        match value {
+            Value::Array(items) => json!(["a", items.iter().map(walk).collect::<Vec<_>>()]),
+            Value::Object(fields) => {
+                let fields: Vec<_> = fields.iter().map(|(k, v)| json!([k, walk(v)])).collect();
+                json!(["o", fields])
+            }
+            plain => plain.clone(),
+        }
+    }
+    walk(value).to_string()
 }
 
 impl Api {
@@ -140,8 +201,7 @@ impl Api {
                 let create = Request::Create {
                     id: id.clone(),
                     // The shim's `undefined`.
-                    params: (spec.params.as_ref())
-                        .map_or_else(|| r#"["u"]"#.into(), workflow::from_json),
+                    params: (spec.params.as_ref()).map_or_else(|| r#"["u"]"#.into(), from_json),
                     success_retention_ms: spec.retention.success_retention,
                     error_retention_ms: spec.retention.error_retention,
                 };
@@ -174,7 +234,7 @@ impl Api {
                 let payload = if body.is_empty() {
                     r#"["u"]"#.into()
                 } else {
-                    workflow::from_json(&parse::<Value>(&body)?)
+                    from_json(&parse::<Value>(&body)?)
                 };
                 let workflow = self.workflow(owner, namespace).await?;
                 let send = Request::SendEvent {

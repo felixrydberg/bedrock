@@ -241,6 +241,22 @@ async fn a_stale_table_is_refetched_after_its_owner_turns_the_read_away() {
     assert_eq!(relay.fetches.load(Ordering::Relaxed), 2);
 }
 
+/// Many calls that fail at once ask the relay for a newer table once (#288).
+#[tokio::test]
+async fn callers_with_the_same_stale_table_share_one_fetch() {
+    let relay = Relay::default();
+    *relay.table.lock().unwrap() = table(1, &[]);
+    let client = client(&relay).await;
+    client.routes("compute", None).await.unwrap();
+    let asked = (0..20).map(|_| client.routes("compute", Some(1)));
+    for answer in futures_util::future::join_all(asked).await {
+        assert_eq!(answer.unwrap().revision, 1);
+    }
+    assert_eq!(relay.fetches.load(Ordering::Relaxed), 2);
+    client.routes("compute", Some(1)).await.unwrap();
+    assert_eq!(relay.fetches.load(Ordering::Relaxed), 3, "a later one asks");
+}
+
 /// The newest table of a majority, although one relay takes connections and never answers. Below a majority of current
 /// answers there is none.
 #[tokio::test]
