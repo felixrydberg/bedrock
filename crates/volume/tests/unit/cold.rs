@@ -2068,7 +2068,7 @@ mod slate {
                     };
                     if timed {
                         delay(&store, 3);
-                        let started = std::time::Instant::now();
+                        let started = bedrock_lib::monotonic_now();
                         let (gets, bytes, page) = store.cost(db.page(&pages, &[0xff], 1000)).await;
                         let took = started.elapsed();
                         delay(&store, 0);
@@ -2093,7 +2093,7 @@ mod slate {
         for limit in [1, 32, 128, 1000] {
             let db = databases.open_reader(&name).await.unwrap().unwrap();
             delay(&store, 3);
-            let started = std::time::Instant::now();
+            let started = bedrock_lib::monotonic_now();
             let (gets, bytes, page) = store.cost(db.page(&small, &[0xff], limit)).await;
             let took = started.elapsed();
             delay(&store, 0);
@@ -2111,7 +2111,7 @@ mod slate {
             .await
             .unwrap();
         delay(&store, 3);
-        let started = std::time::Instant::now();
+        let started = bedrock_lib::monotonic_now();
         let (gets, bytes, ()) = store.cost(read_chunk(&n)).await;
         let took = started.elapsed();
         println!("one chunk of 64 pages: {gets} gets, {bytes} bytes, {took:?}");
