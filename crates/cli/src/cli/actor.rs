@@ -1,6 +1,5 @@
 //! Actors, their namespaces, and what their volume slots hold.
 
-use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -447,7 +446,7 @@ async fn export(cluster: &Cluster, target: Target, file: &Path) -> Result<Answer
         if let Some((member, at)) = agreed(&slots) {
             // Beside `file`, which it replaces once complete.
             let new = NamedTempFile::new_in(folder.unwrap_or(Path::new("."))).map_err(failed)?;
-            let mut database = Database::new(new.as_file());
+            let mut database = Database::new(new);
             scan(cluster, &actor, member, Vec::new(), usize::MAX, |page| {
                 Ok(database.add(&page).map_err(failed)?)
             })
@@ -457,7 +456,7 @@ async fn export(cluster: &Cluster, target: Target, file: &Path) -> Result<Answer
             let after = voting(cluster, &actor, &regions).await?;
             let same = |(m, slot): &(Member, volume::Slot)| m == member && end(slot) == Some(at);
             if after.iter().any(same) && agreed(&after).is_some_and(|(_, now)| now == at) {
-                let size = database.finish()?;
+                let (new, size) = database.finish()?;
                 new.persist(file).map_err(|e| failed(e.error))?;
                 let body = json!({
                     "id": actor.id,
@@ -478,14 +477,14 @@ async fn export(cluster: &Cluster, target: Target, file: &Path) -> Result<Answer
 }
 
 /// An SQLite database written to `file` from an actor's values, which come in key order: its pages, then its size.
-pub(super) struct Database<'a> {
-    file: &'a File,
+pub(super) struct Database {
+    file: NamedTempFile,
     pages: u32,
     size: Option<u64>,
 }
 
-impl<'a> Database<'a> {
-    pub fn new(file: &'a File) -> Self {
+impl Database {
+    pub fn new(file: NamedTempFile) -> Self {
         Self {
             file,
             pages: 0,
@@ -507,15 +506,15 @@ impl<'a> Database<'a> {
         Ok(())
     }
 
-    /// Cuts the file to the database's size, and returns that.
-    pub fn finish(self) -> Result<u64> {
+    /// The file, cut to the database's size, and that size.
+    pub fn finish(self) -> Result<(NamedTempFile, u64)> {
         let size = (self.size).ok_or("the actor stores no SQLite database; see `actor scan`")?;
         let written = u64::from(self.pages) * SQLITE_PAGE as u64;
         if written < size {
             return Err(format!("{size} bytes, but the pages end or break at {written}").into());
         }
-        self.file.set_len(size)?;
-        Ok(size)
+        self.file.as_file().set_len(size)?;
+        Ok((self.file, size))
     }
 }
 

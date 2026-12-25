@@ -215,12 +215,11 @@ fn an_export_is_the_databases_pages_up_to_its_size() {
         value(SQLITE_SIZE_KEY, bytes.to_be_bytes().into())
     };
     let export = |batches: &[&[volume::Value]]| {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let mut database = actor::Database::new(file.as_file());
+        let mut database = actor::Database::new(tempfile::NamedTempFile::new().unwrap());
         for values in batches {
             database.add(values).unwrap();
         }
-        database.finish().map(|size| {
+        database.finish().map(|(file, size)| {
             let bytes = std::fs::read(file.path()).unwrap();
             assert_eq!(bytes.len() as u64, size);
             bytes
