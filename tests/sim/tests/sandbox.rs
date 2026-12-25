@@ -1473,7 +1473,11 @@ async fn workflow_without_a_worker(refuses: bool) {
                 assert!(index.has("add one"), "never listed");
                 let oldest = index.oldest.load(Ordering::SeqCst);
                 assert!(oldest >= 40_000, "an add looked {oldest} ms old");
-                sleep(Duration::from_secs(30)).await;
+                // Calls wake it, so that its alarm goes on failing.
+                for _ in 0..60 {
+                    let _ = call_flow(&host, "tenant", Request::Status).await;
+                    sleep(Duration::from_millis(500)).await;
+                }
                 let adds = index.log.lock().unwrap().len();
                 assert_eq!(adds, 1, "a listed instance added itself again");
             }
@@ -1530,7 +1534,7 @@ async fn workflow_retention_counts_from_its_commit() {
             assert_eq!(reply, Reply::Done);
             // Into its step, which commits nothing for 30 s.
             sleep(Duration::from_secs(3)).await;
-            // No commit passes for 4 s: `terminate` waits for the storage behind the event.
+            // No commit passes for 2 s: `terminate` waits for the storage behind the event.
             for slot in &slots[..2] {
                 NetSim::current().clog_node(*slot);
             }
@@ -1545,7 +1549,8 @@ async fn workflow_retention_counts_from_its_commit() {
                     call_flow(&host, "tenant", Request::Terminate).await
                 },
                 async {
-                    sleep(Duration::from_secs(4)).await;
+                    // Less than the writer waits for its heartbeats.
+                    sleep(Duration::from_secs(2)).await;
                     for slot in &slots[..2] {
                         NetSim::current().unclog_node(*slot);
                     }

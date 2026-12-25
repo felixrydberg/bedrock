@@ -229,7 +229,7 @@ Remove ==
 
 \* The host deletes the actor, after it has the answer.
 Delete ==
-  /\ status = "deleting" /\ (~entry \/ Bug = "unlisted-skips-remove" /\ ~listed)
+  /\ status = "deleting" /\ (~entry \/ (Bug = "unlisted-skips-remove" /\ ~listed))
   /\ status' = "gone" /\ alarm' = "none"
   /\ UNCHANGED <<engine, listing>>
 
