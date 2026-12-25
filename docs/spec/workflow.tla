@@ -9,8 +9,8 @@
    Listing and retention (#294): an event adds the instance to the index beside the run, and the commit that ends it
    stores `listed` if the answer came. An ended instance that is not listed adds itself from a later alarm. Past its
    retention an ended instance, listed or not, moves to "deleting", removes the entry, then deletes the actor ("gone").
-   The index refuses an add older than 30 s, and an alarm that begins retention is at least 60 s after the last add: so
-   no add that can still be taken is on the way then.
+   The index refuses an add older than 30 s, and every commit that leaves an ended instance an alarm sets it at least
+   60 s after the last add, so no add that can still be taken is on the way when retention begins.
    Not modelled: steps side by side, retries and sleeps, limit stops, and how the volume deletes (volume.tla). *)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -202,7 +202,7 @@ Late ==
 
 (* The alarm of an instance that has ended. *)
 
-\* A retention of a minute or more has passed, so no add on its way is fresh.
+\* The alarm of an ended instance, at least 60 s after the last add: none on its way is fresh.
 Due == phase = "off" /\ alarm # "none" /\ status \in Ended /\ "fresh" \notin wire
 
 \* Not listed: it adds itself, and `Take` stores the answer.
@@ -213,7 +213,8 @@ Add ==
 
 \* One transaction decides against a restart, before the entry goes.
 Retire ==
-  /\ Due /\ status' = "deleting" /\ alarm' = "soon"
+  /\ IF Bug = "deadline-cuts-retry" THEN phase = "off" /\ alarm # "none" /\ status \in Ended ELSE Due
+  /\ status' = "deleting" /\ alarm' = "soon"
   /\ UNCHANGED <<engine, listing>>
 
 \* The wrong order: the entry goes while a restart can still win.
@@ -228,7 +229,8 @@ Remove ==
 
 \* The host deletes the actor, after it has the answer.
 Delete ==
-  /\ status = "deleting" /\ ~entry /\ status' = "gone" /\ alarm' = "none"
+  /\ status = "deleting" /\ (~entry \/ Bug = "unlisted-skips-remove" /\ ~listed)
+  /\ status' = "gone" /\ alarm' = "none"
   /\ UNCHANGED <<engine, listing>>
 
 Next ==

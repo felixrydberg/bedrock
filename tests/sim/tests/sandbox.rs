@@ -138,6 +138,8 @@ struct Index {
     log: Mutex<Vec<String>>,
     /// The oldest an add was on arrival, in ms.
     oldest: AtomicU64,
+    /// Takes removes and no add.
+    refuses: AtomicBool,
 }
 
 impl Index {
@@ -200,6 +202,9 @@ impl Services for Platform {
         let push = |entry: String| self.index.log.lock().unwrap().push(entry);
         match request.op.unwrap() {
             index::Op::Add(add) => {
+                if self.index.refuses.load(Ordering::SeqCst) {
+                    return Err(Error::Refused("the add is too old".into()));
+                }
                 let age = bedrock_lib::wall_ms().saturating_sub(add.sent_ms);
                 self.index.oldest.fetch_max(age, Ordering::SeqCst);
                 push(format!("add {}", add.instance.unwrap().id));
@@ -1408,8 +1413,9 @@ async fn call_flow(
     Ok(serde_json::from_slice(&reply.body).unwrap())
 }
 
-/// #294: an instance whose Worker cannot start is still listed and deleted once it has ended.
-async fn workflow_without_a_worker() {
+/// #294: an instance whose Worker cannot start is listed, once, and deleted after its retention, also while the index
+/// refuses its adds.
+async fn workflow_without_a_worker(refuses: bool) {
     use bedrock_lib::workflow::{Reply, Request};
     let _slots: Vec<NodeHandle> = (0..3)
         .map(|i| {
@@ -1419,59 +1425,73 @@ async fn workflow_without_a_worker() {
         .collect();
     sleep(Duration::from_secs(6)).await;
     let indexed = Arc::new(Index::default());
+    indexed.refuses.store(refuses, Ordering::SeqCst);
     let index = indexed.clone();
     compute(0)
         .spawn(async move {
             let starts = Arc::new(AtomicUsize::new(0));
-            let pause = Arc::new(AtomicBool::new(false));
+            // The host is paused between the first add's alarm and its sending.
             let platform = Arc::new(Platform {
                 index: index.clone(),
                 broken: true,
-                pause: pause.clone(),
+                pause: Arc::new(AtomicBool::new(!refuses)),
                 ..Default::default()
             });
             let sandbox = Arc::new(engine(starts.clone()));
             let host = host("first", Arc::new(SandboxExecutor::new(sandbox, platform)));
-            // Its alarm stops the actor each time, so a call may meet that.
-            let answered = async |request: Request| {
-                for _ in 0..40 {
-                    if let Ok(reply) = call_flow(&host, "tenant", request.clone()).await {
-                        return reply;
-                    }
-                    sleep(Duration::from_millis(500)).await;
-                }
-                panic!("{request:?} never answered");
-            };
-            let create = Request::Create {
-                id: "one".into(),
-                params: "1".into(),
-                success_retention_ms: Some(60_000),
-                error_retention_ms: None,
-            };
             // Another tenant is refused before the Worker is tried.
             let stranger = sent("other", &pb::HttpRequest::default());
             assert_unsupported(
                 host.acquire(&flow()).await.unwrap().request(stranger).await,
                 "no actor namespace flow",
             );
-            assert_eq!(answered(create).await, Reply::Done);
-            // Listed before it ends. The host is then paused between an add's alarm and its sending: the add is as
-            // old as its alarm.
-            pause.store(true, Ordering::SeqCst);
-            for _ in 0..200 {
-                if index.has("add one") && index.oldest.load(Ordering::SeqCst) >= 40_000 {
-                    break;
+            let create = pb::InvokeRequest {
+                payload: serde_json::to_vec(&Request::Create {
+                    id: "one".into(),
+                    params: "1".into(),
+                    success_retention_ms: Some(60_000),
+                    error_retention_ms: None,
+                })
+                .unwrap(),
+                owner: "tenant".into(),
+                rpc: bedrock_lib::workflow::RPC.into(),
+                ..Default::default()
+            };
+            host.acquire(&flow())
+                .await
+                .unwrap()
+                .request(create)
+                .await
+                .unwrap();
+            if !refuses {
+                for _ in 0..200 {
+                    if index.has("add one") {
+                        break;
+                    }
+                    sleep(Duration::from_millis(500)).await;
                 }
-                sleep(Duration::from_millis(500)).await;
+                assert!(index.has("add one"), "never listed");
+                let oldest = index.oldest.load(Ordering::SeqCst);
+                assert!(oldest >= 40_000, "an add looked {oldest} ms old");
+                sleep(Duration::from_secs(30)).await;
+                let adds = index.log.lock().unwrap().len();
+                assert_eq!(adds, 1, "a listed instance added itself again");
             }
-            assert!(index.has("add one"), "never listed");
-            let oldest = index.oldest.load(Ordering::SeqCst);
-            assert!(oldest >= 40_000, "an add looked {oldest} ms old");
-            assert_eq!(answered(Request::Terminate).await, Reply::Done);
-            for _ in 0..400 {
+            // Its alarm stops the actor each time, so a call may meet that.
+            for _ in 0..40 {
+                match call_flow(&host, "tenant", Request::Terminate).await {
+                    Ok(reply) => {
+                        assert_eq!(reply, Reply::Done);
+                        break;
+                    }
+                    Err(_) => sleep(Duration::from_millis(500)).await,
+                }
+            }
+            for _ in 0..600 {
                 match call_flow(&host, "tenant", Request::Status).await {
                     Err(Error::Volume(bedrock_compute::actors::volume::Error::Deleted)) => {
-                        assert!(index.has("add one") && index.has("removed one"));
+                        assert!(index.has("removed one"));
+                        assert_eq!(index.has("add one"), !refuses);
                         assert_eq!(starts.load(Ordering::SeqCst), 0, "a Worker ran");
                         return;
                     }
@@ -1823,7 +1843,10 @@ fn workflow_calls_commit_beside_a_running_step() {
                 // A fresh cluster, whose instance the run above has deleted.
                 let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
                 runtime.set_time_limit(Duration::from_secs(600));
-                runtime.block_on(workflow_without_a_worker());
+                runtime.block_on(workflow_without_a_worker(false));
+                let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
+                runtime.set_time_limit(Duration::from_secs(600));
+                runtime.block_on(workflow_without_a_worker(true));
                 let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
                 runtime.set_time_limit(Duration::from_secs(600));
                 runtime.block_on(workflow_retention_counts_from_its_commit());

@@ -96,6 +96,8 @@ workflow remove-before-deciding KeepsEntry
 workflow late-add-accepted NoGhost
 workflow finish-unlisted-without-alarm EntryComes
 workflow begin-clears-ended-alarm NeverForgotten
+workflow deadline-cuts-retry NoGhost
+workflow unlisted-skips-remove NoGhost
 cell buffered DurableCommit
 cell uncommitted CommittedApply
 cell cas OrderedCAS

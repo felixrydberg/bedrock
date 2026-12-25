@@ -1061,11 +1061,14 @@ impl WorkflowInstance {
 
     /// An alarm: listing and retention (#294), or `run()` on the Worker.
     async fn alarmed(&mut self, at: u64, context: &mut Context<'_>) -> Result<(), Error> {
-        // Read before anything that waits: the index takes no add older than 30 s, which is what keeps one that was
-        // held up, with its host or in it, from bringing back an instance deleted since.
-        let sent_ms = bedrock_lib::wall_ms();
-        let due = self
-            .transaction(|tx| workflow::due(tx, bedrock_lib::wall_ms()))
+        // An add is as old as this transaction's clock. The index takes none older than 30 s, which keeps one that
+        // was held up, with its host or in it, from bringing back an instance deleted since.
+        let (due, sent_ms) = self
+            .transaction(|tx| {
+                let now = bedrock_lib::wall_ms();
+                let (due, alarm) = workflow::due(tx, now)?;
+                Ok(((due, now), alarm))
+            })
             .await?;
         let index = Index {
             services: self.executor.services.clone(),
@@ -1079,11 +1082,23 @@ impl WorkflowInstance {
             Due::Run(entry) => {
                 // Before the Worker: an instance is listed also while its Worker cannot start.
                 let added = entry.map(|entry| tokio::spawn(index.add(entry, sent_ms)));
-                // As a failed wake: the actor stops, and its alarm wakes it again.
-                let ran = self
-                    .worker()
-                    .await
-                    .map_err(|e| Error::Volume(volume::Error::Fenced(e.to_string())))?;
+                let ran = match self.worker().await {
+                    Ok(ran) => ran,
+                    Err(error) => {
+                        // Stored here too, or each retry would add again.
+                        if let Some(added) = added
+                            && matches!(
+                                tokio::time::timeout(LISTED_WAIT, added).await,
+                                Ok(Ok(Ok(())))
+                            )
+                        {
+                            self.transaction(|tx| workflow::listed(tx, bedrock_lib::wall_ms()))
+                                .await?;
+                        }
+                        // As a failed wake: the actor stops, and its alarm wakes it again.
+                        return Err(Error::Volume(volume::Error::Fenced(error.to_string())));
+                    }
+                };
                 if let Some(added) = added {
                     *ran.host.listing() = Some(added);
                 }
