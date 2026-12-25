@@ -2117,6 +2117,56 @@ mod slate {
         println!("one chunk of 64 pages: {gets} gets, {bytes} bytes, {took:?}");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "repro"]
+    async fn repro_ssd() {
+        let name = first_db();
+        let store = Arc::new(Counting::default());
+        let objects: Arc<dyn ObjectStore> = match std::env::var("REPRO_S3") {
+            Ok(endpoint) => bedrock_lib::s3::object_store(&bedrock_lib::s3::S3Config {
+                endpoint,
+                bucket: "bedrock-test".into(),
+                region: "us-east-1".into(),
+                access_key_id: "local".into(),
+                secret_access_key: "local".into(),
+                max_attempts: 3,
+                attempt_timeout_ms: 30_000,
+            })
+            .unwrap(),
+            Err(_) => store.clone(),
+        };
+        let dir = std::env::temp_dir().join(format!("scan-{}", std::process::id()));
+        let plain = Slate::new(objects.clone(), None);
+        let writer = plain.open(&name).await.unwrap();
+        let pages = rows(writer.as_ref(), 1, 60_000, 4096, false).await;
+        writer.close().await.unwrap();
+        let cache = super::super::db::ssd_cache(&dir, 64).await.unwrap();
+        let cached = Slate::new(objects.clone(), Some(cache));
+        for (label, databases) in [("no ssd", &plain), ("ssd", &cached)] {
+            let db = databases.open_reader(&name).await.unwrap().unwrap();
+            let end = KeyRange::prefix(pages.clone()).end.unwrap();
+            for round in 0..3 {
+                let mut start = pages.clone();
+                let mut worst = Duration::ZERO;
+                let began = bedrock_lib::monotonic_now();
+                let mut calls = 0;
+                let gets = store.requests()[1];
+                loop {
+                    let at = bedrock_lib::monotonic_now();
+                    let page = tokio::time::timeout(Duration::from_secs(20), db.page(&start, &end, 1000)).await;
+                    worst = worst.max(at.elapsed());
+                    let Ok(page) = page else { println!("{label} round {round} call {calls}: STUCK"); break };
+                    let (page, more) = page.unwrap();
+                    calls += 1;
+                    if !more { break }
+                    start = [page.last().unwrap().0.as_slice(), &[0]].concat();
+                }
+                println!("{label} round {round}: {calls} calls, {} gets, worst {worst:?}, total {:?}", store.requests()[1] - gets, began.elapsed());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A new range owner opens the same database: no object is copied, the old writer is fenced, and readers see every
     /// actor at its flushed sequence. Closing a reader deletes no data.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
