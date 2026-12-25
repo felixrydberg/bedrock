@@ -1594,7 +1594,7 @@ async fn quicksilver_tenant_resolver_resolves_kv_d1_and_do() {
         class: "Room".into(),
         kind: Kind::Do as i32,
         owner: "tenant-do".into(),
-        region: "eu".into(),
+        region: String::new(),
     };
     qs.state
         .lock()
@@ -1653,7 +1653,7 @@ async fn quicksilver_tenant_resolver_resolves_kv_d1_and_do() {
         class: "Queue".into(),
         kind: Kind::Queue as i32,
         owner: "tenant-do".into(),
-        region: "eu".into(),
+        region: String::new(),
     };
     qs.state.lock().unwrap().put(
         actors::actor_ns_key("do-wrong-kind"),
@@ -1675,7 +1675,7 @@ async fn quicksilver_tenant_resolver_resolves_kv_d1_and_do() {
         class: "Room".into(),
         kind: Kind::Do as i32,
         owner: String::new(),
-        region: "eu".into(),
+        region: String::new(),
     };
     qs.state.lock().unwrap().put(
         actors::actor_ns_key("do-empty-owner"),
@@ -3000,7 +3000,8 @@ async fn kv_cleanup_defers_on_kms_unavailable_and_retries_after_recovery() {
     );
     let awake1 = host1.acquire(&actor).await.unwrap();
 
-    // Write an entry under DEK v1, then backdate its encrypted expiration so cleanup sees it as expired.
+    // Write an unexpired entry under DEK v1, keep its v1 ring, then rotate to v2 and write
+    // another key so META (`m`) is encrypted under v2 while `d/k_exp` stays on v1.
     let put_exp = kv::Request {
         tenant: "tenant-a".into(),
         operation: Some(kv::request::Operation::Write(kv::Write {
@@ -3027,6 +3028,45 @@ async fn kv_cleanup_defers_on_kms_unavailable_and_retries_after_recovery() {
         .decrypt_kv_value(ns_id, b"k_exp", &raw_row)
         .await
         .unwrap();
+
+    env.manager
+        .rotate_dek("tenant-a", "eu", &env.kek, env.sim.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(host1.evict_tenant_region("tenant-a", "eu").await, 1);
+
+    let rust2 = Arc::new(RustExecutor::new([(
+        Kind::Kv,
+        kv_handler(&env.qs.admin, directory.clone()),
+    )]));
+    let host2 = make_host(
+        &env.qs.admin,
+        placement.clone(),
+        crypto.clone(),
+        rust2.clone(),
+        rust2,
+    );
+    let awake2 = host2.acquire(&actor).await.unwrap();
+    let put_v2 = kv::Request {
+        tenant: "tenant-a".into(),
+        operation: Some(kv::request::Operation::Write(kv::Write {
+            changes: vec![kv::put("k_v2", b"warm".to_vec(), None, None, None).unwrap()],
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let rep_v2 = kv::Reply::decode(
+        awake2
+            .invoke(put_v2.encode_to_vec())
+            .await
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(rep_v2.code, 0, "{}", rep_v2.message);
+    wait_for_key_version(&states, &key, b"m", 2).await;
+
+    // Backdate `d/k_exp` (still encrypted under v1), then evict and wake host3 with only v2 cached.
     let mut row = TestKvRow::decode(plain_row.as_slice()).unwrap();
     row.value.as_mut().unwrap().expiration = 1_000_000_000;
     let enc_row = ring_v1
@@ -3041,20 +3081,14 @@ async fn kv_cleanup_defers_on_kms_unavailable_and_retries_after_recovery() {
             .expect("KV actor slot must exist on replica");
         slot.kv.insert(b"d/k_exp".to_vec(), enc_row.clone());
     }
+    assert_eq!(host2.evict_tenant_region("tenant-a", "eu").await, 1);
 
-    // Rotate to DEK v2, evict, and re-acquire with v2 cached while KMS is offline so decrypting v1 in cleanup fails Unavailable.
-    env.manager
-        .rotate_dek("tenant-a", "eu", &env.kek, env.sim.as_ref())
-        .await
-        .unwrap();
-    assert_eq!(host1.evict_tenant_region("tenant-a", "eu").await, 1);
-
-    let rust2 = Arc::new(RustExecutor::new([(
+    let rust3 = Arc::new(RustExecutor::new([(
         Kind::Kv,
         kv_handler(&env.qs.admin, directory),
     )]));
-    let host2 = make_host(&env.qs.admin, placement, crypto, rust2.clone(), rust2);
-    let awake2 = host2.acquire(&actor).await.unwrap();
+    let host3 = make_host(&env.qs.admin, placement, crypto, rust3.clone(), rust3);
+    let awake3 = host3.acquire(&actor).await.unwrap();
     env.sim.set_unavailable(true);
 
     let put_new = kv::Request {
@@ -3066,7 +3100,7 @@ async fn kv_cleanup_defers_on_kms_unavailable_and_retries_after_recovery() {
         ..Default::default()
     };
     let rep2 = kv::Reply::decode(
-        awake2
+        awake3
             .invoke(put_new.encode_to_vec())
             .await
             .unwrap()
@@ -3090,7 +3124,7 @@ async fn kv_cleanup_defers_on_kms_unavailable_and_retries_after_recovery() {
         ..Default::default()
     };
     let compact_rep = kv::Reply::decode(
-        awake2
+        awake3
             .invoke(compact.encode_to_vec())
             .await
             .unwrap()
