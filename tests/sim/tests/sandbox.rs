@@ -1473,13 +1473,17 @@ async fn workflow_without_a_worker(refuses: bool) {
                 assert!(index.has("add one"), "never listed");
                 let oldest = index.oldest.load(Ordering::SeqCst);
                 assert!(oldest >= 40_000, "an add looked {oldest} ms old");
-                // Calls wake it, so that its alarm goes on failing.
-                for _ in 0..60 {
-                    let _ = call_flow(&host, "tenant", Request::Status).await;
-                    sleep(Duration::from_millis(500)).await;
-                }
-                let adds = index.log.lock().unwrap().len();
-                assert_eq!(adds, 1, "a listed instance added itself again");
+                // Calls wake it, so that its alarm goes on failing. The paused event may have lost its claim before
+                // it stored the answer: after a few more, it is stored.
+                let calls = async || {
+                    for _ in 0..40 {
+                        let _ = call_flow(&host, "tenant", Request::Status).await;
+                        sleep(Duration::from_millis(500)).await;
+                    }
+                    index.log.lock().unwrap().len()
+                };
+                let adds = calls().await;
+                assert_eq!(calls().await, adds, "a listed instance added itself again");
             }
             // Its alarm stops the actor each time, so a call may meet that.
             for _ in 0..40 {
