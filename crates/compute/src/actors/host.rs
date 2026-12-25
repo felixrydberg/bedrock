@@ -758,9 +758,8 @@ impl Awake {
             .map_err(|e| Error::Handler(format!("not a workflow call: {e}")))?;
         let storage = self.storage().ok_or_else(|| self.gone())?;
         // An event that takes the gate only after this transaction belongs to the run that it starts.
+        let now = bedrock_lib::wall_ms();
         let run = storage.sql_moving_alarm(None, |tx| {
-            // Read here, after the wait for the storage: a retention counts from its commit.
-            let now = bedrock_lib::wall_ms();
             let (reply, alarm) = crate::sandbox::workflow::call(tx, &call, now)?;
             Ok(((reply, self.instance.try_lock().is_err()), alarm))
         });
