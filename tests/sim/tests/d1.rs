@@ -1016,7 +1016,6 @@ async fn list_instances(client: &Client, hosts: &BTreeMap<String, NodeHandle>) {
 
     let all = [bedrock_gateway::workflows::READ];
     let key = api_key(OWNER, &all, auth::Status::Active).await;
-    let other = api_key(OTHER, &all, auth::Status::Active).await;
     let writer = api_key(
         OWNER,
         &[bedrock_gateway::workflows::WRITE],
