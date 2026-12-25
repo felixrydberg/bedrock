@@ -9,7 +9,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     CARGO_BUILD_JOBS=4 cargo build --release --locked \
       --bin bedrock-api --bin bedrock-relay --bin bedrock-quicksilver --bin bedrock-kv \
       --bin bedrock-cdn --bin bedrock-volume --bin bedrock-gateway --bin bedrock-compute \
-    && mkdir /out && find target/release -maxdepth 1 -name 'bedrock-*' -type f -executable -exec cp {} /out/ \;
+    && mkdir /out && find target/release -maxdepth 1 -name 'bedrock-*' -type f -executable -exec cp {} /out/ \; \
+    && CARGO_BUILD_JOBS=4 cargo build --release --locked -p bedrock-lib --example local-deploy \
+    && cp target/release/examples/local-deploy /out/bedrock-deploy
 
 # The version CI tests against (.github/workflows/ci.yml).
 FROM node:22-bookworm-slim AS workerd

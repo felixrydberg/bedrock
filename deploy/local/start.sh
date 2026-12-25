@@ -37,7 +37,8 @@ ec=(-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650)
 if [ ! -f "$TLS/ca.crt" ]; then
   openssl req -x509 "${ec[@]}" -subj /CN=bedrock-local -keyout "$TLS/ca.key" -out "$TLS/ca.crt" 2>/dev/null
 fi
-for node in "${NODES[@]}"; do
+# `deploy` is no process: bedrock-deploy reads the routing tables as a `compute` member.
+for node in "${NODES[@]}" "deploy compute"; do
   read -r name service _ _ <<<"$node"
   [ -f "$TLS/$name.crt" ] && continue
   openssl req -x509 "${ec[@]}" -CA "$TLS/ca.crt" -CAkey "$TLS/ca.key" -subj "/CN=$name" \
