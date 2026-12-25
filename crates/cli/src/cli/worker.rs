@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use bedrock_lib::actors::Kind;
 use bedrock_lib::cdn::{self, File, Hash, PathRow};
 use bedrock_lib::datasets::capabilities::{CDN, QUICKSILVER};
-use bedrock_lib::deploy::{self, ASSETS, Binding, Deploy, Missing, NAMESPACE, Settings};
+use bedrock_lib::deploy::{self, ASSETS, Binding, Deploy, Missing, NAMESPACE, Settings, State};
 use clap::{Args, Subcommand};
 use prost::Message;
 use serde_json::{Value, json};
@@ -40,7 +40,7 @@ pub enum Deployment {
     /// A deployment's record and assets, and as `ready` whether both CDN holders of each artifact have it: never so in
     /// a cell with one CDN node
     Get { id: String },
-    /// Deletes a deployment that is not active and releases its artifacts
+    /// Deletes a deployment that is not active and releases its artifacts; repeat it if it fails
     Delete { id: String },
 }
 
@@ -305,7 +305,8 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
-/// Hostnames first, so nothing reaches the Worker while its deployments go. Safe to repeat.
+/// Hostnames first, so nothing reaches the Worker while its deployments go. A repeat deletes what is left, except a
+/// deployment whose artifacts were not released: it no longer counts as the Worker's, so the error names it.
 async fn delete(cluster: &Cluster, worker: &str) -> Result<Answer> {
     let rows = records(cluster).await?;
     let found = summaries(&rows).remove(worker);
@@ -320,7 +321,8 @@ async fn delete(cluster: &Cluster, worker: &str) -> Result<Answer> {
     }
     deployer.delete_worker(worker).await?;
     for id in ids("deployments") {
-        release(cluster, &id).await?;
+        (release(cluster, &id).await)
+            .map_err(|e| format!("{e}; finish with `deployment delete {id}`, then repeat this"))?;
     }
     Ok(json!({ "deleted": worker, "was": found }).into())
 }
@@ -379,6 +381,9 @@ async fn stored(cluster: &Cluster, id: &str) -> Result<(Row, deploy::Deployment)
 async fn release(cluster: &Cluster, id: &str) -> Result<u64> {
     let (_, record) = stored(cluster, id).await?;
     let files = artifacts(cluster, id, &record).await?;
+    if files.is_empty() && record.state == State::Deleted as i32 {
+        return Ok(record.cdn_revision);
+    }
     let deployer = cluster.deployer()?;
     Ok(deployer.delete(&record.worker_id, id, &files).await?)
 }

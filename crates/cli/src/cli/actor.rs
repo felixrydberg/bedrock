@@ -36,7 +36,7 @@ pub enum Actor {
         kind: String,
     },
     /// Deletes a Durable Object namespace with every object in it, through the Gateway's API. D1 databases, queues and
-    /// KV namespaces are deleted with `api DELETE`
+    /// KV namespaces are deleted with `api DELETE`; Bedrock has no delete for a workflow's
     Delete {
         namespace: String,
         /// The tenant's API key [default: the config's `api_key`]

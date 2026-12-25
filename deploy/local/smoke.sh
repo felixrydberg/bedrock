@@ -155,7 +155,7 @@ has() {
 
 retry cli status >/dev/null
 has '"node_id": "volume-1"' cli routes volume
-has bedrock_ cli admin gateway /metrics
+has bedrock_ cli admin gateway /metrics --grep bedrock_
 cli raft >/dev/null
 echo "CLI: every process and member is healthy"
 
@@ -181,6 +181,10 @@ retry as_tenant DELETE "d1/database/$db" >/dev/null
 retry cli tenant delete "$tenant" >/dev/null
 retry denied
 refused tenant get "$tenant"
+extra=$(cli key create --permission d1:read | json id)
+retry cli key get "$extra" >/dev/null
+cli key delete "$extra" >/dev/null
+retry refused key get "$extra"
 echo "CLI: a tenant and its key created, revoked, restored and deleted"
 
 expect 1 cli actor invoke "$counter" --name a
@@ -189,8 +193,11 @@ has '"holder": {' cli actor get "$counter" --name a
 has '"key"' cli actor scan "$counter" --name a
 has '"committed"' cli actor get d1 --id "$uuid"
 has '"committed"' cli actor get "$seen"
+has '"key"' cli actor scan d1 --id "$uuid"
 cli actor delete "$counter" >/dev/null
-refused actor get "$counter" --name a
+retry refused actor get "$counter" --name a
+unused=$(cli actor create smoke-app Unused | json namespace)
+retry cli actor delete "$unused" >/dev/null
 echo "CLI: a Durable Object called, inspected and deleted"
 
 first=$(json deployment <"$work/first")
@@ -205,6 +212,11 @@ expect "<h1>smoke $$</h1>" site smoke-site /
 refused deployment delete "$first"
 cli deployment delete "$second" >/dev/null
 has '"state": "deleted"' cli deployment get "$second"
+# Repeats after a failure: of a delete, and of a deploy by its ID.
+cli deployment delete "$second" >/dev/null
+again=$(cli worker deploy smoke-site --assets "$work/assets" --no-activate | json deployment)
+cli worker deploy smoke-site --assets "$work/assets" --no-activate --id "$again" >/dev/null
+has "\"active\": \"$first\"" cli worker get smoke-site
 cli worker route smoke-site "smoke-$$.example" >/dev/null
 routed() { curl -sS --fail-with-body -m 60 -H "host: smoke-$$.example" http://127.0.0.1:8080/; }
 expect "<h1>smoke $$</h1>" routed

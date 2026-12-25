@@ -36,4 +36,5 @@ Preconditions: the local stack runs (`docker compose -f deploy/local/compose.yml
 - The objects inside a Durable Object namespace cannot be listed: name one with `--name` or `--id`.
 - `record put` writes unchecked bytes. A broken `topology/region/*` record stops every actor.
 - Reads come from replicas, so a change can take a moment to show. Compare the `revision` a write printed with the one a read prints.
+- Bedrock has no delete for a workflow namespace, so a tenant that owns one cannot be deleted. `record delete quicksilver infrastructure actor_ns/ID` drops the record and strands its instances' data.
 - The CLI has no commands for Raft membership, drains or topology changes.
