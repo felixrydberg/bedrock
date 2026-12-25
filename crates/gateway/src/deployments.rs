@@ -1,11 +1,18 @@
 //! Public deployment traffic at a cell Gateway (#98 / B-51, `feature-drafts.md` §4 decisions 14 and 17).
 //!
 //! A request's Host names a Worker: `{worker_id}.{deployments_domain}`, or any other hostname through its
-//! `host/{hostname}` record in Quicksilver. The Worker's active pointer is read on every request, so activating another
-//! deployment changes what is served once Quicksilver has it. Everything it leads to is immutable and cached without
-//! invalidation: the live record by deployment ID, path rows (and their absence) by deployment and path, artifacts by
-//! SHA-256. A warm asset request makes one Quicksilver read per lookup and no CDN read.
+//! `host/{hostname}` record in Quicksilver; or it names one deployment (previews, below). The Worker's active pointer is
+//! read on every request, so activating another deployment changes what is served once Quicksilver has it. Everything it
+//! leads to is immutable and cached without invalidation: the live record by deployment ID, path rows (and their absence)
+//! by deployment and path, artifacts by SHA-256. A warm asset request makes one Quicksilver read per lookup and no CDN
+//! read.
 //!
+//! - **Previews** (#301). `{deployment_id}.{deployments_domain}`, with an ID of 32 hex digits ([`deploy::is_id`]), serves
+//!   that live deployment to anyone who has the ID, while its Worker's active one has `preview_urls`. So a rollback brings
+//!   back the earlier deployment's setting, and a Worker without an active deployment has no previews. The previewed
+//!   record is read on every request and never cached here: a deleted deployment is a 404 once Quicksilver has the
+//!   delete. A preview uses its own record's bindings, usually the same D1, KV and queues as the active deployment; Durable
+//!   Objects, cron and queue consumers run the active one's code.
 //! - **Assets** are served here, never through compute: `path/{id}/{path}` read at the record's `cdn_revision`, then
 //!   the artifact from its holders. A published path is the file's name; the request path is its percent-encoding,
 //!   decoded once. A path ending in `/` serves its `index.html`.
@@ -66,6 +73,17 @@ struct Labels {
 }
 
 type Answer = (&'static str, Response);
+
+/// The deployment a request is served from.
+struct Resolved {
+    worker: String,
+    id: String,
+    record: Arc<Deployment>,
+    /// The deployments namespace's, at which the deployment was live.
+    revision: u64,
+    /// Whether it is not its Worker's active deployment.
+    preview: bool,
+}
 
 /// An answer's outcome, kept with the response while [`Sockets::upgrade`] has it.
 #[derive(Clone, Copy)]
@@ -189,32 +207,14 @@ impl Deployments {
             .get(header::IF_NONE_MATCH)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let worker = match subdomain(&hostname, self.domain.as_deref()) {
-            Some(worker) => Some(worker.to_owned()),
-            // An IP literal names no deployment, so a probe by address costs no lookup.
-            None if !hostname.starts_with('[')
-                && hostname.parse::<std::net::IpAddr>().is_err()
-                && deploy::host_key(&hostname).is_ok() =>
-            {
-                deploy::host(&self.client, &hostname).await?
-            }
-            None => None,
-        };
-        let Some(worker) = worker else {
+        let Some(resolved) = self.resolve(&hostname).await? else {
             return Ok(not_found());
         };
-        let Some((id, revision)) = deploy::active_at(&self.client, &worker, 0).await? else {
-            return Ok(not_found());
-        };
-        let Some(record) = self.record(&id, revision).await? else {
-            return Ok(not_found());
-        };
+        let (id, record) = (&resolved.id, &resolved.record);
         let has_worker = record.bundle().is_some();
         let first = record.worker_first.iter().any(|p| route_matches(p, &path));
         if has_worker && (first || !readable) {
-            return self
-                .run(&worker, &id, revision, &record.owner, request)
-                .await;
+            return self.run(resolved, request).await;
         }
         if !readable {
             return Ok((
@@ -223,21 +223,73 @@ impl Deployments {
             ));
         }
         if let Some(row) = self
-            .row(&id, &asset_path(&path), record.cdn_revision)
+            .row(id, &asset_path(&path), record.cdn_revision)
             .await?
         {
             return self.asset(&row, if_none_match.as_deref(), head).await;
         }
         if let Some(fallback) = record.fallback_path() {
-            if let Some(row) = self.row(&id, fallback, record.cdn_revision).await? {
+            if let Some(row) = self.row(id, fallback, record.cdn_revision).await? {
                 return self.asset(&row, if_none_match.as_deref(), head).await;
             }
         } else if record.missing == Missing::Worker as i32 && has_worker {
-            return self
-                .run(&worker, &id, revision, &record.owner, request)
-                .await;
+            return self.run(resolved, request).await;
         }
         Ok(not_found())
+    }
+
+    /// The deployment `hostname` serves: the one it names, or its Worker's active one.
+    async fn resolve(&self, hostname: &str) -> Result<Option<Resolved>, Status> {
+        let worker = match subdomain(hostname, self.domain.as_deref()) {
+            Some(id) if deploy::is_id(id) => return self.preview(id).await,
+            Some(worker) => Some(worker.to_owned()),
+            // An IP literal names no deployment, so a probe by address costs no lookup.
+            None if !hostname.starts_with('[')
+                && hostname.parse::<std::net::IpAddr>().is_err()
+                && deploy::host_key(hostname).is_ok() =>
+            {
+                deploy::host(&self.client, hostname).await?
+            }
+            None => None,
+        };
+        match worker {
+            Some(worker) => self.active(worker, 0).await,
+            None => Ok(None),
+        }
+    }
+
+    /// `worker`'s active deployment at `min_revision` or later.
+    async fn active(&self, worker: String, min_revision: u64) -> Result<Option<Resolved>, Status> {
+        let Some((id, revision)) = deploy::active_at(&self.client, &worker, min_revision).await?
+        else {
+            return Ok(None);
+        };
+        let record = self.record(&id, revision).await?;
+        Ok(record.map(|record| Resolved {
+            worker,
+            id,
+            record,
+            revision,
+            preview: false,
+        }))
+    }
+
+    /// The live deployment `id`, if its Worker's active one has `preview_urls`. Not through [`Self::record`], whose cache
+    /// would keep a deployment that is deleted later.
+    async fn preview(&self, id: &str) -> Result<Option<Resolved>, Status> {
+        let Some((record, revision)) = deploy::get_at(&self.client, id, 0).await? else {
+            return Ok(None);
+        };
+        let active = self.active(record.worker_id.clone(), revision).await?;
+        Ok(active
+            .filter(|active| active.record.preview_urls)
+            .map(|active| Resolved {
+                preview: active.id != id,
+                id: id.to_owned(),
+                record: Arc::new(record),
+                revision,
+                worker: active.worker,
+            }))
     }
 
     /// The live record of `id`, readable from `revision`, where its Worker's active pointer named it.
@@ -255,7 +307,7 @@ impl Deployments {
     }
 
     /// `path`'s row in deployment `id`. Every row exists from `cdn_revision` until the deployment is deleted, so an
-    /// answer, absence included, holds for as long as the deployment can be active.
+    /// answer, absence included, holds for as long as the deployment can be served.
     async fn row(
         &self,
         id: &str,
@@ -364,26 +416,22 @@ impl Deployments {
         Ok(stream.await?.map(Body::from_stream))
     }
 
-    /// Runs `owner`'s deployment `id` of `worker`, whose object may open a WebSocket if `request` asks for one.
-    async fn run(
-        self: &Arc<Self>,
-        worker: &str,
-        id: &str,
-        revision: u64,
-        owner: &str,
-        request: Request,
-    ) -> Result<Answer, Status> {
+    /// Runs `resolved`'s Worker, whose object may open a WebSocket if `request` asks for one.
+    async fn run(self: &Arc<Self>, resolved: Resolved, request: Request) -> Result<Answer, Status> {
         if !upgrades(&request) {
-            return Ok(self.invoke(worker, id, revision, request, None).await?.0);
+            return Ok(self.invoke(&resolved, request, None).await?.0);
         }
         // A deployment without an owner reaches no object, but still has a share of its own.
-        let tenant = if owner.is_empty() { worker } else { owner };
-        let (this, worker, id) = (self.clone(), worker.to_owned(), id.to_owned());
-        let served = self.sockets.upgrade(tenant, request, |request, socket| {
+        let tenant = match resolved.record.owner.as_str() {
+            "" => resolved.worker.clone(),
+            owner => owner.to_owned(),
+        };
+        let this = self.clone();
+        let served = self.sockets.upgrade(&tenant, request, |request, socket| {
             // Boxed as `dyn`, as for `read`.
             let served: BoxFuture<'static, Result<(Response, bool), Status>> =
                 Box::pin(async move {
-                    let served = this.invoke(&worker, &id, revision, request, Some(socket));
+                    let served = this.invoke(&resolved, request, Some(socket));
                     let ((outcome, mut response), accepted) = served.await?;
                     response.extensions_mut().insert(Outcome(outcome));
                     Ok((response, accepted))
@@ -408,13 +456,11 @@ impl Deployments {
         })
     }
 
-    /// Runs deployment `id` of `worker` on a compute host of this cell. Also answers whether an object accepted `socket`
-    /// and the client is to get its 101.
+    /// Runs `resolved`'s Worker on a compute host of this cell. Also answers whether an object accepted `socket` and the
+    /// client is to get its 101.
     async fn invoke(
         &self,
-        worker: &str,
-        id: &str,
-        revision: u64,
+        resolved: &Resolved,
         request: Request,
         socket: Option<pb::SocketConnection>,
     ) -> Result<(Answer, bool), Status> {
@@ -430,10 +476,10 @@ impl Deployments {
             .unwrap_or_default();
         let target = parts.uri.path_and_query().map_or("/", |p| p.as_str());
         let request = pb::WorkerRequest {
-            worker: worker.into(),
-            deployment_id: id.into(),
-            min_revision: revision,
-            preview: false,
+            worker: resolved.worker.clone(),
+            deployment_id: resolved.id.clone(),
+            min_revision: resolved.revision,
+            preview: resolved.preview,
             request: Some(pb::HttpRequest {
                 method: parts.method.as_str().into(),
                 url: format!("http://{host}{target}"),
@@ -451,7 +497,7 @@ impl Deployments {
                 socket: socket.map(Box::new),
             }),
         };
-        let hash = bedrock_lib::placement::hash_of(COMPUTE, "workers", worker.as_bytes());
+        let hash = bedrock_lib::placement::hash_of(COMPUTE, "workers", resolved.worker.as_bytes());
         let dispatch = crate::actors::Dispatch::default();
         let mut last = Status::failed_precondition("no healthy compute host in this cell");
         // After every host failed a request, the next one fetches a newer table: a host may have joined. A hint is kept
@@ -533,6 +579,9 @@ impl Deployments {
                 "unavailable",
                 plain(StatusCode::SERVICE_UNAVAILABLE, "no compute host available"),
             ),
+            // Deleted since its record was read. For the active deployment this only says that the pointer came from a
+            // replica that is behind: its Worker still exists.
+            Code::NotFound if resolved.preview => not_found(),
             _ => ("failed", plain(StatusCode::BAD_GATEWAY, "worker failed")),
         };
         Ok((answer, false))
@@ -624,7 +673,7 @@ pub fn hostname(host: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
 }
 
-/// The Worker a hostname names directly: the single label before `.{domain}`.
+/// The Worker, or the deployment ID ([`deploy::is_id`]), a hostname names directly: the single label before `.{domain}`.
 pub fn subdomain<'a>(hostname: &'a str, domain: Option<&str>) -> Option<&'a str> {
     let label = hostname.strip_suffix(domain?)?.strip_suffix('.')?;
     (!label.is_empty() && !label.contains('.')).then_some(label)
