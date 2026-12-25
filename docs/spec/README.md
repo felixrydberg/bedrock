@@ -184,7 +184,7 @@ record, including `handoff-volume-faulty`, which did not finish locally:
 | `publisher` | 2,965 | 436 | 1 s |
 | `deploy` (2026-12-11) | 48,327 | 11,005 | 1 s |
 | `cron` (2026-12-22) | 75,553 | 19,198 | 2 s |
-| `workflow` (2026-12-24, GitHub runner) | 58,412 | 14,857 | 5 s |
+| `workflow` (2026-12-25, GitHub runner) | 906,409 | 170,292 | 3 s |
 | `restart` (2026-12-23) | 34,509,260 | 13,650,378 | 66 s |
 | `membership` | 17,874,929 | 1,437,600 | 37 s |
 | `handoff` | 396,310,318 | 34,143,510 | 8 min |
