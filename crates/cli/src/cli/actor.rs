@@ -1,5 +1,7 @@
 //! Actors, their namespaces, and what their volume slots hold.
 
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,6 +16,7 @@ use bedrock_lib::{cron, d1, kv, placement, queue};
 use clap::{Args, Subcommand};
 use prost::Message;
 use serde_json::{Value, json};
+use tempfile::NamedTempFile;
 
 use super::cluster::Cluster;
 use super::worker::pair;
@@ -149,7 +152,12 @@ pub async fn actors(
             // Any committed entry is on two slots.
             let best = slots.iter().max_by_key(|(_, state)| state.committed);
             let (member, state) = best.ok_or("no voting slot answered; see `actor get`")?;
-            let (values, more) = scan(cluster, &actor, member, start.into(), limit).await?;
+            let mut values = Vec::new();
+            let more = scan(cluster, &actor, member, start.into(), limit, |page| {
+                values.extend(page);
+                Ok(())
+            })
+            .await?;
             let values: Vec<_> = (values.iter())
                 .filter_map(|v| Some((&v.key, v.value.as_ref()?)))
                 .map(|(key, value)| {
@@ -379,21 +387,21 @@ pub(super) fn agreed(slots: &[(Member, volume::Slot)]) -> Option<(&Member, (u64,
         .max_by_key(|(_, at)| *at)
 }
 
-/// Up to `limit` of the values `member` stores for the actor, and whether more follow.
+/// Gives `each` up to `limit` of the values `member` stores for the actor, a page at a time. Whether more follow.
 async fn scan(
     cluster: &Cluster,
     actor: &volume::Actor,
     member: &Member,
     mut start: Vec<u8>,
-    limit: usize,
-) -> Result<(Vec<volume::Value>, bool)> {
-    let mut values = Vec::new();
+    mut limit: usize,
+    mut each: impl FnMut(Vec<volume::Value>) -> Result<()>,
+) -> Result<bool> {
     let mut more = true;
-    while more && values.len() < limit {
+    while more && limit > 0 {
         let request = volume::ScanRequest {
             actor: Some(actor.clone()),
             start: start.clone(),
-            limit: u32::try_from(limit - values.len()).unwrap_or(u32::MAX),
+            limit: u32::try_from(limit).unwrap_or(u32::MAX),
             min_seq: 0,
         };
         let mut tries = 1;
@@ -424,31 +432,39 @@ async fn scan(
             Some(last) => start = [last.key.as_slice(), &[0]].concat(),
             None => break,
         }
-        values.extend(page.values);
+        limit = limit.saturating_sub(page.values.len());
+        each(page.values)?;
     }
-    Ok((values, more))
+    Ok(more)
 }
 
 async fn export(cluster: &Cluster, target: Target, file: &Path) -> Result<Answer> {
     let (actor, regions, _) = resolve(cluster, target).await?;
+    let failed = |e: io::Error| format!("{}: {e}", file.display());
+    let folder = file.parent().filter(|path| !path.as_os_str().is_empty());
     for _ in 0..SCANS {
         let slots = voting(cluster, &actor, &regions).await?;
         if let Some((member, at)) = agreed(&slots) {
-            // ponytail: the whole database in memory; write each page as it arrives when one is too large for that.
-            let (values, _) = scan(cluster, &actor, member, Vec::new(), usize::MAX).await?;
+            // Beside `file`, which it replaces once complete.
+            let new = NamedTempFile::new_in(folder.unwrap_or(Path::new("."))).map_err(failed)?;
+            let mut database = Database::new(new.as_file());
+            scan(cluster, &actor, member, Vec::new(), usize::MAX, |page| {
+                Ok(database.add(&page).map_err(failed)?)
+            })
+            .await?;
             // A slot also shows what it holds without a quorum, and a write since the first page may have changed only
             // some of those read. Neither happened when the slot is still at the same end and two still agree on it.
             let after = voting(cluster, &actor, &regions).await?;
             let same = |(m, slot): &(Member, volume::Slot)| m == member && end(slot) == Some(at);
             if after.iter().any(same) && agreed(&after).is_some_and(|(_, now)| now == at) {
-                let database = sqlite(&values)?;
-                std::fs::write(file, &database).map_err(|e| format!("{}: {e}", file.display()))?;
+                let size = database.finish()?;
+                new.persist(file).map_err(|e| failed(e.error))?;
                 let body = json!({
                     "id": actor.id,
                     "node_id": member.node_id,
                     "end": at.1,
                     "file": file,
-                    "size": database.len(),
+                    "size": size,
                 });
                 return Ok(body.into());
             }
@@ -461,26 +477,46 @@ async fn export(cluster: &Cluster, target: Target, file: &Path) -> Result<Answer
     )
 }
 
-/// The database file whose pages and size `values` are.
-pub(super) fn sqlite(values: &[volume::Value]) -> Result<Vec<u8>> {
-    let size = (values.iter())
-        .find(|v| v.key == SQLITE_SIZE_KEY)
-        .and_then(|v| v.value.as_deref())
-        .ok_or("the actor stores no SQLite database; see `actor scan`")?;
-    let size = u64::from_be_bytes(size.try_into()?);
-    let mut file = Vec::new();
-    // Pages come in order. One past the size is left from before the database shrank.
-    for value in values.iter().filter(|v| v.key.len() == 4) {
-        let next = u32::try_from(file.len() / SQLITE_PAGE)?.to_be_bytes();
-        if file.len() as u64 == size || value.key != next {
-            break;
+/// An SQLite database written to `file` from an actor's values, which come in key order: its pages, then its size.
+pub(super) struct Database<'a> {
+    file: &'a File,
+    pages: u32,
+    size: Option<u64>,
+}
+
+impl<'a> Database<'a> {
+    pub fn new(file: &'a File) -> Self {
+        Self {
+            file,
+            pages: 0,
+            size: None,
         }
-        file.extend_from_slice(value.value.as_deref().unwrap_or_default());
     }
-    if file.len() as u64 != size {
-        return Err(format!("{size} bytes, but the pages end or break at {}", file.len()).into());
+
+    /// Writes the pages that follow the last one. Any after a gap are left from before the database shrank.
+    pub fn add(&mut self, values: &[volume::Value]) -> io::Result<()> {
+        for value in values {
+            let bytes = value.value.as_deref().unwrap_or_default();
+            if value.key == self.pages.to_be_bytes() && bytes.len() == SQLITE_PAGE {
+                self.file.write_all(bytes)?;
+                self.pages += 1;
+            } else if value.key == SQLITE_SIZE_KEY {
+                self.size = bytes.try_into().ok().map(u64::from_be_bytes);
+            }
+        }
+        Ok(())
     }
-    Ok(file)
+
+    /// Cuts the file to the database's size, and returns that.
+    pub fn finish(self) -> Result<u64> {
+        let size = (self.size).ok_or("the actor stores no SQLite database; see `actor scan`")?;
+        let written = u64::from(self.pages) * SQLITE_PAGE as u64;
+        if written < size {
+            return Err(format!("{size} bytes, but the pages end or break at {written}").into());
+        }
+        self.file.set_len(size)?;
+        Ok(size)
+    }
 }
 
 async fn invoke(

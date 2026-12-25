@@ -214,11 +214,24 @@ fn an_export_is_the_databases_pages_up_to_its_size() {
         let bytes = (pages * SQLITE_PAGE) as u64;
         value(SQLITE_SIZE_KEY, bytes.to_be_bytes().into())
     };
-    let whole = actor::sqlite(&[page(0), page(1), page(2), size(2)]).unwrap();
-    assert_eq!(whole, [[1; SQLITE_PAGE], [2; SQLITE_PAGE]].concat());
-    assert!(actor::sqlite(&[page(0), page(2), size(3)]).is_err());
-    assert!(actor::sqlite(&[page(0), size(2)]).is_err());
-    assert!(actor::sqlite(&[value(b"job/1", b"x".into())]).is_err());
+    let export = |batches: &[&[volume::Value]]| {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut database = actor::Database::new(file.as_file());
+        for values in batches {
+            database.add(values).unwrap();
+        }
+        database.finish().map(|size| {
+            let bytes = std::fs::read(file.path()).unwrap();
+            assert_eq!(bytes.len() as u64, size);
+            bytes
+        })
+    };
+    let whole = [[1; SQLITE_PAGE], [2; SQLITE_PAGE]].concat();
+    let shrunk = export(&[&[page(0)], &[page(1), page(2), page(4), size(2)]]);
+    assert_eq!(shrunk.unwrap(), whole);
+    assert!(export(&[&[page(0), page(2), size(3)]]).is_err());
+    assert!(export(&[&[page(0), size(2)]]).is_err());
+    assert!(export(&[&[value(b"job/1", b"x".into())]]).is_err());
 }
 
 #[test]
