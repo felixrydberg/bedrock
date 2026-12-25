@@ -1,8 +1,11 @@
-use bedrock_lib::actors::{ActorNamespace, Dc, FORMAT_VERSION, Kind, Topology};
+use bedrock_lib::actors::{
+    ActorNamespace, Dc, FORMAT_VERSION, Kind, SQLITE_PAGE, SQLITE_SIZE_KEY, Topology,
+};
 use bedrock_lib::auth::{ApiKey, Status};
 use bedrock_lib::cdn::{Hash, PathRow};
 use bedrock_lib::d1::Database;
 use bedrock_lib::deploy::{Binding, Deployment, Settings, State};
+use bedrock_lib::volume;
 use prost::Message;
 use serde_json::json;
 
@@ -182,6 +185,40 @@ fn a_deployments_files_are_its_assets_and_its_script() {
     assert_eq!(files[1]["path"], json!(null));
     assert_eq!(files[1]["sha256"], script.to_string());
     assert!(files.iter().all(|file| file["worker"] == "site"));
+}
+
+#[test]
+fn an_export_reads_only_what_two_slots_hold() {
+    let slot = |epoch, seq| {
+        let end = Some(volume::LogEnd { seq, epoch });
+        let slot = volume::Slot {
+            end,
+            ..Default::default()
+        };
+        (Default::default(), slot)
+    };
+    let agreed = |slots: &[_]| actor::agreed(slots).map(|(_, end)| end);
+    assert_eq!(agreed(&[slot(2, 9), slot(2, 8), slot(2, 8)]), Some((2, 8)));
+    assert_eq!(agreed(&[slot(2, 9), slot(2, 9), slot(2, 8)]), Some((2, 9)));
+    assert_eq!(agreed(&[slot(1, 9), slot(2, 9), slot(2, 8)]), None);
+}
+
+#[test]
+fn an_export_is_the_databases_pages_up_to_its_size() {
+    let value = |key: &[u8], value: Vec<u8>| volume::Value {
+        key: key.into(),
+        value: Some(value),
+    };
+    let page = |n: u32| value(&n.to_be_bytes(), vec![n as u8 + 1; SQLITE_PAGE]);
+    let size = |pages: usize| {
+        let bytes = (pages * SQLITE_PAGE) as u64;
+        value(SQLITE_SIZE_KEY, bytes.to_be_bytes().into())
+    };
+    let whole = actor::sqlite(&[page(0), page(1), page(2), size(2)]).unwrap();
+    assert_eq!(whole, [[1; SQLITE_PAGE], [2; SQLITE_PAGE]].concat());
+    assert!(actor::sqlite(&[page(0), page(2), size(3)]).is_err());
+    assert!(actor::sqlite(&[page(0), size(2)]).is_err());
+    assert!(actor::sqlite(&[value(b"job/1", b"x".into())]).is_err());
 }
 
 #[test]

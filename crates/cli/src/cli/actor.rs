@@ -1,8 +1,11 @@
 //! Actors, their namespaces, and what their volume slots hold.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use bedrock_lib::actors::{self, ActorId, ActorNamespace, Kind, Regions, SLOTS, Topology};
+use bedrock_lib::actors::{
+    self, ActorId, ActorNamespace, Kind, Regions, SLOTS, SQLITE_PAGE, SQLITE_SIZE_KEY, Topology,
+};
 use bedrock_lib::cdn;
 use bedrock_lib::datasets::capabilities::{QUICKSILVER, VOLUME};
 use bedrock_lib::replication::pb::Member;
@@ -45,7 +48,8 @@ pub enum Actor {
     },
     /// Where an actor is placed, who holds it, and the state of its three slots
     Get(Target),
-    /// The keys and values stored for an actor, from its most advanced slot
+    /// The keys and values stored for an actor, from its most advanced slot. A Durable Object, D1 database or workflow
+    /// stores the pages of an SQLite database: read those with `actor export`
     Scan {
         #[command(flatten)]
         target: Target,
@@ -54,6 +58,14 @@ pub enum Actor {
         start: String,
         #[arg(long, default_value_t = 100)]
         limit: usize,
+    },
+    /// Saves an actor's SQLite database to a file, without waking or changing the actor. What a Durable Object put in
+    /// `ctx.storage` is in the table `_cf_KV`
+    Export {
+        #[command(flatten)]
+        target: Target,
+        /// Replaced if it exists
+        file: PathBuf,
     },
     /// Sends a Durable Object an HTTP request, as its stub's `fetch` does; its answer's body goes to stdout
     Invoke {
@@ -131,7 +143,30 @@ pub async fn actors(
             target,
             start,
             limit,
-        } => scan(cluster, target, start.into(), limit).await,
+        } => {
+            let (actor, regions, _) = resolve(cluster, target).await?;
+            let slots = voting(cluster, &actor, &regions).await?;
+            // Any committed entry is on two slots.
+            let best = slots.iter().max_by_key(|(_, state)| state.committed);
+            let (member, state) = best.ok_or("no voting slot answered; see `actor get`")?;
+            let (values, more) = scan(cluster, &actor, member, start.into(), limit).await?;
+            let values: Vec<_> = (values.iter())
+                .filter_map(|v| Some((&v.key, v.value.as_ref()?)))
+                .map(|(key, value)| {
+                    let shown = (value.len() <= SHOWN).then(|| decode::text(value));
+                    json!({ "key": decode::text(key), "size": value.len(), "value": shown })
+                })
+                .collect();
+            let body = json!({
+                "id": actor.id,
+                "node_id": member.node_id,
+                "committed": state.committed,
+                "values": values,
+                "more": more,
+            });
+            Ok(body.into())
+        }
+        Actor::Export { target, file } => export(cluster, target, &file).await,
         Actor::Invoke {
             target,
             method,
@@ -320,20 +355,38 @@ async fn ask(
     reply.answer.ok_or_else(|| "an empty answer".into())
 }
 
+/// The slots that vote, with their state. A repaired one may not know what it lacks.
+async fn voting(
+    cluster: &Cluster,
+    actor: &volume::Actor,
+    regions: &Regions,
+) -> Result<Vec<(Member, volume::Slot)>> {
+    let slots = slots(cluster, actor, regions).await?.into_iter();
+    let slots = slots.filter_map(|slot| Some((slot.member?, slot.answer.ok()?.slot?)));
+    Ok(slots.filter(|(_, state)| state.voting).collect())
+}
+
+/// The epoch and sequence of the last entry in a slot's log.
+fn end(slot: &volume::Slot) -> Option<(u64, u64)> {
+    slot.end.as_ref().map(|end| (end.epoch, end.seq))
+}
+
+/// The last log end that two slots share, so that everything up to it has its quorum, and one of those slots.
+pub(super) fn agreed(slots: &[(Member, volume::Slot)]) -> Option<(&Member, (u64, u64))> {
+    (slots.iter())
+        .filter_map(|(member, slot)| Some((member, end(slot)?)))
+        .filter(|(_, at)| slots.iter().filter(|(_, s)| end(s) == Some(*at)).count() > 1)
+        .max_by_key(|(_, at)| *at)
+}
+
+/// Up to `limit` of the values `member` stores for the actor, and whether more follow.
 async fn scan(
     cluster: &Cluster,
-    target: Target,
+    actor: &volume::Actor,
+    member: &Member,
     mut start: Vec<u8>,
     limit: usize,
-) -> Result<Answer> {
-    let (actor, regions, _) = resolve(cluster, target).await?;
-    let slots = slots(cluster, &actor, &regions).await?;
-    // Any committed entry is on two slots, and a repaired one may not know what it lacks.
-    let state = |slot: &Slot| slot.answer.as_ref().ok().and_then(|a| a.slot.clone());
-    let best = (slots.iter())
-        .filter_map(|slot| Some((slot.member.as_ref()?, state(slot).filter(|s| s.voting)?)))
-        .max_by_key(|(_, state)| state.committed);
-    let (member, state) = best.ok_or("no voting slot answered; see `actor get`")?;
+) -> Result<(Vec<volume::Value>, bool)> {
     let mut values = Vec::new();
     let mut more = true;
     while more && values.len() < limit {
@@ -373,21 +426,58 @@ async fn scan(
         }
         values.extend(page.values);
     }
-    let values: Vec<_> = (values.iter())
-        .filter_map(|v| Some((&v.key, v.value.as_ref()?)))
-        .map(|(key, value)| {
-            let shown = (value.len() <= SHOWN).then(|| decode::text(value));
-            json!({ "key": decode::text(key), "size": value.len(), "value": shown })
-        })
-        .collect();
-    let body = json!({
-        "id": actor.id,
-        "node_id": member.node_id,
-        "committed": state.committed,
-        "values": values,
-        "more": more,
-    });
-    Ok(body.into())
+    Ok((values, more))
+}
+
+async fn export(cluster: &Cluster, target: Target, file: &Path) -> Result<Answer> {
+    let (actor, regions, _) = resolve(cluster, target).await?;
+    for _ in 0..SCANS {
+        let slots = voting(cluster, &actor, &regions).await?;
+        if let Some((member, at)) = agreed(&slots) {
+            // ponytail: the whole database in memory; write each page as it arrives when one is too large for that.
+            let (values, _) = scan(cluster, &actor, member, Vec::new(), usize::MAX).await?;
+            // A slot also shows what it holds without a quorum, and a write since the first page may have changed only
+            // some of those read. Neither happened when the slot is still at the same end and two still agree on it.
+            let after = voting(cluster, &actor, &regions).await?;
+            let same = |(m, slot): &(Member, volume::Slot)| m == member && end(slot) == Some(at);
+            if after.iter().any(same) && agreed(&after).is_some_and(|(_, now)| now == at) {
+                let database = sqlite(&values)?;
+                std::fs::write(file, &database).map_err(|e| format!("{}: {e}", file.display()))?;
+                let body = json!({
+                    "id": actor.id,
+                    "node_id": member.node_id,
+                    "end": at.1,
+                    "file": file,
+                    "size": database.len(),
+                });
+                return Ok(body.into());
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    Err("the actor kept writing, or no two slots agree on its log; see `actor get`".into())
+}
+
+/// The database file whose pages and size `values` are.
+pub(super) fn sqlite(values: &[volume::Value]) -> Result<Vec<u8>> {
+    let size = (values.iter())
+        .find(|v| v.key == SQLITE_SIZE_KEY)
+        .and_then(|v| v.value.as_deref())
+        .ok_or("the actor stores no SQLite database; see `actor scan`")?;
+    let size = u64::from_be_bytes(size.try_into()?);
+    let mut file = Vec::new();
+    // Pages come in order. One past the size is left from before the database shrank.
+    for value in values.iter().filter(|v| v.key.len() == 4) {
+        let next = u32::try_from(file.len() / SQLITE_PAGE)?.to_be_bytes();
+        if file.len() as u64 == size || value.key != next {
+            break;
+        }
+        file.extend_from_slice(value.value.as_deref().unwrap_or_default());
+    }
+    if file.len() as u64 != size {
+        return Err(format!("{size} bytes, but the pages end or break at {}", file.len()).into());
+    }
+    Ok(file)
 }
 
 async fn invoke(

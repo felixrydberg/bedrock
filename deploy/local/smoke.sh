@@ -192,6 +192,8 @@ expect 1 cli actor invoke "$counter" --name a
 expect 2 cli actor invoke "$counter" --name a
 has '"holder": {' cli actor get "$counter" --name a
 has '"key"' cli actor scan "$counter" --name a
+cli actor export "$counter" --name a "$work/counter.sqlite" >/dev/null
+[ "$(head -c 15 "$work/counter.sqlite")" = "SQLite format 3" ]
 has '"committed"' cli actor get d1 --id "$uuid"
 has '"committed"' cli actor get "$seen"
 has '"key"' cli actor scan d1 --id "$uuid"

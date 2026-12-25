@@ -79,7 +79,7 @@ These take an ID that the commands above print:
 | `bedrock-cli deployment get DEPLOYMENT` | its settings and assets |
 | `bedrock-cli cdn get SHA256` | an asset's or script's bytes |
 | `bedrock-cli actor get NAMESPACE --name /` | who holds the counter of `/`, and its three volume slots |
-| `bedrock-cli actor scan NAMESPACE --name /` | what it stored |
+| `bedrock-cli actor export NAMESPACE --name / FILE` | what it stored, as an SQLite database; `ctx.storage` is its table `_cf_KV` |
 | `bedrock-cli actor invoke NAMESPACE --name /` | its answer to a request |
 | `bedrock-cli actor get d1 --id DATABASE` | the same for a D1 database; also `queue` and `cron` |
 
