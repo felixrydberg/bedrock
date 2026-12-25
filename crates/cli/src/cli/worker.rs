@@ -22,7 +22,7 @@ pub enum Worker {
     /// A Worker's active deployment, hostnames, cron actor and deployments
     Get { worker: String },
     /// Publishes a script, assets or both as a new deployment and activates it
-    Deploy(Upload),
+    Deploy(Box<Upload>),
     /// Makes one of the Worker's deployments active: an earlier one is a rollback
     Activate { worker: String, deployment: String },
     /// Deletes a Worker: its hostnames, cron actor and every deployment. Its Durable Objects stay
@@ -107,7 +107,7 @@ pub async fn workers(
             let found = summaries(&records(cluster).await?).remove(&worker);
             Ok(found.ok_or_else(|| format!("no Worker {worker}"))?.into())
         }
-        Worker::Deploy(upload) => deploy(cluster, upload, acting).await,
+        Worker::Deploy(upload) => deploy(cluster, *upload, acting).await,
         Worker::Activate { worker, deployment } => {
             let revision = cluster.deployer()?.activate(&worker, &deployment).await?;
             Ok(json!({ "worker": worker, "active": deployment, "revision": revision }).into())
