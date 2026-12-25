@@ -2794,7 +2794,8 @@ async fn sql_until_interrupts_on_decrypt_meta_and_decrypt_page_timeout() {
             host.acquire(&actor).await.unwrap();
             assert_eq!(gated.calls.load(Ordering::SeqCst), 1);
             let storage = storages.lock().unwrap()[&actor.id].clone();
-            let at = tokio::time::Instant::now() + Duration::from_millis(150);
+            let deadline_offset = Duration::from_secs(30);
+            let at = tokio::time::Instant::now() + deadline_offset;
             let task = tokio::spawn(async move {
                 storage
                     .sql_until(at, |tx| {
@@ -2806,10 +2807,17 @@ async fn sql_until_interrupts_on_decrypt_meta_and_decrypt_page_timeout() {
             tokio::time::timeout(Duration::from_secs(5), entered.notified())
                 .await
                 .expect("sql_until must reach the gated v1 unwrap before timing out");
+            assert!(
+                !task.is_finished(),
+                "sql_until must remain pending while the v1 unwrap gate is closed"
+            );
+            tokio::time::pause();
+            tokio::time::advance(deadline_offset + Duration::from_secs(1)).await;
             let res = tokio::time::timeout(Duration::from_secs(5), task)
                 .await
                 .expect("sql_until must interrupt at its deadline without releasing the gate")
                 .unwrap();
+            tokio::time::resume();
             assert_eq!(gated.calls.load(Ordering::SeqCst), 2);
             release.notify_waiters();
             res.unwrap_err().sqlite_error_code()
