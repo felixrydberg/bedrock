@@ -470,6 +470,11 @@ impl Drop for AlarmTimer {
 async fn cleanup(awake: &Awake, storage: Storage, timer: AlarmTimer) {
     timer.stop().await;
     drop(awake.stop().await);
+    // A workflow's calls beside the gate hold the storage until they are answered (#281). Every other event is refused at
+    // the gate by now.
+    while awake.busy.load(Ordering::Relaxed) > 0 {
+        sleep(Duration::from_millis(10)).await;
+    }
     // A healthy writer releases even after a local handler failed. A fenced writer refuses.
     release(storage).await;
 }
@@ -601,6 +606,15 @@ impl Awake {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+    /// The answer to an event that finds no storage.
+    fn gone(&self) -> Error {
+        match self.moved.get() {
+            Some(holder) => Error::Redirect(holder.clone()),
+            None => Error::Volume(volume::Error::Fenced(
+                "the instance no longer serves".into(),
+            )),
+        }
     }
     /// Stops serving.
     fn take(&self) -> Option<Storage> {
@@ -740,9 +754,7 @@ impl Awake {
         }
         let call = serde_json::from_slice(&request.payload)
             .map_err(|e| Error::Handler(format!("not a workflow call: {e}")))?;
-        let storage = self
-            .storage()
-            .ok_or_else(|| fenced("the instance no longer serves"))?;
+        let storage = self.storage().ok_or_else(|| self.gone())?;
         let now = bedrock_lib::wall_ms();
         // An event that takes the gate only after this transaction belongs to the run that it starts.
         let run = storage.sql_moving_alarm(None, |tx| {
@@ -877,12 +889,7 @@ impl Awake {
                         }
                     }
                 }
-                _ => Err(match self.moved.get() {
-                    Some(holder) => Error::Redirect(holder.clone()),
-                    None => Error::Volume(volume::Error::Fenced(
-                        "the instance no longer serves".into(),
-                    )),
-                }),
+                _ => Err(self.gone()),
             };
             // Before the gate opens: a queued event must not run on an instance a stopped handler may still change.
             if matches!(result, Err(Error::Volume(_) | Error::Limit(_))) {

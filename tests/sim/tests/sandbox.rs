@@ -12,7 +12,8 @@
 //! - An awake object restarts on a newly active deployment between two events, under the same claim: no event runs on
 //!   the old bundle after it, no acknowledged write is lost, and nothing runs while the new one cannot start (#189).
 //! - A workflow instance's calls commit beside its running step: a pause lets it finish, a restart or end stops it, and
-//!   an accepted event outlives the host (#281).
+//!   an accepted event outlives the host (#281). A host that stops normally answers or redirects each call, loses none it
+//!   accepted, and releases the instance.
 //! - A seed replays its trace.
 #![cfg(madsim)]
 
@@ -1295,9 +1296,14 @@ fn engine(starts: Arc<AtomicUsize>) -> TestSandbox {
                 let take =
                     json!({"do": "take", "key": "w", "type": "x", "wake": day, "late": "late"});
                 let taken = commit(&*host, take).await?;
+                let unread = sql(&*host, &["SELECT count(*) FROM events"]).await?;
                 let end = match &taken["output"] {
                     serde_json::Value::Null => json!({"do": "wait", "wake": day, "types": ["x"]}),
-                    output => json!({"do": "finish", "output": output}),
+                    output => {
+                        let output =
+                            format!("[{},{}]", unread[0]["rows"][0][0], output.as_str().unwrap());
+                        json!({"do": "finish", "output": output})
+                    }
                 };
                 commit(&*host, end).await?;
                 done
@@ -1446,11 +1452,74 @@ async fn workflow_calls() {
         .await
         .unwrap();
     Handle::current().kill(first.id());
-    compute(1)
+    let (second, start) = (compute(1), serving.clone());
+    let accepted = second
         .spawn(async move {
-            let host = serving("second");
+            let host = start("second");
+            let run = |request| call(&host, "tenant", request);
             let output = until(&host, "complete").await;
             assert!(output.contains(r#"["payload",3]"#), "{output}");
+
+            // Stopped normally while calls commit. Paused, so that no event holds the gate and the stop meets only them.
+            run(Request::Restart).await.unwrap();
+            until(&host, "waiting").await;
+            run(Request::Pause).await.unwrap();
+            assert_eq!(status(&host).await.0, "paused");
+            let early = host.acquire(&flow()).await.unwrap();
+            let sender = async || {
+                for accepted in 0.. {
+                    match run(event("4")).await {
+                        Ok(reply) => assert_eq!(reply, Reply::Done),
+                        Err(Error::Redirect(_)) => return accepted,
+                        Err(error) => panic!("neither accepted nor redirected: {error}"),
+                    }
+                }
+                unreachable!()
+            };
+            let stop = async {
+                sleep(Duration::from_millis(200)).await;
+                let stopping = bedrock_lib::monotonic_now();
+                host.stop().await;
+                assert!(
+                    stopping.elapsed() < Duration::from_secs(2),
+                    "it did not drain"
+                );
+            };
+            let (accepted, ()) = futures_util::join!(
+                futures_util::future::join_all((0..8).map(|_| sender())),
+                stop
+            );
+            // One that had the actor before the stop, and calls it after the release.
+            let late = pb::InvokeRequest {
+                payload: serde_json::to_vec(&event("4")).unwrap(),
+                owner: "tenant".into(),
+                rpc: RPC.into(),
+                ..Default::default()
+            };
+            let late = early.request(late).await;
+            assert!(matches!(late, Err(Error::Redirect(_))), "{late:?}");
+            accepted.into_iter().sum::<u64>()
+        })
+        .await
+        .unwrap();
+    assert!(accepted > 8, "only {accepted} events were sent");
+    Handle::current().kill(second.id());
+    compute(2)
+        .spawn(async move {
+            let host = serving("third");
+            let waking = bedrock_lib::monotonic_now();
+            call(&host, "tenant", Request::Resume).await.unwrap();
+            let woke = waking.elapsed();
+            assert!(
+                woke < Duration::from_secs(2),
+                "it waited {woke:?} for the lease"
+            );
+            let output = until(&host, "complete").await;
+            let unread = accepted - 1;
+            assert!(
+                output.starts_with(&format!("[{unread},")),
+                "{accepted} sent: {output}"
+            );
         })
         .await
         .unwrap();
