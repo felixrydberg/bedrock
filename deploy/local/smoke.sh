@@ -212,15 +212,15 @@ has '"index.html"' retry cli deployment get "$second"
 hash=$(sha256sum "$work/assets/blob.bin" | cut -d ' ' -f 1)
 has "$hash" cli cdn list smoke-site
 cli cdn get "$hash" | cmp - "$work/assets/blob.bin"
-cli worker activate smoke-site "$first" >/dev/null
+cli worker deploy smoke-site "$first" >/dev/null
 expect "<h1>smoke $$</h1>" site smoke-site /
 refused deployment delete "$first"
 cli deployment delete "$second" >/dev/null
 has '"state": "deleted"' cli deployment get "$second"
 # Repeats after a failure: of a delete, and of a deploy by its ID.
 cli deployment delete "$second" >/dev/null
-again=$(cli worker deploy smoke-site --assets "$work/assets" --no-activate | json deployment)
-cli worker deploy smoke-site --assets "$work/assets" --no-activate --id "$again" >/dev/null
+again=$(cli worker deploy smoke-site --assets "$work/assets" --upload-only | json deployment)
+cli worker deploy smoke-site --assets "$work/assets" --upload-only --id "$again" >/dev/null
 has "\"active\": \"$first\"" cli worker get smoke-site
 cli worker route smoke-site "smoke-$$.example" >/dev/null
 routed() { curl -sS --fail-with-body -m 60 -H "host: smoke-$$.example" http://127.0.0.1:8080/; }

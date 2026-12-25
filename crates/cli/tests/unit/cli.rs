@@ -18,6 +18,17 @@ fn arguments_are_consistent() {
 }
 
 #[test]
+fn a_worker_deploys_an_earlier_deployment_or_an_upload() {
+    let parse = |arguments: &str| {
+        let line = format!("bedrock-cli worker deploy site {arguments}");
+        parser().try_get_matches_from(line.split_whitespace())
+    };
+    assert!(parse("d1").is_ok());
+    assert!(parse("--assets public --upload-only").is_ok());
+    assert!(parse("d1 --assets public").is_err());
+}
+
+#[test]
 fn help_lists_the_commands_of_every_group() {
     let help = parser().render_help().to_string();
     for command in [

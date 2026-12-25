@@ -25,10 +25,9 @@ pub enum Worker {
     List,
     /// A Worker's active deployment, hostnames, cron actor and deployments, oldest first
     Get { worker: String },
-    /// Uploads a script, assets or both as a new deployment and makes it live, at `{worker}.{the Gateway's domain}`
+    /// Uploads a script, assets or both as a new deployment and serves it, at `{worker}.{the Gateway's domain}`. With the
+    /// ID of an earlier deployment, serves that one again: a rollback
     Deploy(Box<Upload>),
-    /// Makes one of the Worker's deployments active: an earlier one is a rollback
-    Activate { worker: String, deployment: String },
     /// Deletes a Worker: its hostnames, cron actor and every deployment. Its Durable Objects stay
     Delete { worker: String },
     /// Also serves a deployed Worker at another hostname, such as your own domain; uploads nothing
@@ -60,6 +59,12 @@ pub enum Cdn {
 pub struct Upload {
     /// The Worker's name; a new one is created
     pub(super) worker: String,
+    /// One of the Worker's deployments, to serve again without an upload
+    #[arg(conflicts_with_all = [
+        "script", "assets", "assets_binding", "kv", "d1", "queue", "durable_object", "workflow", "var", "cron",
+        "compatibility_date", "id", "upload_only",
+    ])]
+    pub(super) deployment: Option<String>,
     /// The Worker's bundled ES module
     #[arg(long, value_name = "FILE")]
     pub(super) script: Option<PathBuf>,
@@ -96,9 +101,9 @@ pub struct Upload {
     /// The deployment's ID, to repeat a deploy that failed [default: a new one]
     #[arg(long)]
     pub(super) id: Option<String>,
-    /// Leaves the active deployment as it is
+    /// Uploads the deployment without serving it
     #[arg(long)]
-    pub(super) no_activate: bool,
+    pub(super) upload_only: bool,
     /// What only a Wrangler configuration says.
     #[arg(skip)]
     pub(super) wrangler: Option<Extra>,
@@ -130,10 +135,15 @@ pub async fn workers(
             let found = summaries(&records(cluster).await?).remove(&worker);
             Ok(found.ok_or_else(|| format!("no Worker {worker}"))?.into())
         }
-        Worker::Deploy(upload) => deploy(cluster, *upload, acting).await,
-        Worker::Activate { worker, deployment } => {
-            let revision = cluster.deployer()?.activate(&worker, &deployment).await?;
-            Ok(json!({ "worker": worker, "active": deployment, "revision": revision }).into())
+        Worker::Deploy(upload) => {
+            let Some(id) = &upload.deployment else {
+                return deploy(cluster, *upload, acting).await;
+            };
+            let worker = &upload.worker;
+            let revision = cluster.deployer()?.activate(worker, id).await?;
+            let body =
+                json!({ "worker": worker, "deployment": id, "active": true, "revision": revision });
+            Ok(body.into())
         }
         Worker::Delete { worker } => delete(cluster, &worker).await,
         Worker::Route { worker, hostname } => {
@@ -320,7 +330,9 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
         assets(root, root, &mut files)?;
     }
     if files.is_empty() {
-        return Err("nothing to deploy: pass --script, --assets or both".into());
+        return Err(
+            "nothing to deploy: pass --script, --assets or both, or a deployment's ID".into(),
+        );
     }
 
     let created = match &wrangler {
@@ -416,7 +428,7 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
         },
         files: &files,
         wait: None,
-        activate: !upload.no_activate,
+        activate: !upload.upload_only,
     };
     let revision = (cluster.deployer()?.deploy(request).await)
         .map_err(|e| format!("deployment {id}: {e}; repeat it with --id {id}"))?;
@@ -427,7 +439,7 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
     let body = json!({
         "worker": worker,
         "deployment": id,
-        "active": !upload.no_activate,
+        "active": !upload.upload_only,
         "files": files.iter().map(|f| json!({
             "path": f.path,
             "sha256": f.sha256.to_string(),

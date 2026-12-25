@@ -98,7 +98,7 @@ bedrock-cli tenant delete acme
 
 | Command | Does |
 |---|---|
-| `bedrock-cli worker activate WORKER DEPLOYMENT` | rolls back, or forward |
+| `bedrock-cli worker deploy WORKER DEPLOYMENT` | serves an earlier deployment again (a rollback), or a later one |
 | `bedrock-cli deployment delete DEPLOYMENT` | deletes one that is not active |
 | `bedrock-cli key create --permission d1:read` | issues another API key |
 | `bedrock-cli key update KEY --revoked true` | revokes it |
