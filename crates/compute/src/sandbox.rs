@@ -1132,6 +1132,10 @@ impl Instance for WorkflowInstance {
     async fn event(&mut self, event: Event, context: &mut Context<'_>) -> Result<Vec<u8>, Error> {
         match event {
             Event::Alarm(at) => self.alarmed(at, context).await.map(|()| Vec::new()),
+            // Before the load: another tenant never learns whether the Worker starts.
+            Event::Request(request) if request.owner != self.owner => {
+                Err(no_namespace(&self.actor.namespace))
+            }
             event => Box::pin(self.worker().await?.event(event, context)).await,
         }
     }

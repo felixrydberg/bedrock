@@ -1434,6 +1434,12 @@ async fn workflow_without_a_worker() {
                 success_retention_ms: Some(60_000),
                 error_retention_ms: None,
             };
+            // Another tenant is refused before the Worker is tried.
+            let stranger = sent("other", &pb::HttpRequest::default());
+            assert_unsupported(
+                host.acquire(&flow()).await.unwrap().request(stranger).await,
+                "no actor namespace flow",
+            );
             assert_eq!(answered(create).await, Reply::Done);
             assert_eq!(answered(Request::Terminate).await, Reply::Done);
             for _ in 0..400 {
