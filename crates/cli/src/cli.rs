@@ -22,6 +22,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use bedrock_lib::datasets::capabilities;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde_json::{Value, json};
 
@@ -123,10 +124,11 @@ enum Command {
 
 #[derive(Subcommand)]
 enum Record {
-    /// Every record, decoded
+    /// Every record of a namespace, decoded, or without NAMESPACE the names of the dataset's namespaces
     List {
+        /// `quicksilver`, `auth` or `cdn`
         dataset: String,
-        namespace: String,
+        namespace: Option<String>,
         #[arg(default_value = "")]
         prefix: String,
     },
@@ -397,6 +399,16 @@ async fn record(cluster: &Cluster, command: Record) -> Result<Answer> {
             namespace,
             prefix,
         } => {
+            let Some(namespace) = namespace else {
+                let namespaces = capabilities::namespaces(&dataset);
+                if namespaces.is_empty() {
+                    return Err(format!(
+                        "no records in {dataset}: use quicksilver, auth or cdn, or `api GET storage/kv/namespaces` for KV"
+                    )
+                    .into());
+                }
+                return Ok(json!({ "dataset": dataset, "namespaces": namespaces }).into());
+            };
             let (revision, rows) = cluster.rows(&dataset, &namespace, &prefix).await?;
             let rows: Vec<_> = rows.into_iter().map(Value::from).collect();
             Ok(json!({ "revision": revision, "records": rows }).into())

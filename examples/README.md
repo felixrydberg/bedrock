@@ -63,6 +63,7 @@ bedrock-cli key list
 bedrock-cli routes volume
 bedrock-cli raft
 bedrock-cli admin gateway /metrics --grep bedrock_
+bedrock-cli record list quicksilver
 bedrock-cli record list quicksilver infrastructure
 bedrock-cli record list quicksilver deployments
 bedrock-cli record list auth keys
