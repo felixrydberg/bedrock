@@ -311,7 +311,7 @@ impl bedrock_compute::sandbox::Services for Published {
         worker: &str,
         id: &str,
         min_revision: u64,
-    ) -> Result<Deployment, bedrock_compute::runtime::Error> {
+    ) -> Result<(Deployment, u64), bedrock_compute::runtime::Error> {
         self.inner.deployment(worker, id, min_revision).await
     }
     async fn bundle(&self, hash: &Hash) -> Result<Bytes, bedrock_compute::runtime::Error> {

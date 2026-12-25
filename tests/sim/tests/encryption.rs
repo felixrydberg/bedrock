@@ -458,8 +458,8 @@ impl Services for TestServices {
         Ok(("dep-1".into(), 1))
     }
 
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
-        Ok(self.deployment.lock().unwrap().clone())
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(Deployment, u64), Error> {
+        Ok((self.deployment.lock().unwrap().clone(), 0))
     }
 
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {

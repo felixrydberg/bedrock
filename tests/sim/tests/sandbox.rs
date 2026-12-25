@@ -165,7 +165,7 @@ impl Services for Platform {
             id => Ok((id.into(), revision as u64)),
         }
     }
-    async fn deployment(&self, worker: &str, id: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, worker: &str, id: &str, _: u64) -> Result<(Deployment, u64), Error> {
         let owner = match worker {
             "w" | "peer" => "tenant",
             "intruder" => "other",
@@ -223,7 +223,7 @@ impl Services for Platform {
             owner: owner.into(),
             ..Default::default()
         };
-        Ok(record)
+        Ok((record, 0))
     }
     async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
         let bundles = [BUNDLE, NEW, b"broken"];

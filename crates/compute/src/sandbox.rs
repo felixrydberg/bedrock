@@ -470,7 +470,7 @@ pub trait Services: Send + Sync {
         worker: &str,
         id: &str,
         min_revision: u64,
-    ) -> Result<Deployment, Error>;
+    ) -> Result<(Deployment, u64), Error>;
     /// `path`'s row in deployment `id`, readable from `cdn_revision`, or `None` when it has none.
     async fn path_row(
         &self,
@@ -573,11 +573,11 @@ impl Services for ClientServices {
         worker: &str,
         id: &str,
         min_revision: u64,
-    ) -> Result<Deployment, Error> {
-        deploy::get(&self.client, id, min_revision)
+    ) -> Result<(Deployment, u64), Error> {
+        deploy::get_at(&self.client, id, min_revision)
             .await
             .map_err(unavailable)?
-            .filter(|record| record.worker_id == worker)
+            .filter(|(record, _)| record.worker_id == worker)
             .ok_or_else(|| {
                 Error::Unsupported(format!("no live deployment {id} of Worker {worker}"))
             })
@@ -841,7 +841,7 @@ impl SandboxExecutor {
         if id.is_empty() {
             (id, revision) = self.services.active(worker, revision).await?;
         }
-        let deployment = self.services.deployment(worker, &id, revision).await?;
+        let (deployment, read_revision) = self.services.deployment(worker, &id, revision).await?;
         // Before anything of it is read or launched.
         if owner.is_some_and(|owner| owner != deployment.owner) {
             return Err(Error::Unsupported(format!(
@@ -892,7 +892,7 @@ impl SandboxExecutor {
                             &deployment.owner,
                             worker,
                             settings.secrets_version,
-                            revision,
+                            revision.max(read_revision),
                         )
                         .await
                         .map_err(|err| crypto_error(worker, err))?;

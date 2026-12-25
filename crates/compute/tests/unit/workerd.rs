@@ -1113,7 +1113,7 @@ impl Services for Streamed {
     async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(Deployment, u64), Error> {
         unreachable!()
     }
     async fn path_row(&self, _: &str, path: &str, _: u64) -> Result<Option<PathRow>, Error> {
@@ -1203,7 +1203,7 @@ impl Services for Objects {
     async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(Deployment, u64), Error> {
         unreachable!()
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
@@ -1255,7 +1255,7 @@ impl Services for Sent {
     async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
         unreachable!()
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(Deployment, u64), Error> {
         unreachable!()
     }
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {

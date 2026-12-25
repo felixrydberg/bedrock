@@ -121,8 +121,8 @@ impl Services for Platform {
             .ok_or_else(|| Error::Unsupported("no active deployment".into()))
     }
 
-    async fn deployment(&self, _: &str, id: &str, at: u64) -> Result<Deployment, Error> {
-        deploy::get(&self.0, id, at)
+    async fn deployment(&self, _: &str, id: &str, at: u64) -> Result<(Deployment, u64), Error> {
+        deploy::get_at(&self.0, id, at)
             .await
             .map_err(|status| Error::Handler(status.to_string()))?
             .ok_or_else(|| Error::Unsupported("no live deployment".into()))

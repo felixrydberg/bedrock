@@ -248,8 +248,11 @@ impl Services for TestServices {
         ))
     }
 
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
-        Ok(self.deployment.lock().unwrap().clone())
+    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(Deployment, u64), Error> {
+        Ok((
+            self.deployment.lock().unwrap().clone(),
+            self.deployment_revision.load(Ordering::SeqCst),
+        ))
     }
 
     async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
@@ -587,7 +590,7 @@ async fn deployment_revision_passed_to_secret_resolver_on_zero_min_revision() {
     let resolver = Arc::new(WorkerSecretResolver::new(
         caught_up,
         Arc::new(DekCache::new(DekCacheConfig::default())),
-        providers,
+        providers.clone(),
         "eu",
     ));
     let services = Arc::new(TestServices {
@@ -607,6 +610,54 @@ async fn deployment_revision_passed_to_secret_resolver_on_zero_min_revision() {
             .map(String::as_str),
         Some("fresh-secret")
     );
+
+    // Pinned deployment ID with request revision 0 also uses the deployment's read revision.
+    let mut behind_state = bulks.0.lock().unwrap();
+    behind_state.revision = 1;
+    drop(behind_state);
+    let fresh_admin2 = Admin::new();
+    let fresh_holder_addr2 = serve(tonic::transport::Server::builder().add_service(
+        rep_pb::reads_server::ReadsServer::new(TestHolder {
+            state: bulks.0.clone(),
+        }),
+    ))
+    .await;
+    let fresh_relay_addr2 = serve(tonic::transport::Server::builder().add_service(
+        rep_pb::relay_server::RelayServer::new(TestRelay {
+            table: routes_reply(&fresh_holder_addr2),
+        }),
+    ))
+    .await;
+    let behind_client = Arc::new(Client::new(
+        &fresh_admin2,
+        Arc::new(Peers::new(&fresh_admin2)),
+        vec![fresh_relay_addr2],
+        "fd-1".into(),
+    ));
+    let resolver2 = Arc::new(WorkerSecretResolver::new(
+        behind_client,
+        Arc::new(DekCache::new(DekCacheConfig::default())),
+        providers,
+        "eu",
+    ));
+    let services2 = Arc::new(TestServices {
+        deployment: Mutex::new(deployment_with(&Settings {
+            secrets_version: 1,
+            ..Default::default()
+        })),
+        deployment_revision: AtomicU64::new(5),
+    });
+    let executor2 = SandboxExecutor::new(sandbox, services2, resolver2);
+    let pinned_spec = ExecutionSpec::Worker {
+        worker: "w1".into(),
+        deployment: "dep-1".into(),
+        revision: 0,
+        owner: None,
+    };
+    assert!(matches!(
+        executor2.start(pinned_spec).await,
+        Err(Error::Handler(_))
+    ));
 }
 
 #[tokio::test]

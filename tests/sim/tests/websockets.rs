@@ -762,8 +762,13 @@ mod handlers {
             let at = self.0.load(Ordering::SeqCst);
             Ok((at.to_string(), at as u64 + 1))
         }
-        async fn deployment(&self, worker: &str, id: &str, _: u64) -> Result<Deployment, Error> {
-            Ok(deployment(worker, id))
+        async fn deployment(
+            &self,
+            worker: &str,
+            id: &str,
+            _: u64,
+        ) -> Result<(Deployment, u64), Error> {
+            Ok((deployment(worker, id), 0))
         }
         async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
             let bundle = BUNDLES.into_iter().find(|code| Hash::of(code) == *hash);

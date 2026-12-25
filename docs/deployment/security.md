@@ -308,11 +308,12 @@ encrypt, decrypt, and re-encrypt on that key:
 ```
 
 Revoking or disabling the key causes future AWS KMS unwrap requests to return `DisabledException` or
-`AccessDeniedException`, which Bedrock maps to `CryptoError::Revoked` and fails closed on cold wakes and after DEK cache
-expiry. Disabling an AWS KMS key alone does not immediately evict already-awake actors or live Worker sandboxes; to stop
-already-awake actors within the revocation poll interval, revoke the tenant key record in Quicksilver via
-`POST /control/tenants/{tenant_id}/keys/{region}/revoke`. Already-loaded Worker sandboxes retain their injected `env`
-until restarted or evicted.
+`AccessDeniedException`, which Bedrock maps to `CryptoError::Revoked` and fails closed on requests that require an
+unwrap. Cached DEKs or derived subkeys can still serve access without calling KMS, so disabling the key stops access at
+the next required unwrap (such as a cold wake or after DEK cache expiry). Disabling an AWS KMS key alone does not
+immediately evict already-awake actors or live Worker sandboxes; to stop already-awake actors within the revocation poll
+interval, revoke the tenant key record in Quicksilver via `POST /control/tenants/{tenant_id}/keys/{region}/revoke`.
+Already-loaded Worker sandboxes retain their injected `env` until restarted or evicted.
 
 ### Encryption metrics
 

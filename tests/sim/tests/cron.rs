@@ -146,7 +146,7 @@ impl Services for Platform {
             .ok_or_else(|| Error::Unsupported("no active deployment".into()))
     }
 
-    async fn deployment(&self, _: &str, id: &str, at: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, _: &str, id: &str, at: u64) -> Result<(Deployment, u64), Error> {
         let failed = |status: tonic::Status| Error::Handler(status.to_string());
         let overtaken = std::mem::take(&mut self.1.lock().unwrap().overtaken);
         if overtaken {
@@ -154,7 +154,7 @@ impl Services for Platform {
             sleep(Duration::from_secs(1)).await;
         }
         self.1.lock().unwrap().started.push(id.to_owned());
-        deploy::get(&self.0, id, at)
+        deploy::get_at(&self.0, id, at)
             .await
             .map_err(failed)?
             .ok_or_else(|| Error::Unsupported("no live deployment".into()))

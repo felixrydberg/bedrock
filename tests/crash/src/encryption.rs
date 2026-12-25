@@ -390,7 +390,7 @@ impl RocksVolumeCluster {
         panic!("timed out waiting for raw key {raw_key:?} on all 3 RocksDB slots");
     }
 
-    async fn wait_for_value_change_on_quorum(&self, raw_key: &[u8], previous: &[u8]) -> Vec<u8> {
+    async fn wait_for_value_change_on_all_slots(&self, raw_key: &[u8], previous: &[u8]) -> Vec<u8> {
         let mut last_changed = 0usize;
         for _ in 0..250 {
             let mut changed_value = None;
@@ -410,13 +410,14 @@ impl RocksVolumeCluster {
                 }
             }
             last_changed = changed;
-            if changed >= 2 {
-                return changed_value.expect("changed >= 2");
+            if changed == self.engines.len() {
+                return changed_value.expect("changed == engines.len()");
             }
             sleep(Duration::from_millis(20)).await;
         }
         panic!(
-            "timed out waiting for updated ciphertext on quorum (changed={last_changed}/3) for key {raw_key:?}"
+            "timed out waiting for updated ciphertext on all slots (changed={last_changed}/{}) for key {raw_key:?}",
+            self.engines.len()
         );
     }
 
@@ -815,8 +816,9 @@ pub async fn rocksdb_encryption_crash_child() {
         .wait_for_key_on_all_slots(&raw_overlay_key(&kv_actor, b"d/beta"))
         .await;
 
-    // Signal readiness to parent and block forever so Store/RocksDbAdapter are never dropped cleanly.
-    println!("{READY_MARKER}");
+    // Signal readiness to parent on its own line (libtest may prefix stdout with the test name)
+    // and block forever so Store/RocksDbAdapter are never dropped cleanly.
+    println!("\n{READY_MARKER}");
     std::io::stdout().flush().unwrap();
     std::future::pending::<()>().await;
 }
@@ -1054,10 +1056,10 @@ pub async fn rocksdb_encryption_crash_and_tamper() {
     assert_eq!(rep_v2.code, 0, "{}", rep_v2.message);
 
     let new_sql_ct = volumes
-        .wait_for_value_change_on_quorum(&sql_page0_raw, &old_sql_ct)
+        .wait_for_value_change_on_all_slots(&sql_page0_raw, &old_sql_ct)
         .await;
     let new_kv_ct = volumes
-        .wait_for_value_change_on_quorum(&kv_alpha_raw, &old_kv_ct)
+        .wait_for_value_change_on_all_slots(&kv_alpha_raw, &old_kv_ct)
         .await;
     let nonce_offset = HEADER_LEN - NONCE_LEN;
     assert_ne!(

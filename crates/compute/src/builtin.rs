@@ -482,7 +482,14 @@ impl Kv {
                 let Some(bytes) = &entry.value else { continue };
                 let expired = if prefix == DATA {
                     valid_key(key).map_err(|_| Status::data_loss("invalid stored customer key"))?;
-                    let raw = self.decrypt_row(key, bytes).await?;
+                    let raw = match self.decrypt_row(key, bytes).await {
+                        Ok(raw) => raw,
+                        Err(Failure::Volume(volume::Error::Unavailable(_))) => {
+                            self.cleanup[index] = entry.key.clone();
+                            return Ok(changes);
+                        }
+                        Err(error) => return Err(error),
+                    };
                     let value = decode_row(raw.as_slice(), meta)?;
                     if replacing.contains_key(key) {
                         continue;
@@ -494,7 +501,14 @@ impl Kv {
                         false
                     }
                 } else {
-                    let raw = self.decrypt_meta(&entry.key, bytes).await?;
+                    let raw = match self.decrypt_meta(&entry.key, bytes).await {
+                        Ok(raw) => raw,
+                        Err(Failure::Volume(volume::Error::Unavailable(_))) => {
+                            self.cleanup[index] = entry.key.clone();
+                            return Ok(changes);
+                        }
+                        Err(error) => return Err(error),
+                    };
                     decode_retained(raw.as_slice(), meta)?.expires_at <= now
                 };
                 if expired {

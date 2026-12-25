@@ -2971,3 +2971,128 @@ async fn sql_until_interrupts_on_decrypt_meta_and_decrypt_page_timeout() {
         Some(rusqlite::ErrorCode::OperationInterrupted)
     );
 }
+
+#[tokio::test]
+async fn kv_cleanup_defers_on_kms_unavailable_and_retries_after_recovery() {
+    let env = Env::new("tenant-a", "eu").await;
+    let ns_id = "66666666666666667777777777777777";
+    let actor = seed_kv_namespace(&env.qs, ns_id, "tenant-a", "eu");
+    let (states, placement) = start_volume_slots().await;
+    let directory = Arc::new(kv::DirectoryView::new(env.qs.client.clone()));
+    let crypto = Arc::new(ActorCrypto::new(
+        env.resolver.clone(),
+        Arc::new(QuicksilverTenantResolver::new(env.qs.client.clone())),
+    ));
+    let rust = Arc::new(RustExecutor::new([(
+        Kind::Kv,
+        kv_handler(&env.qs.admin, directory.clone()),
+    )]));
+    let host1 = make_host(
+        &env.qs.admin,
+        placement.clone(),
+        crypto.clone(),
+        rust.clone(),
+        rust,
+    );
+    let awake1 = host1.acquire(&actor).await.unwrap();
+
+    // Write an entry under DEK v1, then backdate its encrypted expiration so cleanup sees it as expired.
+    let put_exp = kv::Request {
+        tenant: "tenant-a".into(),
+        operation: Some(kv::request::Operation::Write(kv::Write {
+            changes: vec![kv::put("k_exp", vec![b'E'; 16], None, None, Some(60)).unwrap()],
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let rep1 = kv::Reply::decode(
+        awake1
+            .invoke(put_exp.encode_to_vec())
+            .await
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(rep1.code, 0, "{}", rep1.message);
+
+    let key = (actor.namespace.clone(), actor.id.clone());
+    wait_for_key(&states, &key, b"d/k_exp").await;
+    let ring_v1 = crypto.unwrap_for_actor(&actor).await.unwrap();
+    let raw_row = states[0].lock().unwrap().actors[&key].kv[b"d/k_exp".as_slice()].clone();
+    let plain_row = ring_v1
+        .decrypt_kv_value(ns_id, b"k_exp", &raw_row)
+        .await
+        .unwrap();
+    let mut row = TestKvRow::decode(plain_row.as_slice()).unwrap();
+    row.value.as_mut().unwrap().expiration = 1_000_000_000;
+    let enc_row = ring_v1
+        .encrypt_kv_value(ns_id, b"k_exp", &row.encode_to_vec())
+        .await
+        .unwrap();
+    for state in &states {
+        let mut guard = state.lock().unwrap();
+        let slot = guard
+            .actors
+            .get_mut(&key)
+            .expect("KV actor slot must exist on replica");
+        slot.kv.insert(b"d/k_exp".to_vec(), enc_row.clone());
+    }
+
+    // Rotate to DEK v2, evict, and re-acquire with v2 cached while KMS is offline so decrypting v1 in cleanup fails Unavailable.
+    env.manager
+        .rotate_dek("tenant-a", "eu", &env.kek, env.sim.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(host1.evict_tenant_region("tenant-a", "eu").await, 1);
+
+    let rust2 = Arc::new(RustExecutor::new([(
+        Kind::Kv,
+        kv_handler(&env.qs.admin, directory),
+    )]));
+    let host2 = make_host(&env.qs.admin, placement, crypto, rust2.clone(), rust2);
+    let awake2 = host2.acquire(&actor).await.unwrap();
+    env.sim.set_unavailable(true);
+
+    let put_new = kv::Request {
+        tenant: "tenant-a".into(),
+        operation: Some(kv::request::Operation::Write(kv::Write {
+            changes: vec![kv::put("k_new", b"ok".to_vec(), None, None, None).unwrap()],
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let rep2 = kv::Reply::decode(
+        awake2
+            .invoke(put_new.encode_to_vec())
+            .await
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(rep2.code, 0, "{}", rep2.message);
+    wait_for_key(&states, &key, b"d/k_new").await;
+    assert!(
+        states[0].lock().unwrap().actors[&key]
+            .kv
+            .contains_key(b"d/k_exp".as_slice()),
+        "expired v1 row cleanup must be deferred while KMS is unavailable"
+    );
+
+    // Once KMS recovers, Compact retries cleanup and removes the expired v1 row.
+    env.sim.set_unavailable(false);
+    let compact = kv::Request {
+        tenant: "tenant-a".into(),
+        operation: Some(kv::request::Operation::Compact(true)),
+        ..Default::default()
+    };
+    let compact_rep = kv::Reply::decode(
+        awake2
+            .invoke(compact.encode_to_vec())
+            .await
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(compact_rep.code, 0, "{}", compact_rep.message);
+    wait_for_absent(&states, &key, b"d/k_exp").await;
+}
