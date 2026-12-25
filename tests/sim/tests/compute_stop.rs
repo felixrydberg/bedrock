@@ -524,7 +524,13 @@ async fn scenario(slow: bool, workers_only: bool, work: Duration) -> Vec<String>
         .map(|ip| {
             (
                 compute_name(ip),
-                compute(ip, work, ran.clone(), Arc::clone(&exited), providers.clone()),
+                compute(
+                    ip,
+                    work,
+                    ran.clone(),
+                    Arc::clone(&exited),
+                    providers.clone(),
+                ),
             )
         })
         .collect();

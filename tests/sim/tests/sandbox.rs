@@ -1502,6 +1502,7 @@ async fn workflow_without_a_worker(refuses: bool) {
                     platform,
                     bedrock_sim::harness::test_secret_resolver("eu"),
                 )),
+                test_actor_crypto().await,
             );
             // Another tenant is refused before the Worker is tried.
             let stranger = sent("other", &pb::HttpRequest::default());
@@ -1598,6 +1599,7 @@ async fn workflow_retention_counts_from_its_commit() {
                     platform,
                     bedrock_sim::harness::test_secret_resolver("eu"),
                 )),
+                test_actor_crypto().await,
             );
             let create = Request::Create {
                 id: "one".into(),
@@ -1692,6 +1694,7 @@ async fn workflow_calls() {
     let starts = Arc::new(AtomicUsize::new(0));
     let indexed = Arc::new(Index::default());
     indexed.down.store(true, Ordering::SeqCst);
+    let crypto = test_actor_crypto().await;
     let serving = {
         let (starts, indexed) = (starts.clone(), indexed.clone());
         move |name: &str| {
@@ -1707,6 +1710,7 @@ async fn workflow_calls() {
                     platform,
                     bedrock_sim::harness::test_secret_resolver("eu"),
                 )),
+                crypto.clone(),
             )
         }
     };
