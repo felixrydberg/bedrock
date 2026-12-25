@@ -4,17 +4,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use bedrock_lib::actors::{self, Kind};
+use bedrock_lib::actors::{self, ActorId, Kind};
 use bedrock_lib::cdn::{self, File, Hash, PathRow};
 use bedrock_lib::datasets::capabilities::{CDN, QUICKSILVER};
 use bedrock_lib::deploy::{self, ASSETS, Binding, Deploy, Missing, NAMESPACE, Settings, State};
+use bedrock_lib::queue;
 use clap::{Args, Subcommand};
 use prost::Message;
+use reqwest::Method;
 use serde_json::{Value, json};
 
 use super::cluster::Cluster;
 use super::decode::{self, Row};
-use super::{Answer, Body, Result, actor};
+use super::wrangler::{Consumer, Extra};
+use super::{Answer, Body, Result, actor, api};
 
 #[derive(Subcommand)]
 pub enum Worker {
@@ -53,49 +56,52 @@ pub enum Cdn {
     Get { sha256: String },
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct Upload {
     /// The Worker's name; a new one is created
-    worker: String,
+    pub(super) worker: String,
     /// The Worker's bundled ES module
     #[arg(long, value_name = "FILE")]
-    script: Option<PathBuf>,
+    pub(super) script: Option<PathBuf>,
     /// Static assets
     #[arg(long, value_name = "DIR")]
-    assets: Option<PathBuf>,
+    pub(super) assets: Option<PathBuf>,
     /// Binds the assets in `env`
     #[arg(long, value_name = "NAME", requires = "assets")]
-    assets_binding: Option<String>,
+    pub(super) assets_binding: Option<String>,
     /// A KV namespace, by title or ID
     #[arg(long, value_name = "NAME=NAMESPACE", value_parser = pair)]
-    kv: Vec<(String, String)>,
+    pub(super) kv: Vec<(String, String)>,
     /// A D1 database, by name or ID
     #[arg(long, value_name = "NAME=DATABASE", value_parser = pair)]
-    d1: Vec<(String, String)>,
+    pub(super) d1: Vec<(String, String)>,
     /// A queue to send to, by name or ID
     #[arg(long, value_name = "NAME=QUEUE", value_parser = pair)]
-    queue: Vec<(String, String)>,
+    pub(super) queue: Vec<(String, String)>,
     /// A Durable Object class the script exports; its namespace is created the first time
     #[arg(long, value_name = "NAME=CLASS", value_parser = pair)]
-    durable_object: Vec<(String, String)>,
+    pub(super) durable_object: Vec<(String, String)>,
     /// A workflow class the script exports; its namespace is created the first time
     #[arg(long, value_name = "NAME=CLASS", value_parser = pair)]
-    workflow: Vec<(String, String)>,
+    pub(super) workflow: Vec<(String, String)>,
     /// A plain-text variable in `env`
     #[arg(long, value_name = "NAME=VALUE", value_parser = pair)]
-    var: Vec<(String, String)>,
+    pub(super) var: Vec<(String, String)>,
     /// When to run the script's `scheduled()`, such as '*/5 * * * *'; may be repeated, as every binding may
     #[arg(long, value_name = "EXPRESSION")]
-    cron: Vec<String>,
+    pub(super) cron: Vec<String>,
     /// workerd's compatibility date [default: the sandbox's]
     #[arg(long, value_name = "YYYY-MM-DD")]
-    compatibility_date: Option<String>,
+    pub(super) compatibility_date: Option<String>,
     /// The deployment's ID, to repeat a deploy that failed [default: a new one]
     #[arg(long)]
-    id: Option<String>,
+    pub(super) id: Option<String>,
     /// Leaves the active deployment as it is
     #[arg(long)]
-    no_activate: bool,
+    pub(super) no_activate: bool,
+    /// What only a Wrangler configuration says.
+    #[arg(skip)]
+    pub(super) wrangler: Option<Extra>,
 }
 
 pub(super) fn pair(text: &str) -> std::result::Result<(String, String), String> {
@@ -171,8 +177,121 @@ pub(super) fn summaries(rows: &[Row]) -> BTreeMap<String, Value> {
     workers
 }
 
-async fn deploy(cluster: &Cluster, upload: Upload, tenant: String) -> Result<Answer> {
-    let worker = upload.worker;
+/// Creates the KV namespaces, databases and queues that `upload` names and `tenant` does not have, and returns them as
+/// `{kind} {name}`.
+async fn create(
+    cluster: &Cluster,
+    upload: &Upload,
+    consumers: &[Consumer],
+    tenant: &str,
+) -> Result<Vec<String>> {
+    let (_, rows) = cluster.rows(QUICKSILVER, actors::NAMESPACE, "").await?;
+    let names = |pairs: &[(String, String)]| pairs.iter().map(|(_, name)| name.clone()).collect();
+    let mut queues: BTreeSet<_> = names(&upload.queue);
+    for consumer in consumers {
+        queues.insert(consumer.queue.clone());
+        queues.extend(consumer.dead_letter_queue.clone());
+    }
+    let mut created = Vec::new();
+    for (kind, path, field, names) in [
+        ("kv", "storage/kv/namespaces", "title", names(&upload.kv)),
+        ("d1", "d1/database", "name", names(&upload.d1)),
+        ("queue", "queues", "queue_name", queues),
+    ] {
+        for name in names {
+            // The ID of one that is gone is an error, not a name for a new one.
+            if ActorId::hash_of(&name).is_ok() || named(&rows, kind, tenant, &name)?.is_some() {
+                continue;
+            }
+            request(cluster, Method::POST, path, tenant, &json!({ field: name }))
+                .await
+                .map_err(|e| format!("creating {kind} {name}: {e}"))?;
+            created.push(format!("{kind} {name}"));
+        }
+    }
+    Ok(created)
+}
+
+async fn request(
+    cluster: &Cluster,
+    method: Method,
+    path: &str,
+    tenant: &str,
+    body: &Value,
+) -> Result<()> {
+    let body = Some(body.to_string().into_bytes());
+    let answer = api(cluster, method, path, tenant, body, None).await?;
+    match answer.body {
+        _ if answer.ok => Ok(()),
+        Body::Json(value) => Err(value["errors"].to_string().into()),
+        Body::Bytes(bytes) => Err(String::from_utf8_lossy(&bytes).into()),
+    }
+}
+
+/// Sends the queue's messages to `worker`, with `consumer`'s settings.
+async fn consume(cluster: &Cluster, consumer: &Consumer, worker: &str, tenant: &str) -> Result<()> {
+    let queue = &consumer.queue;
+    let id = resource(cluster, "queue", tenant, queue).await?;
+    let dead_letters = match &consumer.dead_letter_queue {
+        Some(name) => resource(cluster, "queue", tenant, name).await?,
+        None => String::new(),
+    };
+    let (_, rows) = cluster.rows(QUICKSILVER, actors::NAMESPACE, "").await?;
+    let row = rows
+        .iter()
+        .find(|row| row.kind == "queue" && row.id() == id);
+    let now = &row.ok_or_else(|| format!("queue {queue} is gone"))?.value;
+    let other = now["consumer"]["worker"].as_str().filter(|w| *w != worker);
+    if let Some(other) = other {
+        return Err(format!("queue {queue} already has the consumer {other}").into());
+    }
+    let default = queue::Consumer::new(worker);
+    let seconds = (consumer.max_batch_timeout).unwrap_or(default.max_batch_timeout_s);
+    let wanted = json!({
+        "worker": worker,
+        "max_batch_size": consumer.max_batch_size.unwrap_or(default.max_batch_size),
+        "max_batch_timeout_s": seconds,
+        "max_retries": consumer.max_retries.unwrap_or(default.max_retries),
+        "retry_delay_s": consumer.retry_delay.unwrap_or(default.retry_delay_s),
+        "dead_letter_queue": dead_letters,
+    });
+    if now["consumer"] == wanted {
+        return Ok(());
+    }
+    // A replacement of the whole record, so with what it has.
+    let body = json!({
+        "queue_name": now["name"],
+        "settings": {
+            "delivery_delay": now["delivery_delay_s"],
+            "message_retention_period": now["retention_s"],
+        },
+        "consumer": {
+            "script_name": worker,
+            "dead_letter_queue": dead_letters,
+            "settings": {
+                "batch_size": wanted["max_batch_size"],
+                "max_wait_time_ms": seconds.saturating_mul(1000),
+                "max_retries": wanted["max_retries"],
+                "retry_delay": wanted["retry_delay_s"],
+            },
+        },
+    });
+    let path = format!("queues/{id}");
+    let mut tries = 1;
+    while let Err(error) = request(cluster, Method::PUT, &path, tenant, &body).await {
+        // One created just now may not have reached the replica that answered.
+        if tries == TRIES {
+            return Err(format!("consuming queue {queue}: {error}").into());
+        }
+        tries += 1;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    Ok(())
+}
+
+pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Result<Answer> {
+    let wrangler = upload.wrangler.take();
+    let worker = upload.worker.clone();
     let existing = summaries(&records(cluster).await?).remove(&worker);
     if let Some(owner) = existing.as_ref().and_then(|w| w["tenant"].as_str())
         && owner != tenant
@@ -191,6 +310,11 @@ async fn deploy(cluster: &Cluster, upload: Upload, tenant: String) -> Result<Ans
     if files.is_empty() {
         return Err("nothing to deploy: pass --script, --assets or both".into());
     }
+
+    let created = match &wrangler {
+        Some(extra) => create(cluster, &upload, &extra.consumers, &tenant).await?,
+        None => Vec::new(),
+    };
 
     let region = &cluster.config.location.region;
     let mut bindings = Vec::new();
@@ -254,11 +378,18 @@ async fn deploy(cluster: &Cluster, upload: Upload, tenant: String) -> Result<Ans
 
     const INDEX: &str = "index.html";
     let index = files.iter().any(|f| f.path.as_deref() == Some(INDEX));
-    let (missing, fallback) = match (&upload.script, index) {
-        (Some(_), _) => (Missing::Worker, ""),
-        (None, true) => (Missing::Fallback, INDEX),
-        (None, false) => (Missing::NotFound, ""),
+    let (missing, fallback) = match (&upload.script, index, &wrangler) {
+        (_, _, Some(Extra { spa: true, .. })) => (Missing::Fallback, INDEX),
+        (Some(_), ..) => (Missing::Worker, ""),
+        (None, true, None) => (Missing::Fallback, INDEX),
+        (None, ..) => (Missing::NotFound, ""),
     };
+    let Extra {
+        worker_first,
+        consumers,
+        ignored,
+        ..
+    } = wrangler.unwrap_or_default();
     let id = upload.id.unwrap_or_else(bedrock_lib::uuid);
     let request = Deploy {
         deployment_id: &id,
@@ -267,7 +398,8 @@ async fn deploy(cluster: &Cluster, upload: Upload, tenant: String) -> Result<Ans
             missing: missing as i32,
             fallback: fallback.into(),
             settings: settings.encode_to_vec(),
-            owner: tenant,
+            worker_first,
+            owner: tenant.clone(),
             ..Default::default()
         },
         files: &files,
@@ -276,6 +408,10 @@ async fn deploy(cluster: &Cluster, upload: Upload, tenant: String) -> Result<Ans
     };
     let revision = (cluster.deployer()?.deploy(request).await)
         .map_err(|e| format!("deployment {id}: {e}; repeat it with --id {id}"))?;
+    // Not before: a message sent to a Worker that is not there uses up its retries.
+    for consumer in &consumers {
+        consume(cluster, consumer, &worker, &tenant).await?;
+    }
     let body = json!({
         "worker": worker,
         "deployment": id,
@@ -286,6 +422,8 @@ async fn deploy(cluster: &Cluster, upload: Upload, tenant: String) -> Result<Ans
             "size": f.size,
             "content_type": f.content_type,
         })).collect::<Vec<_>>(),
+        "created": created,
+        "ignored": ignored,
         "actor_namespaces": namespaces,
         "revision": revision,
     });
@@ -326,9 +464,11 @@ pub(super) fn files(kept: &[Row], deployments: &[Row]) -> Vec<Value> {
     files
 }
 
+/// Tries, a second apart, for a record that may not have reached the replica that answers.
+const TRIES: u32 = 5;
+
 /// The ID of `tenant`'s `kind` that `wanted` names.
 async fn resource(cluster: &Cluster, kind: &str, tenant: &str, wanted: &str) -> Result<String> {
-    const TRIES: u32 = 5;
     let mut tries = 1;
     loop {
         let (_, rows) = cluster.rows(QUICKSILVER, actors::NAMESPACE, "").await?;
@@ -368,7 +508,7 @@ pub(super) fn named(
     }
 }
 
-fn read(path: &Path) -> Result<Vec<u8>> {
+pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 

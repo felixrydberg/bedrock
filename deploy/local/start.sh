@@ -113,7 +113,7 @@ ca = "$TLS/ca.crt"
 TOML
 }
 
-cat >"$CONF/cli.toml" <<TOML
+cat >/data/cli.toml <<TOML
 node_id = "cli"
 host = "localhost"
 relays = $RELAYS

@@ -188,6 +188,84 @@ fn a_deployments_files_are_its_assets_and_its_script() {
 }
 
 #[test]
+fn the_examples_wrangler_configurations_deploy() {
+    let examples = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
+    for name in ["site", "counter", "guestbook", "jobs", "workflow"] {
+        let dir = std::path::Path::new(examples).join(name);
+        let upload = wrangler::upload(&dir, None).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(upload.worker, name);
+    }
+}
+
+fn wrangler(text: &str) -> Result<worker::Upload> {
+    wrangler::convert(text, false, std::path::Path::new("app"), None)
+}
+
+#[test]
+fn a_wrangler_configuration_becomes_a_deploy() {
+    let upload = wrangler(
+        r#"{
+            // A comment, and trailing commas.
+            "name": "app", "main": "dist/index.js", "compatibility_flags": ["nodejs_compat"],
+            "assets": { "directory": "public", "not_found_handling": "single-page-application", "run_worker_first": ["/api/*"] },
+            "kv_namespaces": [{ "binding": "MY_CACHE", "preview_id": "x" }, { "binding": "K", "id": "0f2a" }],
+            "d1_databases": [{ "binding": "DB", "database_name": "main", "database_id": "11111111-2222-3333-4444-555555555555" }],
+            "queues": { "producers": [{ "binding": "Q", "queue": "jobs" }], "consumers": [{ "queue": "jobs", "max_retries": 7 }] },
+            "routes": ["example.com/*"],
+        }"#,
+    )
+    .unwrap();
+    let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    assert_eq!(upload.script, Some("app/dist/index.js".into()));
+    assert_eq!(
+        upload.kv,
+        [pair("MY_CACHE", "app-my-cache"), pair("K", "0f2a")]
+    );
+    assert_eq!(upload.d1, [pair("DB", "main")]);
+    assert_eq!(upload.queue, [pair("Q", "jobs")]);
+    let extra = upload.wrangler.unwrap();
+    assert!(extra.spa);
+    assert_eq!(extra.worker_first, ["/api/*"]);
+    assert_eq!(extra.consumers[0].max_retries, Some(7));
+    assert_eq!(extra.ignored, ["routes", "kv_namespaces.preview_id"]);
+
+    let toml = "name = 'app'\nmain = 'a.js'\n[[d1_databases]]\nbinding = 'DB'\n";
+    let upload = wrangler::convert(toml, true, std::path::Path::new("app"), None).unwrap();
+    assert_eq!(upload.d1, [pair("DB", "app-db")]);
+}
+
+#[test]
+fn a_wrangler_setting_bedrock_lacks_is_refused() {
+    for (setting, named) in [
+        (
+            r#""r2_buckets": [{ "binding": "B", "bucket_name": "b" }]"#,
+            "r2_buckets",
+        ),
+        (r#""main": "src/index.ts""#, "--script"),
+        (r#""vars": { "LIMIT": 5 }"#, "LIMIT"),
+        (r#""compatibility_flags": ["experimental"]"#, "experimental"),
+        (
+            r#""main": "a.js", "assets": { "not_found_handling": "single-page-application" }"#,
+            "run_worker_first",
+        ),
+        (
+            r#""assets": { "run_worker_first": ["/*", "!/public/*"] }"#,
+            "!/public/*",
+        ),
+        (
+            r#""durable_objects": { "bindings": [{ "name": "A", "class_name": "A", "script_name": "other" }] }"#,
+            "script_name",
+        ),
+    ] {
+        let error = wrangler(&format!(r#"{{ "name": "app", {setting} }}"#)).err();
+        let error = error
+            .unwrap_or_else(|| panic!("{setting} was accepted"))
+            .to_string();
+        assert!(error.contains(named), "{setting}: {error}");
+    }
+}
+
+#[test]
 fn an_export_reads_only_what_two_slots_hold() {
     let slot = |epoch, seq| {
         let end = Some(volume::LogEnd { seq, epoch });

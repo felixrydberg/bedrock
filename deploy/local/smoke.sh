@@ -229,4 +229,20 @@ cli worker delete smoke-site >/dev/null
 unserved() { ! routed >/dev/null 2>&1; }
 retry unserved
 refused worker get smoke-site
-echo "CLI: a Worker deployed again, rolled back, routed and deleted"
+folder=$work/folder title=smoke-folder-$$-$RANDOM
+mkdir "$folder"
+echo "export default { fetch: () => new Response('folder') }" >"$folder/worker.js"
+cat >"$folder/wrangler.jsonc" <<JSON
+{
+  "name": "smoke-folder", // as in a Cloudflare project
+  "main": "worker.js",
+  "kv_namespaces": [{ "binding": "KV", "id": "$title" }],
+  "queues": { "consumers": [{ "queue": "$title", "max_retries": 7 }] },
+}
+JSON
+has "kv $title" cli deploy "$folder"
+has '"created": []' cli deploy "$folder"
+expect folder site smoke-folder /
+has '"max_retries": 7' cli record list quicksilver infrastructure queue/
+cli worker delete smoke-folder >/dev/null
+echo "CLI: a Worker deployed again, rolled back, routed and deleted, and one deployed from a folder"

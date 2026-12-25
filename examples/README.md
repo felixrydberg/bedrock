@@ -2,51 +2,50 @@
 
 Small deployments for the local stack, and the commands to manage them.
 
-Start the stack, then open a shell in it. It mounts this folder at `/examples`, so an edited file needs only another deploy, not a new image.
+Start the stack, and add its `bedrock-cli` to this terminal's path. Run both in the repository's folder:
 
 ```powershell
 docker compose -f deploy/local/compose.yml up --build --wait
-docker compose -f deploy/local/compose.yml exec bedrock bash
+$env:Path += ";$PWD\deploy\local"
 ```
 
-All other commands on this page run in that shell. Each deployed Worker is at `http://{name}.localhost:8080` in a browser on your machine.
+Then deploy an example from its folder:
+
+```powershell
+cd examples/guestbook
+bedrock-cli deploy
+```
+
+That `bedrock-cli` runs in a container that sees only the current folder and what is below it. On Linux or macOS, open a shell in the stack instead, which has this folder at `/examples`: `docker compose -f deploy/local/compose.yml exec bedrock bash`. The commands below are for that shell; from your own terminal, use paths below the current folder.
 
 ## Deploy
 
-[`site`](./site): static files. <http://site.localhost:8080>
-
 ```bash
-bedrock-cli worker deploy site --assets /examples/site/public
+bedrock-cli deploy /examples/site
+bedrock-cli deploy /examples/counter
+bedrock-cli deploy /examples/guestbook
+bedrock-cli deploy /examples/jobs
+bedrock-cli deploy /examples/workflow
 ```
 
-[`counter`](./counter): a Durable Object for each path. <http://counter.localhost:8080>
+| Example | Shows | Open |
+|---|---|---|
+| [`site`](./site) | static files | <http://site.localhost:8080> |
+| [`counter`](./counter) | a Durable Object for each path | <http://counter.localhost:8080> |
+| [`guestbook`](./guestbook) | a page with a D1 database behind it | <http://guestbook.localhost:8080> |
+| [`jobs`](./jobs) | a queue, its consumer, KV and a cron trigger | <http://jobs.localhost:8080/send?job=one>, then <http://jobs.localhost:8080> |
+| [`workflow`](./workflow) | steps with a sleep between them | <http://workflow.localhost:8080> answers an ID, and `/?id=ID` its status |
 
-```bash
-bedrock-cli worker deploy counter --script /examples/counter/worker.js --durable-object COUNTER=Counter
-```
+`deploy` reads the folder's Wrangler configuration, `wrangler.json`, `wrangler.jsonc` or `wrangler.toml`, creates the databases, KV namespaces and queues it names that do not exist, and makes the Worker live. Run it again after a change. `bedrock-cli worker deploy` does the same from options, without a file.
 
-[`guestbook`](./guestbook): a page with a D1 database behind it. <http://guestbook.localhost:8080>
+A Cloudflare project deploys the same way, with these differences:
 
-```bash
-bedrock-cli api POST d1/database --data @/examples/guestbook/database.json
-bedrock-cli worker deploy guestbook --script /examples/guestbook/worker.js --assets /examples/guestbook/public --d1 DB=guestbook
-```
-
-[`jobs`](./jobs): a queue, its consumer, KV and a cron trigger. <http://jobs.localhost:8080/send?job=one>, then <http://jobs.localhost:8080>
-
-```bash
-bedrock-cli api POST storage/kv/namespaces --data @/examples/jobs/kv.json
-bedrock-cli api POST queues --data @/examples/jobs/queue.json
-bedrock-cli worker deploy jobs --script /examples/jobs/worker.js --kv RESULTS=job-results --queue QUEUE=jobs --cron '* * * * *'
-```
-
-[`workflow`](./workflow): steps with a sleep between them. <http://workflow.localhost:8080> answers an ID, and `/?id=ID` its status.
-
-```bash
-bedrock-cli worker deploy workflow --script /examples/workflow/worker.js --workflow ORDERS=Order
-```
-
-The databases, namespaces and queues are created once. To change a Worker, run only its `worker deploy` again.
+- `main` must be one bundled JavaScript module. For TypeScript or a project with imports, run `npx wrangler deploy --dry-run --outdir dist`, then `bedrock-cli deploy --script dist/index.js`.
+- A KV `id` is the namespace's title, or its ID in Bedrock. D1 databases go by `database_name`.
+- Settings that do not apply to Bedrock, such as `routes` and `observability`, are listed as `ignored` in the output. `env` is one of them: the top-level settings are deployed. Add a hostname with `worker route`.
+- A setting that Bedrock lacks, such as `r2_buckets`, stops the deploy with an error.
+- Assets are served by their exact path: `/about` does not find `about.html`.
+- D1 migrations are not run.
 
 ## Inspect
 
@@ -95,7 +94,7 @@ bedrock-cli worker delete acme-site
 bedrock-cli tenant delete acme
 ```
 
-`worker deploy` uploads code or files and makes them live at `{name}.localhost`. `worker route` uploads nothing: it adds another hostname to a Worker that is already deployed.
+`deploy` and `worker deploy` upload code or files and make them live at `{name}.localhost`. `worker route` uploads nothing: it adds another hostname to a Worker that is already deployed.
 
 | Command | Does |
 |---|---|
@@ -117,6 +116,6 @@ bedrock-cli worker delete jobs
 bedrock-cli worker delete workflow
 ```
 
-This keeps their databases, namespaces and queues. To drop everything, run `docker compose -f deploy/local/compose.yml down -v` outside the shell.
+This keeps their databases, namespaces and queues. To drop everything, run `docker compose -f deploy/local/compose.yml down -v` in your own terminal.
 
 `bedrock-cli --help` lists every command, and `--help` after a command its options.

@@ -7,7 +7,7 @@
 - `cli-status`: every process ready, every member healthy, ranges and owners (`status`, `routes`, `raft`, `admin`).
 - `cli-records`: decoded Quicksilver, `auth/keys` and CDN records with the revision that proves them (`record`).
 - `cli-tenants`: tenants and API keys (`tenant`, `key`).
-- `cli-workers`: deploy, roll back, route and delete Workers (`worker`, `deployment`), and the files the CDN keeps for them (`cdn`).
+- `cli-workers`: deploy a folder by its Wrangler configuration (`deploy`), or deploy, roll back, route and delete Workers (`worker`, `deployment`), and the files the CDN keeps for them (`cdn`).
 - `cli-actors`: Durable Object, D1, queue, KV, cron and workflow actors: slots, holder, stored keys, requests (`actor`).
 - `cli-api`: the Cloudflare-compatible KV, D1, Queues and Workflows routes (`api`).
 

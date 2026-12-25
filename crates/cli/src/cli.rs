@@ -17,6 +17,7 @@ mod cluster;
 mod decode;
 mod tenant;
 mod worker;
+mod wrangler;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -35,6 +36,7 @@ const HELP: &str = "{about}\n\n{usage-heading} {usage}\n\nOptions:\n{options}{af
 const EXAMPLES: &str = "\
 Examples:
   bedrock-cli status
+  bedrock-cli deploy examples/guestbook
   bedrock-cli tenant create acme
   bedrock-cli --tenant acme worker deploy site --assets ./dist
   bedrock-cli worker list
@@ -68,6 +70,18 @@ struct Cli {
 enum Command {
     /// Whether every process is ready and every member healthy; exits 1 otherwise
     Status,
+    /// Deploys a folder by its Wrangler configuration (wrangler.json, .jsonc or .toml), and creates the KV namespaces, D1
+    /// databases and queues it names that do not exist
+    Deploy {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// The bundled ES module to deploy instead of the configuration's `main`
+        #[arg(long, value_name = "FILE")]
+        script: Option<PathBuf>,
+        /// The deployment's ID, to repeat a deploy that failed [default: a new one]
+        #[arg(long)]
+        id: Option<String>,
+    },
     /// A service's members and range owners, as the cell's relays publish them
     Routes {
         /// quicksilver, kv, cdn, volume, gateway or compute
@@ -246,6 +260,10 @@ async fn run(cli: Cli) -> Result<Answer> {
     let acting = tenant.as_ref().unwrap_or(&cluster.config.tenant).clone();
     match cli.command {
         Command::Status => status(&cluster).await,
+        Command::Deploy { dir, script, id } => {
+            let upload = wrangler::upload(&dir, script)?;
+            worker::deploy(&cluster, worker::Upload { id, ..upload }, acting).await
+        }
         Command::Routes { service } => {
             Ok(decode::table(&*cluster.client.routes(&service, None).await?).into())
         }

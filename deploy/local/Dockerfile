@@ -25,8 +25,8 @@ COPY deploy/local/smoke.sh /usr/local/bin/bedrock-smoke
 # A Windows checkout may have CRLF line endings.
 RUN sed -i 's/\r$//' /usr/local/bin/bedrock-local /usr/local/bin/bedrock-smoke \
     && chmod +x /usr/local/bin/bedrock-local /usr/local/bin/bedrock-smoke
-# For `docker compose exec`: start.sh writes it, and gives every service its own.
-ENV BEDROCK_CONFIG=/tmp/bedrock/cli.toml
+# For `docker compose exec` and bedrock-cli.cmd, which mounts /data: start.sh writes it, and gives every service its own.
+ENV BEDROCK_CONFIG=/data/cli.toml
 VOLUME /data
 ENTRYPOINT ["/usr/local/bin/bedrock-local"]
 # Healthy means start.sh has written its records, every process answers /ready (admin ports), and the Gateway has proven

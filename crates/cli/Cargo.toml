@@ -11,6 +11,8 @@ bedrock-lib.workspace = true
 clap = { version = "4.6", default-features = false, features = ["derive", "env", "error-context", "help", "std", "usage"] }
 figment.workspace = true
 prost.workspace = true
+# Reads wrangler.jsonc: comments and trailing commas.
+json5 = "1.3"
 # Already in the tree through object_store.
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde.workspace = true
