@@ -521,6 +521,10 @@ async fn workflows_retry_time_out_and_fail() {
         "{seen}"
     );
 
+    // As if the add of the instance the binding made was answered: it has no index here.
+    let now = bedrock_lib::wall_ms();
+    (actor.memory).workflow(|tx| crate::sandbox::workflow::listed(tx, now));
+
     // A sleeping instance waits, and wakes no earlier than its time.
     while actor
         .recorded()
