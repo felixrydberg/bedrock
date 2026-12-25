@@ -29,6 +29,8 @@ RUN sed -i 's/\r$//' /usr/local/bin/bedrock-local /usr/local/bin/bedrock-smoke \
 ENV BEDROCK_CONFIG=/tmp/bedrock/cli.toml
 VOLUME /data
 ENTRYPOINT ["/usr/local/bin/bedrock-local"]
-# Healthy means start.sh has written its records and every process answers /ready (admin ports).
+# Healthy means start.sh has written its records, every process answers /ready (admin ports), and the Gateway has proven
+# its API keys current: it refuses every key before that, a few seconds after a cold start.
 HEALTHCHECK --interval=5s --timeout=20s --start-period=60s --retries=12 CMD \
-  test -s /tmp/bedrock/seeded || exit 1; for p in 7001 7101 7201 7301 7311 7321 7401 7501 7511 7521 7601 7701; do curl -fsS -m 2 http://127.0.0.1:$p/ready >/dev/null || exit 1; done
+  test -s /tmp/bedrock/seeded || exit 1; for p in 7001 7101 7201 7301 7311 7321 7401 7501 7511 7521 7601 7701; do curl -fsS -m 2 http://127.0.0.1:$p/ready >/dev/null || exit 1; done; \
+  curl -fsS -m 2 http://127.0.0.1:7601/metrics | grep -q '^bedrock_gateway_fresh 1$' || exit 1
