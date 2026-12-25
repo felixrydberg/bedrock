@@ -543,6 +543,20 @@ async fn scenario(slow: bool, workers_only: bool, work: Duration) -> Vec<String>
     let check = async move {
         let key = topology_key("eu");
         put("infrastructure", &key, topology().encode_to_vec()).await;
+        put(
+            "infrastructure",
+            &actors::actor_ns_key("ns"),
+            actors::ActorNamespace {
+                format_version: actors::FORMAT_VERSION,
+                worker: "w-0".into(),
+                class: "Do".into(),
+                kind: Kind::Do as i32,
+                owner: "tenant".into(),
+                region: String::new(),
+            }
+            .encode_to_vec(),
+        )
+        .await;
         harness::provision_tenant_key_http(
             &format!("{API}:7002"),
             TOKEN,

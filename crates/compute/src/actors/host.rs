@@ -327,7 +327,11 @@ impl ActorHost {
                         let awake = current.take().expect("matched awake actor");
                         awake.actor_keys.clear_subkeys();
                         count = 1;
-                        awake.stop().await
+                        let storage = awake.stop().await;
+                        if let Some(storage) = &storage {
+                            storage.evict_crypto_state();
+                        }
+                        storage
                     } else {
                         None
                     }
@@ -1078,10 +1082,6 @@ impl Awake {
         }
         let instance = self.instance.lock().await.take();
         drop(instance);
-        self.actor_keys.clear_subkeys();
-        if let Some(storage) = &storage {
-            storage.evict_crypto_state();
-        }
         storage
     }
 }
