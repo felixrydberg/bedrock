@@ -25,7 +25,7 @@ Preconditions: the local stack runs (`docker compose -f deploy/local/compose.yml
 - **Health:** `cli status` exits 0 and prints `"ok": true`; it exits 1 and names the process or member otherwise.
 - **Records:** `cli record list quicksilver infrastructure`, `cli record list auth keys` and `cli record list cdn deployments` print decoded records. One its readers would refuse has an `error` as its value.
 - **Tenant:** `cli tenant create acme` prints the API key once; `cli tenant get acme` lists its keys and everything it owns; `cli tenant delete acme` is refused until it owns nothing.
-- **Worker:** `cli worker deploy site --assets DIR` prints the deployment ID; `cli worker activate site ID` rolls back; `cli deployment get ID` shows its assets and whether the CDN holds them (`"ready": true`).
+- **Worker:** `cli worker deploy site --assets DIR` prints the deployment ID; `cli worker activate site ID` rolls back; `cli deployment get ID` shows its assets. `ready` says whether both CDN holders of each artifact have it, so it stays `false` on the local stack, which has one CDN node.
 - **Actor:** `cli actor get d1 --id ID` shows three slots; on a healthy actor they have the same `epoch` and `holder`, and at least two the same `committed`. `cli actor scan NAMESPACE --name NAME` prints the stored keys.
 - **Metrics:** `cli admin gateway /metrics --grep NAME`.
 

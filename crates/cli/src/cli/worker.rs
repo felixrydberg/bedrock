@@ -37,7 +37,8 @@ pub enum Worker {
 pub enum Deployment {
     /// Every deployment, or those of one Worker
     List { worker: Option<String> },
-    /// A deployment's record and assets, and whether the cell's CDN has all of its artifacts
+    /// A deployment's record and assets, and as `ready` whether both CDN holders of each artifact have it: never so in
+    /// a cell with one CDN node
     Get { id: String },
     /// Deletes a deployment that is not active and releases its artifacts
     Delete { id: String },

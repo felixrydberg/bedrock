@@ -79,7 +79,7 @@ enum Command {
         #[arg(long)]
         grep: Option<String>,
     },
-    /// The write API's Raft members and leader
+    /// The write API's Raft members, and its leader's write endpoint if `raft.writes` lists it
     Raft,
     /// Calls the Cloudflare-compatible API: KV, D1, Queues, Workflows, Durable Object namespaces
     Api {

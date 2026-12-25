@@ -1,5 +1,7 @@
 //! Actors, their namespaces, and what their volume slots hold.
 
+use std::time::Duration;
+
 use bedrock_lib::actors::{self, ActorId, ActorNamespace, Kind, Regions, SLOTS, Topology};
 use bedrock_lib::cdn;
 use bedrock_lib::datasets::capabilities::{QUICKSILVER, VOLUME};
@@ -18,6 +20,8 @@ use super::{Answer, Body, Result, api, bytes_of, decode};
 const KINDS: [&str; 4] = ["actor_ns", "d1", "kv", "queue"];
 /// Values longer than this are shown by size: an SQLite actor's are database pages.
 const SHOWN: usize = 1024;
+/// Tries, a second apart, while a slot's range database lacks what the slot just flushed.
+const SCANS: u32 = 5;
 
 #[derive(Subcommand)]
 pub enum Actor {
@@ -339,13 +343,23 @@ async fn scan(
             limit: u32::try_from(limit - values.len()).unwrap_or(u32::MAX),
             min_seq: 0,
         };
-        let page = cluster.client.call_member(member, |channel| async move {
-            VolumeClient::new(channel)
-                .max_decoding_message_size(kv::MAX_MESSAGE_BYTES)
-                .scan(request)
-                .await
-        });
-        let page = page.await?;
+        let mut tries = 1;
+        let page = loop {
+            let request = request.clone();
+            let page = cluster.client.call_member(member, |channel| async move {
+                VolumeClient::new(channel)
+                    .max_decoding_message_size(kv::MAX_MESSAGE_BYTES)
+                    .scan(request)
+                    .await
+            });
+            match page.await {
+                Err(status) if status.code() == tonic::Code::Unavailable && tries < SCANS => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                page => break page?,
+            }
+        };
         let refused = page.answer.map_or(0, |answer| answer.refused);
         if refused != Refusal::None as i32 {
             let refused = Refusal::try_from(refused).map_or("UNKNOWN", |r| r.as_str_name());
