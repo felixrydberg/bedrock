@@ -19,9 +19,9 @@ fn synced_pages_reopen_and_misses_name_their_page() {
     let changes = lock(&first.pages).sync();
     let size = changes
         .iter()
-        .find(|c| c.key == SIZE_KEY)
-        .and_then(|c| c.value.as_deref())
-        .map(|v| u64::from_be_bytes(v.try_into().unwrap()))
+        .find(|(key, _)| key == SIZE_KEY)
+        .and_then(|(_, value)| value.as_deref())
+        .map(|v| u64::from_be_bytes(v.as_slice().try_into().unwrap()))
         .unwrap();
     assert!(size > PAGE as u64, "the table spans several pages");
     assert!(size.is_multiple_of(PAGE as u64));
@@ -31,12 +31,12 @@ fn synced_pages_reopen_and_misses_name_their_page() {
     );
 
     let mut second = Db::new(size);
-    let pages: BTreeMap<u32, Vec<u8>> = changes
+    let pages: BTreeMap<u32, Zeroizing<Vec<u8>>> = changes
         .iter()
-        .filter_map(|c| {
+        .filter_map(|(key, value)| {
             Some((
-                u32::from_be_bytes(c.key.as_slice().try_into().ok()?),
-                c.value.as_ref()?.to_vec(),
+                u32::from_be_bytes(key.as_slice().try_into().ok()?),
+                value.clone()?,
             ))
         })
         .collect();
@@ -138,11 +138,7 @@ fn vfs_reads_pending_writes_then_restores_synced_bytes_on_discard() {
 
 #[test]
 fn vfs_distinguishes_eof_cache_misses_and_cross_page_reads() {
-    let pages = Arc::new(Mutex::new(Pages {
-        size: (PAGE * 2) as u64,
-        synced_size: (PAGE * 2) as u64,
-        ..Pages::default()
-    }));
+    let pages = Arc::new(Mutex::new(Pages::with_size((PAGE * 2) as u64)));
     let mut file = File(pages.clone());
     let mut bytes = [42; 8];
     assert_eq!(PagesVfs.read(&mut file, PAGE * 2, &mut bytes), Ok(0));
@@ -185,11 +181,12 @@ fn truncation_emits_page_deletes_and_size_and_can_be_rolled_back() {
         assert!(
             changes
                 .iter()
-                .any(|change| { change.key == page.to_be_bytes() && change.value.is_none() })
+                .any(|(key, value)| { *key == page.to_be_bytes() && value.is_none() })
         );
     }
-    assert!(changes.iter().any(|change| {
-        change.key == SIZE_KEY && change.value == Some((PAGE as u64).to_be_bytes().to_vec().into())
+    assert!(changes.iter().any(|(key, value)| {
+        *key == SIZE_KEY
+            && value.as_deref().map(Vec::as_slice) == Some(&(PAGE as u64).to_be_bytes())
     }));
     assert_eq!(lock(&pages).cached.len(), 1);
     assert_eq!(PagesVfs.read(&mut file, PAGE, &mut bytes), Ok(0));
@@ -247,7 +244,7 @@ fn read_only_sql_produces_no_changes_and_failed_updates_preserve_existing_rows()
 fn eviction_keeps_the_most_recently_used_pages() {
     let mut pages = Pages::default();
     for page in 0..5u32 {
-        pages.cached.insert(page, vec![page as u8]);
+        pages.cached.insert(page, Zeroizing::new(vec![page as u8]));
     }
     // Pages 3 and 1 were used, in that order; the others never were, so they go first, lowest first.
     pages.touch(3);

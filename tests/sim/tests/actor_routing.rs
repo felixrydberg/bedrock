@@ -297,6 +297,7 @@ fn compute_node(
     relays: [&'static str; 3],
     alarm_starts: Arc<Mutex<Vec<String>>>,
     crash_alarm: Arc<AtomicBool>,
+    crypto: Arc<bedrock_compute::actors::crypto::ActorCrypto>,
     stop: Arc<Notify>,
 ) -> NodeHandle {
     let name = compute_name(ip);
@@ -306,6 +307,7 @@ fn compute_node(
         .ip(ip.parse().unwrap())
         .init(move || {
             let name = name.clone();
+            let crypto = crypto.clone();
             let (alarm_starts, crash_alarm) = (alarm_starts.clone(), crash_alarm.clone());
             let stop = stop.clone();
             async move {
@@ -335,6 +337,7 @@ fn compute_node(
                     Arc::new(Fixed),
                     Arc::new(RustExecutor::new([(Kind::Kv, counter)])),
                     Arc::new(RustExecutor::new(Vec::<(Kind, Handler)>::new())),
+                    crypto,
                 );
                 let member = rpb::Member {
                     node_id: name,
@@ -472,6 +475,24 @@ async fn scenario(stops: bool) -> Vec<String> {
     let mut hosts = BTreeMap::new();
     let alarm_starts = Arc::new(Mutex::new(Vec::new()));
     let crash_alarm = Arc::new(AtomicBool::new(false));
+    struct StaticTenant;
+    #[async_trait]
+    impl bedrock_compute::actors::crypto::ActorTenantResolver for StaticTenant {
+        async fn resolve(
+            &self,
+            _actor: &pb::Actor,
+        ) -> Result<bedrock_compute::actors::crypto::ActorTenant, bedrock_lib::crypto::CryptoError>
+        {
+            Ok(bedrock_compute::actors::crypto::ActorTenant {
+                tenant_id: "tenant".into(),
+                region: "eu".into(),
+            })
+        }
+    }
+    let crypto = Arc::new(bedrock_compute::actors::crypto::ActorCrypto::new(
+        harness::in_memory_key_resolver("tenant", "eu").await,
+        Arc::new(StaticTenant),
+    ));
     let stops_of: BTreeMap<&str, Arc<Notify>> = (CELLS[0].4.iter())
         .map(|ip| (*ip, Arc::default()))
         .collect();
@@ -501,6 +522,7 @@ async fn scenario(stops: bool) -> Vec<String> {
                     relays,
                     alarm_starts.clone(),
                     crash_alarm.clone(),
+                    crypto.clone(),
                     // Only cell a's hosts are ever told to stop.
                     stops_of.get(ip).cloned().unwrap_or_default(),
                 ),

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bedrock_compute::actors::crypto::{ActorCrypto, ActorTenant, ActorTenantResolver};
 use bedrock_compute::actors::host::{ActorHost, Placement};
 use bedrock_compute::actors::serve::Actors;
 use bedrock_compute::actors::storage::Storage;
@@ -21,6 +22,54 @@ use bedrock_lib::volume as pb;
 use bedrock_volume::alarms::{Scanner, Wake};
 use bedrock_volume::serve::Service;
 use bedrock_volume::store::Store;
+
+struct StaticTenant;
+
+#[async_trait]
+impl ActorTenantResolver for StaticTenant {
+    async fn resolve(
+        &self,
+        _actor: &pb::Actor,
+    ) -> Result<ActorTenant, bedrock_lib::crypto::CryptoError> {
+        Ok(ActorTenant {
+            tenant_id: "t1".into(),
+            region: "eu".into(),
+        })
+    }
+}
+
+async fn test_actor_crypto() -> Arc<ActorCrypto> {
+    use bedrock_lib::crypto::cache::{DekCache, DekCacheConfig};
+    use bedrock_lib::crypto::directory::TenantKeyResolver;
+    use bedrock_lib::crypto::records::{KeyVersionEntry, RecordState, TenantKeyRecord};
+    use bedrock_lib::crypto::sim::SimKeyProvider;
+    use bedrock_lib::crypto::{Dek, KekRef, KeyProvider, KeyVersion, RegionKeyProviders};
+
+    let provider = Arc::new(SimKeyProvider::new("sim").with_region("eu"));
+    let providers = Arc::new(RegionKeyProviders::new().with_region("eu", provider.clone()));
+    let kek_ref = KekRef::new("sim://eu/k1").unwrap();
+    let wrapped = provider.wrap(&kek_ref, &Dek::generate()).await.unwrap();
+    let record = TenantKeyRecord {
+        tenant_id: "t1".into(),
+        region: "eu".into(),
+        active_version: KeyVersion::first().get(),
+        state: RecordState::Active as i32,
+        versions: vec![KeyVersionEntry {
+            key_version: KeyVersion::first().get(),
+            kek_ref: kek_ref.as_str().to_owned(),
+            wrapped_dek: wrapped.into_bytes(),
+            created_at_ms: bedrock_lib::wall_ms(),
+        }],
+        updated_at_ms: bedrock_lib::wall_ms(),
+    };
+    let records = Arc::new(Mutex::new(BTreeMap::from([(
+        ("t1".to_owned(), "eu".to_owned()),
+        record,
+    )])));
+    let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
+    let resolver = Arc::new(TenantKeyResolver::in_memory(cache, providers, records));
+    Arc::new(ActorCrypto::new(resolver, Arc::new(StaticTenant)))
+}
 
 #[allow(clippy::disallowed_methods)]
 fn now_ms() -> u64 {
@@ -308,6 +357,7 @@ async fn scenario() -> Vec<&'static str> {
     let volume = Host::start(Arc::new(Peers::new(&admin)), holder.clone());
     let placement = Arc::new(Fixed([a, b, c]));
     let executor = Arc::new(RustExecutor::new([(Kind::Cron, handler)]));
+    let crypto = test_actor_crypto().await;
     let host = ActorHost::new(
         &admin,
         "cell",
@@ -316,6 +366,7 @@ async fn scenario() -> Vec<&'static str> {
         placement.clone(),
         executor.clone(),
         Arc::new(RustExecutor::new([])),
+        crypto.clone(),
     );
     let address = serve(Actors::new(host.clone(), holder)).await;
     let mut scanner = Scanner::new(
@@ -438,6 +489,7 @@ async fn scenario() -> Vec<&'static str> {
         placement,
         delayed.clone(),
         Arc::new(RustExecutor::new([])),
+        crypto,
     );
     let cancelled = {
         let waking = waking.clone();
@@ -562,6 +614,7 @@ async fn expired_acquire_scenario(external_wake: bool) {
         Arc::new(Fixed([a, b, c])),
         Arc::new(RustExecutor::new([(Kind::Cron, handler)])),
         Arc::new(RustExecutor::new([])),
+        test_actor_crypto().await,
     );
     let target = actor('h');
     let awake = host.acquire(&target).await.unwrap();
@@ -710,6 +763,7 @@ async fn abandoned_wake_scenario() {
         Arc::new(Fixed([a, b, c])),
         Arc::new(RustExecutor::new([(Kind::Cron, handler)])),
         Arc::new(RustExecutor::new([])),
+        test_actor_crypto().await,
     );
     let gateway = Direct(serve(Actors::new(host.clone(), holder)).await);
     let target = actor('i');
@@ -831,12 +885,15 @@ export class Sleeper extends WorkflowEntrypoint {
         async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
             Ok(("d".into(), 0))
         }
-        async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
-            Ok(Deployment {
-                bundle: Hash::of(BUNDLE.as_bytes()).0.to_vec(),
-                owner: "tenant".into(),
-                ..Default::default()
-            })
+        async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<(Deployment, u64), Error> {
+            Ok((
+                Deployment {
+                    bundle: Hash::of(BUNDLE.as_bytes()).0.to_vec(),
+                    owner: "tenant".into(),
+                    ..Default::default()
+                },
+                0,
+            ))
         }
         async fn bundle(&self, _: &Hash) -> Result<Bytes, Error> {
             Ok(Bytes::from_static(BUNDLE.as_bytes()))
@@ -850,6 +907,7 @@ export class Sleeper extends WorkflowEntrypoint {
         binary: std::path::PathBuf,
         name: &str,
         slots: [Slot; 3],
+        crypto: Arc<ActorCrypto>,
     ) -> (ActorHost, pb::Holder, std::path::PathBuf) {
         let admin = Admin::new();
         let holder = pb::Holder {
@@ -869,7 +927,31 @@ export class Sleeper extends WorkflowEntrypoint {
             Host::start(Arc::new(Peers::new(&admin)), holder.clone()),
             Arc::new(Fixed(slots)),
             Arc::new(RustExecutor::new([])),
-            Arc::new(SandboxExecutor::new(Arc::new(sandbox), Arc::new(Platform))),
+            Arc::new(SandboxExecutor::new(
+                Arc::new(sandbox),
+                Arc::new(Platform),
+                {
+                    let client = Arc::new(bedrock_lib::client::Client::new(
+                        &admin,
+                        Arc::new(Peers::new(&admin)),
+                        Vec::new(),
+                        String::new(),
+                    ));
+                    let provider = Arc::new(
+                        bedrock_lib::crypto::sim::SimKeyProvider::new("sim").with_region("eu"),
+                    );
+                    let providers = Arc::new(
+                        bedrock_lib::crypto::RegionKeyProviders::new().with_region("eu", provider),
+                    );
+                    let cache = Arc::new(bedrock_lib::crypto::cache::DekCache::new(
+                        bedrock_lib::crypto::cache::DekCacheConfig::default(),
+                    ));
+                    Arc::new(bedrock_lib::crypto::secrets::WorkerSecretResolver::new(
+                        client, cache, providers, "eu",
+                    ))
+                },
+            )),
+            crypto,
         );
         (host, holder, dir)
     }
@@ -929,10 +1011,11 @@ export class Sleeper extends WorkflowEntrypoint {
         let (volumes, first) = (runtime(), runtime());
         let ((a, store, directory, leases), b, c) =
             volumes.block_on(async { (volume(0).await, volume(1).await.0, volume(2).await.0) });
+        let crypto = volumes.block_on(test_actor_crypto());
         let slots = [a, b, c];
         let nap = 9_000;
         let (dead, slept) = first.block_on(async {
-            let (host, _, dir) = compute(binary.clone(), "bwfa", slots.clone());
+            let (host, _, dir) = compute(binary.clone(), "bwfa", slots.clone(), crypto.clone());
             let create = Request::Create {
                 id: "one".into(),
                 params: nap.to_string(),
@@ -963,7 +1046,7 @@ export class Sleeper extends WorkflowEntrypoint {
         // Its heartbeats end with it, and it releases nothing.
         first.shutdown_background();
         volumes.block_on(async {
-            let (host, holder, dir) = compute(binary, "bwfb", slots);
+            let (host, holder, dir) = compute(binary, "bwfb", slots, crypto);
             // #243: the slots know the sleeping instance as a workflow.
             let wrong = pb::Actor {
                 kind: Kind::Do as i32,

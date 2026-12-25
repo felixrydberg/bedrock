@@ -302,6 +302,21 @@ impl RelayConfig {
     }
 }
 
+/// Runtime dependencies for regional tenant key control routes in `bedrock-api` (#231 / E-02).
+#[derive(Clone)]
+pub struct KeysConfig {
+    pub client: Arc<crate::client::Client>,
+    pub providers: Arc<crate::crypto::providers::RegionKeyProviders>,
+}
+
+impl fmt::Debug for KeysConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeysConfig")
+            .field("regions", &self.providers.regions())
+            .finish()
+    }
+}
+
 /// `bedrock-api`. Relays subscribe on `listen`; writes arrive over HTTP on `write_listen`.
 #[derive(Clone, Deserialize)]
 pub struct ApiConfig {
@@ -324,10 +339,19 @@ pub struct ApiConfig {
     /// Write rate limits (#102 / B-56) for service `api`, scoped by `{dataset}/{namespace}`.
     #[serde(default)]
     pub rate_limits: Vec<crate::ratelimit::Policy>,
-    /// Bearer credential for the membership control routes on `write_listen` (#108 / B-67). Without it, they are off
-    /// and the members never change.
+    /// Bearer credential for the membership and tenant key control routes on `write_listen` (#108 / B-67, #231).
+    /// Without it, control routes are off and the members never change.
     #[serde(default)]
     pub control_token: Option<String>,
+    /// Cell relays used by tenant key control routes to read `quicksilver/infrastructure` when `control_token` is set.
+    #[serde(default)]
+    pub relays: Vec<String>,
+    /// Regional KMS provider configuration used by tenant key control routes when `control_token` is set.
+    #[serde(default)]
+    pub crypto: crate::crypto::CryptoConfig,
+    /// Programmatic override for tenant key control-plane dependencies in tests (#231 / E-02).
+    #[serde(skip)]
+    pub keys: Option<KeysConfig>,
 }
 
 /// `[raft]` in `bedrock-api`'s config.
@@ -422,6 +446,9 @@ impl fmt::Debug for ApiConfig {
             .field("bulk_max_bytes", &self.bulk_max_bytes)
             .field("raft", &self.raft)
             .field("rate_limits", &self.rate_limits)
+            .field("relays", &self.relays)
+            .field("crypto", &self.crypto)
+            .field("keys", &self.keys)
             .finish()
     }
 }

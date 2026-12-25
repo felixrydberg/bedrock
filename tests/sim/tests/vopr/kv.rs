@@ -140,10 +140,15 @@ pub fn start(run: &Arc<Run>) {
             }],
             previous_dcs: Vec::new(),
         };
-        let changes = [(
-            bedrock_lib::actors::topology_key("eu"),
-            Some(topology.encode_to_vec()),
-        )];
+        let (key_path, key_value) =
+            harness::wrapped_tenant_key_entry(TENANT, "eu", &started.sim_provider).await;
+        let changes = [
+            (
+                bedrock_lib::actors::topology_key("eu"),
+                Some(topology.encode_to_vec()),
+            ),
+            (key_path, Some(key_value)),
+        ];
         let stream = infrastructure();
         let _write = started.write();
         loop {

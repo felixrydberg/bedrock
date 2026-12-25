@@ -50,6 +50,36 @@ async fn a_cancelled_or_failed_call_frees_its_place() {
 
     let admin = Admin::new();
     let rust = Arc::new(RustExecutor::new([]));
+    let cache = Arc::new(bedrock_lib::crypto::cache::DekCache::new(
+        bedrock_lib::crypto::cache::DekCacheConfig::default(),
+    ));
+    let provider = Arc::new(bedrock_lib::crypto::sim::SimKeyProvider::new("sim").with_region("eu"));
+    let providers =
+        Arc::new(bedrock_lib::crypto::RegionKeyProviders::new().with_region("eu", provider));
+    let resolver = Arc::new(
+        bedrock_lib::crypto::directory::TenantKeyResolver::in_memory(
+            cache,
+            providers,
+            Default::default(),
+        ),
+    );
+    struct StaticTenant;
+    #[async_trait::async_trait]
+    impl crate::actors::crypto::ActorTenantResolver for StaticTenant {
+        async fn resolve(
+            &self,
+            _actor: &pb::Actor,
+        ) -> Result<crate::actors::crypto::ActorTenant, bedrock_lib::crypto::CryptoError> {
+            Ok(crate::actors::crypto::ActorTenant {
+                tenant_id: "tenant".into(),
+                region: "eu".into(),
+            })
+        }
+    }
+    let crypto = Arc::new(crate::actors::crypto::ActorCrypto::new(
+        resolver,
+        Arc::new(StaticTenant),
+    ));
     let host = ActorHost::new(
         &admin,
         "cell",
@@ -58,6 +88,7 @@ async fn a_cancelled_or_failed_call_frees_its_place() {
         Arc::new(Nowhere),
         rust.clone(),
         rust,
+        crypto,
     );
     let actors = Actors::new(host, pb::Holder::default());
     let write = |namespace: &str| {
@@ -94,4 +125,102 @@ async fn a_cancelled_or_failed_call_frees_its_place() {
     assert!(futures_util::poll!(&mut next).is_pending());
     drop((waiting, next));
     assert_eq!(taken(), 0);
+}
+
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn kv_directory_min_revision_reaches_tenant_resolver() {
+    use crate::actors::host::Placement;
+    use crate::actors::volume::{Host, Slot};
+    use crate::runtime::RustExecutor;
+    use bedrock_lib::transport::Peers;
+    use pb::actors_server::Actors as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct DummySlots;
+    #[async_trait::async_trait]
+    impl Placement for DummySlots {
+        async fn slots(&self, _actor: &pb::Actor) -> Result<([Slot; 3], u64), Error> {
+            let slot = |n: u8| Slot {
+                cell: "cell".into(),
+                address: "127.0.0.1:1".into(),
+                identity: bedrock_lib::transport::tls::Identity {
+                    service: "volume".into(),
+                    cell: "cell".into(),
+                    node_id: format!("v{n}"),
+                    host: "127.0.0.1".into(),
+                },
+            };
+            Ok(([slot(1), slot(2), slot(3)], 1))
+        }
+    }
+
+    struct RecordingTenant(Arc<AtomicU64>);
+    #[async_trait::async_trait]
+    impl crate::actors::crypto::ActorTenantResolver for RecordingTenant {
+        async fn resolve(
+            &self,
+            _actor: &pb::Actor,
+        ) -> Result<crate::actors::crypto::ActorTenant, bedrock_lib::crypto::CryptoError> {
+            self.resolve_at(_actor, 0).await
+        }
+        async fn resolve_at(
+            &self,
+            _actor: &pb::Actor,
+            min_revision: u64,
+        ) -> Result<crate::actors::crypto::ActorTenant, bedrock_lib::crypto::CryptoError> {
+            self.0.store(min_revision, Ordering::SeqCst);
+            Err(bedrock_lib::crypto::CryptoError::Unavailable("stop".into()))
+        }
+    }
+
+    let seen = Arc::new(AtomicU64::new(0));
+    let admin = Admin::new();
+    let rust = Arc::new(RustExecutor::new([]));
+    let cache = Arc::new(bedrock_lib::crypto::cache::DekCache::new(
+        bedrock_lib::crypto::cache::DekCacheConfig::default(),
+    ));
+    let provider = Arc::new(bedrock_lib::crypto::sim::SimKeyProvider::new("sim").with_region("eu"));
+    let providers =
+        Arc::new(bedrock_lib::crypto::RegionKeyProviders::new().with_region("eu", provider));
+    let resolver = Arc::new(
+        bedrock_lib::crypto::directory::TenantKeyResolver::in_memory(
+            cache,
+            providers,
+            Default::default(),
+        ),
+    );
+    let crypto = Arc::new(crate::actors::crypto::ActorCrypto::new(
+        resolver,
+        Arc::new(RecordingTenant(seen.clone())),
+    ));
+    let host = ActorHost::new(
+        &admin,
+        "cell",
+        "dc",
+        Host::start(Arc::new(Peers::new(&admin)), pb::Holder::default()),
+        Arc::new(DummySlots),
+        rust.clone(),
+        rust,
+        crypto,
+    );
+    let actors = Actors::new(host, pb::Holder::default());
+    let _ = actors
+        .invoke(Request::new(pb::InvokeRequest {
+            actor: Some(pb::Actor {
+                namespace: "ns".into(),
+                id: "id".into(),
+                kind: Kind::Kv as i32,
+            }),
+            payload: kv::Request {
+                operation: Some(Operation::Get(Get::default())),
+                directory_min_revision: 42,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    assert_eq!(seen.load(Ordering::SeqCst), 42);
 }

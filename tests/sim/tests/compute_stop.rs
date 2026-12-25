@@ -248,6 +248,7 @@ fn compute(
     work: Duration,
     ran: Ran,
     exited: Arc<Mutex<BTreeSet<String>>>,
+    providers: Arc<bedrock_lib::crypto::RegionKeyProviders>,
 ) -> NodeHandle {
     let name = compute_name(ip);
     harness::spawn(&name.clone(), ip, move || {
@@ -266,6 +267,8 @@ fn compute(
                 sibling_relays: BTreeMap::new(),
                 workerd: None,
                 compiled: None,
+                crypto: bedrock_lib::crypto::CryptoConfig::from_providers(providers.clone()),
+                tenant_resolver: None,
             },
             Arc::new(code),
         );
@@ -511,12 +514,23 @@ async fn scenario(slow: bool, workers_only: bool, work: Duration) -> Vec<String>
         })
     });
     let (ran, exited) = (Ran::default(), Arc::default());
+    let sim_provider =
+        Arc::new(bedrock_lib::crypto::sim::SimKeyProvider::new("sim").with_region("eu"));
+    let providers = Arc::new(
+        bedrock_lib::crypto::RegionKeyProviders::new().with_region("eu", sim_provider.clone()),
+    );
     let hosts: BTreeMap<String, NodeHandle> = COMPUTES
         .into_iter()
         .map(|ip| {
             (
                 compute_name(ip),
-                compute(ip, work, ran.clone(), Arc::clone(&exited)),
+                compute(
+                    ip,
+                    work,
+                    ran.clone(),
+                    Arc::clone(&exited),
+                    providers.clone(),
+                ),
             )
         })
         .collect();
@@ -529,6 +543,28 @@ async fn scenario(slow: bool, workers_only: bool, work: Duration) -> Vec<String>
     let check = async move {
         let key = topology_key("eu");
         put("infrastructure", &key, topology().encode_to_vec()).await;
+        put(
+            "infrastructure",
+            &actors::actor_ns_key("ns"),
+            actors::ActorNamespace {
+                format_version: actors::FORMAT_VERSION,
+                worker: "w-0".into(),
+                class: "Do".into(),
+                kind: Kind::Do as i32,
+                owner: "tenant".into(),
+                region: String::new(),
+            }
+            .encode_to_vec(),
+        )
+        .await;
+        harness::provision_tenant_key_http(
+            &format!("{API}:7002"),
+            TOKEN,
+            "tenant",
+            "eu",
+            &sim_provider,
+        )
+        .await;
         for n in 0..WORKERS {
             let (worker, id) = (format!("w-{n}"), format!("d-{n}"));
             let deployment = Deployment {

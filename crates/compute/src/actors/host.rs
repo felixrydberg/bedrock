@@ -15,7 +15,7 @@
 //! - **Stop.** A host that stops releases its awake actors ([`ActorHost::stop`]) and redirects to no host in particular,
 //!   so their next event wakes them elsewhere without a lease wait (#288).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
@@ -24,6 +24,7 @@ use async_trait::async_trait;
 use bedrock_lib::actors::{KindLabel, SLOTS};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::client::event_timeout;
+use bedrock_lib::crypto::CryptoError;
 use bedrock_lib::replication::log::Watched;
 use bedrock_lib::volume as pb;
 use prometheus_client::metrics::counter::Counter;
@@ -32,6 +33,7 @@ use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prost::Message;
 use tokio::time::{Instant, sleep};
 
+use super::crypto::{ActorCrypto, crypto_error_to_runtime};
 use super::sockets::{Context, Settings};
 use super::storage::Storage;
 use super::volume::{self, HEARTBEAT, Slot, Writer};
@@ -114,12 +116,14 @@ struct Inner {
     actors: Mutex<BTreeMap<Key, Cell>>,
     metrics: Metrics,
     sockets: Option<Arc<Settings>>,
+    crypto: Arc<ActorCrypto>,
     cell: String,
     stopping: Arc<Watched<bool>>,
 }
 
 impl ActorHost {
     /// A host heartbeating through `volume`; built-in kinds run in `rust`, customer code in `sandbox`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         admin: &Admin,
         cell: &str,
@@ -128,6 +132,7 @@ impl ActorHost {
         placement: Arc<dyn Placement>,
         rust: Arc<dyn Executor>,
         sandbox: Arc<dyn Executor>,
+        crypto: Arc<ActorCrypto>,
     ) -> Self {
         ActorHost(Arc::new(Inner {
             volume,
@@ -137,6 +142,7 @@ impl ActorHost {
             actors: Mutex::default(),
             metrics: Metrics::new(admin, cell, dc),
             sockets: None,
+            crypto,
             cell: cell.to_owned(),
             stopping: Arc::default(),
         }))
@@ -160,6 +166,15 @@ impl ActorHost {
 
     /// The awake actor: the one already running here, or one claimed and woken now.
     pub async fn acquire(&self, actor: &pb::Actor) -> Result<Arc<Awake>, Error> {
+        self.acquire_at(actor, 0).await
+    }
+
+    /// Like [`Self::acquire`], ensuring tenant-key ownership lookups observe at least `min_revision`.
+    pub async fn acquire_at(
+        &self,
+        actor: &pb::Actor,
+        min_revision: u64,
+    ) -> Result<Arc<Awake>, Error> {
         let key = (actor.namespace.clone(), actor.id.clone());
         let cell = self.0.lock().entry(key.clone()).or_default().clone();
         let result = {
@@ -184,7 +199,7 @@ impl ActorHost {
                         if let Some(stopped) = awake.take() {
                             host.0.expired(&stopped).await;
                         }
-                        let woken = host.0.wake(&actor).await;
+                        let woken = host.0.wake(&actor, min_revision).await;
                         if let Ok(woken) = &woken {
                             let cleanup = woken.storage().expect("a newly woken actor has storage");
                             let (writer_changed, storage_fenced) = cleanup.notifiers();
@@ -285,6 +300,101 @@ impl ActorHost {
         }
         n
     }
+
+    /// Evicts `(tenant_id, region)` from `DekCache` and stops all awake actors belonging to it.
+    pub async fn evict_tenant_region(&self, tenant_id: &str, region: &str) -> usize {
+        self.0
+            .crypto
+            .key_resolver()
+            .cache()
+            .evict_tenant_region(tenant_id, region);
+        let entries: Vec<(Key, Cell)> = self
+            .0
+            .lock()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let evicted =
+            futures_util::future::join_all(entries.into_iter().map(|(key, cell)| async move {
+                let mut count = 0usize;
+                let storage = {
+                    let mut current = cell.lock().await;
+                    let matches = current.as_ref().is_some_and(|awake| {
+                        awake.actor_keys.tenant_id() == tenant_id
+                            && awake.actor_keys.region() == region
+                    });
+                    if matches {
+                        let awake = current.take().expect("matched awake actor");
+                        awake.actor_keys.clear_subkeys();
+                        count = 1;
+                        let storage = awake.stop().await;
+                        if let Some(storage) = &storage {
+                            storage.evict_crypto_state();
+                        }
+                        storage
+                    } else {
+                        None
+                    }
+                };
+                if let Some(storage) = storage {
+                    release(storage).await;
+                }
+                drop(cell);
+                self.0.forget(&key);
+                count
+            }))
+            .await;
+        evicted.into_iter().sum()
+    }
+
+    /// Polls revocation status for unique `(tenant_id, region)` pairs of currently awake actors.
+    pub async fn poll_revocations(&self) -> usize {
+        let cells: Vec<Cell> = self.0.lock().values().cloned().collect();
+        let mut pairs = BTreeSet::new();
+        for cell in cells {
+            // Skip locked cells (e.g. a cold wake in progress); a waking actor fails
+            // `unwrap_for_actor` on revocation or is polled on the next tick.
+            let Ok(current) = cell.try_lock() else {
+                continue;
+            };
+            if let Some(awake) = current.as_ref() {
+                pairs.insert((
+                    awake.actor_keys.tenant_id().to_owned(),
+                    awake.actor_keys.region().to_owned(),
+                ));
+            }
+        }
+        let checks = pairs.into_iter().map(|(tenant_id, region)| async move {
+            match self.0.crypto.is_revoked(&tenant_id, &region).await {
+                Ok(true) | Err(CryptoError::Revoked { .. }) => {
+                    self.evict_tenant_region(&tenant_id, &region).await
+                }
+                Ok(false) => 0,
+                Err(error) => {
+                    tracing::warn!(%error, tenant = %tenant_id, region = %region, "revocation poll failed");
+                    0
+                }
+            }
+        });
+        futures_util::future::join_all(checks)
+            .await
+            .into_iter()
+            .sum()
+    }
+
+    /// Spawns a background task polling revocations every `interval` until aborted or the host drops.
+    pub fn spawn_revocation_watch(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
+        let weak = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            loop {
+                sleep(interval).await;
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                ActorHost(inner).poll_revocations().await;
+            }
+        })
+    }
 }
 
 impl Inner {
@@ -310,15 +420,42 @@ impl Inner {
         }
     }
 
-    async fn wake(self: &Arc<Self>, actor: &pb::Actor) -> Result<Arc<Awake>, Error> {
+    async fn wake(
+        self: &Arc<Self>,
+        actor: &pb::Actor,
+        min_revision: u64,
+    ) -> Result<Arc<Awake>, Error> {
         let started = bedrock_lib::monotonic_now();
         let (slots, version) = self.placement.slots(actor).await?;
-        let writer = match Writer::open(self.volume.clone(), actor.clone(), slots, version).await {
-            Ok(writer) => writer,
-            Err(error) => {
-                self.placement.failed(actor, version, &error);
-                return Err(match error {
+        let (writer_res, keys_res) = tokio::join!(
+            Writer::open(self.volume.clone(), actor.clone(), slots, version),
+            self.crypto.unwrap_for_actor_at(actor, min_revision),
+        );
+        let storage = match (writer_res, keys_res) {
+            (Ok(writer), Ok(keys)) => Storage::new(writer, keys),
+            (Ok(writer), Err(crypto_err)) => {
+                release_writer(writer).await;
+                return Err(crypto_error_to_runtime(crypto_err));
+            }
+            (Err(vol_err), Ok(_keys)) => {
+                self.placement.failed(actor, version, &vol_err);
+                return Err(match vol_err {
                     // As when the actor is awake (#243).
+                    volume::Error::WrongKind => crate::sandbox::no_namespace(&actor.namespace),
+                    error => error.into(),
+                });
+            }
+            (Err(vol_err), Err(crypto_err)) => {
+                self.placement.failed(actor, version, &vol_err);
+                if matches!(
+                    crypto_err,
+                    CryptoError::Revoked { .. }
+                        | CryptoError::RegionDenied { .. }
+                        | CryptoError::Corruption(_)
+                ) {
+                    return Err(crypto_error_to_runtime(crypto_err));
+                }
+                return Err(match vol_err {
                     volume::Error::WrongKind => crate::sandbox::no_namespace(&actor.namespace),
                     error => error.into(),
                 });
@@ -329,7 +466,6 @@ impl Inner {
             .claim
             .get_or_create(&kind)
             .observe(started.elapsed().as_secs_f64());
-        let storage = Storage::new(writer);
         let spec = ExecutionSpec::Actor {
             actor: actor.clone(),
             storage: storage.clone(),
@@ -350,12 +486,14 @@ impl Inner {
             .wake
             .get_or_create(&kind)
             .observe(started.elapsed().as_secs_f64());
+        let actor_keys = storage.actor_keys().clone();
         Ok(Arc::new(Awake {
             actor: actor.clone(),
             sockets: self.sockets.clone(),
             socket_event: AtomicU64::new(0),
             kind: actor.kind,
             lateness: self.metrics.lateness.get_or_create(&kind).clone(),
+            actor_keys,
             storage: Mutex::new(Some(storage)),
             wall: Mutex::new(instance.wall()),
             workflow: instance.workflow(),
@@ -382,9 +520,13 @@ impl Inner {
 
 /// Appends `Release` once no other clone of `storage` is left; a fenced writer has nothing to release.
 async fn release(storage: Storage) {
-    if let Some(writer) = storage.into_writer()
-        && let Err(error) = writer.release(bedrock_lib::wall_ms()).await
-    {
+    if let Some(writer) = storage.into_writer() {
+        release_writer(writer).await;
+    }
+}
+
+async fn release_writer(writer: Writer) {
+    if let Err(error) = writer.release(bedrock_lib::wall_ms()).await {
         tracing::debug!(%error, "releasing an actor failed");
     }
 }
@@ -475,6 +617,7 @@ async fn cleanup(awake: &Awake, storage: Storage, timer: AlarmTimer) {
     while awake.busy.load(Ordering::Relaxed) > 0 {
         sleep(Duration::from_millis(10)).await;
     }
+    storage.evict_crypto_state();
     // A healthy writer releases even after a local handler failed. A fenced writer refuses.
     release(storage).await;
 }
@@ -568,6 +711,8 @@ pub struct Awake {
     socket_event: AtomicU64,
     kind: i32,
     lateness: Histogram,
+    /// Retained independently of `storage` so revocation still matches while cleanup runs.
+    actor_keys: Arc<super::crypto::ActorKeyRing>,
     /// `None` once stopped.
     storage: Mutex<Option<Storage>>,
     /// [`Instance::wall`] as of the last event, readable while the next one holds the gate.

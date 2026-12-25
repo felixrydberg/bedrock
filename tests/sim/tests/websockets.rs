@@ -1005,8 +1005,13 @@ mod handlers {
             let at = self.0.load(Ordering::SeqCst);
             Ok((at.to_string(), at as u64 + 1))
         }
-        async fn deployment(&self, worker: &str, id: &str, _: u64) -> Result<Deployment, Error> {
-            Ok(deployment(worker, id))
+        async fn deployment(
+            &self,
+            worker: &str,
+            id: &str,
+            _: u64,
+        ) -> Result<(Deployment, u64), Error> {
+            Ok((deployment(worker, id), 0))
         }
         async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
             let bundle = BUNDLES.into_iter().find(|code| Hash::of(code) == *hash);
@@ -1339,7 +1344,26 @@ mod handlers {
                 }),
             );
         }
-        let executor = SandboxExecutor::new(Arc::new(sandbox), platform.clone());
+        let executor = SandboxExecutor::new(Arc::new(sandbox), platform.clone(), {
+            let admin = bedrock_lib::admin::Admin::new();
+            let client = Arc::new(bedrock_lib::client::Client::new(
+                &admin,
+                Arc::new(bedrock_lib::transport::Peers::new(&admin)),
+                Vec::new(),
+                String::new(),
+            ));
+            let provider =
+                Arc::new(bedrock_lib::crypto::sim::SimKeyProvider::new("sim").with_region("eu"));
+            let providers = Arc::new(
+                bedrock_lib::crypto::RegionKeyProviders::new().with_region("eu", provider),
+            );
+            let cache = Arc::new(bedrock_lib::crypto::cache::DekCache::new(
+                bedrock_lib::crypto::cache::DekCacheConfig::default(),
+            ));
+            Arc::new(bedrock_lib::crypto::secrets::WorkerSecretResolver::new(
+                client, cache, providers, "eu",
+            ))
+        });
         let fixture = Fixture::new(Arc::new(executor), limits).await;
         let _ = platform.1.set(fixture.gateways[0].router.clone());
         (fixture, platform, hung)

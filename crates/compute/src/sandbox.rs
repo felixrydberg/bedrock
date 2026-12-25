@@ -75,6 +75,8 @@ use bedrock_lib::actors::{ActorId, ActorNamespace, Kind, Topology};
 use bedrock_lib::admin::Admin;
 use bedrock_lib::cdn::{self, File, Hash, PathRow, Publisher};
 use bedrock_lib::client::Client;
+use bedrock_lib::crypto::CryptoError;
+use bedrock_lib::crypto::secrets::{ResolvedSecrets, WorkerSecretResolver};
 use bedrock_lib::datasets::capabilities::GATEWAY;
 use bedrock_lib::deploy::{self, ALARM_WALL, Deployment, Limit, Settings};
 use bedrock_lib::kv;
@@ -133,6 +135,9 @@ pub struct Bundle {
     /// [`Sandbox::compile`]'s output for this code, runtime and compatibility date, from the cache or just compiled.
     /// An adapter refuses output it cannot load, and the executor then launches from source.
     pub compiled: Option<Bytes>,
+    /// Decrypted Worker `env` secrets injected outside the isolate; zeroized on drop and never stored in
+    /// `Deployment.settings`.
+    pub secrets: ResolvedSecrets,
 }
 
 impl Bundle {
@@ -140,6 +145,16 @@ impl Bundle {
         Arc::new(Self {
             compiled: Some(compiled),
             ..self.clone()
+        })
+    }
+
+    fn without_secrets(&self) -> Arc<Self> {
+        Arc::new(Self {
+            hash: self.hash,
+            code: self.code.clone(),
+            settings: self.settings.clone(),
+            compiled: self.compiled.clone(),
+            secrets: ResolvedSecrets::default(),
         })
     }
 }
@@ -463,7 +478,7 @@ pub trait Services: Send + Sync {
         worker: &str,
         id: &str,
         min_revision: u64,
-    ) -> Result<Deployment, Error>;
+    ) -> Result<(Deployment, u64), Error>;
     /// `path`'s row in deployment `id`, readable from `cdn_revision`, or `None` when it has none.
     async fn path_row(
         &self,
@@ -598,11 +613,11 @@ impl Services for ClientServices {
         worker: &str,
         id: &str,
         min_revision: u64,
-    ) -> Result<Deployment, Error> {
-        deploy::get(&self.client, id, min_revision)
+    ) -> Result<(Deployment, u64), Error> {
+        deploy::get_at(&self.client, id, min_revision)
             .await
             .map_err(unavailable)?
-            .filter(|record| record.worker_id == worker)
+            .filter(|(record, _)| record.worker_id == worker)
             .ok_or_else(|| {
                 Error::Unsupported(format!("no live deployment {id} of Worker {worker}"))
             })
@@ -692,9 +707,9 @@ impl Services for ClientServices {
 }
 
 type Load = (Arc<dyn Loaded>, Arc<Settings>);
-/// Each Worker's load, by the bundle hash and encoded settings it was loaded from. A newer deployment replaces it; calls
-/// and awake objects keep their own reference until they end.
-type Warm = BTreeMap<String, ((Vec<u8>, Vec<u8>), Arc<OnceCell<Load>>)>;
+/// Each Worker's load, by the bundle hash, encoded settings, and owner it was loaded from. A newer deployment replaces
+/// it; calls and awake objects keep their own reference until they end.
+type Warm = BTreeMap<String, ((Vec<u8>, Vec<u8>, String), Arc<OnceCell<Load>>)>;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct Outcome {
@@ -707,6 +722,7 @@ struct Outcome {
 pub struct SandboxExecutor {
     sandbox: Arc<dyn Sandbox>,
     services: Arc<dyn Services>,
+    secret_resolver: Arc<WorkerSecretResolver>,
     /// Compiled-cache lookups and background compiles by outcome.
     cache: Family<Outcome, Counter>,
     compiles: Arc<Semaphore>,
@@ -718,10 +734,15 @@ pub struct SandboxExecutor {
 }
 
 impl SandboxExecutor {
-    pub fn new(sandbox: Arc<dyn Sandbox>, services: Arc<dyn Services>) -> Self {
+    pub fn new(
+        sandbox: Arc<dyn Sandbox>,
+        services: Arc<dyn Services>,
+        secret_resolver: Arc<WorkerSecretResolver>,
+    ) -> Self {
         Self {
             sandbox,
             services,
+            secret_resolver,
             cache: Family::default(),
             compiles: Arc::new(Semaphore::new(COMPILES)),
             warm: Default::default(),
@@ -746,7 +767,12 @@ impl SandboxExecutor {
     }
 
     /// Launches `hash`'s bundle: the cached compiled output, or else the source.
-    async fn launch(&self, hash: Hash, mut settings: Settings) -> Result<Arc<dyn Loaded>, Error> {
+    async fn launch(
+        &self,
+        hash: Hash,
+        mut settings: Settings,
+        secrets: ResolvedSecrets,
+    ) -> Result<Arc<dyn Loaded>, Error> {
         let Some(runtime) = self.sandbox.runtime().filter(|r| !r.id.is_empty()) else {
             let code = self.services.bundle(&hash).await?;
             let bundle = Bundle {
@@ -754,6 +780,7 @@ impl SandboxExecutor {
                 code,
                 settings,
                 compiled: None,
+                secrets,
             };
             return self.sandbox.launch(Arc::new(bundle)).await;
         };
@@ -771,6 +798,7 @@ impl SandboxExecutor {
             code: code?,
             settings,
             compiled: None,
+            secrets,
         });
         let outcome = match cached {
             Ok(Ok(Some(compiled))) => match self.sandbox.launch(source.with(compiled)).await {
@@ -799,7 +827,8 @@ impl SandboxExecutor {
         let loaded = self.sandbox.launch(source.clone()).await?;
         self.count(outcome);
         if outcome != "unreadable" {
-            self.compile(key, source);
+            let stripped = source.without_secrets();
+            self.compile(key, stripped);
         }
         Ok(loaded)
     }
@@ -852,7 +881,7 @@ impl SandboxExecutor {
         if id.is_empty() {
             (id, revision) = self.services.active(worker, revision).await?;
         }
-        let deployment = self.services.deployment(worker, &id, revision).await?;
+        let (deployment, read_revision) = self.services.deployment(worker, &id, revision).await?;
         // Before anything of it is read or launched.
         if owner.is_some_and(|owner| owner != deployment.owner) {
             return Err(Error::Unsupported(format!(
@@ -864,7 +893,11 @@ impl SandboxExecutor {
             .ok_or_else(|| Error::Unsupported(format!("Worker {worker} deploys no bundle")))?;
         let cell = {
             let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
-            let key = (hash.0.to_vec(), deployment.settings.clone());
+            let key = (
+                hash.0.to_vec(),
+                deployment.settings.clone(),
+                deployment.owner.clone(),
+            );
             match warm.get(worker) {
                 Some((loaded, cell))
                     if *loaded == key && cell.get().is_none_or(|(loaded, _)| loaded.alive()) =>
@@ -881,13 +914,68 @@ impl SandboxExecutor {
         let loaded = cell
             .get_or_try_init(|| async {
                 let settings = deployment.settings().map_err(unavailable)?;
-                let loaded = self.launch(hash, settings.clone()).await?;
+                if !settings.allowed_regions.is_empty()
+                    && !settings
+                        .allowed_regions
+                        .iter()
+                        .any(|region| region == self.secret_resolver.local_region())
+                {
+                    return Err(Error::Refused(format!(
+                        "Worker {worker} is not allowed in region {}",
+                        self.secret_resolver.local_region()
+                    )));
+                }
+                let secrets = if settings.secrets_version > 0 {
+                    let resolved = self
+                        .secret_resolver
+                        .resolve(
+                            &deployment.owner,
+                            worker,
+                            settings.secrets_version,
+                            revision.max(read_revision),
+                        )
+                        .await
+                        .map_err(|err| crypto_error(worker, err))?;
+                    if let Some(binding) = settings
+                        .bindings
+                        .iter()
+                        .find(|b| resolved.contains_key(&b.name))
+                    {
+                        return Err(Error::Refused(format!(
+                            "Worker {worker} secret collides with binding {}",
+                            binding.name
+                        )));
+                    }
+                    resolved
+                } else {
+                    ResolvedSecrets::default()
+                };
+                let loaded = self.launch(hash, settings.clone(), secrets).await?;
                 Ok::<_, Error>((loaded, Arc::new(settings)))
             })
             .await?;
         Ok((loaded.clone(), id, revision, deployment))
     }
+}
 
+fn crypto_error(worker: &str, err: CryptoError) -> Error {
+    match err {
+        CryptoError::RegionDenied { .. }
+        | CryptoError::Revoked { .. }
+        | CryptoError::InvalidInput(_) => Error::Refused(err.to_string()),
+        CryptoError::NotFound(_) => {
+            Error::Refused(format!("Worker {worker} secrets missing: {err}"))
+        }
+        CryptoError::Corruption(_) => {
+            Error::Handler(format!("Worker {worker} secrets corrupt: {err}"))
+        }
+        CryptoError::Unavailable(_) => {
+            Error::Handler(format!("Worker {worker} secrets unavailable: {err}"))
+        }
+    }
+}
+
+impl SandboxExecutor {
     /// Starts `spec`. An object starts on the deployment `restart` and the revision it was seen active at, or on the
     /// active one.
     async fn running(

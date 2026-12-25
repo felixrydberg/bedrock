@@ -237,7 +237,7 @@ impl Services for Platform {
             id => Ok((id.into(), revision as u64)),
         }
     }
-    async fn deployment(&self, worker: &str, id: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, worker: &str, id: &str, _: u64) -> Result<(Deployment, u64), Error> {
         let owner = match worker {
             "w" | "peer" => "tenant",
             "intruder" => "other",
@@ -295,7 +295,7 @@ impl Services for Platform {
             owner: owner.into(),
             ..Default::default()
         };
-        Ok(record)
+        Ok((record, 0))
     }
     async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
         let bundles = [BUNDLE, NEW, b"broken"];
@@ -632,10 +632,42 @@ fn versions(ran: &Ran) -> TestSandbox {
 }
 
 fn executor(sandbox: Arc<TestSandbox>) -> Arc<SandboxExecutor> {
-    Arc::new(SandboxExecutor::new(sandbox, Arc::new(Platform::default())))
+    Arc::new(SandboxExecutor::new(
+        sandbox,
+        Arc::new(Platform::default()),
+        bedrock_sim::harness::test_secret_resolver("eu"),
+    ))
 }
 
-fn host(name: &str, executor: Arc<SandboxExecutor>) -> ActorHost {
+struct StaticTenant;
+
+#[async_trait]
+impl bedrock_compute::actors::crypto::ActorTenantResolver for StaticTenant {
+    async fn resolve(
+        &self,
+        _actor: &pb::Actor,
+    ) -> Result<bedrock_compute::actors::crypto::ActorTenant, bedrock_lib::crypto::CryptoError>
+    {
+        Ok(bedrock_compute::actors::crypto::ActorTenant {
+            tenant_id: "t1".into(),
+            region: "eu".into(),
+        })
+    }
+}
+
+async fn test_actor_crypto() -> Arc<bedrock_compute::actors::crypto::ActorCrypto> {
+    let resolver = bedrock_sim::harness::in_memory_key_resolver("t1", "eu").await;
+    Arc::new(bedrock_compute::actors::crypto::ActorCrypto::new(
+        resolver,
+        Arc::new(StaticTenant),
+    ))
+}
+
+fn host(
+    name: &str,
+    executor: Arc<SandboxExecutor>,
+    crypto: Arc<bedrock_compute::actors::crypto::ActorCrypto>,
+) -> ActorHost {
     let admin = Admin::new();
     let holder = pb::Holder {
         cell: CELLS[0].into(),
@@ -650,6 +682,7 @@ fn host(name: &str, executor: Arc<SandboxExecutor>) -> ActorHost {
         Arc::new(Fixed),
         Arc::new(RustExecutor::new([])),
         executor,
+        crypto,
     )
 }
 
@@ -735,8 +768,10 @@ async fn scenario() -> u64 {
     let acknowledged = Arc::new(Mutex::new(Vec::new()));
     let first = compute(0);
     let a = acknowledged.clone();
+    let crypto = test_actor_crypto().await;
+    let first_crypto = crypto.clone();
     first.spawn(async move {
-        let host = host("first", executor(Arc::new(sandbox())));
+        let host = host("first", executor(Arc::new(sandbox())), first_crypto);
         loop {
             let n = eventually(&host).await;
             a.lock().unwrap().push(n);
@@ -759,7 +794,7 @@ async fn scenario() -> u64 {
     let executor = executor(sandbox.clone());
     let trace = second
         .spawn(async move {
-            let host = host("second", executor.clone());
+            let host = host("second", executor.clone(), crypto);
             let woken = eventually(&host).await;
             // Two concurrent events: the input gate runs their transactions one after the other.
             let (x, y) = tokio::join!(count(&host), count(&host));
@@ -856,17 +891,29 @@ async fn limits() {
         .collect();
     sleep(Duration::from_secs(6)).await;
     let other = format!("eu_{}a", "c".repeat(25));
-    let serving = |name: &'static str| async move {
-        let platform = Arc::new(Platform::default());
-        let executor = Arc::new(SandboxExecutor::new(Arc::new(sandbox()), platform.clone()));
-        let host = host(name, executor);
-        assert!(platform.host.set(host.clone()).is_ok());
-        host
+    let crypto = test_actor_crypto().await;
+    let serving = {
+        let crypto = crypto.clone();
+        move |name: &'static str| {
+            let crypto = crypto.clone();
+            async move {
+                let platform = Arc::new(Platform::default());
+                let executor = Arc::new(SandboxExecutor::new(
+                    Arc::new(sandbox()),
+                    platform.clone(),
+                    bedrock_sim::harness::test_secret_resolver("eu"),
+                ));
+                let host = host(name, executor, crypto);
+                assert!(platform.host.set(host.clone()).is_ok());
+                host
+            }
+        }
     };
     let first = compute(0);
+    let first_serving = serving.clone();
     first
         .spawn(async move {
-            let host = serving("first").await;
+            let host = first_serving("first").await;
             assert_eq!(count(&host).await.unwrap(), 1);
 
             // Past the wall time: what it committed stays, and it writes nothing after.
@@ -1069,13 +1116,19 @@ async fn restarts() {
     sleep(Duration::from_secs(6)).await;
     let platform = Arc::new(Platform::default());
     let ran = Ran::default();
+    let crypto = test_actor_crypto().await;
     let serving = {
-        let (platform, ran) = (platform.clone(), ran.clone());
+        let (platform, ran, crypto) = (platform.clone(), ran.clone(), crypto.clone());
         move |name: &str| {
             let sandbox = Arc::new(versions(&ran));
             host(
                 name,
-                Arc::new(SandboxExecutor::new(sandbox, platform.clone())),
+                Arc::new(SandboxExecutor::new(
+                    sandbox,
+                    platform.clone(),
+                    bedrock_sim::harness::test_secret_resolver("eu"),
+                )),
+                crypto.clone(),
             )
         }
     };
@@ -1250,8 +1303,12 @@ async fn ownership() {
             let mut sandbox = sandbox();
             let code = sandbox.code[BUNDLE].clone();
             sandbox.code.insert(NEW.to_vec(), code);
-            let executor = Arc::new(SandboxExecutor::new(Arc::new(sandbox), platform.clone()));
-            let host = host("first", executor.clone());
+            let executor = Arc::new(SandboxExecutor::new(
+                Arc::new(sandbox),
+                platform.clone(),
+                bedrock_sim::harness::test_secret_resolver("eu"),
+            ));
+            let host = host("first", executor.clone(), test_actor_crypto().await);
             assert!(platform.host.set(host.clone()).is_ok());
 
             // A refused call never leaves the caller's host, so it wakes and claims nothing.
@@ -1438,7 +1495,15 @@ async fn workflow_without_a_worker(refuses: bool) {
                 ..Default::default()
             });
             let sandbox = Arc::new(engine(starts.clone()));
-            let host = host("first", Arc::new(SandboxExecutor::new(sandbox, platform)));
+            let host = host(
+                "first",
+                Arc::new(SandboxExecutor::new(
+                    sandbox,
+                    platform,
+                    bedrock_sim::harness::test_secret_resolver("eu"),
+                )),
+                test_actor_crypto().await,
+            );
             // Another tenant is refused before the Worker is tried.
             let stranger = sent("other", &pb::HttpRequest::default());
             assert_unsupported(
@@ -1527,7 +1592,15 @@ async fn workflow_retention_counts_from_its_commit() {
         .spawn(async move {
             let platform = Arc::new(Platform::default());
             let sandbox = Arc::new(engine(Arc::new(AtomicUsize::new(0))));
-            let host = host("first", Arc::new(SandboxExecutor::new(sandbox, platform)));
+            let host = host(
+                "first",
+                Arc::new(SandboxExecutor::new(
+                    sandbox,
+                    platform,
+                    bedrock_sim::harness::test_secret_resolver("eu"),
+                )),
+                test_actor_crypto().await,
+            );
             let create = Request::Create {
                 id: "one".into(),
                 params: "1".into(),
@@ -1621,6 +1694,7 @@ async fn workflow_calls() {
     let starts = Arc::new(AtomicUsize::new(0));
     let indexed = Arc::new(Index::default());
     indexed.down.store(true, Ordering::SeqCst);
+    let crypto = test_actor_crypto().await;
     let serving = {
         let (starts, indexed) = (starts.clone(), indexed.clone());
         move |name: &str| {
@@ -1629,7 +1703,15 @@ async fn workflow_calls() {
                 ..Default::default()
             });
             let sandbox = Arc::new(engine(starts.clone()));
-            host(name, Arc::new(SandboxExecutor::new(sandbox, platform)))
+            host(
+                name,
+                Arc::new(SandboxExecutor::new(
+                    sandbox,
+                    platform,
+                    bedrock_sim::harness::test_secret_resolver("eu"),
+                )),
+                crypto.clone(),
+            )
         }
     };
     let (first, start, ran) = (compute(0), serving.clone(), starts.clone());

@@ -358,6 +358,7 @@ async fn launch(dir: &str) -> Option<(Workerd, Arc<Bundle>, PathBuf)> {
         code: Bytes::from_static(BUNDLE.as_bytes()),
         settings,
         compiled: None,
+        secrets: Default::default(),
     };
     Some((sandbox, Arc::new(bundle), dir))
 }

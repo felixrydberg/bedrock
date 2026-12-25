@@ -327,8 +327,29 @@ fn compute_name(ip: &str) -> String {
     format!("compute-{}", ip.rsplit('.').next().unwrap())
 }
 
+struct StaticTenant;
+
+#[async_trait]
+impl bedrock_compute::actors::crypto::ActorTenantResolver for StaticTenant {
+    async fn resolve(
+        &self,
+        _actor: &pb::Actor,
+    ) -> Result<bedrock_compute::actors::crypto::ActorTenant, bedrock_lib::crypto::CryptoError>
+    {
+        Ok(bedrock_compute::actors::crypto::ActorTenant {
+            tenant_id: "tenant".into(),
+            region: "eu".into(),
+        })
+    }
+}
+
 /// A `bedrock-compute` process running [`Counter`] as a Durable Object.
-fn compute(ip: &'static str, shared: Arc<Shared>, bug: Option<Bug>) -> NodeHandle {
+fn compute(
+    ip: &'static str,
+    shared: Arc<Shared>,
+    bug: Option<Bug>,
+    providers: Arc<bedrock_lib::crypto::RegionKeyProviders>,
+) -> NodeHandle {
     let name = compute_name(ip);
     spawn(&name.clone(), ip, move || {
         let (name, shared) = (name.clone(), shared.clone());
@@ -363,6 +384,8 @@ fn compute(ip: &'static str, shared: Arc<Shared>, bug: Option<Bug>) -> NodeHandl
                 sibling_relays: BTreeMap::new(),
                 workerd: None,
                 compiled: None,
+                crypto: bedrock_lib::crypto::CryptoConfig::from_providers(providers.clone()),
+                tenant_resolver: Some(Arc::new(StaticTenant)),
             },
             Arc::new(Counters(counter)),
         )
@@ -876,10 +899,16 @@ async fn scenario(bug: Option<Bug>, faulted: bool) -> Result<Vec<String>, Violat
             write_token: None,
         })
     });
+    let (sim_provider, providers) = harness::sim_providers("eu");
     let shared = Arc::new(Shared::default());
     let computes: BTreeMap<String, NodeHandle> = COMPUTES
         .into_iter()
-        .map(|ip| (compute_name(ip), compute(ip, shared.clone(), bug)))
+        .map(|ip| {
+            (
+                compute_name(ip),
+                compute(ip, shared.clone(), bug, providers.clone()),
+            )
+        })
         .collect();
     // The cut-off holder runs at the slowest allowed clock, or past the margin with the bug.
     let slowest = if bug == Some(Bug::SlowHolder) {
@@ -912,6 +941,14 @@ async fn scenario(bug: Option<Bug>, faulted: bool) -> Result<Vec<String>, Violat
             let revision = until("topology write", Duration::from_secs(60), || {
                 put(&key, topology().encode_to_vec())
             })
+            .await;
+            harness::provision_tenant_key_http(
+                &format!("{API}:7002"),
+                TOKEN,
+                "tenant",
+                "eu",
+                &sim_provider,
+            )
             .await;
             trace.push(format!("topology at {revision}"));
             owned_by(&["v1", "v2", "v3"]).await;

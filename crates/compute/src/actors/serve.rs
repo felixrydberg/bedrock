@@ -281,6 +281,17 @@ impl Actors {
 fn failed(holder: &pb::Holder, error: Error) -> pb::InvokeReply {
     let status = match error {
         Error::Redirect(_) => unreachable!("redirects are answers"),
+        Error::Volume(volume::Error::Rpc(status))
+            if matches!(
+                status.code(),
+                tonic::Code::DataLoss
+                    | tonic::Code::PermissionDenied
+                    | tonic::Code::InvalidArgument
+                    | tonic::Code::NotFound
+            ) =>
+        {
+            status
+        }
         Error::Volume(error) => Status::unavailable(format!("volume: {error}")),
         Error::Unsupported(detail) => Status::unimplemented(detail),
         Error::Refused(detail) => Status::failed_precondition(detail),
@@ -384,16 +395,26 @@ impl pb::actors_server::Actors for Actors {
             let payload = bedrock_lib::kv::Reply::default().encode_to_vec();
             return Ok(Response::new(self.purge(&actor, admitted, payload).await));
         }
+        let mut min_revision = event.as_ref().map_or(0, |kv| kv.directory_min_revision);
         if actor.kind == bedrock_lib::actors::Kind::Cron as i32
             && request.socket.is_none()
             && request.alarm_ms.is_none()
             && let Ok(cron) = bedrock_lib::cron::Request::decode(request.payload.as_slice())
-            && cron.delete
         {
-            let admitted = self.admit_cron_delete(&actor, &cron).await;
-            return Ok(Response::new(
-                self.purge(&actor, admitted, Vec::new()).await,
-            ));
+            if cron.delete {
+                let admitted = self.admit_cron_delete(&actor, &cron).await;
+                return Ok(Response::new(
+                    self.purge(&actor, admitted, Vec::new()).await,
+                ));
+            }
+            min_revision = cron.revision;
+        } else if actor.kind == Kind::WorkflowIndex as i32
+            && request.socket.is_none()
+            && request.alarm_ms.is_none()
+            && let Ok(idx) =
+                bedrock_lib::workflow::index::Request::decode(request.payload.as_slice())
+        {
+            min_revision = idx.revision;
         }
         let operation = event.as_ref().and_then(|kv| kv.operation.as_ref());
         // Taken before the wake and event locks, and held until the event is over.
@@ -406,7 +427,7 @@ impl pb::actors_server::Actors for Actors {
         };
         // Its bytes need not stay in memory while the event waits.
         drop(event);
-        let reply = match self.host.acquire(&actor).await {
+        let reply = match self.host.acquire_at(&actor, min_revision).await {
             Ok(awake) => match match request.alarm_ms {
                 Some(at_ms) => awake.alarm(at_ms).await.map(|()| Vec::new()),
                 None => match request.socket.take() {

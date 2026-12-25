@@ -812,6 +812,13 @@ pub trait Bulks: Send + Sync {
         changes: Changes,
         expected: Option<u64>,
     ) -> Result<u64, Error>;
+
+    /// Authoritative head revision of `(dataset, namespace)`, if this backend can report it directly.
+    ///
+    /// Returns `Ok(None)` when the backend does not support head queries.
+    async fn head(&self, _dataset: &str, _namespace: &str) -> Result<Option<u64>, Error> {
+        Ok(None)
+    }
 }
 
 /// An in-process writer, as in simulation and on the API node itself.
@@ -841,6 +848,18 @@ impl Bulks for Arc<Writer> {
                 CommitError::Conflict { head } => Error::Conflict(head),
                 error => Error::Unavailable(error.to_string()),
             })
+    }
+
+    async fn head(&self, dataset: &str, namespace: &str) -> Result<Option<u64>, Error> {
+        if let Some(head) = self.fresh_head(dataset, namespace).await {
+            return Ok(Some(head));
+        }
+        if !self.serving() {
+            return Err(Error::Unavailable(
+                "this write API voter is not the leader".into(),
+            ));
+        }
+        Ok(None)
     }
 }
 

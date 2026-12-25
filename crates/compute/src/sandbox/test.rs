@@ -3,8 +3,8 @@
 //! under madsim, where no child process can.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use bedrock_lib::deploy::Limit;
@@ -49,6 +49,29 @@ pub struct TestSandbox {
     pub dead: Arc<AtomicBool>,
     /// While set, the bundles' process is over its memory limit: it is gone, and every launch stops at it.
     pub over_limit: Arc<AtomicBool>,
+    /// Merged `env` (`settings.vars` + decrypted secrets) recorded per bundle code on launch.
+    pub envs: Mutex<BTreeMap<Vec<u8>, BTreeMap<String, String>>>,
+    /// Merged `env` (`settings.vars` + decrypted secrets) recorded for the most recent launch.
+    pub last_env: Mutex<Option<BTreeMap<String, String>>>,
+}
+
+impl TestSandbox {
+    /// Returns the merged `env` (`settings.vars` + decrypted secrets) passed to the most recent launch of `code`.
+    pub fn env_for(&self, code: &[u8]) -> Option<BTreeMap<String, String>> {
+        self.envs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(code)
+            .cloned()
+    }
+
+    /// Returns the merged `env` (`settings.vars` + decrypted secrets) passed to the most recent launch.
+    pub fn last_env(&self) -> Option<BTreeMap<String, String>> {
+        self.last_env
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 /// What [`TestSandbox`] compiles `code` to for `date`; it launches no other compiled bytes.
@@ -88,6 +111,13 @@ impl Sandbox for TestSandbox {
             .get(bundle.code.as_ref())
             .ok_or_else(|| Error::Handler("unknown test bundle".into()))?
             .clone();
+        let merged_env = bundle.secrets.merge_vars(&bundle.settings.vars);
+        self.envs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(bundle.code.to_vec(), merged_env.as_map().clone());
+        *self.last_env.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(merged_env.as_map().clone());
         self.launches.fetch_add(1, Ordering::SeqCst);
         if bundle.compiled.is_some() {
             self.compiled_launches.fetch_add(1, Ordering::SeqCst);

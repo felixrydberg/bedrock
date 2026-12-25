@@ -229,3 +229,99 @@ metadata (`cell`, `node_id`, `host`, plus `relay_node_id` and `relay_host` on re
 
 Lifetimes: 7-day node certificates, renewed at 85% of their TTL, tolerate an OpenBao outage of about a day before
 renewals fail. Shorter lifetimes shrink the revocation window and the tolerated outage together.
+
+## Per-tenant envelope encryption (OpenBao Transit and AWS KMS)
+
+Bedrock currently provides Level 1 blind storage for customer actor state and Worker `env` secrets (#231). Analytics
+encryption and `bedrock-analytics` plaintext handling are deferred until `bedrock-analytics` lands. Each tenant gets a
+256-bit DEK per region, wrapped by a regional KEK and stored only in wrapped form in `quicksilver/infrastructure` under
+`tenants/{tenant_id}/keys/{region}`. S3 buckets, RocksDB SSDs, local caches, and backups store only ciphertext.
+
+**Explicit RAM boundary:** While an actor or Worker runs, the unwrapped DEK and plaintext data live in `bedrock-compute`
+RAM (analytics plaintext handling during WAL flush or queries awaits `bedrock-analytics`). They are zeroized on
+eviction and never written to disk, logs, or metrics. Protecting live RAM from a compromised root operator requires
+Confidential VMs (AMD SEV-SNP or Intel TDX) with attested KMS unwrap; that deployment upgrade keeps the on-disk and S3
+format unchanged.
+
+### Independent per-region OpenBao Transit clusters
+
+Run one independent 3- or 5-node OpenBao HA Raft cluster per region (`eu`, `us`, `ap`) across that region's DCs. Do
+not replicate Transit keys across regions. EU KEKs stay in EU OpenBao, and a US outage cannot affect EU. Scope OpenBao
+policies and mTLS client authentication so non-EU nodes cannot call EU Transit keys; Bedrock also enforces regional
+pinning in `RegionKeyProviders` and refuses mismatched `kek_ref` regions before making a network call.
+
+Enable Transit and create a regional KEK:
+
+```sh
+bao secrets enable -path=transit transit
+bao write -f transit/keys/bedrock-kek
+```
+
+Key references take the form `openbao://{region}/{mount}/{key_name}` (for example, `openbao://eu-central-1/transit/bedrock-kek`;
+`openbao://{region}/{mount}/keys/{key_name}` is also accepted). Give nodes a region-scoped policy that grants only
+`encrypt`, `decrypt`, and `rewrap`:
+
+```hcl
+path "transit/encrypt/bedrock-kek" {
+  capabilities = ["update"]
+}
+
+path "transit/decrypt/bedrock-kek" {
+  capabilities = ["update"]
+}
+
+path "transit/rewrap/bedrock-kek" {
+  capabilities = ["update"]
+}
+```
+
+Rotate the KEK in place with:
+
+```sh
+bao write -f transit/keys/bedrock-kek/rotate
+```
+
+Older `vault:v{n}:...` ciphertexts remain decryptable until rewrapped with `transit/rewrap/bedrock-kek`. Rewrapping
+updates only the stored `wrapped_dek` in Quicksilver and does not rewrite S3 Parquet files or SlateDB SSTs.
+
+### Customer BYOK AWS KMS
+
+Enterprise tenants can supply an AWS KMS key ARN in the same region:
+`arn:aws:kms:{region}:{account_id}:key/{key_id}` (or `:alias/{name}`). Attach a key or IAM policy allowing only
+encrypt, decrypt, and re-encrypt on that key:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "kms:Encrypt",
+        "kms:Decrypt",
+        "kms:ReEncrypt*"
+      ],
+      "Resource": "arn:aws:kms:eu-central-1:123456789012:key/00000000-0000-0000-0000-000000000000"
+    }
+  ]
+}
+```
+
+Revoking or disabling the key causes future AWS KMS unwrap requests to return `DisabledException` or
+`AccessDeniedException`, which Bedrock maps to `CryptoError::Revoked` and fails closed on requests that require an
+unwrap. Cached DEKs or derived subkeys can still serve access without calling KMS, so disabling the key stops access at
+the next required unwrap (such as a cold wake or after DEK cache expiry). Disabling an AWS KMS key alone does not
+immediately evict already-awake actors or live Worker sandboxes; to stop already-awake actors within the revocation poll
+interval, revoke the tenant key record in Quicksilver via `POST /control/tenants/{tenant_id}/keys/{region}/revoke`.
+Already-loaded Worker sandboxes retain their injected `env` until restarted or evicted.
+
+### Encryption metrics
+
+All crypto metrics use only the low-cardinality labels `cell`, `dc`, `provider`, and `outcome` (never tenant, worker,
+actor, or key IDs):
+
+- `bedrock_crypto_kms_unwrap_duration_seconds`
+- `bedrock_crypto_kms_errors_total`
+- `bedrock_crypto_dek_cache_hits_total`
+- `bedrock_crypto_dek_cache_misses_total`
+- `bedrock_crypto_aead_failures_total`

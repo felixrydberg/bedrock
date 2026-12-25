@@ -230,7 +230,11 @@ impl Instance for Object {
 }
 
 /// A `bedrock-compute` process with no built-in kinds of its own: `run` serves `d1`. Durable Objects run as [`Objects`].
-fn compute(ip: &'static str, alarms: Alarms) -> NodeHandle {
+fn compute(
+    ip: &'static str,
+    alarms: Alarms,
+    providers: Arc<bedrock_lib::crypto::RegionKeyProviders>,
+) -> NodeHandle {
     let name = compute_name(ip);
     spawn(&name.clone(), ip, move || {
         bedrock_compute::run_with_workers(
@@ -241,6 +245,8 @@ fn compute(ip: &'static str, alarms: Alarms) -> NodeHandle {
                 sibling_relays: BTreeMap::new(),
                 workerd: None,
                 compiled: None,
+                crypto: bedrock_lib::crypto::CryptoConfig::from_providers(providers.clone()),
+                tenant_resolver: None,
             },
             Arc::new(Objects(alarms.clone())),
         )
@@ -451,6 +457,7 @@ struct Cluster {
     api: NodeId,
     gateway: NodeId,
     hosts: BTreeMap<String, NodeHandle>,
+    sim_provider: Arc<bedrock_lib::crypto::sim::SimKeyProvider>,
 }
 
 fn cluster(alarms: Alarms) -> Cluster {
@@ -511,9 +518,15 @@ fn cluster(alarms: Alarms) -> Cluster {
         })
     })
     .id();
+    let (sim_provider, providers) = harness::sim_providers("eu");
     let hosts = COMPUTES
         .into_iter()
-        .map(|ip| (compute_name(ip), compute(ip, alarms.clone())))
+        .map(|ip| {
+            (
+                compute_name(ip),
+                compute(ip, alarms.clone(), providers.clone()),
+            )
+        })
         .collect();
     Cluster {
         disks: disk_view,
@@ -521,6 +534,7 @@ fn cluster(alarms: Alarms) -> Cluster {
         api: write_api,
         gateway,
         hosts,
+        sim_provider,
     }
 }
 
@@ -530,6 +544,7 @@ async fn atomicity() -> Vec<String> {
         disks: disk_view,
         volumes,
         hosts,
+        sim_provider,
         ..
     } = cluster(Alarms::default());
     let topology = topology();
@@ -560,6 +575,22 @@ async fn atomicity() -> Vec<String> {
             until("topology write", Duration::from_secs(60), || {
                 put(&topology_at, topology.encode_to_vec(), "1")
             })
+            .await;
+            harness::provision_tenant_key_http(
+                &format!("{API}:7002"),
+                TOKEN,
+                OWNER,
+                "eu",
+                &sim_provider,
+            )
+            .await;
+            harness::provision_tenant_key_http(
+                &format!("{API}:7002"),
+                TOKEN,
+                OTHER,
+                "eu",
+                &sim_provider,
+            )
             .await;
             until("database record", Duration::from_secs(60), || {
                 put(&record_at, record.clone(), "1")
@@ -708,14 +739,19 @@ async fn atomicity() -> Vec<String> {
 }
 
 async fn deletion() -> Vec<String> {
-    let Cluster { disks, hosts, .. } = cluster(Alarms::default());
+    let Cluster {
+        disks,
+        hosts,
+        sim_provider,
+        ..
+    } = cluster(Alarms::default());
     let held = thread_rng().gen_range(1..=VOLUMES.len());
     Handle::current()
         .create_node()
         .name("worker")
         .ip("10.0.9.90".parse().unwrap())
         .build()
-        .spawn(Box::pin(delete_databases(disks, hosts, held)))
+        .spawn(Box::pin(delete_databases(disks, hosts, sim_provider, held)))
         .await
         .unwrap()
 }
@@ -723,6 +759,7 @@ async fn deletion() -> Vec<String> {
 async fn delete_databases(
     disks: Arc<Disks>,
     hosts: BTreeMap<String, NodeHandle>,
+    sim_provider: Arc<bedrock_lib::crypto::sim::SimKeyProvider>,
     held: usize,
 ) -> Vec<String> {
     let mut trace = vec![format!("kill once {held} slots hold the DELETE")];
@@ -732,6 +769,10 @@ async fn delete_databases(
         put(&topology_at, topology().encode_to_vec(), "1")
     })
     .await;
+    harness::provision_tenant_key_http(&format!("{API}:7002"), TOKEN, OWNER, "eu", &sim_provider)
+        .await;
+    harness::provision_tenant_key_http(&format!("{API}:7002"), TOKEN, OTHER, "eu", &sim_provider)
+        .await;
     let client = client();
     let root = format!("{OWNER}/d1/database");
     let theirs = format!("{OTHER}/d1/database");
@@ -1194,6 +1235,7 @@ async fn stop_deletes(cluster: Cluster) -> Vec<String> {
         api,
         gateway,
         hosts,
+        sim_provider,
         ..
     } = cluster;
     let mut trace = Vec::new();
@@ -1203,6 +1245,10 @@ async fn stop_deletes(cluster: Cluster) -> Vec<String> {
         put(&topology_at, topology().encode_to_vec(), "1")
     })
     .await;
+    harness::provision_tenant_key_http(&format!("{API}:7002"), TOKEN, OWNER, "eu", &sim_provider)
+        .await;
+    harness::provision_tenant_key_http(&format!("{API}:7002"), TOKEN, OTHER, "eu", &sim_provider)
+        .await;
     let client = client();
     let owner = api_key(OWNER, &[READ, WRITE], auth::Status::Active).await;
     let path = |id: &str| format!("{OWNER}/d1/database/{id}");
@@ -1356,6 +1402,7 @@ fn far_cell(alarms: Alarms) -> (NodeId, NodeId) {
             cache_mb: 64,
         })
     });
+    let (_, far_providers) = harness::sim_providers(FAR.0);
     let compute = spawn("compute-far", FAR_COMPUTE, move || {
         bedrock_compute::run_with_workers(
             ComputeConfig {
@@ -1365,6 +1412,8 @@ fn far_cell(alarms: Alarms) -> (NodeId, NodeId) {
                 sibling_relays: BTreeMap::new(),
                 workerd: None,
                 compiled: None,
+                crypto: bedrock_lib::crypto::CryptoConfig::from_providers(far_providers.clone()),
+                tenant_resolver: None,
             },
             Arc::new(Objects(alarms.clone())),
         )
@@ -1461,6 +1510,7 @@ async fn delete_namespaces(
         api,
         gateway,
         hosts,
+        sim_provider,
     } = cluster;
     let minute = Duration::from_secs(60);
     let mut trace = Vec::new();
@@ -1469,6 +1519,10 @@ async fn delete_namespaces(
         put(&topology_at, topology().encode_to_vec(), "1")
     })
     .await;
+    harness::provision_tenant_key_http(&format!("{API}:7002"), TOKEN, OWNER, "eu", &sim_provider)
+        .await;
+    harness::provision_tenant_key_http(&format!("{API}:7002"), TOKEN, OTHER, "eu", &sim_provider)
+        .await;
     let far_gateways = rpb::Gateways {
         members: vec![rpb::Member {
             node_id: "gw-far".into(),
