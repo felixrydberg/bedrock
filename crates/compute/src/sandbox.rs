@@ -1061,8 +1061,12 @@ impl WorkflowInstance {
 
     /// An alarm: listing and retention (#294), or `run()` on the Worker.
     async fn alarmed(&mut self, at: u64, context: &mut Context<'_>) -> Result<(), Error> {
-        let now = bedrock_lib::wall_ms();
-        let due = self.transaction(|tx| workflow::due(tx, now)).await?;
+        // Read before anything that waits: the index takes no add older than 30 s, which is what keeps one that was
+        // held up, with its host or in it, from bringing back an instance deleted since.
+        let sent_ms = bedrock_lib::wall_ms();
+        let due = self
+            .transaction(|tx| workflow::due(tx, bedrock_lib::wall_ms()))
+            .await?;
         let index = Index {
             services: self.executor.services.clone(),
             namespace: self.actor.namespace.clone(),
@@ -1073,21 +1077,23 @@ impl WorkflowInstance {
         let failed = |error| tracing::warn!(%error, "the workflow index did not answer");
         match due {
             Due::Run(entry) => {
+                // Before the Worker: an instance is listed also while its Worker cannot start.
+                let added = entry.map(|entry| tokio::spawn(index.add(entry, sent_ms)));
                 // As a failed wake: the actor stops, and its alarm wakes it again.
                 let ran = self
                     .worker()
                     .await
                     .map_err(|e| Error::Volume(volume::Error::Fenced(e.to_string())))?;
-                if let Some(entry) = entry {
-                    *ran.host.listing() = Some(tokio::spawn(index.add(entry)));
+                if let Some(added) = added {
+                    *ran.host.listing() = Some(added);
                 }
                 // Boxed: it would make every event's future larger.
                 Box::pin(ran.event(Event::Alarm(at), context)).await?;
             }
-            Due::Add(entry) => match index.add(entry).await {
+            Due::Add(entry) => match index.add(entry, sent_ms).await {
                 Ok(()) => {
-                    let now = bedrock_lib::wall_ms();
-                    self.transaction(|tx| workflow::listed(tx, now)).await?;
+                    self.transaction(|tx| workflow::listed(tx, bedrock_lib::wall_ms()))
+                        .await?;
                 }
                 Err(error) => failed(error),
             },
@@ -1164,10 +1170,10 @@ impl Index {
             .map_err(|_| Error::Handler("the workflow index did not answer in time".into()))?
     }
 
-    async fn add(self, entry: index::Entry) -> Result<(), Error> {
+    async fn add(self, entry: index::Entry, sent_ms: u64) -> Result<(), Error> {
         let add = index::Add {
             instance: Some(entry),
-            sent_ms: bedrock_lib::wall_ms(),
+            sent_ms,
         };
         self.send(index::Op::Add(add)).await
     }
@@ -2060,8 +2066,9 @@ impl Host {
                 );
                 // Stored in the commit that ends the event, which then knows which alarm it needs.
                 let listed = ends && self.answered().await;
-                let now = bedrock_lib::wall_ms();
                 let run = |tx: &Transaction<'_>| {
+                    // Read here, after the wait for the storage: a retention counts from its commit.
+                    let now = bedrock_lib::wall_ms();
                     if listed {
                         workflow::listed(tx, now)?;
                     }

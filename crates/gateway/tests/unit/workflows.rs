@@ -31,3 +31,10 @@ fn the_shims_encoding_reads_back_as_json() {
     let read = json!({ "at": 5, "none": null, "m": [["k", 1]], "e": { "name": "Error", "message": "no" } });
     assert_eq!(to_json(rich).unwrap(), read);
 }
+
+#[test]
+fn null_params_are_not_left_out_params() {
+    let params = |body: &str| serde_json::from_str::<Spec>(body).unwrap().params;
+    assert_eq!(params(r#"{"params":null}"#), Some(Value::Null));
+    assert_eq!(params("{}"), None);
+}

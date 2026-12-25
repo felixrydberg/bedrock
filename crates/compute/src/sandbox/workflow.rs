@@ -131,7 +131,7 @@ pub(crate) enum Due {
     Wait,
 }
 
-/// The alarm fired at `now`. Past its retention, an ended and listed instance moves to `deleting` here, against a
+/// The alarm fired at `now`. Past its retention, an ended instance moves to `deleting` here, listed or not, against a
 /// `restart`: whichever commits first wins.
 pub(crate) fn due(tx: &Transaction<'_>, now: u64) -> Result<(Due, Alarm)> {
     let Some(status) = status(tx)? else {
@@ -152,9 +152,9 @@ pub(crate) fn due(tx: &Transaction<'_>, now: u64) -> Result<(Due, Alarm)> {
     Ok(match status.as_str() {
         "queued" | "waiting" | "running" => (Due::Run((!listed).then_some(entry)), None),
         "deleting" => (Due::Remove(entry.id), retry),
-        status if ended(status) && !listed => (Due::Add(entry), retry),
         status if ended(status) => match ends {
-            Some(ends) if ends > now => (Due::Wait, Some(Some(ends))),
+            Some(ends) if ends > now && listed => (Due::Wait, Some(Some(ends))),
+            Some(ends) if ends > now => (Due::Add(entry), retry),
             _ => {
                 tx.execute("UPDATE instance SET status = 'deleting'", [])?;
                 (Due::Remove(entry.id), retry)

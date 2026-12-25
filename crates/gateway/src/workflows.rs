@@ -42,9 +42,15 @@ struct Paging {
 #[serde(deny_unknown_fields)]
 struct Spec {
     instance_id: Option<String>,
+    /// `null` is a value: only one left out is `undefined`.
+    #[serde(default, deserialize_with = "present")]
     params: Option<Value>,
     #[serde(default)]
     retention: Retention,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(value).map(Some)
 }
 
 /// In milliseconds.

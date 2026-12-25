@@ -252,7 +252,12 @@ fn an_instance_adds_itself_and_is_gone_after_its_retention() {
     i.engine(json!({"do": "begin"}), 100);
     i.engine(json!({"do": "finish", "output": "1"}), 200);
     assert_eq!(i.alarm, Some(60_200));
-    // Ended and not listed, also while the index does not answer.
+    // Ended and not listed: past its retention it goes all the same.
+    let mut unlisted = Instance::new();
+    unlisted.engine(json!({"do": "begin"}), 100);
+    unlisted.engine(json!({"do": "finish", "output": "1"}), 200);
+    assert_eq!(unlisted.due(200 + WEEK), Due::Remove("one".into()));
+    // Until then it adds itself, also while the index does not answer.
     assert_eq!(i.due(60_200), Due::Add(entry()));
     assert_eq!(i.alarm, Some(120_200));
     i.commit(|tx| listed(tx, 120_200));

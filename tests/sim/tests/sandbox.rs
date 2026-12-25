@@ -18,7 +18,7 @@
 #![cfg(madsim)]
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -45,6 +45,7 @@ use bedrock_lib::workflow::index;
 use bedrock_volume::serve::Service;
 use bedrock_volume::store::Store;
 use futures_util::FutureExt;
+use madsim::net::NetSim;
 use madsim::runtime::{Handle, NodeHandle, Runtime};
 use prost::Message;
 use prost::bytes::Bytes;
@@ -126,6 +127,8 @@ struct Platform {
     index: Arc<Index>,
     /// No deployment of its Worker can be read.
     broken: bool,
+    /// Pauses the host for longer than an add may take, at the next read of a broken Worker.
+    pause: Arc<AtomicBool>,
 }
 
 /// A workflow's index, shared by the hosts: what reached it, and nothing while `down`.
@@ -133,6 +136,8 @@ struct Platform {
 struct Index {
     down: AtomicBool,
     log: Mutex<Vec<String>>,
+    /// The oldest an add was on arrival, in ms.
+    oldest: AtomicU64,
 }
 
 impl Index {
@@ -194,7 +199,11 @@ impl Services for Platform {
         }
         let push = |entry: String| self.index.log.lock().unwrap().push(entry);
         match request.op.unwrap() {
-            index::Op::Add(add) => push(format!("add {}", add.instance.unwrap().id)),
+            index::Op::Add(add) => {
+                let age = bedrock_lib::wall_ms().saturating_sub(add.sent_ms);
+                self.index.oldest.fetch_max(age, Ordering::SeqCst);
+                push(format!("add {}", add.instance.unwrap().id));
+            }
             index::Op::Remove(id) => {
                 push(format!("removing {id}"));
                 sleep(Duration::from_secs(5)).await;
@@ -207,6 +216,9 @@ impl Services for Platform {
 
     async fn active(&self, _: &str, min_revision: u64) -> Result<(String, u64), Error> {
         if self.broken {
+            if self.pause.swap(false, Ordering::SeqCst) {
+                madsim::time::advance(Duration::from_secs(40));
+            }
             sleep(Duration::from_secs(1)).await;
             return Err(Error::Unsupported("no active deployment".into()));
         }
@@ -1411,9 +1423,11 @@ async fn workflow_without_a_worker() {
     compute(0)
         .spawn(async move {
             let starts = Arc::new(AtomicUsize::new(0));
+            let pause = Arc::new(AtomicBool::new(false));
             let platform = Arc::new(Platform {
                 index: index.clone(),
                 broken: true,
+                pause: pause.clone(),
                 ..Default::default()
             });
             let sandbox = Arc::new(engine(starts.clone()));
@@ -1441,6 +1455,18 @@ async fn workflow_without_a_worker() {
                 "no actor namespace flow",
             );
             assert_eq!(answered(create).await, Reply::Done);
+            // Listed before it ends. The host is then paused between an add's alarm and its sending: the add is as
+            // old as its alarm.
+            pause.store(true, Ordering::SeqCst);
+            for _ in 0..200 {
+                if index.has("add one") && index.oldest.load(Ordering::SeqCst) >= 40_000 {
+                    break;
+                }
+                sleep(Duration::from_millis(500)).await;
+            }
+            assert!(index.has("add one"), "never listed");
+            let oldest = index.oldest.load(Ordering::SeqCst);
+            assert!(oldest >= 40_000, "an add looked {oldest} ms old");
             assert_eq!(answered(Request::Terminate).await, Reply::Done);
             for _ in 0..400 {
                 match call_flow(&host, "tenant", Request::Status).await {
@@ -1453,6 +1479,72 @@ async fn workflow_without_a_worker() {
                 }
             }
             panic!("the actor was never deleted");
+        })
+        .await
+        .unwrap();
+}
+
+/// #294: a retention counts from the commit that ends the instance, not from when its call reached the host.
+async fn workflow_retention_counts_from_its_commit() {
+    use bedrock_lib::workflow::{Reply, Request};
+    let slots: Vec<NodeHandle> = (0..3)
+        .map(|i| {
+            let disk = SimEngine::new(&format!("volume-{i}"), Arc::new(|_| None), None, false);
+            slot_node(i, Arc::new(disk))
+        })
+        .collect();
+    let slots: Vec<_> = slots.iter().map(|slot| slot.id()).collect();
+    sleep(Duration::from_secs(6)).await;
+    compute(0)
+        .spawn(async move {
+            let platform = Arc::new(Platform::default());
+            let sandbox = Arc::new(engine(Arc::new(AtomicUsize::new(0))));
+            let host = host("first", Arc::new(SandboxExecutor::new(sandbox, platform)));
+            let create = Request::Create {
+                id: "one".into(),
+                params: "1".into(),
+                success_retention_ms: Some(180_000),
+                error_retention_ms: None,
+            };
+            let reply = call_flow(&host, "tenant", create).await.unwrap();
+            assert_eq!(reply, Reply::Done);
+            // Into its step, which commits nothing for 30 s.
+            sleep(Duration::from_secs(3)).await;
+            // No commit passes for 4 s: `terminate` waits for the storage behind the event.
+            for slot in &slots[..2] {
+                NetSim::current().clog_node(*slot);
+            }
+            let send = Request::SendEvent {
+                kind: "x".into(),
+                payload: "1".into(),
+            };
+            let (sent, ended, unclogged) = tokio::join!(
+                call_flow(&host, "tenant", send),
+                async {
+                    sleep(Duration::from_millis(50)).await;
+                    call_flow(&host, "tenant", Request::Terminate).await
+                },
+                async {
+                    sleep(Duration::from_secs(4)).await;
+                    for slot in &slots[..2] {
+                        NetSim::current().unclog_node(*slot);
+                    }
+                    bedrock_lib::wall_ms()
+                },
+            );
+            assert_eq!((sent.unwrap(), ended.unwrap()), (Reply::Done, Reply::Done));
+            for _ in 0..600 {
+                match call_flow(&host, "tenant", Request::Status).await {
+                    Ok(Reply::Refused { .. })
+                    | Err(Error::Volume(bedrock_compute::actors::volume::Error::Deleted)) => {
+                        let kept = bedrock_lib::wall_ms() - unclogged;
+                        assert!(kept >= 180_000, "gone {kept} ms after its terminate");
+                        return;
+                    }
+                    _ => sleep(Duration::from_millis(500)).await,
+                }
+            }
+            panic!("the instance stayed");
         })
         .await
         .unwrap();
@@ -1732,6 +1824,9 @@ fn workflow_calls_commit_beside_a_running_step() {
                 let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
                 runtime.set_time_limit(Duration::from_secs(600));
                 runtime.block_on(workflow_without_a_worker());
+                let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
+                runtime.set_time_limit(Duration::from_secs(600));
+                runtime.block_on(workflow_retention_counts_from_its_commit());
             })
             .unwrap()
             .join()
