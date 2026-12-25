@@ -361,6 +361,7 @@ async fn invoke(
             worker: worker.into(),
             deployment_id: deployment.into(),
             min_revision: revision,
+            preview: false,
             request: Some(pb::HttpRequest {
                 url: url.into(),
                 ..Default::default()

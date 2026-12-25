@@ -433,6 +433,7 @@ impl Deployments {
             worker: worker.into(),
             deployment_id: id.into(),
             min_revision: revision,
+            preview: false,
             request: Some(pb::HttpRequest {
                 method: parts.method.as_str().into(),
                 url: format!("http://{host}{target}"),

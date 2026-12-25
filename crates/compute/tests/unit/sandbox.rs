@@ -187,7 +187,8 @@ fn kv_api_reads_writes_deletes_and_lists_in_order() {
     );
 }
 
-/// A stub fetch that never leaves the host: tells it started, answers after a delay and records that it finished.
+/// A stub fetch that never leaves the host: tells it started, answers after a delay and records that it finished. Each
+/// deployment has a bundle of its own.
 #[derive(Default)]
 struct Slow {
     finished: Arc<AtomicBool>,
@@ -206,7 +207,7 @@ impl Services for Slow {
     async fn active(&self, _: &str, _: u64) -> Result<(String, u64), Error> {
         Ok(("d".into(), 0))
     }
-    async fn deployment(&self, _: &str, _: &str, _: u64) -> Result<Deployment, Error> {
+    async fn deployment(&self, _: &str, id: &str, _: u64) -> Result<Deployment, Error> {
         let settings = Settings {
             bindings: vec![Binding {
                 name: "OBJ".into(),
@@ -217,7 +218,7 @@ impl Services for Slow {
             ..Default::default()
         };
         let record = Deployment {
-            bundle: Hash::of(b"fire").0.to_vec(),
+            bundle: Hash::of(id.as_bytes()).0.to_vec(),
             settings: settings.encode_to_vec(),
             owner: "tenant".into(),
             ..Default::default()
@@ -282,6 +283,7 @@ async fn replies_wait_for_every_op_of_their_call_and_later_ops_are_refused() {
             worker: "w".into(),
             deployment: String::new(),
             min_revision: 0,
+            preview: false,
             owner: None,
         };
         let mut instance = executor.start(spec).await.unwrap();
@@ -315,6 +317,7 @@ async fn another_owners_worker_is_never_launched() {
         worker: "w".into(),
         deployment: String::new(),
         min_revision: 0,
+        preview: false,
         owner: Some("other".into()),
     };
     assert!(matches!(
@@ -322,6 +325,42 @@ async fn another_owners_worker_is_never_launched() {
         Err(Error::Unsupported(_))
     ));
     assert_eq!(sandbox.launches.load(Ordering::SeqCst), 0);
+}
+
+/// A preview (#301) never makes its Worker's active deployment start cold: the active one stays warm beside the last
+/// deployment previewed.
+#[tokio::test]
+async fn a_preview_does_not_replace_the_active_deployments_load() {
+    let mut sandbox = TestSandbox::default();
+    sandbox.code.insert(
+        b"fire".to_vec(),
+        Arc::new(|_, _, _| async { Ok(pb::HttpResponse::default()) }.boxed()),
+    );
+    let sandbox = Arc::new(sandbox);
+    let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(Slow::default()));
+    // The active deployment is `d`.
+    for (deployment, preview, launches) in [
+        ("d", false, 1),
+        ("older", true, 2),
+        ("d", false, 2),
+        ("older", true, 2),
+        ("oldest", true, 3),
+        ("", false, 3),
+    ] {
+        let spec = ExecutionSpec::Worker {
+            worker: "w".into(),
+            deployment: deployment.into(),
+            min_revision: 0,
+            preview,
+            owner: None,
+        };
+        executor.start(spec).await.unwrap();
+        assert_eq!(
+            sandbox.launches.load(Ordering::SeqCst),
+            launches,
+            "{deployment:?}"
+        );
+    }
 }
 
 /// Storage ops of a Worker fail as the code's exception; a stub of an unknown binding or a malformed ID never leaves.
@@ -397,6 +436,7 @@ async fn a_dead_process_fails_its_call_as_lost_and_is_launched_again() {
         worker: "w".into(),
         deployment: String::new(),
         min_revision: 0,
+        preview: false,
         owner: None,
     };
     let request = pb::HttpRequest::default().encode_to_vec();
@@ -646,6 +686,7 @@ async fn a_workers_concurrent_calls_share_its_asset_budget() {
             worker: worker.into(),
             deployment: String::new(),
             min_revision: 0,
+            preview: false,
             owner: None,
         };
         let mut instance = executor.start(spec).await.unwrap();
@@ -1011,6 +1052,7 @@ async fn request(executor: &SandboxExecutor) {
         worker: "w".into(),
         deployment: String::new(),
         min_revision: 0,
+        preview: false,
         owner: None,
     };
     let reply = executor
@@ -1207,6 +1249,7 @@ async fn refused_entries_unreadable_caches_and_failed_compiles_still_serve() {
         worker: "w".into(),
         deployment: String::new(),
         min_revision: 0,
+        preview: false,
         owner: None,
     };
     assert!(executor.start(spec).await.is_err());
