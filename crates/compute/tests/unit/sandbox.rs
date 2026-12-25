@@ -335,6 +335,7 @@ async fn workers_have_no_storage_and_bindings_are_checked_by_name_and_id() {
         services: Arc::new(Slow::default()),
         worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
         alarm_written: AtomicBool::new(false),
+        listing: Default::default(),
         object: None,
     };
     for op in [
@@ -485,6 +486,7 @@ async fn asset_bodies_are_read_on_demand_within_the_calls_budget() {
         services,
         worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
         alarm_written: AtomicBool::new(false),
+        listing: Default::default(),
         object: None,
     };
     // Room for two of the small bodies, each charged the floor.
@@ -585,6 +587,7 @@ async fn a_call_ends_its_asset_bodies() {
             services: Arc::new(Assets::default()),
             worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: AtomicBool::new(false),
+            listing: Default::default(),
             object: None,
         }),
     };
@@ -735,6 +738,7 @@ async fn kv_bindings_carry_the_owner_and_a_call_has_at_most_1000() {
             worker_assets: Semaphore::new(0).into(),
             services: services.clone(),
             alarm_written: AtomicBool::new(false),
+            listing: Default::default(),
             object: None,
         }),
         ops: RwLock::new(()),
@@ -827,6 +831,7 @@ async fn d1_bindings_send_query_requests_and_a_call_has_at_most_1000() {
             services: services.clone(),
             worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: AtomicBool::new(false),
+            listing: Default::default(),
             object: None,
         }),
         ops: RwLock::new(()),
@@ -1333,6 +1338,7 @@ async fn an_event_out_of_time_never_starts_and_a_short_one_calls_out() {
             services: services.clone(),
             worker_assets: Semaphore::new(0).into(),
             alarm_written: AtomicBool::new(false),
+            listing: Default::default(),
             object: None,
         }),
     };

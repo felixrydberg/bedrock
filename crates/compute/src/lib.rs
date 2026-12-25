@@ -297,6 +297,10 @@ async fn serve(
                 Kind::Queue,
                 builtin::queue_handler(client.clone(), customer.clone()),
             ),
+            (
+                Kind::WorkflowIndex,
+                builtin::workflow_index_handler(client.clone()),
+            ),
         ])),
         customer.clone(),
     )

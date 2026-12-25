@@ -310,7 +310,7 @@ impl Inner {
         }
     }
 
-    async fn wake(&self, actor: &pb::Actor) -> Result<Arc<Awake>, Error> {
+    async fn wake(self: &Arc<Self>, actor: &pb::Actor) -> Result<Arc<Awake>, Error> {
         let started = bedrock_lib::monotonic_now();
         let (slots, version) = self.placement.slots(actor).await?;
         let writer = match Writer::open(self.volume.clone(), actor.clone(), slots, version).await {
@@ -359,6 +359,7 @@ impl Inner {
             storage: Mutex::new(Some(storage)),
             wall: Mutex::new(instance.wall()),
             workflow: instance.workflow(),
+            host: Arc::downgrade(self),
             instance: Arc::new(tokio::sync::Mutex::new(Some(instance))),
             last: Mutex::new(bedrock_lib::monotonic_now()),
             busy: AtomicUsize::new(0),
@@ -573,6 +574,8 @@ pub struct Awake {
     wall: Mutex<Option<std::time::Duration>>,
     /// [`Instance::workflow`].
     workflow: Option<String>,
+    /// The host it is awake on, to delete an actor that is [`Instance::finished`].
+    host: Weak<Inner>,
     /// The input gate: one event at a time. `None` once stopped.
     instance: Arc<tokio::sync::Mutex<Option<Box<dyn Instance>>>>,
     last: Mutex<Instant>,
@@ -754,9 +757,10 @@ impl Awake {
         let call = serde_json::from_slice(&request.payload)
             .map_err(|e| Error::Handler(format!("not a workflow call: {e}")))?;
         let storage = self.storage().ok_or_else(|| self.gone())?;
-        let now = bedrock_lib::wall_ms();
         // An event that takes the gate only after this transaction belongs to the run that it starts.
         let run = storage.sql_moving_alarm(None, |tx| {
+            // Read here, after the wait for the storage: a retention counts from its commit.
+            let now = bedrock_lib::wall_ms();
             let (reply, alarm) = crate::sandbox::workflow::call(tx, &call, now)?;
             Ok(((reply, self.instance.try_lock().is_err()), alarm))
         });
@@ -794,6 +798,7 @@ impl Awake {
         instance: tokio::sync::OwnedMutexGuard<Option<Box<dyn Instance>>>,
         mut busy: Busy,
     ) -> Result<Vec<u8>, Error> {
+        let finished;
         let result = {
             let mut instance = instance;
             // Register before checking serving, so stop cannot miss an alarm entering its handler.
@@ -890,6 +895,7 @@ impl Awake {
                 }
                 _ => Err(self.gone()),
             };
+            finished = result.is_ok() && instance.as_ref().is_some_and(|i| i.finished());
             // Before the gate opens: a queued event must not run on an instance a stopped handler may still change.
             if matches!(result, Err(Error::Volume(_) | Error::Limit(_))) {
                 drop(self.take());
@@ -906,6 +912,16 @@ impl Awake {
         // A handler stopped by a limit may still be changing the instance, so its wake ends too.
         if matches!(result, Err(Error::Volume(_) | Error::Limit(_))) {
             self.stop().await;
+        }
+        // Its own task: the delete stops this actor, which waits for its timer. Nothing leaves that state, so whoever
+        // holds the actor may delete it; after a failure or a redirect its alarm comes here again.
+        if finished && let Some(host) = self.host.upgrade() {
+            let actor = self.actor.clone();
+            tokio::spawn(async move {
+                if let Err(error) = ActorHost(host).delete(&actor).await {
+                    tracing::warn!(%error, "a finished workflow instance was not deleted");
+                }
+            });
         }
         result
     }

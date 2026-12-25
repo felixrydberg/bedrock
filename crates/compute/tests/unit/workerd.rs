@@ -1356,6 +1356,7 @@ async fn a_queue_sends_and_consumes_in_workerd() {
             services: services.clone(),
             worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: false.into(),
+            listing: Default::default(),
             object: None,
         }),
     };
@@ -1477,6 +1478,7 @@ async fn customer_code_neither_sees_nor_sets_the_owner() {
             services,
             worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: false.into(),
+            listing: Default::default(),
             object: (!namespace.is_empty()).then(|| (namespace.into(), String::new())),
         }),
     };
@@ -1642,6 +1644,7 @@ async fn stubs_call_an_objects_methods() {
             services,
             worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: false.into(),
+            listing: Default::default(),
             object: (!namespace.is_empty()).then(|| (namespace.into(), String::new())),
         }),
     };
@@ -1800,6 +1803,7 @@ async fn assets_stream_through_workerd() {
             services: services.clone(),
             worker_assets: Semaphore::new(WORKER_ASSET_BUDGET as usize).into(),
             alarm_written: false.into(),
+            listing: Default::default(),
             object: None,
         }),
     };

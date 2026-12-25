@@ -181,8 +181,9 @@ impl Actor {
         })
     }
 
+    /// Without the alarm of an ended instance's retention, days away (#294).
     fn alarm(&self) -> Option<u64> {
-        *self.memory.alarm.lock().unwrap()
+        (*self.memory.alarm.lock().unwrap()).filter(|at| *at < bedrock_lib::wall_ms() + 86_400_000)
     }
 
     /// A call as the instance's host runs it.
@@ -193,7 +194,18 @@ impl Actor {
 
     fn create(&self, id: &str, params: &str) {
         let (id, params) = (id.into(), params.into());
-        assert_eq!(self.call(&Request::Create { id, params }), Reply::Done);
+        assert_eq!(
+            self.call(&Request::Create {
+                id,
+                params,
+                success_retention_ms: None,
+                error_retention_ms: None,
+            }),
+            Reply::Done
+        );
+        // As if its add to the index was answered.
+        let now = bedrock_lib::wall_ms();
+        (self.memory).workflow(|tx| crate::sandbox::workflow::listed(tx, now));
     }
 
     /// The status, output and error.
@@ -511,6 +523,10 @@ async fn workflows_retry_time_out_and_fail() {
         seen["name"].as_str().unwrap().contains("instance ID"),
         "{seen}"
     );
+
+    // As if the add of the instance the binding made was answered: it has no index here.
+    let now = bedrock_lib::wall_ms();
+    (actor.memory).workflow(|tx| crate::sandbox::workflow::listed(tx, now));
 
     // A sleeping instance waits, and wakes no earlier than its time.
     while actor

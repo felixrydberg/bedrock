@@ -661,6 +661,11 @@ function stub(binding, id, call) {
 // while a step runs (`workflow.rs`).
 function workflow(binding, call) {
   const objects = namespace({ ...binding, durable_object: binding.workflow }, call);
+  // In whole milliseconds, which is all the host takes.
+  const kept = (retention) => {
+    const ms = (time) => (time === undefined ? undefined : Math.round(duration(time, MAX_RETENTION)));
+    return { success_retention_ms: ms(retention?.successRetention), error_retention_ms: ms(retention?.errorRetention) };
+  };
   const instance = (id) => {
     if (typeof id !== "string" || !/^\w[\w-]{0,99}$/.test(id)) {
       throw new TypeError("a workflow instance ID is 1 to 100 letters, digits, `_` or `-`, and does not start with `-`");
@@ -701,12 +706,13 @@ function workflow(binding, call) {
         await send({ call: "restart" });
       },
     };
-    return { handle, create: (params) => send({ call: "create", id, params }) };
+    const create = (params, retention) => send({ call: "create", id, params, ...retention });
+    return { handle, create };
   };
   return {
-    async create({ id = crypto.randomUUID(), params } = {}) {
+    async create({ id = crypto.randomUUID(), params, retention } = {}) {
       const { handle, create } = instance(id);
-      await create(encode(params));
+      await create(encode(params), kept(retention));
       return handle;
     },
     async createBatch(batched) {
@@ -722,22 +728,23 @@ function workflow(binding, call) {
       const entries = instances ?? (Number.isInteger(count) && count <= 100 ? Array(Math.max(count, 0)).fill({ params }) : []);
       if (!Array.isArray(entries) || entries.length < 1 || entries.length > 100) throw new TypeError("createBatch() creates 1 to 100 instances");
       // Every ID is checked before any instance is created.
-      const batch = entries.map(({ id = crypto.randomUUID(), params }) => ({ ...instance(id), id, params }));
+      const batch = entries.map(({ id = crypto.randomUUID(), params, retention }) => ({ ...instance(id), id, params, retention }));
       const seen = new Set();
       const errors = [];
       const made = await Promise.all(
-        batch.map(async ({ id, params, handle, create }, index) => {
+        batch.map(async ({ id, params, retention, handle, create }, index) => {
           const failed = (code, message) => void errors.push({ index, id, code, message });
           if (seen.has(id)) return failed(10415, `the batch has the workflow instance ${id} already`);
           seen.add(id);
-          let encoded;
+          let encoded, times;
           try {
             encoded = encode(params);
+            times = kept(retention);
           } catch (error) {
             return failed(10002, error.message);
           }
           try {
-            await create(encoded);
+            await create(encoded, times);
             return handle;
           } catch (error) {
             return failed({ exists: 10405, invalid: 10002 }[error.refused] ?? 10001, error.message);
@@ -1056,13 +1063,15 @@ function state(o, id) {
 // renamed step is a new one and runs; the record of a step no longer in the code is ignored. Steps that run side by side
 // need names of their own: which of two with the same name comes first may differ in a replay.
 //
-// Not supported yet: a step inside a step, rollbacks, `restart({ from })`, and retention.
+// Not supported yet: a step inside a step, rollbacks and `restart({ from })`.
 // A step's `timeout` is at most 14 minutes, and a step its host's death stops has used an attempt. The function of a step
 // that timed out is not stopped, as on Cloudflare: it may still act while the event runs. An event for a wait beside a
 // running step reaches it once that step has ended, as the end of a sleep does.
 const MAX_STEPS = 1024;
 const MAX_STEP_VALUE = 1 << 20;
 const MAX_SLEEP = 5 * 365 * 86400_000;
+// The host also refuses less than a minute.
+const MAX_RETENTION = 30 * 86400_000;
 // An event starts no further step later than this, so that calls get their turn and a step has nearly the 15 minutes of an alarm.
 const EVENT_MS = 10_000;
 const MAX_STEP_MS = 14 * 60_000;

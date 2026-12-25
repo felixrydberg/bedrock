@@ -104,7 +104,9 @@ impl ExecutionSpec {
         match self {
             Self::Worker { .. } => None,
             Self::Actor { actor, .. } => match Kind::try_from(actor.kind) {
-                Ok(kind @ (Kind::D1 | Kind::Queue | Kind::Cron | Kind::Kv)) => Some(kind),
+                Ok(
+                    kind @ (Kind::D1 | Kind::Queue | Kind::Cron | Kind::Kv | Kind::WorkflowIndex),
+                ) => Some(kind),
                 _ => None,
             },
         }
@@ -134,6 +136,12 @@ pub trait Instance: Send {
     /// How long a request may wait at the input gate and run, counted from when it arrived.
     fn wall(&self) -> Option<std::time::Duration> {
         None
+    }
+
+    /// A workflow instance past its retention, with its index entry gone (#294): the host deletes its actor after this
+    /// event.
+    fn finished(&self) -> bool {
+        false
     }
 
     /// For a workflow instance, the tenant whose calls ([`bedrock_lib::workflow`]) its host answers beside the input gate.
