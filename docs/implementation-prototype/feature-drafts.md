@@ -1216,6 +1216,14 @@ issue, its body is written from those sections in the usual template. All are cr
       `path/{id}/{path}` at the recorded minimum revision and serves a hit from its sha256's holders; a miss, or a route that
       runs the Worker first, goes to compute with the bundle's sha256 (decision 17). Both are point reads of immutable data,
       so a warm Gateway does neither.
+      Amended 2026-12-25 (#301): a Host `{deployment_id}.{deployments_domain}`, whose label is 32 lowercase hex digits, serves
+      that one live deployment; no Worker ID may have this form. `preview_urls` on the *active* deployment's record, off by
+      default, opens all of the Worker's live deployments this way to anyone who has the ID. A rollback brings back the
+      earlier deployment's setting, and a Worker without an active deployment has no previews. The Gateway reads a previewed
+      record on every request, so a deleted deployment is a 404 once Quicksilver has the delete. A preview uses its own
+      record's bindings, normally the same D1, KV and queues as the active deployment; Durable Objects, cron and queue
+      consumers run the active one's code. Compute keeps a Worker's last preview warm beside its active deployment, so
+      previews never make that one start cold.
     - **No derived state.** Holders keep path rows and ref keys as ordinary L2 range data, rebuilt by range bootstrap (B-21).
       Ref keys arriving trigger prewarming (B-34); the last ref key of an artifact leaving makes it a GC candidate (B-44).
     - **Storage tiers.** L2 owners keep path rows and ref keys on disk and never evict them; they hold artifact bytes until idle
