@@ -1,0 +1,413 @@
+//! Actors, their namespaces, and what their volume slots hold.
+
+use bedrock_lib::actors::{self, ActorId, ActorNamespace, Kind, Regions, SLOTS, Topology};
+use bedrock_lib::cdn;
+use bedrock_lib::datasets::capabilities::{QUICKSILVER, VOLUME};
+use bedrock_lib::replication::pb::Member;
+use bedrock_lib::volume::{self, Refusal, volume_client::VolumeClient};
+use bedrock_lib::{cron, d1, kv, placement, queue};
+use clap::{Args, Subcommand};
+use prost::Message;
+use serde_json::{Value, json};
+
+use super::cluster::Cluster;
+use super::worker::pair;
+use super::{Answer, Body, Result, api, bytes_of, decode};
+
+/// The kinds of record that name actors.
+const KINDS: [&str; 4] = ["actor_ns", "d1", "kv", "queue"];
+/// Values longer than this are shown by size: an SQLite actor's are database pages.
+const SHOWN: usize = 1024;
+
+#[derive(Subcommand)]
+pub enum Actor {
+    /// Every record that names actors: Durable Object and workflow namespaces, D1 databases, KV namespaces and queues.
+    /// The objects inside a Durable Object namespace are not listed anywhere
+    List,
+    /// Creates the actor namespace of a Worker's class; `worker deploy` does it for the classes it binds
+    Create {
+        worker: String,
+        class: String,
+        #[arg(long, default_value = "do", value_parser = ["do", "workflow"])]
+        kind: String,
+    },
+    /// Deletes a Durable Object namespace with every object in it, through the Gateway's API. D1 databases, queues and
+    /// KV namespaces are deleted with `api DELETE`
+    Delete {
+        namespace: String,
+        /// The tenant's API key [default: the config's `api_key`]
+        #[arg(long)]
+        key: Option<String>,
+    },
+    /// Where an actor is placed, who holds it, and the state of its three slots
+    Get(Target),
+    /// The keys and values stored for an actor, from its most advanced slot
+    Scan {
+        #[command(flatten)]
+        target: Target,
+        /// Only keys from this one on
+        #[arg(long, default_value = "")]
+        start: String,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// Sends a Durable Object an HTTP request, as its stub's `fetch` does; its answer's body goes to stdout
+    Invoke {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long, default_value = "GET")]
+        method: String,
+        #[arg(long, default_value = "http://actor/")]
+        url: String,
+        #[arg(long = "header", value_name = "NAME=VALUE", value_parser = pair)]
+        headers: Vec<(String, String)>,
+        /// The body, or @FILE
+        #[arg(long)]
+        data: Option<String>,
+    },
+}
+
+#[derive(Args)]
+pub struct Target {
+    /// `d1`, `queue`, `cron`, or the ID of a Durable Object, workflow or KV namespace
+    namespace: String,
+    /// The actor's ID; for d1 and queue, the database's or queue's
+    #[arg(long, conflicts_with = "name")]
+    id: Option<String>,
+    /// The name a Durable Object's ID was made from, or a workflow instance's ID
+    #[arg(long)]
+    name: Option<String>,
+}
+
+/// `tenant` is the `--tenant` given, and `acting` the one to act for without it.
+pub async fn actors(
+    cluster: &Cluster,
+    command: Actor,
+    tenant: Option<String>,
+    acting: String,
+) -> Result<Answer> {
+    match command {
+        Actor::List => {
+            let (revision, mut rows) = cluster.rows(QUICKSILVER, actors::NAMESPACE, "").await?;
+            rows.retain(|row| {
+                KINDS.contains(&row.kind) && (tenant.is_none() || row.tenant == tenant)
+            });
+            let rows: Vec<_> = rows.into_iter().map(Value::from).collect();
+            Ok(json!({ "revision": revision, "actors": rows }).into())
+        }
+        Actor::Create {
+            worker,
+            class,
+            kind,
+        } => {
+            let kind = Kind::parse(&kind).expect("one of the values clap accepts");
+            let id = namespace(cluster, &acting, &worker, &class, kind).await?;
+            Ok(json!({ "namespace": id, "worker": worker, "class": class }).into())
+        }
+        Actor::Delete { namespace, key } => {
+            let path = format!("workers/durable_objects/namespaces/{namespace}");
+            api(cluster, reqwest::Method::DELETE, &path, &acting, None, key).await
+        }
+        Actor::Get(target) => {
+            let (actor, regions, _) = resolve(cluster, target).await?;
+            let slots = slots(cluster, &actor, &regions).await?;
+            let shown: Vec<_> = slots.iter().map(Slot::show).collect();
+            let body = json!({
+                "namespace": actor.namespace,
+                "id": actor.id,
+                "kind": actors::kind_label(actor.kind),
+                "slots": shown,
+            });
+            Ok(Answer {
+                ok: slots.iter().all(|slot| slot.answer.is_ok()),
+                ..body.into()
+            })
+        }
+        Actor::Scan {
+            target,
+            start,
+            limit,
+        } => scan(cluster, target, start.into(), limit).await,
+        Actor::Invoke {
+            target,
+            method,
+            url,
+            headers,
+            data,
+        } => {
+            let header = |(name, value)| volume::Header { name, value };
+            let request = volume::HttpRequest {
+                method,
+                url,
+                headers: headers.into_iter().map(header).collect(),
+                body: data
+                    .as_deref()
+                    .map(bytes_of)
+                    .transpose()?
+                    .unwrap_or_default(),
+                ..Default::default()
+            };
+            invoke(cluster, target, request, tenant).await
+        }
+    }
+}
+
+/// The actor namespace of `worker`'s `class`, created when there is none. A new one has a random ID, as the volume
+/// refuses a deleted namespace's for good.
+pub(super) async fn namespace(
+    cluster: &Cluster,
+    tenant: &str,
+    worker: &str,
+    class: &str,
+    kind: Kind,
+) -> Result<String> {
+    const ATTEMPTS: usize = 5;
+    let record = ActorNamespace {
+        format_version: actors::FORMAT_VERSION,
+        worker: worker.into(),
+        class: class.into(),
+        kind: kind as i32,
+        owner: tenant.into(),
+        region: match kind {
+            Kind::Workflow => cluster.config.location.region.clone(),
+            _ => String::new(),
+        },
+    };
+    let bytes = record.encode_to_vec();
+    ActorNamespace::decode_record(&bytes)?;
+    let prefix = String::from_utf8(actors::actor_ns_key(""))?;
+    let mut seen = 0;
+    for _ in 0..ATTEMPTS {
+        let (revision, rows) =
+            (cluster.list(QUICKSILVER, actors::NAMESPACE, &prefix, seen)).await?;
+        if let Some((key, _)) = rows.iter().find(|(_, value)| *value == bytes) {
+            return Ok(String::from_utf8(key[prefix.len()..].to_vec())?);
+        }
+        let id = bedrock_lib::uuid();
+        let change = vec![(actors::actor_ns_key(&id), Some(bytes.clone()))];
+        // At the revision read, so two deploys cannot both create one.
+        match (cluster.commit(QUICKSILVER, actors::NAMESPACE, change, Some(revision))).await {
+            Ok(_) => return Ok(id),
+            Err(cdn::Error::Conflict(head)) => seen = head,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(format!("the records kept changing; no actor namespace for {worker}'s {class}").into())
+}
+
+/// The actor `target` names, the topology, and the tenant of its namespace when that is a record of its own.
+async fn resolve(
+    cluster: &Cluster,
+    target: Target,
+) -> Result<(volume::Actor, Regions, Option<String>)> {
+    let Target {
+        namespace,
+        id,
+        name,
+    } = target;
+    let client = &cluster.client;
+    let regions = Topology::list(client, 0).await?;
+    let built_in: Option<fn(&str) -> volume::Actor> = match namespace.as_str() {
+        d1::NAMESPACE_ID => Some(d1::actor),
+        queue::NAMESPACE_ID => Some(queue::actor),
+        cron::NAMESPACE_ID => Some(cron::actor),
+        _ => None,
+    };
+    if let Some(actor) = built_in {
+        let id = id.ok_or_else(|| format!("a {namespace} actor needs --id"))?;
+        ActorId::parse(&regions, &id)?;
+        return Ok((actor(&id), regions, None));
+    }
+    if let (Some(record), _) = ActorNamespace::read(client, &namespace, 0).await? {
+        let id = match (id, name) {
+            (Some(id), _) => ActorId::parse(&regions, &id)?,
+            (None, Some(name)) => {
+                // A Durable Object binding made by `worker deploy` has this region too.
+                let region = match record.region.as_str() {
+                    "" => &cluster.config.location.region,
+                    region => region,
+                };
+                ActorId::from_name(&regions, region, &namespace, &name)?
+            }
+            (None, None) => return Err("pass --id or --name".into()),
+        };
+        let actor = volume::Actor {
+            namespace,
+            id: id.to_string(),
+            kind: record.kind,
+        };
+        return Ok((actor, regions, Some(record.owner)));
+    }
+    let key = format!("{}{namespace}", kv::NAMESPACE_PREFIX);
+    let (_, value) = cluster.get(QUICKSILVER, actors::NAMESPACE, &key).await?;
+    let value = value.ok_or_else(|| format!("no actor namespace or KV namespace {namespace}"))?;
+    let record = kv::decode_record_checked(&namespace, &value)?;
+    let actor = kv::actor(&regions, &record.home_region, &namespace)?;
+    Ok((actor, regions, Some(record.tenant)))
+}
+
+/// One of an actor's three replica slots, and its answer.
+struct Slot {
+    cell: String,
+    member: Option<Member>,
+    answer: std::result::Result<volume::Answer, String>,
+}
+
+impl Slot {
+    fn show(&self) -> Value {
+        let mut value = match &self.answer {
+            Ok(answer) => decode::slot(answer),
+            Err(error) => json!({ "error": error }),
+        };
+        value["cell"] = self.cell.as_str().into();
+        value["node_id"] = json!(self.member.as_ref().map(|m| &m.node_id));
+        value
+    }
+}
+
+/// Asks the three slots, which the actor's holder finds the same way (`bedrock-compute` `slot_nodes`).
+async fn slots(cluster: &Cluster, actor: &volume::Actor, regions: &Regions) -> Result<Vec<Slot>> {
+    let id = ActorId::parse(regions, &actor.id)?;
+    let hash = ActorId::hash_of(&actor.id)?;
+    let cells = actors::slots(&id, &regions[id.region()])?;
+    let client = &cluster.client;
+    let mut slots = Vec::with_capacity(SLOTS);
+    for (k, &cell) in cells.iter().enumerate() {
+        let earlier = cells[..k].iter().filter(|c| **c == cell).count();
+        let table = if cell == cluster.config.location.cell {
+            client.routes(VOLUME, None).await
+        } else {
+            client.routes_in(cell, VOLUME, None).await
+        };
+        let member = table
+            .map_err(|status| status.to_string())
+            .and_then(|table| {
+                (table.directories.get(VOLUME))
+                    .and_then(|directory| placement::owners(directory, hash).get(earlier))
+                    .and_then(|owner| table.members.get(&owner.node).cloned())
+                    .ok_or_else(|| "no volume host owns this slot".into())
+            });
+        let answer = match &member {
+            Ok(member) => ask(cluster, member, actor).await,
+            Err(error) => Err(error.clone()),
+        };
+        slots.push(Slot {
+            cell: cell.into(),
+            member: member.ok(),
+            answer,
+        });
+    }
+    Ok(slots)
+}
+
+async fn ask(
+    cluster: &Cluster,
+    member: &Member,
+    actor: &volume::Actor,
+) -> std::result::Result<volume::Answer, String> {
+    let request = volume::ReadRequest {
+        actor: Some(actor.clone()),
+        ..Default::default()
+    };
+    let reply = cluster.client.call_member(member, |channel| async move {
+        VolumeClient::new(channel).read(request).await
+    });
+    let reply = reply.await.map_err(|status| status.to_string())?;
+    reply.answer.ok_or_else(|| "an empty answer".into())
+}
+
+async fn scan(
+    cluster: &Cluster,
+    target: Target,
+    mut start: Vec<u8>,
+    limit: usize,
+) -> Result<Answer> {
+    let (actor, regions, _) = resolve(cluster, target).await?;
+    let slots = slots(cluster, &actor, &regions).await?;
+    // Any committed entry is on two slots, and a repaired one may not know what it lacks.
+    let state = |slot: &Slot| slot.answer.as_ref().ok().and_then(|a| a.slot.clone());
+    let best = (slots.iter())
+        .filter_map(|slot| Some((slot.member.as_ref()?, state(slot).filter(|s| s.voting)?)))
+        .max_by_key(|(_, state)| state.committed);
+    let (member, state) = best.ok_or("no voting slot answered; see `actor get`")?;
+    let mut values = Vec::new();
+    let mut more = true;
+    while more && values.len() < limit {
+        let request = volume::ScanRequest {
+            actor: Some(actor.clone()),
+            start: start.clone(),
+            limit: u32::try_from(limit - values.len()).unwrap_or(u32::MAX),
+            min_seq: 0,
+        };
+        let page = cluster.client.call_member(member, |channel| async move {
+            VolumeClient::new(channel)
+                .max_decoding_message_size(kv::MAX_MESSAGE_BYTES)
+                .scan(request)
+                .await
+        });
+        let page = page.await?;
+        let refused = page.answer.map_or(0, |answer| answer.refused);
+        if refused != Refusal::None as i32 {
+            let refused = Refusal::try_from(refused).map_or("UNKNOWN", |r| r.as_str_name());
+            return Err(format!("slot {} refused the scan: {refused}", member.node_id).into());
+        }
+        more = page.more;
+        match page.values.last() {
+            // The next key in byte order.
+            Some(last) => start = [last.key.as_slice(), &[0]].concat(),
+            None => break,
+        }
+        values.extend(page.values);
+    }
+    let values: Vec<_> = (values.iter())
+        .filter_map(|v| Some((&v.key, v.value.as_ref()?)))
+        .map(|(key, value)| {
+            let shown = (value.len() <= SHOWN).then(|| decode::text(value));
+            json!({ "key": decode::text(key), "size": value.len(), "value": shown })
+        })
+        .collect();
+    let body = json!({
+        "id": actor.id,
+        "node_id": member.node_id,
+        "committed": state.committed,
+        "values": values,
+        "more": more,
+    });
+    Ok(body.into())
+}
+
+async fn invoke(
+    cluster: &Cluster,
+    target: Target,
+    request: volume::HttpRequest,
+    tenant: Option<String>,
+) -> Result<Answer> {
+    let (actor, _, owner) = resolve(cluster, target).await?;
+    if actor.kind != Kind::Do as i32 {
+        return Err("only Durable Objects take requests; use `api` for the other kinds".into());
+    }
+    let owner = owner.unwrap_or_default();
+    if tenant.is_some_and(|tenant| tenant != owner) {
+        return Err(format!("the namespace belongs to tenant {owner}").into());
+    }
+    let request = volume::InvokeRequest {
+        actor: Some(actor),
+        payload: request.encode_to_vec(),
+        owner,
+        ..Default::default()
+    };
+    let reply = cluster.client.invoke_actor(request).await?;
+    if reply.code != 0 {
+        let code = tonic::Code::from(reply.code);
+        return Err(format!("the actor failed: {code:?}: {}", reply.message).into());
+    }
+    let response = volume::HttpResponse::decode(reply.payload.as_slice())?;
+    let ok = (200..400).contains(&response.status);
+    if !ok {
+        eprintln!("HTTP {}", response.status);
+    }
+    Ok(Answer {
+        body: Body::Bytes(response.body),
+        ok,
+    })
+}

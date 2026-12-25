@@ -1,0 +1,152 @@
+use bedrock_lib::actors::{ActorNamespace, Dc, FORMAT_VERSION, Kind, Topology};
+use bedrock_lib::auth::{ApiKey, Status};
+use bedrock_lib::cdn::{Hash, PathRow};
+use bedrock_lib::deploy::{Binding, Deployment, Settings, State};
+use clap::CommandFactory;
+use prost::Message;
+use serde_json::json;
+
+use super::decode::{Row, row};
+use super::*;
+
+#[test]
+fn arguments_are_consistent() {
+    Cli::command().debug_assert();
+}
+
+fn quicksilver(namespace: &str, key: &str, value: &[u8]) -> Row {
+    row("quicksilver", namespace, key.as_bytes(), value)
+}
+
+fn deployment(state: State) -> Vec<u8> {
+    let settings = Settings {
+        bindings: vec![Binding {
+            name: "KV".into(),
+            kv: "abc".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    Deployment {
+        worker_id: "site".into(),
+        owner: "acme".into(),
+        state: state as i32,
+        settings: settings.encode_to_vec(),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
+#[test]
+fn records_decode_by_their_key() {
+    let key = ApiKey {
+        tenant: "acme".into(),
+        permissions: vec!["d1:read".into()],
+        status: Status::Revoked as i32,
+        ..Default::default()
+    };
+    let key = row("auth", "keys", b"ab12", &key.encode_to_vec());
+    assert_eq!((key.kind, key.tenant.as_deref()), ("key", Some("acme")));
+    assert_eq!(key.value["status"], "revoked");
+
+    let topology = Topology {
+        format_version: FORMAT_VERSION,
+        region: "eu".into(),
+        version: 3,
+        dcs: vec![Dc {
+            name: "arn1".into(),
+            cells: vec!["eu-1a".into()],
+        }],
+        previous_dcs: Vec::new(),
+    };
+    let bytes = topology.encode_to_vec();
+    let topology = quicksilver("infrastructure", "topology/region/eu", &bytes);
+    assert_eq!(topology.value["dcs"], json!({ "arn1": ["eu-1a"] }));
+    // Its readers check the record against its key.
+    let elsewhere = quicksilver("infrastructure", "topology/region/us", &bytes);
+    assert!(elsewhere.value["error"].is_string());
+
+    let namespace = ActorNamespace {
+        format_version: FORMAT_VERSION,
+        worker: "site".into(),
+        class: "Counter".into(),
+        kind: Kind::Do as i32,
+        owner: "acme".into(),
+        region: String::new(),
+    };
+    let namespace = quicksilver("infrastructure", "actor_ns/ns1", &namespace.encode_to_vec());
+    assert_eq!((namespace.kind, namespace.id()), ("actor_ns", "ns1"));
+    assert_eq!(namespace.value["kind"], "do");
+
+    let live = quicksilver("deployments", "deployment/d1", &deployment(State::Live));
+    assert_eq!(live.value["state"], "live");
+    let bindings = &live.value["settings"]["bindings"];
+    assert_eq!(*bindings, json!([{ "name": "KV", "kv": "abc" }]));
+    assert!(!live.deleted());
+
+    let path = PathRow {
+        sha256: Hash::of(b"page"),
+        content_type: "text/html".into(),
+        size: 4,
+    };
+    let path = row(
+        "cdn",
+        "deployments",
+        b"path/d1/a/b.html",
+        &path.encode().unwrap(),
+    );
+    assert_eq!((path.kind, &path.value["size"]), ("path", &json!(4)));
+
+    let raw = quicksilver("infrastructure", "smoke", b"v1");
+    assert_eq!((raw.kind, raw.value), ("unknown", json!("v1")));
+    let raw = quicksilver("infrastructure", "smoke", &[0, 255]);
+    assert_eq!(raw.value, json!({ "hex": "00ff" }));
+}
+
+#[test]
+fn a_record_its_readers_refuse_shows_an_error() {
+    for (key, value) in [
+        ("actor_ns/x", &b"\xff"[..]),
+        ("d1/x", b""),
+        ("queue/x", b""),
+        ("kv/namespaces/x", b""),
+        ("topology/region/eu", b""),
+    ] {
+        let row = quicksilver("infrastructure", key, value);
+        assert!(row.value["error"].is_string(), "{key}: {}", row.value);
+    }
+}
+
+#[test]
+fn workers_gather_what_names_them() {
+    let rows = [
+        quicksilver("deployments", "deployment/d1", &deployment(State::Live)),
+        quicksilver("deployments", "deployment/d2", &deployment(State::Deleted)),
+        quicksilver("deployments", "worker/site/active", b"d1"),
+        quicksilver("deployments", "host/www.example.com", b"site"),
+        quicksilver("deployments", "host/other.example.com", b"other"),
+    ];
+    let workers = worker::summaries(&rows);
+    let site = json!({
+        "tenant": "acme",
+        "active": "d1",
+        "cron": null,
+        "hostnames": ["www.example.com"],
+        "deployments": ["d1"],
+    });
+    assert_eq!(workers["site"], site);
+    assert_eq!(workers["other"]["hostnames"], json!(["other.example.com"]));
+}
+
+#[test]
+fn an_address_range_no_gateway_could_match_is_refused() {
+    let create = |range| {
+        Cli::try_parse_from(["bedrock-cli", "key", "create", "--allowed-ip", range]).is_ok()
+    };
+    for range in ["any", "10.0.0.1", "10.0.0.0/8", "2001:db8::/32"] {
+        assert!(create(range), "{range}");
+    }
+    for range in ["10.0.0.0/33", "10.0.0", "10.0.0.0/x", ""] {
+        assert!(!create(range), "{range}");
+    }
+}

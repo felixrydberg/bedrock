@@ -19,7 +19,7 @@ Read [features/README.md](./features/README.md) first, then follow the matching 
 
 ## Launch
 
-Two isolated verification modes are supported depending on what you are proving:
+Three verification modes are supported depending on what you are proving:
 
 1. **Deterministic real-code simulation (no Docker required, works everywhere in WSL):**
    - `sim` compiles and runs `tests/sim/tests/<name>.rs` under `RUSTFLAGS="--cfg madsim"` with an isolated per-checkout target directory (`~/bedrock-verify-<checkout>-madsim`) and `CARGO_BUILD_JOBS=4`.
@@ -27,6 +27,7 @@ Two isolated verification modes are supported depending on what you are proving:
 2. **Real compiled binaries against SeaweedFS S3 (requires Docker Desktop or a reachable S3 endpoint):**
    - `stack launch` builds `bedrock-api`, `bedrock-relay`, and `bedrock-quicksilver` into `~/bedrock-verify-<checkout>` (`-j 4`), allocates fresh loopback ports, creates `/tmp/bedrock-verify-<run_id>/`, uses a disposable bucket `<bucket>-<run_id>`, and waits until `GET /ready` returns `200` on every node before returning.
    - `crash <scenario>` wraps `scripts/crash.sh` (`run`, `volume`, `operations`, `cdn`, `kv`, `deploy`) using RocksDB + SeaweedFS container `bedrock-crash-s3` on `:8333` (`deploy` also needs `workerd`).
+3. **Every service in one container (requires Docker):** `docker compose -f deploy/local/compose.yml up --build --wait`, with `bedrock-cli` inside to inspect and manage it and `bedrock-smoke` to check it end to end.
 
 Never share a `CARGO_TARGET_DIR` across checkouts or mix normal and `cfg(madsim)` builds in one target directory. Never start a heavy job (`cargo test --workspace`, `vopr`, `crash`, or `scripts/tlc.sh`) while another heavy job is already running.
 
@@ -50,6 +51,7 @@ Use the helper CLI `.agents/skills/verify-bedrock/scripts/control-bedrock.py`:
 - **Launch isolated real-binary stack:** `control-bedrock.py stack launch --run-id <id>`
 - **Write / delete through real `bedrock-api` HTTP:** `control-bedrock.py stack write --run-id <id> --dataset quicksilver --namespace infrastructure --key smoke/k1 --value v1 --idempotency-key req-1 --evidence ~/.cache/bedrock-evidence/<run_id>`
 - **Inspect real admin endpoints:** `control-bedrock.py stack admin --run-id <id> --node relay --path /metrics --evidence ~/.cache/bedrock-evidence/<run_id>` (admin exposes `/health`, `/ready`, and `/metrics`)
+- **Inspect or change a running local stack:** `docker compose -f deploy/local/compose.yml exec -T bedrock bedrock-cli status`, and `--help` for records, tenants, API keys, Workers, deployments, artifacts and actors ([recipe](./features/inspect-running-stack.md)). Use it to validate state after any change to a service, not only the tests
 - **Run real-binary crash scenarios:** `control-bedrock.py crash kv --evidence ~/.cache/bedrock-evidence/<run_id>` (or `run`, `volume`, `operations`, `cdn`, `deploy`)
 
 Every mutating or build command supports `--dry-run` to preview exact commands, environment variables, and paths before execution.

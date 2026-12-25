@@ -1,5 +1,6 @@
 #!/bin/bash
-# The write API, KV, D1, assets through the CDN, a Worker, a queue consumer and a workflow, inside the container:
+# The write API, KV, D1, assets through the CDN, a Worker, a queue consumer, a workflow, and what bedrock-cli shows and
+# changes of them, inside the container:
 #   docker compose -f deploy/local/compose.yml exec bedrock bedrock-smoke
 set -euo pipefail
 
@@ -55,6 +56,8 @@ site() {
   curl -sS --fail-with-body -m 60 -H "host: $host.localhost" "$@" "http://127.0.0.1:8080$path"
 }
 field() { sed -n "s/.*\"$1\":\"\{0,1\}\([^\",}]*\).*/\1/p"; }
+# A string or number field of bedrock-cli's output, the first of that name.
+json() { sed -n "s/^ *\"$1\": \"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}$/\1/p" | head -n 1; }
 # Waits until the command prints the first argument.
 expect() {
   local want=$1 got
@@ -71,7 +74,7 @@ work=$(mktemp -d)
 mkdir "$work/assets"
 echo "<h1>smoke $$</h1>" >"$work/assets/index.html"
 head -c 3000000 /dev/urandom >"$work/assets/blob.bin"
-bedrock-deploy smoke-site --assets "$work/assets" >/dev/null
+bedrock-cli worker deploy smoke-site --assets "$work/assets" >"$work/first"
 expect "<h1>smoke $$</h1>" site smoke-site /
 site smoke-site /blob.bin -o "$work/blob.bin"
 cmp "$work/assets/blob.bin" "$work/blob.bin"
@@ -79,7 +82,7 @@ echo "CDN: a page and a 3 MB asset served through the Gateway"
 
 # The queue's consumer copies each message into KV, where the Worker's fetch handler reads it back.
 cat >"$work/worker.js" <<'JS'
-import { WorkflowEntrypoint } from "cloudflare:workers";
+import { DurableObject, WorkflowEntrypoint } from "cloudflare:workers";
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -94,6 +97,13 @@ export default {
     for (const message of batch.messages) await env.KV.put(message.body, "consumed " + message.body);
   },
 };
+export class Counter extends DurableObject {
+  async fetch() {
+    const n = ((await this.ctx.storage.get("n")) ?? 0) + 1;
+    await this.ctx.storage.put("n", n);
+    return new Response(String(n));
+  }
+}
 export class Flow extends WorkflowEntrypoint {
   async run(event, step) {
     const doubled = await step.do("double", async () => event.payload.n * 2);
@@ -107,16 +117,99 @@ created=$(retry d1 -d "{\"queue_name\":\"smoke-$$-$RANDOM\",\"consumer\":{\"scri
 queue=$(field queue_id <<<"$created")
 created=$(retry req -H 'content-type: application/json' -d "{\"title\":\"queue-$$-$RANDOM\"}" "$kv")
 seen=$(field id <<<"$created")
-bedrock-deploy smoke-app --worker "$work/worker.js" --kv "KV=$seen" --queue "Q=$queue" --workflow WF=Flow >/dev/null
+deployed=$(bedrock-cli worker deploy smoke-app --script "$work/worker.js" --kv "KV=$seen" --queue "Q=$queue" \
+  --workflow WF=Flow --durable-object COUNTER=Counter)
+flow=$(json Flow <<<"$deployed")
+counter=$(json Counter <<<"$deployed")
 expect sent site smoke-app "/send?v=m$$"
 echo "Worker: ran in workerd"
 expect "consumed m$$" site smoke-app "/?v=m$$"
 echo "Queues: the consumer received the message"
 
-instances=http://127.0.0.1:8080/client/v4/accounts/local/workflows/smoke-app-Flow/instances
+instances=http://127.0.0.1:8080/client/v4/accounts/local/workflows/$flow/instances
 created=$(retry d1 -d '{"params":{"n":20}}' "$instances")
 instance=$(field id <<<"$created")
 status() { d1 "$instances/$instance" | field status; }
 expect complete status
 grep -q '"output":41' <<<"$(d1 "$instances/$instance")"
 echo "Workflows: instance $instance ran its steps and a sleep"
+
+# The CLI: every resource created, read, changed and deleted, each change seen by the services themselves.
+cli() { bedrock-cli "$@"; }
+refused() {
+  if cli "$@" >/dev/null 2>&1; then
+    echo "bedrock-cli $* succeeded, and must not" >&2
+    return 1
+  fi
+}
+has() {
+  local want=$1 got
+  shift
+  got=$("$@")
+  grep -qF -- "$want" <<<"$got" || {
+    echo "no $want from: $*" >&2
+    echo "$got" >&2
+    return 1
+  }
+}
+
+retry cli status >/dev/null
+has '"node_id": "volume-1"' cli routes volume
+has bedrock_ cli admin gateway /metrics
+cli raft >/dev/null
+echo "CLI: every process and member is healthy"
+
+cli record put quicksilver infrastructure "smoke-$$" --data v2 >/dev/null
+has '"value": "v2"' retry cli record get quicksilver infrastructure "smoke-$$"
+cli record delete quicksilver infrastructure "smoke-$$" >/dev/null
+gone() { ! cli record get quicksilver infrastructure "smoke-$$" >/dev/null; }
+retry gone
+echo "CLI: a Quicksilver record written, read and deleted"
+
+tenant=smoke-$$-$RANDOM
+key=$(cli tenant create "$tenant" | json api_key)
+refused tenant create "$tenant"
+as_tenant() { cli --tenant "$tenant" api "$@" --key "$key"; }
+db=$(retry as_tenant POST d1/database --data '{"name":"db"}' | json uuid)
+refused tenant delete "$tenant"
+has "d1/$db" cli tenant get "$tenant"
+cli key update "$key" --revoked true >/dev/null
+denied() { ! as_tenant GET d1/database >/dev/null 2>&1; }
+retry denied
+cli key update "$key" --revoked false >/dev/null
+retry as_tenant DELETE "d1/database/$db" >/dev/null
+retry cli tenant delete "$tenant" >/dev/null
+retry denied
+refused tenant get "$tenant"
+echo "CLI: a tenant and its key created, revoked, restored and deleted"
+
+expect 1 cli actor invoke "$counter" --name a
+expect 2 cli actor invoke "$counter" --name a
+has '"holder": {' cli actor get "$counter" --name a
+has '"key"' cli actor scan "$counter" --name a
+has '"committed"' cli actor get d1 --id "$uuid"
+has '"committed"' cli actor get "$seen"
+cli actor delete "$counter" >/dev/null
+refused actor get "$counter" --name a
+echo "CLI: a Durable Object called, inspected and deleted"
+
+first=$(json deployment <"$work/first")
+echo "<h1>second $$</h1>" >"$work/assets/index.html"
+second=$(cli worker deploy smoke-site --assets "$work/assets" | json deployment)
+expect "<h1>second $$</h1>" site smoke-site /
+has '"index.html"' retry cli deployment get "$second"
+hash=$(sha256sum "$work/assets/blob.bin" | cut -d ' ' -f 1)
+cli artifact "$hash" | cmp - "$work/assets/blob.bin"
+cli worker activate smoke-site "$first" >/dev/null
+expect "<h1>smoke $$</h1>" site smoke-site /
+refused deployment delete "$first"
+cli deployment delete "$second" >/dev/null
+has '"state": "deleted"' cli deployment get "$second"
+cli worker route smoke-site "smoke-$$.example" >/dev/null
+routed() { curl -sS --fail-with-body -m 60 -H "host: smoke-$$.example" http://127.0.0.1:8080/; }
+expect "<h1>smoke $$</h1>" routed
+cli worker delete smoke-site >/dev/null
+unserved() { ! routed >/dev/null 2>&1; }
+retry unserved
+refused worker get smoke-site
+echo "CLI: a Worker deployed again, rolled back, routed and deleted"

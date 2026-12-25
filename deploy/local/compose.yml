@@ -3,6 +3,7 @@
 #
 #   docker compose -f deploy/local/compose.yml up --build --wait
 #   docker compose -f deploy/local/compose.yml exec bedrock bedrock-smoke
+#   docker compose -f deploy/local/compose.yml exec bedrock bedrock-cli --help
 #   docker compose -f deploy/local/compose.yml down -v    # also drops the data
 #
 # Write token `bedrock-local-token`; the API key for D1, Queues and Workflows is in start.sh. The HTTPS ports use a
