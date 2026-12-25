@@ -9,8 +9,8 @@
 //!   A key's `allowed_ips` is checked against the TCP peer, so behind a proxy that hides the client's address it admits
 //!   or refuses the proxy, and only the proxy can restrict clients by address.
 //! - **Management** writes the records ([`bedrock_lib::records`]) through the write API, so it needs `write_token`;
-//!   without one only D1 queries and Workflows ([`crate::workflows`]) are served. That token grants every write `bedrock-api` takes, to a process that faces
-//!   the public.
+//!   without one only D1 queries and Workflows ([`crate::workflows`]) are served. That token grants every write
+//!   `bedrock-api` takes, to a process that faces the public.
 //! - **Delete** of a database or queue deletes the actor, then removes the record, and answers success once both are done. Both run even if the
 //!   client disconnects. There is no grace period and no undelete. A delete that is not confirmed leaves the record
 //!   listed and its name taken, and repeating it finishes it.

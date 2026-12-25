@@ -9,3 +9,16 @@ fn a_cursor_the_index_cannot_compare_is_refused() {
         assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{cursor}");
     }
 }
+
+#[test]
+fn an_output_nested_too_deeply_to_read_is_null() {
+    let deep = |levels| {
+        let mut text = "1".to_owned();
+        for _ in 0..levels {
+            text = format!(r#"["a",[{text}]]"#);
+        }
+        Some(text)
+    };
+    assert_eq!(decoded(deep(2)), serde_json::json!([[1]]));
+    assert_eq!(decoded(deep(100)), serde_json::Value::Null);
+}

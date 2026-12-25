@@ -661,6 +661,11 @@ function stub(binding, id, call) {
 // while a step runs (`workflow.rs`).
 function workflow(binding, call) {
   const objects = namespace({ ...binding, durable_object: binding.workflow }, call);
+  // In whole milliseconds, which is all the host takes.
+  const kept = (retention) => {
+    const ms = (time) => (time === undefined ? undefined : Math.round(duration(time, MAX_RETENTION)));
+    return { success_retention_ms: ms(retention?.successRetention), error_retention_ms: ms(retention?.errorRetention) };
+  };
   const instance = (id) => {
     if (typeof id !== "string" || !/^\w[\w-]{0,99}$/.test(id)) {
       throw new TypeError("a workflow instance ID is 1 to 100 letters, digits, `_` or `-`, and does not start with `-`");
@@ -701,18 +706,13 @@ function workflow(binding, call) {
         await send({ call: "restart" });
       },
     };
-    const create = (params, retention) => {
-      const kept = (time) => (time === undefined ? undefined : duration(time, MAX_RETENTION));
-      const success_retention_ms = kept(retention?.successRetention);
-      const error_retention_ms = kept(retention?.errorRetention);
-      return send({ call: "create", id, params, success_retention_ms, error_retention_ms });
-    };
+    const create = (params, retention) => send({ call: "create", id, params, ...retention });
     return { handle, create };
   };
   return {
     async create({ id = crypto.randomUUID(), params, retention } = {}) {
       const { handle, create } = instance(id);
-      await create(encode(params), retention);
+      await create(encode(params), kept(retention));
       return handle;
     },
     async createBatch(batched) {
@@ -730,14 +730,15 @@ function workflow(binding, call) {
           const failed = (code, message) => void errors.push({ index, id, code, message });
           if (seen.has(id)) return failed(10415, `the batch has the workflow instance ${id} already`);
           seen.add(id);
-          let encoded;
+          let encoded, times;
           try {
             encoded = encode(params);
+            times = kept(retention);
           } catch (error) {
             return failed(10002, error.message);
           }
           try {
-            await create(encoded, retention);
+            await create(encoded, times);
             return handle;
           } catch (error) {
             return failed({ exists: 10405, invalid: 10002 }[error.refused] ?? 10001, error.message);

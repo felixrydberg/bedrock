@@ -97,12 +97,11 @@ fn missing_instance() -> Status {
     Status::not_found("instance not found")
 }
 
-/// `output` or `error` of an instance, from the shim's encoding.
-fn decoded(text: Option<String>) -> Result<Value, Status> {
-    text.map_or(Ok(Value::Null), |text| {
-        workflow::to_json(&text)
-            .map_err(|e| Status::internal(format!("not an instance's value: {e}")))
-    })
+/// `output` or `error` of an instance, from the shim's encoding. One nested too deeply for a JSON reader is null, so
+/// that its status can still be read.
+fn decoded(text: Option<String>) -> Value {
+    text.and_then(|text| workflow::to_json(&text).ok())
+        .unwrap_or_default()
 }
 
 impl Api {
@@ -264,8 +263,8 @@ impl Api {
         let shown = json!({
             "id": id,
             "status": status,
-            "output": decoded(output)?,
-            "error": decoded(error)?,
+            "output": decoded(output),
+            "error": decoded(error),
         });
         Ok(success(shown, None))
     }
