@@ -170,15 +170,15 @@ Kill ==
   /\ phase # "off" /\ phase' = "off" /\ held' = "-" /\ answered' = FALSE
   /\ UNCHANGED <<status, alarm, done, inbox, mine, run, sent, accepted, badStart, listed, entry, wire>>
 
+(* The index. *)
+
+engine == <<done, inbox, phase, mine, held, run, sent, accepted, badStart>>
+
 \* A `terminate` committed between the alarm's status read and the engine's: that one leaves an ended instance its
 \* alarm, which changes nothing here. The bug clears it.
 BeginEnded ==
   /\ Bug = "begin-clears-ended-alarm" /\ phase = "off" /\ status \in Ended /\ alarm' = "none"
   /\ UNCHANGED <<status, engine, listing>>
-
-(* The index. *)
-
-engine == <<done, inbox, phase, mine, held, run, sent, accepted, badStart>>
 
 \* The index takes an add. Its answer may be lost.
 Take ==

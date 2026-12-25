@@ -728,7 +728,7 @@ impl Awake {
         instance: tokio::sync::OwnedMutexGuard<Option<Box<dyn Instance>>>,
         mut busy: Busy,
     ) -> Result<Vec<u8>, Error> {
-        let mut finished = false;
+        let finished;
         let result = {
             let mut instance = instance;
             // Register before checking serving, so stop cannot miss an alarm entering its handler.
