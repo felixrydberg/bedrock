@@ -9,7 +9,7 @@
 //! - With its holder killed, the stale cache costs failed attempts, never a second writer: the counter the actor commits
 //!   continues without a gap or a repeat on the wake host.
 //! - When its holder in another cell stops normally instead (#288), no call fails and the actor returns to its first
-//!   cell, also one that is only called after the host left.
+//!   cell, also one that is only called after the host left, or whose next holder stops as well.
 //!
 //! Replay one seed with `BEDROCK_ACTOR_ROUTING_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
@@ -254,6 +254,9 @@ impl Instance for Counter {
             }])
             .await?;
         self.value = Some(next);
+        if request == b"slow" {
+            sleep(Duration::from_secs(1)).await;
+        }
         if request == b"fail" {
             return Err(Error::Handler("asked to fail".into()));
         }
@@ -469,7 +472,9 @@ async fn scenario(stops: bool) -> Vec<String> {
     let mut hosts = BTreeMap::new();
     let alarm_starts = Arc::new(Mutex::new(Vec::new()));
     let crash_alarm = Arc::new(AtomicBool::new(false));
-    let stop = Arc::new(Notify::new());
+    let stops_of: BTreeMap<&str, Arc<Notify>> = (CELLS[0].4.iter())
+        .map(|ip| (*ip, Arc::default()))
+        .collect();
     for (cell, relays, quicksilvers, gateway_ip, computes) in CELLS {
         for ip in relays {
             let config = relay(ip, Tier::Cell, &DC_RELAYS, &relays, cell);
@@ -496,12 +501,8 @@ async fn scenario(stops: bool) -> Vec<String> {
                     relays,
                     alarm_starts.clone(),
                     crash_alarm.clone(),
-                    // Only the host the actor moves to is ever told to stop.
-                    if ip == CELLS[0].4[0] {
-                        stop.clone()
-                    } else {
-                        Arc::default()
-                    },
+                    // Only cell a's hosts are ever told to stop.
+                    stops_of.get(ip).cloned().unwrap_or_default(),
                 ),
             );
         }
@@ -675,34 +676,44 @@ async fn scenario(stops: bool) -> Vec<String> {
                     addresses(&far_relays),
                     String::new(),
                 );
-                let quiet = (0..)
-                    .map(|i| {
-                        ActorId::from_name(&regions, "eu", "ns", &format!("quiet-{i}")).unwrap()
-                    })
-                    .find(|id| actors::cells_of(id, &topology).unwrap()[0] == far_cell)
-                    .unwrap();
-                let home = actors::wake_host(&quiet, &topology, &members, |_| true)
-                    .unwrap()
-                    .unwrap();
-                let quiet = pb::Actor {
-                    id: quiet.to_string(),
-                    ..actor.clone()
+                let homed = |name: &str| {
+                    let id = (0..)
+                        .map(|i| {
+                            ActorId::from_name(&regions, "eu", "ns", &format!("{name}-{i}"))
+                                .unwrap()
+                        })
+                        .find(|id| actors::cells_of(id, &topology).unwrap()[0] == far_cell)
+                        .unwrap();
+                    let home = actors::wake_host(&id, &topology, &members, |_| true)
+                        .unwrap()
+                        .unwrap();
+                    let actor = pb::Actor {
+                        id: id.to_string(),
+                        ..actor.clone()
+                    };
+                    (actor, home.node_id.clone())
                 };
-                let request = pb::InvokeRequest {
-                    actor: Some(quiet.clone()),
-                    payload: b"incr".to_vec(),
+                let ((quiet, quiet_home), (twice, twice_home)) = (homed("quiet"), homed("twice"));
+                let event = |actor: &pb::Actor, payload: &[u8]| pb::InvokeRequest {
+                    actor: Some(actor.clone()),
+                    payload: payload.to_vec(),
                     ..Default::default()
                 };
-                let reply = direct.clone().invoke(request).await.unwrap().into_inner();
-                assert_eq!(reply.payload, format!("{other} 1").into_bytes());
-                let quiet = async || {
-                    bedrock_compute::bindings::call(&far, quiet.clone(), b"incr".to_vec())
+                let incr = async |client: &Client, actor: &pb::Actor| {
+                    bedrock_compute::bindings::call(client, actor.clone(), b"incr".to_vec())
                         .await
                         .map(|reply| String::from_utf8(reply).unwrap())
                 };
-                assert_eq!(quiet().await.unwrap(), format!("{other} 2"));
+                for (client, actor) in [(&far, &quiet), (&client, &twice)] {
+                    let reply = direct.clone().invoke(event(actor, b"incr")).await.unwrap();
+                    assert_eq!(
+                        reply.into_inner().payload,
+                        format!("{other} 1").into_bytes()
+                    );
+                    assert_eq!(incr(client, actor).await.unwrap(), format!("{other} 2"));
+                }
 
-                stop.notify_one();
+                stops_of[other_ip].notify_one();
                 let mut served = Vec::new();
                 for n in 6..300 {
                     let reply = call().await.unwrap_or_else(|| panic!("call {n} failed"));
@@ -718,7 +729,26 @@ async fn scenario(stops: bool) -> Vec<String> {
                     served.iter().all(|host| [&other, &wake].contains(&host)),
                     "{served:?}"
                 );
-                assert_eq!(quiet().await.unwrap(), format!("{} 3", home.node_id));
+                assert_eq!(incr(&far, &quiet).await.unwrap(), format!("{quiet_home} 3"));
+
+                // The Gateway still has this one at the host that left, but its next holder is stopping too.
+                let next_ip = CELLS[0].4[1];
+                let mut next =
+                    pb::actors_client::ActorsClient::connect(format!("http://{next_ip}:7000"))
+                        .await
+                        .unwrap();
+                let request = event(&twice, b"slow");
+                let slow = tokio::spawn(async move { next.invoke(request).await });
+                sleep(Duration::from_millis(500)).await;
+                stops_of[next_ip].notify_one();
+                sleep(Duration::from_millis(100)).await;
+                let after = incr(&client, &twice).await.unwrap();
+                let slow = slow.await.unwrap().unwrap().into_inner();
+                assert_eq!(
+                    slow.payload,
+                    format!("{} 3", compute_name(next_ip)).into_bytes()
+                );
+                assert_eq!(after, format!("{twice_home} 4"));
                 trace.extend(served);
                 return trace;
             }
