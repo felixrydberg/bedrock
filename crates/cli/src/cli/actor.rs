@@ -455,7 +455,10 @@ async fn export(cluster: &Cluster, target: Target, file: &Path) -> Result<Answer
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    Err("the actor kept writing, or no two slots agree on its log; see `actor get`".into())
+    Err(
+        "the actor never stored anything, or kept writing while it was read; see `actor get`"
+            .into(),
+    )
 }
 
 /// The database file whose pages and size `values` are.
