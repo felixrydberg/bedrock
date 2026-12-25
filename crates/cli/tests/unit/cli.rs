@@ -1,6 +1,7 @@
 use bedrock_lib::actors::{ActorNamespace, Dc, FORMAT_VERSION, Kind, Topology};
 use bedrock_lib::auth::{ApiKey, Status};
 use bedrock_lib::cdn::{Hash, PathRow};
+use bedrock_lib::d1::Database;
 use bedrock_lib::deploy::{Binding, Deployment, Settings, State};
 use clap::CommandFactory;
 use prost::Message;
@@ -136,6 +137,36 @@ fn workers_gather_what_names_them() {
     });
     assert_eq!(workers["site"], site);
     assert_eq!(workers["other"]["hostnames"], json!(["other.example.com"]));
+}
+
+#[test]
+fn a_binding_names_its_tenants_resource() {
+    let database = |id: &str, owner: &str, name: &str| {
+        let record = Database {
+            version: bedrock_lib::d1::FORMAT_VERSION,
+            owner: owner.into(),
+            name: name.into(),
+            created_at: 1,
+        };
+        quicksilver(
+            "infrastructure",
+            &format!("d1/{id}"),
+            &record.encode_to_vec(),
+        )
+    };
+    let rows = [
+        database("eu_a", "acme", "notes"),
+        database("eu_b", "acme", "twice"),
+        database("eu_c", "acme", "twice"),
+        database("eu_d", "other", "theirs"),
+    ];
+    let named = |wanted| worker::named(&rows, "d1", "acme", wanted);
+    assert_eq!(named("notes"), Ok(Some("eu_a".into())));
+    assert_eq!(named("eu_b"), Ok(Some("eu_b".into())));
+    assert!(named("twice").is_err());
+    for missing in ["theirs", "eu_d", "nothing"] {
+        assert_eq!(named(missing), Ok(None), "{missing}");
+    }
 }
 
 #[test]

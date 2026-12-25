@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use bedrock_lib::actors::Kind;
+use bedrock_lib::actors::{self, Kind};
 use bedrock_lib::cdn::{self, File, Hash, PathRow};
 use bedrock_lib::datasets::capabilities::{CDN, QUICKSILVER};
 use bedrock_lib::deploy::{self, ASSETS, Binding, Deploy, Missing, NAMESPACE, Settings, State};
@@ -56,11 +57,14 @@ pub struct Upload {
     /// Binds the assets in `env`
     #[arg(long, value_name = "NAME", requires = "assets")]
     assets_binding: Option<String>,
-    #[arg(long, value_name = "NAME=NAMESPACE_ID", value_parser = pair)]
+    /// A KV namespace, by title or ID
+    #[arg(long, value_name = "NAME=NAMESPACE", value_parser = pair)]
     kv: Vec<(String, String)>,
-    #[arg(long, value_name = "NAME=DATABASE_ID", value_parser = pair)]
+    /// A D1 database, by name or ID
+    #[arg(long, value_name = "NAME=DATABASE", value_parser = pair)]
     d1: Vec<(String, String)>,
-    #[arg(long, value_name = "NAME=QUEUE_ID", value_parser = pair)]
+    /// A queue to send to, by name or ID
+    #[arg(long, value_name = "NAME=QUEUE", value_parser = pair)]
     queue: Vec<(String, String)>,
     /// Creates the class's actor namespace the first time
     #[arg(long, value_name = "NAME=CLASS", value_parser = pair)]
@@ -178,19 +182,25 @@ async fn deploy(cluster: &Cluster, upload: Upload, tenant: String) -> Result<Ans
 
     let region = &cluster.config.location.region;
     let mut bindings = Vec::new();
-    let mut bind = |pairs: Vec<(String, String)>, set: fn(&mut Binding) -> &mut String| {
-        for (name, target) in pairs {
+    for (kind, pairs) in [
+        ("kv", upload.kv),
+        ("d1", upload.d1),
+        ("queue", upload.queue),
+    ] {
+        for (name, wanted) in pairs {
+            let id = resource(cluster, kind, &tenant, &wanted).await?;
             let mut binding = Binding {
                 name,
                 ..Default::default()
             };
-            *set(&mut binding) = target;
+            match kind {
+                "kv" => binding.kv = id,
+                "d1" => binding.d1 = id,
+                _ => binding.queue = id,
+            }
             bindings.push(binding);
         }
-    };
-    bind(upload.kv, |b| &mut b.kv);
-    bind(upload.d1, |b| &mut b.d1);
-    bind(upload.queue, |b| &mut b.queue);
+    }
     let classes = [
         (Kind::Do, upload.durable_object),
         (Kind::Workflow, upload.workflow),
@@ -263,6 +273,48 @@ async fn deploy(cluster: &Cluster, upload: Upload, tenant: String) -> Result<Ans
         "revision": revision,
     });
     Ok(body.into())
+}
+
+/// The ID of `tenant`'s `kind` that `wanted` names.
+async fn resource(cluster: &Cluster, kind: &str, tenant: &str, wanted: &str) -> Result<String> {
+    const TRIES: u32 = 5;
+    let mut tries = 1;
+    loop {
+        let (_, rows) = cluster.rows(QUICKSILVER, actors::NAMESPACE, "").await?;
+        match named(&rows, kind, tenant, wanted) {
+            // One created just now may not have reached the replica that answered.
+            Ok(None) if tries < TRIES => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            found => {
+                let missing =
+                    || format!("tenant {tenant} has no {kind} {wanted}; see `actor list`");
+                return Ok(found?.ok_or_else(missing)?);
+            }
+        }
+    }
+}
+
+/// An ID goes before a name; a name that several have is refused.
+pub(super) fn named(
+    rows: &[Row],
+    kind: &str,
+    tenant: &str,
+    wanted: &str,
+) -> std::result::Result<Option<String>, String> {
+    let owned = || (rows.iter()).filter(|r| r.kind == kind && r.tenant.as_deref() == Some(tenant));
+    if owned().any(|row| row.id() == wanted) {
+        return Ok(Some(wanted.into()));
+    }
+    let field = if kind == "kv" { "title" } else { "name" };
+    let mut ids = owned()
+        .filter(|row| row.value[field] == wanted)
+        .map(Row::id);
+    match (ids.next(), ids.next()) {
+        (Some(_), Some(_)) => Err(format!("several {kind} are named {wanted}; pass an ID")),
+        (id, _) => Ok(id.map(String::from)),
+    }
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
