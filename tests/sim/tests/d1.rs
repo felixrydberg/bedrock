@@ -1049,9 +1049,13 @@ async fn list_instances(client: &Client, hosts: &BTreeMap<String, NodeHandle>) {
         ("PATCH", "/first/status", json!({ "status": "terminate" })),
         ("POST", "/first/events/x", json!(1)),
     ] {
-        let (status, body) = call(method, &format!("{theirs}{route}"), &other, body)
-            .await
-            .unwrap();
+        let path = format!("{theirs}{route}");
+        // A new key is refused until the Gateway has it.
+        let (status, body) = until("another tenant's answer", minute, || async {
+            let answer = call(method, &path, &other, body.clone()).await?;
+            (!matches!(answer.0, 401 | 503)).then_some(answer)
+        })
+        .await;
         assert_eq!(status, 404, "{method} {route}: {body}");
     }
 
@@ -1062,7 +1066,7 @@ async fn list_instances(client: &Client, hosts: &BTreeMap<String, NodeHandle>) {
         let path = format!("{root}{route}");
         until("an instance's answer", minute, || async {
             let answer = call(method, &path, &own, body.clone()).await?;
-            (answer.0 != 503).then_some(answer)
+            (!matches!(answer.0, 401 | 503)).then_some(answer)
         })
         .await
     };
