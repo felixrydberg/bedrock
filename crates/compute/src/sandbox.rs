@@ -1018,8 +1018,8 @@ struct WorkflowInstance {
     storage: Storage,
     /// The namespace's.
     owner: String,
-    /// When the event about to run reached this host.
-    arrived: Option<tokio::time::Instant>,
+    /// When the event about to run reached this host, and what it came in, without its payload.
+    arrived: Option<(tokio::time::Instant, pb::InvokeRequest)>,
     ran: Option<Box<Running>>,
     /// Its entry is gone, so that its actor can go.
     finished: bool,
@@ -1038,6 +1038,27 @@ impl WorkflowInstance {
             .map_err(sql)
     }
 
+    /// The Worker, on its active deployment.
+    async fn worker(&mut self) -> Result<&mut Running, Error> {
+        let ran = match &mut self.ran {
+            Some(ran) => {
+                ran.refresh().await?;
+                ran
+            }
+            none => {
+                let spec = ExecutionSpec::Actor {
+                    actor: self.actor.clone(),
+                    storage: self.storage.clone(),
+                };
+                none.insert(Box::new(self.executor.running(spec, None).await?))
+            }
+        };
+        if let Some((at, request)) = &self.arrived {
+            ran.arrived(*at, request);
+        }
+        Ok(ran)
+    }
+
     /// An alarm: listing and retention (#294), or `run()` on the Worker.
     async fn alarmed(&mut self, at: u64, context: &mut Context<'_>) -> Result<(), Error> {
         let now = bedrock_lib::wall_ms();
@@ -1052,30 +1073,13 @@ impl WorkflowInstance {
         let failed = |error| tracing::warn!(%error, "the workflow index did not answer");
         match due {
             Due::Run(entry) => {
-                let ran = match &mut self.ran {
-                    Some(ran) => {
-                        ran.refresh().await?;
-                        ran
-                    }
-                    none => {
-                        let spec = ExecutionSpec::Actor {
-                            actor: self.actor.clone(),
-                            storage: self.storage.clone(),
-                        };
-                        // As a failed wake: the actor stops, and its alarm wakes it again.
-                        let started = self
-                            .executor
-                            .running(spec, None)
-                            .await
-                            .map_err(|e| Error::Volume(volume::Error::Fenced(e.to_string())))?;
-                        none.insert(Box::new(started))
-                    }
-                };
+                // As a failed wake: the actor stops, and its alarm wakes it again.
+                let ran = self
+                    .worker()
+                    .await
+                    .map_err(|e| Error::Volume(volume::Error::Fenced(e.to_string())))?;
                 if let Some(entry) = entry {
                     *ran.host.listing() = Some(tokio::spawn(index.add(entry)));
-                }
-                if let Some(arrived) = self.arrived {
-                    ran.arrived(arrived, &Default::default());
                 }
                 // Boxed: it would make every event's future larger.
                 Box::pin(ran.event(Event::Alarm(at), context)).await?;
@@ -1099,13 +1103,22 @@ impl WorkflowInstance {
 
 #[async_trait]
 impl Instance for WorkflowInstance {
-    /// Its calls are answered beside the gate, and nothing else is for an instance.
-    async fn invoke(&mut self, _request: Vec<u8>) -> Result<Vec<u8>, Error> {
-        Err(no_namespace(&self.actor.namespace))
+    async fn invoke(&mut self, request: Vec<u8>) -> Result<Vec<u8>, Error> {
+        self.worker().await?.invoke(request).await
     }
 
-    fn arrived(&mut self, at: tokio::time::Instant, _request: &pb::InvokeRequest) {
-        self.arrived = Some(at);
+    fn arrived(&mut self, at: tokio::time::Instant, request: &pb::InvokeRequest) {
+        let request = pb::InvokeRequest {
+            owner: request.owner.clone(),
+            rpc: request.rpc.clone(),
+            callers: request.callers.clone(),
+            ..Default::default()
+        };
+        self.arrived = Some((at, request));
+    }
+
+    fn wall(&self) -> Option<Duration> {
+        self.ran.as_ref().and_then(|ran| ran.wall())
     }
 
     fn workflow(&self) -> Option<String> {
@@ -1119,7 +1132,7 @@ impl Instance for WorkflowInstance {
     async fn event(&mut self, event: Event, context: &mut Context<'_>) -> Result<Vec<u8>, Error> {
         match event {
             Event::Alarm(at) => self.alarmed(at, context).await.map(|()| Vec::new()),
-            _ => self.invoke(Vec::new()).await,
+            event => Box::pin(self.worker().await?.event(event, context)).await,
         }
     }
 }
