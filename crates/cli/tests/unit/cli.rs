@@ -34,7 +34,7 @@ fn help_lists_the_commands_of_every_group() {
     for command in [
         "\n  status\n",
         "\n  admin <NODE> [PATH]\n",
-        "\n  worker deploy <WORKER>\n",
+        "\n  worker deploy <WORKER> [DEPLOYMENT]\n",
         "\n  worker route <WORKER> <HOSTNAME>\n",
         "\n  record get <DATASET> <NAMESPACE> <KEY>\n",
     ] {
