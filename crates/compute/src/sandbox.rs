@@ -103,6 +103,7 @@ use crate::runtime::{Batch, Error, Event, ExecutionSpec, Executor, Instance, Mes
 pub mod test;
 #[cfg(all(unix, not(madsim)))]
 pub mod workerd;
+pub(crate) mod workflow;
 
 /// `workerd` in the compute config.
 #[derive(Clone, Debug, Deserialize)]
@@ -309,6 +310,11 @@ pub enum HostOp {
         path: String,
         #[serde(default)]
         head: bool,
+    },
+    /// A commit of the workflow engine (#281).
+    Workflow {
+        #[serde(flatten)]
+        step: workflow::Engine,
     },
     /// The object's sockets (S-23). Answers `[id, attachment, tags]` for each.
     WebSockets,
@@ -1324,7 +1330,7 @@ impl Instance for Running {
             actor: pb::Actor {
                 namespace: namespace.clone(),
                 id: id.clone(),
-                kind: if self.workflow() {
+                kind: if self.is_workflow() {
                     Kind::Workflow
                 } else {
                     Kind::Do
@@ -1365,6 +1371,10 @@ impl Instance for Running {
         Ok(outcomes)
     }
 
+    fn workflow(&self) -> Option<String> {
+        self.is_workflow().then(|| self.host.record.owner.clone())
+    }
+
     fn wall(&self) -> Option<Duration> {
         Some(self.host.settings.limits.unwrap_or_default().wall())
     }
@@ -1385,7 +1395,7 @@ impl Instance for Running {
                 && self.pending(at_ms)?
                 && self.host.storage()?.serving()
             {
-                strike(self.host.storage()?, at_ms, self.workflow()).await?;
+                strike(self.host.storage()?, at_ms, self.is_workflow()).await?;
             }
             return Err(error);
         }
@@ -1399,7 +1409,7 @@ impl Instance for Running {
 }
 
 impl Running {
-    fn workflow(&self) -> bool {
+    fn is_workflow(&self) -> bool {
         matches!(self.target, Target::Object { workflow: true, .. })
     }
 
@@ -1431,36 +1441,34 @@ async fn set_alarm(storage: &Storage, at_ms: Option<u64>) -> Result<(), Error> {
 
 /// Counts a limit stop of the alarm at `at_ms` and moves it, or drops it after the last retry, in one entry. The count
 /// is of this alarm: a row whose time is not the alarm's is left from an earlier one. With `keep` it is never dropped: a
-/// workflow without its alarm would never go on, and its engine counts the stops of its own code.
+/// workflow without its alarm would never go on, and its engine counts the stops of its own code. An alarm that a call
+/// beside the gate moved meanwhile stays.
 async fn strike(storage: &Storage, at_ms: u64, keep: bool) -> Result<(), Error> {
     let at = at_ms.cast_signed();
-    let strikes: u32 = storage
-        .sql(|tx| {
-            tx.execute(ALARM_TABLE, [])?;
-            tx.query_row("SELECT strikes FROM _cf_ALARM WHERE at = ?1", [at], |row| {
-                row.get(0)
-            })
-            .optional()
-        })
-        .await?
-        .map_err(sql)?
-        .unwrap_or(0);
-    let next = (keep || strikes < ALARM_RETRIES)
-        .then(|| bedrock_lib::wall_ms() + (2000 << strikes.min(ALARM_RETRIES)));
+    let now = bedrock_lib::wall_ms();
     storage
-        .sql_with_alarm(
-            |tx| {
-                tx.execute("DELETE FROM _cf_ALARM", [])?;
-                if let Some(next) = next {
-                    tx.execute(
-                        "INSERT INTO _cf_ALARM (at, strikes) VALUES (?1, ?2)",
-                        (next.cast_signed(), strikes + 1),
-                    )?;
-                }
-                Ok(())
-            },
-            next,
-        )
+        .sql_moving_alarm(None, |tx| {
+            if storage.alarm_ms() != Some(at_ms) {
+                return Ok(((), None));
+            }
+            tx.execute(ALARM_TABLE, [])?;
+            let strikes = tx
+                .query_row("SELECT strikes FROM _cf_ALARM WHERE at = ?1", [at], |row| {
+                    row.get::<_, u32>(0)
+                })
+                .optional()?
+                .unwrap_or(0);
+            let next = (keep || strikes < ALARM_RETRIES)
+                .then(|| now + (2000 << strikes.min(ALARM_RETRIES)));
+            tx.execute("DELETE FROM _cf_ALARM", [])?;
+            if let Some(next) = next {
+                tx.execute(
+                    "INSERT INTO _cf_ALARM (at, strikes) VALUES (?1, ?2)",
+                    (next.cast_signed(), strikes + 1),
+                )?;
+            }
+            Ok(((), Some(next)))
+        })
         .await?
         .map_err(sql)
 }
@@ -1632,9 +1640,7 @@ fn rpc_too_large() -> pb::HttpResponse {
 const STUB_MARGIN: Duration = Duration::from_secs(1);
 /// How long past its wall time an event waits for the ops in flight: a caller's hop allows 5 s past the longest.
 const DRAIN: Duration = Duration::from_secs(2);
-/// How long a workflow's `status()` waits for the event ahead of it: a refusal then means that it runs (#122 / S-14).
-pub(crate) const STATUS_WAIT: Duration = Duration::from_secs(1);
-/// The refusal of an event that waited behind another, for whose text the shim's `status()` looks.
+/// The refusal of an event that waited behind another.
 pub(crate) const BUSY: &str =
     "the event waited for the object behind another event, past its time limit";
 /// The refusal of one whose time had passed for any other reason, such as a slow restart.
@@ -1693,14 +1699,24 @@ impl Host {
         until: tokio::time::Instant,
         f: impl Fn(&Transaction<'_>) -> rusqlite::Result<R>,
     ) -> Result<R, Error> {
+        self.transaction_moving_alarm(until, |tx| Ok((f(tx)?, None)))
+            .await
+    }
+
+    /// [`Host::transaction`] with the alarm `f` answers ([`Storage::sql_moving_alarm`]).
+    async fn transaction_moving_alarm<R>(
+        &self,
+        until: tokio::time::Instant,
+        f: impl Fn(&Transaction<'_>) -> rusqlite::Result<(R, workflow::Alarm)>,
+    ) -> Result<R, Error> {
         let at = (bedrock_lib::monotonic_now() + SQL_LIMIT).min(until);
-        match self.storage()?.sql_until(at, f).await {
+        match self.storage()?.sql_moving_alarm(Some(at), f).await {
             // Nothing was appended and the writer still serves: the code gets an error it can catch, as for D1, where
             // a volume error would stop the object.
             Err(volume::Error::TooLarge(bytes)) => Err(Error::Handler(format!(
                 "SQL: the transaction's changes ({bytes} bytes) exceed the maximum size: SQLITE_TOOBIG"
             ))),
-            ran => Ok(ran?.map_err(sql)?.0),
+            ran => ran?.map_err(sql),
         }
     }
 
@@ -1797,6 +1813,18 @@ impl Host {
             | HostOp::DeleteAll => {
                 check(&op)?;
                 self.transaction(until, |tx| kv(tx, &op)).await?
+            }
+            HostOp::Workflow { step } => {
+                let now = bedrock_lib::wall_ms();
+                let run = |tx: &Transaction<'_>| {
+                    let (reply, alarm) = workflow::engine(tx, &step, now)?;
+                    Ok(((reply, alarm.is_some()), alarm))
+                };
+                let (reply, moved) = self.transaction_moving_alarm(until, run).await?;
+                if moved {
+                    self.alarm_written.store(true, Ordering::Relaxed);
+                }
+                reply
             }
             HostOp::GetAlarm => json!(self.storage()?.alarm_ms()),
             HostOp::SetAlarm { at } => {
@@ -2041,8 +2069,10 @@ impl Host {
             id,
             kind: kind as i32,
         };
-        // Every object in the chain holds its input gate until this event ends.
-        let chain: Vec<ActorKey> = callers.iter().chain(&self.object).cloned().collect();
+        // Every object in the chain holds its input gate until this event ends. A workflow's calls take none.
+        let gated = kind != Kind::Workflow || rpc != bedrock_lib::workflow::RPC;
+        let callers = callers.iter().chain(&self.object).filter(|_| gated);
+        let chain: Vec<ActorKey> = callers.cloned().collect();
         if chain.contains(&(actor.namespace.clone(), actor.id.clone())) {
             return Err(Error::Handler(
                 "this call would deadlock: the object is waiting for this event".into(),

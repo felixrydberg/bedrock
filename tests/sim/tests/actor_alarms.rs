@@ -794,6 +794,7 @@ mod workflow {
     use bedrock_lib::actors::ActorNamespace;
     use bedrock_lib::cdn::Hash;
     use bedrock_lib::deploy::Deployment;
+    use bedrock_lib::workflow::{RPC, Reply, Request};
     use prost::Message;
     use prost::bytes::Bytes;
 
@@ -872,7 +873,7 @@ export class Sleeper extends WorkflowEntrypoint {
         (host, holder, dir)
     }
 
-    async fn call(host: &ActorHost, name: &str, args: &str) -> Result<String, Error> {
+    async fn call(host: &ActorHost, call: &Request) -> Reply {
         let actor = pb::Actor {
             kind: Kind::Workflow as i32,
             ..actor('w')
@@ -880,17 +881,22 @@ export class Sleeper extends WorkflowEntrypoint {
         let awake = host.acquire(&actor).await.unwrap();
         let request = pb::InvokeRequest {
             actor: Some(actor),
-            payload: args.into(),
+            payload: serde_json::to_vec(call).unwrap(),
             owner: "tenant".into(),
-            rpc: name.into(),
+            rpc: RPC.into(),
             ..Default::default()
         };
-        let reply = pb::HttpResponse::decode(awake.request(request).await?.as_slice()).unwrap();
-        Ok(String::from_utf8(reply.body).unwrap())
+        let reply = awake.request(request).await.unwrap();
+        let reply = pb::HttpResponse::decode(reply.as_slice()).unwrap();
+        serde_json::from_slice(&reply.body).unwrap()
     }
 
-    async fn method(host: &ActorHost, name: &str, args: &str) -> String {
-        call(host, name, args).await.unwrap()
+    /// The status and output.
+    async fn status(host: &ActorHost) -> (String, String) {
+        match call(host, &Request::Status).await {
+            Reply::Status { status, output, .. } => (status, output.unwrap_or_default()),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// `name`'s value in an encoded status.
@@ -926,27 +932,26 @@ export class Sleeper extends WorkflowEntrypoint {
         let nap = 9_000;
         let (dead, slept) = first.block_on(async {
             let (host, _, dir) = compute(binary.clone(), "bwfa", slots.clone());
-            method(&host, "create", &format!(r#"["a",["one",{nap}]]"#)).await;
+            let create = Request::Create {
+                id: "one".into(),
+                params: nap.to_string(),
+            };
+            assert_eq!(call(&host, &create).await, Reply::Done);
             let until = bedrock_lib::monotonic_now() + Duration::from_secs(8);
-            let mut refused = 0;
+            let mut running = 0;
             loop {
                 let asked = bedrock_lib::monotonic_now();
-                match call(&host, "status", r#"["a",[]]"#).await {
-                    Ok(status) if status.contains("\"waiting\"") => {
-                        assert!(refused > 0, "no status met the running step");
+                match status(&host).await.0.as_str() {
+                    "waiting" => {
+                        assert!(running > 0, "no status met the running step");
                         return (dir, now_ms());
                     }
-                    Ok(_) => {}
-                    // Behind the running step, for a second only.
-                    Err(Error::Handler(detail)) => {
-                        assert!(
-                            detail.contains("the event waited for the object"),
-                            "{detail}"
-                        );
-                        assert!(asked.elapsed() < Duration::from_secs(2));
-                        refused += 1;
+                    // Beside the running step, not behind it.
+                    "running" => {
+                        assert!(asked.elapsed() < Duration::from_secs(1));
+                        running += 1;
                     }
-                    Err(error) => panic!("{error}"),
+                    _ => {}
                 }
                 assert!(bedrock_lib::monotonic_now() < until, "it never slept");
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -981,9 +986,9 @@ export class Sleeper extends WorkflowEntrypoint {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             let status = loop {
-                let status = method(&host, "status", r#"["a",[]]"#).await;
-                if status.contains("\"complete\"") {
-                    break status;
+                let (status, output) = status(&host).await;
+                if status == "complete" {
+                    break output;
                 }
                 assert!(now_ms() < slept + nap + 5_000, "it never ended: {status}");
                 tokio::time::sleep(Duration::from_millis(20)).await;
