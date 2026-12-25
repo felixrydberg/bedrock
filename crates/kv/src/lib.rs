@@ -160,7 +160,7 @@ pub async fn run(config: KvConfig) -> Result<(), ConfigError> {
     if let Some(manage) = manage {
         manage.abort();
     }
-    session.drain().await;
+    serving.serve_while(session.drain()).await;
     serving.close().await;
     tracing::info!("shutting down");
     Ok(())

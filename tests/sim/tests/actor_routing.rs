@@ -8,6 +8,8 @@
 //! - Once the actor slept and woke on another host, the cached location costs exactly one redirect.
 //! - With its holder killed, the stale cache costs failed attempts, never a second writer: the counter the actor commits
 //!   continues without a gap or a repeat on the wake host.
+//! - When its holder in another cell stops normally instead (#288), no call fails and the actor returns to its first
+//!   cell, also one that is only called after the host left, or whose next holder stops as well.
 //!
 //! Replay one seed with `BEDROCK_ACTOR_ROUTING_SEED=42` and the documented simulation flags.
 #![cfg(madsim)]
@@ -42,6 +44,7 @@ use bedrock_volume::serve::Service;
 use bedrock_volume::store::Store;
 use madsim::runtime::{Handle, NodeHandle, Runtime};
 use prost::Message;
+use tokio::sync::Notify;
 use tokio::time::sleep;
 
 const API: &str = "10.0.8.1";
@@ -251,6 +254,9 @@ impl Instance for Counter {
             }])
             .await?;
         self.value = Some(next);
+        if request == b"slow" {
+            sleep(Duration::from_secs(1)).await;
+        }
         if request == b"fail" {
             return Err(Error::Handler("asked to fail".into()));
         }
@@ -291,6 +297,7 @@ fn compute_node(
     relays: [&'static str; 3],
     alarm_starts: Arc<Mutex<Vec<String>>>,
     crash_alarm: Arc<AtomicBool>,
+    stop: Arc<Notify>,
 ) -> NodeHandle {
     let name = compute_name(ip);
     Handle::current()
@@ -300,6 +307,7 @@ fn compute_node(
         .init(move || {
             let name = name.clone();
             let (alarm_starts, crash_alarm) = (alarm_starts.clone(), crash_alarm.clone());
+            let stop = stop.clone();
             async move {
                 let admin = Admin::new();
                 let peers = Arc::new(Peers::new(&admin));
@@ -340,7 +348,7 @@ fn compute_node(
                     ..Default::default()
                 };
                 let (_view, target) = bedrock_lib::membership::View::new("compute", cell);
-                let _session = bedrock_lib::relays::client::Session::join(
+                let session = bedrock_lib::relays::client::Session::join(
                     peers,
                     addresses(&relays),
                     vec![target],
@@ -348,13 +356,20 @@ fn compute_node(
                     BTreeMap::new(),
                 )
                 .unwrap();
-                tonic::transport::Server::builder()
-                    .add_service(pb::actors_server::ActorsServer::new(Actors::new(
-                        host, holder,
-                    )))
-                    .serve(format!("{ip}:7000").parse().unwrap())
-                    .await
-                    .unwrap();
+                let router = tonic::transport::Server::builder().add_service(
+                    pb::actors_server::ActorsServer::new(Actors::new(host.clone(), holder)),
+                );
+                let address = format!("{ip}:7000").parse().unwrap();
+                let mut server = bedrock_lib::transport::serve(router, address, None);
+                // As `bedrock_compute::run` stops.
+                let leave = async {
+                    stop.notified().await;
+                    host.stop().await;
+                    session.drain().await;
+                    sleep(bedrock_compute::LINGER).await;
+                };
+                server.serve_while(leave).await;
+                server.close().await;
             }
         })
         .build()
@@ -423,7 +438,8 @@ fn topology() -> Topology {
     }
 }
 
-async fn scenario() -> Vec<String> {
+/// `stops`: the moved actor's holder stops normally rather than being killed.
+async fn scenario(stops: bool) -> Vec<String> {
     let handle = Handle::current();
     let fingerprint = Fingerprint::new();
     let disks = Arc::new(Disks::new(
@@ -456,6 +472,9 @@ async fn scenario() -> Vec<String> {
     let mut hosts = BTreeMap::new();
     let alarm_starts = Arc::new(Mutex::new(Vec::new()));
     let crash_alarm = Arc::new(AtomicBool::new(false));
+    let stops_of: BTreeMap<&str, Arc<Notify>> = (CELLS[0].4.iter())
+        .map(|ip| (*ip, Arc::default()))
+        .collect();
     for (cell, relays, quicksilvers, gateway_ip, computes) in CELLS {
         for ip in relays {
             let config = relay(ip, Tier::Cell, &DC_RELAYS, &relays, cell);
@@ -476,7 +495,15 @@ async fn scenario() -> Vec<String> {
         for ip in computes {
             hosts.insert(
                 compute_name(ip),
-                compute_node(ip, cell, relays, alarm_starts.clone(), crash_alarm.clone()),
+                compute_node(
+                    ip,
+                    cell,
+                    relays,
+                    alarm_starts.clone(),
+                    crash_alarm.clone(),
+                    // Only cell a's hosts are ever told to stop.
+                    stops_of.get(ip).cloned().unwrap_or_default(),
+                ),
             );
         }
     }
@@ -638,6 +665,93 @@ async fn scenario() -> Vec<String> {
                 "moved actor costs one redirect"
             );
             trace.push(followed);
+
+            if stops {
+                // Another actor of cell b moved here too, but nobody calls it until the host has left. Its caller is in
+                // cell b, so what cell a's Gateway answers comes back through the DC's.
+                let admin = Admin::new();
+                let far = Client::new(
+                    &admin,
+                    Arc::new(Peers::new(&admin)),
+                    addresses(&far_relays),
+                    String::new(),
+                );
+                let homed = |name: &str| {
+                    let id = (0..)
+                        .map(|i| {
+                            ActorId::from_name(&regions, "eu", "ns", &format!("{name}-{i}"))
+                                .unwrap()
+                        })
+                        .find(|id| actors::cells_of(id, &topology).unwrap()[0] == far_cell)
+                        .unwrap();
+                    let home = actors::wake_host(&id, &topology, &members, |_| true)
+                        .unwrap()
+                        .unwrap();
+                    let actor = pb::Actor {
+                        id: id.to_string(),
+                        ..actor.clone()
+                    };
+                    (actor, home.node_id.clone())
+                };
+                let ((quiet, quiet_home), (twice, twice_home)) = (homed("quiet"), homed("twice"));
+                let event = |actor: &pb::Actor, payload: &[u8]| pb::InvokeRequest {
+                    actor: Some(actor.clone()),
+                    payload: payload.to_vec(),
+                    ..Default::default()
+                };
+                let incr = async |client: &Client, actor: &pb::Actor| {
+                    bedrock_compute::bindings::call(client, actor.clone(), b"incr".to_vec())
+                        .await
+                        .map(|reply| String::from_utf8(reply).unwrap())
+                };
+                for (client, actor) in [(&far, &quiet), (&client, &twice)] {
+                    let reply = direct.clone().invoke(event(actor, b"incr")).await.unwrap();
+                    assert_eq!(
+                        reply.into_inner().payload,
+                        format!("{other} 1").into_bytes()
+                    );
+                    assert_eq!(incr(client, actor).await.unwrap(), format!("{other} 2"));
+                }
+
+                stops_of[other_ip].notify_one();
+                let mut served = Vec::new();
+                for n in 6..300 {
+                    let reply = call().await.unwrap_or_else(|| panic!("call {n} failed"));
+                    let (host, count) = reply.split_once(' ').unwrap();
+                    assert_eq!(count, n.to_string(), "one writer: no gap and no repeat");
+                    if served.last().is_none_or(|last| last != host) {
+                        served.push(host.to_owned());
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+                assert_eq!(served.last(), Some(&wake), "{served:?}");
+                assert!(
+                    served.iter().all(|host| [&other, &wake].contains(&host)),
+                    "{served:?}"
+                );
+                assert_eq!(incr(&far, &quiet).await.unwrap(), format!("{quiet_home} 3"));
+
+                // The Gateway still has this one at the host that left, but its next holder is stopping too.
+                let next_ip = CELLS[0].4[1];
+                let mut next =
+                    pb::actors_client::ActorsClient::connect(format!("http://{next_ip}:7000"))
+                        .await
+                        .unwrap();
+                let request = event(&twice, b"slow");
+                let slow = tokio::spawn(async move { next.invoke(request).await });
+                sleep(Duration::from_millis(500)).await;
+                stops_of[next_ip].notify_one();
+                sleep(Duration::from_millis(100)).await;
+                let after = incr(&client, &twice).await.unwrap();
+                let slow = slow.await.unwrap().unwrap().into_inner();
+                assert_eq!(
+                    slow.payload,
+                    format!("{} 3", compute_name(next_ip)).into_bytes()
+                );
+                assert_eq!(after, format!("{twice_home} 4"));
+                trace.extend(served);
+                return trace;
+            }
             drop(direct);
 
             // Its holder dies: the stale cache fails until the lease lapses, then the wake host serves the next value.
@@ -723,12 +837,12 @@ async fn scenario() -> Vec<String> {
 }
 
 #[allow(clippy::disallowed_methods)] // A fresh test thread resets the simulator's seeded std map hashing.
-fn run(seed: u64) -> Vec<String> {
+fn run(seed: u64, stops: bool) -> Vec<String> {
     std::thread::spawn(move || {
         let mut runtime = Runtime::with_seed_and_config(seed, madsim::Config::default());
         // A stalled scenario fails with its seed instead of hanging.
         runtime.set_time_limit(Duration::from_secs(900));
-        runtime.block_on(Box::pin(scenario()))
+        runtime.block_on(Box::pin(scenario(stops)))
     })
     .join()
     .unwrap_or_else(|failure| {
@@ -747,9 +861,18 @@ fn seeds() -> Vec<u64> {
 
 #[test]
 fn actors_wake_on_the_wake_host_and_moves_cost_one_redirect_and_seeds_replay() {
+    check(false);
+}
+
+#[test]
+fn actors_of_a_host_that_stops_normally_return_to_their_first_cell_and_no_call_fails() {
+    check(true);
+}
+
+fn check(stops: bool) {
     for seed in seeds() {
-        let first = run(seed);
-        assert_eq!(first, run(seed), "seed {seed} changed its trace");
-        println!("actor routing seed {seed}: {first:?}");
+        let first = run(seed, stops);
+        assert_eq!(first, run(seed, stops), "seed {seed} changed its trace");
+        println!("actor routing seed {seed}, stops {stops}: {first:?}");
     }
 }
