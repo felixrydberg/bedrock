@@ -1594,6 +1594,7 @@ async fn quicksilver_tenant_resolver_resolves_kv_d1_and_do() {
         class: "Room".into(),
         kind: Kind::Do as i32,
         owner: "tenant-do".into(),
+        region: "eu".into(),
     };
     qs.state
         .lock()
@@ -1625,6 +1626,7 @@ async fn quicksilver_tenant_resolver_resolves_kv_d1_and_do() {
         class: "Flow".into(),
         kind: Kind::Workflow as i32,
         owner: "tenant-wf".into(),
+        region: "eu".into(),
     };
     qs.state
         .lock()
@@ -1651,6 +1653,7 @@ async fn quicksilver_tenant_resolver_resolves_kv_d1_and_do() {
         class: "Queue".into(),
         kind: Kind::Queue as i32,
         owner: "tenant-do".into(),
+        region: "eu".into(),
     };
     qs.state.lock().unwrap().put(
         actors::actor_ns_key("do-wrong-kind"),
@@ -1672,6 +1675,7 @@ async fn quicksilver_tenant_resolver_resolves_kv_d1_and_do() {
         class: "Room".into(),
         kind: Kind::Do as i32,
         owner: String::new(),
+        region: "eu".into(),
     };
     qs.state.lock().unwrap().put(
         actors::actor_ns_key("do-empty-owner"),
