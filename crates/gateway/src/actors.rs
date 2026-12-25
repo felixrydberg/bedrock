@@ -10,7 +10,9 @@
 //! - **Delivery.** The target cell's Gateway hands it to the named host, or on a miss to the wake host among its own
 //!   cell's healthy `compute` members ([`actors::host_in`]). A miss tries `cells_of(id)` in order, skipping a cell with
 //!   no healthy host; with none, it answers `UNAVAILABLE`. A host that cannot be connected to, or that is stopping and
-//!   redirects to no host by name, ran nothing: the event goes to the cell's next wake host (#288).
+//!   redirects to no host by name, ran nothing (#288). On a miss the event then goes to the cell's next wake host. A
+//!   named host that left or ran nothing is `FAILED_PRECONDITION`: the entry Gateway drops the cached place and wakes the
+//!   actor afresh, once per event, so that it returns to its first cell.
 //! - **Redirects.** The host's `Acquire` serves, wakes, or redirects to the live holder. The entry Gateway follows at most
 //!   [`REDIRECTS`], then answers `UNAVAILABLE` (a retryable 503).
 //! - **At most once per request.** A host that took the event answers with its outcome, failures included. A forwarding
@@ -33,6 +35,7 @@ use bedrock_lib::volume as pb;
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
 use prost::Message;
+use tokio::time::Instant;
 use tonic::{Code, Status};
 
 /// Locations the cache keeps by default.
@@ -135,6 +138,11 @@ fn stopping(answer: &pb::InvokeReply) -> bool {
     answer.holder.as_ref().is_some_and(|h| h.host.is_empty())
 }
 
+/// The event was for `host`, which did not take it.
+fn left(host: &str) -> Status {
+    Status::failed_precondition(format!("compute host {host} left or is stopping"))
+}
+
 impl Router {
     /// Routing for the cell Gateway at `home`, caching up to `capacity` locations.
     pub fn new(
@@ -203,23 +211,38 @@ impl Router {
             .clone()
             .ok_or_else(|| Status::invalid_argument("missing actor"))?;
         let key = (actor.namespace.clone(), actor.id.clone());
+        // One for all hosts tried: a host that stops may hold the event for seconds before it turns it away.
+        let deadline = bedrock_lib::monotonic_now() + event_timeout(actor.kind);
         let mut place = self.cache().as_mut().and_then(|c| c.get(&key).cloned());
         let mut redirects = 0;
+        let mut afresh = false;
         loop {
             let result = match &place {
                 Some(place) => self
-                    .send(&request, &actor, place)
+                    .send(&request, &actor, place, deadline)
                     .await
                     .map(|reply| (place.dc.clone(), reply)),
-                None => self.wake(&request, &actor).await,
+                None => self.wake(&request, &actor, deadline).await,
             };
             let (dc, reply) = match result {
                 Ok(answer) => answer,
                 Err(status) => {
-                    if let Some(cache) = self.cache().as_mut() {
+                    // Another event may have cached a newer place meanwhile.
+                    if let Some(cache) = self.cache().as_mut()
+                        && cache.peek(&key) == place.as_ref()
+                    {
                         cache.pop(&key);
                     }
-                    return Err(status);
+                    if status.code() != Code::FailedPrecondition || place.is_none() {
+                        return Err(status);
+                    }
+                    // The place's host did not take the event.
+                    if afresh || bedrock_lib::monotonic_now() >= deadline {
+                        return Err(Status::unavailable(format!("{}; retry", status.message())));
+                    }
+                    afresh = true;
+                    place = None;
+                    continue;
                 }
             };
             let holder = reply
@@ -259,6 +282,7 @@ impl Router {
         &self,
         request: &pb::InvokeRequest,
         actor: &pb::Actor,
+        deadline: Instant,
     ) -> Result<(String, pb::InvokeReply), Status> {
         // ponytail: one Quicksilver read in this cell per miss; cache the topology by revision if misses get hot.
         let code = region(&actor.id)?;
@@ -280,7 +304,7 @@ impl Router {
                     host: String::new(),
                 },
             };
-            match self.send(request, actor, &place).await {
+            match self.send(request, actor, &place, deadline).await {
                 Ok(reply) => return Ok((dc, reply)),
                 Err(status) if status.code() == Code::FailedPrecondition => {}
                 Err(status) => return Err(status),
@@ -323,7 +347,8 @@ impl Router {
                 host: String::new(),
             },
         };
-        let reply = self.send(&request, &actor, &place).await?;
+        let deadline = bedrock_lib::monotonic_now() + event_timeout(actor.kind);
+        let reply = self.send(&request, &actor, &place, deadline).await?;
         if reply.code != 0 {
             return Err(Status::new(reply.code.into(), reply.message));
         }
@@ -338,6 +363,7 @@ impl Router {
         request: &pb::InvokeRequest,
         actor: &pb::Actor,
         place: &Place,
+        deadline: Instant,
     ) -> Result<pb::InvokeReply, Status> {
         let target = Location {
             region: region(&actor.id)?.to_owned(),
@@ -349,12 +375,13 @@ impl Router {
             ..request.clone()
         };
         if target == self.home {
-            return self.deliver(request).await;
+            return self.deliver(request, deadline).await;
         }
         let dispatch = Dispatch::default();
+        let timeout = deadline.saturating_duration_since(bedrock_lib::monotonic_now());
         let result = self
             .client
-            .through_gateways_within(&target, event_timeout(actor.kind), |channel| {
+            .through_gateways_within(&target, timeout, |channel| {
                 let request = targeted(request.clone(), COMPUTE, &target.cell);
                 dispatch.send(async move {
                     pb::actors_client::ActorsClient::new(channel)
@@ -368,17 +395,19 @@ impl Router {
         dispatch.finish(result)
     }
 
-    /// Delivers to a Compute host of this cell: the named one while it is a member, otherwise the wake host.
-    /// `FAILED_PRECONDITION` when the cell has no healthy host. A host that certainly did not take the event is left out,
-    /// and the next one is tried.
-    pub async fn deliver(&self, request: pb::InvokeRequest) -> Result<pb::InvokeReply, Status> {
+    /// Delivers to a Compute host of this cell: the named one, or else the wake host, leaving out hosts that certainly did
+    /// not take the event. `FAILED_PRECONDITION` when no host took it: the named one left or refused, or the cell has no
+    /// healthy one.
+    pub async fn deliver(
+        &self,
+        request: pb::InvokeRequest,
+        deadline: Instant,
+    ) -> Result<pb::InvokeReply, Status> {
         let actor = request
             .actor
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing actor"))?;
         let hash = ActorId::hash_of(&actor.id).map_err(placement)?;
-        // One for all hosts tried: a host that stops may hold the event for seconds before it turns it away.
-        let deadline = bedrock_lib::monotonic_now() + event_timeout(actor.kind);
         // A cached table may predate a host that joined or name one that left: a miss fetches a newer one once.
         let mut table = self.client.routes(COMPUTE, None).await?;
         let mut fetched = false;
@@ -398,13 +427,12 @@ impl Router {
                     .iter()
                     .any(|m| m.node_id == node && usable.contains(&&m.address.as_str()))
             };
-            let named = members.iter().find(|m| {
-                !request.host.is_empty() && m.node_id == request.host && m.cell == self.home.cell
-            });
-            let found = match named {
-                Some(member) => Some(member),
-                None if !fetched && refused.is_empty() && !request.host.is_empty() => None,
-                None => actors::host_in(hash, &self.home.cell, &members, healthy),
+            let found = if request.host.is_empty() {
+                actors::host_in(hash, &self.home.cell, &members, healthy)
+            } else {
+                members
+                    .iter()
+                    .find(|m| m.node_id == request.host && m.cell == self.home.cell)
             };
             let member = match found {
                 Some(member) => member,
@@ -413,12 +441,13 @@ impl Router {
                     fetched = true;
                     continue;
                 }
-                None => {
+                None if request.host.is_empty() => {
                     return Err(Status::failed_precondition(format!(
                         "no healthy compute host in cell {}",
                         self.home.cell
                     )));
                 }
+                None => return Err(left(&request.host)),
             };
             let event = pb::InvokeRequest {
                 host: String::new(),
@@ -444,9 +473,12 @@ impl Router {
                 }
                 Ok(_) => return reply,
             }
-            refused.push(member.node_id.clone());
-            // Fetched aside: this table may still name another host, and a relay that hangs would use up the deadline.
+            // Fetched aside: a relay that hangs would use up the deadline.
             self.client.refresh(COMPUTE, table.revision);
+            if !request.host.is_empty() {
+                return Err(left(&request.host));
+            }
+            refused.push(member.node_id.clone());
         }
     }
 }

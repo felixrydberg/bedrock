@@ -695,32 +695,43 @@ async fn a_failed_actor_call_fetches_a_newer_host_table() {
     assert_eq!(fetched.members.len(), 2);
 }
 
-/// An event for a host that is gone was never sent, so the next host gets it, once (#288). It does not wait for a relay
-/// that hangs.
+/// An event for a host that is gone was never sent (#288): the next host gets it, or the caller hears that the host it
+/// named did not. Neither waits for a relay that hangs.
 #[cfg(not(madsim))]
 #[tokio::test]
 async fn an_actor_call_goes_past_a_host_that_is_gone() {
     let backend = Arc::new(Backend::default());
     let fixture = Fixture::new(Arc::new(ExecutorAdapter(backend)), Limits::default()).await;
-    let gone = "127.0.0.1:1".to_owned();
-    fixture.publish(&[
-        ("compute-0", fixture.computes[0].clone()),
-        ("compute-1", gone),
-    ]);
-    let gateway = &fixture.gateways[0];
-    let table = gateway.client.routes("compute", None).await.unwrap();
-    assert_eq!(table.members.len(), 2);
-    fixture.relay_offline(true);
-    let request = pb::InvokeRequest {
-        actor: Some(actor()),
-        host: "compute-1".into(),
-        ..Default::default()
-    };
-    let delivered = gateway.router.deliver(request);
-    tokio::time::timeout(Duration::from_secs(3), delivered)
-        .await
-        .expect("it waited for the relay")
-        .unwrap();
+    let names = ["compute-0", "compute-1"];
+    // Each host is gone once, so one of them is the wake host.
+    for (gone, gateway) in fixture.gateways.iter().enumerate() {
+        let mut hosts = [0, 1].map(|i| (names[i], fixture.computes[i].clone()));
+        hosts[gone].1 = "127.0.0.1:1".to_owned();
+        fixture.relay_offline(false);
+        fixture.publish(&hosts);
+        let table = gateway.client.routes("compute", None).await.unwrap();
+        assert_eq!(table.members.len(), 2);
+        fixture.relay_offline(true);
+        for host in ["", names[gone]] {
+            let request = pb::InvokeRequest {
+                actor: Some(actor()),
+                host: host.into(),
+                ..Default::default()
+            };
+            let deadline = bedrock_lib::monotonic_now() + Duration::from_secs(5);
+            let delivered = gateway.router.deliver(request, deadline);
+            let delivered = tokio::time::timeout(Duration::from_secs(3), delivered)
+                .await
+                .expect("it waited for the relay");
+            match host {
+                "" => drop(delivered.unwrap()),
+                _ => assert_eq!(
+                    delivered.unwrap_err().code(),
+                    tonic::Code::FailedPrecondition
+                ),
+            }
+        }
+    }
 }
 
 /// An event whose actor is released before it reaches the gate never ran: it goes to another host (#288).
