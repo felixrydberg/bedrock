@@ -1,7 +1,6 @@
 target
 .git
 docs
-tests
 scripts
 graphify-out
 .claude

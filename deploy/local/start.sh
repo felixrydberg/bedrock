@@ -1,0 +1,157 @@
+#!/bin/bash
+# Starts every Bedrock service on loopback in one container, laid out as tests/crash does: three cell relays (membership
+# needs a majority) fed by the API, three volume hosts (three replicas), one of everything else. Exits when any process
+# does, so the container's restart policy applies.
+set -euo pipefail
+
+S3=${S3_ENDPOINT:-http://s3:8333}
+BUCKET=bedrock
+TOKEN=bedrock-local-token
+CELL=eu-1a
+TLS=/data/tls
+CONF=/tmp/bedrock
+mkdir -p "$TLS" "$CONF" /tmp/bw
+chmod 700 /tmp/bw
+# Non-empty once the records below are written, for the HEALTHCHECK; emptied here as /tmp outlives a restart.
+: >"$CONF/seeded"
+
+# name service listen admin
+NODES=(
+  "api api 7000 7001"
+  "relay-1 relay 7300 7301"
+  "relay-2 relay 7310 7311"
+  "relay-3 relay 7320 7321"
+  "quicksilver quicksilver 7400 7401"
+  "cdn cdn 7200 7201"
+  "kv kv 7100 7101"
+  "volume-1 volume 7500 7501"
+  "volume-2 volume 7510 7511"
+  "volume-3 volume 7520 7521"
+  "gateway gateway 7600 7601"
+  "compute compute 7700 7701"
+)
+RELAYS='["127.0.0.1:7300", "127.0.0.1:7310", "127.0.0.1:7320"]'
+
+# One CA and one certificate per process (docs/deployment/security.md), kept with the data they identify.
+ec=(-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650)
+if [ ! -f "$TLS/ca.crt" ]; then
+  openssl req -x509 "${ec[@]}" -subj /CN=bedrock-local -keyout "$TLS/ca.key" -out "$TLS/ca.crt" 2>/dev/null
+fi
+for node in "${NODES[@]}"; do
+  read -r name service _ _ <<<"$node"
+  [ -f "$TLS/$name.crt" ] && continue
+  openssl req -x509 "${ec[@]}" -CA "$TLS/ca.crt" -CAkey "$TLS/ca.key" -subj "/CN=$name" \
+    -addext "subjectAltName=URI:bedrock://$service/$CELL/$name,IP:127.0.0.1,DNS:localhost" \
+    -addext "extendedKeyUsage=serverAuth,clientAuth" -addext "basicConstraints=critical,CA:FALSE" \
+    -keyout "$TLS/$name.key" -out "$TLS/$name.crt" 2>/dev/null
+done
+
+s3_table() {
+  printf '[s3]\nendpoint = "%s"\nbucket = "%s"\naccess_key_id = "local"\nsecret_access_key = "local"\n' "$S3" "$BUCKET"
+}
+
+# The keys of one process's config that differ by service: top-level keys first, then tables.
+specific() {
+  local name=$1 service=$2 listen=$3
+  local member="roles = [\"l2\"]
+relays = $RELAYS
+api = \"127.0.0.1:7002\""
+  case $service in
+    api)
+      printf 'write_listen = "0.0.0.0:7002"\nwrite_token = "%s"\n' "$TOKEN"
+      s3_table
+      ;;
+    relay)
+      local peers
+      peers=$(printf '"127.0.0.1:%s", ' 7300 7310 7320 | sed "s/\"127.0.0.1:$listen\", //; s/, $//")
+      printf 'tier = "cell"\nupstreams = ["127.0.0.1:7000"]\nreplay_peers = [%s]\nwrite_token = "%s"\n' "$peers" "$TOKEN"
+      printf '[membership]\nbootstrap = true\ngrace_ms = 5000\n[membership.voter_ids]\n'
+      printf '"127.0.0.1:7300" = "relay-1"\n"127.0.0.1:7310" = "relay-2"\n"127.0.0.1:7320" = "relay-3"\n'
+      ;;
+    quicksilver)
+      printf '%s\ndatasets = ["quicksilver"]\n' "$member"
+      ;;
+    cdn)
+      printf '%s\ndatasets = ["cdn"]\ncache_mb = 256\n' "$member"
+      s3_table
+      ;;
+    kv)
+      printf '%s\ndatasets = []\nmanage_listen = "0.0.0.0:7103"\nwrite_token = "%s"\n' "$member" "$TOKEN"
+      ;;
+    volume)
+      printf '%s\ndatasets = []\ncache_mb = 64\n' "$member"
+      s3_table
+      ;;
+    gateway)
+      printf 'relays = %s\npublic_listen = "0.0.0.0:8080"\ndeployments_domain = "localhost"\n' "$RELAYS"
+      printf 'api_host = "api.localhost"\napi = ["127.0.0.1:7002"]\nwrite_token = "%s"\n' "$TOKEN"
+      ;;
+    compute)
+      printf 'relays = %s\n[workerd]\nbinary = "/usr/local/bin/workerd"\ndir = "/tmp/bw"\n' "$RELAYS"
+      ;;
+  esac
+}
+
+config() {
+  local name=$1 service=$2 listen=$3 admin=$4
+  cat <<TOML
+node_id = "$name"
+listen = "127.0.0.1:$listen"
+advertise = "127.0.0.1:$listen"
+admin_listen = "127.0.0.1:$admin"
+data_dir = "/data/$name"
+$(specific "$name" "$service" "$listen")
+[location]
+region = "eu"
+dc = "arn1"
+cell = "$CELL"
+[tls]
+cert = "$TLS/$name.crt"
+key = "$TLS/$name.key"
+ca = "$TLS/ca.crt"
+TOML
+}
+
+# SlateDB needs the bucket; creating an existing one is fine.
+until code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "$S3/$BUCKET") && [[ $code == 200 || $code == 409 ]]; do
+  echo "waiting for S3 at $S3"
+  sleep 1
+done
+
+trap 'kill $(jobs -p) 2>/dev/null; wait; exit 0' TERM INT
+for node in "${NODES[@]}"; do
+  read -r name service listen admin <<<"$node"
+  config "$name" "$service" "$listen" "$admin" >"$CONF/$name.toml"
+  mkdir -p "/data/$name"
+  BEDROCK_CONFIG="$CONF/$name.toml" NO_COLOR=1 RUST_LOG=${RUST_LOG:-info} \
+    "bedrock-$service" > >(sed -u "s/^/[$name] /") 2>&1 &
+done
+
+running() { [ "$(jobs -pr | wc -l)" = ${#NODES[@]} ]; }
+
+# What an operator writes once, as protobuf records:
+# - the region's topology, which actors (KV, D1, queues, cron, volume) need: format 1, region eu, version 1, one DC
+#   arn1 holding cell eu-1a (`bedrock.actors.Topology`);
+# - an API key of tenant `local` for the Gateway's D1, Queues and Workflows APIs (`bedrock_lib::auth::ApiKey`, stored
+#   under the key's SHA-256). The key is fixed and for local testing only:
+#   bdrk_bedrockLocalDevKey000000000000002BEtwj
+# seed path file
+seed() {
+  until curl -fsS -m 10 -o /dev/null --cacert "$TLS/ca.crt" -X PUT --data-binary @"$CONF/$2" \
+    -H "authorization: Bearer $TOKEN" -H "idempotency-key: $2" "https://127.0.0.1:7002/v1/$1" 2>/dev/null; do
+    running || return 0
+    sleep 1
+  done
+}
+printf '\x08\x01\x12\x02eu\x18\x01\x22\x0d\x0a\x04arn1\x12\x05%s' "$CELL" >"$CONF/topology"
+printf '\x0a\x05local\x12\x07d1:read\x12\x08d1:write\x12\x0bqueues:read\x12\x0cqueues:write\x12\x0eworkflows:read\x12\x0fworkflows:write\x12\x0dworkers:write' >"$CONF/api-key"
+seed quicksilver/infrastructure/topology/region/eu topology
+seed auth/keys/e6ccf1fd99077910012c438b93d9d75553aab4c4fc9f1e249995452adbb0a692 api-key
+if running; then echo ok >"$CONF/seeded"; fi
+
+status=0
+if running; then wait -n || status=$?; fi
+echo "a Bedrock process exited with status $status; stopping the rest" >&2
+kill $(jobs -p) 2>/dev/null || true
+wait
+exit 1
