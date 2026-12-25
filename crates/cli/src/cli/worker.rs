@@ -23,7 +23,7 @@ use super::{Answer, Body, Result, actor, api};
 pub enum Worker {
     /// Every Worker, or those of `--tenant`
     List,
-    /// A Worker's active deployment, hostnames, cron actor and deployments
+    /// A Worker's active deployment, hostnames, cron actor and deployments, oldest first
     Get { worker: String },
     /// Uploads a script, assets or both as a new deployment and makes it live, at `{worker}.{the Gateway's domain}`
     Deploy(Box<Upload>),
@@ -39,7 +39,7 @@ pub enum Worker {
 
 #[derive(Subcommand)]
 pub enum Deployment {
-    /// Every deployment, or those of one Worker
+    /// Every deployment, or those of one Worker, oldest first
     List { worker: Option<String> },
     /// A deployment's record and assets, and as `ready` whether both CDN holders of each artifact have it: never so in
     /// a cell with one CDN node
@@ -148,7 +148,19 @@ pub async fn workers(
 }
 
 async fn records(cluster: &Cluster) -> Result<Vec<Row>> {
-    Ok(cluster.rows(QUICKSILVER, NAMESPACE, "").await?.1)
+    Ok(oldest_first(
+        cluster.rows(QUICKSILVER, NAMESPACE, "").await?.1,
+    ))
+}
+
+/// Deployments in the order their files were published, the unpublished last. IDs are random, but every publish gets a
+/// later CDN revision.
+pub(super) fn oldest_first(mut rows: Vec<Row>) -> Vec<Row> {
+    rows.sort_by_key(|row| {
+        let revision = row.value["cdn_revision"].as_u64();
+        revision.map(|revision| (revision == 0, revision))
+    });
+    rows
 }
 
 /// Each Worker that has a deployment, hostname, active pointer or cron actor.

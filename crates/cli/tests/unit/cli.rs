@@ -160,6 +160,25 @@ fn workers_gather_what_names_them() {
 }
 
 #[test]
+fn a_workers_deployments_are_oldest_first() {
+    let published = |id: &str, cdn_revision| {
+        let record = Deployment {
+            worker_id: "site".into(),
+            cdn_revision,
+            ..Default::default()
+        };
+        quicksilver(
+            "deployments",
+            &format!("deployment/{id}"),
+            &record.encode_to_vec(),
+        )
+    };
+    let rows = vec![published("a", 0), published("b", 10), published("c", 2)];
+    let workers = worker::summaries(&worker::oldest_first(rows));
+    assert_eq!(workers["site"]["deployments"], json!(["c", "b", "a"]));
+}
+
+#[test]
 fn a_deployments_files_are_its_assets_and_its_script() {
     let (page, script) = (Hash::of(b"page"), Hash::of(b"script"));
     let row_of_page = PathRow {
