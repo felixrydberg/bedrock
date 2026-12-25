@@ -750,7 +750,6 @@ async fn kv_bindings_carry_the_owner_and_a_call_has_at_most_1000() {
         deadline: later(),
         callers: Vec::new(),
         sockets: None,
-        finished: false,
         upgrade: Mutex::default(),
         accepted: AtomicBool::new(false),
     };
@@ -841,7 +840,6 @@ async fn d1_bindings_send_query_requests_and_a_call_has_at_most_1000() {
         deadline: later(),
         callers: Vec::new(),
         sockets: None,
-        finished: false,
         upgrade: Mutex::default(),
         accepted: AtomicBool::new(false),
         failed: Mutex::new(None),

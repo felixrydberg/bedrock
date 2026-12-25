@@ -183,7 +183,7 @@ impl Actor {
 
     /// Without the alarm of an ended instance's retention, days away (#294).
     fn alarm(&self) -> Option<u64> {
-        (*self.memory.alarm.lock().unwrap()).filter(|at| *at < bedrock_lib::wall_ms() + 86400_000)
+        (*self.memory.alarm.lock().unwrap()).filter(|at| *at < bedrock_lib::wall_ms() + 86_400_000)
     }
 
     /// A call as the instance's host runs it.
