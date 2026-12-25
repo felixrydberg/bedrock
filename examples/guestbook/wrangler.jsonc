@@ -1,0 +1,9 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "guestbook",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "public" },
+  // Created if there is none of this name.
+  "d1_databases": [{ "binding": "DB", "database_name": "guestbook" }]
+}

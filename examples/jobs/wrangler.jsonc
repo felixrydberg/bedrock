@@ -1,0 +1,13 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "jobs",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "triggers": { "crons": ["* * * * *"] },
+  // Without an ID, the namespace is `jobs-results`, by the Worker's name and the binding's.
+  "kv_namespaces": [{ "binding": "RESULTS" }],
+  "queues": {
+    "producers": [{ "binding": "QUEUE", "queue": "jobs" }],
+    "consumers": [{ "queue": "jobs", "max_batch_timeout": 1 }]
+  }
+}

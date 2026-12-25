@@ -37,8 +37,8 @@ ec=(-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650)
 if [ ! -f "$TLS/ca.crt" ]; then
   openssl req -x509 "${ec[@]}" -subj /CN=bedrock-local -keyout "$TLS/ca.key" -out "$TLS/ca.crt" 2>/dev/null
 fi
-# `deploy` is no process: bedrock-deploy reads the routing tables as a `compute` member.
-for node in "${NODES[@]}" "deploy compute"; do
+# `cli` is no process: bedrock-cli reads routing tables, records and volume slots as a `compute` member may.
+for node in "${NODES[@]}" "cli compute"; do
   read -r name service _ _ <<<"$node"
   [ -f "$TLS/$name.crt" ] && continue
   openssl req -x509 "${ec[@]}" -CA "$TLS/ca.crt" -CAkey "$TLS/ca.key" -subj "/CN=$name" \
@@ -59,7 +59,7 @@ relays = $RELAYS
 api = \"127.0.0.1:7002\""
   case $service in
     api)
-      printf 'write_listen = "0.0.0.0:7002"\nwrite_token = "%s"\n' "$TOKEN"
+      printf 'write_listen = "0.0.0.0:7002"\nwrite_token = "%s"\ncontrol_token = "%s"\n' "$TOKEN" "$TOKEN"
       s3_table
       ;;
     relay)
@@ -112,6 +112,31 @@ key = "$TLS/$name.key"
 ca = "$TLS/ca.crt"
 TOML
 }
+
+cat >/data/cli.toml <<TOML
+node_id = "cli"
+host = "localhost"
+relays = $RELAYS
+api = ["127.0.0.1:7002"]
+write_token = "$TOKEN"
+control_token = "$TOKEN"
+kv = "127.0.0.1:7103"
+gateway = "127.0.0.1:8080"
+api_host = "api.localhost"
+api_key = "bdrk_bedrockLocalDevKey000000000000002BEtwj"
+tenant = "local"
+[location]
+region = "eu"
+dc = "arn1"
+cell = "$CELL"
+[tls]
+cert = "$TLS/cli.crt"
+key = "$TLS/cli.key"
+ca = "$TLS/ca.crt"
+$(s3_table)
+[nodes]
+$(for node in "${NODES[@]}"; do read -r name _ _ admin <<<"$node"; echo "$name = \"127.0.0.1:$admin\""; done)
+TOML
 
 # SlateDB needs the bucket; creating an existing one is fine.
 until code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT "$S3/$BUCKET") && [[ $code == 200 || $code == 409 ]]; do

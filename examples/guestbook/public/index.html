@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <title>Guestbook</title>
+  <h1>Guestbook</h1>
+  <form>
+    <label>Message <input name="text" maxlength="200" required /></label>
+    <button>Sign</button>
+  </form>
+  <p role="status"></p>
+  <ul></ul>
+  <script type="module">
+    const form = document.querySelector("form");
+    const status = document.querySelector("[role=status]");
+    async function load(init) {
+      const response = await fetch("/api/messages", init);
+      if (!response.ok) throw new Error(await response.text());
+      const items = (await response.json()).map(({ text }) => {
+        const item = document.createElement("li");
+        item.textContent = text;
+        return item;
+      });
+      document.querySelector("ul").replaceChildren(...items);
+      status.textContent = "";
+    }
+    const failed = (error) => (status.textContent = `Failed: ${error.message}`);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      load({ method: "POST", body: form.text.value }).then(() => form.reset(), failed);
+    });
+    load().catch(failed);
+  </script>
+</html>

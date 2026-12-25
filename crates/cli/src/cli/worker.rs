@@ -1,0 +1,710 @@
+//! Workers, their deployments, hostnames and artifacts.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use bedrock_lib::actors::{self, ActorId, Kind};
+use bedrock_lib::cdn::{self, File, Hash, PathRow};
+use bedrock_lib::datasets::capabilities::{CDN, QUICKSILVER};
+use bedrock_lib::deploy::{self, ASSETS, Binding, Deploy, Missing, NAMESPACE, Settings, State};
+use bedrock_lib::queue;
+use clap::{Args, Subcommand};
+use prost::Message;
+use reqwest::Method;
+use serde_json::{Value, json};
+
+use super::cluster::Cluster;
+use super::decode::{self, Row};
+use super::wrangler::{Consumer, Extra};
+use super::{Answer, Body, Result, actor, api};
+
+#[derive(Subcommand)]
+pub enum Worker {
+    /// Every Worker, or those of `--tenant`
+    List,
+    /// A Worker's active deployment, hostnames, cron actor and deployments, oldest first
+    Get { worker: String },
+    /// Uploads a script, assets or both as a new deployment and serves it, at `{worker}.{the Gateway's domain}`. With the
+    /// ID of an earlier deployment, serves that one again: a rollback
+    Deploy(Box<Upload>),
+    /// Deletes a Worker: its hostnames, cron actor and every deployment. Its Durable Objects stay
+    Delete { worker: String },
+    /// Also serves a deployed Worker at another hostname, such as your own domain; uploads nothing
+    Route { worker: String, hostname: String },
+    /// Stops serving the Worker at a hostname that `route` added
+    Unroute { worker: String, hostname: String },
+}
+
+#[derive(Subcommand)]
+pub enum Deployment {
+    /// Every deployment, or those of one Worker, oldest first
+    List { worker: Option<String> },
+    /// A deployment's record and assets, and as `ready` whether both CDN holders of each artifact have it: never so in
+    /// a cell with one CDN node
+    Get { id: String },
+    /// Deletes a deployment that is not active and releases its artifacts; repeat it if it fails
+    Delete { id: String },
+}
+
+#[derive(Subcommand)]
+pub enum Cdn {
+    /// Every file, or those of one Worker: its deployment, path, SHA-256, size and type. A script has no path
+    List { worker: Option<String> },
+    /// Writes a file's bytes to stdout
+    Get { sha256: String },
+}
+
+#[derive(Args, Default)]
+pub struct Upload {
+    /// The Worker's name; a new one is created
+    pub(super) worker: String,
+    /// One of the Worker's deployments, to serve again without an upload
+    #[arg(conflicts_with_all = [
+        "script", "assets", "assets_binding", "kv", "d1", "queue", "durable_object", "workflow", "var", "cron",
+        "compatibility_date", "id", "upload_only",
+    ])]
+    pub(super) deployment: Option<String>,
+    /// The Worker's bundled ES module
+    #[arg(long, value_name = "FILE")]
+    pub(super) script: Option<PathBuf>,
+    /// Static assets
+    #[arg(long, value_name = "DIR")]
+    pub(super) assets: Option<PathBuf>,
+    /// Binds the assets in `env`
+    #[arg(long, value_name = "NAME", requires = "assets")]
+    pub(super) assets_binding: Option<String>,
+    /// A KV namespace, by title or ID
+    #[arg(long, value_name = "NAME=NAMESPACE", value_parser = pair)]
+    pub(super) kv: Vec<(String, String)>,
+    /// A D1 database, by name or ID
+    #[arg(long, value_name = "NAME=DATABASE", value_parser = pair)]
+    pub(super) d1: Vec<(String, String)>,
+    /// A queue to send to, by name or ID
+    #[arg(long, value_name = "NAME=QUEUE", value_parser = pair)]
+    pub(super) queue: Vec<(String, String)>,
+    /// A Durable Object class the script exports; its namespace is created the first time
+    #[arg(long, value_name = "NAME=CLASS", value_parser = pair)]
+    pub(super) durable_object: Vec<(String, String)>,
+    /// A workflow class the script exports; its namespace is created the first time
+    #[arg(long, value_name = "NAME=CLASS", value_parser = pair)]
+    pub(super) workflow: Vec<(String, String)>,
+    /// A plain-text variable in `env`
+    #[arg(long, value_name = "NAME=VALUE", value_parser = pair)]
+    pub(super) var: Vec<(String, String)>,
+    /// When to run the script's `scheduled()`, such as '*/5 * * * *'; may be repeated, as every binding may
+    #[arg(long, value_name = "EXPRESSION")]
+    pub(super) cron: Vec<String>,
+    /// workerd's compatibility date [default: the sandbox's]
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub(super) compatibility_date: Option<String>,
+    /// The deployment's ID, to repeat a deploy that failed [default: a new one]
+    #[arg(long)]
+    pub(super) id: Option<String>,
+    /// Uploads the deployment without serving it
+    #[arg(long)]
+    pub(super) upload_only: bool,
+    /// What only a Wrangler configuration says.
+    #[arg(skip)]
+    pub(super) wrangler: Option<Extra>,
+}
+
+pub(super) fn pair(text: &str) -> std::result::Result<(String, String), String> {
+    match text.split_once('=') {
+        Some((name, value)) if !name.is_empty() => Ok((name.into(), value.into())),
+        _ => Err("not NAME=VALUE".into()),
+    }
+}
+
+/// `tenant` is the `--tenant` given, and `acting` the one to act for without it.
+pub async fn workers(
+    cluster: &Cluster,
+    command: Worker,
+    tenant: Option<String>,
+    acting: String,
+) -> Result<Answer> {
+    match command {
+        Worker::List => {
+            let mut workers = summaries(&records(cluster).await?);
+            if let Some(tenant) = tenant {
+                workers.retain(|_, worker| worker["tenant"] == tenant.as_str());
+            }
+            Ok(json!(workers).into())
+        }
+        Worker::Get { worker } => {
+            let found = summaries(&records(cluster).await?).remove(&worker);
+            Ok(found.ok_or_else(|| format!("no Worker {worker}"))?.into())
+        }
+        Worker::Deploy(upload) => {
+            let Some(id) = &upload.deployment else {
+                return deploy(cluster, *upload, acting).await;
+            };
+            let worker = &upload.worker;
+            let revision = cluster.deployer()?.activate(worker, id).await?;
+            let body =
+                json!({ "worker": worker, "deployment": id, "active": true, "revision": revision });
+            Ok(body.into())
+        }
+        Worker::Delete { worker } => delete(cluster, &worker).await,
+        Worker::Route { worker, hostname } => {
+            let revision = cluster.deployer()?.route(&hostname, &worker).await?;
+            Ok(json!({ "worker": worker, "hostname": hostname, "revision": revision }).into())
+        }
+        Worker::Unroute { worker, hostname } => {
+            let revision = cluster.deployer()?.unroute(&hostname, &worker).await?;
+            Ok(json!({ "unrouted": hostname, "revision": revision }).into())
+        }
+    }
+}
+
+async fn records(cluster: &Cluster) -> Result<Vec<Row>> {
+    Ok(oldest_first(
+        cluster.rows(QUICKSILVER, NAMESPACE, "").await?.1,
+    ))
+}
+
+/// Deployments in the order their files were published, the unpublished last. IDs are random, but every publish gets a
+/// later CDN revision.
+pub(super) fn oldest_first(mut rows: Vec<Row>) -> Vec<Row> {
+    rows.sort_by_key(|row| {
+        let revision = row.value["cdn_revision"].as_u64();
+        revision.map(|revision| (revision == 0, revision))
+    });
+    rows
+}
+
+/// Each Worker that has a deployment, hostname, active pointer or cron actor.
+pub(super) fn summaries(rows: &[Row]) -> BTreeMap<String, Value> {
+    let mut workers = BTreeMap::new();
+    for row in rows.iter().filter(|row| !row.deleted()) {
+        let (worker, field) = match row.kind {
+            "deployment" => (row.value["worker"].as_str(), "deployments"),
+            "host" => (row.value.as_str(), "hostnames"),
+            // `worker/{id}/active` and `worker/{id}/cron`.
+            "worker" => (row.key.split('/').nth(1), row.id()),
+            _ => continue,
+        };
+        let Some(worker) = worker else { continue };
+        let entry = workers.entry(worker.to_owned()).or_insert_with(|| {
+            json!({ "tenant": null, "active": null, "cron": null, "hostnames": [], "deployments": [] })
+        });
+        match &mut entry[field] {
+            Value::Array(ids) => ids.push(row.id().into()),
+            pointer => *pointer = row.value.clone(),
+        }
+        if row.tenant.is_some() {
+            entry["tenant"] = json!(row.tenant);
+        }
+    }
+    workers
+}
+
+/// Creates the KV namespaces, databases and queues that `upload` names and `tenant` does not have, and returns them as
+/// `{kind} {name}`.
+async fn create(
+    cluster: &Cluster,
+    upload: &Upload,
+    consumers: &[Consumer],
+    tenant: &str,
+) -> Result<Vec<String>> {
+    let (_, rows) = cluster.rows(QUICKSILVER, actors::NAMESPACE, "").await?;
+    let names = |pairs: &[(String, String)]| pairs.iter().map(|(_, name)| name.clone()).collect();
+    let mut queues: BTreeSet<_> = names(&upload.queue);
+    for consumer in consumers {
+        queues.insert(consumer.queue.clone());
+        queues.extend(consumer.dead_letter_queue.clone());
+    }
+    let mut created = Vec::new();
+    for (kind, path, field, names) in [
+        ("kv", "storage/kv/namespaces", "title", names(&upload.kv)),
+        ("d1", "d1/database", "name", names(&upload.d1)),
+        ("queue", "queues", "queue_name", queues),
+    ] {
+        for name in names {
+            // The ID of one that is gone is an error, not a name for a new one.
+            if ActorId::hash_of(&name).is_ok() || named(&rows, kind, tenant, &name)?.is_some() {
+                continue;
+            }
+            request(cluster, Method::POST, path, tenant, &json!({ field: name }))
+                .await
+                .map_err(|e| format!("creating {kind} {name}: {e}"))?;
+            created.push(format!("{kind} {name}"));
+        }
+    }
+    Ok(created)
+}
+
+async fn request(
+    cluster: &Cluster,
+    method: Method,
+    path: &str,
+    tenant: &str,
+    body: &Value,
+) -> Result<()> {
+    let body = Some(body.to_string().into_bytes());
+    let answer = api(cluster, method, path, tenant, body, None).await?;
+    match answer.body {
+        _ if answer.ok => Ok(()),
+        Body::Json(value) => Err(value["errors"].to_string().into()),
+        Body::Bytes(bytes) => Err(String::from_utf8_lossy(&bytes).into()),
+    }
+}
+
+/// Sends the queue's messages to `worker`, with `consumer`'s settings.
+async fn consume(cluster: &Cluster, consumer: &Consumer, worker: &str, tenant: &str) -> Result<()> {
+    let queue = &consumer.queue;
+    let id = resource(cluster, "queue", tenant, queue).await?;
+    let dead_letters = match &consumer.dead_letter_queue {
+        Some(name) => resource(cluster, "queue", tenant, name).await?,
+        None => String::new(),
+    };
+    let (_, rows) = cluster.rows(QUICKSILVER, actors::NAMESPACE, "").await?;
+    let row = rows
+        .iter()
+        .find(|row| row.kind == "queue" && row.id() == id);
+    let now = &row.ok_or_else(|| format!("queue {queue} is gone"))?.value;
+    let other = now["consumer"]["worker"].as_str().filter(|w| *w != worker);
+    if let Some(other) = other {
+        return Err(format!("queue {queue} already has the consumer {other}").into());
+    }
+    let default = queue::Consumer::new(worker);
+    let seconds = (consumer.max_batch_timeout).unwrap_or(default.max_batch_timeout_s);
+    let wanted = json!({
+        "worker": worker,
+        "max_batch_size": consumer.max_batch_size.unwrap_or(default.max_batch_size),
+        "max_batch_timeout_s": seconds,
+        "max_retries": consumer.max_retries.unwrap_or(default.max_retries),
+        "retry_delay_s": consumer.retry_delay.unwrap_or(default.retry_delay_s),
+        "dead_letter_queue": dead_letters,
+    });
+    if now["consumer"] == wanted {
+        return Ok(());
+    }
+    // A replacement of the whole record, so with what it has.
+    let body = json!({
+        "queue_name": now["name"],
+        "settings": {
+            "delivery_delay": now["delivery_delay_s"],
+            "message_retention_period": now["retention_s"],
+        },
+        "consumer": {
+            "script_name": worker,
+            "dead_letter_queue": dead_letters,
+            "settings": {
+                "batch_size": wanted["max_batch_size"],
+                "max_wait_time_ms": seconds.saturating_mul(1000),
+                "max_retries": wanted["max_retries"],
+                "retry_delay": wanted["retry_delay_s"],
+            },
+        },
+    });
+    let path = format!("queues/{id}");
+    let mut tries = 1;
+    while let Err(error) = request(cluster, Method::PUT, &path, tenant, &body).await {
+        // One created just now may not have reached the replica that answered.
+        if tries == TRIES {
+            return Err(format!("consuming queue {queue}: {error}").into());
+        }
+        tries += 1;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    Ok(())
+}
+
+pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Result<Answer> {
+    let wrangler = upload.wrangler.take();
+    let worker = upload.worker.clone();
+    let existing = summaries(&records(cluster).await?).remove(&worker);
+    if let Some(owner) = existing.as_ref().and_then(|w| w["tenant"].as_str())
+        && owner != tenant
+    {
+        return Err(format!("Worker {worker} belongs to tenant {owner}, not {tenant}").into());
+    }
+
+    let mut files = Vec::new();
+    if let Some(script) = &upload.script {
+        let bytes = read(script)?;
+        files.push(File::new(None, "application/javascript", bytes));
+    }
+    if let Some(root) = &upload.assets {
+        assets(root, root, &mut files)?;
+    }
+    if files.is_empty() {
+        return Err(
+            "nothing to deploy: pass --script, --assets or both, or a deployment's ID".into(),
+        );
+    }
+
+    let created = match &wrangler {
+        Some(extra) => create(cluster, &upload, &extra.consumers, &tenant).await?,
+        None => Vec::new(),
+    };
+
+    let region = &cluster.config.location.region;
+    let mut bindings = Vec::new();
+    for (kind, pairs) in [
+        ("kv", upload.kv),
+        ("d1", upload.d1),
+        ("queue", upload.queue),
+    ] {
+        for (name, wanted) in pairs {
+            let id = resource(cluster, kind, &tenant, &wanted).await?;
+            let mut binding = Binding {
+                name,
+                ..Default::default()
+            };
+            match kind {
+                "kv" => binding.kv = id,
+                "d1" => binding.d1 = id,
+                _ => binding.queue = id,
+            }
+            bindings.push(binding);
+        }
+    }
+    let classes = [
+        (Kind::Do, upload.durable_object),
+        (Kind::Workflow, upload.workflow),
+    ];
+    let mut namespaces = BTreeMap::new();
+    for (kind, pairs) in classes {
+        for (name, class) in pairs {
+            let id = actor::namespace(cluster, &tenant, &worker, &class, kind).await?;
+            namespaces.insert(class, id.clone());
+            let mut binding = Binding {
+                name,
+                region: region.clone(),
+                ..Default::default()
+            };
+            match kind {
+                Kind::Do => binding.durable_object = id,
+                _ => binding.workflow = id,
+            }
+            bindings.push(binding);
+        }
+    }
+    bindings.extend(upload.assets_binding.map(|name| Binding {
+        name,
+        assets: true,
+        ..Default::default()
+    }));
+    let settings = Settings {
+        bindings,
+        vars: upload.var.into_iter().collect(),
+        compatibility_date: upload.compatibility_date.unwrap_or_default(),
+        cron_region: if upload.cron.is_empty() {
+            String::new()
+        } else {
+            region.clone()
+        },
+        crons: upload.cron,
+        limits: None,
+    };
+
+    const INDEX: &str = "index.html";
+    let index = files.iter().any(|f| f.path.as_deref() == Some(INDEX));
+    let (missing, fallback) = match (&upload.script, index, &wrangler) {
+        (_, _, Some(Extra { spa: true, .. })) => (Missing::Fallback, INDEX),
+        (Some(_), ..) => (Missing::Worker, ""),
+        (None, true, None) => (Missing::Fallback, INDEX),
+        (None, ..) => (Missing::NotFound, ""),
+    };
+    let Extra {
+        worker_first,
+        consumers,
+        ignored,
+        ..
+    } = wrangler.unwrap_or_default();
+    let id = upload.id.unwrap_or_else(bedrock_lib::uuid);
+    let request = Deploy {
+        deployment_id: &id,
+        record: deploy::Deployment {
+            worker_id: worker.clone(),
+            missing: missing as i32,
+            fallback: fallback.into(),
+            settings: settings.encode_to_vec(),
+            worker_first,
+            owner: tenant.clone(),
+            ..Default::default()
+        },
+        files: &files,
+        wait: None,
+        activate: !upload.upload_only,
+    };
+    let revision = (cluster.deployer()?.deploy(request).await)
+        .map_err(|e| format!("deployment {id}: {e}; repeat it with --id {id}"))?;
+    // Not before: a message sent to a Worker that is not there uses up its retries.
+    for consumer in &consumers {
+        consume(cluster, consumer, &worker, &tenant).await?;
+    }
+    let body = json!({
+        "worker": worker,
+        "deployment": id,
+        "active": !upload.upload_only,
+        "files": files.iter().map(|f| json!({
+            "path": f.path,
+            "sha256": f.sha256.to_string(),
+            "size": f.size,
+            "content_type": f.content_type,
+        })).collect::<Vec<_>>(),
+        "created": created,
+        "ignored": ignored,
+        "actor_namespaces": namespaces,
+        "revision": revision,
+    });
+    Ok(body.into())
+}
+
+/// Each deployment's files, from the CDN's path rows and, for one without a path, its ref key.
+pub(super) fn files(kept: &[Row], deployments: &[Row]) -> Vec<Value> {
+    let workers: BTreeMap<_, _> = (deployments.iter())
+        .filter(|row| row.kind == "deployment")
+        .map(|row| (row.id(), &row.value["worker"]))
+        .collect();
+    let mut files = Vec::new();
+    let mut with_path = BTreeSet::new();
+    for row in kept.iter().filter(|row| row.kind == "path") {
+        let mut parts = row.key.splitn(3, '/').skip(1);
+        let (Some(deployment), Some(path)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        with_path.insert((row.value["sha256"].as_str(), deployment));
+        let mut file = row.value.clone();
+        file["path"] = path.into();
+        file["deployment"] = deployment.into();
+        file["worker"] = json!(workers.get(deployment));
+        files.push(file);
+    }
+    for row in kept.iter().filter(|row| row.kind == "ref") {
+        let (deployment, sha256) = (row.id(), row.key.split('/').nth(1));
+        if !with_path.contains(&(sha256, deployment)) {
+            files.push(json!({
+                "path": null,
+                "sha256": sha256,
+                "deployment": deployment,
+                "worker": workers.get(deployment),
+            }));
+        }
+    }
+    files
+}
+
+/// Tries, a second apart, for a record that may not have reached the replica that answers.
+const TRIES: u32 = 5;
+
+/// The ID of `tenant`'s `kind` that `wanted` names.
+async fn resource(cluster: &Cluster, kind: &str, tenant: &str, wanted: &str) -> Result<String> {
+    let mut tries = 1;
+    loop {
+        let (_, rows) = cluster.rows(QUICKSILVER, actors::NAMESPACE, "").await?;
+        match named(&rows, kind, tenant, wanted) {
+            // One created just now may not have reached the replica that answered.
+            Ok(None) if tries < TRIES => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            found => {
+                let missing =
+                    || format!("tenant {tenant} has no {kind} {wanted}; see `actor list`");
+                return Ok(found?.ok_or_else(missing)?);
+            }
+        }
+    }
+}
+
+/// An ID goes before a name; a name that several have is refused.
+pub(super) fn named(
+    rows: &[Row],
+    kind: &str,
+    tenant: &str,
+    wanted: &str,
+) -> std::result::Result<Option<String>, String> {
+    let owned = || (rows.iter()).filter(|r| r.kind == kind && r.tenant.as_deref() == Some(tenant));
+    if owned().any(|row| row.id() == wanted) {
+        return Ok(Some(wanted.into()));
+    }
+    let field = if kind == "kv" { "title" } else { "name" };
+    let mut ids = owned()
+        .filter(|row| row.value[field] == wanted)
+        .map(Row::id);
+    match (ids.next(), ids.next()) {
+        (Some(_), Some(_)) => Err(format!("several {kind} are named {wanted}; pass an ID")),
+        (id, _) => Ok(id.map(String::from)),
+    }
+}
+
+pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()).into())
+}
+
+/// Adds the files under `dir`, by their paths below `root`.
+fn assets(root: &Path, dir: &Path, files: &mut Vec<File>) -> Result<()> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for entry in entries {
+        let path = entry?.path();
+        if path.is_dir() {
+            assets(root, &path, files)?;
+            continue;
+        }
+        let parts = path.strip_prefix(root)?.iter();
+        let parts: Option<Vec<_>> = parts.map(|part| part.to_str()).collect();
+        let name = parts.ok_or_else(|| format!("{} is not UTF-8", path.display()))?;
+        files.push(File::new(
+            Some(name.join("/")),
+            content_type(&path),
+            read(&path)?,
+        ));
+    }
+    Ok(())
+}
+
+// ponytail: the types browsers need to render a page; add the `mime_guess` crate when others matter.
+fn content_type(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Hostnames first, so nothing reaches the Worker while its deployments go. A repeat deletes what is left, except a
+/// deployment whose artifacts were not released: it no longer counts as the Worker's, so the error names it.
+async fn delete(cluster: &Cluster, worker: &str) -> Result<Answer> {
+    let rows = records(cluster).await?;
+    let found = summaries(&rows).remove(worker);
+    let found = found.ok_or_else(|| format!("no Worker {worker}"))?;
+    let ids = |field: &str| -> Vec<String> {
+        let ids = found[field].as_array().into_iter().flatten();
+        ids.filter_map(|id| id.as_str().map(String::from)).collect()
+    };
+    let deployer = cluster.deployer()?;
+    for hostname in ids("hostnames") {
+        deployer.unroute(&hostname, worker).await?;
+    }
+    deployer.delete_worker(worker).await?;
+    for id in ids("deployments") {
+        (release(cluster, &id).await)
+            .map_err(|e| format!("{e}; finish with `deployment delete {id}`, then repeat this"))?;
+    }
+    Ok(json!({ "deleted": worker, "was": found }).into())
+}
+
+pub async fn deployments(cluster: &Cluster, command: Deployment) -> Result<Answer> {
+    match command {
+        Deployment::List { worker } => {
+            let mut rows = records(cluster).await?;
+            rows.retain(|row| {
+                let wanted = worker.as_ref();
+                row.kind == "deployment" && wanted.is_none_or(|w| row.value["worker"] == w.as_str())
+            });
+            let rows: Vec<_> = rows.into_iter().map(Value::from).collect();
+            Ok(json!({ "deployments": rows }).into())
+        }
+        Deployment::Get { id } => {
+            let (row, record) = stored(cluster, &id).await?;
+            let files = artifacts(cluster, &id, &record).await?;
+            let mut hashes: Vec<Hash> = files.iter().map(|f| f.sha256).collect();
+            hashes.sort_unstable();
+            hashes.dedup();
+            // An error is not "no": the CDN may be unreachable.
+            let ready = match cdn::ready(&cluster.client, &hashes).await {
+                Ok(ready) => json!(ready),
+                Err(status) => json!({ "error": status.to_string() }),
+            };
+            let assets: BTreeMap<_, _> = (files.iter())
+                .filter_map(|f| {
+                    let hash = f.sha256.to_string();
+                    let asset =
+                        json!({ "sha256": hash, "size": f.size, "content_type": f.content_type });
+                    Some((f.path.clone()?, asset))
+                })
+                .collect();
+            let mut body = Value::from(row);
+            body["assets"] = json!(assets);
+            body["ready"] = ready;
+            Ok(body.into())
+        }
+        Deployment::Delete { id } => {
+            let revision = release(cluster, &id).await?;
+            Ok(json!({ "deleted": id, "cdn_revision": revision }).into())
+        }
+    }
+}
+
+async fn stored(cluster: &Cluster, id: &str) -> Result<(Row, deploy::Deployment)> {
+    let key = String::from_utf8(deploy::deployment_key(id)?)?;
+    let (_, bytes) = cluster.get(QUICKSILVER, NAMESPACE, &key).await?;
+    let bytes = bytes.ok_or_else(|| format!("no deployment {id}"))?;
+    let record = deploy::Deployment::decode(bytes.as_slice())?;
+    let row = decode::row(QUICKSILVER, NAMESPACE, key.as_bytes(), &bytes);
+    Ok((row, record))
+}
+
+async fn release(cluster: &Cluster, id: &str) -> Result<u64> {
+    let (_, record) = stored(cluster, id).await?;
+    let files = artifacts(cluster, id, &record).await?;
+    if files.is_empty() && record.state == State::Deleted as i32 {
+        return Ok(record.cdn_revision);
+    }
+    let deployer = cluster.deployer()?;
+    Ok(deployer.delete(&record.worker_id, id, &files).await?)
+}
+
+/// What the CDN keeps for the deployment, without the bytes: an asset for each path row, and the rest without a path.
+// ponytail: scans every deployment's ref keys, which are by artifact; an index by deployment if a cluster has many.
+async fn artifacts(cluster: &Cluster, id: &str, record: &deploy::Deployment) -> Result<Vec<File>> {
+    let file = |path: Option<String>, content_type: String, sha256, size| File {
+        sha256,
+        size,
+        ..File::new(path, content_type, Vec::<u8>::new())
+    };
+    let prefix = format!("path/{id}/");
+    let at = record.cdn_revision;
+    let (_, paths) = cluster.list(CDN, ASSETS, &prefix, at).await?;
+    let (_, refs) = cluster.list(CDN, ASSETS, "ref/", at).await?;
+    let mut files = Vec::new();
+    for (key, value) in &paths {
+        let path = String::from_utf8(key[prefix.len()..].to_vec())?;
+        let row = PathRow::decode(value)?;
+        files.push(file(Some(path), row.content_type, row.sha256, row.size));
+    }
+    let retained = refs.iter().filter_map(|(key, _)| {
+        let (hash, deployment) = std::str::from_utf8(key)
+            .ok()?
+            .strip_prefix("ref/")?
+            .split_once('/')?;
+        (deployment == id).then(|| Hash::parse(hash))?
+    });
+    for hash in retained.chain(record.bundle()) {
+        if files.iter().all(|f| f.sha256 != hash) {
+            files.push(file(None, String::new(), hash, 0));
+        }
+    }
+    Ok(files)
+}
+
+pub async fn cdn(cluster: &Cluster, command: Cdn) -> Result<Answer> {
+    let sha256 = match command {
+        Cdn::Get { sha256 } => sha256,
+        Cdn::List { worker } => {
+            let (revision, kept) = cluster.rows(CDN, ASSETS, "").await?;
+            let mut files = files(&kept, &records(cluster).await?);
+            files.retain(|file| {
+                (worker.as_ref()).is_none_or(|worker| file["worker"] == worker.as_str())
+            });
+            return Ok(json!({ "revision": revision, "files": files }).into());
+        }
+    };
+    let hash = decode::hash(&sha256)?;
+    let bytes = cdn::get_artifact_whole(&cluster.client, &hash).await?;
+    let bytes = bytes.ok_or_else(|| format!("no artifact {sha256}"))?;
+    Ok(Answer {
+        body: Body::Bytes(bytes.into()),
+        ok: true,
+    })
+}

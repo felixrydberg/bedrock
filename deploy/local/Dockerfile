@@ -9,9 +9,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     CARGO_BUILD_JOBS=4 cargo build --release --locked \
       --bin bedrock-api --bin bedrock-relay --bin bedrock-quicksilver --bin bedrock-kv \
       --bin bedrock-cdn --bin bedrock-volume --bin bedrock-gateway --bin bedrock-compute \
-    && mkdir /out && find target/release -maxdepth 1 -name 'bedrock-*' -type f -executable -exec cp {} /out/ \; \
-    && CARGO_BUILD_JOBS=4 cargo build --release --locked -p bedrock-lib --example local-deploy \
-    && cp target/release/examples/local-deploy /out/bedrock-deploy
+      --bin bedrock-cli \
+    && mkdir /out && find target/release -maxdepth 1 -name 'bedrock-*' -type f -executable -exec cp {} /out/ \;
 
 # The version CI tests against (.github/workflows/ci.yml).
 FROM node:22-bookworm-slim AS workerd
@@ -26,8 +25,12 @@ COPY deploy/local/smoke.sh /usr/local/bin/bedrock-smoke
 # A Windows checkout may have CRLF line endings.
 RUN sed -i 's/\r$//' /usr/local/bin/bedrock-local /usr/local/bin/bedrock-smoke \
     && chmod +x /usr/local/bin/bedrock-local /usr/local/bin/bedrock-smoke
+# For `docker compose exec` and bedrock-cli.cmd, which mounts /data: start.sh writes it, and gives every service its own.
+ENV BEDROCK_CONFIG=/data/cli.toml
 VOLUME /data
 ENTRYPOINT ["/usr/local/bin/bedrock-local"]
-# Healthy means start.sh has written its records and every process answers /ready (admin ports).
+# Healthy means start.sh has written its records, every process answers /ready (admin ports), and the Gateway has proven
+# its API keys current: it refuses every key before that, a few seconds after a cold start.
 HEALTHCHECK --interval=5s --timeout=20s --start-period=60s --retries=12 CMD \
-  test -s /tmp/bedrock/seeded || exit 1; for p in 7001 7101 7201 7301 7311 7321 7401 7501 7511 7521 7601 7701; do curl -fsS -m 2 http://127.0.0.1:$p/ready >/dev/null || exit 1; done
+  test -s /tmp/bedrock/seeded || exit 1; for p in 7001 7101 7201 7301 7311 7321 7401 7501 7511 7521 7601 7701; do curl -fsS -m 2 http://127.0.0.1:$p/ready >/dev/null || exit 1; done; \
+  curl -fsS -m 2 http://127.0.0.1:7601/metrics | grep -q '^bedrock_gateway_fresh 1$' || exit 1

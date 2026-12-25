@@ -25,6 +25,7 @@ use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 
+pub use bedrock_lib::actors::{SQLITE_PAGE as PAGE, SQLITE_SIZE_KEY as SIZE_KEY};
 use bedrock_lib::volume as pb;
 use rusqlite::{Connection, OpenFlags, Transaction};
 use sqlite_plugin::flags::{AccessFlags, LockLevel, OpenKind, OpenOpts};
@@ -35,10 +36,6 @@ use tonic::Status;
 
 use super::volume::{Error, Writer};
 
-/// SQLite page size; set on every new database.
-pub const PAGE: usize = 4096;
-/// The key holding the database file's size in bytes, big-endian `u64`.
-pub const SIZE_KEY: &[u8] = b"sqlite/size";
 const VFS: &str = "bedrock";
 
 /// An awake actor's storage. Clones share the writer and the database.
