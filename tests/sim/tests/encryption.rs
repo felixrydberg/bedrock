@@ -41,7 +41,7 @@ use bedrock_lib::crypto::secrets::{
     SecretWriteRequest, WorkerSecretResolver, publish_worker_secrets,
 };
 use bedrock_lib::crypto::sim::SimKeyProvider;
-use bedrock_lib::crypto::{CryptoError, KekRef, KeyProvider};
+use bedrock_lib::crypto::{CryptoError, Dek, KekRef, KeyProvider, WrappedDek};
 use bedrock_lib::datasets::capabilities::QUICKSILVER;
 use bedrock_lib::deploy::{self, Deployment, Settings, State as DeployState, WorkerSecretsBundle};
 use bedrock_lib::kv;
@@ -2038,4 +2038,123 @@ fn deterministic_seed_replay_produces_identical_ciphertext_and_outcomes() {
     let run_a = run_seed(231);
     let run_b = run_seed(231);
     assert_eq!(run_a, run_b);
+}
+
+struct HangingKeyProvider;
+
+#[async_trait]
+impl KeyProvider for HangingKeyProvider {
+    fn provider_name(&self) -> &'static str {
+        "hanging"
+    }
+
+    async fn wrap(&self, _kek_ref: &KekRef, _dek: &Dek) -> Result<WrappedDek, CryptoError> {
+        sleep(Duration::from_secs(15)).await;
+        Err(CryptoError::Unavailable("hanging KMS".into()))
+    }
+
+    async fn unwrap(&self, _kek_ref: &KekRef, _wrapped: &WrappedDek) -> Result<Dek, CryptoError> {
+        sleep(Duration::from_secs(15)).await;
+        Err(CryptoError::Unavailable("hanging KMS".into()))
+    }
+}
+
+struct PrefixTenantResolver {
+    hang_actor: String,
+}
+
+#[async_trait]
+impl ActorTenantResolver for PrefixTenantResolver {
+    async fn resolve(&self, actor: &pb::Actor) -> Result<ActorTenant, CryptoError> {
+        let tenant_id = if actor.id == self.hang_actor {
+            "tenant-hang"
+        } else {
+            "tenant-ok"
+        };
+        Ok(ActorTenant {
+            tenant_id: tenant_id.into(),
+            region: "eu".into(),
+        })
+    }
+}
+
+#[test]
+fn hanging_tenant_kms_fails_only_that_tenant_within_hop_budget() {
+    harness::run(231, async {
+        let (qs, _volumes, compute) = setup_sim_cluster().await;
+        let relay_addr = qs.relay_addr.clone();
+        let bulks = qs.bulks.clone();
+
+        compute
+            .spawn(async move {
+                let admin = Admin::new();
+                let client = new_client(&admin, &relay_addr);
+                let sim = Arc::new(SimKeyProvider::new("sim").with_region("eu"));
+                let hang = Arc::new(HangingKeyProvider);
+                let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
+                let manager = TenantKeyManager::new(client.clone(), bulks.clone());
+
+                let ok_kek = KekRef::new("sim://eu/ok-1").unwrap();
+                let hang_kek = KekRef::new("sim://eu/hang-1").unwrap();
+                // Provision both with sim, then route hang-1 prefix to HangingKeyProvider.
+                manager
+                    .provision("tenant-ok", "eu", &ok_kek, sim.as_ref())
+                    .await
+                    .unwrap();
+                manager
+                    .provision("tenant-hang", "eu", &hang_kek, sim.as_ref())
+                    .await
+                    .unwrap();
+
+                let providers = Arc::new(
+                    RegionKeyProviders::new()
+                        .with_region("eu", sim as Arc<dyn KeyProvider>)
+                        .with_prefix("eu", "sim://eu/hang-", hang as Arc<dyn KeyProvider>),
+                );
+                let resolver = Arc::new(TenantKeyResolver::new(client, cache, providers));
+                let hang_actor = pb::Actor {
+                    namespace: "ns-hang".into(),
+                    id: actor_id(90),
+                    kind: Kind::Do as i32,
+                };
+                let crypto = Arc::new(ActorCrypto::new(
+                    resolver,
+                    Arc::new(PrefixTenantResolver {
+                        hang_actor: hang_actor.id.clone(),
+                    }),
+                ));
+                let exec = Arc::new(StorageCaptureExecutor {
+                    storages: Arc::new(Mutex::new(BTreeMap::new())),
+                });
+                let host = make_host(&admin, "compute-hang-iso", crypto, exec.clone(), exec);
+
+                let started = bedrock_lib::monotonic_now();
+                let hang_task = {
+                    let host = host.clone();
+                    let hang_actor = hang_actor.clone();
+                    tokio::spawn(async move { host.acquire(&hang_actor).await })
+                };
+                // Healthy tenant wakes succeed immediately while tenant-hang is blocked on KMS.
+                for i in 0..5usize {
+                    let ok_actor = pb::Actor {
+                        namespace: format!("ns-ok-{i}"),
+                        id: actor_id(91 + i),
+                        kind: Kind::Do as i32,
+                    };
+                    host.acquire(&ok_actor).await.unwrap();
+                }
+                let hang_res = hang_task.await.unwrap();
+                let elapsed = started.elapsed();
+                assert!(
+                    matches!(hang_res, Err(Error::Volume(volume::Error::Unavailable(_)))),
+                    "expected Unavailable for hanging tenant, got {hang_res:?}"
+                );
+                assert!(
+                    elapsed < bedrock_lib::client::TIMEOUT,
+                    "hanging tenant KMS took {elapsed:?}, exceeding hop deadline"
+                );
+            })
+            .await
+            .unwrap();
+    });
 }

@@ -11,13 +11,15 @@ use bedrock_lib::cdn::{self, Bulks, Changes};
 use bedrock_lib::client::Client;
 use bedrock_lib::crypto::aead::{self, Aad};
 use bedrock_lib::crypto::cache::{DekCache, DekCacheConfig, DekScope};
+use bedrock_lib::crypto::directory::TenantKeyManager;
 use bedrock_lib::crypto::metrics::CryptoMetrics;
 use bedrock_lib::crypto::providers::RegionKeyProviders;
+use bedrock_lib::crypto::records::INFRASTRUCTURE_NAMESPACE;
 use bedrock_lib::crypto::secrets::{
     ResolvedSecrets, SecretWriteRequest, WorkerSecretResolver, publish_worker_secrets,
 };
 use bedrock_lib::crypto::sim::SimKeyProvider;
-use bedrock_lib::crypto::{CryptoError, Dek, KekRef, KeyProvider, KeyVersion};
+use bedrock_lib::crypto::{CryptoError, Dek, KekRef, KeyProvider, KeyState, KeyVersion};
 use bedrock_lib::datasets::capabilities::QUICKSILVER;
 use bedrock_lib::deploy::{self, Deployment, SecretMap, Settings, WorkerSecretsBundle};
 use bedrock_lib::replication::pb;
@@ -33,6 +35,8 @@ use tonic::{Request, Response, Status, Streaming};
 struct StoreState {
     revision: u64,
     entries: BTreeMap<Vec<u8>, Vec<u8>>,
+    infra_revision: u64,
+    infra_entries: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 struct TestHolder {
@@ -47,12 +51,17 @@ impl pb::reads_server::Reads for TestHolder {
     ) -> Result<Response<pb::GetReply>, Status> {
         let req = request.into_inner();
         let state = self.state.lock().unwrap();
-        if state.revision < req.min_revision {
+        let (revision, entries) = if req.namespace == INFRASTRUCTURE_NAMESPACE {
+            (state.infra_revision, &state.infra_entries)
+        } else {
+            (state.revision, &state.entries)
+        };
+        if revision < req.min_revision {
             return Err(Status::aborted("behind"));
         }
         Ok(Response::new(pb::GetReply {
-            revision: state.revision,
-            value: state.entries.get(&req.key).cloned(),
+            revision,
+            value: entries.get(&req.key).cloned(),
         }))
     }
 
@@ -62,11 +71,15 @@ impl pb::reads_server::Reads for TestHolder {
     ) -> Result<Response<pb::ListReply>, Status> {
         let req = request.into_inner();
         let state = self.state.lock().unwrap();
-        if state.revision < req.min_revision {
+        let (revision, entries_map) = if req.namespace == INFRASTRUCTURE_NAMESPACE {
+            (state.infra_revision, &state.infra_entries)
+        } else {
+            (state.revision, &state.entries)
+        };
+        if revision < req.min_revision {
             return Err(Status::aborted("behind"));
         }
-        let entries = state
-            .entries
+        let entries = entries_map
             .iter()
             .filter(|(k, _)| k.starts_with(&req.prefix) && **k > req.start_after)
             .take(req.limit as usize)
@@ -76,7 +89,7 @@ impl pb::reads_server::Reads for TestHolder {
             })
             .collect();
         Ok(Response::new(pb::ListReply {
-            revision: state.revision,
+            revision,
             entries,
             more: false,
         }))
@@ -138,6 +151,23 @@ impl Bulks for TestBulks {
         expected: Option<u64>,
     ) -> Result<u64, cdn::Error> {
         assert_eq!(dataset, QUICKSILVER);
+        if namespace == INFRASTRUCTURE_NAMESPACE {
+            let rev =
+                Bulks::commit(&self.writer, dataset, namespace, changes.clone(), expected).await?;
+            let mut state = self.state.lock().unwrap();
+            state.infra_revision = rev;
+            for (k, v) in changes {
+                match v {
+                    Some(val) => {
+                        state.infra_entries.insert(k, val);
+                    }
+                    None => {
+                        state.infra_entries.remove(&k);
+                    }
+                }
+            }
+            return Ok(rev);
+        }
         assert_eq!(namespace, deploy::NAMESPACE);
         let competing = self.inject_competing_bundle_once.lock().unwrap().take();
         if let Some((key, value)) = competing {
@@ -1205,4 +1235,138 @@ async fn publish_lost_ack_retry_is_idempotent_and_competing_bundle_is_rejected()
         winner.get("API_SECRET").map(String::as_str),
         Some("winner-secret")
     );
+}
+
+#[tokio::test]
+async fn rotate_kek_rewraps_worker_secrets_bundles() {
+    let cluster = setup_cluster().await;
+    let eu = Arc::new(SimKeyProvider::new("sim").with_region("eu"));
+    let providers =
+        Arc::new(RegionKeyProviders::new().with_region("eu", eu.clone() as Arc<dyn KeyProvider>));
+    let manager = TenantKeyManager::new(cluster.client.clone(), cluster.bulks.clone());
+    let kek1 = KekRef::new("sim://eu/kek-1").unwrap();
+    let kek2 = KekRef::new("sim://eu/kek-2").unwrap();
+
+    manager
+        .provision("t1", "eu", &kek1, eu.as_ref())
+        .await
+        .unwrap();
+    let eu_only = BTreeMap::from([("eu".into(), kek1.clone())]);
+    publish_worker_secrets(
+        &cluster.client,
+        &cluster.bulks,
+        &providers,
+        SecretWriteRequest {
+            tenant_id: "t1",
+            worker_id: "w-rot",
+            version: 1,
+            secrets: &BTreeMap::from([("API_SECRET".into(), "survives-kek-rotation".into())]),
+            region_keks: &eu_only,
+            home_region: "eu",
+            pinned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    manager
+        .rotate_kek("t1", "eu", &kek2, &providers)
+        .await
+        .unwrap();
+    // Retiring kek-1 proves both the tenant key and Worker secret bundle moved to kek-2.
+    eu.destroy_kek(&kek1);
+
+    let resolver = WorkerSecretResolver::new(
+        cluster.client.clone(),
+        Arc::new(DekCache::new(DekCacheConfig::default())),
+        providers,
+        "eu",
+    );
+    let resolved = resolver.resolve("t1", "w-rot", 1, 0).await.unwrap();
+    assert_eq!(
+        resolved.get("API_SECRET").map(String::as_str),
+        Some("survives-kek-rotation")
+    );
+}
+
+#[tokio::test]
+async fn revoked_tenant_refuses_cold_worker_resolve_and_publish() {
+    let cluster = setup_cluster().await;
+    let eu = Arc::new(SimKeyProvider::new("sim").with_region("eu"));
+    let providers =
+        Arc::new(RegionKeyProviders::new().with_region("eu", eu.clone() as Arc<dyn KeyProvider>));
+    let manager = TenantKeyManager::new(cluster.client.clone(), cluster.bulks.clone());
+    let kek = KekRef::new("sim://eu/kek-rev").unwrap();
+
+    manager
+        .provision("t-rev", "eu", &kek, eu.as_ref())
+        .await
+        .unwrap();
+    let eu_only = BTreeMap::from([("eu".into(), kek)]);
+    publish_worker_secrets(
+        &cluster.client,
+        &cluster.bulks,
+        &providers,
+        SecretWriteRequest {
+            tenant_id: "t-rev",
+            worker_id: "w-rev",
+            version: 1,
+            secrets: &BTreeMap::from([("TOKEN".into(), "must-stop".into())]),
+            region_keks: &eu_only,
+            home_region: "eu",
+            pinned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let cache = Arc::new(DekCache::new(DekCacheConfig::default()));
+    let resolver = WorkerSecretResolver::new(
+        cluster.client.clone(),
+        cache.clone(),
+        providers.clone(),
+        "eu",
+    );
+    // Warm the Worker secret DEK cache first, then confirm evict_tenant_region clears it too.
+    assert_eq!(
+        resolver
+            .resolve("t-rev", "w-rev", 1, 0)
+            .await
+            .unwrap()
+            .get("TOKEN")
+            .map(String::as_str),
+        Some("must-stop")
+    );
+    assert!(!cache.is_empty());
+    cache.evict_tenant_region("t-rev", "eu");
+    assert!(cache.is_empty());
+
+    let revoked = manager.revoke("t-rev", "eu").await.unwrap();
+    assert_eq!(revoked.key_state().unwrap(), KeyState::Revoked);
+
+    // Both cold resolve and new publish must fail closed with CryptoError::Revoked.
+    assert!(matches!(
+        resolver.resolve("t-rev", "w-rev", 1, 0).await,
+        Err(CryptoError::Revoked { ref tenant, ref region })
+            if tenant == "t-rev" && region == "eu"
+    ));
+    assert!(matches!(
+        publish_worker_secrets(
+            &cluster.client,
+            &cluster.bulks,
+            &providers,
+            SecretWriteRequest {
+                tenant_id: "t-rev",
+                worker_id: "w-rev",
+                version: 2,
+                secrets: &BTreeMap::from([("TOKEN".into(), "new-secret".into())]),
+                region_keks: &eu_only,
+                home_region: "eu",
+                pinned: true,
+            },
+        )
+        .await,
+        Err(CryptoError::Revoked { ref tenant, ref region })
+            if tenant == "t-rev" && region == "eu"
+    ));
 }

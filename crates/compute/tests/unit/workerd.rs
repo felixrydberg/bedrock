@@ -2698,3 +2698,20 @@ async fn secrets_reach_workerd_without_touching_disk() {
     assert!(!assert_no_secrets_on_disk(&dir, &needles));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn apply_clean_env_strips_host_kms_credentials() {
+    let mut command = Command::new("/usr/bin/env");
+    command.env("BEDROCK_CRYPTO__OPENBAO__EU__TOKEN", "secret-token-value");
+    command.env("UNRELATED_HOST_SECRET", "do-not-inherit");
+    apply_clean_env(&mut command);
+    let output = command.output().expect("spawn /usr/bin/env");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("BEDROCK_CRYPTO__"), "leaked env: {stdout}");
+    assert!(
+        !stdout.contains("UNRELATED_HOST_SECRET"),
+        "leaked env: {stdout}"
+    );
+    assert!(!stdout.contains("secret-token-value"));
+}

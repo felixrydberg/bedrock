@@ -1,6 +1,6 @@
 //! Multi-region envelope encryption and resolution for Worker `env` secrets (#231 / E-06).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::ops::Deref;
@@ -22,8 +22,8 @@ use super::aead::{self, Aad};
 use super::cache::{DekCache, DekScope};
 use super::metrics::CryptoMetrics;
 use super::providers::RegionKeyProviders;
-use super::records;
-use super::{CryptoError, Dek, KekRef, KeyProvider, KeyVersion, WrappedDek};
+use super::records::{self, TenantKeyRecord};
+use super::{CryptoError, Dek, KekRef, KeyProvider, KeyState, KeyVersion, WrappedDek};
 
 const WORKER_SECRET_DOMAIN: &str = "worker-secret";
 /// Optimistic-concurrency transactions retried after a conflict before failing as unavailable.
@@ -133,6 +133,15 @@ pub async fn publish_worker_secrets<B: Bulks>(
     }
     let key = deploy::secrets_key(req.worker_id, req.version)
         .map_err(|err| CryptoError::InvalidInput(err.to_string()))?;
+
+    let mut regions = BTreeSet::new();
+    regions.insert(req.home_region);
+    for region in req.region_keks.keys() {
+        regions.insert(region.as_str());
+    }
+    for region in regions {
+        ensure_tenant_not_revoked(client, req.tenant_id, region).await?;
+    }
 
     let mut resolved_providers = Vec::with_capacity(req.region_keks.len());
     for (region, kek_ref) in req.region_keks {
@@ -313,7 +322,12 @@ impl WorkerSecretResolver {
                 &key,
                 min_revision,
             ));
-        let found = found.await.map_err(status_to_crypto)?;
+        let (revocation, found) = tokio::join!(
+            ensure_tenant_not_revoked(&self.client, tenant_id, &self.local_region),
+            found,
+        );
+        revocation?;
+        let found = found.map_err(status_to_crypto)?;
         if found.revision < min_revision {
             return Err(CryptoError::Unavailable(format!(
                 "answered at revision {}, below {min_revision}",
@@ -349,6 +363,12 @@ impl WorkerSecretResolver {
                 region: self.local_region.clone(),
             });
         };
+        if target_region != &self.local_region {
+            ensure_tenant_not_revoked(&self.client, tenant_id, target_region).await?;
+        }
+        if bundle.home_region != self.local_region && bundle.home_region != *target_region {
+            ensure_tenant_not_revoked(&self.client, tenant_id, &bundle.home_region).await?;
+        }
 
         let raw_kek_ref = bundle
             .kek_refs
@@ -456,6 +476,44 @@ async fn read_secret_slot(
                 }
             }
             Ok(found) => return Ok((found.value, found.revision)),
+            Err(CryptoError::Unavailable(_)) if attempt < READ_ATTEMPTS => {}
+            Err(err) => return Err(err),
+        }
+        tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
+        attempt += 1;
+    }
+}
+
+async fn ensure_tenant_not_revoked(
+    client: &Client,
+    tenant_id: &str,
+    region: &str,
+) -> Result<(), CryptoError> {
+    let path = records::tenant_key_path(tenant_id, region)?;
+    let mut attempt = 1;
+    loop {
+        // Type-erase `client.get` so callers do not exceed async future recursion limits.
+        let found: Pin<Box<dyn Future<Output = Result<Found, Status>> + Send + '_>> =
+            Box::pin(client.get(
+                QUICKSILVER,
+                QUICKSILVER,
+                records::INFRASTRUCTURE_NAMESPACE,
+                path.as_bytes(),
+                0,
+            ));
+        match found.await.map_err(status_to_crypto) {
+            Ok(found) => {
+                if let Some(bytes) = found.value {
+                    let record = TenantKeyRecord::decode_record(&bytes)?;
+                    if record.key_state()? == KeyState::Revoked {
+                        return Err(CryptoError::Revoked {
+                            tenant: tenant_id.to_owned(),
+                            region: region.to_owned(),
+                        });
+                    }
+                }
+                return Ok(());
+            }
             Err(CryptoError::Unavailable(_)) if attempt < READ_ATTEMPTS => {}
             Err(err) => return Err(err),
         }

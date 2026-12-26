@@ -572,7 +572,7 @@ async fn rotate_kek_preserves_ciphertext_and_rotate_dek_retains_versions() {
     assert_eq!(migrated.versions[0].kek_ref, kek2.as_str());
 
     // Evict cache so resolver must unwrap from the newly rotated wrapped_dek; ciphertext stays decryptable!
-    cache.evict_all();
+    cache.evict_tenant_region("t1", "eu-west-1");
     let (v1_after_kek, dek1_after_kek) = resolver.resolve("t1", "eu-west-1", None).await.unwrap();
     assert_eq!(v1_after_kek, v1);
     assert_eq!(dek1_after_kek.as_bytes(), dek1.as_bytes());
@@ -955,8 +955,8 @@ async fn rotate_kek_rewraps_all_versions_and_preserves_decryption() {
         before.versions[1].wrapped_dek
     );
 
-    // Evict all cached DEKs and verify both v1 and v2 unwrap and decrypt cleanly.
-    cache.evict_all();
+    // Evict cached DEKs and verify both v1 and v2 unwrap and decrypt cleanly.
+    cache.evict_tenant_region("t1", "eu-west-1");
     let (_, dek1_after) = resolver.resolve("t1", "eu-west-1", Some(v1)).await.unwrap();
     let (_, dek2_after) = resolver.resolve("t1", "eu-west-1", Some(v2)).await.unwrap();
     assert_eq!(dek1_after.as_bytes(), dek1.as_bytes());
@@ -1099,7 +1099,7 @@ async fn rotate_kek_migrates_across_providers_in_same_region_and_preserves_rewra
 
     // Destroying the old KEK proves all versions now unwrap solely from the destination provider.
     source_provider.destroy_kek(&kek_source);
-    cache.evict_all();
+    cache.evict_tenant_region("t1", "eu-central-1");
     let (_, dek1_after) = resolver
         .resolve("t1", "eu-central-1", Some(v1))
         .await
@@ -1148,7 +1148,7 @@ async fn rotate_kek_migrates_across_providers_in_same_region_and_preserves_rewra
         migrated.versions[1].wrapped_dek
     );
 
-    cache.evict_all();
+    cache.evict_tenant_region("t1", "eu-central-1");
     let (_, dek1_rewrapped) = resolver
         .resolve("t1", "eu-central-1", Some(v1))
         .await

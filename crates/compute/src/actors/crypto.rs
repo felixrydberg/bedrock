@@ -511,26 +511,6 @@ impl ActorKeyRing {
             .await
     }
 
-    pub async fn encrypt_kv_event(
-        &self,
-        namespace_id: &str,
-        revision: u64,
-        plaintext: &[u8],
-    ) -> Result<Vec<u8>, CryptoError> {
-        self.encrypt_with_active(plaintext, |v| Aad::kv_event(namespace_id, revision, v))
-            .await
-    }
-
-    pub async fn decrypt_kv_event(
-        &self,
-        namespace_id: &str,
-        revision: u64,
-        ciphertext: &[u8],
-    ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-        self.decrypt_bytes_async(ciphertext, |v| Aad::kv_event(namespace_id, revision, v))
-            .await
-    }
-
     fn record_aead_failure(&self, err: &CryptoError) {
         if let CryptoError::Corruption(_) = err
             && let Some(metrics) = &self.metrics

@@ -7,8 +7,8 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     CARGO_BUILD_JOBS=4 cargo build --release --locked \
-      --bin bedrock-api --bin bedrock-relay --bin bedrock-quicksilver --bin bedrock-kv \
-      --bin bedrock-cdn --bin bedrock-volume --bin bedrock-gateway --bin bedrock-compute \
+      -p bedrock-api -p bedrock-relay -p bedrock-quicksilver -p bedrock-kv \
+      -p bedrock-cdn -p bedrock-volume -p bedrock-gateway -p bedrock-compute \
     && mkdir /out && find target/release -maxdepth 1 -name 'bedrock-*' -type f -executable -exec cp {} /out/ \; \
     && CARGO_BUILD_JOBS=4 cargo build --release --locked -p bedrock-lib --example local-deploy \
     && cp target/release/examples/local-deploy /out/bedrock-deploy

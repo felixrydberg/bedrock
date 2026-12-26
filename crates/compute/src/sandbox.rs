@@ -926,16 +926,23 @@ impl SandboxExecutor {
                     )));
                 }
                 let secrets = if settings.secrets_version > 0 {
-                    let resolved = self
-                        .secret_resolver
-                        .resolve(
+                    const SECRET_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+                    let resolved = tokio::time::timeout(
+                        SECRET_RESOLVE_TIMEOUT,
+                        self.secret_resolver.resolve(
                             &deployment.owner,
                             worker,
                             settings.secrets_version,
                             revision.max(read_revision),
-                        )
-                        .await
-                        .map_err(|err| crypto_error(worker, err))?;
+                        ),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(CryptoError::Unavailable(
+                            "Worker secret resolution timed out".into(),
+                        ))
+                    })
+                    .map_err(|err| crypto_error(worker, err))?;
                     if let Some(binding) = settings
                         .bindings
                         .iter()

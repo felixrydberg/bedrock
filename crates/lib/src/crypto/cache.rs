@@ -420,10 +420,43 @@ impl DekCache {
         }
     }
 
-    /// Evicts all cached [`DekScope::Tenant`] entries for `(tenant, region)` and invalidates any
-    /// in-flight loads for it.
+    /// Evicts all cached [`DekScope::Tenant`] entries for `(tenant, region)`, any
+    /// [`DekScope::WorkerSecret`] entries for that tenant and region, and invalidates in-flight loads.
     pub fn evict_tenant_region(&self, tenant: &str, region: &str) {
         self.evict_scoped(DekScope::Tenant, tenant, region);
+        let worker_prefix = format!("worker:{}:{tenant}:", tenant.len());
+        let mut state = self.state.lock().unwrap();
+        let cached: Vec<CacheKey> = state
+            .entries
+            .keys()
+            .filter(|k| {
+                k.scope == DekScope::WorkerSecret
+                    && k.region == region
+                    && k.tenant.starts_with(&worker_prefix)
+            })
+            .cloned()
+            .collect();
+        for key in cached {
+            state.remove_key(&key);
+        }
+        let inflight: Vec<CacheKey> = state
+            .inflight
+            .keys()
+            .filter(|k| {
+                k.scope == DekScope::WorkerSecret
+                    && k.region == region
+                    && k.tenant.starts_with(&worker_prefix)
+            })
+            .cloned()
+            .collect();
+        for key in inflight {
+            if let Some(slot) = state.inflight.remove(&key) {
+                slot.tx.send_replace(Some(Err(CryptoError::Revoked {
+                    tenant: tenant.to_owned(),
+                    region: region.to_owned(),
+                })));
+            }
+        }
     }
 
     /// Evicts all cached entries for `(scope, tenant, region)` and invalidates any in-flight loads for it.
@@ -451,20 +484,6 @@ impl DekCache {
                     region: region.to_owned(),
                 })));
             }
-        }
-    }
-
-    /// Evicts all cached entries across all scopes and invalidates all in-flight loads.
-    pub fn evict_all(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.entries.clear();
-        state.order.clear();
-        state.expiry.clear();
-        let inflight = std::mem::take(&mut state.inflight);
-        for (_, slot) in inflight {
-            slot.tx.send_replace(Some(Err(CryptoError::Unavailable(
-                "DEK cache evicted during load".into(),
-            ))));
         }
     }
 

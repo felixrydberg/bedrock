@@ -289,8 +289,9 @@ updates only the stored `wrapped_dek` in Quicksilver and does not rewrite S3 Par
 ### Customer BYOK AWS KMS
 
 Enterprise tenants can supply an AWS KMS key ARN in the same region:
-`arn:aws:kms:{region}:{account_id}:key/{key_id}` (or `:alias/{name}`). Attach a key or IAM policy allowing only
-encrypt, decrypt, and re-encrypt on that key:
+`arn:aws:kms:{region}:{account_id}:key/{key_id}` (or `:alias/{name}`). When the Bedrock region name differs from the
+AWS region name (for example Bedrock region `eu` backed by AWS `eu-central-1`), set `aws_region = "eu-central-1"` under
+`[crypto.aws_kms.eu]`. Attach a key or IAM policy allowing only encrypt, decrypt, and re-encrypt on that key:
 
 ```json
 {
@@ -313,9 +314,14 @@ Revoking or disabling the key causes future AWS KMS unwrap requests to return `D
 `AccessDeniedException`, which Bedrock maps to `CryptoError::Revoked` and fails closed on requests that require an
 unwrap. Cached DEKs or derived subkeys can still serve access without calling KMS, so disabling the key stops access at
 the next required unwrap (such as a cold wake or after DEK cache expiry). Disabling an AWS KMS key alone does not
-immediately evict already-awake actors or live Worker sandboxes; to stop already-awake actors within the revocation poll
-interval, revoke the tenant key record in Quicksilver via `POST /control/tenants/{tenant_id}/keys/{region}/revoke`.
-Already-loaded Worker sandboxes retain their injected `env` until restarted or evicted.
+immediately evict already-awake actors or live Worker sandboxes; to stop already-awake actors, revoke the tenant key
+record in Quicksilver via `POST /control/tenants/{tenant_id}/keys/{region}/revoke`. Within the revocation poll interval
+(default 250 ms), Compute evicts the tenant's derived subkeys and cached SQLite pages and stops awake actors from
+accepting new events; a request already running inside an actor fails on its next encrypt/decrypt operation and drains
+to completion before the actor stops. Cold Worker loads and new secret publishes for a revoked tenant are refused;
+already-loaded Worker sandboxes retain their injected `env` until restarted or evicted. `bedrock-kv`'s in-memory cell
+value cache can continue serving previously cached values until its cache TTL (60 s) expires, while cache misses and
+writes fail immediately at the KV actor.
 
 ### Encryption metrics
 

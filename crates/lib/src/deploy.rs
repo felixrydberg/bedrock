@@ -514,6 +514,12 @@ pub fn secrets_key(worker_id: &str, version: u64) -> Result<Vec<u8>, Error> {
     Ok(format!("worker/{worker_id}/secrets/{version}").into_bytes())
 }
 
+/// Prefix matching all versioned secret bundles for `worker_id`.
+pub fn secrets_prefix(worker_id: &str) -> Result<Vec<u8>, Error> {
+    id("worker", worker_id)?;
+    Ok(format!("worker/{worker_id}/secrets/").into_bytes())
+}
+
 /// `worker/{worker_id}/cron`.
 pub fn cron_key(worker_id: &str) -> Result<Vec<u8>, Error> {
     id("worker", worker_id)?;
@@ -1150,13 +1156,15 @@ impl Deployer {
         )))
     }
 
-    /// Removes `worker_id`'s active deployment and destroys its cron actor. Its deployments stay until deleted, and it
-    /// may be activated again, with a new cron actor. A rerun finishes what an earlier one started.
+    /// Removes `worker_id`'s active deployment, destroys its cron actor, and deletes its secret bundles.
+    /// Its deployments stay until deleted, and it may be activated again, with a new cron actor. A rerun finishes what
+    /// an earlier one started.
     pub async fn delete_worker(&self, worker_id: &str) -> Result<u64, Error> {
         let active_key = active_key(worker_id)?;
         let cron_key = cron_key(worker_id)?;
+        let secrets_prefix = secrets_prefix(worker_id)?;
         let mut actor = None;
-        let revision = self
+        let mut revision = self
             .transact(&[active_key.clone(), cron_key.clone()], |found| {
                 let mut changes = Vec::new();
                 if found[0].is_some() {
@@ -1177,25 +1185,64 @@ impl Deployer {
                 Ok(changes)
             })
             .await?;
-        let Some(id) = actor else {
-            return Ok(revision);
-        };
-        let request = cron::Request {
-            worker: worker_id.into(),
-            revision,
-            delete: true,
-        };
-        self.send(&id, request).await?;
-        let deleting = format!("{DELETING}{id}").into_bytes();
-        let owner_key = cron_owner_key(&id)?;
-        self.transact(std::slice::from_ref(&cron_key), |found| {
-            Ok(if found[0].as_ref() == Some(&deleting) {
-                vec![(cron_key.clone(), None), (owner_key.clone(), None)]
-            } else {
-                Vec::new()
-            })
-        })
-        .await
+        if let Some(id) = actor {
+            let request = cron::Request {
+                worker: worker_id.into(),
+                revision,
+                delete: true,
+            };
+            self.send(&id, request).await?;
+            let deleting = format!("{DELETING}{id}").into_bytes();
+            let owner_key = cron_owner_key(&id)?;
+            revision = self
+                .transact(std::slice::from_ref(&cron_key), |found| {
+                    Ok(if found[0].as_ref() == Some(&deleting) {
+                        vec![(cron_key.clone(), None), (owner_key.clone(), None)]
+                    } else {
+                        Vec::new()
+                    })
+                })
+                .await?;
+        }
+        let mut secret_keys = Vec::new();
+        let mut start_after = Vec::new();
+        loop {
+            let page = self
+                .client
+                .list(
+                    QUICKSILVER,
+                    QUICKSILVER,
+                    NAMESPACE,
+                    &secrets_prefix,
+                    &start_after,
+                    0,
+                    revision,
+                )
+                .await
+                .map_err(|s| Error::Unavailable(s.to_string()))?;
+            if let Some((last, _)) = page.entries.last() {
+                start_after = last.clone();
+            }
+            for (key, _) in page.entries {
+                secret_keys.push(key);
+            }
+            if !page.more {
+                break;
+            }
+        }
+        if !secret_keys.is_empty() {
+            revision = self
+                .transact(&secret_keys, |found| {
+                    Ok(secret_keys
+                        .iter()
+                        .zip(found)
+                        .filter(|(_, value)| value.is_some())
+                        .map(|(key, _)| (key.clone(), None))
+                        .collect())
+                })
+                .await?;
+        }
+        Ok(revision)
     }
 
     /// A new cron actor's ID in `region`.

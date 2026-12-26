@@ -67,6 +67,17 @@ const RUNTIME_MB: u64 = 64;
 const PING_AFTER: Duration = Duration::from_millis(20);
 /// The CPU a process may burn after its last call ended, plus a tenth of the time since: garbage collection, not work.
 const LEFT_BEHIND: Duration = Duration::from_secs(1);
+/// Environment variables preserved for `workerd`; everything else (including host KMS credentials) is stripped.
+const CHILD_ENV_ALLOWLIST: &[&str] = &["PATH", "TMPDIR", "TZ", "LANG", "LC_ALL"];
+
+fn apply_clean_env(command: &mut Command) {
+    command.env_clear();
+    for key in CHILD_ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+}
 /// Fixed child file descriptor carrying the RAM-only settings JSON (vars + decrypted secrets).
 const SETTINGS_FD: libc::c_int = 3;
 /// Directory passed to `workerd serve -I` so `embed "/<SETTINGS_FD>"` reads the inherited descriptor.
@@ -357,6 +368,7 @@ impl Sandbox for Workerd {
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(io("log"))?)
             .stderr(log);
+        apply_clean_env(&mut command);
         configure_child(&mut command, settings_fd.as_raw_fd());
         let child = command.spawn().map_err(io("spawn"))?;
         let pid = child.id();

@@ -7,11 +7,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use prost::Message;
 use tonic::{Code, Status};
 
 use crate::cdn::{self, Bulks, Changes};
 use crate::client::{Client, Found};
 use crate::datasets::capabilities::QUICKSILVER;
+use crate::deploy::{self, WorkerSecretsBundle};
 
 use super::cache::DekCache;
 use super::metrics::CryptoMetrics;
@@ -204,7 +206,17 @@ impl<B: Bulks> TenantKeyManager<B> {
 
             let changes = vec![(key.clone(), Some(record.encode_record()))];
             match commit_with_retry(&self.bulks, changes, rev).await {
-                Ok(_) => return Ok(record),
+                Ok(_) => {
+                    self.rewrap_worker_secrets(
+                        tenant_id,
+                        region,
+                        new_kek_ref,
+                        dest_provider.as_ref(),
+                        providers,
+                    )
+                    .await?;
+                    return Ok(record);
+                }
                 Err(CommitStepError::Conflict(head)) => {
                     at = head;
                     verified_head = Some(head);
@@ -213,6 +225,103 @@ impl<B: Bulks> TenantKeyManager<B> {
             }
         }
         Err(contended())
+    }
+
+    /// Re-wraps every Worker secrets bundle for `(tenant_id, region)` under `new_kek_ref`.
+    async fn rewrap_worker_secrets(
+        &self,
+        tenant_id: &str,
+        region: &str,
+        new_kek_ref: &KekRef,
+        dest_provider: &dyn KeyProvider,
+        providers: &RegionKeyProviders,
+    ) -> Result<usize, CryptoError> {
+        let mut keys = Vec::new();
+        let mut start_after = Vec::new();
+        loop {
+            let page = list_deploy_with_retry(&self.client, b"worker/", &start_after).await?;
+            if let Some((last, _)) = page.entries.last() {
+                start_after = last.clone();
+            }
+            for (key, value) in page.entries {
+                if !is_worker_secret_key(&key) {
+                    continue;
+                }
+                let Ok(bundle) = WorkerSecretsBundle::decode(value.as_slice()) else {
+                    continue;
+                };
+                if bundle.tenant_id == tenant_id && bundle.wrapped_deks.contains_key(region) {
+                    keys.push(key);
+                }
+            }
+            if !page.more {
+                break;
+            }
+        }
+
+        let mut rewrapped_count = 0usize;
+        for key in keys {
+            let verified_head = self
+                .bulks
+                .head(QUICKSILVER, deploy::NAMESPACE)
+                .await
+                .map_err(cdn_to_crypto)?;
+            let mut at = verified_head.unwrap_or(0);
+            for _ in 0..PLANS {
+                let (existing, rev) = read_deploy_key_with_retry(&self.client, &key, at).await?;
+                let Some(raw) = existing else {
+                    break;
+                };
+                let mut bundle = WorkerSecretsBundle::decode(raw.as_slice()).map_err(|err| {
+                    CryptoError::Corruption(format!("invalid secret bundle: {err}"))
+                })?;
+                bundle
+                    .validate()
+                    .map_err(|status| CryptoError::Corruption(status.message().to_owned()))?;
+                if bundle.tenant_id != tenant_id || !bundle.wrapped_deks.contains_key(region) {
+                    break;
+                }
+                let raw_kek = bundle.kek_refs.get(region).ok_or_else(|| {
+                    CryptoError::Corruption("missing kek_ref for secret bundle region".into())
+                })?;
+                let current_kek = KekRef::new(raw_kek.as_str())?;
+                let raw_wrapped = bundle.wrapped_deks.get(region).ok_or_else(|| {
+                    CryptoError::Corruption("missing wrapped_dek for secret bundle region".into())
+                })?;
+                let current_wrapped = WrappedDek::new(raw_wrapped.clone())?;
+                let rewrapped = if &current_kek == new_kek_ref {
+                    dest_provider.rewrap(&current_kek, &current_wrapped).await?
+                } else {
+                    let source_provider = providers.resolve(region, &current_kek)?;
+                    let dek = source_provider
+                        .unwrap(&current_kek, &current_wrapped)
+                        .await?;
+                    dest_provider.wrap(new_kek_ref, &dek).await?
+                };
+                bundle
+                    .wrapped_deks
+                    .insert(region.to_owned(), rewrapped.into_bytes());
+                bundle
+                    .kek_refs
+                    .insert(region.to_owned(), new_kek_ref.as_str().to_owned());
+                bundle
+                    .validate()
+                    .map_err(|status| CryptoError::Corruption(status.message().to_owned()))?;
+
+                let changes = vec![(key.clone(), Some(bundle.encode_to_vec()))];
+                match commit_deploy_with_retry(&self.bulks, changes, rev).await {
+                    Ok(_) => {
+                        rewrapped_count += 1;
+                        break;
+                    }
+                    Err(CommitStepError::Conflict(head)) => {
+                        at = head;
+                    }
+                    Err(CommitStepError::Crypto(err)) => return Err(err),
+                }
+            }
+        }
+        Ok(rewrapped_count)
     }
 
     /// Generates a new 256-bit DEK, wraps it with `kek_ref`, and appends `active_version + 1`.
@@ -689,6 +798,125 @@ async fn commit_with_retry<B: Bulks>(
             Ok(rev) => return Ok(rev),
             Err(cdn::Error::Unavailable(reason)) if attempt < READ_ATTEMPTS => {
                 tracing::warn!(attempt, %reason, "tenant key commit failed; retrying");
+                tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
+                attempt += 1;
+            }
+            Err(cdn::Error::Conflict(head)) => return Err(CommitStepError::Conflict(head)),
+            Err(cdn::Error::Invalid(reason)) => {
+                return Err(CommitStepError::Crypto(CryptoError::InvalidInput(reason)));
+            }
+            Err(cdn::Error::Unavailable(reason)) => {
+                return Err(CommitStepError::Crypto(CryptoError::Unavailable(reason)));
+            }
+        }
+    }
+}
+
+fn is_worker_secret_key(key: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(key) else {
+        return false;
+    };
+    let mut parts = s.split('/');
+    matches!(
+        (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next()
+        ),
+        (
+            Some("worker"),
+            Some(worker_id),
+            Some("secrets"),
+            Some(ver),
+            None
+        ) if !worker_id.is_empty() && ver.parse::<u64>().is_ok_and(|v| v >= 1)
+    )
+}
+
+async fn list_deploy_with_retry(
+    client: &Client,
+    prefix: &[u8],
+    start_after: &[u8],
+) -> Result<crate::client::Page, CryptoError> {
+    let mut attempt = 1;
+    loop {
+        match client
+            .list(
+                QUICKSILVER,
+                QUICKSILVER,
+                deploy::NAMESPACE,
+                prefix,
+                start_after,
+                0,
+                0,
+            )
+            .await
+            .map_err(status_to_crypto)
+        {
+            Ok(page) => return Ok(page),
+            Err(CryptoError::Unavailable(_)) if attempt < READ_ATTEMPTS => {}
+            Err(err) => return Err(err),
+        }
+        tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
+        attempt += 1;
+    }
+}
+
+async fn read_deploy_key_with_retry(
+    client: &Client,
+    key: &[u8],
+    min_revision: u64,
+) -> Result<(Option<Vec<u8>>, u64), CryptoError> {
+    let mut attempt = 1;
+    loop {
+        let found: Pin<Box<dyn Future<Output = Result<Found, Status>> + Send + '_>> =
+            Box::pin(client.get(
+                QUICKSILVER,
+                QUICKSILVER,
+                deploy::NAMESPACE,
+                key,
+                min_revision,
+            ));
+        match found.await.map_err(status_to_crypto) {
+            Ok(found) if found.revision < min_revision => {
+                let err = CryptoError::Unavailable(format!(
+                    "answered at revision {}, below {min_revision}",
+                    found.revision
+                ));
+                if attempt >= READ_ATTEMPTS {
+                    return Err(err);
+                }
+            }
+            Ok(found) => return Ok((found.value, found.revision)),
+            Err(CryptoError::Unavailable(_)) if attempt < READ_ATTEMPTS => {}
+            Err(err) => return Err(err),
+        }
+        tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
+        attempt += 1;
+    }
+}
+
+async fn commit_deploy_with_retry<B: Bulks>(
+    bulks: &B,
+    changes: Changes,
+    expected: u64,
+) -> Result<u64, CommitStepError> {
+    let mut attempt = 1;
+    loop {
+        match bulks
+            .commit(
+                QUICKSILVER,
+                deploy::NAMESPACE,
+                changes.clone(),
+                Some(expected),
+            )
+            .await
+        {
+            Ok(rev) => return Ok(rev),
+            Err(cdn::Error::Unavailable(reason)) if attempt < READ_ATTEMPTS => {
+                tracing::warn!(attempt, %reason, "worker secret rewrap commit failed; retrying");
                 tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
                 attempt += 1;
             }

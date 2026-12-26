@@ -956,6 +956,79 @@ async fn check() -> Vec<String> {
     // An ownerless, unscheduled deployment can still activate to stop schedules.
     full.activate(cron_worker, "d-cron-stop").await.unwrap();
     trace.push("activation preconditions enforced".into());
+
+    // Deleting a Worker removes its secret bundles so a new owner can publish version 1.
+    let sec_worker = "w-del-sec";
+    let sec_key = deploy::secrets_key(sec_worker, 1).unwrap();
+    let old_bundle = deploy::WorkerSecretsBundle {
+        tenant_id: "tenant-a".into(),
+        worker_id: sec_worker.into(),
+        version: 1,
+        ciphertext: vec![1, 2, 3],
+        wrapped_deks: std::collections::BTreeMap::from([("eu".into(), vec![4, 5, 6])]),
+        kek_refs: std::collections::BTreeMap::from([("eu".into(), "sim://eu/k1".into())]),
+        home_region: "eu".into(),
+        pinned: true,
+        created_at_ms: 1,
+    };
+    api.commit(
+        bedrock_lib::datasets::capabilities::QUICKSILVER,
+        qs_ns,
+        vec![(
+            sec_key.clone(),
+            Some(prost::Message::encode_to_vec(&old_bundle)),
+        )],
+        None,
+    )
+    .await
+    .unwrap();
+    let deleted_rev = full.delete_worker(sec_worker).await.unwrap();
+    let after_delete = client
+        .get(
+            bedrock_lib::datasets::capabilities::QUICKSILVER,
+            bedrock_lib::datasets::capabilities::QUICKSILVER,
+            qs_ns,
+            &sec_key,
+            deleted_rev,
+        )
+        .await
+        .unwrap();
+    assert!(
+        after_delete.value.is_none(),
+        "delete_worker must remove worker secret bundles"
+    );
+    let new_owner_bundle = deploy::WorkerSecretsBundle {
+        tenant_id: "tenant-b".into(),
+        ..old_bundle
+    };
+    let repub_rev = api
+        .commit(
+            bedrock_lib::datasets::capabilities::QUICKSILVER,
+            qs_ns,
+            vec![(
+                sec_key.clone(),
+                Some(prost::Message::encode_to_vec(&new_owner_bundle)),
+            )],
+            Some(deleted_rev),
+        )
+        .await
+        .unwrap();
+    let repub_found = client
+        .get(
+            bedrock_lib::datasets::capabilities::QUICKSILVER,
+            bedrock_lib::datasets::capabilities::QUICKSILVER,
+            qs_ns,
+            &sec_key,
+            repub_rev,
+        )
+        .await
+        .unwrap();
+    let decoded = <deploy::WorkerSecretsBundle as prost::Message>::decode(
+        repub_found.value.unwrap().as_slice(),
+    )
+    .unwrap();
+    assert_eq!(decoded.tenant_id, "tenant-b");
+    trace.push("delete_worker cleared secret bundles".into());
     trace
 }
 

@@ -51,6 +51,8 @@ fn has_regional_scheme(raw: &str) -> bool {
 pub struct RegionKeyProviders {
     defaults: BTreeMap<String, Arc<dyn KeyProvider>>,
     prefixes: BTreeMap<String, BTreeMap<String, Arc<dyn KeyProvider>>>,
+    /// Optional explicit AWS region names authorized for a given Bedrock region (for example `"eu" -> {"eu-central-1"}`).
+    aws_regions: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl RegionKeyProviders {
@@ -93,6 +95,22 @@ impl RegionKeyProviders {
         self
     }
 
+    /// Authorizes `aws_region` ARN references under `bedrock_region` when their names differ.
+    pub fn with_aws_region(
+        mut self,
+        bedrock_region: impl Into<String>,
+        aws_region: impl Into<String>,
+    ) -> Self {
+        let aws_region = aws_region.into();
+        if !aws_region.is_empty() {
+            self.aws_regions
+                .entry(bedrock_region.into())
+                .or_default()
+                .insert(aws_region);
+        }
+        self
+    }
+
     /// Registers a BYOK or scheme/prefix-specific provider for `region`.
     ///
     /// When multiple prefixes match a [`KekRef`], the longest prefix wins.
@@ -123,10 +141,17 @@ impl RegionKeyProviders {
         }
         match kek_ref_region(kek_ref) {
             Some(ref_region) if ref_region != region => {
-                return Err(CryptoError::RegionDenied {
-                    worker: kek_ref.as_str().to_owned(),
-                    region: region.to_owned(),
-                });
+                let aws_allowed = kek_ref.as_str().starts_with("arn:aws:kms:")
+                    && self
+                        .aws_regions
+                        .get(region)
+                        .is_some_and(|allowed| allowed.contains(ref_region));
+                if !aws_allowed {
+                    return Err(CryptoError::RegionDenied {
+                        worker: kek_ref.as_str().to_owned(),
+                        region: region.to_owned(),
+                    });
+                }
             }
             Some(_) => {}
             None if has_regional_scheme(kek_ref.as_str()) => {
@@ -169,7 +194,7 @@ impl fmt::Debug for RegionKeyProviders {
 }
 
 fn default_kms_timeout_ms() -> u64 {
-    10_000
+    3_000
 }
 
 fn default_openbao_mount() -> String {
@@ -217,6 +242,9 @@ impl fmt::Debug for OpenBaoTomlConfig {
 /// TOML configuration for AWS KMS in one region (default or BYOK prefix-scoped).
 #[derive(Clone, Deserialize)]
 pub struct AwsKmsTomlConfig {
+    /// AWS region name for SigV4 and ARN validation when it differs from the Bedrock region key.
+    #[serde(default)]
+    pub aws_region: Option<String>,
     #[serde(default)]
     pub endpoint_override: Option<String>,
     pub access_key_id: String,
@@ -233,6 +261,7 @@ pub struct AwsKmsTomlConfig {
 impl fmt::Debug for AwsKmsTomlConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AwsKmsTomlConfig")
+            .field("aws_region", &self.aws_region)
             .field("endpoint_override", &self.endpoint_override)
             .field("access_key_id", &"[REDACTED]")
             .field("secret_access_key", &"[REDACTED]")
@@ -326,46 +355,33 @@ impl CryptoConfig {
 }
 
 #[cfg(not(madsim))]
-#[allow(clippy::disallowed_methods)]
-fn read_optional_file(path: &Option<PathBuf>, label: &str) -> Result<Option<Vec<u8>>, ConfigError> {
-    match path {
-        Some(p) => std::fs::read(p)
-            .map(Some)
-            .map_err(|e| ConfigError(format!("reading crypto {label} {}: {e}", p.display()))),
-        None => Ok(None),
-    }
-}
-
-#[cfg(not(madsim))]
 fn build_toml_providers(
     openbao: &BTreeMap<String, OpenBaoTomlConfig>,
     aws_kms: &BTreeMap<String, AwsKmsTomlConfig>,
 ) -> Result<Arc<RegionKeyProviders>, ConfigError> {
     let mut router = RegionKeyProviders::new();
     for (region, cfg) in openbao {
-        let tls_ca_pem = read_optional_file(&cfg.tls_ca_file, "tls_ca_file")?;
-        let tls_client_cert_pem =
-            read_optional_file(&cfg.tls_client_cert_file, "tls_client_cert_file")?;
-        let tls_client_key_pem =
-            read_optional_file(&cfg.tls_client_key_file, "tls_client_key_file")?
-                .map(Zeroizing::new);
         let provider = super::openbao::OpenBaoTransit::new(super::openbao::OpenBaoTransitConfig {
             region: region.clone(),
             addr: cfg.addr.clone(),
             mount: cfg.mount.clone(),
             token: cfg.token.clone().map(Zeroizing::new),
             token_file: cfg.token_file.clone(),
-            tls_ca_pem,
-            tls_client_cert_pem,
-            tls_client_key_pem,
+            tls_ca_pem: None,
+            tls_client_cert_pem: None,
+            tls_client_key_pem: None,
+            tls_ca_file: cfg.tls_ca_file.clone(),
+            tls_client_cert_file: cfg.tls_client_cert_file.clone(),
+            tls_client_key_file: cfg.tls_client_key_file.clone(),
             timeout: Duration::from_millis(cfg.timeout_ms),
         })
         .map_err(|e| ConfigError(format!("crypto.openbao.{region}: {e}")))?;
         router = router.with_region(region.clone(), Arc::new(provider));
     }
     for (region, cfg) in aws_kms {
+        let aws_region = cfg.aws_region.as_deref().unwrap_or(region.as_str());
         let provider = super::aws_kms::AwsKmsProvider::new(super::aws_kms::AwsKmsConfig {
-            region: region.clone(),
+            region: aws_region.to_owned(),
             endpoint_override: cfg.endpoint_override.clone(),
             access_key_id: Zeroizing::new(cfg.access_key_id.clone()),
             secret_access_key: Zeroizing::new(cfg.secret_access_key.clone()),
@@ -374,10 +390,12 @@ fn build_toml_providers(
         })
         .map_err(|e| ConfigError(format!("crypto.aws_kms.{region}: {e}")))?;
         let provider: Arc<dyn KeyProvider> = Arc::new(provider);
+        router = router.with_aws_region(region.clone(), aws_region.to_owned());
         if let Some(prefix) = &cfg.prefix {
             router = router.with_prefix(region.clone(), prefix.clone(), provider);
         } else if openbao.contains_key(region) {
-            router = router.with_prefix(region.clone(), format!("arn:aws:kms:{region}:"), provider);
+            router =
+                router.with_prefix(region.clone(), format!("arn:aws:kms:{aws_region}:"), provider);
         } else {
             router = router.with_region(region.clone(), provider);
         }

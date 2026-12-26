@@ -41,6 +41,9 @@ use crate::runtime::{Error, Event, ExecutionSpec, Executor, Instance};
 
 /// An actor with no event for this long sleeps.
 pub const IDLE: Duration = Duration::from_secs(10);
+/// Bounds KMS unwrap during wake below Gateway's 5 s control deadline so one tenant's hanging KMS
+/// fails only that tenant instead of tripping the Compute host's circuit breaker.
+const WAKE_CRYPTO_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Where an actor's slots are.
 #[async_trait]
@@ -326,6 +329,9 @@ impl ActorHost {
                     if matches {
                         let awake = current.take().expect("matched awake actor");
                         awake.actor_keys.clear_subkeys();
+                        if let Some(storage) = awake.storage() {
+                            storage.evict_crypto_state();
+                        }
                         count = 1;
                         let storage = awake.stop().await;
                         if let Some(storage) = &storage {
@@ -427,10 +433,30 @@ impl Inner {
     ) -> Result<Arc<Awake>, Error> {
         let started = bedrock_lib::monotonic_now();
         let (slots, version) = self.placement.slots(actor).await?;
-        let (writer_res, keys_res) = tokio::join!(
-            Writer::open(self.volume.clone(), actor.clone(), slots, version),
-            self.crypto.unwrap_for_actor_at(actor, min_revision),
-        );
+        let writer_fut = Writer::open(self.volume.clone(), actor.clone(), slots, version);
+        let crypto_fut = async {
+            tokio::time::timeout(
+                WAKE_CRYPTO_TIMEOUT,
+                self.crypto.unwrap_for_actor_at(actor, min_revision),
+            )
+            .await
+            .unwrap_or_else(|_| Err(CryptoError::Unavailable("KMS unwrap timed out".into())))
+        };
+        tokio::pin!(writer_fut, crypto_fut);
+        let (writer_res, keys_res) = tokio::select! {
+            writer_res = &mut writer_fut => match writer_res {
+                Err(vol_err) => {
+                    self.placement.failed(actor, version, &vol_err);
+                    return Err(match vol_err {
+                        // As when the actor is awake (#243).
+                        volume::Error::WrongKind => crate::sandbox::no_namespace(&actor.namespace),
+                        error => error.into(),
+                    });
+                }
+                Ok(writer) => (Ok(writer), crypto_fut.await),
+            },
+            keys_res = &mut crypto_fut => (writer_fut.await, keys_res),
+        };
         let storage = match (writer_res, keys_res) {
             (Ok(writer), Ok(keys)) => Storage::new(writer, keys),
             (Ok(writer), Err(crypto_err)) => {

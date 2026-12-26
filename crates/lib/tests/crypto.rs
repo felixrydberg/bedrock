@@ -174,14 +174,6 @@ async fn aead_rejects_aad_mismatches() {
             ],
         ),
         (
-            Aad::kv_event("ns1", 10, v1),
-            vec![
-                Aad::kv_event("ns2", 10, v1),
-                Aad::kv_event("ns1", 11, v1),
-                Aad::kv_event("ns1", 10, v2),
-            ],
-        ),
-        (
             Aad::worker_secret("t1", "w1", 5, "us-east-1", false),
             vec![
                 Aad::worker_secret("t2", "w1", 5, "us-east-1", false),
@@ -205,16 +197,6 @@ async fn aead_rejects_aad_mismatches() {
         (
             Aad::actor_meta("id", b"k", v1),
             vec![Aad::kv_value("id", b"k", v1)],
-        ),
-        (
-            Aad::analytics_wal("t1", "d1", 1, 7, v1),
-            vec![
-                Aad::analytics_wal("t2", "d1", 1, 7, v1),
-                Aad::analytics_wal("t1", "d2", 1, 7, v1),
-                Aad::analytics_wal("t1", "d1", 2, 7, v1),
-                Aad::analytics_wal("t1", "d1", 1, 8, v1),
-                Aad::analytics_wal("t1", "d1", 1, 7, v2),
-            ],
         ),
     ];
 
@@ -644,11 +626,6 @@ async fn dek_cache_scopes_isolate_identical_tenant_region_version_keys() {
     release.notify_one();
     assert_eq!(ws_inflight.await.unwrap().unwrap().as_bytes(), &[0x33; 32]);
     assert!(cache.get(tenant, "us-east-1", ver).is_none());
-
-    // evict_all clears both scopes.
-    cache.insert(tenant, "us-east-1", ver, Dek::from_bytes([0x11; 32]));
-    cache.evict_all();
-    assert!(cache.is_empty());
 }
 
 #[tokio::test]
@@ -721,30 +698,6 @@ async fn dek_cache_eviction_prevents_stale_inflight_repopulation() {
     let result = leader.await.unwrap();
     assert!(matches!(result, Err(CryptoError::Revoked { .. })));
     assert!(cache.get("t1", "us", ver).is_none());
-
-    // evict_all clears cached entries and rejects in-flight loads.
-    let started = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let started_tx = started.clone();
-    let release_rx = release.clone();
-    let cache_task = cache.clone();
-    let leader = tokio::spawn(async move {
-        cache_task
-            .get_or_load("t2", "eu", ver, "sim", || async move {
-                started_tx.notify_one();
-                release_rx.notified().await;
-                Ok(Dek::from_bytes([0xdd; 32]))
-            })
-            .await
-    });
-    started.notified().await;
-    cache.evict_all();
-    release.notify_one();
-    assert!(matches!(
-        leader.await.unwrap(),
-        Err(CryptoError::Unavailable(_))
-    ));
-    assert!(cache.is_empty());
 }
 
 #[tokio::test]

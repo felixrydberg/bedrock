@@ -56,17 +56,6 @@ impl Aad {
         )
     }
 
-    pub fn kv_event(namespace_id: &str, revision: u64, key_version: KeyVersion) -> Self {
-        encode_aad(
-            b"kv_event",
-            &[
-                namespace_id.as_bytes(),
-                &revision.to_be_bytes(),
-                &key_version.get().to_be_bytes(),
-            ],
-        )
-    }
-
     pub fn worker_secret(
         tenant_id: &str,
         worker_id: &str,
@@ -82,25 +71,6 @@ impl Aad {
                 &version.to_be_bytes(),
                 home_region.as_bytes(),
                 &[u8::from(pinned)],
-            ],
-        )
-    }
-
-    pub fn analytics_wal(
-        tenant_id: &str,
-        dataset_id: &str,
-        epoch: u64,
-        seq: u64,
-        key_version: KeyVersion,
-    ) -> Self {
-        encode_aad(
-            b"analytics_wal",
-            &[
-                tenant_id.as_bytes(),
-                dataset_id.as_bytes(),
-                &epoch.to_be_bytes(),
-                &seq.to_be_bytes(),
-                &key_version.get().to_be_bytes(),
             ],
         )
     }

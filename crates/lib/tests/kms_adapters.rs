@@ -587,6 +587,9 @@ fn configs_redact_secrets_in_debug() {
         tls_ca_pem: Some(b"ca-cert-bytes".to_vec()),
         tls_client_cert_pem: Some(b"client-cert-bytes".to_vec()),
         tls_client_key_pem: Some(Zeroizing::new(b"PRIVATE-KEY-SECRET".to_vec())),
+        tls_ca_file: None,
+        tls_client_cert_file: None,
+        tls_client_key_file: None,
         timeout: Duration::from_secs(5),
     };
     let bao_dbg = format!("{bao_cfg:?}");
@@ -897,6 +900,9 @@ mod http_tests {
             tls_ca_pem: None,
             tls_client_cert_pem: None,
             tls_client_key_pem: None,
+            tls_ca_file: None,
+            tls_client_cert_file: None,
+            tls_client_key_file: None,
             timeout: Duration::from_secs(5),
         })
         .unwrap();
@@ -1305,6 +1311,9 @@ mod http_tests {
             tls_ca_pem: None,
             tls_client_cert_pem: None,
             tls_client_key_pem: None,
+            tls_ca_file: None,
+            tls_client_cert_file: None,
+            tls_client_key_file: None,
             timeout: Duration::from_secs(5),
         })
         .unwrap();
@@ -1381,6 +1390,9 @@ mod http_tests {
             tls_ca_pem: Some(ca_a_pem.as_bytes().to_vec()),
             tls_client_cert_pem: Some(client_cert_a.as_bytes().to_vec()),
             tls_client_key_pem: Some(Zeroizing::new(client_key_a.as_bytes().to_vec())),
+            tls_ca_file: None,
+            tls_client_cert_file: None,
+            tls_client_key_file: None,
             timeout: Duration::from_secs(5),
         })
         .unwrap();
@@ -1400,6 +1412,9 @@ mod http_tests {
             tls_ca_pem: Some(ca_b_pem.as_bytes().to_vec()),
             tls_client_cert_pem: Some(client_cert_a.as_bytes().to_vec()),
             tls_client_key_pem: Some(Zeroizing::new(client_key_a.as_bytes().to_vec())),
+            tls_ca_file: None,
+            tls_client_cert_file: None,
+            tls_client_key_file: None,
             timeout: Duration::from_secs(5),
         })
         .unwrap();
@@ -1418,6 +1433,9 @@ mod http_tests {
             tls_ca_pem: Some(ca_a_pem.as_bytes().to_vec()),
             tls_client_cert_pem: None,
             tls_client_key_pem: None,
+            tls_ca_file: None,
+            tls_client_cert_file: None,
+            tls_client_key_file: None,
             timeout: Duration::from_secs(5),
         })
         .unwrap();
@@ -1436,6 +1454,9 @@ mod http_tests {
             tls_ca_pem: Some(ca_a_pem.as_bytes().to_vec()),
             tls_client_cert_pem: Some(client_cert_b.as_bytes().to_vec()),
             tls_client_key_pem: Some(Zeroizing::new(client_key_b.as_bytes().to_vec())),
+            tls_ca_file: None,
+            tls_client_cert_file: None,
+            tls_client_key_file: None,
             timeout: Duration::from_secs(5),
         })
         .unwrap();
@@ -1458,6 +1479,9 @@ mod http_tests {
             tls_ca_pem: None,
             tls_client_cert_pem: None,
             tls_client_key_pem: None,
+            tls_ca_file: None,
+            tls_client_cert_file: None,
+            tls_client_key_file: None,
             timeout: Duration::from_secs(5),
         };
 
@@ -1661,6 +1685,9 @@ mod http_tests {
             tls_ca_pem: None,
             tls_client_cert_pem: None,
             tls_client_key_pem: None,
+            tls_ca_file: None,
+            tls_client_cert_file: None,
+            tls_client_key_file: None,
             timeout: Duration::from_secs(5),
         })
         .unwrap();
@@ -1696,5 +1723,105 @@ mod http_tests {
         }
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn openbao_reloads_renewed_mtls_client_certificate() {
+        let (ca_a, ca_a_pem) = make_ca();
+        let (ca_b, _ca_b_pem) = make_ca();
+        let (server_cert_a, server_key_a) = issue_cert(&ca_a, ExtendedKeyUsagePurpose::ServerAuth);
+        let (client_cert_a, client_key_a) = issue_cert(&ca_a, ExtendedKeyUsagePurpose::ClientAuth);
+        let (client_cert_b, client_key_b) = issue_cert(&ca_b, ExtendedKeyUsagePurpose::ClientAuth);
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.pem");
+        let cert_path = dir.path().join("client.crt");
+        let key_path = dir.path().join("client.key");
+        // Test setup: write temporary mTLS files to exercise live certificate reload.
+        #[allow(clippy::disallowed_methods)]
+        {
+            std::fs::write(&ca_path, &ca_a_pem).unwrap();
+            std::fs::write(&cert_path, &client_cert_b).unwrap();
+            std::fs::write(&key_path, &client_key_b).unwrap();
+        }
+
+        let state = MockState::new();
+        let app = Router::new()
+            .route("/v1/{mount}/{op}/{key}", post(bao_handler))
+            .with_state(state);
+        let acceptor = make_mtls_acceptor(&ca_a_pem, &server_cert_a, &server_key_a);
+        let (addr, server) = spawn_mtls_mock(app, acceptor).await;
+
+        let provider = OpenBaoTransit::new(OpenBaoTransitConfig {
+            region: "eu-central-1".into(),
+            addr,
+            mount: "transit".into(),
+            token: Some(Zeroizing::new("s.mtls-reload".into())),
+            token_file: None,
+            tls_ca_pem: None,
+            tls_client_cert_pem: None,
+            tls_client_key_pem: None,
+            tls_ca_file: Some(ca_path),
+            tls_client_cert_file: Some(cert_path.clone()),
+            tls_client_key_file: Some(key_path.clone()),
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let kek = KekRef::new("openbao://eu-central-1/transit/bedrock-kek").unwrap();
+        let dek = Dek::from_bytes([0xb4; 32]);
+
+        assert!(matches!(
+            provider.wrap(&kek, &dek).await,
+            Err(CryptoError::Unavailable(_))
+        ));
+
+        // Replace client cert/key on disk with trusted credentials; next call reloads live.
+        #[allow(clippy::disallowed_methods)]
+        {
+            std::fs::write(&cert_path, &client_cert_a).unwrap();
+            std::fs::write(&key_path, &client_key_a).unwrap();
+        }
+        let wrapped = provider.wrap(&kek, &dek).await.unwrap();
+        assert_eq!(
+            provider.unwrap(&kek, &wrapped).await.unwrap().as_bytes(),
+            dek.as_bytes()
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn crypto_config_maps_bedrock_region_to_aws_region() {
+        let cfg: bedrock_lib::crypto::CryptoConfig = serde_json::from_value(serde_json::json!({
+            "openbao": {
+                "eu": {
+                    "addr": "https://bao.eu.internal",
+                    "token": "s.valid"
+                }
+            },
+            "aws_kms": {
+                "eu": {
+                    "aws_region": "eu-central-1",
+                    "access_key_id": "AKIA",
+                    "secret_access_key": "SECRET"
+                }
+            }
+        }))
+        .unwrap();
+        let providers = cfg.build_for_region("eu").unwrap();
+        let eu_aws = KekRef::new("arn:aws:kms:eu-central-1:123456789012:key/k1").unwrap();
+        let eu_bao = KekRef::new("openbao://eu/transit/bedrock-kek").unwrap();
+        let us_aws = KekRef::new("arn:aws:kms:us-east-1:123456789012:key/k1").unwrap();
+        assert_eq!(
+            providers.resolve("eu", &eu_aws).unwrap().provider_name(),
+            "aws-kms"
+        );
+        assert_eq!(
+            providers.resolve("eu", &eu_bao).unwrap().provider_name(),
+            "openbao"
+        );
+        assert!(matches!(
+            providers.resolve("eu", &us_aws),
+            Err(CryptoError::RegionDenied { .. })
+        ));
     }
 }

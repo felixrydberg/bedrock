@@ -3134,3 +3134,194 @@ async fn kv_cleanup_defers_on_kms_unavailable_and_retries_after_recovery() {
     assert_eq!(compact_rep.code, 0, "{}", compact_rep.message);
     wait_for_absent(&states, &key, b"d/k_exp").await;
 }
+
+#[tokio::test]
+async fn redirect_returns_immediately_when_kms_unwrap_hangs() {
+    let env = Env::new("tenant-a", "eu").await;
+    let (states, placement) = start_volume_slots().await;
+    let actor = pb::Actor {
+        namespace: "ns-redir".into(),
+        id: "eu_bbbbbbbbbbbbbbbbbbbbbbbbba".into(),
+        kind: Kind::Do as i32,
+    };
+    let key = (actor.namespace.clone(), actor.id.clone());
+    for state in &states {
+        let mut guard = state.lock().unwrap();
+        let slot = guard.actors.entry(key.clone()).or_default();
+        slot.reserved = 5;
+        slot.epoch = 5;
+        slot.released = false;
+        slot.holder = Some(pb::Holder {
+            cell: "eu-1a".into(),
+            host: "other-host".into(),
+        });
+    }
+
+    let entered = Arc::new(Notify::new());
+    let never_release = Arc::new(Notify::new());
+    let gated = Arc::new(GatedUnwrapProvider {
+        inner: env.sim.clone(),
+        gate_on_call: 1,
+        calls: AtomicUsize::new(0),
+        entered: entered.clone(),
+        release: never_release,
+    });
+    let resolver = Arc::new(TenantKeyResolver::new(
+        env.qs.client.clone(),
+        Arc::new(DekCache::new(DekCacheConfig::default())),
+        Arc::new(RegionKeyProviders::from(BTreeMap::from([(
+            "eu".into(),
+            gated as Arc<dyn KeyProvider>,
+        )]))),
+    ));
+    let crypto = Arc::new(ActorCrypto::new(
+        resolver,
+        Arc::new(StaticTenant {
+            tenant_id: "tenant-a".into(),
+            region: "eu".into(),
+        }),
+    ));
+    let exec = Arc::new(StorageCaptureExecutor {
+        storages: Arc::new(Mutex::new(BTreeMap::new())),
+    });
+    let host = make_host(&env.qs.admin, placement, crypto, exec.clone(), exec);
+
+    let res = tokio::time::timeout(Duration::from_millis(500), host.acquire(&actor))
+        .await
+        .expect("redirect must not wait for a hanging KMS unwrap");
+    assert!(
+        matches!(res, Err(Error::Redirect(ref h)) if h.host == "other-host"),
+        "expected Redirect to other-host, got {res:?}"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_values_moved_to_another_page_or_actor_are_refused() {
+    let env = Env::new("tenant-a", "eu").await;
+    let (states, placement) = start_volume_slots().await;
+    let crypto = Arc::new(ActorCrypto::new(
+        env.resolver.clone(),
+        Arc::new(StaticTenant {
+            tenant_id: "tenant-a".into(),
+            region: "eu".into(),
+        }),
+    ));
+    let open = || {
+        let storages = Arc::new(Mutex::new(BTreeMap::new()));
+        let exec = Arc::new(StorageCaptureExecutor {
+            storages: storages.clone(),
+        });
+        (
+            make_host(
+                &env.qs.admin,
+                placement.clone(),
+                crypto.clone(),
+                exec.clone(),
+                exec,
+            ),
+            storages,
+        )
+    };
+    let actor = |namespace: &str, id: &str| pb::Actor {
+        namespace: namespace.into(),
+        id: id.into(),
+        kind: Kind::Do as i32,
+    };
+    let fill = "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+        WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 400)
+        INSERT INTO t SELECT n, printf('%0200d', n) FROM c;";
+    let read = "SELECT sum(length(body)) FROM t";
+    let id = "eu_ccccccccccccccccccccccccca";
+    let other = "eu_ddddddddddddddddddddddddda";
+
+    // (label, namespace, target_key, source_actor, source_key, expect_ok)
+    let cases = [
+        (
+            "nothing moved",
+            "ns0",
+            1u32.to_be_bytes().to_vec(),
+            ("ns0", id),
+            1u32.to_be_bytes().to_vec(),
+            true,
+        ),
+        (
+            "page 2 over page 1",
+            "ns1",
+            1u32.to_be_bytes().to_vec(),
+            ("ns1", id),
+            2u32.to_be_bytes().to_vec(),
+            false,
+        ),
+        (
+            "another actor's page 1",
+            "ns2",
+            1u32.to_be_bytes().to_vec(),
+            ("ns2", other),
+            1u32.to_be_bytes().to_vec(),
+            false,
+        ),
+        (
+            "another actor's size metadata",
+            "ns3",
+            SIZE_KEY.to_vec(),
+            ("ns3", other),
+            SIZE_KEY.to_vec(),
+            false,
+        ),
+    ];
+    for (what, namespace, to, from_actor, from, expect_ok) in cases {
+        for a in [actor(namespace, id), actor(from_actor.0, from_actor.1)] {
+            let (host, storages) = open();
+            if states[0]
+                .lock()
+                .unwrap()
+                .actors
+                .get(&(a.namespace.clone(), a.id.clone()))
+                .is_some_and(|s| !s.kv.is_empty())
+            {
+                continue;
+            }
+            host.acquire(&a).await.unwrap();
+            let storage = storages.lock().unwrap()[&a.id].clone();
+            storage
+                .sql(move |tx| tx.execute_batch(fill))
+                .await
+                .unwrap()
+                .unwrap();
+            wait_for_key(
+                &states,
+                &(a.namespace.clone(), a.id.clone()),
+                &1u32.to_be_bytes(),
+            )
+            .await;
+            wait_for_key(&states, &(a.namespace.clone(), a.id.clone()), SIZE_KEY).await;
+            host.evict_tenant_region("tenant-a", "eu").await;
+        }
+        for state in &states {
+            let mut guard = state.lock().unwrap();
+            let bytes = guard.actors[&(from_actor.0.to_owned(), from_actor.1.to_owned())].kv
+                [from.as_slice()]
+            .clone();
+            let target = guard
+                .actors
+                .get_mut(&(namespace.to_owned(), id.to_owned()))
+                .unwrap();
+            target.kv.insert(to.clone(), bytes);
+        }
+        let (host, storages) = open();
+        host.acquire(&actor(namespace, id)).await.unwrap();
+        let storage = storages.lock().unwrap()[id].clone();
+        let got = storage
+            .sql(move |tx| tx.query_row(read, [], |r| r.get::<_, i64>(0)))
+            .await;
+        if expect_ok {
+            assert_eq!(got.unwrap().unwrap(), 80_000, "{what}");
+        } else {
+            assert!(
+                matches!(&got, Err(volume::Error::Rpc(status)) if status.code() == Code::DataLoss),
+                "{what}: expected DataLoss, got {got:?}"
+            );
+        }
+        host.evict_tenant_region("tenant-a", "eu").await;
+    }
+}
