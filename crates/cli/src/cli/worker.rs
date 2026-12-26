@@ -29,7 +29,7 @@ pub enum Worker {
     /// A Worker's active deployment, hostnames, cron actor and deployments, oldest first
     Get { worker: String },
     /// Uploads a script, assets or both as a new deployment and serves it, at `{worker}.{the Gateway's domain}`. With the
-    /// ID of an earlier deployment, serves that one again: a rollback
+    /// ID of an earlier deployment, serves that one again: a rollback, which leaves the queues it consumes as they are
     Deploy(Box<Upload>),
     /// Deletes a Worker: its hostnames, cron actor and every deployment. Its Durable Objects stay, and so do the queues it
     /// consumes, listed as `still_consumer_of`: they keep naming it as their consumer
@@ -147,7 +147,10 @@ pub async fn workers(
                 return deploy(cluster, *upload, acting).await;
             };
             let worker = &upload.worker;
-            check_owner(cluster, worker, tenant).await?;
+            check_owner(cluster, worker, tenant.clone()).await?;
+            if let Some(tenant) = tenant {
+                check_deployment_owner(cluster, id, &tenant).await?;
+            }
             let revision = cluster.deployer()?.activate(worker, id).await?;
             let body =
                 json!({ "worker": worker, "deployment": id, "active": true, "revision": revision });
@@ -175,6 +178,15 @@ async fn check_owner(cluster: &Cluster, worker: &str, tenant: Option<String>) ->
     if let Some(tenant) = tenant {
         let workers = summaries(&records(cluster).await?);
         belongs(worker, workers.get(worker), &tenant)?;
+    }
+    Ok(())
+}
+
+/// A record's owner never changes, so what this finds still holds at a later commit.
+async fn check_deployment_owner(cluster: &Cluster, id: &str, tenant: &str) -> Result<()> {
+    let (_, record) = stored(cluster, id).await?;
+    if record.owner != tenant {
+        return Err(format!("deployment {id} is not tenant {tenant}'s").into());
     }
     Ok(())
 }
@@ -209,7 +221,8 @@ pub(super) fn oldest_first(mut rows: Vec<Row>) -> Vec<Row> {
     rows
 }
 
-/// Each Worker that has a deployment, hostname, active pointer or cron actor.
+/// Each Worker that has a deployment, hostname, active pointer or cron actor. Its tenant is its active deployment's, or
+/// without one any deployment's.
 pub(super) fn summaries(rows: &[Row]) -> BTreeMap<String, Value> {
     let mut workers = BTreeMap::new();
     for row in rows.iter().filter(|row| !row.deleted()) {
@@ -229,6 +242,15 @@ pub(super) fn summaries(rows: &[Row]) -> BTreeMap<String, Value> {
             pointer => *pointer = row.value.clone(),
         }
         if row.tenant.is_some() {
+            entry["tenant"] = json!(row.tenant);
+        }
+    }
+    for row in rows.iter().filter(|row| row.kind == "deployment") {
+        let worker = row.value["worker"].as_str();
+        if let Some(entry) = worker.and_then(|worker| workers.get_mut(worker))
+            && row.tenant.is_some()
+            && entry["active"] == row.id()
+        {
             entry["tenant"] = json!(row.tenant);
         }
     }
@@ -254,7 +276,11 @@ async fn create(
         let id = named(&rows, "queue", tenant, queue)?;
         let row = (rows.iter()).find(|r| r.kind == "queue" && Some(r.id()) == id.as_deref());
         if let Some(row) = row {
-            only_consumer(queue, &row.value, &upload.worker)?;
+            only_consumer(
+                queue,
+                row.value["consumer"]["worker"].as_str(),
+                &upload.worker,
+            )?;
         }
     }
     let mut created = Vec::new();
@@ -295,9 +321,9 @@ async fn request(
     }
 }
 
-/// Refuses a queue, by its record, that another Worker consumes.
-fn only_consumer(queue: &str, record: &Value, worker: &str) -> Result<()> {
-    match record["consumer"]["worker"].as_str() {
+/// Refuses a queue whose consumer, `now`, is another Worker.
+fn only_consumer(queue: &str, now: Option<&str>, worker: &str) -> Result<()> {
+    match now {
         Some(other) if other != worker => {
             Err(format!("queue {queue} already has the consumer {other}").into())
         }
@@ -305,68 +331,56 @@ fn only_consumer(queue: &str, record: &Value, worker: &str) -> Result<()> {
     }
 }
 
-/// Sends the queue's messages to `worker`, with `consumer`'s settings.
-async fn consume(
-    cluster: &Cluster,
-    consumer: &Consumer,
-    worker: &str,
-    tenant: &str,
-    key: &Option<String>,
-) -> Result<()> {
+/// Sends the queue's messages to `worker`, with `consumer`'s settings, and keeps the rest of the queue as it is.
+async fn consume(cluster: &Cluster, consumer: &Consumer, worker: &str, tenant: &str) -> Result<()> {
     let queue = &consumer.queue;
     let id = resource(cluster, "queue", tenant, queue).await?;
-    let dead_letters = match &consumer.dead_letter_queue {
+    let dead_letter_queue = match &consumer.dead_letter_queue {
         Some(name) => resource(cluster, "queue", tenant, name).await?,
         None => String::new(),
     };
-    let (_, rows) = cluster.rows(QUICKSILVER, actors::NAMESPACE, "").await?;
-    let row = rows
-        .iter()
-        .find(|row| row.kind == "queue" && row.id() == id);
-    let now = &row.ok_or_else(|| format!("queue {queue} is gone"))?.value;
-    only_consumer(queue, now, worker)?;
     let default = queue::Consumer::new(worker);
-    let seconds = (consumer.max_batch_timeout).unwrap_or(default.max_batch_timeout_s);
-    let wanted = json!({
-        "worker": worker,
-        "max_batch_size": consumer.max_batch_size.unwrap_or(default.max_batch_size),
-        "max_batch_timeout_s": seconds,
-        "max_retries": consumer.max_retries.unwrap_or(default.max_retries),
-        "retry_delay_s": consumer.retry_delay.unwrap_or(default.retry_delay_s),
-        "dead_letter_queue": dead_letters,
-    });
-    if now["consumer"] == wanted {
-        return Ok(());
-    }
-    // A replacement of the whole record, so with what it has.
-    let body = json!({
-        "queue_name": now["name"],
-        "settings": {
-            "delivery_delay": now["delivery_delay_s"],
-            "message_retention_period": now["retention_s"],
-        },
-        "consumer": {
-            "script_name": worker,
-            "dead_letter_queue": dead_letters,
-            "settings": {
-                "batch_size": wanted["max_batch_size"],
-                "max_wait_time_ms": seconds.saturating_mul(1000),
-                "max_retries": wanted["max_retries"],
-                "retry_delay": wanted["retry_delay_s"],
-            },
-        },
-    });
-    let path = format!("queues/{id}");
+    let wanted = queue::Consumer {
+        max_batch_size: consumer.max_batch_size.unwrap_or(default.max_batch_size),
+        max_batch_timeout_s: (consumer.max_batch_timeout).unwrap_or(default.max_batch_timeout_s),
+        max_retries: consumer.max_retries.unwrap_or(default.max_retries),
+        retry_delay_s: consumer.retry_delay.unwrap_or(default.retry_delay_s),
+        dead_letter_queue,
+        ..default
+    };
     let mut tries = 1;
-    while let Err(error) = request(cluster, Method::PUT, &path, tenant, &body, key).await {
-        // One created just now may not have reached the replica that answered.
+    loop {
+        let (was, _) = queue::read(&cluster.client, &id, 0).await?;
+        let error = match was {
+            Some(was) => {
+                let now = was
+                    .consumer
+                    .as_ref()
+                    .map(|consumer| consumer.worker.as_str());
+                only_consumer(queue, now, worker)?;
+                let record = queue::Queue {
+                    consumer: Some(wanted.clone()),
+                    ..was.clone()
+                };
+                if record == was {
+                    return Ok(());
+                }
+                // Not through the Gateway, whose API replaces whatever is there by then.
+                let writes = cluster.writes();
+                match queue::update(&cluster.client, &writes, &id, &record, Some(&was)).await {
+                    Ok(()) => return Ok(()),
+                    Err(error) => error.to_string(),
+                }
+            }
+            // One created just now may not have reached the replica that answered.
+            None => format!("queue {queue} is gone"),
+        };
         if tries == TRIES {
-            return Err(format!("consuming queue {queue}: {error}").into());
+            return Err(error.into());
         }
         tries += 1;
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    Ok(())
 }
 
 /// The modules of Node's library, which workerd has with and without `node:`.
@@ -472,6 +486,9 @@ pub(super) fn check(
     if let Some(name) = bound.find(|name| !names.insert(*name)) {
         return Err(format!("{name} is the name of two bindings or variables"));
     }
+    if !settings.crons.is_empty() && upload.script.is_none() {
+        return Err("a cron schedule needs a script to run".into());
+    }
     let date = &settings.compatibility_date;
     if deploy::is_date(date) && date.as_str() > today {
         return Err(format!("the compatibility date {date} is in the future"));
@@ -492,8 +509,11 @@ pub(super) fn reachable(worker: &str) -> bool {
 pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Result<Answer> {
     let wrangler = upload.wrangler.take();
     let worker = upload.worker.clone();
-    let existing = summaries(&records(cluster).await?).remove(&worker);
+    let rows = records(cluster).await?;
+    let existing = summaries(&rows).remove(&worker);
     belongs(&worker, existing.as_ref(), &tenant)?;
+    let serving = existing.as_ref().and_then(|found| found["active"].as_str());
+    let activate = !upload.upload_only && activates(&rows, &worker, serving, upload.id.as_deref())?;
     if existing.is_none() && !reachable(&worker) {
         return Err(format!("no hostname can name the Worker {worker}: use up to 63 lowercase letters, digits, '-' and '_'").into());
     }
@@ -562,11 +582,11 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
     let mut namespaces = BTreeMap::new();
     for (kind, pairs) in classes {
         for (name, class) in pairs {
-            let id = actor::namespace(cluster, &tenant, &worker, &class, kind).await?;
+            let (id, region) = actor::namespace(cluster, &tenant, &worker, &class, kind).await?;
             namespaces.insert(class, id.clone());
             let mut binding = Binding {
                 name,
-                region: region.clone(),
+                region,
                 ..Default::default()
             };
             match kind {
@@ -610,18 +630,26 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
         },
         files: &files,
         wait: None,
-        activate: !upload.upload_only,
+        activate,
     };
     let revision = (cluster.deployer()?.deploy(request).await)
         .map_err(|e| format!("deployment {id}: {e}; repeat it with --id {id}"))?;
     // Not before: a message sent to a Worker that is not there uses up its retries.
+    let mut failed = BTreeMap::new();
     for consumer in &consumers {
-        consume(cluster, consumer, &worker, &tenant, &upload.key).await?;
+        if let Err(error) = consume(cluster, consumer, &worker, &tenant).await {
+            failed.insert(&consumer.queue, error.to_string());
+        }
+    }
+    if !failed.is_empty() {
+        eprintln!(
+            "error: {worker} is live but does not consume every queue; finish with `deploy --id {id}`"
+        );
     }
     let body = json!({
         "worker": worker,
         "deployment": id,
-        "active": !upload.upload_only,
+        "active": activate || serving == Some(id.as_str()),
         "files": files.iter().map(|f| json!({
             "path": f.path,
             "sha256": f.sha256.to_string(),
@@ -631,9 +659,34 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
         "created": created,
         "ignored": ignored,
         "actor_namespaces": namespaces,
+        "failed_consumers": failed,
         "revision": revision,
     });
-    Ok(body.into())
+    Ok(Answer {
+        ok: failed.is_empty(),
+        ..body.into()
+    })
+}
+
+/// Whether a deploy as `id`, given to repeat one, still has to activate it while `serving` is active. A deployment that
+/// another has replaced since is refused: the repeat would bring back its code and its queue settings.
+pub(super) fn activates(
+    rows: &[Row],
+    worker: &str,
+    serving: Option<&str>,
+    id: Option<&str>,
+) -> std::result::Result<bool, String> {
+    let (Some(serving), Some(id)) = (serving, id) else {
+        return Ok(true);
+    };
+    let live =
+        |row: &Row| row.kind == "deployment" && row.id() == id && row.value["state"] == "live";
+    match rows.iter().any(live) {
+        true if serving != id => Err(format!(
+            "deployment {id} is finished and {serving} is active; `worker deploy {worker} {id}` serves it again"
+        )),
+        live => Ok(!live),
+    }
 }
 
 /// Each deployment's files, from the CDN's path rows and, for one without a path, its ref key.
@@ -846,10 +899,7 @@ pub async fn deployments(
         }
         Deployment::Delete { id } => {
             if let Some(tenant) = tenant {
-                let (_, record) = stored(cluster, &id).await?;
-                if record.owner != tenant {
-                    return Err(format!("deployment {id} is not tenant {tenant}'s").into());
-                }
+                check_deployment_owner(cluster, &id, &tenant).await?;
             }
             let revision = release(cluster, &id).await?;
             Ok(json!({ "deleted": id, "cdn_revision": revision }).into())

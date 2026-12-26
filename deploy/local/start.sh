@@ -7,6 +7,8 @@ set -euo pipefail
 S3=${S3_ENDPOINT:-http://s3:8333}
 BUCKET=bedrock
 TOKEN=bedrock-local-token
+# Changes the write API's Raft members, which the write token must not.
+CONTROL_TOKEN=bedrock-local-control-token
 CELL=eu-1a
 TLS=/data/tls
 CONF=/tmp/bedrock
@@ -59,7 +61,7 @@ relays = $RELAYS
 api = \"127.0.0.1:7002\""
   case $service in
     api)
-      printf 'write_listen = "0.0.0.0:7002"\nwrite_token = "%s"\ncontrol_token = "%s"\n' "$TOKEN" "$TOKEN"
+      printf 'write_listen = "0.0.0.0:7002"\nwrite_token = "%s"\ncontrol_token = "%s"\n' "$TOKEN" "$CONTROL_TOKEN"
       s3_table
       ;;
     relay)
@@ -119,7 +121,7 @@ host = "localhost"
 relays = $RELAYS
 api = ["127.0.0.1:7002"]
 write_token = "$TOKEN"
-control_token = "$TOKEN"
+control_token = "$CONTROL_TOKEN"
 kv = "127.0.0.1:7103"
 gateway = "127.0.0.1:8080"
 api_host = "api.localhost"

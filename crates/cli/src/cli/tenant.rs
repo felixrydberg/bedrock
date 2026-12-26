@@ -40,7 +40,9 @@ pub enum Tenant {
         #[command(flatten)]
         grant: Grant,
     },
-    /// Deletes a tenant's API keys; refused while it owns anything
+    /// Deletes a tenant's API keys; refused while it owns anything. Until every Gateway has the change, a client can still
+    /// create something with one: `left` lists what was, and `tenant get` shows what came later. `key create` issues a
+    /// key to delete it with
     Delete { name: String },
 }
 
@@ -92,14 +94,19 @@ pub struct Grant {
 fn range(text: &str) -> std::result::Result<String, String> {
     let valid = text == "any" || {
         let (address, length) = match text.split_once('/') {
-            Some((address, length)) => (address, length.parse::<u8>().ok()),
-            None => (text, Some(0)),
+            Some((address, length)) => (address, Some(length.parse::<u8>())),
+            None => (text, None),
         };
-        match (address.parse::<IpAddr>(), length) {
-            (Ok(IpAddr::V4(_)), Some(length)) => length <= 32,
-            (Ok(IpAddr::V6(_)), Some(length)) => length <= 128,
-            _ => false,
-        }
+        let lengths = match address.parse() {
+            Ok(IpAddr::V4(_)) => Some(0..=32),
+            // An IPv4 address, after 96 bits that say so.
+            Ok(IpAddr::V6(address)) if address.to_ipv4_mapped().is_some() => Some(96..=128),
+            Ok(IpAddr::V6(_)) => Some(0..=128),
+            Err(_) => None,
+        };
+        lengths.is_some_and(|lengths| {
+            length.is_none_or(|length| length.is_ok_and(|length| lengths.contains(&length)))
+        })
     };
     if valid {
         Ok(text.into())
@@ -170,7 +177,13 @@ pub async fn tenants(cluster: &Cluster, command: Tenant) -> Result<Answer> {
             let ids: Vec<_> = keys.into_iter().map(|row| row.key).collect();
             let changes = ids.iter().map(|id| (id.clone().into_bytes(), None));
             let revision = (cluster.commit(AUTH, KEYS, changes.collect(), Some(revision))).await?;
-            Ok(json!({ "tenant": name, "deleted_keys": ids, "revision": revision }).into())
+            // Creating a resource changes nothing that the commit checks.
+            let (_, _, left) = holdings(cluster, &name).await?;
+            let ok = left.is_empty();
+            let left: Vec<_> = left.into_iter().map(|row| row.key).collect();
+            let body =
+                json!({ "tenant": name, "deleted_keys": ids, "revision": revision, "left": left });
+            Ok(Answer { ok, ..body.into() })
         }
     }
 }

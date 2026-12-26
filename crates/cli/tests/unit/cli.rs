@@ -73,6 +73,10 @@ fn quicksilver(namespace: &str, key: &str, value: &[u8]) -> Row {
 }
 
 fn deployment(state: State) -> Vec<u8> {
+    deployment_of("acme", state)
+}
+
+fn deployment_of(tenant: &str, state: State) -> Vec<u8> {
     let settings = Settings {
         bindings: vec![Binding {
             name: "KV".into(),
@@ -83,7 +87,7 @@ fn deployment(state: State) -> Vec<u8> {
     };
     Deployment {
         worker_id: "site".into(),
-        owner: "acme".into(),
+        owner: tenant.into(),
         state: state as i32,
         settings: settings.encode_to_vec(),
         ..Default::default()
@@ -193,6 +197,53 @@ fn workers_gather_what_names_them() {
 }
 
 #[test]
+fn a_worker_is_its_active_deployments_tenants() {
+    let of = |id: &str, tenant| {
+        let record = deployment_of(tenant, State::Live);
+        quicksilver("deployments", &format!("deployment/{id}"), &record)
+    };
+    let active = quicksilver("deployments", "worker/site/active", b"d1");
+    let rows = [active, of("d1", "acme"), of("d2", "other")];
+    assert_eq!(worker::summaries(&rows)["site"]["tenant"], "acme");
+}
+
+#[test]
+fn a_repeated_deploy_does_not_replace_a_later_one() {
+    let rows = [
+        quicksilver("deployments", "deployment/d1", &deployment(State::Live)),
+        quicksilver("deployments", "deployment/d2", &deployment(State::Pending)),
+    ];
+    let activates = |serving, id| worker::activates(&rows, "site", serving, id);
+    assert_eq!(activates(Some("d3"), None), Ok(true));
+    assert_eq!(activates(None, Some("d1")), Ok(true));
+    // It failed before it was live, or after.
+    assert_eq!(activates(Some("d3"), Some("d2")), Ok(true));
+    assert_eq!(activates(Some("d1"), Some("d1")), Ok(false));
+    assert!(activates(Some("d3"), Some("d1")).is_err());
+}
+
+#[test]
+fn a_workflow_deployed_from_another_region_keeps_its_own() {
+    let workflow = |class: &str, region: &str| ActorNamespace {
+        format_version: FORMAT_VERSION,
+        worker: "site".into(),
+        class: class.into(),
+        kind: Kind::Workflow as i32,
+        owner: "acme".into(),
+        region: region.into(),
+    };
+    let rows = [(
+        b"actor_ns/w".to_vec(),
+        workflow("Flow", "eu").encode_to_vec(),
+    )];
+    let existing = |record: &ActorNamespace| actor::existing(&rows, record);
+    let found = Some((&b"actor_ns/w"[..], "eu".to_owned()));
+    assert_eq!(existing(&workflow("Flow", "eu")), found);
+    assert_eq!(existing(&workflow("Flow", "us")), found);
+    assert_eq!(existing(&workflow("Other", "eu")), None);
+}
+
+#[test]
 fn a_workers_deployments_are_oldest_first() {
     let published = |id: &str, cdn_revision| {
         let record = Deployment {
@@ -288,6 +339,7 @@ fn a_deploy_is_checked_before_it_creates_anything() {
         ..Default::default()
     };
     let upload = || worker::Upload {
+        script: Some("worker.js".into()),
         kv: vec![pair("A", "a")],
         var: vec![pair("B", "b")],
         ..Default::default()
@@ -298,11 +350,17 @@ fn a_deploy_is_checked_before_it_creates_anything() {
     );
     let mut clash = upload();
     clash.var.push(pair("A", "text"));
+    let assets_only = || worker::Upload {
+        script: None,
+        ..upload()
+    };
+    assert_eq!(check(assets_only(), settings("", &[])), Ok(()));
     for (upload, settings, named) in [
         (clash, settings("", &[]), "a is the name of two"),
         (upload(), settings("2099-01-01", &[]), "future"),
         (upload(), settings("yesterday", &[]), "yyyy-mm-dd"),
         (upload(), settings("", &["every day"]), "cron"),
+        (assets_only(), settings("", &["* * * * *"]), "script"),
     ] {
         let error = check(upload, settings).unwrap_err();
         assert!(error.contains(named), "{named}: {error}");
@@ -563,10 +621,25 @@ fn an_address_range_no_gateway_could_match_is_refused() {
     let create = |range| {
         Cli::try_parse_from(["bedrock-cli", "key", "create", "--allowed-ip", range]).is_ok()
     };
-    for range in ["any", "10.0.0.1", "10.0.0.0/8", "2001:db8::/32"] {
+    for range in [
+        "any",
+        "10.0.0.1",
+        "10.0.0.0/8",
+        "2001:db8::/32",
+        "::ffff:10.0.0.1",
+        "::ffff:10.0.0.0/96",
+        "::ffff:10.0.0.0/128",
+    ] {
         assert!(create(range), "{range}");
     }
-    for range in ["10.0.0.0/33", "10.0.0", "10.0.0.0/x", ""] {
+    for range in [
+        "10.0.0.0/33",
+        "10.0.0",
+        "10.0.0.0/x",
+        "",
+        "::ffff:10.0.0.0/95",
+        "::ffff:10.0.0.0/129",
+    ] {
         assert!(!create(range), "{range}");
     }
 }

@@ -158,6 +158,11 @@ retry cli status >/dev/null
 has '"node_id": "volume-1"' cli routes volume
 has bedrock_ cli admin gateway /metrics --grep bedrock_
 cli raft >/dev/null
+control() { req -o /dev/null https://127.0.0.1:7002/control/raft 2>/dev/null; }
+if control; then
+  echo "the write token opens the Raft control API" >&2
+  exit 1
+fi
 echo "CLI: every process and member is healthy"
 
 has '"infrastructure"' cli record list quicksilver
@@ -189,11 +194,13 @@ cli key delete "$extra" >/dev/null
 retry refused key get "$extra"
 echo "CLI: a tenant and its key created, revoked, restored and deleted"
 
-expect 1 cli actor invoke "$counter" --name a
-expect 2 cli actor invoke "$counter" --name a
-has '"holder": {' cli actor get "$counter" --name a
-has '"key"' cli actor scan "$counter" --name a
-cli actor export "$counter" --name a "$work/counter.sqlite" >/dev/null
+# Of this run, as one that failed before the delete below leaves its count.
+object=smoke-$$-$RANDOM
+expect 1 cli actor invoke "$counter" --name "$object"
+expect 2 cli actor invoke "$counter" --name "$object"
+has '"holder": {' cli actor get "$counter" --name "$object"
+has '"key"' cli actor scan "$counter" --name "$object"
+cli actor export "$counter" --name "$object" "$work/counter.sqlite" >/dev/null
 [ "$(head -c 15 "$work/counter.sqlite")" = "SQLite format 3" ]
 has '"committed"' cli actor get d1 --id "$uuid"
 # One transaction frees pages that SQLite then never writes.
@@ -205,7 +212,7 @@ refused --tenant "$tenant" actor export d1 --id "$uuid" "$work/d1.sqlite"
 has '"committed"' cli actor get "$seen"
 has '"key"' cli actor scan d1 --id "$uuid"
 cli actor delete "$counter" >/dev/null
-retry refused actor get "$counter" --name a
+retry refused actor get "$counter" --name "$object"
 unused=$(cli actor create smoke-app Unused | json namespace)
 retry cli actor delete "$unused" >/dev/null
 echo "CLI: a Durable Object called, inspected and deleted"
@@ -250,6 +257,11 @@ cat >"$folder/wrangler.jsonc" <<JSON
 JSON
 has "kv $title" cli deploy "$folder"
 has '"created": []' cli deploy "$folder"
+# Repeating a finished deploy does not bring it back over a later one.
+earlier=$(cli deploy "$folder" | json deployment)
+cli deploy "$folder" --id "$earlier" >/dev/null
+cli deploy "$folder" >/dev/null
+refused deploy "$folder" --id "$earlier"
 expect folder site smoke-folder /
 has '"max_retries": 7' cli record list quicksilver infrastructure queue/
 cli worker delete smoke-folder >/dev/null

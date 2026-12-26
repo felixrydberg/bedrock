@@ -29,3 +29,19 @@ fn settings_outside_cloudflares_limits_are_refused() {
     bad.consumer.as_mut().unwrap().max_batch_size = MAX_BATCH + 1;
     assert!(Queue::decode_record(&bad.encode_to_vec()).is_err());
 }
+
+#[test]
+fn an_update_replaces_only_the_record_it_was_planned_from() {
+    let consumed_by = |worker: &str| Queue {
+        name: "jobs".into(),
+        consumer: Some(Consumer::new(worker)),
+        ..Default::default()
+    };
+    let (free, mine, theirs) = (Queue::default(), consumed_by("mine"), consumed_by("theirs"));
+    let update = |now: &Queue, was| unchanged(&[("q".into(), now.clone())], "q", &mine, was);
+    assert!(update(&free, Some(&free)).is_ok());
+    assert!(update(&theirs, Some(&free)).is_err());
+    // Its own commit, whose acknowledgment was lost.
+    assert!(update(&mine, Some(&free)).is_ok());
+    assert!(update(&theirs, None).is_ok());
+}

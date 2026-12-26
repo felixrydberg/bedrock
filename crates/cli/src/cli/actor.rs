@@ -13,6 +13,7 @@ use bedrock_lib::actors::{
 use bedrock_lib::cdn;
 use bedrock_lib::datasets::capabilities::{QUICKSILVER, VOLUME};
 use bedrock_lib::replication::pb::Member;
+use bedrock_lib::storage::Entry;
 use bedrock_lib::volume::{self, Refusal, volume_client::VolumeClient};
 use bedrock_lib::{cron, d1, kv, placement, queue};
 use clap::{Args, Subcommand};
@@ -122,7 +123,7 @@ pub async fn actors(
             kind,
         } => {
             let kind = Kind::parse(&kind).expect("one of the values clap accepts");
-            let id = namespace(cluster, &acting, &worker, &class, kind).await?;
+            let (id, _) = namespace(cluster, &acting, &worker, &class, kind).await?;
             Ok(json!({ "namespace": id, "worker": worker, "class": class }).into())
         }
         Actor::Delete { namespace, key } => {
@@ -202,16 +203,17 @@ pub async fn actors(
     }
 }
 
-/// The actor namespace of `worker`'s `class`, created when there is none. A new one has a random ID, as the volume
-/// refuses a deleted namespace's for good.
+/// The actor namespace of `worker`'s `class`, created when there is none, and the region for its binding. A new one has
+/// a random ID, as the volume refuses a deleted namespace's for good.
 pub(super) async fn namespace(
     cluster: &Cluster,
     tenant: &str,
     worker: &str,
     class: &str,
     kind: Kind,
-) -> Result<String> {
+) -> Result<(String, String)> {
     const ATTEMPTS: usize = 5;
+    let here = &cluster.config.location.region;
     let record = ActorNamespace {
         format_version: actors::FORMAT_VERSION,
         worker: worker.into(),
@@ -219,7 +221,7 @@ pub(super) async fn namespace(
         kind: kind as i32,
         owner: tenant.into(),
         region: match kind {
-            Kind::Workflow => cluster.config.location.region.clone(),
+            Kind::Workflow => here.clone(),
             _ => String::new(),
         },
     };
@@ -230,19 +232,40 @@ pub(super) async fn namespace(
     for _ in 0..ATTEMPTS {
         let (revision, rows) =
             (cluster.list(QUICKSILVER, actors::NAMESPACE, &prefix, seen)).await?;
-        if let Some((key, _)) = rows.iter().find(|(_, value)| *value == bytes) {
-            return Ok(String::from_utf8(key[prefix.len()..].to_vec())?);
+        if let Some((key, region)) = existing(&rows, &record) {
+            let region = if region.is_empty() { here } else { &region };
+            return Ok((
+                String::from_utf8(key[prefix.len()..].to_vec())?,
+                region.clone(),
+            ));
         }
         let id = bedrock_lib::uuid();
         let change = vec![(actors::actor_ns_key(&id), Some(bytes.clone()))];
         // At the revision read, so two deploys cannot both create one.
         match (cluster.commit(QUICKSILVER, actors::NAMESPACE, change, Some(revision))).await {
-            Ok(_) => return Ok(id),
+            Ok(_) => return Ok((id, here.clone())),
             Err(cdn::Error::Conflict(head)) => seen = head,
             Err(error) => return Err(error.into()),
         }
     }
     Err(format!("the records kept changing; no actor namespace for {worker}'s {class}").into())
+}
+
+/// The key and region of the namespace among `rows` that `record` would create again. A workflow's instances stay in the
+/// region they were created in, wherever the deploy comes from.
+pub(super) fn existing<'a>(
+    rows: &'a [Entry],
+    record: &ActorNamespace,
+) -> Option<(&'a [u8], String)> {
+    rows.iter().find_map(|(key, value)| {
+        let found = ActorNamespace::decode_record(value).ok()?;
+        let region = found.region.clone();
+        let same = ActorNamespace {
+            region: record.region.clone(),
+            ..found
+        } == *record;
+        same.then_some((key.as_slice(), region))
+    })
 }
 
 /// The actor `target` names, the topology, and its tenant, always known when `tenant`, the `--tenant` given, is to match

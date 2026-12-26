@@ -11,7 +11,7 @@ use bedrock_lib::client::{Client, Location};
 use bedrock_lib::datasets::capabilities::{AUTH, COMPUTE, QUICKSILVER};
 use bedrock_lib::deploy::{self, Deployer};
 use bedrock_lib::node::{self, DEFAULT_BULK_MAX_BYTES, TlsConfig};
-use bedrock_lib::relays::client::{Selection, Session, Target};
+use bedrock_lib::relays::client::{Selection, Session, Target, applied_at};
 use bedrock_lib::s3::S3Config;
 use bedrock_lib::storage::memory::MemoryEngine;
 use bedrock_lib::storage::{Entry, KeyRange, StorageEngine};
@@ -237,10 +237,13 @@ impl Cluster {
                 format!("no relay streamed {dataset}/{namespace} in {FOLLOW:?}{cause}").into(),
             );
         }
-        let revision = session.applied(dataset, namespace).unwrap_or(0);
         session.stop().await;
+        // One snapshot of both, as the session may have applied more since it was ready.
+        let snapshot = engine.snapshot()?;
+        let revision = applied_at(&*snapshot, dataset, namespace, ROWS, None)?
+            .ok_or_else(|| format!("{dataset}/{namespace} was being replaced; try again"))?;
         let mut entries = Vec::new();
-        for entry in engine.scan(&KeyRange::prefix(ROWS))? {
+        for entry in snapshot.scan(&KeyRange::prefix(ROWS))? {
             let (key, value) = entry?;
             entries.push((key[ROWS.len()..].to_vec(), value));
         }
@@ -259,7 +262,7 @@ impl Cluster {
         writes.commit(dataset, namespace, changes, expected).await
     }
 
-    fn writes(&self) -> WriteApi {
+    pub fn writes(&self) -> WriteApi {
         WriteApi {
             addresses: self.config.api.clone(),
             token: self.config.write_token.clone(),
