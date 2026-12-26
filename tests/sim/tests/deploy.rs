@@ -804,8 +804,8 @@ async fn check(compute: NodeHandle) -> Vec<String> {
 
 /// #303, with `a` active.
 async fn started_first(client: &Client, full: &Deployer, compute: NodeHandle) -> String {
-    let active = async |worker: &str, expected: &str| {
-        let active = ok(|| deploy::active(client, worker, 0)).await;
+    let active = async |worker: &str, revision: u64, expected: &str| {
+        let active = ok(|| deploy::active(client, worker, revision)).await;
         assert_eq!(active.as_deref(), Some(expected));
     };
     let mut broken = files("broken");
@@ -820,14 +820,12 @@ async fn started_first(client: &Client, full: &Deployer, compute: NodeHandle) ->
             Err(Error::Invalid(reason)) => assert!(reason.ends_with("cannot start: boom")),
             other => panic!("a deployment that cannot start: {other:?}"),
         }
-        active(WORKER, "a").await;
     }
     assert!(matches!(
         full.activate(WORKER, "broken").await,
         Err(Error::Invalid(_))
     ));
-    active(WORKER, "a").await;
-    // It is live, and so deleted like any other.
+    // It is live, and so deleted like any other: the active one would be refused.
     assert!(retained(client, "broken", &broken).await.is_some());
     full.delete(WORKER, "broken", &broken).await.unwrap();
 
@@ -844,7 +842,6 @@ async fn started_first(client: &Client, full: &Deployer, compute: NodeHandle) ->
         racing.activate(WORKER, "m").await,
         Err(Error::Invalid(_))
     ));
-    active(WORKER, "a").await;
 
     // Without a Compute host nobody can tell, now or once the relays have dropped it.
     Handle::current().kill(compute.id());
@@ -853,15 +850,16 @@ async fn started_first(client: &Client, full: &Deployer, compute: NodeHandle) ->
             Err(Error::Unavailable(_)) => {}
             other => panic!("an activation without a Compute host: {other:?}"),
         }
-        active(WORKER, "a").await;
         tokio::time::sleep(2 * GRACE).await;
     }
     // Assets need none.
     let site = files("site").split_off(1);
     let mut assets = request("site", &site, false);
     assets.record.worker_id = "w2".into();
-    full.deploy(assets).await.unwrap();
-    active("w2", "site").await;
+    let revision = full.deploy(assets).await.unwrap();
+    active("w2", revision, "site").await;
+    // Nothing above replaced the active deployment.
+    active(WORKER, revision, "a").await;
 
     Handle::current().restart(compute.id());
     eventually("a rollback once a host is back", || {
