@@ -364,7 +364,13 @@ async fn a_checked_deployment_is_started_without_a_call_or_the_active_one_starti
         b"fire".to_vec(),
         Arc::new(move |_, _, _| {
             counted.fetch_add(1, Ordering::SeqCst);
-            async { Ok(pb::HttpResponse::default()) }.boxed()
+            async {
+                Ok(pb::HttpResponse {
+                    status: 200,
+                    ..Default::default()
+                })
+            }
+            .boxed()
         }),
     );
     let services = Checked(Slow::default(), sandbox.over_limit.clone());
