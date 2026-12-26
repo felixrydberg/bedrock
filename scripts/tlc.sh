@@ -241,6 +241,7 @@ deploy remove DeletedFinal
 deploy redeploy DeletedFinal
 deploy delete-active ActiveLive
 deploy activate-any ActiveLive
+deploy activate-unstarted ActiveStarts
 deploy none NeverActive
 cron activate-deleting LiveMarker
 cron clear-early NoOrphan
