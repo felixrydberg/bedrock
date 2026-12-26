@@ -537,7 +537,11 @@ mod client {
             };
             let ca = snapshot.0.as_deref().or(tls_ca_pem.as_deref());
             let cert = snapshot.1.as_deref().or(tls_client_cert_pem.as_deref());
-            let key = snapshot.2.as_deref().or(tls_client_key_pem.as_deref());
+            let key = snapshot
+                .2
+                .as_deref()
+                .map(Vec::as_slice)
+                .or_else(|| tls_client_key_pem.as_deref().map(Vec::as_slice));
             let http = build_http_client(timeout, ca, cert, key)?;
             Ok(Self {
                 region,
@@ -596,7 +600,11 @@ mod client {
             }
             let ca = new_snapshot.0.as_deref().or(state.ca_fallback.as_deref());
             let cert = new_snapshot.1.as_deref().or(state.cert_fallback.as_deref());
-            let key = new_snapshot.2.as_deref().or(state.key_fallback.as_deref());
+            let key = new_snapshot
+                .2
+                .as_deref()
+                .map(Vec::as_slice)
+                .or_else(|| state.key_fallback.as_deref().map(Vec::as_slice));
             match build_http_client(self.timeout, ca, cert, key) {
                 Ok(client) => {
                     state.client = Arc::new(client);

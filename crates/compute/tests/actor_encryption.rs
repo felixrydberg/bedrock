@@ -3189,10 +3189,11 @@ async fn redirect_returns_immediately_when_kms_unwrap_hangs() {
     let res = tokio::time::timeout(Duration::from_millis(500), host.acquire(&actor))
         .await
         .expect("redirect must not wait for a hanging KMS unwrap");
-    assert!(
-        matches!(res, Err(Error::Redirect(ref h)) if h.host == "other-host"),
-        "expected Redirect to other-host, got {res:?}"
-    );
+    match res {
+        Err(Error::Redirect(ref h)) if h.host == "other-host" => {}
+        Err(err) => panic!("expected Redirect to other-host, got {err}"),
+        Ok(_) => panic!("expected Redirect to other-host, got Ok"),
+    }
 }
 
 #[tokio::test]

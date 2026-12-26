@@ -2145,10 +2145,11 @@ fn hanging_tenant_kms_fails_only_that_tenant_within_hop_budget() {
                 }
                 let hang_res = hang_task.await.unwrap();
                 let elapsed = started.elapsed();
-                assert!(
-                    matches!(hang_res, Err(Error::Volume(volume::Error::Unavailable(_)))),
-                    "expected Unavailable for hanging tenant, got {hang_res:?}"
-                );
+                match hang_res {
+                    Err(Error::Volume(volume::Error::Unavailable(_))) => {}
+                    Err(err) => panic!("expected Unavailable for hanging tenant, got {err}"),
+                    Ok(_) => panic!("expected Unavailable for hanging tenant, got Ok"),
+                }
                 assert!(
                     elapsed < bedrock_lib::client::TIMEOUT,
                     "hanging tenant KMS took {elapsed:?}, exceeding hop deadline"
