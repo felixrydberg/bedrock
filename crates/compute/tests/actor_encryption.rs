@@ -252,6 +252,7 @@ struct ActorSlotState {
     epoch: u64,
     holder: Option<pb::Holder>,
     released: bool,
+    lease_live: bool,
     log: Vec<pb::Entry>,
     kv: BTreeMap<Vec<u8>, Vec<u8>>,
     alarm_ms: Option<u64>,
@@ -317,6 +318,12 @@ impl pb::volume_server::Volume for MockVolume {
             .actors
             .entry(actor_key(req.actor.as_ref()))
             .or_default();
+        if slot.lease_live && !slot.released {
+            return Ok(Response::new(pb::Answer {
+                refused: pb::Refusal::LeaseLive as i32,
+                slot: Some(slot.slot()),
+            }));
+        }
         if req.epoch <= slot.reserved {
             return Ok(Response::new(pb::Answer {
                 refused: pb::Refusal::StaleEpoch as i32,
@@ -3151,6 +3158,7 @@ async fn redirect_returns_immediately_when_kms_unwrap_hangs() {
         slot.reserved = 5;
         slot.epoch = 5;
         slot.released = false;
+        slot.lease_live = true;
         slot.holder = Some(pb::Holder {
             cell: "eu-1a".into(),
             host: "other-host".into(),
