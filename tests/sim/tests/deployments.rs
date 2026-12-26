@@ -78,7 +78,9 @@ static HELD: AtomicBool = AtomicBool::new(false);
 const UPGRADE: &str = "/api/upgrade";
 const SLOW: Duration = Duration::from_secs(5);
 
-/// Worker invocations the test sandbox ran.
+/// The compute host's sandbox.
+static SANDBOX: std::sync::Mutex<Option<Arc<TestSandbox>>> = std::sync::Mutex::new(None);
+/// Worker invocations it ran.
 static INVOKED: AtomicUsize = AtomicUsize::new(0);
 
 fn home() -> Location {
@@ -192,8 +194,10 @@ async fn compute() {
             }),
         );
     }
+    let sandbox = Arc::new(sandbox);
+    *SANDBOX.lock().unwrap() = Some(sandbox.clone());
     let executor = SandboxExecutor::new(
-        Arc::new(sandbox),
+        sandbox,
         Arc::new(ClientServices {
             client: Arc::new(client()),
             directory: Arc::new(bedrock_lib::kv::DirectoryView::new(Arc::new(client()))),
@@ -602,7 +606,17 @@ async fn check(
     trace.push("activation switched both gateways".to_owned());
 
     // b has previews on, for each live deployment of its Worker: a's address serves a, whose misses run a's Worker, while
-    // the Worker's address goes on serving b.
+    // the Worker's address goes on serving b. Compute launches a once more, and b, by either address, never again.
+    let launches = || {
+        SANDBOX
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .launches
+            .load(Ordering::SeqCst)
+    };
+    let launched = launches();
     for gateway in GATEWAYS {
         until(gateway, "GET", &preview(A), "/", 200, "a index.html").await;
         until(gateway, "GET", &preview(A), "/missing", 200, "worker a").await;
@@ -610,6 +624,11 @@ async fn check(
         until(gateway, "GET", &subdomain, "/", 200, "b index.html").await;
         until(gateway, "GET", &subdomain, "/api/x", 200, "worker b").await;
     }
+    assert_eq!(
+        launches() - launched,
+        1,
+        "a preview made a Worker start cold"
+    );
     let shouted = preview(A).to_uppercase();
     until(first, "GET", &shouted, "/app.js", 200, "a app.js").await;
     let unknown = preview(&"f".repeat(32));
