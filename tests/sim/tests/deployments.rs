@@ -8,6 +8,11 @@
 //! - An asset miss on a deployment whose missing assets go to its Worker, and a `worker_first` route, reach `Invoke`.
 //! - Activating another deployment changes what both Gateways serve; its misses serve its fallback page, not the
 //!   Worker. `Invoke` pinned to the earlier deployment still runs its bundle, and refuses another Worker's.
+//! - Previews (#301): `{deployment_id}.{domain}` is a 404 while the active deployment has previews off. With them on it
+//!   serves that deployment's assets and Worker, also when it was never active, while the Worker's address serves the
+//!   active one, whose WebSocket upgrades have a share of their own. An unknown, a pending and a deleted
+//!   deployment are 404s, the deleted one also at Gateways that cached it while it was active. So are another owner's deployment, and one deleted before previews were turned on, also for a
+//!   request that read it while it was live. Without Quicksilver the answer is 503, which nothing caches.
 //! - The `ASSETS` binding (#188 / S-21) answers a path as the Gateway does, in bytes and content type, from the
 //!   pinned deployment's assets only; a miss is that deployment's fallback page, or else 404.
 //! - With no compute host a Worker request answers 503 while assets are still served.
@@ -17,7 +22,7 @@
 #![cfg(madsim)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bedrock_cdn::artifact_storage::Memory;
@@ -28,7 +33,7 @@ use bedrock_lib::admin::Admin;
 use bedrock_lib::cdn::{self, File, Hash, PathRow, Publisher, WriteApi};
 use bedrock_lib::client::{Client, Location};
 use bedrock_lib::datasets::capabilities::COMPUTE;
-use bedrock_lib::deploy::{Binding, Deploy, Deployer, Deployment, Missing, Settings};
+use bedrock_lib::deploy::{Binding, Deploy, Deployer, Deployment, Missing, Settings, Wait};
 use bedrock_lib::replication::pb as rpb;
 use bedrock_lib::sim::{Hooks, install};
 use bedrock_lib::storage::StorageEngine;
@@ -56,6 +61,22 @@ const GRACE: Duration = Duration::from_secs(20);
 const WORKER: &str = "w1";
 const DOMAIN: &str = "workers.test";
 const CUSTOM: &str = "shop.example.com";
+/// The deployments of versions `a`, `b` and `c`.
+const A: &str = "0000000000000000000000000000000a";
+const B: &str = "0000000000000000000000000000000b";
+const C: &str = "0000000000000000000000000000000c";
+
+/// Never activated, of another owner.
+const D: &str = "0000000000000000000000000000000d";
+
+/// Calls to Quicksilver until one is held, that one included; 0 holds none.
+static HOLD: AtomicUsize = AtomicUsize::new(0);
+/// Whether that call is waiting.
+static HELD: AtomicBool = AtomicBool::new(false);
+
+/// A WebSocket upgrade, which the Worker answers without one after [`SLOW`]. It has a connection reserved until then.
+const UPGRADE: &str = "/api/upgrade";
+const SLOW: Duration = Duration::from_secs(5);
 
 /// Worker invocations the test sandbox ran.
 static INVOKED: AtomicUsize = AtomicUsize::new(0);
@@ -123,7 +144,7 @@ async fn compute() {
     let peers = Arc::new(Peers::new(&admin));
     let node = harness::node("compute-0", COMPUTE_IP, CELL);
     let mut sandbox = TestSandbox::default();
-    for version in ["a", "b"] {
+    for version in ["a", "b", "c"] {
         let answer = format!("worker {version}");
         sandbox.code.insert(
             bundle(version).to_vec(),
@@ -132,6 +153,11 @@ async fn compute() {
                 INVOKED.fetch_add(1, Ordering::SeqCst);
                 let body = answer.clone().into_bytes();
                 async move {
+                    if let Call::Fetch(request) = &call
+                        && request.url.ends_with(UPGRADE)
+                    {
+                        tokio::time::sleep(SLOW).await;
+                    }
                     if let Call::Fetch(request) = call
                         && let Some((_, path)) = request.url.split_once("/api/assets")
                     {
@@ -210,7 +236,10 @@ fn gateway(i: usize, ip: &str) -> GatewayConfig {
         public_listen: format!("{ip}:7080").parse().unwrap(),
         public_limit: bedrock_gateway::PUBLIC_LIMIT,
         actor_cache: bedrock_gateway::actors::CACHE,
-        sockets: Default::default(),
+        sockets: bedrock_lib::websockets::Limits {
+            tenant_connections: 1,
+            ..Default::default()
+        },
         deployments_domain: Some(DOMAIN.into()),
         asset_cache_mb: bedrock_gateway::deployments::ASSET_CACHE_MB,
         api_host: None,
@@ -246,6 +275,13 @@ async fn answer(
     if let Some(etag) = etag {
         builder = builder.header("if-none-match", etag);
     }
+    if path == UPGRADE {
+        builder = builder
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+    }
     let request = builder.body(Full::new(Bytes::new())).unwrap();
     let exchange = async {
         let stream = tokio::net::TcpStream::connect(format!("{gateway}:7080"))
@@ -256,6 +292,10 @@ async fn answer(
         tokio::spawn(connection);
         let response = sender.send_request(request).await.ok()?;
         let status = response.status().as_u16();
+        for name in ["cache-control", "expires"] {
+            let cacheable = response.headers().contains_key(name);
+            assert!(status != 503 || !cacheable, "a 503 with {name}");
+        }
         let content_type = response.headers().get("content-type");
         let content_type = content_type
             .and_then(|v| v.to_str().ok())
@@ -299,7 +339,7 @@ fn deployer() -> Deployer {
     }
 }
 
-fn record(missing: Missing) -> Deployment {
+fn record(missing: Missing, preview_urls: bool) -> Deployment {
     Deployment {
         worker_id: WORKER.into(),
         worker_first: vec!["/api/*".into()],
@@ -314,11 +354,13 @@ fn record(missing: Missing) -> Deployment {
             ..Default::default()
         }
         .encode_to_vec(),
+        preview_urls,
         ..Default::default()
     }
 }
 
-async fn deploy(deployer: &Deployer, id: &str, missing: Missing, files: &[File]) -> u64 {
+/// Deploys and activates `id`.
+async fn deploy(deployer: &Deployer, id: &str, record: Deployment, files: &[File]) -> u64 {
     harness::until_some(
         &format!("deploy {id}"),
         Duration::from_secs(120),
@@ -327,7 +369,7 @@ async fn deploy(deployer: &Deployer, id: &str, missing: Missing, files: &[File])
             deployer
                 .deploy(Deploy {
                     deployment_id: id,
-                    record: record(missing),
+                    record: record.clone(),
                     files,
                     wait: None,
                     activate: true,
@@ -361,6 +403,7 @@ async fn invoke(
             worker: worker.into(),
             deployment_id: deployment.into(),
             min_revision: revision,
+            preview: false,
             request: Some(pb::HttpRequest {
                 url: url.into(),
                 ..Default::default()
@@ -383,9 +426,24 @@ async fn scenario() -> Vec<String> {
     install(Hooks {
         engine: Box::new(move |dir, name| disks.open(dir, name) as Arc<dyn StorageEngine>),
         namespaces: Box::new(move || databases.clone() as Arc<dyn NamespaceFactory>),
-        rpc: Box::new(|_| Box::pin(async { Ok(None) })),
+        rpc: Box::new(|addr| {
+            let counted = QUICKSILVER.iter().any(|ip| addr == format!("{ip}:7000"));
+            let calls = HOLD.load(Ordering::SeqCst);
+            if counted && calls > 0 {
+                HOLD.store(calls - 1, Ordering::SeqCst);
+                HELD.store(calls == 1, Ordering::SeqCst);
+            }
+            Box::pin(async move {
+                while counted && calls == 1 && HELD.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                Ok(None)
+            })
+        }),
     });
     INVOKED.store(0, Ordering::SeqCst);
+    HOLD.store(0, Ordering::SeqCst);
+    HELD.store(false, Ordering::SeqCst);
     spawn("api", API, || {
         bedrock_api::run(harness::api(API, TOKEN, S3))
     });
@@ -394,12 +452,15 @@ async fn scenario() -> Vec<String> {
             bedrock_relay::run(harness::cell_relay(ip, CELL, &[API], &RELAYS, TOKEN, GRACE))
         });
     }
-    for (i, ip) in QUICKSILVER.iter().enumerate() {
-        let config = harness::service(&format!("qs-{i}"), ip, CELL, &RELAYS, API, &["quicksilver"]);
-        spawn(&format!("qs-{i}"), ip, move || {
-            bedrock_quicksilver::run(config.clone())
-        });
-    }
+    let quicksilver: Vec<_> = QUICKSILVER
+        .iter()
+        .enumerate()
+        .map(|(i, ip)| {
+            let name = format!("qs-{i}");
+            let config = harness::service(&name, ip, CELL, &RELAYS, API, &["quicksilver"]);
+            spawn(&name, ip, move || bedrock_quicksilver::run(config.clone()))
+        })
+        .collect();
     let cdn: Vec<_> = CDN_NODES
         .iter()
         .enumerate()
@@ -426,12 +487,13 @@ async fn scenario() -> Vec<String> {
         .name("caller")
         .ip("10.0.9.90".parse().unwrap())
         .build()
-        .spawn(Box::pin(check(cdn, compute)))
+        .spawn(Box::pin(check(quicksilver, cdn, compute)))
         .await
         .unwrap()
 }
 
 async fn check(
+    quicksilver: Vec<madsim::runtime::NodeHandle>,
     cdn: Arc<Vec<madsim::runtime::NodeHandle>>,
     compute: madsim::runtime::NodeHandle,
 ) -> Vec<String> {
@@ -439,10 +501,11 @@ async fn check(
     let deployer = deployer();
     let (a, b) = (files("a"), files("b"));
     let subdomain = format!("{WORKER}.{DOMAIN}");
+    let preview = |id: &str| format!("{id}.{DOMAIN}");
     let [first, second] = GATEWAYS;
 
     // Assets by subdomain and by a host record, without compute.
-    let revision_a = deploy(&deployer, "a", Missing::Worker, &a).await;
+    let revision_a = deploy(&deployer, A, record(Missing::Worker, false), &a).await;
     deployer.route(CUSTOM, WORKER).await.unwrap();
     assert!(matches!(
         deployer.route(CUSTOM, "w2").await,
@@ -513,8 +576,16 @@ async fn check(
     }
     trace.push("the assets binding answers as the gateway".to_owned());
 
+    // Both Gateways serve a at its Worker's address, but a has previews off.
+    for gateway in GATEWAYS {
+        until(gateway, "GET", &subdomain, "/", 200, "a index.html").await;
+        let (status, body) = get(gateway, "GET", &preview(A), "/", None).await.unwrap();
+        assert_eq!((status, &body[..]), (404, &b"not found"[..]));
+    }
+    trace.push("no previews while they are off".to_owned());
+
     // Activating b changes what both Gateways serve; b's misses serve its fallback page.
-    let revision_b = deploy(&deployer, "b", Missing::Fallback, &b).await;
+    let revision_b = deploy(&deployer, B, record(Missing::Fallback, true), &b).await;
     for gateway in GATEWAYS {
         until(gateway, "GET", &subdomain, "/", 200, "b index.html").await;
         until(gateway, "GET", CUSTOM, "/app.js", 200, "b app.js").await;
@@ -530,9 +601,88 @@ async fn check(
     until(first, "GET", &subdomain, "/api/x", 200, "worker b").await;
     trace.push("activation switched both gateways".to_owned());
 
+    // b has previews on, for each live deployment of its Worker: a's address serves a, whose misses run a's Worker, while
+    // the Worker's address goes on serving b.
+    for gateway in GATEWAYS {
+        until(gateway, "GET", &preview(A), "/", 200, "a index.html").await;
+        until(gateway, "GET", &preview(A), "/missing", 200, "worker a").await;
+        until(gateway, "GET", &preview(B), "/api/x", 200, "worker b").await;
+        until(gateway, "GET", &subdomain, "/", 200, "b index.html").await;
+        until(gateway, "GET", &subdomain, "/api/x", 200, "worker b").await;
+    }
+    let shouted = preview(A).to_uppercase();
+    until(first, "GET", &shouted, "/app.js", 200, "a app.js").await;
+    let unknown = preview(&"f".repeat(32));
+    let (status, body) = get(first, "GET", &unknown, "/", None).await.unwrap();
+    assert_eq!((status, &body[..]), (404, &b"not found"[..]));
+    trace.push("previews serve their own deployment".to_owned());
+
+    // A preview holds the one connection its tenant's previews may have, so another preview gets none. The active
+    // deployment still gets its own.
+    let held = preview(A);
+    let others = async {
+        tokio::time::sleep(SLOW / 5).await;
+        let refused = get(first, "GET", &held, UPGRADE, None).await.unwrap();
+        (
+            refused.0,
+            get(first, "GET", &subdomain, UPGRADE, None).await.unwrap(),
+        )
+    };
+    let (holding, (refused, active)) =
+        tokio::join!(get(first, "GET", &held, UPGRADE, None), others);
+    assert_eq!(holding.unwrap(), (200, Bytes::from("worker a")));
+    assert_eq!((refused, active), (429, (200, Bytes::from("worker b"))));
+    trace.push("previews take no WebSocket of the active deployment".to_owned());
+
+    // c stops at a readiness wait for a cell that does not exist, so it stays pending. Its rerun makes it live, never
+    // active.
+    let c = files("c");
+    let deploy_c = async |wait| {
+        let deploy = Deploy {
+            deployment_id: C,
+            record: record(Missing::Worker, false),
+            files: &c[..2],
+            wait,
+            activate: false,
+        };
+        deployer.deploy(deploy).await
+    };
+    let wait = Wait {
+        cells: vec![Location {
+            cell: "eu-1b".into(),
+            ..home()
+        }],
+        threshold: 1,
+        timeout: Duration::from_secs(5),
+    };
+    let stopped = deploy_c(Some(wait)).await.unwrap_err().to_string();
+    assert!(stopped.contains("artifacts ready in [false]"), "{stopped}");
+    let (status, body) = get(first, "GET", &preview(C), "/", None).await.unwrap();
+    assert_eq!((status, &body[..]), (404, &b"not found"[..]));
+    // Live before c is, but of another owner than b.
+    let foreign = Deploy {
+        deployment_id: D,
+        record: Deployment {
+            owner: "other".into(),
+            ..record(Missing::Worker, false)
+        },
+        files: &c[..2],
+        wait: None,
+        activate: false,
+    };
+    deployer.deploy(foreign).await.unwrap();
+    deploy_c(None).await.unwrap();
+    until(first, "GET", &preview(C), "/", 200, "c index.html").await;
+    until(first, "GET", &preview(C), "/missing", 200, "worker c").await;
+    until(first, "GET", &subdomain, "/", 200, "b index.html").await;
+    trace.push("a deployment is previewed once live, without an activation".to_owned());
+    let (status, body) = get(first, "GET", &preview(D), "/", None).await.unwrap();
+    assert_eq!((status, &body[..]), (404, &b"not found"[..]));
+    trace.push("another owner's deployment is not previewed".to_owned());
+
     // A pinned invocation runs its own deployment's bundle, and only for its own Worker.
     assert_eq!(
-        pinned(WORKER, "a", revision_a).await.as_deref(),
+        pinned(WORKER, A, revision_a).await.as_deref(),
         Ok("worker a")
     );
     assert_eq!(
@@ -540,7 +690,7 @@ async fn check(
         Ok("worker b")
     );
     assert_eq!(
-        pinned("w2", "a", revision_b).await,
+        pinned("w2", A, revision_b).await,
         Err(tonic::Code::NotFound)
     );
     trace.push("invocations run the pinned deployment".to_owned());
@@ -556,18 +706,59 @@ async fn check(
     assert_eq!(fallback, missed);
     let asset = |path: &str| format!("http://{CUSTOM}/api/assets{path}");
     assert_eq!(
-        invoke(WORKER, "a", revision_b, &asset("/only-a.txt"))
+        invoke(WORKER, A, revision_b, &asset("/only-a.txt"))
             .await
             .map(|r| (r.status, r.body)),
         Ok((200, b"a only-a.txt".to_vec()))
     );
     assert_eq!(
-        invoke(WORKER, "a", revision_b, &asset("/only-b.txt"))
+        invoke(WORKER, A, revision_b, &asset("/only-b.txt"))
             .await
             .map(|r| r.status),
         Ok(404)
     );
     trace.push("the assets binding reads its own deployment".to_owned());
+
+    // A rollback to a turns previews off. A request reads c while it is live, and is held before it reads the active
+    // pointer until c is deleted and b, with previews on, is active again. The two were never true together, so it is a
+    // 404, though the Gateway has c's page cached.
+    deployer.activate(WORKER, A).await.unwrap();
+    until(first, "GET", &preview(C), "/", 404, "not found").await;
+    HOLD.store(2, Ordering::SeqCst);
+    let host = preview(C);
+    let race = async {
+        while !HELD.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        deployer.delete(WORKER, C, &c[..2]).await.unwrap();
+        deployer.activate(WORKER, B).await.unwrap();
+        HELD.store(false, Ordering::SeqCst);
+    };
+    let (answered, ()) = tokio::join!(get(first, "GET", &host, "/", None), race);
+    let (status, body) = answered.unwrap();
+    assert_eq!((status, &body[..]), (404, &b"not found"[..]));
+    trace.push("a deployment deleted before previews are on is not previewed".to_owned());
+
+    // Both Gateways hold a's record from when it was active, and its rows and bytes, but its delete ends its preview.
+    for gateway in GATEWAYS {
+        until(gateway, "GET", &preview(A), "/app.js", 200, "a app.js").await;
+    }
+    deployer.delete(WORKER, A, &a).await.unwrap();
+    for gateway in GATEWAYS {
+        until(gateway, "GET", &preview(A), "/app.js", 404, "not found").await;
+    }
+    trace.push("a deleted deployment is not previewed".to_owned());
+
+    // Without Quicksilver a preview is unavailable, and served again once it is back.
+    for node in &quicksilver {
+        Handle::current().kill(node.id());
+    }
+    until(first, "GET", &preview(B), "/", 503, "unavailable").await;
+    for node in &quicksilver {
+        Handle::current().restart(node.id());
+    }
+    until(first, "GET", &preview(B), "/", 200, "b index.html").await;
+    trace.push("a preview is unavailable only while Quicksilver is".to_owned());
 
     // Without a compute host a Worker request is unavailable, while assets are still served.
     Handle::current().kill(compute.id());

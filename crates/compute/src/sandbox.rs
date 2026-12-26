@@ -28,7 +28,9 @@
 //!   failed storage op fails the event, whatever the code answered.
 //!
 //! Workers are not actors: [`ExecutionSpec::Worker`] reads the Worker's active (or Gateway-pinned, B-51) deployment (B-50) and its bundle from the
-//! CDN (B-35), and its calls have no storage.
+//! CDN (B-35), and its calls have no storage. A preview (#301) is a pinned deployment that is not active. It runs with its
+//! own record's bindings, usually the same databases, namespaces and queues, and the objects it calls run the active
+//! deployment's code.
 //!
 //! WebSockets (#190 / S-23, `docs/spec/websockets.md`): the Gateway holds the sockets, and a socket event is one more
 //! [`Call`] of the object. What the handler sends, closes or attaches leaves the sandbox once, in order, as
@@ -373,20 +375,22 @@ const ASSET_FLOOR: u64 = 64 << 10;
 /// being read at once: well above what reads that progress hold together, and small beside a host's memory.
 const WORKER_ASSET_BUDGET: u32 = 4 * ASSET_BUDGET;
 
-/// What is left of each Worker's [`WORKER_ASSET_BUDGET`]. Its instances and unfinished bodies hold the semaphore, so an
-/// idle Worker's entry is dead, and dropped when another Worker's is added.
+/// What is left of each Worker's [`WORKER_ASSET_BUDGET`]. Its previews (#301), keyed `true`, have one of their own, so
+/// whoever opens them cannot fail the active deployment's reads. Its instances and unfinished bodies
+/// hold the semaphore, so an idle Worker's entry is dead, and dropped when another Worker's is added.
 #[derive(Default)]
-struct WorkerBudgets(Mutex<BTreeMap<String, Weak<Semaphore>>>);
+struct WorkerBudgets(Mutex<BTreeMap<(String, bool), Weak<Semaphore>>>);
 
 impl WorkerBudgets {
-    fn of(&self, worker: &str) -> Arc<Semaphore> {
+    fn of(&self, worker: &str, preview: bool) -> Arc<Semaphore> {
+        let key = (worker.to_owned(), preview);
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(budget) = all.get(worker).and_then(Weak::upgrade) {
+        if let Some(budget) = all.get(&key).and_then(Weak::upgrade) {
             return budget;
         }
         all.retain(|_, budget| budget.strong_count() > 0);
         let budget = Arc::new(Semaphore::new(WORKER_ASSET_BUDGET as usize));
-        all.insert(worker.to_owned(), Arc::downgrade(&budget));
+        all.insert(key, Arc::downgrade(&budget));
         budget
     }
 }
@@ -457,7 +461,7 @@ pub trait Services: Send + Sync {
     async fn namespace(&self, id: &str) -> Result<ActorNamespace, Error>;
     /// `worker`'s active deployment ID at `min_revision` or later, and the revision it was read at.
     async fn active(&self, worker: &str, min_revision: u64) -> Result<(String, u64), Error>;
-    /// `worker`'s live deployment `id` at `min_revision` or later: a revision at which it was active.
+    /// `worker`'s live deployment `id` at `min_revision` or later: a revision at which it was live.
     async fn deployment(
         &self,
         worker: &str,
@@ -693,8 +697,9 @@ impl Services for ClientServices {
 
 type Load = (Arc<dyn Loaded>, Arc<Settings>);
 /// Each Worker's load, by the bundle hash and encoded settings it was loaded from. A newer deployment replaces it; calls
-/// and awake objects keep their own reference until they end.
-type Warm = BTreeMap<String, ((Vec<u8>, Vec<u8>), Arc<OnceCell<Load>>)>;
+/// and awake objects keep their own reference until they end. A second one per Worker, keyed `true`, is its last preview's
+/// (#301): whoever opens previews can only replace that one, never make the active deployment start cold.
+type Warm = BTreeMap<(String, bool), ((Vec<u8>, Vec<u8>), Arc<OnceCell<Load>>)>;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct Outcome {
@@ -846,9 +851,10 @@ impl SandboxExecutor {
         worker: &str,
         mut id: String,
         mut revision: u64,
+        preview: bool,
         owner: Option<&str>,
     ) -> Result<(Load, String, u64, Deployment), Error> {
-        // A pinned ID comes with the revision its caller saw it active at.
+        // A pinned ID comes with the revision its caller saw it live at.
         if id.is_empty() {
             (id, revision) = self.services.active(worker, revision).await?;
         }
@@ -865,7 +871,8 @@ impl SandboxExecutor {
         let cell = {
             let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
             let key = (hash.0.to_vec(), deployment.settings.clone());
-            match warm.get(worker) {
+            let slot = (worker.to_owned(), preview);
+            match warm.get(&slot) {
                 Some((loaded, cell))
                     if *loaded == key && cell.get().is_none_or(|(loaded, _)| loaded.alive()) =>
                 {
@@ -873,7 +880,7 @@ impl SandboxExecutor {
                 }
                 _ => {
                     let cell = Arc::<OnceCell<Load>>::default();
-                    warm.insert(worker.to_owned(), (key, cell.clone()));
+                    warm.insert(slot, (key, cell.clone()));
                     cell
                 }
             }
@@ -896,17 +903,19 @@ impl SandboxExecutor {
         restart: Option<(String, u64)>,
     ) -> Result<Running, Error> {
         let mut object = None;
-        let (target, worker, deployment, min_revision, owner, storage) = match spec {
+        let (target, worker, deployment, min_revision, preview, owner, storage) = match spec {
             ExecutionSpec::Worker {
                 worker,
                 deployment,
                 min_revision,
+                preview,
                 owner,
             } => (
                 Target::Worker,
                 worker,
                 deployment,
                 min_revision,
+                preview,
                 owner,
                 None,
             ),
@@ -939,13 +948,14 @@ impl SandboxExecutor {
                     namespace.worker,
                     deployment,
                     revision,
+                    false,
                     owner,
                     Some(storage),
                 )
             }
         };
         let started = self
-            .load(&worker, deployment, min_revision, owner.as_deref())
+            .load(&worker, deployment, min_revision, preview, owner.as_deref())
             .await;
         let ((loaded, settings), deployment_id, revision, record) =
             started.map_err(|error| match &object {
@@ -956,7 +966,7 @@ impl SandboxExecutor {
             Target::Object { id, .. } => Some(id.clone()),
             Target::Worker => None,
         };
-        let worker_assets = self.asset_budgets.of(&worker);
+        let worker_assets = self.asset_budgets.of(&worker, preview);
         Ok(Running {
             loaded,
             arrived: None,
@@ -2584,6 +2594,7 @@ impl pb::workers_server::Workers for Workers {
             worker: request.worker,
             deployment: request.deployment_id,
             min_revision: request.min_revision,
+            preview: request.preview,
             owner: None,
         };
         // Nothing ran before the instance started: `FAILED_PRECONDITION` tells a Gateway it may try another host, such as

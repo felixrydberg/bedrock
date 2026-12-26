@@ -2,7 +2,7 @@
 #![cfg(not(madsim))]
 
 use bedrock_gateway::deployments::{hostname, none_match, route_matches, subdomain};
-use bedrock_lib::deploy::{asset_path, decode_path};
+use bedrock_lib::deploy::{asset_path, decode_path, is_id};
 
 #[test]
 fn a_host_names_its_worker_by_subdomain_or_leaves_it_to_a_host_record() {
@@ -20,6 +20,33 @@ fn a_host_names_its_worker_by_subdomain_or_leaves_it_to_a_host_record() {
         assert_eq!(subdomain(other, domain), None, "{other}");
     }
     assert_eq!(subdomain("w1.workers.test", None), None);
+}
+
+#[test]
+fn a_host_names_one_deployment_by_an_id_of_32_hex_digits() {
+    let id = "0123456789abcdef0123456789abcdef";
+    let preview = |host: &str| {
+        let hostname = hostname(host);
+        subdomain(&hostname, Some("workers.test"))
+            .filter(|label| is_id(label))
+            .map(str::to_owned)
+    };
+    for host in [
+        format!("{id}.workers.test"),
+        format!("{}.Workers.Test:8080", id.to_uppercase()),
+    ] {
+        assert_eq!(preview(&host).as_deref(), Some(id), "{host}");
+    }
+    for host in [
+        format!("{}.workers.test", &id[1..]),
+        format!("{id}0.workers.test"),
+        format!("{}.workers.test", id.replace('f', "g")),
+        format!("a.{id}.workers.test"),
+        format!("{id}.example.com"),
+        id.to_owned(),
+    ] {
+        assert_eq!(preview(&host), None, "{host}");
+    }
 }
 
 #[test]
