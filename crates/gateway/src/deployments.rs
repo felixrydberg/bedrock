@@ -432,10 +432,14 @@ impl Deployments {
             return Ok(self.invoke(&resolved, request, None).await?.0);
         }
         // A deployment without an owner reaches no object, but still has a share of its own.
-        let tenant = match resolved.record.owner.as_str() {
+        let mut tenant = match resolved.record.owner.as_str() {
             "" => resolved.worker.clone(),
             owner => owner.to_owned(),
         };
+        // So do its previews (#301): whoever opens them cannot take the connections of the active deployments.
+        if resolved.preview {
+            tenant.insert_str(0, "preview/");
+        }
         let this = self.clone();
         let served = self.sockets.upgrade(&tenant, request, |request, socket| {
             // Boxed as `dyn`, as for `read`.

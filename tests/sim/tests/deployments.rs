@@ -10,8 +10,8 @@
 //!   Worker. `Invoke` pinned to the earlier deployment still runs its bundle, and refuses another Worker's.
 //! - Previews (#301): `{deployment_id}.{domain}` is a 404 while the active deployment has previews off. With them on it
 //!   serves that deployment's assets and Worker, also when it was never active, while the Worker's address serves the
-//!   active one. An unknown, a pending and a deleted deployment are 404s, the deleted one also at Gateways that cached it
-//!   while it was active. So are another owner's deployment, and one deleted before previews were turned on, also for a
+//!   active one, whose WebSocket upgrades have a share of their own. An unknown, a pending and a deleted
+//!   deployment are 404s, the deleted one also at Gateways that cached it while it was active. So are another owner's deployment, and one deleted before previews were turned on, also for a
 //!   request that read it while it was live. Without Quicksilver the answer is 503, which nothing caches.
 //! - The `ASSETS` binding (#188 / S-21) answers a path as the Gateway does, in bytes and content type, from the
 //!   pinned deployment's assets only; a miss is that deployment's fallback page, or else 404.
@@ -73,6 +73,10 @@ const D: &str = "0000000000000000000000000000000d";
 static HOLD: AtomicUsize = AtomicUsize::new(0);
 /// Whether that call is waiting.
 static HELD: AtomicBool = AtomicBool::new(false);
+
+/// A WebSocket upgrade, which the Worker answers without one after [`SLOW`]. It has a connection reserved until then.
+const UPGRADE: &str = "/api/upgrade";
+const SLOW: Duration = Duration::from_secs(5);
 
 /// Worker invocations the test sandbox ran.
 static INVOKED: AtomicUsize = AtomicUsize::new(0);
@@ -149,6 +153,11 @@ async fn compute() {
                 INVOKED.fetch_add(1, Ordering::SeqCst);
                 let body = answer.clone().into_bytes();
                 async move {
+                    if let Call::Fetch(request) = &call
+                        && request.url.ends_with(UPGRADE)
+                    {
+                        tokio::time::sleep(SLOW).await;
+                    }
                     if let Call::Fetch(request) = call
                         && let Some((_, path)) = request.url.split_once("/api/assets")
                     {
@@ -227,7 +236,10 @@ fn gateway(i: usize, ip: &str) -> GatewayConfig {
         public_listen: format!("{ip}:7080").parse().unwrap(),
         public_limit: bedrock_gateway::PUBLIC_LIMIT,
         actor_cache: bedrock_gateway::actors::CACHE,
-        sockets: Default::default(),
+        sockets: bedrock_lib::websockets::Limits {
+            tenant_connections: 1,
+            ..Default::default()
+        },
         deployments_domain: Some(DOMAIN.into()),
         asset_cache_mb: bedrock_gateway::deployments::ASSET_CACHE_MB,
         api_host: None,
@@ -262,6 +274,13 @@ async fn answer(
         .header("host", host);
     if let Some(etag) = etag {
         builder = builder.header("if-none-match", etag);
+    }
+    if path == UPGRADE {
+        builder = builder
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
     }
     let request = builder.body(Full::new(Bytes::new())).unwrap();
     let exchange = async {
@@ -597,6 +616,23 @@ async fn check(
     let (status, body) = get(first, "GET", &unknown, "/", None).await.unwrap();
     assert_eq!((status, &body[..]), (404, &b"not found"[..]));
     trace.push("previews serve their own deployment".to_owned());
+
+    // A preview holds the one connection its tenant's previews may have, so another preview gets none. The active
+    // deployment still gets its own.
+    let held = preview(A);
+    let others = async {
+        tokio::time::sleep(SLOW / 5).await;
+        let refused = get(first, "GET", &held, UPGRADE, None).await.unwrap();
+        (
+            refused.0,
+            get(first, "GET", &subdomain, UPGRADE, None).await.unwrap(),
+        )
+    };
+    let (holding, (refused, active)) =
+        tokio::join!(get(first, "GET", &held, UPGRADE, None), others);
+    assert_eq!(holding.unwrap(), (200, Bytes::from("worker a")));
+    assert_eq!((refused, active), (429, (200, Bytes::from("worker b"))));
+    trace.push("previews take no WebSocket of the active deployment".to_owned());
 
     // c stops at a readiness wait for a cell that does not exist, so it stays pending. Its rerun makes it live, never
     // active.
