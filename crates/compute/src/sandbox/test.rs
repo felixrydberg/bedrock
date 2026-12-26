@@ -86,7 +86,7 @@ impl Sandbox for TestSandbox {
         let code = self
             .code
             .get(bundle.code.as_ref())
-            .ok_or_else(|| Error::Handler("unknown test bundle".into()))?
+            .ok_or_else(|| Error::Start("unknown test bundle".into()))?
             .clone();
         self.launches.fetch_add(1, Ordering::SeqCst);
         if bundle.compiled.is_some() {

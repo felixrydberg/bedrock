@@ -1956,6 +1956,64 @@ async fn a_refused_ping_does_not_hide_a_stall() {
     assert_eq!(stopped.get(), Some(&Limit::Cpu));
 }
 
+/// What workerd cannot start is the deployment's failure, in workerd's own words (#303); a workerd that is killed, or is
+/// not there, says nothing about the deployment.
+#[tokio::test]
+async fn a_bundle_workerd_cannot_start_is_told_from_a_host_that_cannot_run_it() {
+    let Some(binary) = binary() else {
+        eprintln!("skipped: no workerd binary (set BEDROCK_WORKERD)");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("bws-{}", std::process::id()));
+    let sandbox = |binary| {
+        Workerd::new(WorkerdConfig {
+            binary,
+            dir: dir.clone(),
+            compatibility_date: "2025-09-01".into(),
+        })
+    };
+    let failure = async |sandbox: Workerd, code: &'static str, date: &str| {
+        let bundle = Bundle {
+            hash: Hash::of(code.as_bytes()),
+            code: Bytes::from_static(code.as_bytes()),
+            settings: Settings {
+                compatibility_date: date.into(),
+                ..Default::default()
+            },
+            compiled: None,
+        };
+        sandbox.launch(Arc::new(bundle)).await.err()
+    };
+    const EMPTY: &str = "export default {}";
+    let boom = "console.log('hi'); throw new Error('boom at startup'); export default {}";
+    let real = || sandbox(binary.clone());
+    let started = failure(real(), EMPTY, "").await;
+    assert!(started.is_none(), "{started:?}");
+    for (code, date, reason) in [
+        (boom, "", "boom at startup"),
+        ("await new Promise(() => {});", "", "unsettled"),
+        (EMPTY, "2099-01-01", "newest date supported"),
+    ] {
+        match failure(real(), code, date).await {
+            Some(Error::Start(log)) => assert!(log.contains(reason), "{log}"),
+            other => panic!("{code} at {date:?}: {other:?}"),
+        }
+    }
+    let missing = failure(sandbox(dir.join("none")), EMPTY, "").await;
+    assert!(matches!(missing, Some(Error::Handler(_))), "{missing:?}");
+    // Also when it has warned about the bundle's service before.
+    let killed = dir.join("killed");
+    let script = "printf '#!/bin/sh\\necho \"service main: a warning\"\\nkill -9 $$\\n' > \"$0\" && chmod 700 \"$0\"";
+    let written = Command::new("sh")
+        .args(["-c", script])
+        .arg(&killed)
+        .status();
+    assert!(written.unwrap().success());
+    let killed = failure(sandbox(killed), EMPTY, "").await;
+    assert!(matches!(killed, Some(Error::Handler(_))), "{killed:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// V8's message when the backstop refuses it memory is a memory limit stop, not a failure to start.
 #[cfg(target_os = "linux")]
 #[tokio::test]

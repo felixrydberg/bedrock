@@ -26,6 +26,8 @@ pub enum Error {
     Unsupported(String),
     /// This host cannot run the spec, though another may: no sandbox is configured here. Nothing ran.
     Refused(String),
+    /// The code cannot start, in the runtime's own words: its top level failed, or the runtime refuses its settings.
+    Start(String),
     /// The handler failed; nothing it did is lost or sent.
     Handler(String),
     /// A resource limit stopped the event (S-26). Ops it committed stay; it is not retried.
@@ -39,6 +41,7 @@ impl std::fmt::Display for Error {
             Self::Volume(error) => write!(f, "volume: {error}"),
             Self::Unsupported(detail) => write!(f, "unsupported: {detail}"),
             Self::Refused(detail) => write!(f, "refused: {detail}"),
+            Self::Start(detail) => write!(f, "cannot start: {detail}"),
             Self::Handler(detail) => write!(f, "handler failed: {detail}"),
             Self::Limit(limit) => f.write_str(limit.message()),
         }
@@ -117,6 +120,23 @@ impl ExecutionSpec {
 #[async_trait]
 pub trait Executor: Send + Sync {
     async fn start(&self, spec: ExecutionSpec) -> Result<Box<dyn Instance>, Error>;
+
+    /// Starts `worker`'s live deployment and drops it, calling no handler (#303). [`Error::Start`] and [`Error::Limit`]
+    /// say that it cannot start, any other error that this host could not tell.
+    async fn check(
+        &self,
+        worker: String,
+        deployment: String,
+        min_revision: u64,
+    ) -> Result<(), Error> {
+        let spec = ExecutionSpec::Worker {
+            worker,
+            deployment,
+            min_revision,
+            owner: None,
+        };
+        self.start(spec).await.map(drop)
+    }
 }
 
 /// A started Worker or actor. The actor host calls [`Instance::event`] one event at a time (the input gate).
