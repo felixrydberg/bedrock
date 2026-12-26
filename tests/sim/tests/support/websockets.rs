@@ -220,6 +220,8 @@ impl Placement for Fixed {
     }
 }
 
+type Versions = BTreeMap<u64, Vec<u8>>;
+
 /// Fixed authoritative topology/membership HINTS; no actor or socket outcomes are fabricated.
 struct Control {
     computes: Mutex<Vec<rp::Member>>,
@@ -229,7 +231,7 @@ struct Control {
     quicksilver: Mutex<Option<rp::Member>>,
     /// Quicksilver's records besides the topology, each with the revision it is from. A read gets the oldest that is
     /// new enough for it, as from a replica that is behind.
-    records: Mutex<BTreeMap<Vec<u8>, BTreeMap<u64, Vec<u8>>>>,
+    records: Mutex<BTreeMap<Vec<u8>, Versions>>,
 }
 type Frames = Pin<Box<dyn tokio_stream::Stream<Item = Result<rp::RelayFrame, Status>> + Send>>;
 #[tonic::async_trait]
