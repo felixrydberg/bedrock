@@ -327,10 +327,10 @@ async fn another_owners_worker_is_never_launched() {
     assert_eq!(sandbox.launches.load(Ordering::SeqCst), 0);
 }
 
-/// A preview (#301) never makes its Worker's active deployment start cold: the active one stays warm beside the last
-/// deployment previewed.
+/// Previews (#301) never make their Worker's active deployment start cold, and a Worker has [`PREVIEW_LOADS`] of them
+/// loaded at most: one more takes the place of an idle one, or is refused while calls use them all.
 #[tokio::test]
-async fn a_preview_does_not_replace_the_active_deployments_load() {
+async fn previews_have_a_bounded_number_of_loads_beside_the_active_deployments() {
     let mut sandbox = TestSandbox::default();
     sandbox.code.insert(
         b"fire".to_vec(),
@@ -338,15 +338,7 @@ async fn a_preview_does_not_replace_the_active_deployments_load() {
     );
     let sandbox = Arc::new(sandbox);
     let executor = SandboxExecutor::new(sandbox.clone(), Arc::new(Slow::default()));
-    // The active deployment is `d`.
-    for (deployment, preview, launches) in [
-        ("d", false, 1),
-        ("older", true, 2),
-        ("d", false, 2),
-        ("older", true, 2),
-        ("oldest", true, 3),
-        ("", false, 3),
-    ] {
+    let start = async |deployment: &str, preview: bool, launches: usize| {
         let spec = ExecutionSpec::Worker {
             worker: "w".into(),
             deployment: deployment.into(),
@@ -354,13 +346,26 @@ async fn a_preview_does_not_replace_the_active_deployments_load() {
             preview,
             owner: None,
         };
-        executor.start(spec).await.unwrap();
-        assert_eq!(
-            sandbox.launches.load(Ordering::SeqCst),
-            launches,
-            "{deployment:?}"
-        );
-    }
+        let started = executor.start(spec).await;
+        let launched = sandbox.launches.load(Ordering::SeqCst);
+        assert_eq!(launched, launches, "{deployment:?}");
+        started
+    };
+    // The active deployment is `d`.
+    start("d", false, 1).await.unwrap();
+    let older = start("older", true, 2).await.unwrap();
+    start("d", false, 2).await.unwrap();
+    let oldest = start("oldest", true, 3).await.unwrap();
+    // Both are in use.
+    let refused = start("other", true, 3).await;
+    assert!(matches!(refused, Err(Error::Refused(_))));
+    start("older", true, 3).await.unwrap();
+    start("", false, 3).await.unwrap();
+    drop(oldest);
+    start("other", true, 4).await.unwrap();
+    start("older", true, 4).await.unwrap();
+    start("", false, 4).await.unwrap();
+    drop(older);
 }
 
 /// Storage ops of a Worker fail as the code's exception; a stub of an unknown binding or a malformed ID never leaves.

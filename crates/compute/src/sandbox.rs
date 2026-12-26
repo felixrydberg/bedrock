@@ -696,10 +696,24 @@ impl Services for ClientServices {
 }
 
 type Load = (Arc<dyn Loaded>, Arc<Settings>);
-/// Each Worker's load, by the bundle hash and encoded settings it was loaded from. A newer deployment replaces it; calls
-/// and awake objects keep their own reference until they end. A second one per Worker, keyed `true`, is its last preview's
-/// (#301): whoever opens previews can only replace that one, never make the active deployment start cold.
-type Warm = BTreeMap<(String, bool), ((Vec<u8>, Vec<u8>), Arc<OnceCell<Load>>)>;
+/// A load by the bundle hash and encoded settings it is made from.
+type Slot = ((Vec<u8>, Vec<u8>), Arc<OnceCell<Load>>);
+/// Each Worker's load. A newer deployment replaces it; calls and awake objects keep their own reference until they end.
+/// Its previews (#301), keyed `true`, have [`PREVIEW_LOADS`] of their own, so whoever opens them never makes the active
+/// deployment start cold.
+type Warm = BTreeMap<(String, bool), Vec<Slot>>;
+
+/// The previews of one Worker loaded on this host. One in use is never replaced, since it would run on beside its
+/// successor: whoever alternates between previews could then start any number of processes.
+const PREVIEW_LOADS: usize = 2;
+
+/// Whether no call uses `slot` or waits for its launch.
+fn idle((_, cell): &mut Slot) -> bool {
+    Arc::get_mut(cell).is_some_and(|cell| {
+        cell.get_mut()
+            .is_none_or(|(loaded, _)| Arc::get_mut(loaded).is_some())
+    })
+}
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct Outcome {
@@ -871,16 +885,23 @@ impl SandboxExecutor {
         let cell = {
             let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
             let key = (hash.0.to_vec(), deployment.settings.clone());
-            let slot = (worker.to_owned(), preview);
-            match warm.get(&slot) {
-                Some((loaded, cell))
-                    if *loaded == key && cell.get().is_none_or(|(loaded, _)| loaded.alive()) =>
-                {
-                    cell.clone()
-                }
-                _ => {
+            let slots = warm.entry((worker.to_owned(), preview)).or_default();
+            slots.retain(|(_, cell)| cell.get().is_none_or(|(loaded, _)| loaded.alive()));
+            match slots.iter().find(|(loaded, _)| *loaded == key) {
+                Some((_, cell)) => cell.clone(),
+                None => {
+                    if !preview {
+                        slots.clear();
+                    } else if slots.len() >= PREVIEW_LOADS {
+                        let Some(at) = slots.iter_mut().position(idle) else {
+                            return Err(Error::Refused(format!(
+                                "Worker {worker} has {PREVIEW_LOADS} other previews in use"
+                            )));
+                        };
+                        slots.remove(at);
+                    }
                     let cell = Arc::<OnceCell<Load>>::default();
-                    warm.insert(slot, (key, cell.clone()));
+                    slots.push((key, cell.clone()));
                     cell
                 }
             }
