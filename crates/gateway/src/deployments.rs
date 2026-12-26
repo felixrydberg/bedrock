@@ -584,7 +584,13 @@ impl Deployments {
             }
         }
         if let Some(revision) = stale {
-            self.stale.fetch_max(revision, Ordering::Relaxed);
+            // Anyone who has its ID can open a preview that cannot start (#301): no other request waits for the relay
+            // because of it.
+            if resolved.preview {
+                self.client.refresh(COMPUTE, revision);
+            } else {
+                self.stale.fetch_max(revision, Ordering::Relaxed);
+            }
         }
         let status = dispatch.finish::<()>(Err(last)).unwrap_err();
         tracing::warn!(%status, "worker request failed");

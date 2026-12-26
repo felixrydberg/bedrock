@@ -982,6 +982,12 @@ mod handlers {
 
     const BUNDLES: [&[u8]; 3] = [b"v1", b"v2", b"v3"];
 
+    /// Live deployments of `w` that [`previews`] opens by ID: one Compute can run, one it finds deleted, and one that
+    /// starts on no host.
+    const SOUND: &str = "00000000000000000000000000000000";
+    const GONE: &str = "00000000000000000000000000000001";
+    const BROKEN: &str = "00000000000000000000000000000002";
+
     /// The active deployment, by its index in [`BUNDLES`], and the Gateway of its objects' stubs.
     #[derive(Default)]
     struct Platform(
@@ -1006,7 +1012,11 @@ mod handlers {
             Ok((at.to_string(), at as u64 + 1))
         }
         async fn deployment(&self, worker: &str, id: &str, _: u64) -> Result<Deployment, Error> {
-            Ok(deployment(worker, id))
+            match id {
+                GONE => Err(Error::Unsupported("deleted".into())),
+                BROKEN => Err(Error::Refused("cannot start".into())),
+                _ => Ok(deployment(worker, id)),
+            }
         }
         async fn bundle(&self, hash: &Hash) -> Result<Bytes, Error> {
             let bundle = BUNDLES.into_iter().find(|code| Hash::of(code) == *hash);
@@ -1410,6 +1420,43 @@ mod handlers {
         receive(&mut client, "all:two").await;
     }
 
+    /// Previews (#301) while Compute, the relay or a Quicksilver replica is at another point than the Gateway.
+    pub async fn previews() {
+        let (fixture, ..) = start(Limits::default()).await;
+        let active = deploy::active_key("w").unwrap();
+        let live = |revision, id: &str, preview_urls| {
+            let record = Deployment {
+                preview_urls,
+                ..deployment("w", id)
+            };
+            let key = deploy::deployment_key(id).unwrap();
+            fixture.record_at(revision, key, record.encode_to_vec());
+        };
+        fixture.record(active.clone(), "0".into());
+        live(1, "0", true);
+        live(1, GONE, false);
+        live(1, BROKEN, false);
+        let lifetime = Duration::from_secs(60);
+        let address = fixture.gateways[0].public("workers.test", lifetime).await;
+        // 502 is the Worker's forged answer.
+        let ask = async |label: &str| open(&address, label, "/forge").await.map(drop);
+        assert_eq!(ask("w").await, Err(502));
+        // Deleted between the Gateway's read and Compute's.
+        assert_eq!(ask(GONE).await, Err(404));
+        // It starts nowhere, but the active deployment still runs on the hosts this Gateway knows.
+        fixture.relay_offline(true);
+        assert_eq!(ask(BROKEN).await, Err(503));
+        assert_eq!(ask("w").await, Err(502));
+        assert_eq!(ask(SOUND).await, Err(404), "it is not deployed yet");
+        // Another deployment, without previews, is active before this one is live. A replica that lacks the activation
+        // does not open it.
+        live(1, "1", false);
+        fixture.record_at(2, active, "1".into());
+        live(3, SOUND, false);
+        assert_eq!(ask(SOUND).await, Err(404));
+        assert_eq!(ask("w").await, Err(502));
+    }
+
     /// A host that left refuses a Worker request once per Gateway: it then has a newer table (#288). Without one, the
     /// other hosts of its old table still serve.
     #[cfg(not(madsim))]
@@ -1628,6 +1675,12 @@ async fn a_client_reaches_an_object_through_the_public_listener() {
 
 #[cfg(not(madsim))]
 #[tokio::test]
+async fn previews_leave_the_active_deployment_alone_while_others_are_behind() {
+    handlers::previews().await;
+}
+
+#[cfg(not(madsim))]
+#[tokio::test]
 async fn worker_requests_leave_a_host_that_left() {
     handlers::leaving().await;
 }
@@ -1648,6 +1701,12 @@ fn customer_handlers_run_once_and_reply_after_their_writes() {
 #[test]
 fn a_client_reaches_an_object_through_the_public_listener() {
     simulate(handlers::public);
+}
+
+#[cfg(madsim)]
+#[test]
+fn previews_leave_the_active_deployment_alone_while_others_are_behind() {
+    simulate(handlers::previews);
 }
 
 #[cfg(madsim)]
