@@ -1,6 +1,9 @@
 //! Actors, their namespaces, and what their volume slots hold.
 
-use std::io::{self, Write};
+use std::collections::BTreeSet;
+use std::fs::Permissions;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -18,7 +21,7 @@ use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
 use super::cluster::Cluster;
-use super::worker::pair;
+use super::worker::{self, pair};
 use super::{Answer, Body, Result, api, bytes_of, decode};
 
 /// The kinds of record that name actors.
@@ -58,15 +61,15 @@ pub enum Actor {
         /// Only keys from this one on
         #[arg(long, default_value = "")]
         start: String,
-        #[arg(long, default_value_t = 100)]
-        limit: usize,
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..))]
+        limit: u32,
     },
     /// Saves an actor's SQLite database to a file, without waking or changing the actor. What a Durable Object put in
     /// `ctx.storage` is in the table `_cf_KV`
     Export {
         #[command(flatten)]
         target: Target,
-        /// Replaced if it exists
+        /// Replaced if it exists, and then a regular file
         file: PathBuf,
     },
     /// Sends a Durable Object an HTTP request, as its stub's `fetch` does; its answer's body goes to stdout
@@ -127,7 +130,7 @@ pub async fn actors(
             api(cluster, reqwest::Method::DELETE, &path, &acting, None, key).await
         }
         Actor::Get(target) => {
-            let (actor, regions, _) = resolve(cluster, target).await?;
+            let (actor, regions, _) = resolve(cluster, target, tenant).await?;
             let slots = slots(cluster, &actor, &regions).await?;
             let shown: Vec<_> = slots.iter().map(Slot::show).collect();
             let body = json!({
@@ -146,12 +149,13 @@ pub async fn actors(
             start,
             limit,
         } => {
-            let (actor, regions, _) = resolve(cluster, target).await?;
+            let (actor, regions, _) = resolve(cluster, target, tenant).await?;
             let slots = voting(cluster, &actor, &regions).await?;
             // Any committed entry is on two slots.
             let best = slots.iter().max_by_key(|(_, state)| state.committed);
             let (member, state) = best.ok_or("no voting slot answered; see `actor get`")?;
             let mut values = Vec::new();
+            let limit = usize::try_from(limit)?;
             let more = scan(cluster, &actor, member, start.into(), limit, |page| {
                 values.extend(page);
                 Ok(())
@@ -173,7 +177,7 @@ pub async fn actors(
             });
             Ok(body.into())
         }
-        Actor::Export { target, file } => export(cluster, target, &file).await,
+        Actor::Export { target, file } => export(cluster, target, &file, tenant).await,
         Actor::Invoke {
             target,
             method,
@@ -241,8 +245,40 @@ pub(super) async fn namespace(
     Err(format!("the records kept changing; no actor namespace for {worker}'s {class}").into())
 }
 
-/// The actor `target` names, the topology, and the tenant of its namespace when that is a record of its own.
+/// The actor `target` names, the topology, and its tenant, always known when `tenant`, the `--tenant` given, is to match
+/// it.
 async fn resolve(
+    cluster: &Cluster,
+    target: Target,
+    tenant: Option<String>,
+) -> Result<(volume::Actor, Regions, Option<String>)> {
+    let (actor, regions, mut owner) = find(cluster, target).await?;
+    if let Some(tenant) = tenant {
+        if owner.is_none() {
+            owner = owner_of(cluster, &actor).await?;
+        }
+        if owner.as_ref() != Some(&tenant) {
+            let owner = owner.map_or("no tenant".into(), |owner| format!("tenant {owner}"));
+            return Err(format!("the actor belongs to {owner}, not {tenant}").into());
+        }
+    }
+    Ok((actor, regions, owner))
+}
+
+/// The tenant of a D1 database, queue or cron actor.
+async fn owner_of(cluster: &Cluster, actor: &volume::Actor) -> Result<Option<String>> {
+    if actor.namespace == cron::NAMESPACE_ID {
+        let workers = worker::summaries(&worker::records(cluster).await?);
+        let of = workers.values().find(|w| w["cron"] == actor.id.as_str());
+        return Ok(of.and_then(|w| w["tenant"].as_str()).map(String::from));
+    }
+    let key = format!("{}/{}", actor.namespace, actor.id);
+    let (_, rows) = cluster.rows(QUICKSILVER, actors::NAMESPACE, &key).await?;
+    Ok(rows.into_iter().find_map(|row| row.tenant))
+}
+
+/// The actor `target` names, the topology, and the tenant of its namespace when that is a record of its own.
+async fn find(
     cluster: &Cluster,
     target: Target,
 ) -> Result<(volume::Actor, Regions, Option<String>)> {
@@ -437,14 +473,32 @@ async fn scan(
     Ok(more)
 }
 
-async fn export(cluster: &Cluster, target: Target, file: &Path) -> Result<Answer> {
-    let (actor, regions, _) = resolve(cluster, target).await?;
+/// The file to write for `file`, which a link names too, and the permissions it has if it exists.
+pub(super) fn destination(file: &Path) -> io::Result<(PathBuf, Option<Permissions>)> {
+    match std::fs::metadata(file) {
+        Ok(found) if found.is_file() => {
+            Ok((std::fs::canonicalize(file)?, Some(found.permissions())))
+        }
+        Ok(_) => Err(io::Error::other("not a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((file.into(), None)),
+        Err(error) => Err(error),
+    }
+}
+
+async fn export(
+    cluster: &Cluster,
+    target: Target,
+    file: &Path,
+    tenant: Option<String>,
+) -> Result<Answer> {
     let failed = |e: io::Error| format!("{}: {e}", file.display());
-    let folder = file.parent().filter(|path| !path.as_os_str().is_empty());
+    let (to, permissions) = destination(file).map_err(failed)?;
+    let (actor, regions, _) = resolve(cluster, target, tenant).await?;
+    let folder = to.parent().filter(|path| !path.as_os_str().is_empty());
     for _ in 0..SCANS {
         let slots = voting(cluster, &actor, &regions).await?;
         if let Some((member, at)) = agreed(&slots) {
-            // Beside `file`, which it replaces once complete.
+            // Beside `to`, which it replaces once complete.
             let new = NamedTempFile::new_in(folder.unwrap_or(Path::new("."))).map_err(failed)?;
             let mut database = Database::new(new);
             scan(cluster, &actor, member, Vec::new(), usize::MAX, |page| {
@@ -457,12 +511,15 @@ async fn export(cluster: &Cluster, target: Target, file: &Path) -> Result<Answer
             let same = |(m, slot): &(Member, volume::Slot)| m == member && end(slot) == Some(at);
             if after.iter().any(same) && agreed(&after).is_some_and(|(_, now)| now == at) {
                 let (new, size) = database.finish()?;
-                new.persist(file).map_err(|e| failed(e.error))?;
+                if let Some(permissions) = permissions {
+                    (new.as_file().set_permissions(permissions)).map_err(failed)?;
+                }
+                new.persist(&to).map_err(|e| failed(e.error))?;
                 let body = json!({
                     "id": actor.id,
                     "node_id": member.node_id,
                     "end": at.1,
-                    "file": file,
+                    "file": file.display().to_string(),
                     "size": size,
                 });
                 return Ok(body.into());
@@ -479,7 +536,10 @@ async fn export(cluster: &Cluster, target: Target, file: &Path) -> Result<Answer
 /// An SQLite database written to `file` from an actor's values, which come in key order: its pages, then its size.
 pub(super) struct Database {
     file: NamedTempFile,
-    pages: u32,
+    /// The page after the last one written, from 0.
+    next: u32,
+    /// Pages before `next` that have no value.
+    gaps: Vec<Range<u32>>,
     size: Option<u64>,
 }
 
@@ -487,35 +547,82 @@ impl Database {
     pub fn new(file: NamedTempFile) -> Self {
         Self {
             file,
-            pages: 0,
+            next: 0,
+            gaps: Vec::new(),
             size: None,
         }
     }
 
-    /// Writes the pages that follow the last one. Any after a gap are left from before the database shrank.
     pub fn add(&mut self, values: &[volume::Value]) -> io::Result<()> {
         for value in values {
             let bytes = value.value.as_deref().unwrap_or_default();
-            if value.key == self.pages.to_be_bytes() && bytes.len() == SQLITE_PAGE {
-                self.file.write_all(bytes)?;
-                self.pages += 1;
-            } else if value.key == SQLITE_SIZE_KEY {
+            if value.key == SQLITE_SIZE_KEY {
                 self.size = bytes.try_into().ok().map(u64::from_be_bytes);
+            } else if let Ok(page) = value.key.as_slice().try_into().map(u32::from_be_bytes)
+                && page >= self.next
+                && bytes.len() == SQLITE_PAGE
+            {
+                if page > self.next {
+                    self.gaps.push(self.next..page);
+                    self.file.seek(SeekFrom::Start(offset(page)))?;
+                }
+                self.file.write_all(bytes)?;
+                self.next = page + 1;
             }
         }
         Ok(())
     }
 
-    /// The file, cut to the database's size, and that size.
-    pub fn finish(self) -> Result<(NamedTempFile, u64)> {
+    /// The file, cut to the database's size, and that size. A page without a value is zeros where SQLite never wrote
+    /// one, and an error elsewhere.
+    pub fn finish(mut self) -> Result<(NamedTempFile, u64)> {
         let size = (self.size).ok_or("the actor stores no SQLite database; see `actor scan`")?;
-        let written = u64::from(self.pages) * SQLITE_PAGE as u64;
-        if written < size {
-            return Err(format!("{size} bytes, but the pages end or break at {written}").into());
-        }
         self.file.as_file().set_len(size)?;
+        let pages = u32::try_from(size / SQLITE_PAGE as u64)?;
+        self.gaps.push(self.next..pages);
+        let mut missing = (self.gaps.iter().cloned())
+            .flatten()
+            .filter(|page| *page < pages)
+            .peekable();
+        if missing.peek().is_some() {
+            let unwritten = unwritten(&mut self.file, pages)?;
+            if let Some(page) = missing.find(|page| !unwritten.contains(page)) {
+                return Err(format!("{size} bytes, but page {page} of {pages} is missing").into());
+            }
+        }
         Ok((self.file, size))
     }
+}
+
+fn offset(page: u32) -> u64 {
+    u64::from(page) * SQLITE_PAGE as u64
+}
+
+/// The pages, from 0, that SQLite may leave unwritten in a database of `pages`: the free ones that its list of free
+/// pages only names (<https://www.sqlite.org/fileformat2.html#the_freelist>), and the one it locks at 1 GiB.
+fn unwritten(file: &mut NamedTempFile, pages: u32) -> io::Result<BTreeSet<u32>> {
+    let mut found = BTreeSet::from([(1 << 30) / SQLITE_PAGE as u32]);
+    let mut page = [0; SQLITE_PAGE];
+    let mut read = |number: u32, page: &mut [u8]| {
+        file.seek(SeekFrom::Start(offset(number)))?;
+        file.read_exact(page)
+    };
+    let word = |page: &[u8], at: usize| {
+        u32::from_be_bytes(page[at * 4..][..4].try_into().expect("4 bytes"))
+    };
+    read(0, &mut page)?;
+    let mut trunk = word(&page, 8);
+    // SQLite counts pages from 1. No list has more trunks than the database has pages, unless it is a circle.
+    for _ in 0..pages {
+        if !(1..=pages).contains(&trunk) {
+            break;
+        }
+        read(trunk - 1, &mut page)?;
+        let leaves = (word(&page, 1) as usize).min(SQLITE_PAGE / 4 - 2);
+        found.extend((0..leaves).filter_map(|leaf| word(&page, 2 + leaf).checked_sub(1)));
+        trunk = word(&page, 0);
+    }
+    Ok(found)
 }
 
 async fn invoke(
@@ -524,14 +631,11 @@ async fn invoke(
     request: volume::HttpRequest,
     tenant: Option<String>,
 ) -> Result<Answer> {
-    let (actor, _, owner) = resolve(cluster, target).await?;
+    let (actor, _, owner) = resolve(cluster, target, tenant).await?;
     if actor.kind != Kind::Do as i32 {
         return Err("only Durable Objects take requests; use `api` for the other kinds".into());
     }
     let owner = owner.unwrap_or_default();
-    if tenant.is_some_and(|tenant| tenant != owner) {
-        return Err(format!("the namespace belongs to tenant {owner}").into());
-    }
     let request = volume::InvokeRequest {
         actor: Some(actor),
         payload: request.encode_to_vec(),

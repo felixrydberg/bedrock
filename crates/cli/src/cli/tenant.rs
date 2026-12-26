@@ -78,7 +78,7 @@ pub enum Key {
 #[derive(Args)]
 pub struct Grant {
     /// May be repeated [default for a new key: every permission]
-    #[arg(long = "permission", value_name = "PERMISSION")]
+    #[arg(long = "permission", value_name = "PERMISSION", value_parser = PERMISSIONS)]
     permissions: Vec<String>,
     /// An address or CIDR range the key may be used from, or `any`; may be repeated [default: any]
     #[arg(long = "allowed-ip", value_name = "RANGE", value_parser = range)]

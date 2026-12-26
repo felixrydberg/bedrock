@@ -7,9 +7,15 @@ rust-version.workspace = true
 # The CLI talks to a running cluster over real sockets and files, so simulation builds compile it out.
 [target.'cfg(not(madsim))'.dependencies]
 bedrock-lib.workspace = true
+# Today's date. Already in the tree through bedrock-lib.
+chrono = { version = "0.4", default-features = false }
 # Generates the help and argument checks of about 30 commands.
 clap = { version = "4.6", default-features = false, features = ["derive", "env", "error-context", "help", "std", "usage"] }
 figment.workspace = true
+# Finds a script's imports and syntax errors before it replaces a working one. 0.126 is the last for Rust 1.92.
+oxc_allocator = "0.126"
+oxc_parser = "0.126"
+oxc_span = "0.126"
 prost.workspace = true
 # Reads wrangler.jsonc: comments and trailing commas.
 json5 = "1.3"

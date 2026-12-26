@@ -81,6 +81,9 @@ enum Command {
         /// The deployment's ID, to repeat a deploy that failed [default: a new one]
         #[arg(long)]
         id: Option<String>,
+        /// The tenant's API key, for the databases and queues [default: the config's `api_key`]
+        #[arg(long)]
+        key: Option<String>,
     },
     /// A service's members and range owners, as the cell's relays publish them
     Routes {
@@ -234,7 +237,16 @@ pub async fn main() -> ExitCode {
         .with_env_filter(level.unwrap_or_else(|_| "error".into()))
         .with_writer(std::io::stderr)
         .init();
-    let answer = match run(cli).await {
+    // Ends `run` here, so that it removes its temporary file.
+    let interrupted = async {
+        bedrock_lib::node::shutdown_signal().await;
+        Err("interrupted".into())
+    };
+    let answer = tokio::select! {
+        answer = run(cli) => answer,
+        answer = interrupted => answer,
+    };
+    let answer = match answer {
         Ok(answer) => answer,
         Err(error) => {
             eprintln!("error: {error}");
@@ -245,8 +257,14 @@ pub async fn main() -> ExitCode {
         Body::Json(value) => format!("{value:#}\n").into_bytes(),
         Body::Bytes(bytes) => bytes,
     };
-    // A closed pipe, such as `| head`, is no failure.
-    let _ = std::io::stdout().write_all(&bytes);
+    let mut stdout = std::io::stdout();
+    if let Err(error) = stdout.write_all(&bytes).and_then(|()| stdout.flush())
+        // A closed pipe, such as `| head`, is no failure.
+        && error.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        eprintln!("error: the command ran, but its output was not written: {error}");
+        return ExitCode::FAILURE;
+    }
     if answer.ok {
         ExitCode::SUCCESS
     } else {
@@ -260,9 +278,14 @@ async fn run(cli: Cli) -> Result<Answer> {
     let acting = tenant.as_ref().unwrap_or(&cluster.config.tenant).clone();
     match cli.command {
         Command::Status => status(&cluster).await,
-        Command::Deploy { dir, script, id } => {
+        Command::Deploy {
+            dir,
+            script,
+            id,
+            key,
+        } => {
             let upload = wrangler::upload(&dir, script)?;
-            worker::deploy(&cluster, worker::Upload { id, ..upload }, acting).await
+            worker::deploy(&cluster, worker::Upload { id, key, ..upload }, acting).await
         }
         Command::Routes { service } => {
             Ok(decode::table(&*cluster.client.routes(&service, None).await?).into())
@@ -282,7 +305,7 @@ async fn run(cli: Cli) -> Result<Answer> {
         Command::Tenant(command) => tenant::tenants(&cluster, command).await,
         Command::Key(command) => tenant::keys(&cluster, command, tenant, acting).await,
         Command::Worker(command) => worker::workers(&cluster, command, tenant, acting).await,
-        Command::Deployment(command) => worker::deployments(&cluster, command).await,
+        Command::Deployment(command) => worker::deployments(&cluster, command, tenant).await,
         Command::Cdn(command) => worker::cdn(&cluster, command).await,
         Command::Actor(command) => actor::actors(&cluster, command, tenant, acting).await,
     }
@@ -344,7 +367,7 @@ async fn admin(cluster: &Cluster, node: &str, path: &str, grep: Option<String>) 
             .collect::<String>()
             .into_bytes(),
     };
-    Ok(http(status, body))
+    Ok(http(status, body, false))
 }
 
 async fn raft(cluster: &Cluster) -> Result<Answer> {
@@ -354,7 +377,7 @@ async fn raft(cluster: &Cluster) -> Result<Answer> {
     for address in &cluster.config.api {
         let url = format!("{}://{address}/control/raft", cluster.scheme());
         match cluster.send(cluster.http.get(url).bearer_auth(token)).await {
-            Ok((status, body)) => return Ok(http(status, body)),
+            Ok((status, body)) => return Ok(http(status, body, false)),
             Err(error) => last = error,
         }
     }
@@ -371,6 +394,10 @@ async fn api(
 ) -> Result<Answer> {
     let config = &cluster.config;
     let path = path.trim_start_matches('/');
+    // What is stored, which another writing of the same JSON is not.
+    let raw = method == reqwest::Method::GET
+        && path.starts_with("storage/kv/")
+        && path.contains("/values/");
     let path = format!("client/v4/accounts/{tenant}/{path}");
     let mut request = if path.contains("/storage/kv/") {
         let url = format!("{}://{}/{path}", cluster.scheme(), config.kv);
@@ -391,16 +418,16 @@ async fn api(
             .body(data);
     }
     let (status, body) = cluster.send(request).await?;
-    Ok(http(status, body))
+    Ok(http(status, body, raw))
 }
 
-/// An HTTP answer: JSON objects and lists are printed as such, anything else as its bytes.
-fn http(status: reqwest::StatusCode, body: Vec<u8>) -> Answer {
+/// An HTTP answer: unless `raw`, JSON objects and lists are printed as such, and anything else as its bytes.
+fn http(status: reqwest::StatusCode, body: Vec<u8>, raw: bool) -> Answer {
     if !status.is_success() {
         eprintln!("HTTP {status}");
     }
     let body = match serde_json::from_slice::<Value>(&body) {
-        Ok(value) if value.is_object() || value.is_array() => Body::Json(value),
+        Ok(value) if !raw && (value.is_object() || value.is_array()) => Body::Json(value),
         _ => Body::Bytes(body),
     };
     Answer {

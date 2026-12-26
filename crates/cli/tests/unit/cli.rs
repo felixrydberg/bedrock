@@ -29,6 +29,28 @@ fn a_worker_deploys_an_earlier_deployment_or_an_upload() {
 }
 
 #[test]
+fn arguments_that_could_not_work_are_refused() {
+    let parse = |line: &str| Cli::try_parse_from(line.split_whitespace()).is_ok();
+    assert!(parse("bedrock-cli key create --permission d1:read"));
+    assert!(!parse("bedrock-cli key create --permission d1:raed"));
+    assert!(parse("bedrock-cli actor scan d1 --id x --limit 1"));
+    assert!(!parse("bedrock-cli actor scan d1 --id x --limit 0"));
+}
+
+#[tokio::test]
+async fn a_config_error_does_not_show_the_write_token() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), "node_id = 'cli'\nwrite_token = 'hunter2\n").unwrap();
+    let error = Cluster::connect(file.path())
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("line 2"), "{error}");
+    assert!(!error.contains("hunter2"), "{error}");
+}
+
+#[test]
 fn help_lists_the_commands_of_every_group() {
     let help = parser().render_help().to_string();
     for command in [
@@ -227,6 +249,112 @@ fn the_examples_wrangler_configurations_deploy() {
     }
 }
 
+#[test]
+fn a_script_that_could_not_start_is_refused() {
+    for script in [
+        "export default {};",
+        "import fs from 'fs'; import 'node:path'; import { DurableObject } from 'cloudflare:workers'; export default {};",
+        "import { readFile } from 'fs/promises'; export default {};",
+        // Neither is an import, and one that runs later does not keep the script from starting.
+        "const text = `\nimport x from './x.js';\n`; // import y from 'y'\nexport default { later: () => import('./y.js') };",
+    ] {
+        assert_eq!(worker::startable(script.as_bytes()), Ok(()), "{script}");
+    }
+    for (script, named) in [
+        ("import { Hono } from 'hono'; export default {};", "hono"),
+        (
+            "import page from './1f-page.txt'; export default {};",
+            "./1f-page.txt",
+        ),
+        ("export * from './y.js'; export default {};", "./y.js"),
+        ("const a = 1;\nexport default {", "line 2"),
+        ("export default { a: string = };", "line 1"),
+    ] {
+        let error = worker::startable(script.as_bytes()).expect_err(script);
+        assert!(error.contains(named), "{script}: {error}");
+    }
+}
+
+#[test]
+fn a_deploy_is_checked_before_it_creates_anything() {
+    let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    let check = |upload: worker::Upload, settings: Settings| {
+        worker::check(&upload, &settings, "2026-12-26").map_err(|error| error.to_lowercase())
+    };
+    let settings = |date: &str, crons: &[&str]| Settings {
+        compatibility_date: date.into(),
+        cron_region: "eu".into(),
+        crons: crons.iter().map(|cron| String::from(*cron)).collect(),
+        ..Default::default()
+    };
+    let upload = || worker::Upload {
+        kv: vec![pair("A", "a")],
+        var: vec![pair("B", "b")],
+        ..Default::default()
+    };
+    assert_eq!(
+        check(upload(), settings("2026-12-26", &["*/5 * * * *"])),
+        Ok(())
+    );
+    let mut clash = upload();
+    clash.var.push(pair("A", "text"));
+    for (upload, settings, named) in [
+        (clash, settings("", &[]), "a is the name of two"),
+        (upload(), settings("2099-01-01", &[]), "future"),
+        (upload(), settings("yesterday", &[]), "yyyy-mm-dd"),
+        (upload(), settings("", &["every day"]), "cron"),
+    ] {
+        let error = check(upload, settings).unwrap_err();
+        assert!(error.contains(named), "{named}: {error}");
+    }
+    for (worker, reachable) in [
+        ("my-app_2", true),
+        ("MyApp", false),
+        ("a.b", false),
+        ("", false),
+    ] {
+        assert_eq!(worker::reachable(worker), reachable, "{worker}");
+    }
+}
+
+#[test]
+fn only_an_owner_changes_its_worker() {
+    let site = json!({ "tenant": "acme" });
+    assert_eq!(worker::belongs("site", Some(&site), "acme"), Ok(()));
+    assert!(worker::belongs("site", Some(&site), "local").is_err());
+    let unowned = json!({ "tenant": null });
+    assert_eq!(worker::belongs("site", Some(&unowned), "local"), Ok(()));
+}
+
+#[test]
+fn assets_that_should_not_be_public_are_refused() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().join("public");
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::write(root.join("a/b.wasm"), "x").unwrap();
+    let assets = || {
+        let mut files = Vec::new();
+        worker::assets(&root, &mut files).map(|()| files)
+    };
+    let files = assets().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path.as_deref(), Some("a/b.wasm"));
+    assert_eq!(files[0].content_type, "application/wasm");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("a"), root.join("inside")).unwrap();
+        assert_eq!(assets().unwrap().len(), 2);
+        std::os::unix::fs::symlink(folder.path(), root.join("outside")).unwrap();
+        assert!(assets().is_err());
+        std::fs::remove_file(root.join("outside")).unwrap();
+    }
+    for name in ["_worker.js", ".assetsignore"] {
+        std::fs::write(root.join(name), "x").unwrap();
+        assert!(assets().is_err(), "{name}");
+        std::fs::remove_file(root.join(name)).unwrap();
+    }
+}
+
 fn wrangler(text: &str) -> Result<worker::Upload> {
     wrangler::convert(text, false, std::path::Path::new("app"), None)
 }
@@ -262,6 +390,24 @@ fn a_wrangler_configuration_becomes_a_deploy() {
     let toml = "name = 'app'\nmain = 'a.js'\n[[d1_databases]]\nbinding = 'DB'\n";
     let upload = wrangler::convert(toml, true, std::path::Path::new("app"), None).unwrap();
     assert_eq!(upload.d1, [pair("DB", "app-db")]);
+
+    let upload = wrangler(
+        r#"{
+            "name": "app", "main": "a.js", "limits": { "cpu_ms": 30000, "subrequests": 50 },
+            "assets": { "directory": "public", "run_worker_first": ["/café"] },
+            "workflows": [{ "binding": "A", "name": "a", "class_name": "A" }, { "binding": "B", "name": "b", "class_name": "B" }],
+        }"#,
+    );
+    let extra = upload.unwrap().wrangler.unwrap();
+    assert_eq!(extra.worker_first, ["/café"]);
+    assert_eq!(extra.limits.unwrap().cpu_stall_ms, 30_000);
+    assert_eq!(extra.ignored, ["workflows.name", "limits.subrequests"]);
+    let upload = wrangler(r#"{ "name": "app", "main": "a.js", "limits": { "cpu_ms": 10 } }"#);
+    let extra = upload.unwrap().wrangler.unwrap();
+    assert_eq!(
+        (extra.limits, extra.ignored),
+        (None, vec!["limits.cpu_ms".into()])
+    );
 }
 
 #[test]
@@ -275,12 +421,18 @@ fn a_wrangler_setting_bedrock_lacks_is_refused() {
         (r#""vars": { "LIMIT": 5 }"#, "LIMIT"),
         (r#""compatibility_flags": ["experimental"]"#, "experimental"),
         (
-            r#""main": "a.js", "assets": { "not_found_handling": "single-page-application" }"#,
+            r#""main": "a.js", "assets": { "directory": "a", "not_found_handling": "single-page-application" }"#,
             "run_worker_first",
         ),
         (
-            r#""assets": { "run_worker_first": ["/*", "!/public/*"] }"#,
+            r#""assets": { "directory": "a", "run_worker_first": ["/*", "!/public/*"] }"#,
             "!/public/*",
+        ),
+        (r#""assets": { "binding": "ASSETS" }"#, "directory"),
+        (r#""keep_vars": true"#, "keep_vars"),
+        (
+            r#""workflows": [{ "binding": "A", "name": "a", "class_name": "W" }, { "binding": "B", "name": "b", "class_name": "W" }]"#,
+            "its own class",
         ),
         (
             r#""durable_objects": { "bindings": [{ "name": "A", "class_name": "A", "script_name": "other" }] }"#,
@@ -339,6 +491,41 @@ fn an_export_is_the_databases_pages_up_to_its_size() {
     assert!(export(&[&[page(0), page(2), size(3)]]).is_err());
     assert!(export(&[&[page(0), size(2)]]).is_err());
     assert!(export(&[&[value(b"job/1", b"x".into())]]).is_err());
+
+    // Free pages: page 2 lists page 3, which SQLite then need not write. It counts from 1.
+    let words = |n: u32, words: &[(usize, u32)]| {
+        let mut page = vec![0; SQLITE_PAGE];
+        for (at, word) in words {
+            page[at * 4..][..4].copy_from_slice(&word.to_be_bytes());
+        }
+        value(&n.to_be_bytes(), page)
+    };
+    let (first, list) = (words(0, &[(8, 2)]), words(1, &[(1, 1), (2, 3)]));
+    let bytes = export(&[&[first.clone(), list.clone(), page(3), size(4)]]).unwrap();
+    assert_eq!(bytes[2 * SQLITE_PAGE..3 * SQLITE_PAGE], [0; SQLITE_PAGE]);
+    assert_eq!(bytes[3 * SQLITE_PAGE..], [4; SQLITE_PAGE]);
+    // Not when the list does not name the page, nor for one that it does not.
+    assert!(export(&[&[first.clone(), words(1, &[]), page(3), size(4)]]).is_err());
+    assert!(export(&[&[first, list, size(4)]]).is_err());
+}
+
+#[test]
+fn an_export_replaces_only_a_regular_file() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("db.sqlite");
+    let (to, permissions) = actor::destination(&file).unwrap();
+    assert_eq!((to, permissions.is_none()), (file.clone(), true));
+    assert!(actor::destination(folder.path()).is_err());
+    std::fs::write(&file, "old").unwrap();
+    assert!(actor::destination(&file).unwrap().1.is_some());
+    #[cfg(unix)]
+    {
+        assert!(actor::destination("/dev/null".as_ref()).is_err());
+        let link = folder.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let real = std::fs::canonicalize(&file).unwrap();
+        assert_eq!(actor::destination(&link).unwrap().0, real);
+    }
 }
 
 #[test]

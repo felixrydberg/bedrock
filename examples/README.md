@@ -40,12 +40,20 @@ bedrock-cli deploy /examples/workflow
 
 A Cloudflare project deploys the same way, with these differences:
 
-- `main` must be one bundled JavaScript module. For TypeScript or a project with imports, run `npx wrangler deploy --dry-run --outdir dist`, then `bedrock-cli deploy --script dist/index.js`.
+- `main` must be one bundled JavaScript module, and a script that imports anything but `node:` and `cloudflare:` modules is refused. For TypeScript or a project with imports, run `npx wrangler deploy --dry-run --outdir dist`, then `bedrock-cli deploy --script dist/index.js`. Wrangler leaves imported `.txt`, `.html`, `.sql` and `.wasm` files outside the script. Bundle text into it instead, and Bedrock has no way to load `.wasm`:
+
+  ```bash
+  npx esbuild src/index.ts --bundle --format=esm --external:node:* --external:cloudflare:* --loader:.txt=text --outfile=dist/index.js
+  ```
+
+- A script that throws while it starts, or a compatibility date newer than the cluster's workerd, is not noticed: the deploy succeeds and the Worker answers 503. Deploy the earlier deployment again with `worker deploy WORKER DEPLOYMENT`.
 - A KV `id` is the namespace's title, or its ID in Bedrock. D1 databases go by `database_name`.
-- Settings that do not apply to Bedrock, such as `routes` and `observability`, are listed as `ignored` in the output. `env` is one of them: the top-level settings are deployed. Add a hostname with `worker route`.
+- Settings that do not apply to Bedrock, such as `routes` and `observability`, are listed as `ignored` in the output. `env` is one of them: the top-level settings are deployed. Add a hostname with `worker route`. A `limits.cpu_ms` above 10 seconds applies, up to 30.
 - A setting that Bedrock lacks, such as `r2_buckets`, stops the deploy with an error.
 - Assets are served by their exact path: `/about` does not find `about.html`.
 - D1 migrations are not run.
+
+To deploy for another tenant, pass its API key too when the configuration names D1 databases or queues: `bedrock-cli --tenant acme deploy --key KEY`.
 
 ## Inspect
 

@@ -77,7 +77,12 @@ impl Cluster {
         let config: Config = Figment::new()
             .merge(Toml::file_exact(path))
             .extract()
-            .map_err(|e| format!("config {}: {e}", path.display()))?;
+            .map_err(|e| {
+                // Of a syntax error, the position: the lines after it quote the file, and it holds the write token.
+                let error = e.to_string();
+                let error = error.lines().next().unwrap_or_default();
+                format!("config {}: {error}", path.display())
+            })?;
         let admin = Admin::new();
         let mut http = reqwest::Client::builder()
             .timeout(HTTP)

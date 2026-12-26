@@ -10,6 +10,9 @@ use bedrock_lib::datasets::capabilities::{CDN, QUICKSILVER};
 use bedrock_lib::deploy::{self, ASSETS, Binding, Deploy, Missing, NAMESPACE, Settings, State};
 use bedrock_lib::queue;
 use clap::{Args, Subcommand};
+use oxc_allocator::Allocator;
+use oxc_parser::Parser;
+use oxc_span::SourceType;
 use prost::Message;
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -28,7 +31,8 @@ pub enum Worker {
     /// Uploads a script, assets or both as a new deployment and serves it, at `{worker}.{the Gateway's domain}`. With the
     /// ID of an earlier deployment, serves that one again: a rollback
     Deploy(Box<Upload>),
-    /// Deletes a Worker: its hostnames, cron actor and every deployment. Its Durable Objects stay
+    /// Deletes a Worker: its hostnames, cron actor and every deployment. Its Durable Objects stay, and so do the queues it
+    /// consumes, listed as `still_consumer_of`: they keep naming it as their consumer
     Delete { worker: String },
     /// Also serves a deployed Worker at another hostname, such as your own domain; uploads nothing
     Route { worker: String, hostname: String },
@@ -104,6 +108,9 @@ pub struct Upload {
     /// Uploads the deployment without serving it
     #[arg(long)]
     pub(super) upload_only: bool,
+    /// The tenant's API key, for what the deploy creates.
+    #[arg(skip)]
+    pub(super) key: Option<String>,
     /// What only a Wrangler configuration says.
     #[arg(skip)]
     pub(super) wrangler: Option<Extra>,
@@ -140,24 +147,53 @@ pub async fn workers(
                 return deploy(cluster, *upload, acting).await;
             };
             let worker = &upload.worker;
+            check_owner(cluster, worker, tenant).await?;
             let revision = cluster.deployer()?.activate(worker, id).await?;
             let body =
                 json!({ "worker": worker, "deployment": id, "active": true, "revision": revision });
             Ok(body.into())
         }
-        Worker::Delete { worker } => delete(cluster, &worker).await,
+        Worker::Delete { worker } => {
+            check_owner(cluster, &worker, tenant).await?;
+            delete(cluster, &worker).await
+        }
         Worker::Route { worker, hostname } => {
+            check_owner(cluster, &worker, tenant).await?;
             let revision = cluster.deployer()?.route(&hostname, &worker).await?;
             Ok(json!({ "worker": worker, "hostname": hostname, "revision": revision }).into())
         }
         Worker::Unroute { worker, hostname } => {
+            check_owner(cluster, &worker, tenant).await?;
             let revision = cluster.deployer()?.unroute(&hostname, &worker).await?;
             Ok(json!({ "unrouted": hostname, "revision": revision }).into())
         }
     }
 }
 
-async fn records(cluster: &Cluster) -> Result<Vec<Row>> {
+/// Refuses a Worker of another tenant than `tenant`, the `--tenant` given.
+async fn check_owner(cluster: &Cluster, worker: &str, tenant: Option<String>) -> Result<()> {
+    if let Some(tenant) = tenant {
+        let workers = summaries(&records(cluster).await?);
+        belongs(worker, workers.get(worker), &tenant)?;
+    }
+    Ok(())
+}
+
+/// A Worker without a deployment is nobody's.
+pub(super) fn belongs(
+    worker: &str,
+    found: Option<&Value>,
+    tenant: &str,
+) -> std::result::Result<(), String> {
+    match found.and_then(|worker| worker["tenant"].as_str()) {
+        Some(owner) if owner != tenant => Err(format!(
+            "Worker {worker} belongs to tenant {owner}, not {tenant}"
+        )),
+        _ => Ok(()),
+    }
+}
+
+pub(super) async fn records(cluster: &Cluster) -> Result<Vec<Row>> {
     Ok(oldest_first(
         cluster.rows(QUICKSILVER, NAMESPACE, "").await?.1,
     ))
@@ -214,6 +250,13 @@ async fn create(
         queues.insert(consumer.queue.clone());
         queues.extend(consumer.dead_letter_queue.clone());
     }
+    for Consumer { queue, .. } in consumers {
+        let id = named(&rows, "queue", tenant, queue)?;
+        let row = (rows.iter()).find(|r| r.kind == "queue" && Some(r.id()) == id.as_deref());
+        if let Some(row) = row {
+            only_consumer(queue, &row.value, &upload.worker)?;
+        }
+    }
     let mut created = Vec::new();
     for (kind, path, field, names) in [
         ("kv", "storage/kv/namespaces", "title", names(&upload.kv)),
@@ -225,7 +268,8 @@ async fn create(
             if ActorId::hash_of(&name).is_ok() || named(&rows, kind, tenant, &name)?.is_some() {
                 continue;
             }
-            request(cluster, Method::POST, path, tenant, &json!({ field: name }))
+            let body = json!({ field: name });
+            request(cluster, Method::POST, path, tenant, &body, &upload.key)
                 .await
                 .map_err(|e| format!("creating {kind} {name}: {e}"))?;
             created.push(format!("{kind} {name}"));
@@ -240,9 +284,10 @@ async fn request(
     path: &str,
     tenant: &str,
     body: &Value,
+    key: &Option<String>,
 ) -> Result<()> {
     let body = Some(body.to_string().into_bytes());
-    let answer = api(cluster, method, path, tenant, body, None).await?;
+    let answer = api(cluster, method, path, tenant, body, key.clone()).await?;
     match answer.body {
         _ if answer.ok => Ok(()),
         Body::Json(value) => Err(value["errors"].to_string().into()),
@@ -250,8 +295,24 @@ async fn request(
     }
 }
 
+/// Refuses a queue, by its record, that another Worker consumes.
+fn only_consumer(queue: &str, record: &Value, worker: &str) -> Result<()> {
+    match record["consumer"]["worker"].as_str() {
+        Some(other) if other != worker => {
+            Err(format!("queue {queue} already has the consumer {other}").into())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Sends the queue's messages to `worker`, with `consumer`'s settings.
-async fn consume(cluster: &Cluster, consumer: &Consumer, worker: &str, tenant: &str) -> Result<()> {
+async fn consume(
+    cluster: &Cluster,
+    consumer: &Consumer,
+    worker: &str,
+    tenant: &str,
+    key: &Option<String>,
+) -> Result<()> {
     let queue = &consumer.queue;
     let id = resource(cluster, "queue", tenant, queue).await?;
     let dead_letters = match &consumer.dead_letter_queue {
@@ -263,10 +324,7 @@ async fn consume(cluster: &Cluster, consumer: &Consumer, worker: &str, tenant: &
         .iter()
         .find(|row| row.kind == "queue" && row.id() == id);
     let now = &row.ok_or_else(|| format!("queue {queue} is gone"))?.value;
-    let other = now["consumer"]["worker"].as_str().filter(|w| *w != worker);
-    if let Some(other) = other {
-        return Err(format!("queue {queue} already has the consumer {other}").into());
-    }
+    only_consumer(queue, now, worker)?;
     let default = queue::Consumer::new(worker);
     let seconds = (consumer.max_batch_timeout).unwrap_or(default.max_batch_timeout_s);
     let wanted = json!({
@@ -300,7 +358,7 @@ async fn consume(cluster: &Cluster, consumer: &Consumer, worker: &str, tenant: &
     });
     let path = format!("queues/{id}");
     let mut tries = 1;
-    while let Err(error) = request(cluster, Method::PUT, &path, tenant, &body).await {
+    while let Err(error) = request(cluster, Method::PUT, &path, tenant, &body, key).await {
         // One created just now may not have reached the replica that answered.
         if tries == TRIES {
             return Err(format!("consuming queue {queue}: {error}").into());
@@ -311,23 +369,143 @@ async fn consume(cluster: &Cluster, consumer: &Consumer, worker: &str, tenant: &
     Ok(())
 }
 
+/// The modules of Node's library, which workerd has with and without `node:`.
+const NODE: [&str; 42] = [
+    "assert",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "console",
+    "constants",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "domain",
+    "events",
+    "fs",
+    "http",
+    "http2",
+    "https",
+    "inspector",
+    "module",
+    "net",
+    "os",
+    "path",
+    "perf_hooks",
+    "process",
+    "punycode",
+    "querystring",
+    "readline",
+    "repl",
+    "stream",
+    "string_decoder",
+    "sys",
+    "timers",
+    "tls",
+    "trace_events",
+    "tty",
+    "url",
+    "util",
+    "v8",
+    "vm",
+    "wasi",
+    "worker_threads",
+    "zlib",
+];
+
+/// Refuses a script that no sandbox can start: it gets this one module, so an import of any other fails.
+// ponytail: a script that throws, or a runtime older than its compatibility date, still fails only once it is live;
+// that takes the cluster starting a deployment before it activates it.
+pub(super) fn startable(script: &[u8]) -> std::result::Result<(), String> {
+    let text = std::str::from_utf8(script).map_err(|_| "it is not UTF-8")?;
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, text, SourceType::mjs()).parse();
+    if let Some(error) = parsed.errors.first() {
+        let at = error
+            .labels
+            .iter()
+            .flatten()
+            .next()
+            .map_or(0, |label| label.offset());
+        let line = text.bytes().take(at).filter(|byte| *byte == b'\n').count() + 1;
+        return Err(format!("line {line}: {error}"));
+    }
+    let built_in = |name: &str| {
+        let node = name
+            .split('/')
+            .next()
+            .is_some_and(|name| NODE.contains(&name));
+        node || name.starts_with("node:") || name.starts_with("cloudflare:")
+    };
+    let modules = parsed.module_record.requested_modules.keys();
+    match modules
+        .map(|name| name.as_str())
+        .filter(|name| !built_in(name))
+        .min()
+    {
+        Some(name) => Err(format!(
+            "it imports {name:?}, and Bedrock deploys one JavaScript module: bundle what it imports into it"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Refuses settings that only the services would refuse, once the deploy has created or activated something.
+pub(super) fn check(
+    upload: &Upload,
+    settings: &Settings,
+    today: &str,
+) -> std::result::Result<(), String> {
+    let mut names = BTreeSet::new();
+    let pairs = [
+        &upload.kv,
+        &upload.d1,
+        &upload.queue,
+        &upload.durable_object,
+        &upload.workflow,
+        &upload.var,
+    ];
+    let bound = pairs.into_iter().flatten().map(|(name, _)| name);
+    let mut bound = bound.chain(&upload.assets_binding);
+    if let Some(name) = bound.find(|name| !names.insert(*name)) {
+        return Err(format!("{name} is the name of two bindings or variables"));
+    }
+    let date = &settings.compatibility_date;
+    if deploy::is_date(date) && date.as_str() > today {
+        return Err(format!("the compatibility date {date} is in the future"));
+    }
+    let record = deploy::Deployment {
+        settings: settings.encode_to_vec(),
+        ..Default::default()
+    };
+    (record.settings().map(drop)).map_err(|status| status.message().into())
+}
+
+/// A name that `{worker}.{the Gateway's domain}` can be: hostnames are matched in lowercase, by one label.
+pub(super) fn reachable(worker: &str) -> bool {
+    let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_');
+    (1..=63).contains(&worker.len()) && !worker.starts_with('-') && worker.bytes().all(plain)
+}
+
 pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Result<Answer> {
     let wrangler = upload.wrangler.take();
     let worker = upload.worker.clone();
     let existing = summaries(&records(cluster).await?).remove(&worker);
-    if let Some(owner) = existing.as_ref().and_then(|w| w["tenant"].as_str())
-        && owner != tenant
-    {
-        return Err(format!("Worker {worker} belongs to tenant {owner}, not {tenant}").into());
+    belongs(&worker, existing.as_ref(), &tenant)?;
+    if existing.is_none() && !reachable(&worker) {
+        return Err(format!("no hostname can name the Worker {worker}: use up to 63 lowercase letters, digits, '-' and '_'").into());
     }
 
     let mut files = Vec::new();
     if let Some(script) = &upload.script {
         let bytes = read(script)?;
+        startable(&bytes).map_err(|e| format!("{}: {e}", script.display()))?;
         files.push(File::new(None, "application/javascript", bytes));
     }
     if let Some(root) = &upload.assets {
-        assets(root, root, &mut files)?;
+        assets(root, &mut files)?;
     }
     if files.is_empty() {
         return Err(
@@ -335,13 +513,29 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
         );
     }
 
+    let region = &cluster.config.location.region;
+    let mut settings = Settings {
+        bindings: Vec::new(),
+        vars: upload.var.iter().cloned().collect(),
+        compatibility_date: upload.compatibility_date.take().unwrap_or_default(),
+        cron_region: if upload.cron.is_empty() {
+            String::new()
+        } else {
+            region.clone()
+        },
+        crons: std::mem::take(&mut upload.cron),
+        limits: wrangler.as_ref().and_then(|extra| extra.limits),
+    };
+    let now = i64::try_from(bedrock_lib::wall_ms())?;
+    let today = chrono::DateTime::from_timestamp_millis(now).ok_or("the clock is wrong")?;
+    check(&upload, &settings, &today.date_naive().to_string())?;
+
     let created = match &wrangler {
         Some(extra) => create(cluster, &upload, &extra.consumers, &tenant).await?,
         None => Vec::new(),
     };
 
-    let region = &cluster.config.location.region;
-    let mut bindings = Vec::new();
+    let bindings = &mut settings.bindings;
     for (kind, pairs) in [
         ("kv", upload.kv),
         ("d1", upload.d1),
@@ -387,18 +581,6 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
         assets: true,
         ..Default::default()
     }));
-    let settings = Settings {
-        bindings,
-        vars: upload.var.into_iter().collect(),
-        compatibility_date: upload.compatibility_date.unwrap_or_default(),
-        cron_region: if upload.cron.is_empty() {
-            String::new()
-        } else {
-            region.clone()
-        },
-        crons: upload.cron,
-        limits: None,
-    };
 
     const INDEX: &str = "index.html";
     let index = files.iter().any(|f| f.path.as_deref() == Some(INDEX));
@@ -434,7 +616,7 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
         .map_err(|e| format!("deployment {id}: {e}; repeat it with --id {id}"))?;
     // Not before: a message sent to a Worker that is not there uses up its retries.
     for consumer in &consumers {
-        consume(cluster, consumer, &worker, &tenant).await?;
+        consume(cluster, consumer, &worker, &tenant, &upload.key).await?;
     }
     let body = json!({
         "worker": worker,
@@ -536,13 +718,30 @@ pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
-/// Adds the files under `dir`, by their paths below `root`.
-fn assets(root: &Path, dir: &Path, files: &mut Vec<File>) -> Result<()> {
+/// Adds the files under `root`, by their paths below it.
+pub(super) fn assets(root: &Path, files: &mut Vec<File>) -> Result<()> {
+    // Published as they are, they would show what they hide, or the server's code.
+    for name in [".assetsignore", "_headers", "_redirects", "_worker.js"] {
+        if root.join(name).exists() {
+            return Err(format!("Bedrock does not apply {name} in the assets").into());
+        }
+    }
+    let real = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    assets_in(root, &real, root, files)
+}
+
+/// `real` is what `root` is without links.
+fn assets_in(root: &Path, real: &Path, dir: &Path, files: &mut Vec<File>) -> Result<()> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for entry in entries {
         let path = entry?.path();
+        let target =
+            std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !target.starts_with(real) {
+            return Err(format!("{} links to a file outside the assets", path.display()).into());
+        }
         if path.is_dir() {
-            assets(root, &path, files)?;
+            assets_in(root, real, &path, files)?;
             continue;
         }
         let parts = path.strip_prefix(root)?.iter();
@@ -568,6 +767,13 @@ fn content_type(path: &Path) -> &'static str {
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("txt") => "text/plain; charset=utf-8",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("pdf") => "application/pdf",
+        Some("wasm") => "application/wasm",
+        Some("xml") => "application/xml",
         _ => "application/octet-stream",
     }
 }
@@ -591,10 +797,19 @@ async fn delete(cluster: &Cluster, worker: &str) -> Result<Answer> {
         (release(cluster, &id).await)
             .map_err(|e| format!("{e}; finish with `deployment delete {id}`, then repeat this"))?;
     }
-    Ok(json!({ "deleted": worker, "was": found }).into())
+    let (_, rows) = cluster.rows(QUICKSILVER, actors::NAMESPACE, "").await?;
+    let queues = (rows.iter())
+        .filter(|row| row.kind == "queue" && row.value["consumer"]["worker"] == worker)
+        .map(|row| &row.value["name"]);
+    let queues: Vec<_> = queues.collect();
+    Ok(json!({ "deleted": worker, "was": found, "still_consumer_of": queues }).into())
 }
 
-pub async fn deployments(cluster: &Cluster, command: Deployment) -> Result<Answer> {
+pub async fn deployments(
+    cluster: &Cluster,
+    command: Deployment,
+    tenant: Option<String>,
+) -> Result<Answer> {
     match command {
         Deployment::List { worker } => {
             let mut rows = records(cluster).await?;
@@ -630,6 +845,12 @@ pub async fn deployments(cluster: &Cluster, command: Deployment) -> Result<Answe
             Ok(body.into())
         }
         Deployment::Delete { id } => {
+            if let Some(tenant) = tenant {
+                let (_, record) = stored(cluster, &id).await?;
+                if record.owner != tenant {
+                    return Err(format!("deployment {id} is not tenant {tenant}'s").into());
+                }
+            }
             let revision = release(cluster, &id).await?;
             Ok(json!({ "deleted": id, "cdn_revision": revision }).into())
         }

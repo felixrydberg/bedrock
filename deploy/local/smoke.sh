@@ -196,6 +196,12 @@ has '"key"' cli actor scan "$counter" --name a
 cli actor export "$counter" --name a "$work/counter.sqlite" >/dev/null
 [ "$(head -c 15 "$work/counter.sqlite")" = "SQLite format 3" ]
 has '"committed"' cli actor get d1 --id "$uuid"
+# One transaction frees pages that SQLite then never writes.
+retry d1 -d '{"sql":"CREATE TABLE big (b); INSERT INTO big VALUES (zeroblob(100000)); DROP TABLE big"}' \
+  "http://127.0.0.1:8080/client/v4/accounts/local/d1/database/$uuid/query" >/dev/null
+cli actor export d1 --id "$uuid" "$work/d1.sqlite" >/dev/null
+refused actor export d1 --id "$uuid" /dev/null
+refused --tenant "$tenant" actor export d1 --id "$uuid" "$work/d1.sqlite"
 has '"committed"' cli actor get "$seen"
 has '"key"' cli actor scan d1 --id "$uuid"
 cli actor delete "$counter" >/dev/null
@@ -212,6 +218,8 @@ has '"index.html"' retry cli deployment get "$second"
 hash=$(sha256sum "$work/assets/blob.bin" | cut -d ' ' -f 1)
 has "$hash" cli cdn list smoke-site
 cli cdn get "$hash" | cmp - "$work/assets/blob.bin"
+refused --tenant "$tenant" worker deploy smoke-site "$first"
+refused --tenant "$tenant" worker delete smoke-site
 cli worker deploy smoke-site "$first" >/dev/null
 expect "<h1>smoke $$</h1>" site smoke-site /
 refused deployment delete "$first"
@@ -245,4 +253,6 @@ has '"created": []' cli deploy "$folder"
 expect folder site smoke-folder /
 has '"max_retries": 7' cli record list quicksilver infrastructure queue/
 cli worker delete smoke-folder >/dev/null
+echo 'import x from "./x.txt"; export default {}' >"$folder/worker.js"
+refused deploy "$folder"
 echo "CLI: a Worker deployed again, rolled back, routed and deleted, and one deployed from a folder"

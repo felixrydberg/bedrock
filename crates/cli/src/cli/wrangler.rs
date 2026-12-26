@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use bedrock_lib::deploy;
 use figment::Figment;
 use figment::providers::{Format, Toml};
 use serde::Deserialize;
@@ -16,7 +17,7 @@ use super::worker::{Upload, read};
 const FILES: [&str; 3] = ["wrangler.json", "wrangler.jsonc", "wrangler.toml"];
 
 /// Settings of Cloudflare accounts, of Wrangler's bundler and other commands, and of what Bedrock does by itself.
-const IGNORED: [&str; 31] = [
+const IGNORED: [&str; 29] = [
     "$schema",
     "account_id",
     "alias",
@@ -29,8 +30,6 @@ const IGNORED: [&str; 31] = [
     "jsx_factory",
     "jsx_fragment",
     "keep_names",
-    "keep_vars",
-    "limits",
     "logpush",
     "migrations",
     "minify",
@@ -61,6 +60,9 @@ const IGNORED_IN_BINDINGS: [&str; 8] = [
     "html_handling",
 ];
 
+/// How long Bedrock lets code run by default, so a `cpu_ms` up to it changes nothing for the Worker.
+const CPU_MS: u32 = 10_000;
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Config {
@@ -76,6 +78,15 @@ struct Config {
     durable_objects: DurableObjects,
     workflows: Vec<Workflow>,
     triggers: Triggers,
+    limits: Limits,
+    keep_vars: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Limits {
+    cpu_ms: Option<u32>,
+    subrequests: Option<u32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -151,9 +162,7 @@ struct DurableObject {
 #[serde(deny_unknown_fields)]
 struct Workflow {
     binding: String,
-    /// Bedrock names a workflow by its Worker and class.
-    #[serde(rename = "name")]
-    _name: String,
+    name: String,
     class_name: String,
 }
 
@@ -170,6 +179,7 @@ pub struct Extra {
     pub spa: bool,
     pub worker_first: Vec<String>,
     pub consumers: Vec<Consumer>,
+    pub limits: Option<deploy::Limits>,
     pub ignored: Vec<String>,
 }
 
@@ -198,7 +208,7 @@ pub(super) fn convert(
     } else {
         json5::from_str(text)?
     };
-    let ignored = ignore(&mut value);
+    let mut ignored = ignore(&mut value);
     let config: Config =
         serde_json::from_value(value).map_err(|e| format!("Bedrock does not support this: {e}"))?;
     let worker = config.name;
@@ -215,6 +225,32 @@ pub(super) fn convert(
         )
         .into());
     }
+    if config.keep_vars {
+        return Err("Bedrock cannot `keep_vars`: a deployment has only its own".into());
+    }
+    let mut workflows = BTreeMap::new();
+    for workflow in &config.workflows {
+        let name = workflows.entry(&workflow.class_name);
+        let name = *name.or_insert(&workflow.name);
+        if *name != workflow.name {
+            return Err(format!(
+                "Bedrock has one workflow for each class, so {name} and {} would share the instances of {}: give each its own class",
+                workflow.name, workflow.class_name
+            )
+            .into());
+        }
+    }
+    if !config.workflows.is_empty() {
+        ignored.push("workflows.name".into());
+    }
+    let limits = config.limits.cpu_ms.filter(|ms| *ms > CPU_MS);
+    if config.limits.cpu_ms.is_some() && limits.is_none() {
+        ignored.push("limits.cpu_ms".into());
+    }
+    if config.limits.subrequests.is_some() {
+        ignored.push("limits.subrequests".into());
+    }
+
     let bundled = |main: &PathBuf| main.extension().is_some_and(|e| e == "js" || e == "mjs");
     let script = match (script, config.main) {
         (Some(script), _) => Some(script),
@@ -228,13 +264,22 @@ pub(super) fn convert(
         (None, main) => main.map(|main| dir.join(main)),
     };
 
+    if config
+        .assets
+        .as_ref()
+        .is_some_and(|a| a.directory.is_none())
+    {
+        return Err("`assets` needs a `directory`".into());
+    }
     let assets = config.assets.unwrap_or_default();
     let worker_first = match assets.run_worker_first {
         Some(WorkerFirst::All(true)) => vec!["/*".into()],
         Some(WorkerFirst::Paths(paths)) => paths,
         _ => Vec::new(),
     };
-    let supported = |path: &String| path.starts_with('/') && !path[..path.len() - 1].contains('*');
+    let supported = |path: &String| {
+        path.starts_with('/') && !path.strip_suffix('*').unwrap_or(path).contains('*')
+    };
     if let Some(path) = worker_first.iter().find(|path| !supported(path)) {
         return Err(format!(
             "`run_worker_first` takes paths and prefixes such as /api/*, not {path}"
@@ -249,15 +294,6 @@ pub(super) fn convert(
         }
         Some(other) => return Err(format!("Bedrock has no `not_found_handling` {other}").into()),
     };
-    let directory = assets.directory.map(|directory| dir.join(directory));
-    if let Some(directory) = &directory {
-        // Published as they are, they would show what they hide.
-        for name in [".assetsignore", "_headers", "_redirects"] {
-            if directory.join(name).is_file() {
-                return Err(format!("Bedrock does not apply {name} in the assets").into());
-            }
-        }
-    }
 
     let mut var = Vec::new();
     for (name, value) in config.vars {
@@ -287,7 +323,7 @@ pub(super) fn convert(
     };
     Ok(Upload {
         script,
-        assets: directory,
+        assets: assets.directory.map(|directory| dir.join(directory)),
         assets_binding: assets.binding,
         kv: config.kv_namespaces.into_iter().map(kv).collect(),
         d1: config.d1_databases.into_iter().map(d1).collect(),
@@ -305,6 +341,10 @@ pub(super) fn convert(
             spa,
             worker_first,
             consumers: config.queues.consumers,
+            limits: limits.map(|cpu_stall_ms| deploy::Limits {
+                cpu_stall_ms,
+                ..Default::default()
+            }),
             ignored,
         }),
         worker,
