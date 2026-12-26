@@ -243,6 +243,7 @@ pub async fn main() -> ExitCode {
         Err("interrupted".into())
     };
     let answer = tokio::select! {
+        biased;
         answer = run(cli) => answer,
         answer = interrupted => answer,
     };
