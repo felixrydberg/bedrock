@@ -67,8 +67,61 @@ impl pb::reads_server::Reads for FactoryHolder {
         Ok(Response::new(pb::GetReply { revision, value }))
     }
 
-    async fn list(&self, _: Request<pb::ListRequest>) -> Result<Response<pb::ListReply>, Status> {
-        Err(Status::unimplemented("get only"))
+    async fn list(
+        &self,
+        request: Request<pb::ListRequest>,
+    ) -> Result<Response<pb::ListReply>, Status> {
+        let req = request.into_inner();
+        let revision = materialized::state(&*self.factory, &req.dataset, &req.namespace)
+            .await
+            .map_err(|e| Status::unavailable(e.to_string()))?
+            .map_or(0, |s| s.sequence);
+        if revision < req.min_revision {
+            return Err(Status::aborted("behind"));
+        }
+        let mut prefix = Vec::with_capacity(1 + req.prefix.len());
+        prefix.push(b'v');
+        prefix.extend_from_slice(&req.prefix);
+        let after = (!req.start_after.is_empty()).then(|| {
+            let mut key = Vec::with_capacity(1 + req.start_after.len());
+            key.push(b'v');
+            key.extend_from_slice(&req.start_after);
+            key
+        });
+        let limit = if req.limit == 0 {
+            1000
+        } else {
+            req.limit as usize
+        };
+        let (entries, more) = if let Some(reader) = self
+            .factory
+            .open_reader(&req.dataset, &req.namespace)
+            .await
+            .map_err(|e| Status::unavailable(e.to_string()))?
+        {
+            let rows = reader
+                .scan(&prefix, after.as_deref(), limit + 1)
+                .await
+                .map_err(|e| Status::unavailable(e.to_string()))?;
+            let _ = reader.close().await;
+            let more = rows.len() > limit;
+            let entries = rows
+                .into_iter()
+                .take(limit)
+                .map(|(key, value)| pb::StateEntry {
+                    key: key[1..].to_vec(),
+                    value,
+                })
+                .collect();
+            (entries, more)
+        } else {
+            (Vec::new(), false)
+        };
+        Ok(Response::new(pb::ListReply {
+            revision,
+            entries,
+            more,
+        }))
     }
 }
 

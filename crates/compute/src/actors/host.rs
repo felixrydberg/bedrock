@@ -444,6 +444,7 @@ impl Inner {
         };
         tokio::pin!(writer_fut, crypto_fut);
         let (writer_res, keys_res) = tokio::select! {
+            biased;
             writer_res = &mut writer_fut => match writer_res {
                 Err(vol_err) => {
                     self.placement.failed(actor, version, &vol_err);
