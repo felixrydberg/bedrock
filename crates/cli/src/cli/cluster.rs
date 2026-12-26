@@ -240,13 +240,19 @@ impl Cluster {
         session.stop().await;
         // One snapshot of both, as the session may have applied more since it was ready.
         let snapshot = engine.snapshot()?;
-        let revision = applied_at(&*snapshot, dataset, namespace, ROWS, None)?
-            .ok_or_else(|| format!("{dataset}/{namespace} was being replaced; try again"))?;
         let mut entries = Vec::new();
         for entry in snapshot.scan(&KeyRange::prefix(ROWS))? {
             let (key, value) = entry?;
             entries.push((key[ROWS.len()..].to_vec(), value));
         }
+        let revision = match applied_at(&*snapshot, dataset, namespace, ROWS, None)? {
+            Some(revision) => revision,
+            // Nothing was ever committed to it.
+            None if entries.is_empty() => 0,
+            None => {
+                return Err(format!("{dataset}/{namespace} was being replaced; try again").into());
+            }
+        };
         Ok((revision, entries))
     }
 

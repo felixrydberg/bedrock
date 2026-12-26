@@ -290,7 +290,8 @@ async fn create(
         ("queue", "queues", "queue_name", queues),
     ] {
         for name in names {
-            // The ID of one that is gone is an error, not a name for a new one.
+            // The ID of a database or queue that is gone is an error, not a name for a new one. One of a KV namespace is a
+            // title: the IDs in a Cloudflare project look the same.
             if ActorId::hash_of(&name).is_ok() || named(&rows, kind, tenant, &name)?.is_some() {
                 continue;
             }

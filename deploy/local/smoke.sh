@@ -166,6 +166,7 @@ fi
 echo "CLI: every process and member is healthy"
 
 has '"infrastructure"' cli record list quicksilver
+has '"revision": 0' cli record list auth "smoke-$$"
 cli record put quicksilver infrastructure "smoke-$$" --data v2 >/dev/null
 has '"value": "v2"' retry cli record get quicksilver infrastructure "smoke-$$"
 cli record delete quicksilver infrastructure "smoke-$$" >/dev/null
