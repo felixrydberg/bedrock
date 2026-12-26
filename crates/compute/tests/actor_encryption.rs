@@ -318,12 +318,6 @@ impl pb::volume_server::Volume for MockVolume {
             .actors
             .entry(actor_key(req.actor.as_ref()))
             .or_default();
-        if slot.lease_live && !slot.released {
-            return Ok(Response::new(pb::Answer {
-                refused: pb::Refusal::LeaseLive as i32,
-                slot: Some(slot.slot()),
-            }));
-        }
         if req.epoch <= slot.reserved {
             return Ok(Response::new(pb::Answer {
                 refused: pb::Refusal::StaleEpoch as i32,
@@ -347,6 +341,12 @@ impl pb::volume_server::Volume for MockVolume {
             .actors
             .entry(actor_key(req.actor.as_ref()))
             .or_default();
+        if slot.lease_live && !slot.released {
+            return Ok(Response::new(pb::Answer {
+                refused: pb::Refusal::LeaseLive as i32,
+                slot: Some(slot.slot()),
+            }));
+        }
         if req.epoch <= slot.epoch {
             return Ok(Response::new(pb::Answer {
                 refused: pb::Refusal::StaleEpoch as i32,
@@ -3155,8 +3155,6 @@ async fn redirect_returns_immediately_when_kms_unwrap_hangs() {
     for state in &states {
         let mut guard = state.lock().unwrap();
         let slot = guard.actors.entry(key.clone()).or_default();
-        slot.reserved = 5;
-        slot.epoch = 5;
         slot.released = false;
         slot.lease_live = true;
         slot.holder = Some(pb::Holder {
