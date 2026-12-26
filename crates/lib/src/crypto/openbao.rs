@@ -578,7 +578,9 @@ mod client {
                     return false;
                 }
                 Err(_) => {
-                    tracing::warn!("openbao TLS file read task failed; keeping previous certificate");
+                    tracing::warn!(
+                        "openbao TLS file read task failed; keeping previous certificate"
+                    );
                     self.http.lock().unwrap().last_checked = crate::monotonic_now();
                     return false;
                 }

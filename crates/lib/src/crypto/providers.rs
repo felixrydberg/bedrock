@@ -65,6 +65,7 @@ impl RegionKeyProviders {
         Self {
             defaults: map,
             prefixes: BTreeMap::new(),
+            aws_regions: BTreeMap::new(),
         }
     }
 
@@ -394,8 +395,11 @@ fn build_toml_providers(
         if let Some(prefix) = &cfg.prefix {
             router = router.with_prefix(region.clone(), prefix.clone(), provider);
         } else if openbao.contains_key(region) {
-            router =
-                router.with_prefix(region.clone(), format!("arn:aws:kms:{aws_region}:"), provider);
+            router = router.with_prefix(
+                region.clone(),
+                format!("arn:aws:kms:{aws_region}:"),
+                provider,
+            );
         } else {
             router = router.with_region(region.clone(), provider);
         }
