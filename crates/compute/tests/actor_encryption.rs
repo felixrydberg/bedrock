@@ -2912,7 +2912,7 @@ async fn sql_until_interrupts_on_decrypt_meta_and_decrypt_page_timeout() {
             assert_eq!(gated.calls.load(Ordering::SeqCst), 1);
             let storage = storages.lock().unwrap()[&actor.id].clone();
             let deadline_offset = Duration::from_secs(30);
-            let at = tokio::time::Instant::now() + deadline_offset;
+            let at = bedrock_lib::monotonic_now() + deadline_offset;
             let task = tokio::spawn(async move {
                 storage
                     .sql_until(at, |tx| {

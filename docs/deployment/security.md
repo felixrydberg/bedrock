@@ -235,7 +235,9 @@ renewals fail. Shorter lifetimes shrink the revocation window and the tolerated 
 Bedrock currently provides Level 1 blind storage for customer actor state and Worker `env` secrets (#231). Analytics
 encryption and `bedrock-analytics` plaintext handling are deferred until `bedrock-analytics` lands. Each tenant gets a
 256-bit DEK per region, wrapped by a regional KEK and stored only in wrapped form in `quicksilver/infrastructure` under
-`tenants/{tenant_id}/keys/{region}`. S3 buckets, RocksDB SSDs, local caches, and backups store only ciphertext.
+`tenants/{tenant_id}/keys/{region}`. S3 buckets, RocksDB SSDs, local caches, and backups store only ciphertext for
+encrypted payload values; storage keys and structural metadata (including customer KV key names under `d/` and retry
+identifiers under `r/`) remain plaintext and are not concealed by storage encryption.
 
 **Explicit RAM boundary:** While an actor or Worker runs, the unwrapped DEK and plaintext data live in `bedrock-compute`
 RAM (analytics plaintext handling during WAL flush or queries awaits `bedrock-analytics`). They are zeroized on
