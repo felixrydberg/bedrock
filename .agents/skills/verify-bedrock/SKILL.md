@@ -27,7 +27,7 @@ Three verification modes are supported depending on what you are proving:
 2. **Real compiled binaries against SeaweedFS S3 (requires Docker Desktop or a reachable S3 endpoint):**
    - `stack launch` builds `bedrock-api`, `bedrock-relay`, and `bedrock-quicksilver` into `~/bedrock-verify-<checkout>` (`-j 4`), allocates fresh loopback ports, creates `/tmp/bedrock-verify-<run_id>/`, uses a disposable bucket `<bucket>-<run_id>`, and waits until `GET /ready` returns `200` on every node before returning.
    - `crash <scenario>` wraps `scripts/crash.sh` (`run`, `volume`, `operations`, `cdn`, `kv`, `deploy`) using RocksDB + SeaweedFS container `bedrock-crash-s3` on `:8333` (`deploy` also needs `workerd`).
-3. **Every service in one container (requires Docker):** `docker compose -f deploy/local/compose.yml up --build --wait`, with `bedrock-cli` inside to inspect and manage it and `bedrock-smoke` to check it end to end.
+3. **Every service in one container (requires Docker):** `docker compose -p bedrock-verify -f deploy/local/compose.yml up --build --wait`, and `down -v` afterwards ([recipe](./features/inspect-running-stack.md)), with `bedrock-cli` inside to inspect and manage it and `bedrock-smoke` to check it end to end.
 
 Never share a `CARGO_TARGET_DIR` across checkouts or mix normal and `cfg(madsim)` builds in one target directory. Never start a heavy job (`cargo test --workspace`, `vopr`, `crash`, or `scripts/tlc.sh`) while another heavy job is already running.
 

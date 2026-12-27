@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use bedrock_lib::deploy;
+use bedrock_lib::queue::{self, Queue};
+use bedrock_lib::records::Record;
 use figment::Figment;
 use figment::providers::{Format, Toml};
 use serde::Deserialize;
@@ -145,6 +147,34 @@ pub struct Consumer {
     pub dead_letter_queue: Option<String>,
 }
 
+impl Consumer {
+    /// `worker` as the consumer in the queue's record, with the dead-letter queue's ID.
+    pub fn record(&self, worker: &str, dead_letter_queue: String) -> queue::Consumer {
+        let default = queue::Consumer::new(worker);
+        queue::Consumer {
+            max_batch_size: self.max_batch_size.unwrap_or(default.max_batch_size),
+            max_batch_timeout_s: (self.max_batch_timeout).unwrap_or(default.max_batch_timeout_s),
+            max_retries: self.max_retries.unwrap_or(default.max_retries),
+            retry_delay_s: self.retry_delay.unwrap_or(default.retry_delay_s),
+            dead_letter_queue,
+            ..default
+        }
+    }
+
+    /// Whether the queue's record could hold it.
+    fn valid(&self, worker: &str) -> bool {
+        let record = Queue {
+            version: queue::FORMAT_VERSION,
+            owner: worker.into(),
+            name: self.queue.clone(),
+            retention_s: queue::DEFAULT_RETENTION_S,
+            consumer: Some(self.record(worker, String::new())),
+            ..Default::default()
+        };
+        record.valid() && self.dead_letter_queue.as_ref() != Some(&self.queue)
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct DurableObjects {
@@ -263,6 +293,21 @@ pub(super) fn convert(
         }
         (None, main) => main.map(|main| dir.join(main)),
     };
+    let consumers = config.queues.consumers;
+    if !consumers.is_empty() && script.is_none() {
+        return Err("a queue consumer needs a script to run, the `main`".into());
+    }
+    if let Some(consumer) = consumers.iter().find(|consumer| !consumer.valid(&worker)) {
+        return Err(format!(
+            "the consumer of queue {:?} needs a `max_batch_size` of 1 to {}, a `max_batch_timeout` of up to {} seconds, up to {} `max_retries`, a `retry_delay` of up to {} seconds, and another queue as its `dead_letter_queue`",
+            consumer.queue,
+            queue::MAX_BATCH,
+            queue::MAX_BATCH_TIMEOUT_S,
+            queue::MAX_RETRIES,
+            queue::MAX_DELAY_S,
+        )
+        .into());
+    }
 
     if config
         .assets
@@ -340,7 +385,7 @@ pub(super) fn convert(
         wrangler: Some(Extra {
             spa,
             worker_first,
-            consumers: config.queues.consumers,
+            consumers,
             limits: limits.map(|cpu_stall_ms| deploy::Limits {
                 cpu_stall_ms,
                 ..Default::default()

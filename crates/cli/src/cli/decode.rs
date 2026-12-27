@@ -255,9 +255,10 @@ fn path(value: &[u8]) -> Decoded {
     Ok((None, value))
 }
 
-/// Whether the service has members and all of them are ready with nothing quarantined.
+/// Whether the service has members and all of them are ready with nothing quarantined, by a relay that is up to date.
 pub fn healthy(table: &Table) -> bool {
-    !table.members.is_empty()
+    table.current
+        && !table.members.is_empty()
         && (table.members.values())
             .all(|m| m.status == pb::member::Status::Ready as i32 && m.unhealthy.is_empty())
 }

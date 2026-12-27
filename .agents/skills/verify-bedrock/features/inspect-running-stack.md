@@ -19,19 +19,20 @@
 
 ## Driving it with control-bedrock
 
-Preconditions: the local stack runs (`docker compose -f deploy/local/compose.yml up --build --wait`). In the commands below, `cli` stands for `docker compose -f deploy/local/compose.yml exec -T bedrock bedrock-cli`. `control-bedrock.py stack` starts no Gateway or Compute, so it has no config for the CLI.
+Preconditions: a stack that this run started, under a Compose project of its own, so that it starts empty and shares no volume with another. In the commands below, `compose` stands for `docker compose -p bedrock-verify -f deploy/local/compose.yml`, and `cli` for `compose exec -T bedrock bedrock-cli`. Run `compose down -v`, which removes what an earlier run left, then `compose up --build --wait`. The ports are fixed, so it cannot start while another local stack runs: leave that one to whoever started it, and report the block. `control-bedrock.py stack` starts no Gateway or Compute, so it has no config for the CLI.
 
-- **Everything at once:** `docker compose -f deploy/local/compose.yml exec -T bedrock bedrock-smoke` creates, reads, changes and deletes each kind of resource with the CLI and exits 0.
+- **Everything at once:** `compose exec -T bedrock bedrock-smoke`, only on this run's own stack, as it leaves some of what it makes in tenant `local`. It creates, reads, changes and deletes each kind of resource with the CLI and exits 0.
 - **Health:** `cli status` exits 0 and prints `"ok": true`; it exits 1 and names the process or member otherwise.
 - **Records:** `cli record list quicksilver infrastructure`, `cli record list auth keys` and `cli record list cdn deployments` print decoded records; without the namespace, `record list` prints the dataset's namespaces. One its readers would refuse has an `error` as its value.
 - **Tenant:** `cli tenant create acme` prints the API key once; `cli tenant get acme` lists its keys and everything it owns; `cli tenant delete acme` is refused until it owns nothing.
 - **Worker:** `cli worker deploy site --assets DIR` prints the deployment ID and each uploaded file; `cli cdn list site` shows what the CDN keeps of them and `cli cdn get SHA256` a file's bytes; `cli worker deploy site ID` rolls back; `cli deployment get ID` shows its assets. `ready` says whether both CDN holders of each artifact have it, so it stays `false` on the local stack, which has one CDN node.
 - **Actor:** `cli actor get d1 --id ID` shows three slots; on a healthy actor they have the same `epoch` and `holder`, and at least two the same `committed`. `cli actor scan NAMESPACE --name NAME` prints the stored keys, and `cli actor export NAMESPACE --name NAME FILE` saves the SQLite database of a Durable Object or workflow instance. A D1 database takes its ID instead: `cli actor export d1 --id ID FILE`. Neither command wakes the actor.
 - **Metrics:** `cli admin gateway /metrics --grep NAME`.
+- **Cleanup:** `compose down -v`, also after a failed run. `control-bedrock.py cleanup` does not stop Compose stacks, so the containers would keep their ports.
 
 ## Gotchas
 
-- Output is JSON on stdout, errors on stderr. Exit status 1 means the command failed, the record does not exist, or `status` found something wrong.
+- Output is JSON on stdout, errors on stderr. Some commands write bytes as they are instead: `cdn get` a file, `actor invoke` the answer's body, `admin` metrics and other text, and `api GET` a KV value. A failed HTTP request also prints its answer's body on stdout, with `HTTP {status}` on stderr. Exit status 1 means the command failed, the record does not exist, or `status` found something wrong.
 - No record says that a tenant exists. It is the name on API keys and on what it owns, so a tenant without either is gone.
 - The objects inside a Durable Object namespace cannot be listed: name one with `--name` or `--id`.
 - `record put` writes unchecked bytes. A broken `topology/region/*` record stops every actor.

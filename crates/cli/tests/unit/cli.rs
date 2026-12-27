@@ -3,8 +3,10 @@ use bedrock_lib::actors::{
 };
 use bedrock_lib::auth::{ApiKey, Status};
 use bedrock_lib::cdn::{Hash, PathRow};
+use bedrock_lib::client::Table;
 use bedrock_lib::d1::Database;
 use bedrock_lib::deploy::{Binding, Deployment, Settings, State};
+use bedrock_lib::replication::pb;
 use bedrock_lib::volume;
 use prost::Message;
 use serde_json::json;
@@ -194,6 +196,35 @@ fn workers_gather_what_names_them() {
     });
     assert_eq!(workers["site"], site);
     assert_eq!(workers["other"]["hostnames"], json!(["other.example.com"]));
+}
+
+#[test]
+fn a_deployment_made_during_a_delete_is_left() {
+    let rows = [
+        quicksilver("deployments", "deployment/d1", &deployment(State::Live)),
+        quicksilver("deployments", "deployment/d2", &deployment(State::Deleted)),
+        quicksilver("deployments", "deployment/d3", &deployment(State::Live)),
+    ];
+    assert_eq!(worker::unlisted(&rows, "site", &["d1".into()]), ["d3"]);
+    assert!(worker::unlisted(&rows, "other", &[]).is_empty());
+}
+
+#[test]
+fn a_table_of_a_relay_that_is_behind_is_not_healthy() {
+    let member = pb::Member {
+        status: pb::member::Status::Ready as i32,
+        ..Default::default()
+    };
+    let healthy = |current| {
+        decode::healthy(&Table {
+            revision: 1,
+            current,
+            members: [("a".into(), member.clone())].into(),
+            directories: Default::default(),
+        })
+    };
+    assert!(healthy(true));
+    assert!(!healthy(false));
 }
 
 #[test]
@@ -487,6 +518,18 @@ fn a_wrangler_setting_bedrock_lacks_is_refused() {
             "!/public/*",
         ),
         (r#""assets": { "binding": "ASSETS" }"#, "directory"),
+        (
+            r#""assets": { "directory": "a" }, "queues": { "consumers": [{ "queue": "q" }] }"#,
+            "needs a script",
+        ),
+        (
+            r#""main": "a.js", "queues": { "consumers": [{ "queue": "q", "max_batch_size": 101 }] }"#,
+            "max_batch_size",
+        ),
+        (
+            r#""main": "a.js", "queues": { "consumers": [{ "queue": "q", "dead_letter_queue": "q" }] }"#,
+            "dead_letter_queue",
+        ),
         (r#""keep_vars": true"#, "keep_vars"),
         (
             r#""workflows": [{ "binding": "A", "name": "a", "class_name": "W" }, { "binding": "B", "name": "b", "class_name": "W" }]"#,

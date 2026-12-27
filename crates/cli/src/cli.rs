@@ -78,10 +78,12 @@ enum Command {
         /// The bundled ES module to deploy instead of the configuration's `main`
         #[arg(long, value_name = "FILE")]
         script: Option<PathBuf>,
-        /// The deployment's ID, to repeat a deploy that failed [default: a new one]
+        /// The deployment's ID, to repeat a deploy that failed; the folder is read again, so leave it as it was [default: a
+        /// new one]
         #[arg(long)]
         id: Option<String>,
-        /// The tenant's API key, for the databases and queues [default: the config's `api_key`]
+        /// The tenant's API key, to create databases and queues with; the rest needs none [default: the config's
+        /// `api_key`]
         #[arg(long)]
         key: Option<String>,
     },

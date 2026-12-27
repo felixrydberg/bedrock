@@ -242,12 +242,12 @@ pub async fn keys(
             Ok(json!({ "revision": revision, "keys": values(keys) }).into())
         }
         Key::Get { id } => {
-            let (_, id, bytes) = stored(cluster, id).await?;
+            let (_, id, bytes) = stored(cluster, id, tenant).await?;
             Ok(Value::from(decode::row(AUTH, KEYS, id.as_bytes(), &bytes)).into())
         }
         Key::Create { grant } => issue(cluster, acting, grant, None).await,
         Key::Update { id, grant, revoked } => {
-            let (revision, id, bytes) = stored(cluster, id).await?;
+            let (revision, id, bytes) = stored(cluster, id, tenant).await?;
             let mut record = ApiKey::decode(bytes.as_slice())?;
             grant.apply(&mut record);
             if let Some(revoked) = revoked {
@@ -265,7 +265,7 @@ pub async fn keys(
             Ok(Value::from(row).into())
         }
         Key::Delete { id } => {
-            let (revision, id, _) = stored(cluster, id).await?;
+            let (revision, id, _) = stored(cluster, id, tenant).await?;
             let change = vec![(id.clone().into_bytes(), None)];
             let revision = cluster.commit(AUTH, KEYS, change, Some(revision)).await?;
             Ok(json!({ "deleted": id, "revision": revision }).into())
@@ -273,8 +273,13 @@ pub async fn keys(
     }
 }
 
-/// The record of the key `id` names, by itself or by its ID, and the revision it was read at.
-async fn stored(cluster: &Cluster, id: String) -> Result<(u64, String, Vec<u8>)> {
+/// The record of the key `id` names, by itself or by its ID, and the revision it was read at. Refuses a key of another
+/// tenant than `tenant`, the `--tenant` given.
+async fn stored(
+    cluster: &Cluster,
+    id: String,
+    tenant: Option<String>,
+) -> Result<(u64, String, Vec<u8>)> {
     let id = if auth::well_formed(&id) {
         auth::hash(&id)
     } else {
@@ -282,5 +287,10 @@ async fn stored(cluster: &Cluster, id: String) -> Result<(u64, String, Vec<u8>)>
     };
     let (revision, bytes) = cluster.get(AUTH, KEYS, &id).await?;
     let bytes = bytes.ok_or_else(|| format!("no key {id}"))?;
+    if let Some(tenant) = tenant
+        && ApiKey::decode(bytes.as_slice())?.tenant != tenant
+    {
+        return Err(format!("key {id} is not tenant {tenant}'s").into());
+    }
     Ok((revision, id, bytes))
 }

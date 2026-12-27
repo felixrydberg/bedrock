@@ -191,6 +191,8 @@ retry denied
 refused tenant get "$tenant"
 extra=$(cli key create --permission d1:read | json id)
 retry cli key get "$extra" >/dev/null
+refused --tenant "$tenant" key update "$extra" --revoked true
+refused --tenant "$tenant" key delete "$extra"
 cli key delete "$extra" >/dev/null
 retry refused key get "$extra"
 echo "CLI: a tenant and its key created, revoked, restored and deleted"

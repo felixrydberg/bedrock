@@ -26,7 +26,11 @@
     const failed = (error) => (status.textContent = `Failed: ${error.message}`);
     form.addEventListener("submit", (event) => {
       event.preventDefault();
-      load({ method: "POST", body: form.text.value }).then(() => form.reset(), failed);
+      const sent = form.text.value;
+      load({ method: "POST", body: sent }).then(() => {
+        // Not what was typed since.
+        if (form.text.value === sent) form.reset();
+      }, failed);
     });
     load().catch(failed);
   </script>

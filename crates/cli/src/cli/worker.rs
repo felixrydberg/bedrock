@@ -31,8 +31,9 @@ pub enum Worker {
     /// Uploads a script, assets or both as a new deployment and serves it, at `{worker}.{the Gateway's domain}`. With the
     /// ID of an earlier deployment, serves that one again: a rollback, which leaves the queues it consumes as they are
     Deploy(Box<Upload>),
-    /// Deletes a Worker: its hostnames, cron actor and every deployment. Its Durable Objects stay, and so do the queues it
-    /// consumes, listed as `still_consumer_of`: they keep naming it as their consumer
+    /// Deletes a Worker: its hostnames, cron actor and every deployment, except one made meanwhile, listed as `left`. Its
+    /// Durable Objects stay, and so do the queues it consumes, listed as `still_consumer_of`: they keep naming it as their
+    /// consumer
     Delete { worker: String },
     /// Also serves a deployed Worker at another hostname, such as your own domain; uploads nothing
     Route { worker: String, hostname: String },
@@ -340,15 +341,7 @@ async fn consume(cluster: &Cluster, consumer: &Consumer, worker: &str, tenant: &
         Some(name) => resource(cluster, "queue", tenant, name).await?,
         None => String::new(),
     };
-    let default = queue::Consumer::new(worker);
-    let wanted = queue::Consumer {
-        max_batch_size: consumer.max_batch_size.unwrap_or(default.max_batch_size),
-        max_batch_timeout_s: (consumer.max_batch_timeout).unwrap_or(default.max_batch_timeout_s),
-        max_retries: consumer.max_retries.unwrap_or(default.max_retries),
-        retry_delay_s: consumer.retry_delay.unwrap_or(default.retry_delay_s),
-        dead_letter_queue,
-        ..default
-    };
+    let wanted = consumer.record(worker, dead_letter_queue);
     let mut tries = 1;
     loop {
         let (was, _) = queue::read(&cluster.client, &id, 0).await?;
@@ -846,17 +839,41 @@ async fn delete(cluster: &Cluster, worker: &str) -> Result<Answer> {
     for hostname in ids("hostnames") {
         deployer.unroute(&hostname, worker).await?;
     }
-    deployer.delete_worker(worker).await?;
-    for id in ids("deployments") {
-        (release(cluster, &id).await)
+    let revision = deployer.delete_worker(worker).await?;
+    let listed = ids("deployments");
+    for id in &listed {
+        (release(cluster, id).await)
             .map_err(|e| format!("{e}; finish with `deployment delete {id}`, then repeat this"))?;
+    }
+    // From that revision on, the read shows every deployment that it took offline.
+    let (_, entries) = (cluster.list(QUICKSILVER, NAMESPACE, "deployment/", revision)).await?;
+    let rows: Vec<_> = (entries.iter())
+        .map(|(key, value)| decode::row(QUICKSILVER, NAMESPACE, key, value))
+        .collect();
+    let left = unlisted(&rows, worker, &listed);
+    if !left.is_empty() {
+        eprintln!("error: {worker} was deployed again meanwhile; repeat this to delete that too");
     }
     let (_, rows) = cluster.rows(QUICKSILVER, actors::NAMESPACE, "").await?;
     let queues = (rows.iter())
         .filter(|row| row.kind == "queue" && row.value["consumer"]["worker"] == worker)
         .map(|row| &row.value["name"]);
     let queues: Vec<_> = queues.collect();
-    Ok(json!({ "deleted": worker, "was": found, "still_consumer_of": queues }).into())
+    let body =
+        json!({ "deleted": worker, "was": found, "still_consumer_of": queues, "left": left });
+    Ok(Answer {
+        ok: left.is_empty(),
+        ..body.into()
+    })
+}
+
+/// The Worker's deployments that are not among `listed`.
+pub(super) fn unlisted<'a>(rows: &'a [Row], worker: &str, listed: &[String]) -> Vec<&'a str> {
+    (rows.iter())
+        .filter(|row| row.kind == "deployment" && !row.deleted() && row.value["worker"] == worker)
+        .map(Row::id)
+        .filter(|id| listed.iter().all(|listed| listed != id))
+        .collect()
 }
 
 pub async fn deployments(

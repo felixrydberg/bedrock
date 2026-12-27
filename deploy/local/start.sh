@@ -7,8 +7,8 @@ set -euo pipefail
 S3=${S3_ENDPOINT:-http://s3:8333}
 BUCKET=bedrock
 TOKEN=bedrock-local-token
-# Changes the write API's Raft members, which the write token must not.
-CONTROL_TOKEN=bedrock-local-control-token
+# Changes the write API's Raft members, which the write token must not. Another at every start; bedrock-cli's config has it.
+CONTROL_TOKEN=$(openssl rand -hex 32)
 CELL=eu-1a
 TLS=/data/tls
 CONF=/tmp/bedrock
