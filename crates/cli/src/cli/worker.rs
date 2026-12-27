@@ -158,10 +158,7 @@ pub async fn workers(
                 json!({ "worker": worker, "deployment": id, "active": true, "revision": revision });
             Ok(body.into())
         }
-        Worker::Delete { worker } => {
-            check_owner(cluster, &worker, tenant).await?;
-            delete(cluster, &worker).await
-        }
+        Worker::Delete { worker } => delete(cluster, &worker, tenant).await,
         Worker::Route { worker, hostname } => {
             check_owner(cluster, &worker, tenant).await?;
             let revision = cluster.deployer()?.route(&hostname, &worker).await?;
@@ -274,43 +271,62 @@ async fn create(
         queues.insert(consumer.queue.clone());
         queues.extend(consumer.dead_letter_queue.clone());
     }
-    for Consumer { queue, .. } in consumers {
-        let id = named(&rows, "queue", tenant, queue)?;
-        let row = (rows.iter()).find(|r| r.kind == "queue" && Some(r.id()) == id.as_deref());
-        if let Some(row) = row {
-            only_consumer(
-                queue,
-                row.value["consumer"]["worker"].as_str(),
-                &upload.worker,
-            )?;
-        }
-    }
+    consumable(&rows, consumers, &upload.worker, tenant)?;
     let wanted = [
         ("kv", "storage/kv/namespaces", "title", names(&upload.kv)),
         ("d1", "d1/database", "name", names(&upload.d1)),
         ("queue", "queues", "queue_name", queues),
     ];
-    for (kind, .., names) in &wanted {
-        if let Some(name) = names.iter().find(|name| !records::is_name(name)) {
-            return Err(format!("{name:?} cannot be the name of a {kind}").into());
+    // Every name before the first request, so that a deploy that is refused leaves nothing behind.
+    let mut missing = Vec::new();
+    for (kind, path, field, names) in wanted {
+        for name in names {
+            if !records::is_name(&name) {
+                return Err(format!("{name:?} cannot be the name of a {kind}").into());
+            }
+            // The ID of a database or queue that is gone is an error, not a name for a new one. One of a KV namespace is a
+            // title: the IDs in a Cloudflare project look the same.
+            if ActorId::hash_of(&name).is_ok() {
+                resource(cluster, kind, tenant, &name).await?;
+            } else if named(&rows, kind, tenant, &name)?.is_none() {
+                missing.push((kind, path, field, name));
+            }
         }
     }
     let mut created = Vec::new();
-    for (kind, path, field, names) in wanted {
-        for name in names {
-            // The ID of a database or queue that is gone is an error, not a name for a new one. One of a KV namespace is a
-            // title: the IDs in a Cloudflare project look the same.
-            if ActorId::hash_of(&name).is_ok() || named(&rows, kind, tenant, &name)?.is_some() {
-                continue;
-            }
-            let body = json!({ field: name });
-            request(cluster, Method::POST, path, tenant, &body, &upload.key)
-                .await
-                .map_err(|e| format!("creating {kind} {name}: {e}"))?;
-            created.push(format!("{kind} {name}"));
-        }
+    for (kind, path, field, name) in missing {
+        let body = json!({ field: name });
+        request(cluster, Method::POST, path, tenant, &body, &upload.key)
+            .await
+            .map_err(|e| format!("creating {kind} {name}: {e}"))?;
+        created.push(format!("{kind} {name}"));
     }
     Ok(created)
+}
+
+/// Refuses a queue that another Worker consumes, and one that is its own dead-letter queue, once by name and once by ID.
+pub(super) fn consumable(
+    rows: &[Row],
+    consumers: &[Consumer],
+    worker: &str,
+    tenant: &str,
+) -> std::result::Result<(), String> {
+    for consumer in consumers {
+        let queue = &consumer.queue;
+        // One that does not exist yet has only its name, which the configuration's own check compares.
+        let Some(id) = named(rows, "queue", tenant, queue)? else {
+            continue;
+        };
+        if let Some(name) = &consumer.dead_letter_queue
+            && named(rows, "queue", tenant, name)?.as_ref() == Some(&id)
+        {
+            return Err(format!("queue {queue} is its own dead_letter_queue"));
+        }
+        let row = rows.iter().find(|r| r.kind == "queue" && r.id() == id);
+        let now = row.and_then(|row| row.value["consumer"]["worker"].as_str());
+        only_consumer(queue, now, worker)?;
+    }
+    Ok(())
 }
 
 async fn request(
@@ -331,10 +347,10 @@ async fn request(
 }
 
 /// Refuses a queue whose consumer, `now`, is another Worker.
-fn only_consumer(queue: &str, now: Option<&str>, worker: &str) -> Result<()> {
+fn only_consumer(queue: &str, now: Option<&str>, worker: &str) -> std::result::Result<(), String> {
     match now {
         Some(other) if other != worker => {
-            Err(format!("queue {queue} already has the consumer {other}").into())
+            Err(format!("queue {queue} already has the consumer {other}"))
         }
         _ => Ok(()),
     }
@@ -505,6 +521,9 @@ pub(super) fn reachable(worker: &str) -> bool {
 }
 
 pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Result<Answer> {
+    if let Some(id) = &upload.id {
+        deploy::deployment_key(id)?;
+    }
     let wrangler = upload.wrangler.take();
     let worker = upload.worker.clone();
     let rows = records(cluster).await?;
@@ -530,6 +549,8 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
             "nothing to deploy: pass --script, --assets or both, or a deployment's ID".into(),
         );
     }
+
+    deploy::bundle_of(&files)?;
 
     let region = &cluster.config.location.region;
     let mut settings = Settings {
@@ -869,10 +890,14 @@ fn content_type(path: &Path) -> &'static str {
 
 /// Hostnames first, so nothing reaches the Worker while its deployments go. A repeat deletes what is left, except a
 /// deployment whose artifacts were not released: it no longer counts as the Worker's, so the error names it.
-async fn delete(cluster: &Cluster, worker: &str) -> Result<Answer> {
+async fn delete(cluster: &Cluster, worker: &str, tenant: Option<String>) -> Result<Answer> {
     let rows = records(cluster).await?;
     let found = summaries(&rows).remove(worker);
     let found = found.ok_or_else(|| format!("no Worker {worker}"))?;
+    // What is deleted below is what this read found, so its owner counts, not that of another read.
+    if let Some(tenant) = tenant {
+        belongs(worker, Some(&found), &tenant)?;
+    }
     let ids = |field: &str| -> Vec<String> {
         let ids = found[field].as_array().into_iter().flatten();
         ids.filter_map(|id| id.as_str().map(String::from)).collect()

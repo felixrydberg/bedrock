@@ -6,12 +6,14 @@ use bedrock_lib::cdn::{Hash, PathRow};
 use bedrock_lib::client::Table;
 use bedrock_lib::d1::Database;
 use bedrock_lib::deploy::{Binding, Deployment, Settings, State};
+use bedrock_lib::queue::{self, Queue};
 use bedrock_lib::replication::pb;
 use bedrock_lib::volume;
 use prost::Message;
 use serde_json::json;
 
 use super::decode::{Row, row};
+use super::wrangler::Consumer;
 use super::*;
 
 #[test]
@@ -660,6 +662,43 @@ fn a_binding_names_its_tenants_resource() {
     for missing in ["theirs", "eu_d", "nothing"] {
         assert_eq!(named(missing), Ok(None), "{missing}");
     }
+}
+
+#[test]
+fn a_queue_is_consumed_by_one_worker_and_is_not_its_own_dead_letter_queue() {
+    let queue = |id: &str, name: &str, worker: Option<&str>| {
+        let record = Queue {
+            version: queue::FORMAT_VERSION,
+            owner: "acme".into(),
+            name: name.into(),
+            consumer: worker.map(queue::Consumer::new),
+            ..Default::default()
+        };
+        let key = format!("queue/{id}");
+        quicksilver("infrastructure", &key, &record.encode_to_vec())
+    };
+    let rows = [
+        queue("eu_a", "jobs", Some("site")),
+        queue("eu_b", "dead", None),
+        queue("eu_c", "taken", Some("other")),
+    ];
+    let consumable = |queue: &str, dead: Option<&str>| {
+        let consumer = Consumer {
+            queue: queue.into(),
+            max_batch_size: None,
+            max_batch_timeout: None,
+            max_retries: None,
+            retry_delay: None,
+            dead_letter_queue: dead.map(String::from),
+        };
+        worker::consumable(&rows, &[consumer], "site", "acme").is_ok()
+    };
+    assert!(consumable("jobs", None));
+    assert!(consumable("jobs", Some("eu_b")));
+    assert!(consumable("new", Some("new-dead")));
+    assert!(!consumable("jobs", Some("eu_a")));
+    assert!(!consumable("eu_a", Some("jobs")));
+    assert!(!consumable("taken", None));
 }
 
 #[test]
