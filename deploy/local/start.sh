@@ -125,6 +125,7 @@ control_token = "$CONTROL_TOKEN"
 kv = "127.0.0.1:7103"
 gateway = "127.0.0.1:8080"
 api_host = "api.localhost"
+deployments_url = "http://*.localhost:8080"
 api_key = "bdrk_bedrockLocalDevKey000000000000002BEtwj"
 tenant = "local"
 [location]

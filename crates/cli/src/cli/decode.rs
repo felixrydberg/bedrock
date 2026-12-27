@@ -218,6 +218,7 @@ fn deployment(value: &[u8]) -> Decoded {
         "worker_first": record.worker_first,
         "missing": name::<Missing>(record.missing),
         "fallback": record.fallback,
+        "preview_urls": record.preview_urls,
         "settings": settings,
     });
     // An empty owner is a site without bindings that nobody claimed.

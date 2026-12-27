@@ -19,7 +19,7 @@ use super::worker::{Upload, read};
 const FILES: [&str; 3] = ["wrangler.json", "wrangler.jsonc", "wrangler.toml"];
 
 /// Settings of Cloudflare accounts, of Wrangler's bundler and other commands, and of what Bedrock does by itself.
-const IGNORED: [&str; 29] = [
+const IGNORED: [&str; 28] = [
     "$schema",
     "account_id",
     "alias",
@@ -39,7 +39,6 @@ const IGNORED: [&str; 29] = [
     "observability",
     "placement",
     "preserve_file_names",
-    "preview_urls",
     "previews",
     "route",
     "routes",
@@ -82,6 +81,7 @@ struct Config {
     triggers: Triggers,
     limits: Limits,
     keep_vars: bool,
+    preview_urls: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -210,6 +210,8 @@ pub struct Extra {
     pub worker_first: Vec<String>,
     pub consumers: Vec<Consumer>,
     pub limits: Option<deploy::Limits>,
+    /// Opens each of the Worker's deployments at its own address while this one is active.
+    pub preview_urls: bool,
     pub ignored: Vec<String>,
 }
 
@@ -390,6 +392,7 @@ pub(super) fn convert(
                 cpu_stall_ms,
                 ..Default::default()
             }),
+            preview_urls: config.preview_urls,
             ignored,
         }),
         worker,

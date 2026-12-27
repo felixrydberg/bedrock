@@ -54,6 +54,9 @@ pub struct Config {
     /// The Gateway's `public_listen`, and its `api_host`.
     pub gateway: String,
     pub api_host: String,
+    /// Where a browser reaches the Gateway's `deployments_domain`, with `*` for the first label, such as
+    /// `https://*.example.com`.
+    pub deployments_url: Option<String>,
     /// An API key of `tenant`.
     pub api_key: Option<String>,
     /// The tenant commands act for by default.

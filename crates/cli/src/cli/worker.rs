@@ -494,10 +494,14 @@ pub(super) fn check(
     (record.settings().map(drop)).map_err(|status| status.message().into())
 }
 
-/// A name that `{worker}.{the Gateway's domain}` can be: hostnames are matched in lowercase, by one label.
+/// A name that `{worker}.{the Gateway's domain}` can be: hostnames are matched in lowercase, by one label, and one in the
+/// form of a deployment's ID names that deployment.
 pub(super) fn reachable(worker: &str) -> bool {
     let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_');
-    (1..=63).contains(&worker.len()) && !worker.starts_with('-') && worker.bytes().all(plain)
+    (1..=63).contains(&worker.len())
+        && !worker.starts_with('-')
+        && worker.bytes().all(plain)
+        && !deploy::is_id(worker)
 }
 
 pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Result<Answer> {
@@ -509,7 +513,7 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
     let serving = existing.as_ref().and_then(|found| found["active"].as_str());
     let activate = !upload.upload_only && activates(&rows, &worker, serving, upload.id.as_deref())?;
     if existing.is_none() && !reachable(&worker) {
-        return Err(format!("no hostname can name the Worker {worker}: use up to 63 lowercase letters, digits, '-' and '_'").into());
+        return Err(format!("no hostname can name the Worker {worker}: use up to 63 lowercase letters, digits, '-' and '_', but not 32 hex digits").into());
     }
 
     let mut files = Vec::new();
@@ -607,6 +611,7 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
     let Extra {
         worker_first,
         consumers,
+        preview_urls,
         ignored,
         ..
     } = wrangler.unwrap_or_default();
@@ -619,6 +624,7 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
             fallback: fallback.into(),
             settings: settings.encode_to_vec(),
             worker_first,
+            preview_urls,
             owner: tenant.clone(),
             ..Default::default()
         },
@@ -640,9 +646,21 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
             "error: {worker} is live but does not consume every queue; finish with `deploy --id {id}`"
         );
     }
+    // The active deployment's setting counts, for its own tenant's.
+    let previews = if activate {
+        preview_urls
+    } else {
+        (rows.iter())
+            .filter(|row| row.kind == "deployment" && Some(row.id()) == serving)
+            .any(|row| row.tenant.as_ref() == Some(&tenant) && row.value["preview_urls"] == true)
+    };
+    let preview_url = (cluster.config.deployments_url.as_ref())
+        .filter(|_| previews && deploy::is_id(&id))
+        .map(|url| url.replace('*', &id));
     let body = json!({
         "worker": worker,
         "deployment": id,
+        "preview_url": preview_url,
         "active": activate || serving == Some(id.as_str()),
         "files": files.iter().map(|f| json!({
             "path": f.path,

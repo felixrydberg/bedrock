@@ -254,6 +254,7 @@ cat >"$folder/wrangler.jsonc" <<JSON
 {
   "name": "smoke-folder", // as in a Cloudflare project
   "main": "worker.js",
+  "preview_urls": true,
   "kv_namespaces": [{ "binding": "KV", "id": "$title" }],
   "queues": { "consumers": [{ "queue": "$title", "max_retries": 7 }] },
 }
@@ -261,11 +262,20 @@ JSON
 has "kv $title" cli deploy "$folder"
 has '"created": []' cli deploy "$folder"
 # Repeating a finished deploy does not bring it back over a later one.
-earlier=$(cli deploy "$folder" | json deployment)
+cli deploy "$folder" >"$work/earlier"
+earlier=$(json deployment <"$work/earlier")
 cli deploy "$folder" --id "$earlier" >/dev/null
 cli deploy "$folder" >/dev/null
 refused deploy "$folder" --id "$earlier"
 expect folder site smoke-folder /
+# Open by its ID while the active deployment has `preview_urls`.
+[ "$(json preview_url <"$work/earlier")" = "http://$earlier.localhost:8080" ]
+expect folder site "$earlier" /
+has '"preview_url": "http://' cli worker deploy smoke-folder --assets "$work/assets" --upload-only
+sed -i 's/"preview_urls": true/"preview_urls": false/' "$folder/wrangler.jsonc"
+has '"preview_url": null' cli deploy "$folder"
+closed() { ! site "$earlier" / >/dev/null 2>&1; }
+retry closed
 has '"max_retries": 7' cli record list quicksilver infrastructure queue/
 cli worker delete smoke-folder >/dev/null
 echo 'import x from "./x.txt"; export default {}' >"$folder/worker.js"

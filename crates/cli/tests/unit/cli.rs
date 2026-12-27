@@ -400,6 +400,7 @@ fn a_deploy_is_checked_before_it_creates_anything() {
         ("my-app_2", true),
         ("MyApp", false),
         ("a.b", false),
+        ("0123456789abcdef0123456789abcdef", false),
         ("", false),
     ] {
         assert_eq!(worker::reachable(worker), reachable, "{worker}");
@@ -459,6 +460,7 @@ fn a_wrangler_configuration_becomes_a_deploy() {
             "d1_databases": [{ "binding": "DB", "database_name": "main", "database_id": "11111111-2222-3333-4444-555555555555" }],
             "queues": { "producers": [{ "binding": "Q", "queue": "jobs" }], "consumers": [{ "queue": "jobs", "max_retries": 7 }] },
             "routes": ["example.com/*"],
+            "preview_urls": true,
         }"#,
     )
     .unwrap();
@@ -471,7 +473,7 @@ fn a_wrangler_configuration_becomes_a_deploy() {
     assert_eq!(upload.d1, [pair("DB", "main")]);
     assert_eq!(upload.queue, [pair("Q", "jobs")]);
     let extra = upload.wrangler.unwrap();
-    assert!(extra.spa);
+    assert!(extra.spa && extra.preview_urls);
     assert_eq!(extra.worker_first, ["/api/*"]);
     assert_eq!(extra.consumers[0].max_retries, Some(7));
     assert_eq!(extra.ignored, ["routes", "kv_namespaces.preview_id"]);
