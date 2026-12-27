@@ -67,6 +67,7 @@ fn workers_never_start_a_registered_rust_handler() {
                 worker: worker.into(),
                 deployment: String::new(),
                 min_revision: 0,
+                preview: false,
                 owner: None,
             };
             assert_eq!(spec.builtin(), None);

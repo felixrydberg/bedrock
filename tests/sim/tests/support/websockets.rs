@@ -220,6 +220,8 @@ impl Placement for Fixed {
     }
 }
 
+type Versions = BTreeMap<u64, Vec<u8>>;
+
 /// Fixed authoritative topology/membership HINTS; no actor or socket outcomes are fabricated.
 struct Control {
     computes: Mutex<Vec<rp::Member>>,
@@ -227,8 +229,9 @@ struct Control {
     offline: AtomicBool,
     revision: AtomicU64,
     quicksilver: Mutex<Option<rp::Member>>,
-    /// Quicksilver's records besides the topology.
-    records: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
+    /// Quicksilver's records besides the topology, each with the revision it is from. A read gets the oldest that is
+    /// new enough for it, as from a replica that is behind.
+    records: Mutex<BTreeMap<Vec<u8>, Versions>>,
 }
 type Frames = Pin<Box<dyn tokio_stream::Stream<Item = Result<rp::RelayFrame, Status>> + Send>>;
 #[tonic::async_trait]
@@ -293,11 +296,18 @@ impl rp::reads_server::Reads for Control {
         &self,
         request: Request<rp::GetRequest>,
     ) -> Result<Response<rp::GetReply>, Status> {
-        let key = &request.get_ref().key;
+        let rp::GetRequest {
+            key, min_revision, ..
+        } = request.get_ref();
         if *key != bedrock_lib::actors::topology_key("eu") {
+            let records = self.records.lock().unwrap();
+            let versions = records.get(key).into_iter().flatten();
+            let newest = versions.clone().next_back();
+            let found = versions.clone().find(|(at, _)| *at >= min_revision);
+            let (revision, value) = found.or(newest).unzip();
             return Ok(Response::new(rp::GetReply {
-                revision: 1,
-                value: self.records.lock().unwrap().get(key).cloned(),
+                revision: *revision.unwrap_or(&1).max(min_revision),
+                value: value.cloned(),
             }));
         }
         let topology = bedrock_lib::actors::Topology {
@@ -572,9 +582,15 @@ impl Fixture {
         reference.id
     }
 
-    /// Stores a Quicksilver record.
+    /// Stores a Quicksilver record, which every read finds.
     pub fn record(&self, key: Vec<u8>, value: Vec<u8>) {
-        self.control.records.lock().unwrap().insert(key, value);
+        self.record_at(1, key, value);
+    }
+
+    /// Stores a Quicksilver record written at `revision`: reads that ask for no such revision still get an older one.
+    pub fn record_at(&self, revision: u64, key: Vec<u8>, value: Vec<u8>) {
+        let mut records = self.control.records.lock().unwrap();
+        records.entry(key).or_default().insert(revision, value);
     }
 
     pub fn relay_offline(&self, offline: bool) {

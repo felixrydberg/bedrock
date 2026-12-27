@@ -151,7 +151,7 @@ mod slate {
     use object_store::{ObjectStore, ObjectStoreExt, PutMode, UpdateVersion};
     use slatedb::admin::Admin;
     use slatedb::bytes::Bytes;
-    use slatedb::config::{DbReaderOptions, WriteOptions};
+    use slatedb::config::{DbReaderOptions, ScanOptions, WriteOptions};
     use slatedb::db_cache::DbCache;
     use slatedb::{
         CloneSourceSpec, CloseReason, Db, DbReader, DbReaderMode, ErrorKind, Settings, WriteBatch,
@@ -209,6 +209,17 @@ mod slate {
         }
     }
 
+    /// Bytes a scan reads ahead per entry it may return. SlateDB's default fetches one block per request, and a SQLite
+    /// page fills a block. 1000 pages take about 17 requests; more per entry saves few of them and makes lists of small
+    /// values fetch much more than they return (`measure_cold_scans`).
+    const READ_AHEAD: usize = 256;
+
+    /// Options for a scan of up to `limit` entries. Every file the scan overlaps reads this far ahead.
+    fn ahead(limit: usize) -> ScanOptions {
+        ScanOptions::default()
+            .with_read_ahead_bytes(limit.clamp(1, crate::store::MAX_LIMIT as usize) * READ_AHEAD)
+    }
+
     async fn collect(
         name: &str,
         mut iter: slatedb::DbIterator,
@@ -263,7 +274,7 @@ mod slate {
         ) -> StorageResult<(Vec<Entry>, bool)> {
             let iter = self
                 .db
-                .scan(start.to_vec()..end.to_vec())
+                .scan_with_options(start.to_vec()..end.to_vec(), &ahead(limit))
                 .await
                 .map_err(|e| error(&self.name, "scan", e))?;
             collect_page(&self.name, iter, limit).await
@@ -276,7 +287,10 @@ mod slate {
         }
 
         async fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> StorageResult<Vec<Entry>> {
-            let iter = self.db.scan(start.to_vec()..end.to_vec()).await;
+            let iter = self
+                .db
+                .scan_with_options(start.to_vec()..end.to_vec(), &ahead(limit))
+                .await;
             collect(
                 &self.name,
                 iter.map_err(|e| error(&self.name, "scan", e))?,
@@ -339,7 +353,7 @@ mod slate {
         ) -> StorageResult<(Vec<Entry>, bool)> {
             let iter = self
                 .reader
-                .scan(start.to_vec()..end.to_vec())
+                .scan_with_options(start.to_vec()..end.to_vec(), &ahead(limit))
                 .await
                 .map_err(|e| error(&self.name, "reader scan", e))?;
             collect_page(&self.name, iter, limit).await
@@ -352,7 +366,10 @@ mod slate {
         }
 
         async fn scan(&self, start: &[u8], end: &[u8], limit: usize) -> StorageResult<Vec<Entry>> {
-            let iter = self.reader.scan(start.to_vec()..end.to_vec()).await;
+            let iter = self
+                .reader
+                .scan_with_options(start.to_vec()..end.to_vec(), &ahead(limit))
+                .await;
             collect(
                 &self.name,
                 iter.map_err(|e| error(&self.name, "reader scan", e))?,

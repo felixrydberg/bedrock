@@ -113,8 +113,8 @@ pub struct GatewayConfig {
     /// Limits for live WebSocket transport and callbacks.
     #[serde(default)]
     pub sockets: bedrock_lib::websockets::Limits,
-    /// A Host `{worker_id}.{deployments_domain}` names its Worker directly; any other Host is looked up in its
-    /// `host/{hostname}` record (#98 / B-51).
+    /// A Host `{worker_id}.{deployments_domain}` names its Worker directly, `{deployment_id}.{deployments_domain}` one
+    /// deployment (#301); any other Host is looked up in its `host/{hostname}` record (#98 / B-51).
     #[serde(default)]
     pub deployments_domain: Option<String>,
     /// Megabytes of deployment assets a cell Gateway caches in memory.

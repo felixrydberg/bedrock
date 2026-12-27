@@ -1216,6 +1216,18 @@ issue, its body is written from those sections in the usual template. All are cr
       `path/{id}/{path}` at the recorded minimum revision and serves a hit from its sha256's holders; a miss, or a route that
       runs the Worker first, goes to compute with the bundle's sha256 (decision 17). Both are point reads of immutable data,
       so a warm Gateway does neither.
+      Amended 2026-12-25 (#301): a Host `{deployment_id}.{deployments_domain}`, whose label is 32 lowercase hex digits, serves
+      that one live deployment; no Worker ID may have this form. `preview_urls` on the *active* deployment's record, off by
+      default, opens all of the Worker's live deployments with the same owner this way to anyone who has the ID. A rollback
+      brings back the earlier deployment's setting, and a Worker without an active deployment has no previews. The
+      Gateway reads a previewed record on every request, so a deleted deployment is a 404 once Quicksilver has the delete. A preview uses its own
+      record's bindings, normally the same D1, KV and queues as the active deployment; Durable Objects, cron and queue
+      consumers run the active one's code. A Compute host has at most two previews of a Worker loaded beside its active
+      deployment, and refuses another while both are in use (503 once every host did). Previews have their own `ASSETS`
+      budget, so they neither make the active deployment start cold nor fail its reads. A Gateway counts previews'
+      WebSockets apart from the tenant's other ones, each up to the tenant's limit. A Durable Object does not: previews
+      reach the same objects, and their sockets count towards the most that one object holds. An older
+      Compute host does not know a preview and an older publisher drops the setting: upgrade both before turning it on.
     - **No derived state.** Holders keep path rows and ref keys as ordinary L2 range data, rebuilt by range bootstrap (B-21).
       Ref keys arriving trigger prewarming (B-34); the last ref key of an artifact leaving makes it a GC candidate (B-44).
     - **Storage tiers.** L2 owners keep path rows and ref keys on disk and never evict them; they hold artifact bytes until idle

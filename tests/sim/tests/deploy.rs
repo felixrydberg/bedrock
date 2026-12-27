@@ -267,6 +267,7 @@ async fn worker_request(revision: u64, bundle: &Bytes) -> String {
                 worker: WORKER.into(),
                 request: Some(pb::HttpRequest::default()),
                 min_revision: revision,
+                preview: false,
                 deployment_id: String::new(),
             }))
             .await
@@ -390,6 +391,7 @@ async fn compiled_cache(revision: u64) -> String {
                     worker: WORKER.into(),
                     request: Some(pb::HttpRequest::default()),
                     min_revision: revision,
+                    preview: false,
                     deployment_id: String::new(),
                 }))
                 .await
