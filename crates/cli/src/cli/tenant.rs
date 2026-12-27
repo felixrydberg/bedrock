@@ -180,7 +180,7 @@ pub async fn tenants(cluster: &Cluster, command: Tenant) -> Result<Answer> {
             let changes = ids.iter().map(|id| (id.clone().into_bytes(), None));
             let revision = (cluster.commit(AUTH, KEYS, changes.collect(), Some(revision))).await?;
             // Creating a resource changes nothing that the commit checks.
-            let left = owned(cluster, &name).await?;
+            let left = resources(cluster, &name).await?;
             let ok = left.is_empty();
             let left: Vec<_> = left.into_iter().map(|row| row.key).collect();
             let body =
@@ -195,11 +195,11 @@ async fn holdings(cluster: &Cluster, tenant: &str) -> Result<(u64, Vec<Row>, Vec
     // Before the rest, so a key issued while reading makes a commit at this revision fail.
     let (revision, mut keys) = cluster.rows(AUTH, KEYS, "").await?;
     keys.retain(|row| row.tenant.as_deref() == Some(tenant));
-    Ok((revision, keys, owned(cluster, tenant).await?))
+    Ok((revision, keys, resources(cluster, tenant).await?))
 }
 
 /// What `tenant` owns besides its keys.
-async fn owned(cluster: &Cluster, tenant: &str) -> Result<Vec<Row>> {
+async fn resources(cluster: &Cluster, tenant: &str) -> Result<Vec<Row>> {
     let mut rows = cluster.resources().await?;
     rows.retain(|row| row.tenant.as_deref() == Some(tenant) && !row.deleted());
     Ok(rows)
