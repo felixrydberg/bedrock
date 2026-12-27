@@ -671,6 +671,7 @@ fn a_queue_is_consumed_by_one_worker_and_is_not_its_own_dead_letter_queue() {
             version: queue::FORMAT_VERSION,
             owner: "acme".into(),
             name: name.into(),
+            retention_s: queue::DEFAULT_RETENTION_S,
             consumer: worker.map(queue::Consumer::new),
             ..Default::default()
         };
