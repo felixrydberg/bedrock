@@ -12,7 +12,14 @@
   <script type="module">
     const form = document.querySelector("form");
     const status = document.querySelector("[role=status]");
-    async function load(init) {
+    // One request at a time, so an older list never replaces a newer one.
+    let last = Promise.resolve();
+    function load(init) {
+      const next = last.then(() => request(init));
+      last = next.catch(() => {});
+      return next;
+    }
+    async function request(init) {
       const response = await fetch("/api/messages", init);
       if (!response.ok) throw new Error(await response.text());
       const items = (await response.json()).map(({ text }) => {

@@ -248,7 +248,8 @@ fn a_repeated_deploy_does_not_replace_a_later_one() {
     assert_eq!(activates(Some("d3"), None), Ok(true));
     assert_eq!(activates(None, Some("d1")), Ok(true));
     // It failed before it was live, or after.
-    assert_eq!(activates(Some("d3"), Some("d2")), Ok(true));
+    assert_eq!(activates(None, Some("d2")), Ok(true));
+    assert!(activates(Some("d3"), Some("d2")).is_err());
     assert_eq!(activates(Some("d1"), Some("d1")), Ok(false));
     assert!(activates(Some("d3"), Some("d1")).is_err());
 }

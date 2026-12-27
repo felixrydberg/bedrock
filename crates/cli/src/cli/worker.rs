@@ -8,7 +8,7 @@ use bedrock_lib::actors::{self, ActorId, Kind};
 use bedrock_lib::cdn::{self, File, Hash, PathRow};
 use bedrock_lib::datasets::capabilities::{CDN, QUICKSILVER};
 use bedrock_lib::deploy::{self, ASSETS, Binding, Deploy, Missing, NAMESPACE, Settings, State};
-use bedrock_lib::queue;
+use bedrock_lib::{queue, records};
 use clap::{Args, Subcommand};
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
@@ -103,7 +103,8 @@ pub struct Upload {
     /// workerd's compatibility date [default: the sandbox's]
     #[arg(long, value_name = "YYYY-MM-DD")]
     pub(super) compatibility_date: Option<String>,
-    /// The deployment's ID, to repeat a deploy that failed [default: a new one]
+    /// The deployment's ID, to repeat a deploy that failed, unless another deployment is active: then deploy again
+    /// without it, or with `--upload-only` [default: a new one]
     #[arg(long)]
     pub(super) id: Option<String>,
     /// Uploads the deployment without serving it
@@ -284,12 +285,18 @@ async fn create(
             )?;
         }
     }
-    let mut created = Vec::new();
-    for (kind, path, field, names) in [
+    let wanted = [
         ("kv", "storage/kv/namespaces", "title", names(&upload.kv)),
         ("d1", "d1/database", "name", names(&upload.d1)),
         ("queue", "queues", "queue_name", queues),
-    ] {
+    ];
+    for (kind, .., names) in &wanted {
+        if let Some(name) = names.iter().find(|name| !records::is_name(name)) {
+            return Err(format!("{name:?} cannot be the name of a {kind}").into());
+        }
+    }
+    let mut created = Vec::new();
+    for (kind, path, field, names) in wanted {
         for name in names {
             // The ID of a database or queue that is gone is an error, not a name for a new one. One of a KV namespace is a
             // title: the IDs in a Cloudflare project look the same.
@@ -333,25 +340,18 @@ fn only_consumer(queue: &str, now: Option<&str>, worker: &str) -> Result<()> {
     }
 }
 
-/// Sends the queue's messages to `worker`, with `consumer`'s settings, and keeps the rest of the queue as it is.
-async fn consume(cluster: &Cluster, consumer: &Consumer, worker: &str, tenant: &str) -> Result<()> {
-    let queue = &consumer.queue;
-    let id = resource(cluster, "queue", tenant, queue).await?;
-    let dead_letter_queue = match &consumer.dead_letter_queue {
-        Some(name) => resource(cluster, "queue", tenant, name).await?,
-        None => String::new(),
-    };
-    let wanted = consumer.record(worker, dead_letter_queue);
+/// Makes `wanted` the consumer of `queue`, whose ID is `id`, and keeps the rest of the queue as it is.
+async fn consume(cluster: &Cluster, queue: &str, id: &str, wanted: &queue::Consumer) -> Result<()> {
     let mut tries = 1;
     loop {
-        let (was, _) = queue::read(&cluster.client, &id, 0).await?;
+        let (was, _) = queue::read(&cluster.client, id, 0).await?;
         let error = match was {
             Some(was) => {
                 let now = was
                     .consumer
                     .as_ref()
                     .map(|consumer| consumer.worker.as_str());
-                only_consumer(queue, now, worker)?;
+                only_consumer(queue, now, &wanted.worker)?;
                 let record = queue::Queue {
                     consumer: Some(wanted.clone()),
                     ..was.clone()
@@ -361,7 +361,7 @@ async fn consume(cluster: &Cluster, consumer: &Consumer, worker: &str, tenant: &
                 }
                 // Not through the Gateway, whose API replaces whatever is there by then.
                 let writes = cluster.writes();
-                match queue::update(&cluster.client, &writes, &id, &record, Some(&was)).await {
+                match queue::update(&cluster.client, &writes, id, &record, Some(&was)).await {
                     Ok(()) => return Ok(()),
                     Err(error) => error.to_string(),
                 }
@@ -615,6 +615,17 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
         ignored,
         ..
     } = wrangler.unwrap_or_default();
+    // By ID from here on, as the bindings are: a queue made later under the same name is another one.
+    let mut consuming = Vec::new();
+    for consumer in &consumers {
+        let queue = resource(cluster, "queue", &tenant, &consumer.queue).await?;
+        let dead_letter_queue = match &consumer.dead_letter_queue {
+            Some(name) => resource(cluster, "queue", &tenant, name).await?,
+            None => String::new(),
+        };
+        let wanted = consumer.record(&worker, dead_letter_queue);
+        consuming.push((&consumer.queue, queue, wanted));
+    }
     let id = upload.id.unwrap_or_else(bedrock_lib::uuid);
     let request = Deploy {
         deployment_id: &id,
@@ -632,13 +643,19 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
         wait: None,
         activate,
     };
-    let revision = (cluster.deployer()?.deploy(request).await)
-        .map_err(|e| format!("deployment {id}: {e}; repeat it with --id {id}"))?;
+    let revision = (cluster.deployer()?.deploy(request).await).map_err(|e| {
+        let next = if activate && serving.is_some() {
+            format!("deploy again; `deployment delete {id}` removes what this one left")
+        } else {
+            format!("repeat it with --id {id}")
+        };
+        format!("deployment {id}: {e}; {next}")
+    })?;
     // Not before: a message sent to a Worker that is not there uses up its retries.
     let mut failed = BTreeMap::new();
-    for consumer in &consumers {
-        if let Err(error) = consume(cluster, consumer, &worker, &tenant).await {
-            failed.insert(&consumer.queue, error.to_string());
+    for (name, queue, wanted) in &consuming {
+        if let Err(error) = consume(cluster, name, queue, wanted).await {
+            failed.insert(name, error.to_string());
         }
     }
     if !failed.is_empty() {
@@ -680,8 +697,8 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
     })
 }
 
-/// Whether a deploy as `id`, given to repeat one, still has to activate it while `serving` is active. A deployment that
-/// another has replaced since is refused: the repeat would bring back its code and its queue settings.
+/// Whether a deploy as `id`, given to repeat one, still has to activate it while `serving` is active. It is refused while
+/// that is another deployment, which may be a later one: the repeat would bring back its code and its queue settings.
 pub(super) fn activates(
     rows: &[Row],
     worker: &str,
@@ -691,13 +708,20 @@ pub(super) fn activates(
     let (Some(serving), Some(id)) = (serving, id) else {
         return Ok(true);
     };
-    let live =
-        |row: &Row| row.kind == "deployment" && row.id() == id && row.value["state"] == "live";
-    match rows.iter().any(live) {
-        true if serving != id => Err(format!(
+    let mut deployments = rows.iter().filter(|row| row.kind == "deployment");
+    let state = deployments
+        .find(|row| row.id() == id)
+        .and_then(|row| row.value["state"].as_str());
+    match state {
+        Some("live") if serving == id => Ok(false),
+        Some("live") => Err(format!(
             "deployment {id} is finished and {serving} is active; `worker deploy {worker} {id}` serves it again"
         )),
-        live => Ok(!live),
+        Some("pending") => Err(format!(
+            "deployment {id} did not finish and {serving} is active, maybe since; deploy again without --id"
+        )),
+        // The deploy itself refuses a deleted one.
+        _ => Ok(true),
     }
 }
 

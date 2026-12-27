@@ -19,7 +19,7 @@
 
 ## Driving it with control-bedrock
 
-Preconditions: a stack that this run started, under a Compose project of its own, so that it starts empty and shares no volume with another. In the commands below, `compose` stands for `docker compose -p bedrock-verify -f deploy/local/compose.yml`, and `cli` for `compose exec -T bedrock bedrock-cli`. Run `compose down -v`, which removes what an earlier run left, then `compose up --build --wait`. The ports are fixed, so it cannot start while another local stack runs: leave that one to whoever started it, and report the block. `control-bedrock.py stack` starts no Gateway or Compute, so it has no config for the CLI.
+Preconditions: a stack that this run started, under a Compose project of its own, so that it starts empty and shares no volume with another. In the commands below, `compose` stands for `docker compose -p bedrock-verify-<run_id> -f deploy/local/compose.yml`, with the same new `<run_id>` in every command, and `cli` for `compose exec -T bedrock bedrock-cli`. Start it with `compose up --build --wait`. The ports are fixed, so it cannot start while another local stack runs: leave that one to whoever started it, and report the block. `control-bedrock.py stack` starts no Gateway or Compute, so it has no config for the CLI.
 
 - **Everything at once:** `compose exec -T bedrock bedrock-smoke`, only on this run's own stack, as it leaves some of what it makes in tenant `local`. It creates, reads, changes and deletes each kind of resource with the CLI and exits 0.
 - **Health:** `cli status` exits 0 and prints `"ok": true`; it exits 1 and names the process or member otherwise.

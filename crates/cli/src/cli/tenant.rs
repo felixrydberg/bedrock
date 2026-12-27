@@ -136,7 +136,9 @@ pub async fn tenants(cluster: &Cluster, command: Tenant) -> Result<Answer> {
     match command {
         Tenant::List => {
             let mut tenants: BTreeMap<String, BTreeMap<&str, u64>> = BTreeMap::new();
-            for row in cluster.all().await?.iter().filter(|row| !row.deleted()) {
+            let (_, keys) = cluster.rows(AUTH, KEYS, "").await?;
+            let owned = cluster.resources().await?;
+            for row in keys.iter().chain(&owned).filter(|row| !row.deleted()) {
                 if let Some(tenant) = &row.tenant {
                     let counts = tenants.entry(tenant.clone()).or_default();
                     *counts.entry(row.kind).or_default() += 1;
@@ -178,7 +180,7 @@ pub async fn tenants(cluster: &Cluster, command: Tenant) -> Result<Answer> {
             let changes = ids.iter().map(|id| (id.clone().into_bytes(), None));
             let revision = (cluster.commit(AUTH, KEYS, changes.collect(), Some(revision))).await?;
             // Creating a resource changes nothing that the commit checks.
-            let (_, _, left) = holdings(cluster, &name).await?;
+            let left = owned(cluster, &name).await?;
             let ok = left.is_empty();
             let left: Vec<_> = left.into_iter().map(|row| row.key).collect();
             let body =
@@ -191,11 +193,16 @@ pub async fn tenants(cluster: &Cluster, command: Tenant) -> Result<Answer> {
 /// The revision of `auth/keys`, `tenant`'s keys, and what else it owns.
 async fn holdings(cluster: &Cluster, tenant: &str) -> Result<(u64, Vec<Row>, Vec<Row>)> {
     // Before the rest, so a key issued while reading makes a commit at this revision fail.
-    let (revision, _) = cluster.rows(AUTH, KEYS, "").await?;
-    let mut rows = cluster.all().await?;
+    let (revision, mut keys) = cluster.rows(AUTH, KEYS, "").await?;
+    keys.retain(|row| row.tenant.as_deref() == Some(tenant));
+    Ok((revision, keys, owned(cluster, tenant).await?))
+}
+
+/// What `tenant` owns besides its keys.
+async fn owned(cluster: &Cluster, tenant: &str) -> Result<Vec<Row>> {
+    let mut rows = cluster.resources().await?;
     rows.retain(|row| row.tenant.as_deref() == Some(tenant) && !row.deleted());
-    let (keys, owned) = rows.into_iter().partition(|row| row.kind == "key");
-    Ok((revision, keys, owned))
+    Ok(rows)
 }
 
 fn values(rows: Vec<Row>) -> Vec<Value> {

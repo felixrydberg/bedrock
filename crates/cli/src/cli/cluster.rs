@@ -51,7 +51,8 @@ pub struct Config {
     pub control_token: Option<String>,
     /// `bedrock-kv`'s `manage_listen`.
     pub kv: String,
-    /// The Gateway's `public_listen`, and its `api_host`.
+    /// The URL of the Gateway's public listener, and its `api_host`. API keys go there, and the listener itself is plain
+    /// HTTP: across a network, name what ends TLS in front of it, with `https://` and a publicly trusted certificate.
     pub gateway: String,
     pub api_host: String,
     /// Where a browser reaches the Gateway's `deployments_domain`, with `*` for the first label, such as
@@ -71,6 +72,8 @@ pub struct Cluster {
     pub config: Config,
     pub client: Client,
     pub http: reqwest::Client,
+    /// For `gateway`, whose certificate is not of the nodes' CA.
+    pub public: reqwest::Client,
     peers: Arc<Peers>,
     tls: Option<Arc<Tls>>,
 }
@@ -87,9 +90,13 @@ impl Cluster {
                 format!("config {}: {error}", path.display())
             })?;
         let admin = Admin::new();
-        let mut http = reqwest::Client::builder()
-            .timeout(HTTP)
-            .redirect(reqwest::redirect::Policy::none());
+        let http = || {
+            reqwest::Client::builder()
+                .timeout(HTTP)
+                .redirect(reqwest::redirect::Policy::none())
+        };
+        let public = http().build()?;
+        let mut http = http();
         let mut tls = None;
         if let Some(files) = &config.tls {
             let ca =
@@ -108,6 +115,7 @@ impl Cluster {
         Ok(Self {
             client: client(&config, &peers),
             http: http.build()?,
+            public,
             config,
             peers,
             tls,
@@ -171,14 +179,13 @@ impl Cluster {
         Ok((revision, rows))
     }
 
-    /// Every record that can name a tenant or a Worker.
-    pub async fn all(&self) -> Result<Vec<Row>> {
-        let (keys, infrastructure, deployments) = tokio::try_join!(
-            self.rows(AUTH, "keys", ""),
+    /// Every record but an API key that can name a tenant or a Worker.
+    pub async fn resources(&self) -> Result<Vec<Row>> {
+        let (infrastructure, deployments) = tokio::try_join!(
             self.rows(QUICKSILVER, "infrastructure", ""),
             self.rows(QUICKSILVER, deploy::NAMESPACE, ""),
         )?;
-        Ok([keys.1, infrastructure.1, deployments.1].concat())
+        Ok([infrastructure.1, deployments.1].concat())
     }
 
     /// The raw entries under `prefix` of a dataset with range owners, each read at `min_revision` or later.

@@ -78,8 +78,8 @@ enum Command {
         /// The bundled ES module to deploy instead of the configuration's `main`
         #[arg(long, value_name = "FILE")]
         script: Option<PathBuf>,
-        /// The deployment's ID, to repeat a deploy that failed; the folder is read again, so leave it as it was [default: a
-        /// new one]
+        /// The deployment's ID, to repeat a deploy that failed, unless another deployment is active: then deploy again
+        /// without it. The folder is read again, so leave it as it was [default: a new one]
         #[arg(long)]
         id: Option<String>,
         /// The tenant's API key, to create databases and queues with; the rest needs none [default: the config's
@@ -408,8 +408,8 @@ async fn api(
     } else {
         let key = key.as_ref().or(config.api_key.as_ref());
         let key = key.ok_or("no API key: pass --key, or set `api_key` in the config")?;
-        let url = format!("http://{}/{path}", config.gateway);
-        (cluster.http.request(method, url))
+        let url = format!("{}/{path}", config.gateway.trim_end_matches('/'));
+        (cluster.public.request(method, url))
             .header(reqwest::header::HOST, &config.api_host)
             .bearer_auth(key)
     };
