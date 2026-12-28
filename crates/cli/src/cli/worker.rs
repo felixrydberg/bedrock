@@ -17,7 +17,7 @@ use prost::Message;
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use super::cluster::Cluster;
+use super::cluster::{Cluster, TRIES};
 use super::decode::{self, Row};
 use super::wrangler::{Consumer, Extra};
 use super::{Answer, Body, Result, actor, api};
@@ -392,15 +392,22 @@ async fn consume(
                     return Ok(());
                 }
                 // After the queue's read: what a later deployment wrote since makes the update fail.
-                let active = deploy::active(&cluster.client, &wanted.worker, revision).await?;
-                if active.as_deref() != Some(deployment) {
-                    return Err(format!("deployment {deployment} is no longer active").into());
-                }
-                // Not through the Gateway, whose API replaces whatever is there by then.
-                let writes = cluster.writes();
-                match queue::update(&cluster.client, &writes, id, &record, Some(&was)).await {
-                    Ok(()) => return Ok(()),
-                    Err(error) => error.to_string(),
+                match deploy::active(&cluster.client, &wanted.worker, revision).await {
+                    Ok(active) if active.as_deref() != Some(deployment) => {
+                        return Err(format!("deployment {deployment} is no longer active").into());
+                    }
+                    Ok(_) => {
+                        // Not through the Gateway, whose API replaces whatever is there by then.
+                        let writes = cluster.writes();
+                        let update =
+                            queue::update(&cluster.client, &writes, id, &record, Some(&was));
+                        match update.await {
+                            Ok(()) => return Ok(()),
+                            Err(error) => error.to_string(),
+                        }
+                    }
+                    // The replica that answered may not have reached `revision`.
+                    Err(status) => status.to_string(),
                 }
             }
             // One created just now may not have reached the replica that answered.
@@ -812,9 +819,6 @@ pub(super) fn files(kept: &[Row], deployments: &[Row]) -> Vec<Value> {
     }
     files
 }
-
-/// Tries, a second apart, for a record that may not have reached the replica that answers.
-const TRIES: u32 = 5;
 
 /// The ID of `tenant`'s `kind` that `wanted` names.
 async fn resource(cluster: &Cluster, kind: &str, tenant: &str, wanted: &str) -> Result<String> {

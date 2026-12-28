@@ -24,6 +24,9 @@ use serde::Deserialize;
 use super::Result;
 use super::decode::{self, Row};
 
+/// Tries, a second apart, for a record that may not have reached the replica that answers.
+pub const TRIES: u32 = 5;
+
 /// How long to wait for a relay to stream a whole namespace.
 const FOLLOW: Duration = Duration::from_secs(15);
 /// Longer than any request the Gateway waits for.
@@ -198,6 +201,7 @@ impl Cluster {
     ) -> Result<(u64, Vec<Entry>)> {
         let mut entries: Vec<Entry> = Vec::new();
         let mut revision = u64::MAX;
+        let mut tries = 1;
         loop {
             let after = entries.last().map(|(key, _)| key.clone());
             let after = after.unwrap_or_default();
@@ -212,7 +216,15 @@ impl Cluster {
                     0,
                     min_revision,
                 )
-                .await?;
+                .await;
+            let page = match page {
+                Err(status) if status.code() == tonic::Code::Aborted && tries < TRIES => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+                page => page?,
+            };
             revision = revision.min(page.revision);
             entries.extend(page.entries);
             if !page.more {
