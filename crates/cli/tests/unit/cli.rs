@@ -683,23 +683,27 @@ fn a_queue_is_consumed_by_one_worker_and_is_not_its_own_dead_letter_queue() {
         queue("eu_b", "dead", None),
         queue("eu_c", "taken", Some("other")),
     ];
-    let consumable = |queue: &str, dead: Option<&str>| {
-        let consumer = Consumer {
-            queue: queue.into(),
-            max_batch_size: None,
-            max_batch_timeout: None,
-            max_retries: None,
-            retry_delay: None,
-            dead_letter_queue: dead.map(String::from),
-        };
-        worker::consumable(&rows, &[consumer], "site", "acme").is_ok()
+    let consumer = |queue: &str, dead: Option<&str>| Consumer {
+        queue: queue.into(),
+        max_batch_size: None,
+        max_batch_timeout: None,
+        max_retries: None,
+        retry_delay: None,
+        dead_letter_queue: dead.map(String::from),
     };
+    let check =
+        |consumers: &[Consumer]| worker::consumable(&rows, consumers, "site", "acme").is_ok();
+    let consumable = |queue: &str, dead: Option<&str>| check(&[consumer(queue, dead)]);
+    let both = |a: &str, b: &str| check(&[consumer(a, None), consumer(b, None)]);
     assert!(consumable("jobs", None));
     assert!(consumable("jobs", Some("eu_b")));
     assert!(consumable("new", Some("new-dead")));
     assert!(!consumable("jobs", Some("eu_a")));
     assert!(!consumable("eu_a", Some("jobs")));
     assert!(!consumable("taken", None));
+    assert!(both("jobs", "eu_b"));
+    assert!(!both("jobs", "eu_a"));
+    assert!(!both("new", "new"));
 }
 
 #[test]

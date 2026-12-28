@@ -48,7 +48,8 @@ pub enum Deployment {
     /// A deployment's record and assets, and as `ready` whether both CDN holders of each artifact have it: never so in
     /// a cell with one CDN node
     Get { id: String },
-    /// Deletes a deployment that is not active and releases its artifacts; repeat it if it fails
+    /// Deletes a deployment that is not active and releases its artifacts; repeat it if it fails, or if a deploy of it was
+    /// still running and is killed
     Delete { id: String },
 }
 
@@ -304,17 +305,23 @@ async fn create(
     Ok(created)
 }
 
-/// Refuses a queue that another Worker consumes, and one that is its own dead-letter queue, once by name and once by ID.
+/// Refuses a queue that another Worker consumes, one with two consumers in the configuration, and one that is its own
+/// dead-letter queue, also when it is once given by name and once by ID.
 pub(super) fn consumable(
     rows: &[Row],
     consumers: &[Consumer],
     worker: &str,
     tenant: &str,
 ) -> std::result::Result<(), String> {
+    let mut seen = BTreeSet::new();
     for consumer in consumers {
         let queue = &consumer.queue;
+        let id = named(rows, "queue", tenant, queue)?;
+        if !seen.insert(id.clone().unwrap_or_else(|| queue.clone())) {
+            return Err(format!("queue {queue} has two consumers"));
+        }
         // One that does not exist yet has only its name, which the configuration's own check compares.
-        let Some(id) = named(rows, "queue", tenant, queue)? else {
+        let Some(id) = id else {
             continue;
         };
         if let Some(name) = &consumer.dead_letter_queue
@@ -356,8 +363,17 @@ fn only_consumer(queue: &str, now: Option<&str>, worker: &str) -> std::result::R
     }
 }
 
-/// Makes `wanted` the consumer of `queue`, whose ID is `id`, and keeps the rest of the queue as it is.
-async fn consume(cluster: &Cluster, queue: &str, id: &str, wanted: &queue::Consumer) -> Result<()> {
+/// Makes `wanted` the consumer of `queue`, whose ID is `id`, and keeps the rest of the queue as it is. Refused once
+/// another deployment than `deployment`, active at `revision`, is: the queue then has that one's settings.
+// ponytail: the check and the write are two commits, so a deploy that activates between them can still lose its settings;
+// closing that takes the deployment's ID in the queue's record.
+async fn consume(
+    cluster: &Cluster,
+    queue: &str,
+    id: &str,
+    wanted: &queue::Consumer,
+    (deployment, revision): (&str, u64),
+) -> Result<()> {
     let mut tries = 1;
     loop {
         let (was, _) = queue::read(&cluster.client, id, 0).await?;
@@ -374,6 +390,11 @@ async fn consume(cluster: &Cluster, queue: &str, id: &str, wanted: &queue::Consu
                 };
                 if record == was {
                     return Ok(());
+                }
+                // After the queue's read: what a later deployment wrote since makes the update fail.
+                let active = deploy::active(&cluster.client, &wanted.worker, revision).await?;
+                if active.as_deref() != Some(deployment) {
+                    return Err(format!("deployment {deployment} is no longer active").into());
                 }
                 // Not through the Gateway, whose API replaces whatever is there by then.
                 let writes = cluster.writes();
@@ -664,24 +685,36 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
         wait: None,
         activate,
     };
-    let revision = (cluster.deployer()?.deploy(request).await).map_err(|e| {
-        let next = if activate && serving.is_some() {
-            format!("deploy again; `deployment delete {id}` removes what this one left")
-        } else {
-            format!("repeat it with --id {id}")
-        };
-        format!("deployment {id}: {e}; {next}")
-    })?;
+    let deployer = cluster.deployer()?;
+    let revision = match deployer.deploy(request).await {
+        Ok(revision) => revision,
+        Err(e) => {
+            let deleted = (stored(cluster, &id).await).is_ok_and(|(row, _)| row.deleted());
+            let left = format!("`deployment delete {id}` removes what this one left");
+            let next = if deleted {
+                // The delete did not see what this published after it.
+                match deployer.delete(&worker, &id, &files).await {
+                    Ok(_) => "its files are released; deploy again without --id".to_owned(),
+                    Err(e) => format!("releasing its files: {e}; {left}"),
+                }
+            } else if activate && serving.is_some() {
+                format!("deploy again; {left}")
+            } else {
+                format!("repeat it with --id {id}")
+            };
+            return Err(format!("deployment {id}: {e}; {next}").into());
+        }
+    };
     // Not before: a message sent to a Worker that is not there uses up its retries.
     let mut failed = BTreeMap::new();
     for (name, queue, wanted) in &consuming {
-        if let Err(error) = consume(cluster, name, queue, wanted).await {
+        if let Err(error) = consume(cluster, name, queue, wanted, (id.as_str(), revision)).await {
             failed.insert(name, error.to_string());
         }
     }
     if !failed.is_empty() {
         eprintln!(
-            "error: {worker} is live but does not consume every queue; finish with `deploy --id {id}`"
+            "error: {worker} is live but does not consume every queue as configured; unless another deployment is active now, finish with `deploy --id {id}`"
         );
     }
     // The active deployment's setting counts, for its own tenant's.
