@@ -248,6 +248,18 @@ cli worker delete smoke-site >/dev/null
 unserved() { ! routed >/dev/null 2>&1; }
 retry unserved
 refused worker get smoke-site
+# What an interrupted delete leaves: files of a deployment marked deleted, and hostnames without a deployment.
+cli record put cdn deployments "ref/$hash/$first" --data '' >/dev/null
+cli record put quicksilver deployments "host/left-$$.example" --data smoke-left >/dev/null
+sleep 1
+has "$first" cli cdn list smoke-site
+cli worker delete smoke-site >/dev/null
+released() { ! cli cdn list smoke-site | grep -q "$first"; }
+retry released
+refused worker deploy smoke-left --assets "$work/assets"
+cli worker delete smoke-left >/dev/null
+retry cli worker deploy smoke-left --assets "$work/assets" >/dev/null
+cli worker delete smoke-left >/dev/null
 folder=$work/folder title=smoke-folder-$$-$RANDOM
 mkdir "$folder"
 echo "export default { fetch: () => new Response('folder') }" >"$folder/worker.js"

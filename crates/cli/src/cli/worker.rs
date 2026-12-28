@@ -31,9 +31,9 @@ pub enum Worker {
     /// Uploads a script, assets or both as a new deployment and serves it, at `{worker}.{the Gateway's domain}`. With the
     /// ID of an earlier deployment, serves that one again: a rollback, which leaves the queues it consumes as they are
     Deploy(Box<Upload>),
-    /// Deletes a Worker: its hostnames, cron actor and every deployment, except one made meanwhile, listed as `left`. Its
-    /// Durable Objects stay, and so do the queues it consumes, listed as `still_consumer_of`: they keep naming it as their
-    /// consumer
+    /// Deletes a Worker: its hostnames, cron actor and every deployment, except one made meanwhile, listed as `left`. Repeat
+    /// it if it fails or is interrupted. Its Durable Objects stay, and so do the queues it consumes, listed as
+    /// `still_consumer_of`: they keep naming it as their consumer
     Delete { worker: String },
     /// Also serves a deployed Worker at another hostname, such as your own domain; uploads nothing
     Route { worker: String, hostname: String },
@@ -203,6 +203,12 @@ pub(super) fn belongs(
         )),
         _ => Ok(()),
     }
+}
+
+/// The hostnames of a Worker that has no deployment left. Its delete was interrupted, so they are not the next owner's.
+pub(super) fn abandoned(worker: &Value) -> Option<&Value> {
+    let none = |field: &str| worker[field].as_array().is_none_or(Vec::is_empty);
+    (none("deployments") && !none("hostnames")).then(|| &worker["hostnames"])
 }
 
 pub(super) async fn records(cluster: &Cluster) -> Result<Vec<Row>> {
@@ -555,6 +561,9 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
     let rows = records(cluster).await?;
     let existing = summaries(&rows).remove(&worker);
     belongs(&worker, existing.as_ref(), &tenant)?;
+    if let Some(hostnames) = existing.as_ref().and_then(abandoned) {
+        return Err(format!("a deleted Worker {worker} left the hostnames {hostnames}, which would serve this one: run `worker delete {worker}` first").into());
+    }
     let serving = existing.as_ref().and_then(|found| found["active"].as_str());
     let activate = !upload.upload_only && activates(&rows, &worker, serving, upload.id.as_deref())?;
     if existing.is_none() && !reachable(&worker) {
@@ -925,15 +934,18 @@ fn content_type(path: &Path) -> &'static str {
 }
 
 /// The active deployment first, so nothing reaches the Worker while the rest goes. A hostname is added only while there
-/// is one, so none is missed after that and passes to whoever deploys the name next. A repeat deletes what is left, except
-/// a deployment whose artifacts were not released: it no longer counts as the Worker's, so the error names it.
+/// is one, so none is missed after that and passes to whoever deploys the name next. A repeat deletes what is left.
 async fn delete(cluster: &Cluster, worker: &str, tenant: Option<String>) -> Result<Answer> {
     let rows = records(cluster).await?;
     let found = summaries(&rows).remove(worker);
-    let found = found.ok_or_else(|| format!("no Worker {worker}"))?;
+    let (_, kept) = cluster.rows(CDN, ASSETS, "").await?;
+    let listed = listed(worker, &rows, &kept);
+    if found.is_none() && listed.is_empty() {
+        return Err(format!("no Worker {worker}").into());
+    }
     // What is deleted below is what this read found, so its owner counts, not that of another read.
     if let Some(tenant) = tenant {
-        belongs(worker, Some(&found), &tenant)?;
+        belongs(worker, found.as_ref(), &tenant)?;
     }
     let deployer = cluster.deployer()?;
     let revision = deployer.delete_worker(worker).await?;
@@ -942,13 +954,9 @@ async fn delete(cluster: &Cluster, worker: &str, tenant: Option<String>) -> Resu
         let hostname = std::str::from_utf8(&key["host/".len()..])?;
         deployer.unroute(hostname, worker).await?;
     }
-    let listed = found["deployments"].as_array().into_iter().flatten();
-    let listed: Vec<_> = listed
-        .filter_map(|id| id.as_str().map(String::from))
-        .collect();
     for id in &listed {
         (release(cluster, id).await)
-            .map_err(|e| format!("{e}; finish with `deployment delete {id}`, then repeat this"))?;
+            .map_err(|e| format!("deployment {id}: {e}; repeat this to finish"))?;
     }
     // From that revision on, the read shows every deployment that it took offline.
     let (_, entries) = (cluster.list(QUICKSILVER, NAMESPACE, "deployment/", revision)).await?;
@@ -970,6 +978,20 @@ async fn delete(cluster: &Cluster, worker: &str, tenant: Option<String>) -> Resu
         ok: left.is_empty(),
         ..body.into()
     })
+}
+
+/// The Worker's deployments, and those already marked deleted of which the CDN still keeps files: a delete stopped before
+/// it released them.
+pub(super) fn listed(worker: &str, deployments: &[Row], kept: &[Row]) -> Vec<String> {
+    let files = files(kept, deployments);
+    let unreleased: BTreeSet<_> = (files.iter())
+        .filter_map(|file| file["deployment"].as_str())
+        .collect();
+    (deployments.iter())
+        .filter(|row| row.kind == "deployment" && row.value["worker"] == worker)
+        .filter(|row| !row.deleted() || unreleased.contains(row.id()))
+        .map(|row| row.id().to_owned())
+        .collect()
 }
 
 /// The Worker's deployments that are not among `listed`.

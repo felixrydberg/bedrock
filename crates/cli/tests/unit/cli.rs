@@ -213,6 +213,23 @@ fn workers_gather_what_names_them() {
     });
     assert_eq!(workers["site"], site);
     assert_eq!(workers["other"]["hostnames"], json!(["other.example.com"]));
+    // A name whose last deployment is gone does not pass its hostnames on.
+    assert_eq!(worker::abandoned(&workers["site"]), None);
+    let left = json!(["other.example.com"]);
+    assert_eq!(worker::abandoned(&workers["other"]), Some(&left));
+}
+
+#[test]
+fn a_repeated_delete_finds_what_was_not_released() {
+    let deployments = [
+        quicksilver("deployments", "deployment/d1", &deployment(State::Live)),
+        quicksilver("deployments", "deployment/d2", &deployment(State::Deleted)),
+        quicksilver("deployments", "deployment/d3", &deployment(State::Deleted)),
+    ];
+    let key = format!("ref/{}/d2", Hash::of(b"script"));
+    let kept = [row("cdn", "deployments", key.as_bytes(), b"")];
+    assert_eq!(worker::listed("site", &deployments, &kept), ["d1", "d2"]);
+    assert!(worker::listed("other", &deployments, &kept).is_empty());
 }
 
 #[test]
