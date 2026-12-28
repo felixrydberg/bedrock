@@ -515,6 +515,11 @@ async fn check(
         deployer.route(CUSTOM, "w2").await,
         Err(bedrock_lib::cdn::Error::Invalid(_))
     ));
+    // Nobody has deployed `w2`, so its first deployment would get the hostname.
+    assert!(matches!(
+        deployer.route("free.example.com", "w2").await,
+        Err(bedrock_lib::cdn::Error::Invalid(_))
+    ));
     until(first, "GET", &subdomain, "/", 200, "a index.html").await;
     until(first, "GET", CUSTOM, "/app.js", 200, "a app.js").await;
     until(

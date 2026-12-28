@@ -1,0 +1,8 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "site",
+  "compatibility_date": "2026-12-01",
+  // Opens each deployment at an address of its own too, for anyone who has its ID.
+  "preview_urls": true,
+  "assets": { "directory": "public" }
+}

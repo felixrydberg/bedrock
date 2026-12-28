@@ -31,6 +31,10 @@ const ACTOR_NS_PREFIX: &str = "actor_ns/";
 pub const FORMAT_VERSION: u32 = 1;
 /// Replica slots per actor (§4).
 pub const SLOTS: usize = 3;
+/// The page size of an actor's SQLite database. Page `n` is stored under `n` as a big-endian `u32`.
+pub const SQLITE_PAGE: usize = 4096;
+/// The key holding that database's size in bytes, a big-endian `u64`.
+pub const SQLITE_SIZE_KEY: &[u8] = b"sqlite/size";
 const MAX_REGION: usize = 32;
 /// 128 bits in base32.
 const ENCODED: usize = 26;

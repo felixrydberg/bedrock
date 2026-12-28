@@ -3,6 +3,7 @@
 #
 #   docker compose -f deploy/local/compose.yml up --build --wait
 #   docker compose -f deploy/local/compose.yml exec bedrock bedrock-smoke
+#   docker compose -f deploy/local/compose.yml exec bedrock bedrock-cli --help
 #   docker compose -f deploy/local/compose.yml down -v    # also drops the data
 #
 # Write token `bedrock-local-token`; the API key for D1, Queues and Workflows is in start.sh. The HTTPS ports use a
@@ -26,7 +27,9 @@ services:
       - "127.0.0.1:7002:7002" # write API (HTTPS)
       - "127.0.0.1:7103:7103" # KV namespace API (HTTPS)
       - "127.0.0.1:8080:8080" # Gateway public listener (HTTP)
-    volumes: [data:/data]
+    volumes:
+      - data:/data
+      - ../../examples:/examples:ro # to deploy with bedrock-cli, see examples/README.md
 
 volumes:
   data:
