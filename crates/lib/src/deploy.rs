@@ -1072,20 +1072,24 @@ impl Deployer {
             .await
     }
 
-    /// Makes `hostname` serve `worker_id`, refused while it serves another Worker. Returns the revision from which the
-    /// record is readable.
+    /// Makes `hostname` serve `worker_id`, refused while it serves another Worker, or while `worker_id` has no active
+    /// deployment: nobody owns that name yet, and whoever deploys it first would get the hostname. Returns the revision
+    /// from which the record is readable.
     pub async fn route(&self, hostname: &str, worker_id: &str) -> Result<u64, Error> {
         let key = host_key(hostname)?;
-        active_key(worker_id)?;
-        self.transact(std::slice::from_ref(&key), |found| {
-            match found[0].as_deref() {
+        self.transact(
+            &[key.clone(), active_key(worker_id)?],
+            |found| match found[0].as_deref() {
                 Some(other) if other != worker_id.as_bytes() => Err(Error::Invalid(format!(
                     "host {hostname} serves another Worker"
                 ))),
                 Some(_) => Ok(Vec::new()),
+                None if found[1].is_none() => Err(Error::Invalid(format!(
+                    "Worker {worker_id} has no active deployment"
+                ))),
                 None => Ok(vec![(key.clone(), Some(worker_id.into()))]),
-            }
-        })
+            },
+        )
         .await
     }
 

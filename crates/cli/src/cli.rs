@@ -51,14 +51,10 @@ Examples:
 #[derive(Parser)]
 #[command(name = "bedrock-cli", help_template = HELP)]
 struct Cli {
-    /// The cluster's addresses and credentials (TOML)
-    #[arg(
-        long,
-        env = "BEDROCK_CONFIG",
-        default_value = "bedrock-cli.toml",
-        global = true
-    )]
-    config: PathBuf,
+    /// The cluster's addresses and credentials (TOML); required
+    // Never a file of the current folder by default: a project would choose where `--key` is sent.
+    #[arg(long, env = "BEDROCK_CONFIG", global = true)]
+    config: Option<PathBuf>,
     /// The tenant to act for, or to list [default when acting: the config's `tenant`]
     #[arg(long, global = true)]
     tenant: Option<String>,
@@ -276,7 +272,9 @@ pub async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<Answer> {
-    let cluster = Cluster::connect(&cli.config).await?;
+    let config = cli.config;
+    let config = config.ok_or("no cluster config: pass --config, or set BEDROCK_CONFIG")?;
+    let cluster = Cluster::connect(&config).await?;
     let tenant = cli.tenant;
     let acting = tenant.as_ref().unwrap_or(&cluster.config.tenant).clone();
     match cli.command {

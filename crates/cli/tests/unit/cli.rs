@@ -42,6 +42,13 @@ fn arguments_that_could_not_work_are_refused() {
 }
 
 #[tokio::test]
+async fn the_current_folder_does_not_choose_the_cluster() {
+    let cli = Cli::try_parse_from(["bedrock-cli", "deploy", "--key", "k"]).unwrap();
+    let error = run(cli).await.err().unwrap().to_string();
+    assert!(error.contains("pass --config"), "{error}");
+}
+
+#[tokio::test]
 async fn a_config_error_does_not_show_the_write_token() {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), "node_id = 'cli'\nwrite_token = 'hunter2\n").unwrap();

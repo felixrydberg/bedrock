@@ -241,6 +241,7 @@ again=$(cli worker deploy smoke-site --assets "$work/assets" --upload-only | jso
 cli worker deploy smoke-site --assets "$work/assets" --upload-only --id "$again" >/dev/null
 has "\"active\": \"$first\"" cli worker get smoke-site
 cli worker route smoke-site "smoke-$$.example" >/dev/null
+refused worker route smoke-nobody "nobody-$$.example"
 routed() { curl -sS --fail-with-body -m 60 -H "host: smoke-$$.example" http://127.0.0.1:8080/; }
 expect "<h1>smoke $$</h1>" routed
 cli worker delete smoke-site >/dev/null
