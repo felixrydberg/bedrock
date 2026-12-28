@@ -244,6 +244,9 @@ cli worker route smoke-site "smoke-$$.example" >/dev/null
 refused worker route smoke-nobody "nobody-$$.example"
 routed() { curl -sS --fail-with-body -m 60 -H "host: smoke-$$.example" http://127.0.0.1:8080/; }
 expect "<h1>smoke $$</h1>" routed
+refused --tenant "$tenant" worker unroute smoke-site "smoke-$$.example"
+cli worker route smoke-site "gone-$$.example" >/dev/null
+cli worker unroute smoke-site "gone-$$.example" >/dev/null
 cli worker delete smoke-site >/dev/null
 unserved() { ! routed >/dev/null 2>&1; }
 retry unserved

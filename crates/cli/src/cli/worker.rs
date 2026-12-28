@@ -166,8 +166,7 @@ pub async fn workers(
             Ok(json!({ "worker": worker, "hostname": hostname, "revision": revision }).into())
         }
         Worker::Unroute { worker, hostname } => {
-            check_owner(cluster, &worker, tenant).await?;
-            let revision = cluster.deployer()?.unroute(&hostname, &worker).await?;
+            let revision = unroute(cluster, &worker, &hostname, tenant).await?;
             Ok(json!({ "unrouted": hostname, "revision": revision }).into())
         }
     }
@@ -180,6 +179,39 @@ async fn check_owner(cluster: &Cluster, worker: &str, tenant: Option<String>) ->
         belongs(worker, workers.get(worker), &tenant)?;
     }
     Ok(())
+}
+
+/// Removes `hostname` from `worker`, only while `tenant`, the `--tenant` given, owns it: every record is read again when the
+/// namespace moved on, so another tenant's Worker that took both names meanwhile keeps the hostname.
+async fn unroute(
+    cluster: &Cluster,
+    worker: &str,
+    hostname: &str,
+    tenant: Option<String>,
+) -> Result<u64> {
+    let key = deploy::host_key(hostname)?;
+    let mut head = 0;
+    // Each lost round is another writer's commit.
+    for _ in 0..16 {
+        // The lowest revision of the read: while it is the head, nothing that was read is old.
+        let (revision, entries) = cluster.list(QUICKSILVER, NAMESPACE, "", head).await?;
+        let rows: Vec<_> = (entries.iter())
+            .map(|(key, value)| decode::row(QUICKSILVER, NAMESPACE, key, value))
+            .collect();
+        if let Some(tenant) = &tenant {
+            belongs(worker, summaries(&rows).get(worker), tenant)?;
+        }
+        if (entries.iter()).any(|(at, of)| *at == key && of != worker.as_bytes()) {
+            return Err(format!("host {hostname} serves another Worker").into());
+        }
+        let change = vec![(key.clone(), None)];
+        let commit = cluster.commit(QUICKSILVER, NAMESPACE, change, Some(revision));
+        match commit.await {
+            Err(cdn::Error::Conflict(now)) => head = now,
+            done => return Ok(done?),
+        }
+    }
+    Err("the records keep changing; try again".into())
 }
 
 /// A record's owner never changes, so what this finds still holds at a later commit.
