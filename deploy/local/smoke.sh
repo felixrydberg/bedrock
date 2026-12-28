@@ -254,10 +254,13 @@ refused worker get smoke-site
 # What an interrupted delete leaves: files of a deployment marked deleted, and hostnames without a deployment.
 cli record put cdn deployments "ref/$hash/$first" --data '' >/dev/null
 cli record put quicksilver deployments "host/left-$$.example" --data smoke-left >/dev/null
-sleep 1
-has "$first" cli cdn list smoke-site
-cli worker delete smoke-site >/dev/null
-released() { ! cli cdn list smoke-site | grep -q "$first"; }
+retry has "$first" cli cdn list smoke-site
+retry has "left-$$.example" cli worker get smoke-left
+retry cli worker delete smoke-site >/dev/null
+released() {
+  local files
+  files=$(cli cdn list smoke-site) && ! grep -qF -- "$first" <<<"$files"
+}
 retry released
 refused worker deploy smoke-left --assets "$work/assets"
 cli worker delete smoke-left >/dev/null
