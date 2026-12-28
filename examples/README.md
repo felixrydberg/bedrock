@@ -38,7 +38,7 @@ bedrock-cli deploy /examples/workflow
 
 `deploy` reads the folder's Wrangler configuration, `wrangler.json`, `wrangler.jsonc` or `wrangler.toml`, creates the databases, KV namespaces and queues it names that do not exist, and makes the Worker live. Run it again after a change. `bedrock-cli worker deploy` uploads and makes live from options, without a file. The KV namespaces, D1 databases and queues it names must exist: create them with `bedrock-cli api`.
 
-A deploy makes the Worker live first and then sets up the queues it consumes. If a queue fails, the command exits 1 and lists it under `failed_consumers`. `deploy --id DEPLOYMENT` finishes the queues without deploying again, and is refused while another deployment is active: deploy again without it. A rollback does not change queues.
+A deploy makes the Worker live first and then sets up the queues it consumes. If a queue fails, the command exits 1 and lists it under `failed_consumers`. `deploy --id DEPLOYMENT` finishes the queues without deploying again, and is refused while another deployment is active or after `worker delete`: deploy again without it. A rollback does not change queues.
 
 A Cloudflare project deploys the same way, with these differences:
 

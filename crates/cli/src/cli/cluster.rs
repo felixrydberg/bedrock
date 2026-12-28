@@ -218,7 +218,15 @@ impl Cluster {
                 )
                 .await;
             let page = match page {
-                Err(status) if status.code() == tonic::Code::Aborted && tries < TRIES => {
+                // While every holder is behind `min_revision`: the client leaves one out for a second after it said so.
+                Err(status)
+                    if min_revision > 0
+                        && tries < TRIES
+                        && matches!(
+                            status.code(),
+                            tonic::Code::Aborted | tonic::Code::Unavailable
+                        ) =>
+                {
                     tries += 1;
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;

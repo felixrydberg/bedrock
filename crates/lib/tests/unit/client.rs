@@ -355,6 +355,20 @@ async fn a_behind_holder_passes_the_read_to_the_next_owner() {
     assert_eq!(relay.fetches.load(Ordering::Relaxed), 1);
 }
 
+/// `bedrock-cli` tries again on this code. The holder is left out for [`sources::RECHECK`] after its first answer.
+#[tokio::test]
+async fn a_range_whose_holders_are_all_behind_is_unavailable() {
+    let behind = holder(Mode::Behind, 0, &[]).await;
+    let relay = Relay::default();
+    *relay.table.lock().unwrap() = table(1, &[(0, &[("a", &behind)])]);
+    let client = client(&relay).await;
+    let error = client
+        .list("quicksilver", DATASET, NS, b"", b"", 0, 5)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+}
+
 #[tokio::test]
 async fn retries_are_bounded_when_no_holder_serves() {
     let gone = holder(Mode::NotOwner, 0, &[]).await;

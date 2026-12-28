@@ -388,10 +388,8 @@ async fn consume(
                     consumer: Some(wanted.clone()),
                     ..was.clone()
                 };
-                if record == was {
-                    return Ok(());
-                }
-                // After the queue's read: what a later deployment wrote since makes the update fail.
+                // After the queue's read: what a later deployment wrote since makes the update fail. The update also runs
+                // when it changes nothing, as `was` may come from a replica that is behind.
                 match deploy::active(&cluster.client, &wanted.worker, revision).await {
                     Ok(active) if active.as_deref() != Some(deployment) => {
                         return Err(format!("deployment {deployment} is no longer active").into());
@@ -759,26 +757,27 @@ pub async fn deploy(cluster: &Cluster, mut upload: Upload, tenant: String) -> Re
 }
 
 /// Whether a deploy as `id`, given to repeat one, still has to activate it while `serving` is active. It is refused while
-/// that is another deployment, which may be a later one: the repeat would bring back its code and its queue settings.
+/// that is another deployment, which may be a later one: the repeat would bring back its code and its queue settings. A
+/// live one that is not active was uploaded only, replaced or stopped by `worker delete`, never left halfway.
 pub(super) fn activates(
     rows: &[Row],
     worker: &str,
     serving: Option<&str>,
     id: Option<&str>,
 ) -> std::result::Result<bool, String> {
-    let (Some(serving), Some(id)) = (serving, id) else {
+    let Some(id) = id else {
         return Ok(true);
     };
     let mut deployments = rows.iter().filter(|row| row.kind == "deployment");
     let state = deployments
         .find(|row| row.id() == id)
         .and_then(|row| row.value["state"].as_str());
-    match state {
-        Some("live") if serving == id => Ok(false),
-        Some("live") => Err(format!(
-            "deployment {id} is finished and {serving} is active; `worker deploy {worker} {id}` serves it again"
+    match (state, serving) {
+        (Some("live"), Some(serving)) if serving == id => Ok(false),
+        (Some("live"), _) => Err(format!(
+            "deployment {id} is finished and not active; `worker deploy {worker} {id}` serves it"
         )),
-        Some("pending") => Err(format!(
+        (Some("pending"), Some(serving)) => Err(format!(
             "deployment {id} did not finish and {serving} is active, maybe since; deploy again without --id"
         )),
         // The deploy itself refuses a deleted one.

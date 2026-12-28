@@ -241,15 +241,16 @@ fn a_worker_is_its_active_deployments_tenants() {
 }
 
 #[test]
-fn a_repeated_deploy_does_not_replace_a_later_one() {
+fn a_repeated_deploy_replaces_no_later_one_and_undoes_no_delete() {
     let rows = [
         quicksilver("deployments", "deployment/d1", &deployment(State::Live)),
         quicksilver("deployments", "deployment/d2", &deployment(State::Pending)),
     ];
     let activates = |serving, id| worker::activates(&rows, "site", serving, id);
     assert_eq!(activates(Some("d3"), None), Ok(true));
-    assert_eq!(activates(None, Some("d1")), Ok(true));
+    assert!(activates(None, Some("d1")).is_err());
     // It failed before it was live, or after.
+    assert_eq!(activates(None, Some("new")), Ok(true));
     assert_eq!(activates(None, Some("d2")), Ok(true));
     assert!(activates(Some("d3"), Some("d2")).is_err());
     assert_eq!(activates(Some("d1"), Some("d1")), Ok(false));
