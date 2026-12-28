@@ -924,8 +924,9 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
-/// Hostnames first, so nothing reaches the Worker while its deployments go. A repeat deletes what is left, except a
-/// deployment whose artifacts were not released: it no longer counts as the Worker's, so the error names it.
+/// The active deployment first, so nothing reaches the Worker while the rest goes. A hostname is added only while there
+/// is one, so none is missed after that and passes to whoever deploys the name next. A repeat deletes what is left, except
+/// a deployment whose artifacts were not released: it no longer counts as the Worker's, so the error names it.
 async fn delete(cluster: &Cluster, worker: &str, tenant: Option<String>) -> Result<Answer> {
     let rows = records(cluster).await?;
     let found = summaries(&rows).remove(worker);
@@ -934,16 +935,17 @@ async fn delete(cluster: &Cluster, worker: &str, tenant: Option<String>) -> Resu
     if let Some(tenant) = tenant {
         belongs(worker, Some(&found), &tenant)?;
     }
-    let ids = |field: &str| -> Vec<String> {
-        let ids = found[field].as_array().into_iter().flatten();
-        ids.filter_map(|id| id.as_str().map(String::from)).collect()
-    };
     let deployer = cluster.deployer()?;
-    for hostname in ids("hostnames") {
-        deployer.unroute(&hostname, worker).await?;
-    }
     let revision = deployer.delete_worker(worker).await?;
-    let listed = ids("deployments");
+    let (_, hosts) = (cluster.list(QUICKSILVER, NAMESPACE, "host/", revision)).await?;
+    for (key, _) in hosts.iter().filter(|(_, of)| of == worker.as_bytes()) {
+        let hostname = std::str::from_utf8(&key["host/".len()..])?;
+        deployer.unroute(hostname, worker).await?;
+    }
+    let listed = found["deployments"].as_array().into_iter().flatten();
+    let listed: Vec<_> = listed
+        .filter_map(|id| id.as_str().map(String::from))
+        .collect();
     for id in &listed {
         (release(cluster, id).await)
             .map_err(|e| format!("{e}; finish with `deployment delete {id}`, then repeat this"))?;

@@ -43,7 +43,15 @@ fn arguments_that_could_not_work_are_refused() {
 
 #[tokio::test]
 async fn the_current_folder_does_not_choose_the_cluster() {
-    let cli = Cli::try_parse_from(["bedrock-cli", "deploy", "--key", "k"]).unwrap();
+    // Not by parsing a command, which reads BEDROCK_CONFIG.
+    let command = Cli::command();
+    let config = command.get_arguments().find(|arg| arg.get_id() == "config");
+    assert!(config.unwrap().get_default_values().is_empty());
+    let cli = Cli {
+        config: None,
+        tenant: None,
+        command: Command::Status,
+    };
     let error = run(cli).await.err().unwrap().to_string();
     assert!(error.contains("pass --config"), "{error}");
 }
