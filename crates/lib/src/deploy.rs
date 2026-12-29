@@ -1324,10 +1324,31 @@ impl Deployer {
                 break;
             }
         }
-        if !secret_keys.is_empty() {
+        let mut batches: Vec<Vec<Vec<u8>>> = Vec::new();
+        let mut bytes = 0usize;
+        for key in secret_keys {
+            let size = encoded_change_len(&key, None);
+            if size > self.publisher.bulk_max_bytes {
+                return Err(Error::Invalid(format!(
+                    "a secret tombstone of {size} bytes exceeds the {}-byte bulk cap",
+                    self.publisher.bulk_max_bytes
+                )));
+            }
+            match batches.last_mut() {
+                Some(batch) if bytes + size <= self.publisher.bulk_max_bytes => {
+                    batch.push(key);
+                }
+                _ => {
+                    batches.push(vec![key]);
+                    bytes = 0;
+                }
+            }
+            bytes += size;
+        }
+        for batch in batches {
             revision = self
-                .transact(&secret_keys, |found| {
-                    Ok(secret_keys
+                .transact(&batch, |found| {
+                    Ok(batch
                         .iter()
                         .zip(found)
                         .filter(|(_, value)| value.is_some())

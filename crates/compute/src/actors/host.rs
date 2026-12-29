@@ -44,6 +44,8 @@ pub const IDLE: Duration = Duration::from_secs(10);
 /// Bounds KMS unwrap during wake below Gateway's 5 s control deadline so one tenant's hanging KMS
 /// fails only that tenant instead of tripping the Compute host's circuit breaker.
 const WAKE_CRYPTO_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bounds wake-time writer release below Gateway's 5 s control deadline (`client::TIMEOUT`).
+const WAKE_CLEANUP_BUDGET: Duration = Duration::from_secs(4);
 
 /// Where an actor's slots are.
 #[async_trait]
@@ -461,7 +463,15 @@ impl Inner {
         let storage = match (writer_res, keys_res) {
             (Ok(writer), Ok(keys)) => Storage::new(writer, keys),
             (Ok(writer), Err(crypto_err)) => {
-                release_writer(writer).await;
+                let remaining = WAKE_CLEANUP_BUDGET.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    drop(writer);
+                } else if tokio::time::timeout(remaining, release_writer(writer))
+                    .await
+                    .is_err()
+                {
+                    tracing::debug!("releasing an actor timed out during wake cleanup");
+                }
                 return Err(crypto_error_to_runtime(crypto_err));
             }
             (Err(vol_err), Ok(_keys)) => {

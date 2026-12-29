@@ -130,6 +130,7 @@ impl pb::relay_server::Relay for TestRelay {
 }
 
 type CompetingBundle = (Vec<u8>, Vec<u8>);
+type ConflictBudget = (Vec<u8>, usize);
 
 #[derive(Clone)]
 struct TestBulks {
@@ -139,6 +140,17 @@ struct TestBulks {
     lost_ack_count: Arc<AtomicUsize>,
     inject_competing_bundle_once: Arc<Mutex<Option<CompetingBundle>>>,
     conflict_count: Arc<AtomicUsize>,
+    report_head: Arc<AtomicBool>,
+    deploy_conflict_remaining: Arc<Mutex<Option<ConflictBudget>>>,
+    fail_secret_deletes: Arc<AtomicBool>,
+    allow_secret_deletes: Arc<Mutex<usize>>,
+    secret_delete_sizes: Arc<Mutex<Vec<usize>>>,
+}
+
+fn encoded_len(key: &[u8], value: Option<&[u8]>) -> usize {
+    let field = |len: usize| 1 + prost::length_delimiter_len(len) + len;
+    let change = field(key.len()) + value.map_or(0, |v| field(v.len()));
+    field(change)
 }
 
 #[async_trait]
@@ -169,6 +181,45 @@ impl Bulks for TestBulks {
             return Ok(rev);
         }
         assert_eq!(namespace, deploy::NAMESPACE);
+        let is_secret_delete = !changes.is_empty()
+            && changes
+                .iter()
+                .all(|(k, v)| k.starts_with(b"worker/w-del/secrets/") && v.is_none());
+        if is_secret_delete && self.fail_secret_deletes.load(Ordering::SeqCst) {
+            let mut allowed = self.allow_secret_deletes.lock().unwrap();
+            if *allowed == 0 {
+                return Err(cdn::Error::Unavailable("injected batch failure".into()));
+            }
+            *allowed -= 1;
+        }
+        let budget_hit = {
+            let mut budget = self.deploy_conflict_remaining.lock().unwrap();
+            if let Some((target, remaining)) = budget.as_mut()
+                && *remaining > 0
+                && changes.iter().any(|(k, _)| k == target)
+            {
+                *remaining -= 1;
+                true
+            } else {
+                false
+            }
+        };
+        if budget_hit {
+            let rev = Bulks::commit(
+                &self.writer,
+                dataset,
+                namespace,
+                vec![(b"concurrent/sentinel".to_vec(), Some(b"1".to_vec()))],
+                None,
+            )
+            .await?;
+            let mut state = self.state.lock().unwrap();
+            state.revision = rev;
+            state.entries.insert(b"concurrent/sentinel".to_vec(), b"1".to_vec());
+            drop(state);
+            self.conflict_count.fetch_add(1, Ordering::SeqCst);
+            return Err(cdn::Error::Conflict(rev));
+        }
         let competing = self.inject_competing_bundle_once.lock().unwrap().take();
         if let Some((key, value)) = competing {
             let rev = Bulks::commit(
@@ -186,8 +237,12 @@ impl Bulks for TestBulks {
             self.conflict_count.fetch_add(1, Ordering::SeqCst);
             return Err(cdn::Error::Conflict(rev));
         }
+        let batch_bytes: usize = changes.iter().map(|(k, v)| encoded_len(k, v.as_deref())).sum();
         let rev =
             Bulks::commit(&self.writer, dataset, namespace, changes.clone(), expected).await?;
+        if is_secret_delete {
+            self.secret_delete_sizes.lock().unwrap().push(batch_bytes);
+        }
         let mut state = self.state.lock().unwrap();
         state.revision = rev;
         for (k, v) in changes {
@@ -206,6 +261,13 @@ impl Bulks for TestBulks {
             return Err(cdn::Error::Unavailable("simulated lost ack".into()));
         }
         Ok(rev)
+    }
+
+    async fn head(&self, dataset: &str, namespace: &str) -> Result<Option<u64>, cdn::Error> {
+        if !self.report_head.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        Bulks::head(&self.writer, dataset, namespace).await
     }
 }
 
@@ -256,6 +318,7 @@ struct TestCluster {
     bulks: TestBulks,
     state: Arc<Mutex<StoreState>>,
     admin: Arc<Admin>,
+    relay_addr: String,
 }
 
 async fn setup_cluster() -> TestCluster {
@@ -277,7 +340,7 @@ async fn setup_cluster() -> TestCluster {
     let client = Arc::new(Client::new(
         &admin,
         Arc::new(Peers::new(&admin)),
-        vec![relay_addr],
+        vec![relay_addr.clone()],
         String::new(),
     ));
     let writer = Writer::open(
@@ -297,12 +360,18 @@ async fn setup_cluster() -> TestCluster {
         lost_ack_count: Arc::new(AtomicUsize::new(0)),
         inject_competing_bundle_once: Arc::new(Mutex::new(None)),
         conflict_count: Arc::new(AtomicUsize::new(0)),
+        report_head: Arc::new(AtomicBool::new(true)),
+        deploy_conflict_remaining: Arc::new(Mutex::new(None)),
+        fail_secret_deletes: Arc::new(AtomicBool::new(false)),
+        allow_secret_deletes: Arc::new(Mutex::new(0)),
+        secret_delete_sizes: Arc::new(Mutex::new(Vec::new())),
     };
     TestCluster {
         client,
         bulks,
         state,
         admin,
+        relay_addr,
     }
 }
 
@@ -1369,4 +1438,317 @@ async fn revoked_tenant_refuses_cold_worker_resolve_and_publish() {
         Err(CryptoError::Revoked { ref tenant, ref region })
             if tenant == "t-rev" && region == "eu"
     ));
+}
+
+struct StaleEmptyListHolder {
+    state: Arc<Mutex<StoreState>>,
+    stale_list_sent: Arc<AtomicBool>,
+}
+
+#[tonic::async_trait]
+impl pb::reads_server::Reads for StaleEmptyListHolder {
+    async fn get(
+        &self,
+        request: Request<pb::GetRequest>,
+    ) -> Result<Response<pb::GetReply>, Status> {
+        let req = request.into_inner();
+        let state = self.state.lock().unwrap();
+        let (revision, entries) = if req.namespace == INFRASTRUCTURE_NAMESPACE {
+            (state.infra_revision, &state.infra_entries)
+        } else {
+            (state.revision, &state.entries)
+        };
+        if revision < req.min_revision {
+            return Err(Status::aborted("behind"));
+        }
+        Ok(Response::new(pb::GetReply {
+            revision,
+            value: entries.get(&req.key).cloned(),
+        }))
+    }
+
+    async fn list(
+        &self,
+        request: Request<pb::ListRequest>,
+    ) -> Result<Response<pb::ListReply>, Status> {
+        let req = request.into_inner();
+        if req.namespace == deploy::NAMESPACE
+            && (req.min_revision == 0 || !self.stale_list_sent.swap(true, Ordering::SeqCst))
+        {
+            return Ok(Response::new(pb::ListReply {
+                revision: 0,
+                entries: Vec::new(),
+                more: false,
+            }));
+        }
+        let state = self.state.lock().unwrap();
+        let (revision, entries_map) = if req.namespace == INFRASTRUCTURE_NAMESPACE {
+            (state.infra_revision, &state.infra_entries)
+        } else {
+            (state.revision, &state.entries)
+        };
+        if revision < req.min_revision {
+            return Err(Status::aborted("behind"));
+        }
+        let entries = entries_map
+            .iter()
+            .filter(|(k, _)| k.starts_with(&req.prefix) && **k > req.start_after)
+            .take(req.limit as usize)
+            .map(|(k, v)| pb::StateEntry {
+                key: k.clone(),
+                value: v.clone(),
+            })
+            .collect();
+        Ok(Response::new(pb::ListReply {
+            revision,
+            entries,
+            more: false,
+        }))
+    }
+}
+
+#[tokio::test]
+async fn rotate_kek_rejects_stale_empty_deploy_list_and_discovers_bundles() {
+    let cluster = setup_cluster().await;
+    let eu = Arc::new(SimKeyProvider::new("sim").with_region("eu"));
+    let providers =
+        Arc::new(RegionKeyProviders::new().with_region("eu", eu.clone() as Arc<dyn KeyProvider>));
+    let manager = TenantKeyManager::new(cluster.client.clone(), cluster.bulks.clone());
+    let kek1 = KekRef::new("sim://eu/kek-1").unwrap();
+    let kek2 = KekRef::new("sim://eu/kek-2").unwrap();
+    let kek3 = KekRef::new("sim://eu/kek-3").unwrap();
+
+    manager
+        .provision("t1", "eu", &kek1, eu.as_ref())
+        .await
+        .unwrap();
+    let eu_only = BTreeMap::from([("eu".into(), kek1)]);
+    publish_worker_secrets(
+        &cluster.client,
+        &cluster.bulks,
+        &providers,
+        SecretWriteRequest {
+            tenant_id: "t1",
+            worker_id: "w-stale",
+            version: 1,
+            secrets: &BTreeMap::from([("API_SECRET".into(), "survives-stale-empty-list".into())]),
+            region_keks: &eu_only,
+            home_region: "eu",
+            pinned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let stale_list_sent = Arc::new(AtomicBool::new(false));
+    let holder_addr = serve(tonic::transport::Server::builder().add_service(
+        pb::reads_server::ReadsServer::new(StaleEmptyListHolder {
+            state: cluster.state.clone(),
+            stale_list_sent: stale_list_sent.clone(),
+        }),
+    ))
+    .await;
+    let relay_addr = serve(tonic::transport::Server::builder().add_service(
+        pb::relay_server::RelayServer::new(TestRelay {
+            table: routes_reply(&holder_addr),
+        }),
+    ))
+    .await;
+    let admin = Admin::new();
+    let lag_client = Arc::new(Client::new(
+        &admin,
+        Arc::new(Peers::new(&admin)),
+        vec![relay_addr],
+        String::new(),
+    ));
+    let lag_manager = TenantKeyManager::new(lag_client, cluster.bulks.clone());
+
+    // First with authoritative head() available.
+    lag_manager
+        .rotate_kek("t1", "eu", &kek2, &providers)
+        .await
+        .unwrap();
+    assert!(stale_list_sent.load(Ordering::SeqCst));
+
+    // Then with head() unavailable, so authoritative_deploy_head probes deploy::NAMESPACE.
+    stale_list_sent.store(false, Ordering::SeqCst);
+    cluster.bulks.report_head.store(false, Ordering::SeqCst);
+    lag_manager
+        .rotate_kek("t1", "eu", &kek3, &providers)
+        .await
+        .unwrap();
+    assert!(stale_list_sent.load(Ordering::SeqCst));
+
+    eu.destroy_kek(&eu_only["eu"]);
+    eu.destroy_kek(&kek2);
+    let resolver = WorkerSecretResolver::new(
+        cluster.client.clone(),
+        Arc::new(DekCache::new(DekCacheConfig::default())),
+        providers,
+        "eu",
+    );
+    let resolved = resolver.resolve("t1", "w-stale", 1, 0).await.unwrap();
+    assert_eq!(
+        resolved.get("API_SECRET").map(String::as_str),
+        Some("survives-stale-empty-list")
+    );
+}
+
+#[tokio::test]
+async fn rotate_kek_bundle_conflict_budget_succeeds_at_15_and_fails_at_16() {
+    let cluster = setup_cluster().await;
+    let eu = Arc::new(SimKeyProvider::new("sim").with_region("eu"));
+    let providers =
+        Arc::new(RegionKeyProviders::new().with_region("eu", eu.clone() as Arc<dyn KeyProvider>));
+    let manager = TenantKeyManager::new(cluster.client.clone(), cluster.bulks.clone());
+    let kek1 = KekRef::new("sim://eu/kek-1").unwrap();
+    let kek2 = KekRef::new("sim://eu/kek-2").unwrap();
+    let kek3 = KekRef::new("sim://eu/kek-3").unwrap();
+
+    manager
+        .provision("t1", "eu", &kek1, eu.as_ref())
+        .await
+        .unwrap();
+    let eu_only = BTreeMap::from([("eu".into(), kek1.clone())]);
+    for (worker_id, secret) in [("w-a", "alpha"), ("w-b", "beta")] {
+        publish_worker_secrets(
+            &cluster.client,
+            &cluster.bulks,
+            &providers,
+            SecretWriteRequest {
+                tenant_id: "t1",
+                worker_id,
+                version: 1,
+                secrets: &BTreeMap::from([("S".into(), secret.into())]),
+                region_keks: &eu_only,
+                home_region: "eu",
+                pinned: true,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let key_a = deploy::secrets_key("w-a", 1).unwrap();
+    let key_b = deploy::secrets_key("w-b", 1).unwrap();
+    let bundle_kek = |key: &[u8]| {
+        let raw = cluster.state.lock().unwrap().entries[key].clone();
+        WorkerSecretsBundle::decode(raw.as_slice()).unwrap().kek_refs["eu"].clone()
+    };
+
+    *cluster.bulks.deploy_conflict_remaining.lock().unwrap() = Some((key_b.clone(), 15));
+    manager
+        .rotate_kek("t1", "eu", &kek2, &providers)
+        .await
+        .unwrap();
+    assert_eq!(bundle_kek(&key_a), kek2.as_str());
+    assert_eq!(bundle_kek(&key_b), kek2.as_str());
+
+    *cluster.bulks.deploy_conflict_remaining.lock().unwrap() = Some((key_b.clone(), 16));
+    let err = manager
+        .rotate_kek("t1", "eu", &kek3, &providers)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CryptoError::Unavailable(_)),
+        "expected Unavailable after 16 conflicts, got {err:?}"
+    );
+    assert_eq!(bundle_kek(&key_a), kek3.as_str());
+    assert_eq!(bundle_kek(&key_b), kek2.as_str());
+
+    // Retrying finishes the remaining bundle and lets old KEKs be retired.
+    manager
+        .rotate_kek("t1", "eu", &kek3, &providers)
+        .await
+        .unwrap();
+    eu.destroy_kek(&kek1);
+    eu.destroy_kek(&kek2);
+    let resolver = WorkerSecretResolver::new(
+        cluster.client.clone(),
+        Arc::new(DekCache::new(DekCacheConfig::default())),
+        providers,
+        "eu",
+    );
+    assert_eq!(resolver.resolve("t1", "w-a", 1, 0).await.unwrap()["S"], "alpha");
+    assert_eq!(resolver.resolve("t1", "w-b", 1, 0).await.unwrap()["S"], "beta");
+}
+
+#[tokio::test]
+async fn delete_worker_batches_secret_tombstones_and_resumes_on_retry() {
+    let cluster = setup_cluster().await;
+    let eu = Arc::new(SimKeyProvider::new("sim").with_region("eu"));
+    let providers =
+        Arc::new(RegionKeyProviders::new().with_region("eu", eu.clone() as Arc<dyn KeyProvider>));
+    let manager = TenantKeyManager::new(cluster.client.clone(), cluster.bulks.clone());
+    let kek = KekRef::new("sim://eu/kek-del").unwrap();
+
+    manager
+        .provision("t1", "eu", &kek, eu.as_ref())
+        .await
+        .unwrap();
+    let eu_only = BTreeMap::from([("eu".into(), kek)]);
+    for version in 1..=4 {
+        publish_worker_secrets(
+            &cluster.client,
+            &cluster.bulks,
+            &providers,
+            SecretWriteRequest {
+                tenant_id: "t1",
+                worker_id: "w-del",
+                version,
+                secrets: &BTreeMap::from([("K".into(), format!("v{version}"))]),
+                region_keks: &eu_only,
+                home_region: "eu",
+                pinned: true,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let admin = Admin::new();
+    let deployer = deploy::Deployer {
+        client: Client::new(
+            &admin,
+            Arc::new(Peers::new(&admin)),
+            vec![cluster.relay_addr.clone()],
+            String::new(),
+        ),
+        publisher: cdn::Publisher {
+            origin: Arc::new(cdn::S3::new(
+                Arc::new(object_store::memory::InMemory::new()),
+                None,
+            )),
+            bulks: Arc::new(cluster.bulks.clone()),
+            bulk_max_bytes: 60,
+        },
+    };
+
+    *cluster.bulks.allow_secret_deletes.lock().unwrap() = 1;
+    cluster.bulks.fail_secret_deletes.store(true, Ordering::SeqCst);
+    let err = deployer.delete_worker("w-del").await.unwrap_err();
+    assert!(
+        matches!(err, cdn::Error::Unavailable(_)),
+        "expected Unavailable on failed second batch, got {err:?}"
+    );
+    let present = |version: u64| {
+        let key = deploy::secrets_key("w-del", version).unwrap();
+        cluster.state.lock().unwrap().entries.contains_key(&key)
+    };
+    assert!(!present(1));
+    assert!(!present(2));
+    assert!(present(3));
+    assert!(present(4));
+
+    cluster.bulks.fail_secret_deletes.store(false, Ordering::SeqCst);
+    deployer.delete_worker("w-del").await.unwrap();
+    for version in 1..=4 {
+        assert!(!present(version), "secret version {version} must be gone");
+    }
+    let sizes = cluster.bulks.secret_delete_sizes.lock().unwrap().clone();
+    assert!(sizes.len() >= 2, "expected multiple batches, got {sizes:?}");
+    assert!(
+        sizes.iter().all(|&size| size <= 60),
+        "tombstone batch exceeded 60-byte cap: {sizes:?}"
+    );
 }

@@ -284,6 +284,7 @@ struct VolumeState {
     actors: BTreeMap<(String, String), ActorSlotState>,
     release_count: u64,
     reserve_barrier: Option<Arc<Barrier>>,
+    stall_release: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -409,6 +410,10 @@ impl pb::volume_server::Volume for MockVolume {
         &self,
         request: Request<pb::AppendRequest>,
     ) -> Result<Response<pb::Answer>, Status> {
+        let stall = self.state.lock().unwrap().stall_release.clone();
+        if stall.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         let req = request.into_inner();
         let mut state = self.state.lock().unwrap();
         let slot = state
@@ -3330,5 +3335,43 @@ async fn sqlite_values_moved_to_another_page_or_actor_are_refused() {
             );
         }
         host.evict_tenant_region("tenant-a", "eu").await;
+    }
+}
+
+#[tokio::test]
+async fn wake_crypto_failure_bounds_writer_release_and_returns_crypto_error() {
+    let env = Env::new("tenant-a", "eu").await;
+    let (states, placement) = start_volume_slots().await;
+    for state in &states {
+        state.lock().unwrap().stall_release.store(true, Ordering::SeqCst);
+    }
+    env.manager.revoke("tenant-a", "eu").await.unwrap();
+
+    let crypto = Arc::new(ActorCrypto::new(
+        env.resolver.clone(),
+        Arc::new(StaticTenant {
+            tenant_id: "tenant-a".into(),
+            region: "eu".into(),
+        }),
+    ));
+    let exec = Arc::new(StorageCaptureExecutor {
+        storages: Arc::new(Mutex::new(BTreeMap::new())),
+    });
+    let host = make_host(&env.qs.admin, placement, crypto, exec.clone(), exec);
+    let actor = pb::Actor {
+        namespace: "ns-stall".into(),
+        id: "eu_eeeeeeeeeeeeeeeeeeeeeeeeea".into(),
+        kind: Kind::Do as i32,
+    };
+
+    let res = tokio::time::timeout(Duration::from_secs(5), host.acquire(&actor))
+        .await
+        .expect("wake crypto failure cleanup must be bounded below the 5 s control deadline");
+    match res {
+        Err(Error::Volume(volume::Error::Rpc(status))) => {
+            assert_eq!(status.code(), Code::PermissionDenied, "{status}");
+        }
+        Err(other) => panic!("expected PermissionDenied from revoked key, got {other}"),
+        Ok(_) => panic!("expected PermissionDenied from revoked key, got Ok"),
     }
 }

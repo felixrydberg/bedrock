@@ -27,6 +27,9 @@ use super::{CryptoError, Dek, KekRef, KeyProvider, KeyState, KeyVersion, Wrapped
 const PLANS: u32 = 16;
 /// Transient read/commit retries per step.
 const READ_ATTEMPTS: u32 = 4;
+/// Non-existent probe key used to obtain an authoritative `deployments` head when `Bulks::head`
+/// is unavailable.
+const DEPLOY_HEAD_PROBE_KEY: &[u8] = b"_probe/rotate_kek";
 
 /// Manages regional tenant key records in `quicksilver/infrastructure` with `If-Match` optimistic concurrency.
 pub struct TenantKeyManager<B> {
@@ -236,10 +239,12 @@ impl<B: Bulks> TenantKeyManager<B> {
         dest_provider: &dyn KeyProvider,
         providers: &RegionKeyProviders,
     ) -> Result<usize, CryptoError> {
+        let deploy_head = authoritative_deploy_head(&self.bulks).await?;
         let mut keys = Vec::new();
         let mut start_after = Vec::new();
         loop {
-            let page = list_deploy_with_retry(&self.client, b"worker/", &start_after).await?;
+            let page =
+                list_deploy_with_retry(&self.client, b"worker/", &start_after, deploy_head).await?;
             if let Some((last, _)) = page.entries.last() {
                 start_after = last.clone();
             }
@@ -266,10 +271,12 @@ impl<B: Bulks> TenantKeyManager<B> {
                 .head(QUICKSILVER, deploy::NAMESPACE)
                 .await
                 .map_err(cdn_to_crypto)?;
-            let mut at = verified_head.unwrap_or(0);
+            let mut at = verified_head.unwrap_or(deploy_head).max(deploy_head);
+            let mut done = false;
             for _ in 0..PLANS {
                 let (existing, rev) = read_deploy_key_with_retry(&self.client, &key, at).await?;
                 let Some(raw) = existing else {
+                    done = true;
                     break;
                 };
                 let mut bundle = WorkerSecretsBundle::decode(raw.as_slice()).map_err(|err| {
@@ -279,6 +286,7 @@ impl<B: Bulks> TenantKeyManager<B> {
                     .validate()
                     .map_err(|status| CryptoError::Corruption(status.message().to_owned()))?;
                 if bundle.tenant_id != tenant_id || !bundle.wrapped_deks.contains_key(region) {
+                    done = true;
                     break;
                 }
                 let raw_kek = bundle.kek_refs.get(region).ok_or_else(|| {
@@ -312,6 +320,7 @@ impl<B: Bulks> TenantKeyManager<B> {
                 match commit_deploy_with_retry(&self.bulks, changes, rev).await {
                     Ok(_) => {
                         rewrapped_count += 1;
+                        done = true;
                         break;
                     }
                     Err(CommitStepError::Conflict(head)) => {
@@ -319,6 +328,9 @@ impl<B: Bulks> TenantKeyManager<B> {
                     }
                     Err(CommitStepError::Crypto(err)) => return Err(err),
                 }
+            }
+            if !done {
+                return Err(contended());
             }
         }
         Ok(rewrapped_count)
@@ -835,10 +847,26 @@ fn is_worker_secret_key(key: &[u8]) -> bool {
     )
 }
 
+async fn authoritative_deploy_head<B: Bulks>(bulks: &B) -> Result<u64, CryptoError> {
+    if let Some(head) = bulks
+        .head(QUICKSILVER, deploy::NAMESPACE)
+        .await
+        .map_err(cdn_to_crypto)?
+    {
+        return Ok(head);
+    }
+    match commit_deploy_with_retry(bulks, vec![(DEPLOY_HEAD_PROBE_KEY.to_vec(), None)], 0).await {
+        Ok(rev) => Ok(rev),
+        Err(CommitStepError::Conflict(head)) => Ok(head),
+        Err(CommitStepError::Crypto(err)) => Err(err),
+    }
+}
+
 async fn list_deploy_with_retry(
     client: &Client,
     prefix: &[u8],
     start_after: &[u8],
+    min_revision: u64,
 ) -> Result<crate::client::Page, CryptoError> {
     let mut attempt = 1;
     loop {
@@ -850,11 +878,20 @@ async fn list_deploy_with_retry(
                 prefix,
                 start_after,
                 0,
-                0,
+                min_revision,
             )
             .await
             .map_err(status_to_crypto)
         {
+            Ok(page) if page.revision < min_revision => {
+                let err = CryptoError::Unavailable(format!(
+                    "list answered at revision {}, below {min_revision}",
+                    page.revision
+                ));
+                if attempt >= READ_ATTEMPTS {
+                    return Err(err);
+                }
+            }
             Ok(page) => return Ok(page),
             Err(CryptoError::Unavailable(_)) if attempt < READ_ATTEMPTS => {}
             Err(err) => return Err(err),

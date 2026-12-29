@@ -33,6 +33,8 @@ use tonic::{Request, Response, Status, Streaming};
 struct StoreState {
     revision: u64,
     entries: BTreeMap<Vec<u8>, Vec<u8>>,
+    deploy_revision: u64,
+    deploy_entries: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 struct TestHolder {
@@ -47,12 +49,17 @@ impl pb::reads_server::Reads for TestHolder {
     ) -> Result<Response<pb::GetReply>, Status> {
         let req = request.into_inner();
         let state = self.state.lock().unwrap();
-        if state.revision < req.min_revision {
+        let (revision, entries) = if req.namespace == bedrock_lib::deploy::NAMESPACE {
+            (state.deploy_revision, &state.deploy_entries)
+        } else {
+            (state.revision, &state.entries)
+        };
+        if revision < req.min_revision {
             return Err(Status::aborted("behind"));
         }
         Ok(Response::new(pb::GetReply {
-            revision: state.revision,
-            value: state.entries.get(&req.key).cloned(),
+            revision,
+            value: entries.get(&req.key).cloned(),
         }))
     }
 
@@ -62,11 +69,15 @@ impl pb::reads_server::Reads for TestHolder {
     ) -> Result<Response<pb::ListReply>, Status> {
         let req = request.into_inner();
         let state = self.state.lock().unwrap();
-        if state.revision < req.min_revision {
+        let (revision, entries_map) = if req.namespace == bedrock_lib::deploy::NAMESPACE {
+            (state.deploy_revision, &state.deploy_entries)
+        } else {
+            (state.revision, &state.entries)
+        };
+        if revision < req.min_revision {
             return Err(Status::aborted("behind"));
         }
-        let entries = state
-            .entries
+        let entries = entries_map
             .iter()
             .filter(|(k, _)| k.starts_with(&req.prefix) && **k > req.start_after)
             .take(req.limit as usize)
@@ -76,7 +87,7 @@ impl pb::reads_server::Reads for TestHolder {
             })
             .collect();
         Ok(Response::new(pb::ListReply {
-            revision: state.revision,
+            revision,
             entries,
             more: false,
         }))
@@ -146,7 +157,13 @@ impl Bulks for TestBulks {
                 None,
             )
             .await?;
-            self.state.lock().unwrap().revision = rev;
+            let mut state = self.state.lock().unwrap();
+            if namespace == bedrock_lib::deploy::NAMESPACE {
+                state.deploy_revision = rev;
+            } else {
+                state.revision = rev;
+            }
+            drop(state);
             self.conflict_count.fetch_add(1, Ordering::SeqCst);
             return Err(cdn::Error::Conflict(rev));
         }
@@ -154,14 +171,19 @@ impl Bulks for TestBulks {
         let rev =
             Bulks::commit(&self.writer, dataset, namespace, changes.clone(), expected).await?;
         let mut state = self.state.lock().unwrap();
-        state.revision = rev;
+        let (revision, entries) = if namespace == bedrock_lib::deploy::NAMESPACE {
+            (&mut state.deploy_revision, &mut state.deploy_entries)
+        } else {
+            (&mut state.revision, &mut state.entries)
+        };
+        *revision = rev;
         for (k, v) in changes {
             match v {
                 Some(val) => {
-                    state.entries.insert(k, val);
+                    entries.insert(k, val);
                 }
                 None => {
-                    state.entries.remove(&k);
+                    entries.remove(&k);
                 }
             }
         }
@@ -1288,12 +1310,17 @@ impl pb::reads_server::Reads for LaggingRevZeroHolder {
             }));
         }
         let state = self.state.lock().unwrap();
-        if state.revision < req.min_revision {
+        let (revision, entries) = if req.namespace == bedrock_lib::deploy::NAMESPACE {
+            (state.deploy_revision, &state.deploy_entries)
+        } else {
+            (state.revision, &state.entries)
+        };
+        if revision < req.min_revision {
             return Err(Status::aborted("behind"));
         }
         Ok(Response::new(pb::GetReply {
-            revision: state.revision,
-            value: state.entries.get(&req.key).cloned(),
+            revision,
+            value: entries.get(&req.key).cloned(),
         }))
     }
 
@@ -1303,11 +1330,15 @@ impl pb::reads_server::Reads for LaggingRevZeroHolder {
     ) -> Result<Response<pb::ListReply>, Status> {
         let req = request.into_inner();
         let state = self.state.lock().unwrap();
-        if state.revision < req.min_revision {
+        let (revision, entries_map) = if req.namespace == bedrock_lib::deploy::NAMESPACE {
+            (state.deploy_revision, &state.deploy_entries)
+        } else {
+            (state.revision, &state.entries)
+        };
+        if revision < req.min_revision {
             return Err(Status::aborted("behind"));
         }
-        let entries = state
-            .entries
+        let entries = entries_map
             .iter()
             .filter(|(k, _)| k.starts_with(&req.prefix) && **k > req.start_after)
             .take(req.limit as usize)
@@ -1317,7 +1348,7 @@ impl pb::reads_server::Reads for LaggingRevZeroHolder {
             })
             .collect();
         Ok(Response::new(pb::ListReply {
-            revision: state.revision,
+            revision,
             entries,
             more: false,
         }))
