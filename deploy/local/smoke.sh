@@ -230,6 +230,15 @@ has "$hash" cli cdn list smoke-site
 cli cdn get "$hash" | cmp - "$work/assets/blob.bin"
 refused --tenant "$tenant" worker deploy smoke-site "$first"
 refused --tenant "$tenant" worker delete smoke-site
+# The name is taken, so another tenant's Worker gets an address of its own, and keeps it.
+cli --tenant "$tenant" worker deploy smoke-site --assets "$work/assets" >"$work/theirs"
+theirs=$(json worker <"$work/theirs")
+[[ $theirs == smoke-site-?????? ]]
+[ "$(json url <"$work/theirs")" = "http://$theirs.localhost:8080" ]
+expect "<h1>second $$</h1>" site "$theirs" /
+has "\"worker\": \"$theirs\"" cli --tenant "$tenant" worker deploy smoke-site --assets "$work/assets"
+cli --tenant "$tenant" worker delete smoke-site >/dev/null
+has "\"active\": \"$second\"" cli worker get smoke-site
 cli worker deploy smoke-site "$first" >/dev/null
 expect "<h1>smoke $$</h1>" site smoke-site /
 refused deployment delete "$first"
@@ -262,7 +271,6 @@ released() {
   files=$(cli cdn list smoke-site) && ! grep -qF -- "$first" <<<"$files"
 }
 retry released
-refused worker deploy smoke-left --assets "$work/assets"
 cli worker delete smoke-left >/dev/null
 retry cli worker deploy smoke-left --assets "$work/assets" >/dev/null
 cli worker delete smoke-left >/dev/null
