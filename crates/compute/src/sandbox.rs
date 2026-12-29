@@ -718,8 +718,8 @@ impl Services for ClientServices {
 }
 
 type Load = (Arc<dyn Loaded>, Arc<Settings>);
-/// A load by the bundle hash, encoded settings, and owner it is made from.
-type Slot = ((Vec<u8>, Vec<u8>, String), Arc<OnceCell<Load>>);
+/// A load by the bundle hash, encoded settings, owner, and optional secret-bundle fingerprint.
+type Slot = ((Vec<u8>, Vec<u8>, String, Option<[u8; 32]>), Arc<OnceCell<Load>>);
 /// Each Worker's load. A newer deployment replaces it; calls and awake objects keep their own reference until they end.
 /// Its previews (#301), keyed `true`, have [`PREVIEW_LOADS`] of their own, so whoever opens them never makes the active
 /// deployment start cold.
@@ -728,6 +728,8 @@ type Warm = BTreeMap<(String, bool), Vec<Slot>>;
 /// The previews of one Worker loaded on this host. One in use is never replaced, since it would run on beside its
 /// successor: whoever alternates between previews could then start any number of processes.
 const PREVIEW_LOADS: usize = 2;
+/// Bounds secret bundle reads and KMS unwraps below the caller's hop deadline.
+const SECRET_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Whether no call uses `slot` or waits for its launch.
 fn idle((_, cell): &mut Slot) -> bool {
@@ -918,12 +920,37 @@ impl SandboxExecutor {
             )));
         }
         let hash = bundle_of(worker, &deployment)?;
+        let settings = deployment.settings().map_err(unavailable)?;
+        let min_secret_rev = revision.max(read_revision);
+        let secret_fp = if settings.secrets_version > 0 {
+            self.ensure_region_allowed(worker, &settings)?;
+            let fp = tokio::time::timeout(
+                SECRET_RESOLVE_TIMEOUT,
+                self.secret_resolver.bundle_fingerprint(
+                    &deployment.owner,
+                    worker,
+                    settings.secrets_version,
+                    min_secret_rev,
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(CryptoError::Unavailable(
+                    "Worker secret fingerprint read timed out".into(),
+                ))
+            })
+            .map_err(|err| crypto_error(worker, err))?;
+            Some(fp)
+        } else {
+            None
+        };
         let cell = {
             let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
             let key = (
                 hash.0.to_vec(),
                 deployment.settings.clone(),
                 deployment.owner.clone(),
+                secret_fp,
             );
             let slots = warm.entry((worker.to_owned(), preview)).or_default();
             slots.retain(|(_, cell)| cell.get().is_none_or(|(loaded, _)| loaded.alive()));
@@ -948,14 +975,8 @@ impl SandboxExecutor {
         };
         let loaded = cell
             .get_or_try_init(|| async {
-                let settings = deployment.settings().map_err(unavailable)?;
                 let secrets = self
-                    .resolve_launch_secrets(
-                        worker,
-                        &deployment,
-                        &settings,
-                        revision.max(read_revision),
-                    )
+                    .resolve_launch_secrets(worker, &deployment, &settings, min_secret_rev)
                     .await?;
                 let loaded = self.launch(hash, settings.clone(), secrets).await?;
                 Ok::<_, Error>((loaded, Arc::new(settings)))
@@ -964,13 +985,7 @@ impl SandboxExecutor {
         Ok((loaded.clone(), id, revision, deployment))
     }
 
-    async fn resolve_launch_secrets(
-        &self,
-        worker: &str,
-        deployment: &Deployment,
-        settings: &Settings,
-        min_revision: u64,
-    ) -> Result<ResolvedSecrets, Error> {
+    fn ensure_region_allowed(&self, worker: &str, settings: &Settings) -> Result<(), Error> {
         if !settings.allowed_regions.is_empty()
             && !settings
                 .allowed_regions
@@ -982,10 +997,20 @@ impl SandboxExecutor {
                 self.secret_resolver.local_region()
             )));
         }
+        Ok(())
+    }
+
+    async fn resolve_launch_secrets(
+        &self,
+        worker: &str,
+        deployment: &Deployment,
+        settings: &Settings,
+        min_revision: u64,
+    ) -> Result<ResolvedSecrets, Error> {
+        self.ensure_region_allowed(worker, settings)?;
         if settings.secrets_version == 0 {
             return Ok(ResolvedSecrets::default());
         }
-        const SECRET_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
         let resolved = tokio::time::timeout(
             SECRET_RESOLVE_TIMEOUT,
             self.secret_resolver.resolve(

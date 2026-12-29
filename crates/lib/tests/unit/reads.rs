@@ -250,3 +250,34 @@ fn a_list_page_is_bounded_by_its_encoded_size() {
         tonic::Code::ResourceExhausted
     );
 }
+
+#[test]
+fn api_caller_reads_quicksilver_in_own_cell_only() {
+    use crate::transport::Caller;
+
+    let (members, _target) = membership::View::new("quicksilver", "c1");
+    let mut engines: BTreeMap<String, Arc<dyn StorageEngine>> = BTreeMap::new();
+    engines.insert(DS.to_owned(), Arc::new(engine(&[])));
+    let reads = Reads {
+        node_id: "qs-1".into(),
+        cell: "c1".into(),
+        members: Arc::new(members),
+        engines,
+    };
+    let caller = |cell: &str| Caller {
+        service: "api".into(),
+        cell: cell.into(),
+        node_id: "api-1".into(),
+        hosts: Vec::new(),
+    };
+    let same_cell = reads.open(Some(&caller("c1")), DS).unwrap_err();
+    assert_ne!(same_cell.code(), tonic::Code::PermissionDenied);
+    assert_eq!(
+        reads.open(Some(&caller("c2")), DS).unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+    assert_eq!(
+        reads.open(Some(&caller("c1")), "cdn").unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+}

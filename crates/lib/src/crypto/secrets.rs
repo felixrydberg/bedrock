@@ -289,6 +289,62 @@ impl WorkerSecretResolver {
         &self.cache
     }
 
+    /// Reads and validates `worker_id`'s secret bundle at `version` (from `min_revision`) without
+    /// touching KMS, returning a 32-byte fingerprint of its ciphertext so callers can distinguish
+    /// replacement bundles published at the same version after `delete_worker`.
+    pub async fn bundle_fingerprint(
+        &self,
+        tenant_id: &str,
+        worker_id: &str,
+        version: u64,
+        min_revision: u64,
+    ) -> Result<[u8; 32], CryptoError> {
+        records::validate_segment("tenant_id", tenant_id)?;
+        records::validate_segment("worker_id", worker_id)?;
+        if version == 0 {
+            return Err(CryptoError::InvalidInput(
+                "secret version must be >= 1".into(),
+            ));
+        }
+
+        let key = deploy::secrets_key(worker_id, version)
+            .map_err(|err| CryptoError::InvalidInput(err.to_string()))?;
+        let path = std::str::from_utf8(&key).expect("secrets_key is valid UTF-8");
+        let found: Pin<Box<dyn Future<Output = Result<Found, Status>> + Send + '_>> =
+            Box::pin(self.client.get(
+                QUICKSILVER,
+                QUICKSILVER,
+                deploy::NAMESPACE,
+                &key,
+                min_revision,
+            ));
+        let found = found.await.map_err(status_to_crypto)?;
+        if found.revision < min_revision {
+            return Err(CryptoError::Unavailable(format!(
+                "answered at revision {}, below {min_revision}",
+                found.revision
+            )));
+        }
+        let Some(bytes) = found.value else {
+            return Err(CryptoError::NotFound(path.to_owned()));
+        };
+        let bundle = WorkerSecretsBundle::decode(bytes.as_slice())
+            .map_err(|err| CryptoError::Corruption(format!("invalid secret bundle: {err}")))?;
+        bundle
+            .validate()
+            .map_err(|status| CryptoError::Corruption(status.message().to_owned()))?;
+        if bundle.tenant_id != tenant_id
+            || bundle.worker_id != worker_id
+            || bundle.version != version
+        {
+            return Err(CryptoError::Corruption(format!(
+                "secret bundle identity mismatch at {path}: got ({}, {}, v{})",
+                bundle.tenant_id, bundle.worker_id, bundle.version
+            )));
+        }
+        Ok(Sha256::digest(&bundle.ciphertext).into())
+    }
+
     /// Fetches and decrypts `worker_id`'s secrets at `version` (readable from `min_revision`).
     ///
     /// Enforces crypto-level regional pinning: uses `local_region` if wrapped for it, falls back

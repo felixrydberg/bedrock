@@ -726,3 +726,96 @@ async fn background_compile_strips_plaintext_secrets_before_verification_launch(
     );
     assert!(!verify_env.contains_key("API_SECRET"));
 }
+
+#[tokio::test]
+async fn recreated_worker_with_same_code_and_settings_resolves_replacement_secrets() {
+    let (client, bulks, providers) = setup_store().await;
+    let eu_keks = BTreeMap::from([("eu".into(), KekRef::new("sim://eu/k1").unwrap())]);
+    publish_worker_secrets(
+        &client,
+        &bulks,
+        &providers,
+        SecretWriteRequest {
+            tenant_id: "t1",
+            worker_id: "w1",
+            version: 1,
+            secrets: &BTreeMap::from([("API_SECRET".into(), "first-generation".into())]),
+            region_keks: &eu_keks,
+            home_region: "eu",
+            pinned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let settings = Settings {
+        secrets_version: 1,
+        ..Default::default()
+    };
+    let services = Arc::new(TestServices {
+        deployment: Mutex::new(deployment_with(&settings)),
+        ..Default::default()
+    });
+    let sandbox = test_sandbox();
+    let resolver = Arc::new(WorkerSecretResolver::new(
+        client.clone(),
+        Arc::new(DekCache::new(DekCacheConfig::default())),
+        providers.clone(),
+        "eu",
+    ));
+    let executor = SandboxExecutor::new(sandbox.clone(), services, resolver);
+
+    executor.start(worker_spec()).await.unwrap();
+    assert_eq!(sandbox.launches.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        sandbox
+            .last_env()
+            .unwrap()
+            .get("API_SECRET")
+            .map(String::as_str),
+        Some("first-generation")
+    );
+
+    // Unchanged bundle hits the warm load.
+    executor.start(worker_spec()).await.unwrap();
+    assert_eq!(sandbox.launches.load(Ordering::SeqCst), 1);
+
+    // Delete and recreate version 1 with identical owner, code, and settings.
+    let key = bedrock_lib::deploy::secrets_key("w1", 1).unwrap();
+    bulks
+        .commit(
+            QUICKSILVER,
+            bedrock_lib::deploy::NAMESPACE,
+            vec![(key, None)],
+            None,
+        )
+        .await
+        .unwrap();
+    publish_worker_secrets(
+        &client,
+        &bulks,
+        &providers,
+        SecretWriteRequest {
+            tenant_id: "t1",
+            worker_id: "w1",
+            version: 1,
+            secrets: &BTreeMap::from([("API_SECRET".into(), "second-generation".into())]),
+            region_keks: &eu_keks,
+            home_region: "eu",
+            pinned: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    executor.start(worker_spec()).await.unwrap();
+    assert_eq!(sandbox.launches.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        sandbox
+            .last_env()
+            .unwrap()
+            .get("API_SECRET")
+            .map(String::as_str),
+        Some("second-generation")
+    );
+}

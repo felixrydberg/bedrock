@@ -113,7 +113,11 @@ impl pb::relay_server::Relay for Hub {
                 _ => false,
             };
             let cell = (!across).then(|| self.cell());
-            caller.require(&crate::membership::SERVICES, cell)?;
+            if wanted == crate::datasets::capabilities::QUICKSILVER && caller.service == "api" {
+                caller.require(&["api"], Some(self.cell()))?;
+            } else {
+                caller.require(&crate::membership::SERVICES, cell)?;
+            }
         }
         let Some(control) = self.0.control.get() else {
             return Err(Status::unavailable("only a cell relay serves routes"));

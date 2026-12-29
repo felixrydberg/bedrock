@@ -33,7 +33,11 @@ impl Reads {
         dataset: &str,
     ) -> Result<(Directory, Arc<dyn StorageEngine>), Status> {
         if let Some(caller) = caller {
-            caller.require(&membership::SERVICES, Some(&self.cell))?;
+            if dataset == crate::datasets::capabilities::QUICKSILVER && caller.service == "api" {
+                caller.require(&["api"], Some(&self.cell))?;
+            } else {
+                caller.require(&membership::SERVICES, Some(&self.cell))?;
+            }
         }
         let engine = self
             .engines
