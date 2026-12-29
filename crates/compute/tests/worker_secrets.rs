@@ -288,6 +288,7 @@ fn worker_spec() -> ExecutionSpec {
         worker: "w1".into(),
         deployment: String::new(),
         min_revision: 0,
+        preview: false,
         owner: None,
     }
 }
@@ -650,6 +651,7 @@ async fn deployment_revision_passed_to_secret_resolver_on_zero_min_revision() {
         worker: "w1".into(),
         deployment: "dep-1".into(),
         min_revision: 0,
+        preview: false,
         owner: None,
     };
     assert!(matches!(

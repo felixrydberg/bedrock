@@ -1084,7 +1084,7 @@ impl Publisher {
     }
 
     /// Deletes the path rows of `paths`, then the ref keys of `artifacts`. Callers first remove their references to the
-    /// deployment. Returns the last bulk's revision.
+    /// deployment. Returns the last bulk's revision, 0 without any.
     pub async fn release(
         &self,
         namespace: &str,
@@ -1103,11 +1103,6 @@ impl Publisher {
             .collect::<Result<BTreeSet<_>, _>>()?;
         let changes = paths.into_iter().chain(refs).map(|key| (key, None));
         let bulks = split(changes.collect(), self.bulk_max_bytes)?;
-        if bulks.is_empty() {
-            return Err(Error::Invalid(
-                "a deployment has at least one artifact".into(),
-            ));
-        }
         self.write(namespace, bulks).await
     }
 

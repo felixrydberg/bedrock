@@ -390,11 +390,7 @@ impl Sandbox for Workerd {
         while UnixStream::connect(&sock).await.is_err() {
             if !process.alive() || bedrock_lib::monotonic_now() > deadline {
                 drop(settings_fd);
-                if let Some(limit) = process.limit_hit().await {
-                    return Err(Error::Limit(limit));
-                }
-                let log = std::fs::read_to_string(process.dir.join("log")).unwrap_or_default();
-                return Err(Error::Handler(format!("workerd did not start: {log}")));
+                return Err(process.not_started().await);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -405,12 +401,7 @@ impl Sandbox for Workerd {
         let deadline = deadline + limits.cpu_stall();
         let loaded = tokio::time::timeout_at(deadline, ping(&process.dir)).await;
         if !matches!(loaded, Ok(Ok(()))) {
-            process.exiting().await;
-            if let Some(limit) = process.limit_hit().await {
-                return Err(Error::Limit(limit));
-            }
-            let log = std::fs::read_to_string(process.dir.join("log")).unwrap_or_default();
-            return Err(Error::Handler(format!("workerd did not start: {log}")));
+            return Err(process.not_started().await);
         }
         // Not before: a process may listen before V8 has mapped its half a GiB, which would then count against it.
         backstop(pid, memory);
@@ -878,6 +869,26 @@ impl Process {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Why this process did not start. A bundle workerd cannot start makes it exit, naming the bundle's service. It names
+    /// that in warnings too, so a process that was killed or still runs is the host's failure whatever its log says.
+    async fn not_started(&self) -> Error {
+        self.exiting().await;
+        if let Some(limit) = self.limit_hit().await {
+            return Error::Limit(limit);
+        }
+        let log = std::fs::read(self.dir.join("log")).unwrap_or_default();
+        let log = String::from_utf8_lossy(&log);
+        // The code may have logged any amount before it failed.
+        let log = log[log.floor_char_boundary(log.len().saturating_sub(4 << 10))..].trim();
+        let status = self.lock().as_mut().map(Child::try_wait);
+        let exited = matches!(status, Some(Ok(Some(status))) if status.code().is_some());
+        if exited && log.contains("service main: ") {
+            Error::Start(log.to_owned())
+        } else {
+            Error::Handler(format!("workerd did not start: {log}"))
         }
     }
 

@@ -311,6 +311,9 @@ async fn release_deletes_rows_before_refs_retries_a_failed_bulk_and_keeps_shared
             > revision
     );
 
+    // A deployment deleted before it published anything.
+    assert_eq!(publisher.release(NS, "d3", &[], &[]).await.unwrap(), 0);
+
     let keys: Vec<Vec<u8>> = world.state().await.0.into_keys().collect();
     let sha256 = Hash::of(b"body 0");
     assert_eq!(

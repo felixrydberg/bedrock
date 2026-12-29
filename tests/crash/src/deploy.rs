@@ -9,7 +9,8 @@
 //!    misses and `worker_first` routes, also one that names an asset, run the Worker's code in workerd;
 //! 2. activates a second deployment and rolls back to the first, each switching assets and Worker in both regions,
 //!    then deletes the second: its record, path rows and ref keys are gone in both cells, and the active one cannot be
-//!    deleted;
+//!    deleted; then deploys a Worker that throws at startup and one with a date workerd does not support yet: both are
+//!    refused with workerd's own error, and the first deployment answers every request (#303);
 //! 3. kills the control plane after a seeded commit of a deploy (the commit lands, its caller never hears back): once
 //!    every landed commit is readable in both cells, the deployment that was active still is, and answers every request;
 //!    the rerun converges and is served;
@@ -29,7 +30,7 @@ use std::time::{Duration, Instant};
 use bedrock_lib::cdn::{self, Bulks, Changes, Error, File, Origin, Publisher, S3, WriteApi};
 use bedrock_lib::client::Location;
 use bedrock_lib::datasets::capabilities::{CDN, QUICKSILVER};
-use bedrock_lib::deploy::{self, ASSETS, Deploy, Deployer, Deployment, Missing, Wait};
+use bedrock_lib::deploy::{self, ASSETS, Deploy, Deployer, Deployment, Missing, Settings, Wait};
 use bedrock_lib::placement;
 use bedrock_lib::replication::pb;
 use bedrock_lib::s3::S3Config;
@@ -598,7 +599,33 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     d.served(&app_checks("app-1")).await?;
     run.record(format!("app-2 deleted at {released}; app-1 kept"));
 
-    // 3. The control plane killed after a seeded commit, before the finalize, then rerun.
+    let throws = "throw new Error('boom at startup'); export default {};";
+    for (id, code, date, reason) in [
+        ("app-throws", throws, "", "boom at startup"),
+        (
+            "app-future",
+            "export default {};",
+            "2099-01-01",
+            "newest date supported",
+        ),
+    ] {
+        let files = [File::new(None, "application/javascript", Bytes::from(code))];
+        let mut deploy = request("app", id, &files);
+        deploy.record.settings = Settings {
+            compatibility_date: date.into(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        match full.deploy(deploy).await {
+            Err(Error::Invalid(error)) if error.contains(reason) => {
+                run.record(format!("{id} refused: {error}"));
+            }
+            other => return Err(broke("StartedFirst", format!("{id}: {other:?}"))),
+        }
+        d.keeps_serving(&app_checks("app-1")).await?;
+    }
+
+    // 3. The control plane killed after a seeded commit, before the activation's, then rerun.
     if total < 2 {
         return Err(broke("Killed", format!("a deploy took {total} commits")));
     }
@@ -621,6 +648,8 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     // Nothing commits until the rerun, so what each cell reads at the last landed revisions stays.
     let last = |dataset| counting.revisions(dataset).last().copied();
     let records = last(QUICKSILVER).ok_or_else(|| broke("Killed", "no record landed".into()))?;
+    // The claim is the first record commit and the finalize the second. After it `app-3` is live, but not active.
+    let finalized = counting.revisions(QUICKSILVER).len() >= 2;
     for side in &d.sides {
         eventually(run, async || {
             let unread = |status| waiting("Killed", format!("{}: {status}", side.cell));
@@ -630,7 +659,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
             let live = deploy::get(&side.client, "app-3", records)
                 .await
                 .map_err(unread)?;
-            if active.as_deref() != Some("app-1") || live.is_some() {
+            if active.as_deref() != Some("app-1") || live.is_some() != finalized {
                 return Err(Attempt::Broke(broke(
                     "Killed",
                     format!("{}: {active:?} active, app-3 {live:?}", side.cell),
@@ -652,7 +681,7 @@ async fn drive(run: &Arc<Run>) -> Result<Outcome, Violation> {
     deployed += 1;
     d.served(&app_checks("app-3")).await?;
     run.record(format!(
-        "control plane killed after commit {kill_at} of {total}; the rerun converged"
+        "control plane killed after commit {kill_at} of {total}, finalized: {finalized}; the rerun converged"
     ));
 
     // 4. Relays killed between a deploy's CDN bulks.

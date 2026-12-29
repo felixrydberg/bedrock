@@ -35,6 +35,7 @@ Each feature file starts with an H1 title and one paragraph describing the obser
 
 ## Features
 
+- [Inspect and manage a running stack](./inspect-running-stack.md) covers `bedrock-cli`: health, placement, records, tenants, API keys, Workers, deployments, artifacts, actors and their volume slots.
 - [Write API and replication](./write-api-and-replication.md) covers authenticated `PUT`/`DELETE`/bulk writes, `Idempotency-Key`, `If-Match` CAS, Raft control routes, and relay replication.
 - [Customer KV and actors](./customer-kv-and-actors.md) covers Cloudflare-compatible KV namespaces/values/bulk routes, `min_revision` reads, and actor host/volume quorum durability.
 - [Deploy control plane and CDN retention](./deploy-and-cdn-retention.md) covers deployment publish, activate, rollback, delete, and CDN artifact retention across regions.

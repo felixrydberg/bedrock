@@ -6,6 +6,9 @@
 //! - A delete killed between marking the record deleted and releasing converges on a rerun; deleting the active
 //!   deployment is refused, and so is deploying a deleted one, also when the delete lands during the deploy.
 //! - A rollback to a deployment whose artifacts its holders verified needs no S3: S3 is emptied first.
+//! - Before a deployment is activated, a Compute host starts it without a request (#303). One that cannot start is
+//!   refused, by a deploy and by a rollback, and the active deployment stays; without a host the refusal is another one,
+//!   and a deployment without a Worker needs none.
 //! - A stateless Worker request (#118 / S-10) through the `Workers` service runs the active deployment's bundle, read
 //!   from the CDN, in the sandbox.
 //! - Compiled Worker output (#99 / B-48) one host published to the CDN is loaded by another host without compiling;
@@ -32,13 +35,14 @@ use bedrock_lib::storage::sim::{Disks, Fingerprint, MemoryFactory};
 use bedrock_lib::transport::Peers;
 use bedrock_sim::harness::{self, spawn};
 use hyper::body::Bytes;
-use madsim::runtime::Handle;
+use madsim::runtime::{Handle, NodeHandle};
 
 const API: &str = "10.0.8.1";
 const S3: &str = "http://10.0.8.99:9000";
 const RELAYS: [&str; 3] = ["10.0.8.11", "10.0.8.12", "10.0.8.13"];
 const QUICKSILVER: [&str; 2] = ["10.0.8.21", "10.0.8.22"];
 const CDN_NODES: [&str; 2] = ["10.0.8.31", "10.0.8.32"];
+const COMPUTE: &str = "10.0.8.51";
 const TOKEN: &str = "simulation-writer-token";
 const CELL: &str = "eu-1a";
 const GRACE: Duration = Duration::from_secs(20);
@@ -206,6 +210,65 @@ fn request<'a>(id: &'a str, files: &'a [File], wait: bool) -> Deploy<'a> {
     }
 }
 
+/// What the Compute host starts bundles in: one that says it throws cannot start, and none is ever called.
+struct Starts;
+
+#[async_trait::async_trait]
+impl bedrock_compute::sandbox::Sandbox for Starts {
+    async fn launch(
+        &self,
+        bundle: Arc<bedrock_compute::sandbox::Bundle>,
+    ) -> Result<Arc<dyn bedrock_compute::sandbox::Loaded>, bedrock_compute::runtime::Error> {
+        if bundle.code.starts_with(b"throw") {
+            return Err(bedrock_compute::runtime::Error::Start("boom".into()));
+        }
+        Ok(Arc::new(Starts))
+    }
+}
+
+#[async_trait::async_trait]
+impl bedrock_compute::sandbox::Loaded for Starts {
+    async fn call(
+        &self,
+        _: &bedrock_compute::sandbox::Target,
+        _: bedrock_compute::sandbox::Call,
+        _: Arc<dyn bedrock_compute::sandbox::HostChannel>,
+    ) -> Result<bedrock_lib::volume::HttpResponse, bedrock_compute::runtime::Error> {
+        panic!("starting a deployment called its code");
+    }
+}
+
+fn compute() -> NodeHandle {
+    let provider = Arc::new(bedrock_lib::crypto::sim::SimKeyProvider::new("sim").with_region("eu"));
+    let providers =
+        Arc::new(bedrock_lib::crypto::RegionKeyProviders::new().with_region("eu", provider));
+    spawn("compute", COMPUTE, move || {
+        let services = bedrock_compute::sandbox::ClientServices {
+            client: Arc::new(client()),
+            directory: Arc::new(bedrock_lib::kv::DirectoryView::new(Arc::new(client()))),
+            publisher: None,
+        };
+        let executor = bedrock_compute::sandbox::SandboxExecutor::new(
+            Arc::new(Starts),
+            Arc::new(services),
+            harness::test_secret_resolver("eu"),
+        );
+        bedrock_compute::run_with_workers(
+            bedrock_compute::ComputeConfig {
+                node: harness::node("compute", COMPUTE, CELL),
+                relays: harness::addresses(&RELAYS, 7000),
+                sockets: Default::default(),
+                sibling_relays: Default::default(),
+                workerd: None,
+                compiled: None,
+                crypto: bedrock_lib::crypto::CryptoConfig::from_providers(providers.clone()),
+                tenant_resolver: None,
+            },
+            Arc::new(executor),
+        )
+    })
+}
+
 /// Every file of `id`'s record, if Quicksilver holds one, has its path row and ref key at the record's CDN revision.
 async fn retained(client: &Client, id: &str, files: &[File]) -> Option<Deployment> {
     let record = ok(|| deploy::get(client, id, 0)).await?;
@@ -268,6 +331,7 @@ async fn worker_request(revision: u64, bundle: &Bytes) -> String {
                 worker: WORKER.into(),
                 request: Some(pb::HttpRequest::default()),
                 min_revision: revision,
+                preview: false,
                 deployment_id: String::new(),
             }))
             .await
@@ -395,6 +459,7 @@ async fn compiled_cache(revision: u64) -> String {
                     worker: WORKER.into(),
                     request: Some(pb::HttpRequest::default()),
                     min_revision: revision,
+                    preview: false,
                     deployment_id: String::new(),
                 }))
                 .await
@@ -502,17 +567,18 @@ async fn scenario() -> Vec<String> {
             bedrock_cdn::run(config.clone())
         });
     }
+    let compute = compute();
     Handle::current()
         .create_node()
         .name("caller")
         .ip("10.0.8.90".parse().unwrap())
         .build()
-        .spawn(Box::pin(check()))
+        .spawn(Box::pin(check(compute)))
         .await
         .unwrap()
 }
 
-async fn check() -> Vec<String> {
+async fn check(compute: NodeHandle) -> Vec<String> {
     let mut trace = Vec::new();
     let client = client();
 
@@ -582,7 +648,7 @@ async fn check() -> Vec<String> {
             let active = ok(|| deploy::active(&client, WORKER, 0)).await.unwrap();
             assert!(ok(|| deploy::get(&client, &active, 0)).await.is_some());
             if kill == commits {
-                // The finalize landed: the record is live and active before the rerun.
+                // The activation landed: the record is live and active before the rerun.
                 assert_eq!(active, id);
                 assert!(retained(&client, &id, &site).await.is_some());
             }
@@ -747,7 +813,6 @@ async fn check() -> Vec<String> {
     // A delete rerun after it finished changes nothing.
     full.delete(WORKER, id, &site).await.unwrap();
     trace.push(format!("{id} deleted at {released}"));
-
     // Activation refuses missing/invalid/mismatched secret bundles and mismatched cron owners.
     let api = WriteApi {
         addresses: vec![format!("{API}:7002")],
@@ -1029,7 +1094,75 @@ async fn check() -> Vec<String> {
     .unwrap();
     assert_eq!(decoded.tenant_id, "tenant-b");
     trace.push("delete_worker cleared secret bundles".into());
+    trace.push(started_first(&client, &full, compute).await);
     trace
+}
+
+/// #303, with `a` active.
+async fn started_first(client: &Client, full: &Deployer, compute: NodeHandle) -> String {
+    let active = async |worker: &str, revision: u64, expected: &str| {
+        let active = ok(|| deploy::active(client, worker, revision)).await;
+        assert_eq!(active.as_deref(), Some(expected));
+    };
+    let mut broken = files("broken");
+    broken[0] = File::new(
+        None,
+        "application/javascript",
+        Bytes::from_static(b"throw new Error('boom');"),
+    );
+    // The deploy, its rerun, and an activation such as a rollback's.
+    for _ in 0..2 {
+        match full.deploy(request("broken", &broken, false)).await {
+            Err(Error::Invalid(reason)) => assert!(reason.ends_with("cannot start: boom")),
+            other => panic!("a deployment that cannot start: {other:?}"),
+        }
+    }
+    assert!(matches!(
+        full.activate(WORKER, "broken").await,
+        Err(Error::Invalid(_))
+    ));
+    // It is live, and so deleted like any other: the active one would be refused.
+    assert!(retained(client, "broken", &broken).await.is_some());
+    full.delete(WORKER, "broken", &broken).await.unwrap();
+
+    // Deleted between its start and the activation's commit.
+    let race: Race = (
+        1,
+        Box::pin(async {
+            let (other, _) = deployer(usize::MAX, false);
+            other.delete(WORKER, "m", &files("m")).await.unwrap();
+        }),
+    );
+    let (racing, _) = deployer_with(usize::MAX, false, false, Some(race));
+    assert!(matches!(
+        racing.activate(WORKER, "m").await,
+        Err(Error::Invalid(_))
+    ));
+
+    // Without a Compute host nobody can tell, now or once the relays have dropped it.
+    Handle::current().kill(compute.id());
+    for _ in 0..2 {
+        match full.activate(WORKER, "k1").await {
+            Err(Error::Unavailable(_)) => {}
+            other => panic!("an activation without a Compute host: {other:?}"),
+        }
+        tokio::time::sleep(2 * GRACE).await;
+    }
+    // Assets need none.
+    let site = files("site").split_off(1);
+    let mut assets = request("site", &site, false);
+    assets.record.worker_id = "w2".into();
+    let revision = full.deploy(assets).await.unwrap();
+    active("w2", revision, "site").await;
+    // Nothing above replaced the active deployment.
+    active(WORKER, revision, "a").await;
+
+    Handle::current().restart(compute.id());
+    eventually("a rollback once a host is back", || {
+        full.activate(WORKER, "k1")
+    })
+    .await;
+    "started before activation".into()
 }
 
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)] // A fresh test thread, with room for the scenario's futures, resets the simulator's seeded std map hashing.

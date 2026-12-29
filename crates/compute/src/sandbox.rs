@@ -28,7 +28,11 @@
 //!   failed storage op fails the event, whatever the code answered.
 //!
 //! Workers are not actors: [`ExecutionSpec::Worker`] reads the Worker's active (or Gateway-pinned, B-51) deployment (B-50) and its bundle from the
-//! CDN (B-35), and its calls have no storage.
+//! CDN (B-35), and its calls have no storage. A preview (#301) is a pinned deployment that is not active. It runs with its
+//! own record's bindings, usually the same databases, namespaces and queues, and the objects it calls run the active
+//! deployment's code.
+//! Before a deployment is activated, one host starts it without a call ([`Executor::check`], #303), apart from the Worker's
+//! warm loads, so the active deployment does not start cold.
 //!
 //! WebSockets (#190 / S-23, `docs/spec/websockets.md`): the Gateway holds the sockets, and a socket event is one more
 //! [`Call`] of the object. What the handler sends, closes or attaches leaves the sandbox once, in order, as
@@ -77,7 +81,7 @@ use bedrock_lib::cdn::{self, File, Hash, PathRow, Publisher};
 use bedrock_lib::client::Client;
 use bedrock_lib::crypto::CryptoError;
 use bedrock_lib::crypto::secrets::{ResolvedSecrets, WorkerSecretResolver};
-use bedrock_lib::datasets::capabilities::GATEWAY;
+use bedrock_lib::datasets::capabilities::{COMPUTE, GATEWAY};
 use bedrock_lib::deploy::{self, ALARM_WALL, Deployment, Limit, Settings};
 use bedrock_lib::kv;
 use bedrock_lib::queue;
@@ -388,20 +392,22 @@ const ASSET_FLOOR: u64 = 64 << 10;
 /// being read at once: well above what reads that progress hold together, and small beside a host's memory.
 const WORKER_ASSET_BUDGET: u32 = 4 * ASSET_BUDGET;
 
-/// What is left of each Worker's [`WORKER_ASSET_BUDGET`]. Its instances and unfinished bodies hold the semaphore, so an
-/// idle Worker's entry is dead, and dropped when another Worker's is added.
+/// What is left of each Worker's [`WORKER_ASSET_BUDGET`]. Its previews (#301), keyed `true`, have one of their own, so
+/// whoever opens them cannot fail the active deployment's reads. Its instances and unfinished bodies
+/// hold the semaphore, so an idle Worker's entry is dead, and dropped when another Worker's is added.
 #[derive(Default)]
-struct WorkerBudgets(Mutex<BTreeMap<String, Weak<Semaphore>>>);
+struct WorkerBudgets(Mutex<BTreeMap<(String, bool), Weak<Semaphore>>>);
 
 impl WorkerBudgets {
-    fn of(&self, worker: &str) -> Arc<Semaphore> {
+    fn of(&self, worker: &str, preview: bool) -> Arc<Semaphore> {
+        let key = (worker.to_owned(), preview);
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(budget) = all.get(worker).and_then(Weak::upgrade) {
+        if let Some(budget) = all.get(&key).and_then(Weak::upgrade) {
             return budget;
         }
         all.retain(|_, budget| budget.strong_count() > 0);
         let budget = Arc::new(Semaphore::new(WORKER_ASSET_BUDGET as usize));
-        all.insert(worker.to_owned(), Arc::downgrade(&budget));
+        all.insert(key, Arc::downgrade(&budget));
         budget
     }
 }
@@ -472,7 +478,7 @@ pub trait Services: Send + Sync {
     async fn namespace(&self, id: &str) -> Result<ActorNamespace, Error>;
     /// `worker`'s active deployment ID at `min_revision` or later, and the revision it was read at.
     async fn active(&self, worker: &str, min_revision: u64) -> Result<(String, u64), Error>;
-    /// `worker`'s live deployment `id` at `min_revision` or later: a revision at which it was active.
+    /// `worker`'s live deployment `id` at `min_revision` or later: a revision at which it was live.
     async fn deployment(
         &self,
         worker: &str,
@@ -546,6 +552,10 @@ const COMPILE_LIMIT: Duration = Duration::from_secs(300);
 
 /// Background compiles at once, each holding its whole output. One over this is skipped until another cold load misses.
 const COMPILES: usize = 4;
+
+/// Deployments started at once only to see whether they do (#303), each a process beside the ones that serve. One over
+/// this waits.
+const CHECKS: usize = 2;
 
 /// The cache key: the bundle's hash, the runtime and the compatibility date, each length-prefixed.
 pub fn compiled_key(bundle: &Hash, runtime: &str, compatibility_date: &str) -> Hash {
@@ -707,9 +717,24 @@ impl Services for ClientServices {
 }
 
 type Load = (Arc<dyn Loaded>, Arc<Settings>);
-/// Each Worker's load, by the bundle hash, encoded settings, and owner it was loaded from. A newer deployment replaces
-/// it; calls and awake objects keep their own reference until they end.
-type Warm = BTreeMap<String, ((Vec<u8>, Vec<u8>, String), Arc<OnceCell<Load>>)>;
+/// A load by the bundle hash, encoded settings, and owner it is made from.
+type Slot = ((Vec<u8>, Vec<u8>, String), Arc<OnceCell<Load>>);
+/// Each Worker's load. A newer deployment replaces it; calls and awake objects keep their own reference until they end.
+/// Its previews (#301), keyed `true`, have [`PREVIEW_LOADS`] of their own, so whoever opens them never makes the active
+/// deployment start cold.
+type Warm = BTreeMap<(String, bool), Vec<Slot>>;
+
+/// The previews of one Worker loaded on this host. One in use is never replaced, since it would run on beside its
+/// successor: whoever alternates between previews could then start any number of processes.
+const PREVIEW_LOADS: usize = 2;
+
+/// Whether no call uses `slot` or waits for its launch.
+fn idle((_, cell): &mut Slot) -> bool {
+    Arc::get_mut(cell).is_some_and(|cell| {
+        cell.get_mut()
+            .is_none_or(|(loaded, _)| Arc::get_mut(loaded).is_some())
+    })
+}
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct Outcome {
@@ -726,6 +751,7 @@ pub struct SandboxExecutor {
     /// Compiled-cache lookups and background compiles by outcome.
     cache: Family<Outcome, Counter>,
     compiles: Arc<Semaphore>,
+    checks: Arc<Semaphore>,
     // ponytail: every Worker this host ran stays warm until the process ends; evict the least recently used once a
     // host runs more Workers than fit.
     warm: Arc<Mutex<Warm>>,
@@ -745,6 +771,7 @@ impl SandboxExecutor {
             secret_resolver,
             cache: Family::default(),
             compiles: Arc::new(Semaphore::new(COMPILES)),
+            checks: Arc::new(Semaphore::new(CHECKS)),
             warm: Default::default(),
             asset_budgets: Default::default(),
             instances: Default::default(),
@@ -875,9 +902,10 @@ impl SandboxExecutor {
         worker: &str,
         mut id: String,
         mut revision: u64,
+        preview: bool,
         owner: Option<&str>,
     ) -> Result<(Load, String, u64, Deployment), Error> {
-        // A pinned ID comes with the revision its caller saw it active at.
+        // A pinned ID comes with the revision its caller saw it live at.
         if id.is_empty() {
             (id, revision) = self.services.active(worker, revision).await?;
         }
@@ -888,9 +916,7 @@ impl SandboxExecutor {
                 "Worker {worker} is another owner's"
             )));
         }
-        let hash = deployment
-            .bundle()
-            .ok_or_else(|| Error::Unsupported(format!("Worker {worker} deploys no bundle")))?;
+        let hash = bundle_of(worker, &deployment)?;
         let cell = {
             let mut warm = self.warm.lock().unwrap_or_else(PoisonError::into_inner);
             let key = (
@@ -898,15 +924,23 @@ impl SandboxExecutor {
                 deployment.settings.clone(),
                 deployment.owner.clone(),
             );
-            match warm.get(worker) {
-                Some((loaded, cell))
-                    if *loaded == key && cell.get().is_none_or(|(loaded, _)| loaded.alive()) =>
-                {
-                    cell.clone()
-                }
-                _ => {
+            let slots = warm.entry((worker.to_owned(), preview)).or_default();
+            slots.retain(|(_, cell)| cell.get().is_none_or(|(loaded, _)| loaded.alive()));
+            match slots.iter().find(|(loaded, _)| *loaded == key) {
+                Some((_, cell)) => cell.clone(),
+                None => {
+                    if !preview {
+                        slots.clear();
+                    } else if slots.len() >= PREVIEW_LOADS {
+                        let Some(at) = slots.iter_mut().position(idle) else {
+                            return Err(Error::Refused(format!(
+                                "Worker {worker} has {PREVIEW_LOADS} other previews in use"
+                            )));
+                        };
+                        slots.remove(at);
+                    }
                     let cell = Arc::<OnceCell<Load>>::default();
-                    warm.insert(worker.to_owned(), (key, cell.clone()));
+                    slots.push((key, cell.clone()));
                     cell
                 }
             }
@@ -914,54 +948,70 @@ impl SandboxExecutor {
         let loaded = cell
             .get_or_try_init(|| async {
                 let settings = deployment.settings().map_err(unavailable)?;
-                if !settings.allowed_regions.is_empty()
-                    && !settings
-                        .allowed_regions
-                        .iter()
-                        .any(|region| region == self.secret_resolver.local_region())
-                {
-                    return Err(Error::Refused(format!(
-                        "Worker {worker} is not allowed in region {}",
-                        self.secret_resolver.local_region()
-                    )));
-                }
-                let secrets = if settings.secrets_version > 0 {
-                    const SECRET_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
-                    let resolved = tokio::time::timeout(
-                        SECRET_RESOLVE_TIMEOUT,
-                        self.secret_resolver.resolve(
-                            &deployment.owner,
-                            worker,
-                            settings.secrets_version,
-                            revision.max(read_revision),
-                        ),
+                let secrets = self
+                    .resolve_launch_secrets(
+                        worker,
+                        &deployment,
+                        &settings,
+                        revision.max(read_revision),
                     )
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(CryptoError::Unavailable(
-                            "Worker secret resolution timed out".into(),
-                        ))
-                    })
-                    .map_err(|err| crypto_error(worker, err))?;
-                    if let Some(binding) = settings
-                        .bindings
-                        .iter()
-                        .find(|b| resolved.contains_key(&b.name))
-                    {
-                        return Err(Error::Refused(format!(
-                            "Worker {worker} secret collides with binding {}",
-                            binding.name
-                        )));
-                    }
-                    resolved
-                } else {
-                    ResolvedSecrets::default()
-                };
+                    .await?;
                 let loaded = self.launch(hash, settings.clone(), secrets).await?;
                 Ok::<_, Error>((loaded, Arc::new(settings)))
             })
             .await?;
         Ok((loaded.clone(), id, revision, deployment))
+    }
+
+    async fn resolve_launch_secrets(
+        &self,
+        worker: &str,
+        deployment: &Deployment,
+        settings: &Settings,
+        min_revision: u64,
+    ) -> Result<ResolvedSecrets, Error> {
+        if !settings.allowed_regions.is_empty()
+            && !settings
+                .allowed_regions
+                .iter()
+                .any(|region| region == self.secret_resolver.local_region())
+        {
+            return Err(Error::Refused(format!(
+                "Worker {worker} is not allowed in region {}",
+                self.secret_resolver.local_region()
+            )));
+        }
+        if settings.secrets_version == 0 {
+            return Ok(ResolvedSecrets::default());
+        }
+        const SECRET_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+        let resolved = tokio::time::timeout(
+            SECRET_RESOLVE_TIMEOUT,
+            self.secret_resolver.resolve(
+                &deployment.owner,
+                worker,
+                settings.secrets_version,
+                min_revision,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(CryptoError::Unavailable(
+                "Worker secret resolution timed out".into(),
+            ))
+        })
+        .map_err(|err| crypto_error(worker, err))?;
+        if let Some(binding) = settings
+            .bindings
+            .iter()
+            .find(|b| resolved.contains_key(&b.name))
+        {
+            return Err(Error::Refused(format!(
+                "Worker {worker} secret collides with binding {}",
+                binding.name
+            )));
+        }
+        Ok(resolved)
     }
 }
 
@@ -991,17 +1041,19 @@ impl SandboxExecutor {
         restart: Option<(String, u64)>,
     ) -> Result<Running, Error> {
         let mut object = None;
-        let (target, worker, deployment, min_revision, owner, storage) = match spec {
+        let (target, worker, deployment, min_revision, preview, owner, storage) = match spec {
             ExecutionSpec::Worker {
                 worker,
                 deployment,
                 min_revision,
+                preview,
                 owner,
             } => (
                 Target::Worker,
                 worker,
                 deployment,
                 min_revision,
+                preview,
                 owner,
                 None,
             ),
@@ -1034,13 +1086,14 @@ impl SandboxExecutor {
                     namespace.worker,
                     deployment,
                     revision,
+                    false,
                     owner,
                     Some(storage),
                 )
             }
         };
         let started = self
-            .load(&worker, deployment, min_revision, owner.as_deref())
+            .load(&worker, deployment, min_revision, preview, owner.as_deref())
             .await;
         let ((loaded, settings), deployment_id, revision, record) =
             started.map_err(|error| match &object {
@@ -1051,7 +1104,7 @@ impl SandboxExecutor {
             Target::Object { id, .. } => Some(id.clone()),
             Target::Worker => None,
         };
-        let worker_assets = self.asset_budgets.of(&worker);
+        let worker_assets = self.asset_budgets.of(&worker, preview);
         Ok(Running {
             loaded,
             arrived: None,
@@ -1076,6 +1129,12 @@ impl SandboxExecutor {
             }),
         })
     }
+}
+
+fn bundle_of(worker: &str, deployment: &Deployment) -> Result<Hash, Error> {
+    deployment
+        .bundle()
+        .ok_or_else(|| Error::Unsupported(format!("Worker {worker} deploys no bundle")))
 }
 
 #[async_trait]
@@ -1103,6 +1162,23 @@ impl Executor for SandboxExecutor {
             }
             spec => Ok(Box::new(self.running(spec, None).await?)),
         }
+    }
+
+    async fn check(&self, worker: String, id: String, min_revision: u64) -> Result<(), Error> {
+        let _permit = self.checks.acquire().await.expect("never closed");
+        let (deployment, read_revision) =
+            self.services.deployment(&worker, &id, min_revision).await?;
+        let hash = bundle_of(&worker, &deployment)?;
+        let settings = deployment.settings().map_err(unavailable)?;
+        let secrets = self
+            .resolve_launch_secrets(
+                &worker,
+                &deployment,
+                &settings,
+                min_revision.max(read_revision),
+            )
+            .await?;
+        self.launch(hash, settings, secrets).await.map(drop)
     }
 }
 
@@ -2638,7 +2714,8 @@ fn to_json(value: ValueRef<'_>) -> Json {
     }
 }
 
-/// The `Workers` service: a stateless Worker request on this host, sent by a Gateway of its cell (B-51).
+/// The `Workers` service: a stateless Worker request on this host, sent by a Gateway of its cell (B-51), and the start of
+/// a deployment before it is activated (#303).
 pub struct Workers {
     executor: Arc<dyn Executor>,
     cell: String,
@@ -2679,6 +2756,7 @@ impl pb::workers_server::Workers for Workers {
             worker: request.worker,
             deployment: request.deployment_id,
             min_revision: request.min_revision,
+            preview: request.preview,
             owner: None,
         };
         // Nothing ran before the instance started: `FAILED_PRECONDITION` tells a Gateway it may try another host, such as
@@ -2727,6 +2805,35 @@ impl pb::workers_server::Workers for Workers {
             reply
         };
         Ok(Response::new(reply))
+    }
+
+    async fn start(
+        &self,
+        request: Request<pb::StartRequest>,
+    ) -> Result<Response<pb::StartReply>, Status> {
+        // Whoever deploys reads the cell's records as one of these, and neither gets an answer of the code here.
+        if let Some(caller) = bedrock_lib::transport::Caller::of(&request) {
+            caller.require(&[GATEWAY, COMPUTE], Some(&self.cell))?;
+        }
+        if self.left.load(Ordering::Relaxed) {
+            return Err(Status::resource_exhausted("the host is stopping"));
+        }
+        let pb::StartRequest {
+            worker,
+            deployment_id,
+            min_revision,
+        } = request.into_inner();
+        let error = match self
+            .executor
+            .check(worker, deployment_id, min_revision)
+            .await
+        {
+            Ok(()) => String::new(),
+            Err(Error::Start(detail)) => detail,
+            Err(Error::Limit(limit)) => limit.message().into(),
+            Err(other) => return Err(Status::failed_precondition(other.to_string())),
+        };
+        Ok(Response::new(pb::StartReply { error }))
     }
 }
 

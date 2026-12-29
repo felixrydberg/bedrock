@@ -496,6 +496,7 @@ fn worker_spec(worker_id: &str) -> ExecutionSpec {
         worker: worker_id.into(),
         deployment: String::new(),
         min_revision: 0,
+        preview: false,
         owner: None,
     }
 }

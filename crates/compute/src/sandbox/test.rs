@@ -109,7 +109,7 @@ impl Sandbox for TestSandbox {
         let code = self
             .code
             .get(bundle.code.as_ref())
-            .ok_or_else(|| Error::Handler("unknown test bundle".into()))?
+            .ok_or_else(|| Error::Start("unknown test bundle".into()))?
             .clone();
         let merged_env = bundle.secrets.merge_vars(&bundle.settings.vars);
         self.envs

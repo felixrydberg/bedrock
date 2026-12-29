@@ -295,7 +295,7 @@ fn failed(holder: &pb::Holder, error: Error) -> pb::InvokeReply {
         Error::Volume(error) => Status::unavailable(format!("volume: {error}")),
         Error::Unsupported(detail) => Status::unimplemented(detail),
         Error::Refused(detail) => Status::failed_precondition(detail),
-        Error::Handler(detail) => Status::aborted(detail),
+        Error::Start(detail) | Error::Handler(detail) => Status::aborted(detail),
         Error::Limit(limit) => Status::new(limit.code(), limit.message()),
     };
     refused(holder, status)

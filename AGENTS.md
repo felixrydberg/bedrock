@@ -62,6 +62,15 @@ Choose the cheapest available model that can reliably complete and verify the ta
 - Workers return changed files or findings with locations, commands/check results, and unresolved risks. Return concise summaries instead of raw logs. Review workers report findings without silently editing the patch under review.
 - After integration, the lead checks the combined changes and runs the relevant validation. Individual worker success does not prove the combined result works.
 
+## Draft new issues
+
+- Draft a new issue when work turns up something that needs tracking outside the current issue's scope: a bug or gap the issue's acceptance criteria do not cover, a deferred feature or integration with no issue, or a blocker that needs its own design decision.
+- Do not draft one for a fix that belongs to the current issue or is small enough to stay in its PR. Search open and closed issues and `feature-drafts.md` first. If an existing issue covers it, amend that issue with an "Amendment" comment instead.
+- Write the draft with the repository's GitHub issue template from `.github/ISSUE_TEMPLATE/` when one exists. The repository has none at present, so use the fields existing issues use (problem, proposed solution, additional context), plus acceptance criteria and dependencies written as `#N / B-NN`.
+- Show the user the full title and body of the draft and wait for confirmation. Do not publish before confirmation.
+- After confirmation, create the issue with `gh issue create --repo felixrydberg/bedrock` using the confirmed text. Add a blocked-by link for each open dependency and update `feature-drafts.md` as described under "Coordinate issue sessions".
+- Then start a new chat whose first message is `/poteto-mode` followed by the issue URL, for example `/poteto-mode https://github.com/felixrydberg/bedrock/issues/<n>`. That session follows "Coordinate issue sessions", including plan mode and its own linked branch.
+
 ## Coordinate issue sessions
 
 The lead session plans, creates issues and starts issue sessions. Each issue is implemented in its own session.

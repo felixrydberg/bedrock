@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <title>Guestbook</title>
+  <h1>Guestbook</h1>
+  <form>
+    <label>Message <input name="text" maxlength="200" required /></label>
+    <button>Sign</button>
+  </form>
+  <p role="status"></p>
+  <ul></ul>
+  <script type="module">
+    const form = document.querySelector("form");
+    const status = document.querySelector("[role=status]");
+    // One request at a time, so an older list never replaces a newer one.
+    let last = Promise.resolve();
+    function load(init) {
+      const next = last.then(() => request(init));
+      last = next.catch(() => {});
+      return next;
+    }
+    async function request(init) {
+      const response = await fetch("/api/messages", init);
+      if (!response.ok) throw new Error(await response.text());
+      const items = (await response.json()).map(({ text }) => {
+        const item = document.createElement("li");
+        item.textContent = text;
+        return item;
+      });
+      document.querySelector("ul").replaceChildren(...items);
+      status.textContent = "";
+    }
+    const failed = (error) => (status.textContent = `Failed: ${error.message}`);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const sent = form.text.value;
+      load({ method: "POST", body: sent }).then(() => {
+        // Not what was typed since.
+        if (form.text.value === sent) form.reset();
+      }, failed);
+    });
+    load().catch(failed);
+  </script>
+</html>
